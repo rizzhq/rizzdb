@@ -1,4 +1,5 @@
-//! In-memory virtual reader backing materialized CTEs and derived tables (`ADR-0062`).
+//! Virtual reader backing materialized CTEs and derived tables (`ADR-0062`) and the lazy
+//! tables of FTS / JSON pushdown scans (`ADR-0071`).
 
 use std::collections::BTreeMap;
 
@@ -31,23 +32,117 @@ impl VirtualTable {
     }
 }
 
-/// Overlay [`Reader`] that exposes materialized CTEs and derived tables as virtual tables while
-/// delegating all real table/index reads to `inner`.
-pub(super) struct VirtualReader<'a, R: Reader> {
+/// The rows of a lazy virtual table, produced on demand by a scan over `R` (`ADR-0071`).
+pub(in crate::sql) trait LazySource<R: Reader> {
+    /// The table's rows with `columns` (ids of the virtual table's columns), in batches.
+    fn open<'r>(&'r self, reader: &'r R, columns: Vec<ColumnId>) -> Result<Batches<'r>>;
+}
+
+struct LazyTable<'a, R: Reader> {
+    def: TableDef,
+    source: Box<dyn LazySource<R> + 'a>,
+}
+
+/// Overlay [`Reader`] that exposes materialized CTEs, derived tables and lazy pushdown scans as
+/// virtual tables while delegating all real table/index reads to `inner`. A virtual table has
+/// no key and no index: it is read whole, by `rows` / `table_columns`.
+pub(in crate::sql) struct VirtualReader<'a, R: Reader> {
     inner: &'a R,
     pub(super) by_name: BTreeMap<String, TableId>,
     by_id: BTreeMap<TableId, VirtualTable>,
+    lazy: BTreeMap<TableId, LazyTable<'a, R>>,
     pub(super) next_id: u32,
 }
 
 impl<'a, R: Reader> VirtualReader<'a, R> {
-    pub(super) fn new(inner: &'a R) -> Self {
+    pub(in crate::sql) fn new(inner: &'a R) -> Self {
         Self {
             inner,
             by_name: BTreeMap::new(),
             by_id: BTreeMap::new(),
+            lazy: BTreeMap::new(),
             next_id: u32::MAX,
         }
+    }
+
+    /// Registers `source` as the table `name` (shadowing a base table of that name), with the
+    /// columns of `def`; `def.id` is replaced by the virtual table's id.
+    pub(in crate::sql) fn register_lazy(
+        &mut self,
+        name: &str,
+        mut def: TableDef,
+        source: Box<dyn LazySource<R> + 'a>,
+    ) -> Result<()> {
+        let id = TableId::new(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_sub(1)
+            .ok_or_else(|| invalid("too many virtual tables"))?;
+        def.id = id;
+        def.primary_key = Vec::new();
+        self.by_name.insert(name.to_owned(), id);
+        self.lazy.insert(id, LazyTable { def, source });
+        Ok(())
+    }
+
+    fn is_virtual(&self, t: TableId) -> bool {
+        self.by_id.contains_key(&t) || self.lazy.contains_key(&t)
+    }
+
+    /// The rows of the lazy table `lt` with `columns`, keeping those `filter` and
+    /// `text_filters` accept.
+    fn lazy_rows<'r>(
+        &'r self,
+        lt: &'r LazyTable<'a, R>,
+        columns: &'r [ColumnId],
+        filter: &'r [ValueRange],
+        text_filters: &'r [rizzdb_core::TextFilter],
+    ) -> Result<Batches<'r>> {
+        if filter.is_empty() && text_filters.is_empty() {
+            return lt.source.open(self.inner, columns.to_vec());
+        }
+        let mut read: Vec<ColumnId> = columns.to_vec();
+        for c in filter
+            .iter()
+            .map(|f| f.column)
+            .chain(text_filters.iter().map(|f| f.column))
+        {
+            if !read.contains(&c) {
+                read.push(c);
+            }
+        }
+        let pos = |c: ColumnId| read.iter().position(|r| *r == c).unwrap_or(0);
+        let filter_at: Vec<(usize, &ValueRange)> =
+            filter.iter().map(|f| (pos(f.column), f)).collect();
+        let text_at: Vec<(usize, &rizzdb_core::TextFilter)> =
+            text_filters.iter().map(|f| (pos(f.column), f)).collect();
+        let width = columns.len();
+        let batches = lt.source.open(self.inner, read.clone())?;
+        Ok(Box::new(batches.filter_map(move |b| {
+            let b = match b {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut keep = Vec::new();
+            for row in 0..b.row_ids.len() {
+                let ok = filter_at
+                    .iter()
+                    .all(|(i, f)| f.matches(&b.columns[*i].get(row)))
+                    && text_at
+                        .iter()
+                        .all(|(i, f)| f.matches(&b.columns[*i].get(row)));
+                if ok {
+                    keep.push(row);
+                }
+            }
+            if keep.is_empty() {
+                return None;
+            }
+            Some(Ok(Batch {
+                row_ids: keep.iter().map(|&i| b.row_ids[i]).collect(),
+                columns: b.columns[..width].iter().map(|c| c.gather(&keep)).collect(),
+            }))
+        })))
     }
 
     pub(super) fn register(
@@ -187,6 +282,9 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         if let Some(vt) = self.by_id.get(&t) {
             return Ok(vt.def.clone());
         }
+        if let Some(lt) = self.lazy.get(&t) {
+            return Ok(lt.def.clone());
+        }
         self.inner.table_def(t)
     }
 
@@ -195,7 +293,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Vec::new();
         }
         self.inner.indexes_of(t)
@@ -205,11 +303,23 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         if let Some(vt) = self.by_id.get(&t) {
             return Ok(vt.to_rows());
         }
+        if let Some(lt) = self.lazy.get(&t) {
+            let columns: Vec<ColumnId> = (0..lt.def.columns.len())
+                .filter_map(|i| u16::try_from(i).ok().map(ColumnId::new))
+                .collect();
+            let mut out = Vec::new();
+            for b in lt.source.open(self.inner, columns)? {
+                for (row_id, vals) in b?.rows() {
+                    out.push((row_id, Row::new(vals)));
+                }
+            }
+            return Ok(out);
+        }
         self.inner.scan(t)
     }
 
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(None);
         }
         self.inner.get_by_pk(t, key)
@@ -221,7 +331,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         keys: &[Value],
         columns: &[ColumnId],
     ) -> Result<Vec<Option<rizzdb_txn::ProjectedRow>>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(vec![None; keys.len()]);
         }
         self.inner.get_many_by_pk_projected(t, keys, columns)
@@ -233,7 +343,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         keys: &[Value],
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             let def = self.table_def(t)?;
             return Ok(Batch {
                 row_ids: Vec::new(),
@@ -247,7 +357,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(Vec::new());
         }
         // whole-read: forwards the trait call to the wrapped reader.
@@ -261,21 +371,21 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         limit_hint: Option<usize>,
         on_chunk: &mut dyn FnMut(Vec<(RowId, Row)>) -> Result<bool>,
     ) -> Result<()> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(());
         }
         self.inner.scan_range_chunks(t, range, limit_hint, on_chunk)
     }
 
     fn supports_index_extremes(&self, t: TableId) -> bool {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return false;
         }
         self.inner.supports_index_extremes(t)
     }
 
     fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(None);
         }
         self.inner.pk_extreme(t, range, max)
@@ -300,7 +410,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         range: &KeyRange,
         columns: &[ColumnId],
     ) -> Result<Option<Batch>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return Ok(None);
         }
         // whole-read: forwards the trait call to the wrapped reader.
@@ -314,7 +424,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         keep: &rizzdb_txn::IndexKeep,
         columns: &'r [ColumnId],
     ) -> Result<crate::reader::Batches<'r>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             // whole-read: a virtual table's rows, already in memory.
             let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
             return Ok(Box::new(std::iter::once(Ok(batch))));
@@ -342,7 +452,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         keep: &rizzdb_txn::IndexKeep,
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             let def = self.table_def(t)?;
             // whole-read: a virtual table's rows, already in memory.
             let mut rows = self.scan_range(t, range)?;
@@ -380,7 +490,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         predicate_columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Vec<(RowId, Row)>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             // whole-read: a virtual table's rows, already in memory.
             let rows = self.scan_range(t, range)?;
             return Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect());
@@ -410,7 +520,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<Batch> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             let def = self.table_def(t)?;
             let mut rows = self
                 // whole-read: a virtual table's rows, already in memory.
@@ -638,6 +748,9 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn fetch_rows_columns(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
+        if self.lazy.contains_key(&t) {
+            return Err(invalid("a pushdown scan is read whole, not by row id"));
+        }
         if let Some(vt) = self.by_id.get(&t) {
             let set: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
             let mut out = Batch {
@@ -689,6 +802,9 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
     }
 
     fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        if let Some(lt) = self.lazy.get(&t) {
+            return self.lazy_rows(lt, columns, &[], &[]);
+        }
         if let Some(vt) = self.by_id.get(&t) {
             return Ok(Box::new(vt.batches.iter().map(|b| {
                 Ok(Batch {
@@ -709,7 +825,7 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         columns: &'r [ColumnId],
         filter: &'r [ValueRange],
     ) -> Result<Batches<'r>> {
-        if self.by_id.contains_key(&t) {
+        if self.is_virtual(t) {
             return self.table_columns_filtered(t, columns, filter, &[]);
         }
         self.inner.table_columns(t, columns, filter)
@@ -722,6 +838,9 @@ impl<R: Reader> Reader for VirtualReader<'_, R> {
         filter: &'r [ValueRange],
         text_filters: &'r [rizzdb_core::TextFilter],
     ) -> Result<Batches<'r>> {
+        if let Some(lt) = self.lazy.get(&t) {
+            return self.lazy_rows(lt, columns, filter, text_filters);
+        }
         if let Some(vt) = self.by_id.get(&t) {
             if filter.is_empty() && text_filters.is_empty() {
                 return self.rows(t, columns);

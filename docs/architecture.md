@@ -404,6 +404,11 @@ flowchart TD
   `rizzdb_txn::RowCursor` ([ADR-0067](adr/0067-pull-based-row-cursors-for-key-and-ordered-index.md));
   `cargo xtask check-disallowed` rejects a whole-range read above `rizzdb-txn` that does not
   give its bound in a `// whole-read:` marker.
+- **FTS and JSON pushdowns as scans ([ADR-0071](adr/0071-fts-and-json-pushdowns-are-lazy-virtual-tables.md)):**
+  a full-text or JSON-path pushdown reads its table through the index and yields the
+  statement's columns plus one computed column per pushed call (match flag, BM25 score,
+  extracted path). The statement, rewritten to read those columns, runs on the same typed
+  operators over a lazy virtual table that stands in for the base table.
 - **Virtual system catalogs ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)):**
   `pg_catalog.*` and `information_schema.*` tables are synthesized on demand from the active MVCC
   catalog snapshot so PostgreSQL clients and ORMs (`psql`, `psycopg`, `sqlx`, SQLAlchemy, Drizzle)

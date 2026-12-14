@@ -82,7 +82,7 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
 
 mod correlated;
 mod decorrelate;
-mod virtual_reader;
+pub(super) mod virtual_reader;
 
 use correlated::try_exec_correlated;
 use virtual_reader::VirtualReader;

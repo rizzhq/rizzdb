@@ -40,8 +40,6 @@ pub(crate) struct JsonSubcolPlan {
     pub(crate) def: TableDef,
     pub(super) qualifier: String,
     pub(crate) needed_cols: Vec<ColumnId>,
-    pub(crate) needed_meta: Vec<(String, DataType)>,
-    pub(crate) needed_quals: Vec<String>,
     pub(super) range_filters: Vec<ValueRange>,
     pub(super) text_filters: Vec<TextFilter>,
     pub(super) json_filters: Vec<JsonPathFilter>,
@@ -59,15 +57,87 @@ pub(crate) struct JsonSubcolPlan {
 }
 
 impl JsonSubcolPlan {
-    /// If `expr` is a literal-path JSON extractor matching one of `self.json_projs`, returns its
-    /// column index inside each emitted `Batch` (`self.needed_cols.len() + proj_idx`).
-    pub(super) fn match_json_proj_col(&self, expr: &SqlExpr) -> Option<usize> {
+    /// The position in `json_projs` of the literal-path JSON extractor `expr`.
+    pub(super) fn json_proj_of(&self, expr: &SqlExpr) -> Option<usize> {
         let (col_id, path, target) = parse_json_extract_call(expr, &self.def, &self.qualifier)?;
-        let pos = self
-            .json_projs
+        self.json_projs
             .iter()
-            .position(|jp| jp.column == col_id && jp.path == path && jp.target_type == target)?;
-        Some(self.needed_cols.len() + pos)
+            .position(|jp| jp.column == col_id && jp.path == path && jp.target_type == target)
+    }
+
+    /// The rows of the ordered top-N page, laid out as `needed_cols` then `json_projs`; the
+    /// index walk's covered columns come from its tuples, the rest is fetched.
+    fn top_n_batch(&self, reader: &impl Reader, top_n: &OrderedTopNPlan) -> Result<Batch> {
+        let has_tuples = top_n.covered_tuples.len() == top_n.page_ids.len();
+        let covered = |c: &ColumnId| has_tuples && top_n.covered_cols.contains(c);
+        let mut fetch_set: BTreeSet<ColumnId> = self
+            .needed_cols
+            .iter()
+            .filter(|c| !covered(c))
+            .copied()
+            .collect();
+        fetch_set.extend(self.json_projs.iter().map(|jp| jp.column));
+        let fetch_cols: Vec<ColumnId> = fetch_set.into_iter().collect();
+        let mut sorted_ids = top_n.page_ids.clone();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        crate::budget::check_cancel()?;
+        // whole-read: the ids of one top-N page (at most LIMIT + OFFSET).
+        let fetched = reader.fetch_rows_columns(self.table_id, &sorted_ids, &fetch_cols)?;
+        crate::budget::charge_batch(&fetched);
+        crate::budget::check()?;
+        let fetched_at: std::collections::HashMap<RowId, usize> = fetched
+            .row_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        let rows: Vec<(usize, usize)> = top_n
+            .page_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, id)| fetched_at.get(id).map(|&ri| (pos, ri)))
+            .collect();
+        let fetched_col = |c: ColumnId| {
+            let at = fetch_cols.binary_search(&c).expect("fetched column");
+            &fetched.columns[at]
+        };
+        let mut columns = Vec::with_capacity(self.needed_cols.len() + self.json_projs.len());
+        for c in &self.needed_cols {
+            let dt = self.def.columns[c.index()].data_type;
+            let mut col = Column::with_capacity(dt, rows.len());
+            match top_n.covered_cols.iter().position(|cc| cc == c) {
+                Some(tp) if has_tuples => {
+                    for &(pos, _) in &rows {
+                        col.push(&top_n.covered_tuples[pos][tp]);
+                    }
+                }
+                _ => {
+                    let src = fetched_col(*c);
+                    for &(_, ri) in &rows {
+                        col.push(&src.get(ri));
+                    }
+                }
+            }
+            columns.push(col);
+        }
+        for jp in &self.json_projs {
+            let src = fetched_col(jp.column);
+            let mut col = Column::with_capacity(jp.target_type, rows.len());
+            for &(_, ri) in &rows {
+                let val = match src.get(ri) {
+                    Value::Json(j) => json_extract_normalized_typed(&j, &jp.path, jp.target_type)
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                col.push(&val);
+            }
+            columns.push(col);
+        }
+        Ok(Batch {
+            row_ids: rows.iter().map(|&(pos, _)| top_n.page_ids[pos]).collect(),
+            columns,
+        })
     }
 
     /// Formats a concise plan summary for `EXPLAIN ANALYZE`.
@@ -822,21 +892,11 @@ pub(crate) fn try_plan_json_subcol_scan(
                 select.offset.unwrap_or(0),
             )
         {
-            let needed_meta: Vec<(String, DataType)> = needed_cols
-                .iter()
-                .map(|cid| {
-                    let col = &def.columns[cid.index()];
-                    (col.name.clone(), col.data_type)
-                })
-                .collect();
-            let needed_quals = vec![qualifier.clone(); needed_cols.len()];
             return Some(JsonSubcolPlan {
                 table_id: tid,
                 def,
                 qualifier,
                 needed_cols,
-                needed_meta,
-                needed_quals,
                 range_filters,
                 text_filters,
                 json_filters,
@@ -1031,22 +1091,11 @@ pub(crate) fn try_plan_json_subcol_scan(
         return None;
     }
 
-    let needed_meta: Vec<(String, DataType)> = needed_cols
-        .iter()
-        .map(|cid| {
-            let col = &def.columns[cid.index()];
-            (col.name.clone(), col.data_type)
-        })
-        .collect();
-    let needed_quals = vec![qualifier.clone(); needed_cols.len()];
-
     Some(JsonSubcolPlan {
         table_id: tid,
         def,
         qualifier,
         needed_cols,
-        needed_meta,
-        needed_quals,
         range_filters,
         text_filters,
         json_filters,
@@ -1401,4 +1450,115 @@ fn try_plan_ordered_json_top_n(
     }
 
     None
+}
+
+/// Whether `select` calls a JSON extractor anywhere.
+pub(super) fn select_has_json_extract(select: &SelectStmt) -> bool {
+    fn has(e: &SqlExpr) -> bool {
+        if let SqlExpr::Func { name, .. } = e
+            && json_func_target_type(name).is_some()
+        {
+            return true;
+        }
+        let mut found = false;
+        e.for_each_child(|c| found = found || has(c));
+        found
+    }
+    select.items.iter().any(|it| match it {
+        SelectItem::Expr { expr, .. } => has(expr),
+        _ => false,
+    }) || select.filter.as_ref().is_some_and(has)
+        || select.group_by.iter().any(has)
+        || select.having.as_ref().is_some_and(has)
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => has(e),
+            _ => false,
+        })
+}
+
+/// A [`JsonSubcolPlan`] read as the pushdown table: `needed_cols`, then one computed column per
+/// `json_projs` entry.
+struct JsonScan {
+    plan: JsonSubcolPlan,
+    limit_hint: Option<usize>,
+}
+
+impl<R: Reader> super::subquery::virtual_reader::LazySource<R> for JsonScan {
+    fn open<'r>(
+        &'r self,
+        reader: &'r R,
+        columns: Vec<ColumnId>,
+    ) -> Result<crate::reader::Batches<'r>> {
+        let positions = super::pushdown::layout_positions(
+            &columns,
+            &self.plan.needed_cols,
+            self.plan.def.columns.len(),
+        )?;
+        let batches: crate::reader::Batches<'r> = match &self.plan.ordered_top_n {
+            Some(top_n) if top_n.page_ids.is_empty() => Box::new(std::iter::empty()),
+            Some(top_n) => Box::new(std::iter::once(self.plan.top_n_batch(reader, top_n))),
+            None => self.plan.open_batches(reader, self.limit_hint)?,
+        };
+        Ok(super::pushdown::project(batches, positions))
+    }
+}
+
+/// The JSON pushdown of `select`, when the planner picks one: shredded subcolumns,
+/// `JsonBitmap` candidates or an ordered top-N walk.
+pub(super) fn pushdown<'a, R: Reader + 'a>(
+    reader: &R,
+    select: &SelectStmt,
+) -> Result<Option<super::pushdown::Pushed<'a, R>>> {
+    use crate::plan::optimizer::{OptimizeTarget, SqlPhysicalPlan, optimize_sql_physical};
+    let is_agg = super::expr_eval::select_is_aggregate(select);
+    let target = if is_agg {
+        OptimizeTarget::JsonAgg
+    } else {
+        OptimizeTarget::JsonScan
+    };
+    let mut plan = match optimize_sql_physical(reader, select, target, false)? {
+        SqlPhysicalPlan::JsonBitmapScan { plan } | SqlPhysicalPlan::JsonBitmapAgg { plan } => *plan,
+        _ => return Ok(None),
+    };
+    let plan_line = plan.plan_line();
+    let qualifier = plan.qualifier.clone();
+    let base_len = plan.def.columns.len();
+    let mut rewritten = {
+        let plan = &plan;
+        let mut subst = |e: &SqlExpr| -> Result<Option<SqlExpr>> {
+            Ok(plan
+                .json_proj_of(e)
+                .map(|k| super::pushdown::computed_ref(&qualifier, k)))
+        };
+        super::pushdown::rewrite_select(
+            select,
+            &plan.def,
+            &qualifier,
+            plan.post_filter.as_ref(),
+            &mut subst,
+        )?
+    };
+    if plan.ordered_top_n.is_some() {
+        // The walk already skipped `OFFSET`.
+        rewritten.offset = None;
+    }
+    let computed: Vec<DataType> = plan.json_projs.iter().map(|jp| jp.target_type).collect();
+    let def = super::pushdown::overlay_def(&plan.def, &computed);
+    plan.needed_cols = super::pushdown::referenced_columns(&rewritten, &plan.def, &qualifier)
+        .into_iter()
+        .filter(|c| c.index() < base_len)
+        .collect();
+    let limit_hint = if !is_agg && select.order_by.is_empty() && !select.distinct {
+        select
+            .limit
+            .map(|l| select.offset.unwrap_or(0).saturating_add(l))
+    } else {
+        None
+    };
+    Ok(Some(super::pushdown::Pushed {
+        def,
+        source: Box::new(JsonScan { plan, limit_hint }),
+        select: rewritten,
+        plan_line,
+    }))
 }
