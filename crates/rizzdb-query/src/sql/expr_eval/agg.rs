@@ -311,6 +311,20 @@ pub(crate) fn exec_agg_with_exprs(
     exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
 ) -> Result<ResultSet> {
     let aggs = collect_select_aggs(select)?;
+    let plain_input = select
+        .filter
+        .as_ref()
+        .is_none_or(|f| !expr_needs_row_eval(f))
+        && select
+            .joins
+            .iter()
+            .all(|j| j.on.as_ref().is_none_or(|on| !expr_needs_row_eval(on)))
+        && !select_has_non_coercible_mixed_cmp(reader, select);
+    if plain_input
+        && let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, select, exec_plain)?
+    {
+        return Ok(rs);
+    }
     exec_agg_from_rows(reader, select, &aggs, exec_plain)
 }
 
