@@ -13,6 +13,7 @@ pub mod profile;
 pub mod range;
 pub mod result;
 pub mod schema;
+pub mod semantics;
 pub mod types;
 pub mod value;
 
@@ -42,6 +43,11 @@ pub use schema::{
     ForeignKeyConstraint, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_INDEX_COLUMNS,
     MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, TableConstraints, TableDef, TableDefInput,
     TableStorage,
+};
+pub use semantics::{
+    BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,
+    SqlSetKey, f64_rounding_i64_range, format_pg_array_element, i64_rounds_to_f64,
+    parse_pg_array_elements, select_common_type, select_common_type_opt,
 };
 pub use types::{
     AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,

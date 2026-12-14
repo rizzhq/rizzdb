@@ -83,14 +83,7 @@ fn infer_update_expr_params(
 }
 
 fn fold_common_types(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
-    let mut acc: Option<DataType> = None;
-    for dt in iter.into_iter().flatten() {
-        acc = Some(match acc {
-            None => dt,
-            Some(prev) => prev.common_type(dt)?,
-        });
-    }
-    acc
+    rizzdb_core::select_common_type_opt(iter)
 }
 
 fn infer_expr_type(
@@ -259,11 +252,10 @@ fn infer_expr_type(
                 .first()
                 .and_then(|a| infer_expr_type(a, scope, params))
                 .and_then(|dt| dt.round_result(None)),
-            "PG_CAST_NUMERIC" => DataType::decimal(38, 0).ok(),
             "ABS" | "NULLIF" => args.first().and_then(|a| infer_expr_type(a, scope, params)),
             _ => None,
         },
-        SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::Cast { target, .. } => Some(target.output_data_type()),
         SqlExpr::ArraySubquery(_) => Some(DataType::Text),
         SqlExpr::ScalarSubquery(sub) => match sub.items.first() {
             Some(SelectItem::Expr { expr, .. }) => infer_expr_type(expr, scope, params),
@@ -1140,14 +1132,9 @@ pub fn rewrite_json_dot_paths(
                         .collect(),
                 }
             }
-            SqlExpr::Cast {
-                expr,
-                data_type,
-                bound,
-            } => SqlExpr::Cast {
+            SqlExpr::Cast { expr, target } => SqlExpr::Cast {
                 expr: Box::new(rewrite_expr(expr, is_json_dot, rc, changed)),
-                data_type: *data_type,
-                bound: *bound,
+                target: target.clone(),
             },
             SqlExpr::InSet {
                 expr,

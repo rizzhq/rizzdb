@@ -2686,14 +2686,9 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
         SqlExpr::Not(a) => SqlExpr::Not(Box::new(coerce_oid_expr(a))),
         SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(coerce_oid_expr(a))),
         SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(coerce_oid_expr(a))),
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(coerce_oid_expr(expr)),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::Like {
             expr,

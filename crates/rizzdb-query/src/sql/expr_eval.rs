@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use rizzdb_core::ast::CmpOp;
 use rizzdb_core::{
-    Column, DataType, Error, Json, Result, ResultBatch, Value, json_extract_bool, json_extract_f64,
+    Column, DataType, Error, Result, ResultBatch, Value, json_extract_bool, json_extract_f64,
     json_extract_i64, json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
     json_extract_index_raw, json_extract_index_text, json_extract_raw, json_extract_text,
     json_field_raw, json_field_text,
@@ -30,25 +30,7 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-/// Wrapper around [`Value`] providing canonical SQL set equality and hashing (`1 == 1.0 == 1.00`,
-/// `-0.0 == 0.0`, `NULL == NULL` in set semantics; ADR-0026) for `GROUP BY` and `DISTINCT`
-/// aggregate hash tables.
-#[derive(Clone, Debug)]
-pub(super) struct SqlSetValue(pub(super) Value);
-
-impl PartialEq for SqlSetValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.sql_set_eq(&other.0)
-    }
-}
-
-impl Eq for SqlSetValue {}
-
-impl std::hash::Hash for SqlSetValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.sql_set_hash(state);
-    }
-}
+pub(super) use rizzdb_core::SqlSetKey as SqlSetValue;
 
 /// One aggregate call collected for evaluation by `expr_eval` / `fts_pushdown`.
 #[derive(Clone, Debug, PartialEq)]
@@ -497,18 +479,9 @@ pub(super) fn eval_sql_expr_with(
         SqlExpr::Func { name, args } => {
             eval_scalar_func(name, args, resolve_col, resolve_agg, resolve_group)
         }
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => {
+        SqlExpr::Cast { expr, target } => {
             let v = eval_sql_expr_with(expr, resolve_col, resolve_agg, resolve_group)?;
-            let casted = eval_cast(v, *data_type)?;
-            if let Some(b) = bound {
-                b.enforce_cast(casted)
-            } else {
-                Ok(casted)
-            }
+            eval_cast_target(v, target)
         }
         SqlExpr::InSet {
             expr,
@@ -528,105 +501,20 @@ pub(super) fn eval_sql_expr_with(
 }
 
 #[inline(never)]
-fn eval_cast(v: Value, target: DataType) -> Result<Value> {
-    if v == Value::Null {
-        return Ok(Value::Null);
-    }
-    if let Some(res) = v.try_cast_special(target) {
-        return res;
-    }
-    match target {
-        DataType::Text => match v {
-            Value::Text(s) => Ok(Value::Text(s)),
-            other => match other.format_text() {
-                Some(s) => Ok(Value::text(&s)),
-                None => Err(invalid(format!(
-                    "cannot CAST {:?} to Text",
-                    value_data_type(&other)
-                ))),
-            },
-        },
-        DataType::Int64 => match v {
-            Value::Int64(n) => Ok(Value::Int64(n)),
-            Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
-            Value::Float64(f) => {
-                let x = f.get();
-                let r = x.round_ties_even();
-                if !r.is_finite() || r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 {
-                    return Err(Error::NumericOverflow);
-                }
-                Ok(Value::Int64(r as i64))
-            }
-            Value::Text(s) => DataType::parse_pg_int(&s).map(Value::Int64),
-            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
-                Some(Value::Null) => Ok(Value::Null),
-                Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
-                _ => Err(invalid(format!("cannot CAST JSON {} to INT", j.as_str()))),
-            },
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to INT",
-                value_data_type(&other)
-            ))),
-        },
-        DataType::Float64 => match v {
-            Value::Float64(f) => Ok(Value::Float64(f)),
-            Value::Int64(n) => Ok(Value::float(n as f64)),
-            Value::Text(s) => DataType::parse_pg_float(&s).map(Value::float),
-            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
-                Some(Value::Null) => Ok(Value::Null),
-                Some(Value::Int64(n)) => Ok(Value::float(n as f64)),
-                Some(Value::Float64(f)) => Ok(Value::Float64(f)),
-                Some(Value::Text(s)) => DataType::parse_pg_float(&s).map(Value::float),
-                _ => Err(invalid(format!("cannot CAST JSON {} to FLOAT", j.as_str()))),
-            },
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to FLOAT",
-                value_data_type(&other)
-            ))),
-        },
-        DataType::Bool => match v {
-            Value::Bool(b) => Ok(Value::Bool(b)),
-            Value::Int64(n) => Ok(Value::Bool(n != 0)),
-            Value::Text(s) => DataType::parse_pg_bool(&s).map(Value::Bool),
-            Value::Json(j) => match rizzdb_core::json::json_to_scalar(&j)? {
-                Some(Value::Null) => Ok(Value::Null),
-                Some(Value::Bool(b)) => Ok(Value::Bool(b)),
-                _ => Err(invalid(format!("cannot CAST JSON {} to BOOL", j.as_str()))),
-            },
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to BOOL",
-                value_data_type(&other)
-            ))),
-        },
-        DataType::Json => match v {
-            Value::Json(j) => Ok(Value::Json(j)),
-            Value::Text(s) => Ok(Value::Json(Json::parse(&s)?)),
-            Value::Int64(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
-            Value::Float64(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
-            Value::Bool(b) => Ok(Value::Json(Json::parse(if b { "true" } else { "false" })?)),
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to JSON",
-                value_data_type(&other)
-            ))),
-        },
-        DataType::Bytes => match v {
-            Value::Bytes(b) => Ok(Value::Bytes(b)),
-            Value::Text(s) => DataType::parse_pg_bytea(&s),
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to BLOB",
-                value_data_type(&other)
-            ))),
-        },
-        other_ty => match v {
-            Value::Text(s) => other_ty.parse_assignment_value(s.trim()),
-            other if other_ty.admits(&other) => Ok(other),
-            other => Err(invalid(format!(
-                "cannot CAST {:?} to {other_ty:?}",
-                value_data_type(&other)
-            ))),
-        },
-    }
+fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value> {
+    let mut guard = crate::budget::BudgetGuard::new();
+    let metered = guard.metered();
+    let mut cancel = || crate::budget::check_cancel();
+    let mut reserve = |bytes: usize| {
+        if metered {
+            guard.reserve(bytes)
+        } else {
+            Ok(())
+        }
+    };
+    let mut ctx =
+        rizzdb_core::CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
+    rizzdb_core::CastRegistry::cast(v, target, &mut ctx)
 }
 
 /// Evaluates scalar functions while keeping the recursive stack frame small: short-circuit
@@ -652,28 +540,6 @@ fn eval_scalar_func(
         }
         return Ok(Value::Null);
     }
-    if name == "PG_CAST_ARRAY" || name == "PG_CAST_ARRAY_NUMERIC" {
-        let is_bare_numeric = name == "PG_CAST_ARRAY_NUMERIC";
-        let (target_dt, target_bound) = if is_bare_numeric {
-            if args.len() != 1 {
-                return Err(invalid("CAST to NUMERIC[] requires 1 argument"));
-            }
-            (DataType::Text, None)
-        } else {
-            if args.len() != 2 {
-                return Err(invalid("array CAST requires 2 operands"));
-            }
-            let SqlExpr::Cast {
-                data_type, bound, ..
-            } = &args[1]
-            else {
-                return Err(invalid("array CAST missing target element type"));
-            };
-            (*data_type, *bound)
-        };
-        let v = eval_sql_expr_with(&args[0], resolve_col, resolve_agg, resolve_group)?;
-        return eval_pg_cast_array(v, target_dt, target_bound, is_bare_numeric);
-    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_sql_expr_with(
@@ -684,68 +550,6 @@ fn eval_scalar_func(
         )?);
     }
     eval_strict_scalar_func(name, &vals)
-}
-
-fn eval_pg_cast_array(
-    v: Value,
-    target_dt: DataType,
-    target_bound: Option<rizzdb_core::ColumnTypeBound>,
-    is_bare_numeric: bool,
-) -> Result<Value> {
-    if v == Value::Null {
-        return Ok(Value::Null);
-    }
-    let raw = match v {
-        Value::Text(s) => s,
-        other => {
-            return Err(invalid(format!(
-                "cannot CAST {:?} to array",
-                value_data_type(&other)
-            )));
-        }
-    };
-    let (elems, _parse_guard) = parse_pg_array(&raw)?;
-    let mut out = String::from("{");
-    let mut guard = crate::budget::BudgetGuard::new();
-    for (idx, elem) in elems.into_iter().enumerate() {
-        crate::budget::check_cancel()?;
-        let piece = match elem {
-            None => "NULL".to_owned(),
-            Some(s) => {
-                let casted = if is_bare_numeric {
-                    Value::text(&s).cast_unbounded_numeric()?
-                } else {
-                    let c = eval_cast(Value::text(&s), target_dt)?;
-                    if let Some(b) = target_bound {
-                        b.enforce_cast(c)?
-                    } else {
-                        c
-                    }
-                };
-                match casted {
-                    Value::Null => "NULL".to_owned(),
-                    Value::Text(ts) => format_pg_array_element(Some(&ts)),
-                    other => {
-                        format_pg_array_element(Some(&other.format_text().unwrap_or_default()))
-                    }
-                }
-            }
-        };
-        let added = piece.len().saturating_add(usize::from(idx > 0));
-        let projected = out.len().saturating_add(added).saturating_add(1);
-        if projected > MAX_SCALAR_STRING_BYTES {
-            return Err(invalid(format!(
-                "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
-            )));
-        }
-        guard.reserve(added)?;
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&piece);
-    }
-    out.push('}');
-    Ok(Value::text(&out))
 }
 
 #[inline(never)]
@@ -2000,12 +1804,6 @@ fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
             let rhs = eval(&args[2])?;
             eval_pg_array_cmp(op, name == "PG_CMP_ALL_ARRAY", lhs, rhs)
         }
-        "PG_CAST_NUMERIC" => {
-            if args.len() != 1 {
-                return Err(invalid("CAST to NUMERIC requires 1 argument"));
-            }
-            eval(&args[0])?.cast_unbounded_numeric()
-        }
         "PG_REGEX_MATCH" | "PG_REGEX_IMATCH" => {
             if args.len() != 2 {
                 return Err(invalid(format!("{name} requires 2 arguments")));
@@ -2543,171 +2341,24 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
 }
 
 fn format_pg_array_element(val: Option<&str>) -> String {
-    let Some(s) = val else {
-        return "NULL".to_owned();
-    };
-    let needs_quote = s.is_empty()
-        || s.eq_ignore_ascii_case("null")
-        || s.chars()
-            .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace());
-    if !needs_quote {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        if ch == '"' || ch == '\\' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
+    rizzdb_core::format_pg_array_element(val)
 }
 
-/// Parses a PostgreSQL array literal (`{...}`) preserving commas, escaped quotes/backslashes,
-/// and distinguishing unquoted `NULL` (`None`) from quoted `"NULL"` (`Some("NULL")`).
-/// Non-brace strings fall back to whitespace splitting for `int2vector` (`pg_index.indkey`).
-/// Returns the elements together with a [`crate::budget::BudgetGuard`] metering their footprint.
+/// Parses a PostgreSQL array literal (`{...}`) via [`rizzdb_core::parse_pg_array_elements`],
+/// metering element memory against the active query budget.
 fn parse_pg_array(raw: &str) -> Result<(Vec<Option<String>>, crate::budget::BudgetGuard)> {
-    const ELEM_BASE_BYTES: usize = std::mem::size_of::<Option<String>>() + 32;
-    let malformed = || {
-        let preview: String = raw.chars().take(64).collect();
-        Error::InvalidValue {
-            message: format!("malformed array literal: {preview:?}"),
-        }
-    };
-    crate::budget::check_cancel()?;
     let mut guard = crate::budget::BudgetGuard::new();
     let metered = crate::budget::metered();
-    let mut pending_bytes = 0usize;
-    let mut charge_elem = |extra: usize, guard: &mut crate::budget::BudgetGuard| -> Result<()> {
-        if !metered {
-            return Ok(());
-        }
-        pending_bytes = pending_bytes.saturating_add(ELEM_BASE_BYTES.saturating_add(extra));
-        if pending_bytes >= 4096 {
-            guard.reserve(pending_bytes)?;
-            pending_bytes = 0;
+    let mut reserve = |bytes: usize| -> Result<()> {
+        if metered {
+            guard.reserve(bytes)?;
         }
         Ok(())
     };
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('{') {
-        let mut elems = Vec::new();
-        for (idx, s) in trimmed.split_whitespace().enumerate() {
-            if (idx & 0xff) == 0 {
-                crate::budget::check_cancel()?;
-            }
-            charge_elem(s.len(), &mut guard)?;
-            elems.push(Some(s.to_owned()));
-        }
-        if pending_bytes > 0 {
-            guard.reserve(pending_bytes)?;
-        }
-        return Ok((elems, guard));
-    }
-    if !trimmed.ends_with('}') {
-        return Err(malformed());
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    if inner.trim().is_empty() {
-        return Ok((Vec::new(), guard));
-    }
-    let mut elems = Vec::new();
-    let mut chars = inner.chars().peekable();
-    let mut elem_idx = 0usize;
-    loop {
-        if (elem_idx & 0xff) == 0 {
-            crate::budget::check_cancel()?;
-        }
-        elem_idx = elem_idx.wrapping_add(1);
-        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
-            chars.next();
-        }
-        match chars.peek() {
-            Some('"') => {
-                chars.next();
-                let mut buf = String::new();
-                let mut closed = false;
-                let mut steps = 0usize;
-                while let Some(c) = chars.next() {
-                    steps = steps.wrapping_add(1);
-                    if (steps & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
-                    }
-                    if c == '\\' {
-                        let Some(esc) = chars.next() else {
-                            return Err(malformed());
-                        };
-                        buf.push(esc);
-                    } else if c == '"' {
-                        closed = true;
-                        break;
-                    } else {
-                        buf.push(c);
-                    }
-                }
-                if !closed {
-                    return Err(malformed());
-                }
-                charge_elem(buf.len(), &mut guard)?;
-                elems.push(Some(buf));
-                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
-                    chars.next();
-                }
-                match chars.next() {
-                    Some(',') => continue,
-                    None => break,
-                    Some(_) => return Err(malformed()),
-                }
-            }
-            Some(',') | None => return Err(malformed()),
-            Some(_) => {
-                let mut buf = String::new();
-                let mut saw_comma = false;
-                let mut steps = 0usize;
-                while let Some(c) = chars.next() {
-                    steps = steps.wrapping_add(1);
-                    if (steps & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
-                    }
-                    if c == ',' {
-                        saw_comma = true;
-                        break;
-                    }
-                    if c == '\\' {
-                        let Some(esc) = chars.next() else {
-                            return Err(malformed());
-                        };
-                        buf.push(esc);
-                    } else if c == '{' || c == '}' || c == '"' {
-                        return Err(malformed());
-                    } else {
-                        buf.push(c);
-                    }
-                }
-                let tok = buf.trim();
-                if tok.is_empty() {
-                    return Err(malformed());
-                }
-                if tok.eq_ignore_ascii_case("null") {
-                    charge_elem(0, &mut guard)?;
-                    elems.push(None);
-                } else {
-                    charge_elem(tok.len(), &mut guard)?;
-                    elems.push(Some(tok.to_owned()));
-                }
-                if saw_comma {
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-    if pending_bytes > 0 {
-        guard.reserve(pending_bytes)?;
-    }
+    let mut cancel = crate::budget::check_cancel;
+    let mut ctx =
+        rizzdb_core::CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
+    let elems = rizzdb_core::parse_pg_array_elements(raw, false, &mut ctx)?;
     Ok((elems, guard))
 }
 
@@ -2784,7 +2435,7 @@ fn eval_math_f64(v: Value) -> Result<Option<f64>> {
     if v == Value::Null {
         return Ok(None);
     }
-    match eval_cast(v, DataType::Float64)? {
+    match rizzdb_core::CastRegistry::cast_scalar(v, DataType::Float64)? {
         Value::Null => Ok(None),
         Value::Float64(f) => Ok(Some(f.get())),
         other => Err(invalid(format!(
@@ -4191,14 +3842,7 @@ pub(super) fn build_agg_base_cols(
 }
 
 fn fold_common_dt(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
-    let mut acc: Option<DataType> = None;
-    for dt in iter.into_iter().flatten() {
-        acc = Some(match acc {
-            None => dt,
-            Some(prev) => prev.common_type(dt)?,
-        });
-    }
-    acc
+    rizzdb_core::select_common_type_opt(iter)
 }
 
 fn infer_agg_expr_dt(
@@ -4303,13 +3947,12 @@ fn infer_agg_expr_dt(
                 args.iter()
                     .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
             ),
-            "PG_CAST_NUMERIC" => DataType::decimal(38, 0).ok(),
             "ABS" | "NULLIF" => args
                 .first()
                 .and_then(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
             _ => None,
         },
-        SqlExpr::Cast { data_type, .. } => Some(*data_type),
+        SqlExpr::Cast { target, .. } => Some(target.output_data_type()),
         SqlExpr::ArraySubquery(_) => Some(DataType::Text),
         SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) => None,
     }
@@ -5285,14 +4928,9 @@ fn qualify_expr_cols(expr: SqlExpr, scope: &[(String, String, DataType)]) -> Sql
             pattern: Box::new(qualify_expr_cols(*pattern, scope)),
             negated,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(qualify_expr_cols(*expr, scope)),
-            data_type,
-            bound,
+            target,
         },
         SqlExpr::InSet {
             expr,
@@ -6230,7 +5868,7 @@ fn fold_inferred_common_dt(iter: impl IntoIterator<Item = InferredDt>) -> Inferr
             InferredDt::Unknown => return InferredDt::Unknown,
             InferredDt::Known(dt) => match acc {
                 None => acc = Some(dt),
-                Some(prev) => match prev.common_type(dt) {
+                Some(prev) => match rizzdb_core::BinaryTypeCoercer::common_type(prev, dt) {
                     Some(c) => acc = Some(c),
                     None => return InferredDt::Unknown,
                 },
@@ -6249,7 +5887,7 @@ fn infer_scan_expr_dt(
         SqlExpr::Column(c) => col_dt(c).map_or(InferredDt::Unknown, InferredDt::Known),
         SqlExpr::Literal(Value::Null) => InferredDt::Null,
         SqlExpr::Literal(v) => value_data_type(v).map_or(InferredDt::Unknown, InferredDt::Known),
-        SqlExpr::Cast { data_type, .. } => InferredDt::Known(*data_type),
+        SqlExpr::Cast { target, .. } => InferredDt::Known(target.output_data_type()),
         SqlExpr::Neg(a) => infer_scan_expr_dt(a, col_dt, subq_dt),
         SqlExpr::BinOp(_, a, b) => fold_inferred_common_dt([
             infer_scan_expr_dt(a, col_dt, subq_dt),
@@ -6275,9 +5913,6 @@ fn infer_scan_expr_dt(
             }),
             "COALESCE" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
                 fold_inferred_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt, subq_dt)))
-            }
-            "PG_CAST_NUMERIC" => {
-                DataType::decimal(38, 0).map_or(InferredDt::Unknown, InferredDt::Known)
             }
             "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
                 InferredDt::Known(DataType::Float64)
@@ -6352,13 +5987,12 @@ fn wrap_branch_common_dt(node: SqlExpr, branch_dts: &[InferredDt], changed: &mut
             if DataType::decimal(38, 19).is_ok_and(|cap| cap.decimal_scale_ge(common_dt)) {
                 return SqlExpr::Cast {
                     expr: Box::new(node),
-                    data_type: common_dt,
-                    bound: None,
+                    target: rizzdb_core::CastTarget::scalar(common_dt),
                 };
             }
-            return SqlExpr::Func {
-                name: "PG_CAST_NUMERIC".to_owned(),
-                args: vec![node],
+            return SqlExpr::Cast {
+                expr: Box::new(node),
+                target: rizzdb_core::CastTarget::UnboundedNumeric,
             };
         }
         return node;
@@ -6370,8 +6004,7 @@ fn wrap_branch_common_dt(node: SqlExpr, branch_dts: &[InferredDt], changed: &mut
         *changed = true;
         return SqlExpr::Cast {
             expr: Box::new(node),
-            data_type: common_dt,
-            bound: None,
+            target: rizzdb_core::CastTarget::scalar(common_dt),
         };
     }
     node
@@ -6476,14 +6109,9 @@ fn unify_float_branches_in_expr(
             pattern: Box::new(unify_float_branches_in_expr(pattern, col_dt, changed)),
             negated: *negated,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSet {
             expr,

@@ -1581,17 +1581,14 @@ impl PlainPlan {
 
 /// Scale-invariant SQL row equality for `DISTINCT` / `UNION` deduplication.
 pub(super) fn sql_row_eq(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.sql_set_eq(y))
+    rizzdb_core::SqlSetKey::eq_slice(a, b)
 }
 
 /// Scale-invariant hash consistent with [`sql_row_eq`] for `DISTINCT` / `UNION` hash tables.
 pub(super) fn sql_row_hash(row: &[Value]) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut h = crate::kernels::FxHasher::default();
-    row.len().hash(&mut h);
-    for v in row {
-        v.sql_set_hash(&mut h);
-    }
+    rizzdb_core::SqlSetKey::hash_slice(row, &mut h);
     h.finish()
 }
 
@@ -4900,14 +4897,9 @@ fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
                 .map(|a| subst_expr(a, params))
                 .collect::<Result<Vec<_>>>()?,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(subst_expr(expr, params)?),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSubquery {
             expr,

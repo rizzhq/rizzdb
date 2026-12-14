@@ -303,31 +303,11 @@ where
                 il
             }
         }
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => {
+        SqlExpr::Cast { expr, target } => {
             if let SqlExpr::Literal(v) = expr.as_ref() {
-                let casted = if *v == Value::Null {
-                    Value::Null
-                } else if data_type.admits(v) {
-                    v.clone()
-                } else if let Value::Text(s) = v {
-                    data_type.parse_assignment_value(s.trim())?
-                } else if let Some(res) = v.try_cast_special(*data_type) {
-                    res?
-                } else if let Ok(casted) = v.clone().coerce_to_type(*data_type) {
-                    casted
-                } else {
-                    return Err(invalid(format!("cannot cast {v:?} to {data_type:?}")));
-                };
-                let bounded = if let Some(b) = bound {
-                    b.enforce_cast(casted)?
-                } else {
-                    casted
-                };
-                BoundExpr::Literal(bounded)
+                let mut ctx = rizzdb_core::CastContext::unbounded();
+                let casted = rizzdb_core::CastRegistry::cast(v.clone(), target, &mut ctx)?;
+                BoundExpr::Literal(casted)
             } else {
                 return Err(invalid(
                     "arithmetic, CASE, scalar functions, CAST, and subqueries are not supported in this clause",

@@ -318,6 +318,45 @@ pub(crate) fn raw_parts_uses(src: &Source) -> BTreeSet<usize> {
     out
 }
 
+const RETIRED_CAST_SHIMS: [&str; 3] = [
+    "\"PG_CAST_ARRAY\"",
+    "\"PG_CAST_ARRAY_NUMERIC\"",
+    "\"PG_CAST_NUMERIC\"",
+];
+
+/// Canonical value semantics: outside `crates/rizzdb-core/src` and test code, forbids direct
+/// `sql_set_eq` / `sql_set_hash` calls (use `rizzdb_core::SqlSetKey`), retired `PG_CAST_*`
+/// function-name shims (use `CastTarget` / `CastRegistry`), and ad-hoc `Value::float(... as f64)`
+/// conversions.
+pub(crate) fn canonical_semantics(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut out = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if matches!(t[i].ident(), Some("sql_set_eq" | "sql_set_hash")) {
+                out.insert(t[i].line);
+            }
+            if matches!(&t[i].kind, Kind::Lit(s) if RETIRED_CAST_SHIMS.contains(&s.as_str())) {
+                out.insert(t[i].line);
+            }
+            if t[i].is_ident("Value")
+                && path_sep(t, i + 1)
+                && t.get(i + 3).is_some_and(|x| x.is_ident("float"))
+                && let Some(close) = t.get(i + 4).and_then(|x| x.opens('('))
+                && (i + 5..close)
+                    .any(|k| t[k].is_ident("as") && t.get(k + 1).is_some_and(|x| x.is_ident("f64")))
+            {
+                out.insert(t[i].line);
+            }
+        }
+        Some(())
+    });
+    out
+}
+
 /// Phase 29a (criterion 4a): a line of `cargo tree -e features,no-dev` that names a `testing`
 /// or `verify` feature.
 pub(crate) fn tree_features(src: &Source) -> BTreeSet<usize> {
@@ -1565,6 +1604,53 @@ impl Lint<'_> {
         );
         Ok(())
     }
+    /// Canonical value semantics: outside `crates/rizzdb-core/src`, engine/server production code
+    /// must go through `rizzdb_core::SqlSetKey` and `CastTarget`/`CastRegistry` rather than
+    /// calling `sql_set_eq`/`sql_set_hash`, retired `PG_CAST_*` shims, or ad-hoc
+    /// `Value::float(... as f64)` conversions.
+    fn canonical_semantics(&self) -> Res<()> {
+        let fixture = self.fixture(
+            "canonical-semantics",
+            &["semantics/canonical.rs"],
+            &canonical_semantics,
+        )?;
+        let mut dirs = Vec::new();
+        for name in [
+            "rizzdb-sql",
+            "rizzdb-log",
+            "rizzdb-lsm",
+            "rizzdb-index",
+            "rizzdb-txn",
+            "rizzdb-query",
+            "rizzdb-server",
+        ] {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the canonical-semantics check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty(
+            "canonical-semantics",
+            files(&dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+        self.scan(
+            &paths,
+            "duplicate SQL set equality/hashing, retired PG_CAST_* shim, or ad-hoc Value::float(... as f64) outside rizzdb-core (use rizzdb_core::semantics)",
+            &canonical_semantics,
+        )?;
+        println!(
+            "check-disallowed: canonical semantics ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
 }
 
 /// Runs every rule; the error is the first failing rule's report.
@@ -1577,6 +1663,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.unsafe_code()?;
     lint.loom()?;
     lint.raw_parts()?;
+    lint.canonical_semantics()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1599,7 +1686,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 12] = [
+        let cases: [(&str, &[&str], Rule<'_>); 13] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1611,6 +1698,11 @@ mod tests {
                 &loom_names,
             ),
             ("raw-parts", &["raw_parts/uses.rs"], &raw_parts_uses),
+            (
+                "canonical-semantics",
+                &["semantics/canonical.rs"],
+                &canonical_semantics,
+            ),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),
