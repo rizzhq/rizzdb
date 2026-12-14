@@ -1,7 +1,7 @@
 ---
 id: ISS-xdq4
 title: "Bind derived tables and CTEs instead of rewriting their AST in subquery/mod.rs"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0032
 depends: []
