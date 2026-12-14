@@ -695,15 +695,20 @@ fn infer_plain_operand_dt(
     expr: &SqlExpr,
     schema: &[(String, String, DataType)],
 ) -> Option<DataType> {
-    if !matches!(
-        expr,
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Agg { .. }
-    ) {
-        return None;
+    match expr {
+        SqlExpr::Column(c) => resolve_col_in_schema(c, schema).map(|idx| schema[idx].2),
+        SqlExpr::Literal(v) => DataType::of_literal(v),
+        SqlExpr::Agg { func, arg } => match func {
+            AggFunc::Count | AggFunc::CountDistinct => {
+                Some(rizzdb_sql::agg_output_type(*func, None))
+            }
+            _ => arg
+                .as_deref()
+                .and_then(|a| infer_plain_operand_dt(a, schema))
+                .map(|dt| rizzdb_sql::agg_output_type(*func, Some(dt))),
+        },
+        _ => None,
     }
-    let cols: Vec<(String, DataType)> = schema.iter().map(|(_, n, dt)| (n.clone(), *dt)).collect();
-    let quals: Vec<String> = schema.iter().map(|(q, _, _)| q.clone()).collect();
-    rizzdb_sql::infer_expr_type_in_meta(expr, &cols, &quals)
 }
 
 pub(crate) fn expr_has_non_coercible_mixed_cmp(

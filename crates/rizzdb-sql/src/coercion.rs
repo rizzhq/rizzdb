@@ -492,7 +492,10 @@ pub fn coerce_select_branches_in_meta(
     Some(out)
 }
 
-fn select_has_coercion_candidate(select: &SelectStmt) -> bool {
+/// Returns `true` if `select` contains any branch expression (`CASE`, `COALESCE`, `GREATEST`,
+/// `LEAST`) that may require [`TypeCoercer`] branch unification.
+#[must_use]
+pub fn select_has_coercion_candidate(select: &SelectStmt) -> bool {
     select.items.iter().any(|it| match it {
         SelectItem::Expr { expr, .. } => expr_has_coercion_candidate(expr),
         _ => false,

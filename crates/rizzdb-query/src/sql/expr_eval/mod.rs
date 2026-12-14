@@ -572,6 +572,9 @@ pub(super) fn unify_float_branch_exprs(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Option<SelectStmt> {
+    if !rizzdb_sql::select_has_coercion_candidate(select) {
+        return None;
+    }
     let schema = if select.from.is_some() {
         build_scan_schema(reader, select).unwrap_or_default()
     } else {

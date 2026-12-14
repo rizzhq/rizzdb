@@ -17,7 +17,10 @@ use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use binder::bind_select;
-pub use coercion::{TypeCoercer, bind_and_coerce_select, coerce_select_branches_in_meta};
+pub use coercion::{
+    TypeCoercer, bind_and_coerce_select, coerce_select_branches_in_meta,
+    select_has_coercion_candidate,
+};
 pub use decorrelate::{
     CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg, expr_has_outer_refs,
     try_decorrelate_filter, try_decorrelate_scalar_agg,
