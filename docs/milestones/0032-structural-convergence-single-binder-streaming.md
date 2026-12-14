@@ -1,7 +1,7 @@
 ---
 id: MS-0032
 title: "Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits"
-status: active
+status: in-review
 created: 2026-12-14
 ---
 
