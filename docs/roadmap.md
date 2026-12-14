@@ -13,10 +13,6 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- No active milestone (`MS-0029` closed on 2026-12-14; pick the next milestone from `## Next`
-  below or address open P0 follow-ups `ISS-0wfc` and `ISS-4dv9`).
-
-## Next
 - [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
   open P0s `ISS-0wfc` and `ISS-4dv9` first, then central `QueryLimits` & iterative `Drop`
   (`ISS-w8pv`), streaming `Txn` cursors (`ISS-4gts`) with a deny lint on monolithic read APIs
@@ -24,6 +20,8 @@ scripts/records.py issue next                       # what to work on
   subquery/`UNION` handling (`ISS-g9mk`), bound correlated subqueries (`ISS-4k7w`), and one
   `Operator` pipeline replacing the `expr_eval` fallback interpreter (`ISS-gkw3`); precedes
   `MS-0023`.
+
+## Next
 - [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
   scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
   `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`

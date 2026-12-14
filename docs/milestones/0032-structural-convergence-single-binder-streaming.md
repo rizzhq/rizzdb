@@ -1,7 +1,7 @@
 ---
 id: MS-0032
 title: "Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits"
-status: planned
+status: active
 created: 2026-12-14
 ---
 
@@ -47,7 +47,7 @@ guard the structural rewrites that delete the code they touched.
 
 ## Exit criteria
 
-Draft — to be confirmed with the user before `MS-0032` becomes active.
+Approved by the user at activation.
 
 1. **All issues `done`** (`ISS-0wfc`, `ISS-4dv9`, `ISS-w8pv`, `ISS-4gts`, `ISS-v17h`, `ISS-1mda`,
    `ISS-vjtv`, `ISS-g9mk`, `ISS-4k7w`, `ISS-gkw3`), with accepted ADRs (or amendments of
@@ -58,22 +58,37 @@ Draft — to be confirmed with the user before `MS-0032` becomes active.
    `expr_eval/scan.rs`/`agg.rs` and correlated AST substitution are deleted; no crate outside
    `rizzdb-txn` calls a monolithic multi-row read API outside the `xtask` allowlist — each
    enforced by an `xtask` lint or module visibility, not by review.
-3. **Net code reduction** in `rizzdb-sql` + `rizzdb-query` SQL paths (`cargo xtask count-lines`,
-   baseline recorded at activation).
+3. **Net code reduction** in `rizzdb-sql` + `rizzdb-query` production code (`cargo xtask
+   count-lines`) against the activation baseline below.
 4. **Zero functional regressions** across push `ci.yml`, full `nightly.yml` (live PostgreSQL
    `pg-compat`, ORM/driver suites, SLT corpora, differentials, fuzz-smoke, loom/shuttle).
 5. **Zero performance regressions** (`<= 10%` same-host noise) on `oltp-embedded`, `fts-probe`,
-   `eshop-analytics`, and `rizzdb-sqlbench` against a baseline recorded at activation.
+   `eshop-analytics`, and `rizzdb-sqlbench` against the activation baseline commit.
 6. **Zero-P0 blind 4-domain Red-Team audit** on the closing commit, with SQL/semantics and
    query-resource domains weighted toward the rewritten paths.
 
 ## Protocol
 
-Draft — fixed with the user before activation. Record the same-host release benchmark baseline
-and `cargo xtask count-lines` at activation (with `scripts/bench-smoke.py` if `ISS-steg` has
-landed); each issue closes with `scripts/check-closeout.py --pre-push`, `--differentials` for
-SQL issues, and green push `ci.yml`; at closeout run the blind audit, the benchmark re-run, and a
-green full `nightly.yml`, then move to `in-review` for sign-off.
+- **Activation baseline commit:** `046e439`.
+- **Line-count baseline (`cargo xtask count-lines` production column at `046e439`):**
+  `rizzdb-sql` `9,646`, `rizzdb-query` `44,523` (sum `54,169`); raw `wc -l` of
+  `crates/rizzdb-sql/src` `11,502` and `crates/rizzdb-query/src/sql` `28,511` for reference.
+  Criterion 3 is met when the closing commit's `rizzdb-sql` + `rizzdb-query` production sum is
+  below `54,169`.
+- **Performance:** at closeout, build `046e439` and the closing commit with plain `--release` on
+  the same host and run, alternating the two builds, the `MS-0029` suites with the `MS-0029`
+  arguments: `rizzdb-experiment oltp-embedded --rows 50000 --reads 50000 --scans 5000 --sync-ops
+  1000 --async-ops 10000 --seed 1`, `rizzdb-experiment fts-probe --rows 50000 --reps 15
+  --updates 50`, `rizzdb-experiment eshop-analytics --storage column --lines 200000 --reps 7`,
+  and `rizzdb-sqlbench` (`warmups=3, repeats=15`), via `scripts/bench-smoke.py` if `ISS-steg` has
+  landed. The figure is the median per benchmark; a regression is `> 10%` slower than the
+  baseline build on that host. Issues that touch hot paths (`ISS-4gts`, `ISS-g9mk`, `ISS-4k7w`,
+  `ISS-gkw3`) run the same A/B for their affected suites before closing.
+- **Per-issue gate:** `scripts/check-closeout.py --pre-push`, `--differentials` for SQL and query
+  issues, `scripts/records.py check`, and green push `ci.yml`.
+- **Closeout:** after all issues are `done`, run the fresh blind 4-domain Red-Team audit (fix any
+  confirmed P0 before sign-off), the performance A/B above, `cargo xtask count-lines`, and a green
+  full `nightly.yml` on the closing commit; then `scripts/records.py milestone review MS-0032`.
 
 ## Scope
 
