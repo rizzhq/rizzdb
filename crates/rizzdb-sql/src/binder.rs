@@ -5,9 +5,9 @@ use rizzdb_core::ast::{AggFunc, BoundAgg, BoundExpr, CmpOp, InList, Order, eval_
 use rizzdb_core::types::TypeKind;
 use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, Value};
 
+use crate::CatalogLookup;
 use crate::logical::{LogicalPlan, Schema};
 use crate::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr, TableRef};
-use crate::{CatalogLookup, combine_conjuncts};
 
 /// A resolved column of the query's namespace, with the `ColumnId` it has in the plan.
 #[derive(Clone, Debug)]
@@ -27,24 +27,11 @@ struct BindScope {
 }
 
 impl BindScope {
-    /// The columns of `def` in `tr`'s namespace item; `positional` numbers them by position
-    /// (a join's input) instead of by `ColumnId`.
-    fn table_cols(def: &TableDef, positional: bool) -> (Vec<(String, DataType)>, Vec<ColumnId>) {
-        def.live_columns()
-            .enumerate()
-            .map(|(pos, (id, col))| {
-                let id = if positional {
-                    ColumnId::new(u16::try_from(pos).expect("columns fit in u16"))
-                } else {
-                    id
-                };
-                ((col.name.clone(), col.data_type), id)
-            })
-            .unzip()
-    }
-
-    fn from_table(tr: &TableRef, def: &TableDef, positional: bool) -> Result<Self> {
-        let (cols, ids) = Self::table_cols(def, positional);
+    fn from_table(tr: &TableRef, def: &TableDef) -> Result<Self> {
+        let (cols, ids): (Vec<(String, DataType)>, Vec<ColumnId>) = def
+            .live_columns()
+            .map(|(id, col)| ((col.name.clone(), col.data_type), id))
+            .unzip();
         let mut ns = crate::BindScope::new(crate::ScopeId(0));
         ns.push_item(Some(tr.qualifier()), &cols)?;
         Ok(Self { ns, ids })
@@ -341,88 +328,21 @@ pub fn bind_select(reader: &impl CatalogLookup, stmt: &SelectStmt) -> Result<Log
         .from
         .as_ref()
         .ok_or_else(|| invalid("FROM clause is required for logical planning"))?;
-    let has_joins = !stmt.joins.is_empty();
+    if !stmt.joins.is_empty() {
+        return Err(invalid(
+            "joins plan on the bound join tree, not the logical plan",
+        ));
+    }
     let base_id = reader.table_id(&from.name)?;
     let base_def = reader.table_def(base_id)?;
-    let mut scope = BindScope::from_table(from, &base_def, has_joins)?;
+    let scope = BindScope::from_table(from, &base_def)?;
     let mut plan = LogicalPlan::TableScan {
         table: base_id,
-        def: base_def,
+        def: Box::new(base_def),
         projection: None,
         filters: Vec::new(),
         force: None,
     };
-
-    for jc in &stmt.joins {
-        let right_id = reader.table_id(&jc.table.name)?;
-        let right_def = reader.table_def(right_id)?;
-        let left_len = plan.schema().len();
-        let (right_cols, right_ids) = BindScope::table_cols(&right_def, true);
-        let right_plan = LogicalPlan::TableScan {
-            table: right_id,
-            def: right_def,
-            projection: None,
-            filters: Vec::new(),
-            force: None,
-        };
-
-        let mut on_pairs = Vec::new();
-        let mut extra_filters = Vec::new();
-        // Combined scope for binding the ON clause: left at 0..L, right at L..L+R.
-        let mut combined_scope = scope.clone();
-        let joined =
-            combined_scope
-                .ns
-                .push_join(Some(jc.table.qualifier()), &right_cols, jc.natural)?;
-        for id in right_ids {
-            combined_scope
-                .ids
-                .push(col_id_from_usize(left_len + id.index())?);
-        }
-        for &(l, r) in &joined.natural_pairs {
-            on_pairs.push((scope.ids[l].index(), r - joined.slots.start));
-        }
-
-        if let Some(on_expr) = &jc.on {
-            let bound_on = bind_sql_expr(on_expr, &combined_scope)?;
-            if !is_boolean(&bound_on) {
-                return Err(invalid("JOIN ON condition is not boolean"));
-            }
-            let mut conjuncts = Vec::new();
-            bound_on.push_conjuncts(&mut conjuncts);
-            for c in conjuncts {
-                if let BoundExpr::Cmp(CmpOp::Eq, a, b) = c
-                    && let (BoundExpr::Column(ca, ta), BoundExpr::Column(cb, tb)) =
-                        (a.as_ref(), b.as_ref())
-                    && DataType::comparable(*ta, *tb)
-                {
-                    let ia = ca.index();
-                    let ib = cb.index();
-                    if ia < left_len && ib >= left_len {
-                        on_pairs.push((ia, ib - left_len));
-                        continue;
-                    }
-                    if ib < left_len && ia >= left_len {
-                        on_pairs.push((ib, ia - left_len));
-                        continue;
-                    }
-                }
-                extra_filters.push(c.clone());
-            }
-        }
-
-        plan = LogicalPlan::join(
-            jc.kind,
-            plan,
-            right_plan,
-            on_pairs,
-            combine_conjuncts(extra_filters),
-        )?;
-
-        combined_scope.ns.close_join(jc.kind, &joined);
-        combined_scope.ids.truncate(combined_scope.ns.entries.len());
-        scope = combined_scope;
-    }
 
     if let Some(filter_expr) = &stmt.filter {
         let pred = bind_sql_expr(filter_expr, &scope)?;

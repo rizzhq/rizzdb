@@ -1,11 +1,11 @@
 //! Logical plan IR: a typed relational tree (`TableScan`, `Filter`, `Project`,
-//! `Aggregate`, `Sort`, `Limit`, `Join`, `Empty`) sitting between [`BoundQuery`] and physical
-//! planning.
+//! `Aggregate`, `Sort`, `Limit`, `Empty`) of one table, sitting between [`BoundQuery`] and
+//! physical planning. Joins plan on the bound join tree instead.
 
 use std::fmt;
 
 use rizzdb_core::ast::{AccessPath, BoundAgg, BoundExpr, BoundQuery, Order, Query};
-use rizzdb_core::{ColumnId, DataType, Error, Result, TableDef, TableId};
+use rizzdb_core::{ColumnId, DataType, Result, TableDef, TableId};
 
 use crate::{CatalogLookup, expr_text};
 
@@ -44,7 +44,7 @@ pub enum LogicalPlan {
         /// The table identifier.
         table: TableId,
         /// The table definition captured at the snapshot.
-        def: TableDef,
+        def: Box<TableDef>,
         /// Pruned column list (`None` means all live columns of `def`).
         projection: Option<Vec<ColumnId>>,
         /// Filter conjuncts pushed down to the scan.
@@ -93,24 +93,6 @@ pub enum LogicalPlan {
         /// Input relation.
         input: Box<LogicalPlan>,
     },
-    /// Join two relations on equality key pairs and an optional residual filter.
-    ///
-    /// Column indices in `on` are positional indices into `left.schema()` and `right.schema()`.
-    Join {
-        /// Join kind.
-        kind: JoinKind,
-        /// Left input relation.
-        left: Box<LogicalPlan>,
-        /// Right input relation.
-        right: Box<LogicalPlan>,
-        /// Equality join keys: `(left_pos, right_pos)`.
-        on: Vec<(usize, usize)>,
-        /// Optional post-join filter over the combined schema (`left` columns `0..L`, `right`
-        /// columns `L..L+R`).
-        filter: Option<BoundExpr>,
-        /// Output schema.
-        schema: Schema,
-    },
     /// An empty relation producing zero rows with `schema`.
     Empty {
         /// Output schema.
@@ -142,7 +124,6 @@ impl LogicalPlan {
             }
             Self::Project { schema, .. }
             | Self::Aggregate { schema, .. }
-            | Self::Join { schema, .. }
             | Self::Empty { schema } => schema.clone(),
         }
     }
@@ -156,7 +137,7 @@ impl LogicalPlan {
     ) -> Self {
         let mut node = Self::TableScan {
             table,
-            def,
+            def: Box::new(def),
             projection: None,
             filters: Vec::new(),
             force,
@@ -196,52 +177,6 @@ impl LogicalPlan {
         node
     }
 
-    /// Constructs a type-checked [`LogicalPlan::Join`] node.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidQuery`] if any key position in `on` is out of bounds or pairs
-    /// incompatible types.
-    pub fn join(
-        kind: JoinKind,
-        left: Self,
-        right: Self,
-        on: Vec<(usize, usize)>,
-        filter: Option<BoundExpr>,
-    ) -> Result<Self> {
-        let left_schema = left.schema();
-        let right_schema = right.schema();
-        for &(l, r) in &on {
-            let Some((_, lt)) = left_schema.get(l) else {
-                return Err(Error::InvalidQuery {
-                    message: format!("join left key position {l} out of range"),
-                });
-            };
-            let Some((_, rt)) = right_schema.get(r) else {
-                return Err(Error::InvalidQuery {
-                    message: format!("join right key position {r} out of range"),
-                });
-            };
-            if !DataType::comparable(*lt, *rt) {
-                return Err(Error::InvalidQuery {
-                    message: format!("join keys of incompatible types {lt:?} and {rt:?}"),
-                });
-            }
-        }
-        let mut schema = left_schema;
-        if matches!(kind, JoinKind::Inner | JoinKind::Left) {
-            schema.extend(right_schema);
-        }
-        Ok(Self::Join {
-            kind,
-            left: Box::new(left),
-            right: Box::new(right),
-            on,
-            filter,
-            schema,
-        })
-    }
-
     /// Finds the base table definition if this subtree has a single base `TableScan`.
     pub(crate) fn base_table_def(&self) -> Option<&TableDef> {
         match self {
@@ -251,7 +186,7 @@ impl LogicalPlan {
             | Self::Aggregate { input, .. }
             | Self::Sort { input, .. }
             | Self::Limit { input, .. } => input.base_table_def(),
-            Self::Join { .. } | Self::Empty { .. } => None,
+            Self::Empty { .. } => None,
         }
     }
 
@@ -309,24 +244,6 @@ impl LogicalPlan {
                 };
                 writeln!(f, "{indent}Filter {text}")?;
                 input.fmt_node(f, depth + 1)
-            }
-            Self::Join {
-                kind,
-                left,
-                right,
-                on,
-                filter,
-                ..
-            } => {
-                let keys: Vec<String> = on.iter().map(|(l, r)| format!("({l}, {r})")).collect();
-                match filter {
-                    Some(e) => {
-                        writeln!(f, "{indent}Join {kind} on=[{}] filter={e}", keys.join(", "))?
-                    }
-                    None => writeln!(f, "{indent}Join {kind} on=[{}]", keys.join(", "))?,
-                }
-                left.fmt_node(f, depth + 1)?;
-                right.fmt_node(f, depth + 1)
             }
             Self::TableScan {
                 def,
@@ -432,58 +349,5 @@ mod tests {
             text,
             "Limit 5\n  Sort [sum(amount) desc]\n    Aggregate group=[customer] aggs=[sum(amount), count(*)]\n      Filter (customer = 7)\n        TableScan orders\n"
         );
-    }
-
-    #[test]
-    fn join_validates_keys_and_computes_schema() {
-        let orders = table(
-            0,
-            "orders",
-            &[("id", DataType::Int64), ("cust_id", DataType::Int64)],
-        );
-        let customers = table(
-            1,
-            "customers",
-            &[("id", DataType::Int64), ("name", DataType::Text)],
-        );
-        let left = LogicalPlan::TableScan {
-            table: TableId::new(0),
-            def: orders,
-            projection: None,
-            filters: Vec::new(),
-            force: None,
-        };
-        let right = LogicalPlan::TableScan {
-            table: TableId::new(1),
-            def: customers,
-            projection: None,
-            filters: Vec::new(),
-            force: None,
-        };
-
-        let inner = LogicalPlan::join(
-            JoinKind::Inner,
-            left.clone(),
-            right.clone(),
-            vec![(1, 0)],
-            None,
-        )
-        .unwrap();
-        assert_eq!(inner.schema().len(), 4);
-        assert!(inner.to_string().starts_with("Join Inner on=[(1, 0)]\n"));
-
-        let semi = LogicalPlan::join(
-            JoinKind::Semi,
-            left.clone(),
-            right.clone(),
-            vec![(1, 0)],
-            None,
-        )
-        .unwrap();
-        assert_eq!(semi.schema().len(), 2);
-
-        // Type mismatch (Int64 vs Text) is rejected.
-        let err = LogicalPlan::join(JoinKind::Inner, left, right, vec![(1, 1)], None).unwrap_err();
-        assert!(matches!(err, Error::InvalidQuery { .. }));
     }
 }

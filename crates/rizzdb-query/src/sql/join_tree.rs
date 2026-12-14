@@ -278,11 +278,6 @@ impl Leaf {
             output,
         };
         let plan = crate::plan::plan_bound(reader, self.table, self.def.clone(), query, None)?;
-        super::ANALYZE_PLANS.with(|p| {
-            if let Some(plans) = p.borrow_mut().as_mut() {
-                plans.push(plan.to_string());
-            }
-        });
         Ok(Some(LeafScan { plan, filter, keep }))
     }
 
@@ -628,6 +623,7 @@ impl Build {
         guard: &mut crate::budget::BudgetGuard,
     ) -> Result<Self> {
         let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::JoinBuild);
+        rizzdb_core::profile::count(rizzdb_core::profile::Counter::JoinBuildRows, len as u64);
         let key_cols: Vec<&Column> = keys.iter().map(|&k| &cols[k]).collect();
         let table = KeyTable::new(&key_cols, len)?;
         guard.reserve(table.bytes())?;
@@ -737,6 +733,7 @@ fn probe(
 ) -> Result<()> {
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::JoinProbe);
     let n = batch.len();
+    rizzdb_core::profile::count(rizzdb_core::profile::Counter::JoinProbeRows, n as u64);
     let keys: Vec<&Column> = step
         .probe_keys
         .iter()
@@ -934,6 +931,41 @@ impl JoinTree {
     /// [`JoinTree::plan`] for a statement ordered by `window.0` with `window.1` rows wanted:
     /// a window plan ([`Mode::Window`]) when it qualifies, whose output is in that order.
     pub(super) fn plan_ordered(
+        reader: &impl Reader,
+        bound: &BoundSelect,
+        outputs: &[TypedExpr],
+        window: Option<(&[(TypedExpr, rizzdb_core::ast::Order)], usize)>,
+    ) -> Result<Option<Self>> {
+        let Some(shape) = Shape::new(reader, bound, outputs, window)? else {
+            return Ok(None);
+        };
+        if super::ANALYZE_PLANS.with(|p| p.borrow().is_some()) {
+            let text = shape.explain(reader)?;
+            super::ANALYZE_PLANS.with(|p| {
+                if let Some(plans) = p.borrow_mut().as_mut() {
+                    plans.push(text);
+                }
+            });
+        }
+        Self::build(reader, shape)
+    }
+}
+
+/// A join tree as placed: each conjunct where it runs and each join's keys, before any table
+/// is read.
+struct Shape {
+    leaves: Vec<Leaf>,
+    steps: Vec<Step>,
+    keys: Vec<Vec<(usize, usize)>>,
+    /// `table.column = table.column` of each join's keys.
+    key_text: Vec<Vec<String>>,
+    outputs: Vec<CompiledExpr>,
+    /// The window plan's first-table order and wanted rows, when it qualifies.
+    window: Option<(Vec<(usize, rizzdb_core::ast::Order)>, usize)>,
+}
+
+impl Shape {
+    fn new(
         reader: &impl Reader,
         bound: &BoundSelect,
         outputs: &[TypedExpr],
@@ -1181,21 +1213,108 @@ impl JoinTree {
                 after: afters[j].take(),
             })
             .collect();
-        let guard = crate::budget::BudgetGuard::new();
-        // A window plan: every join reads at most one row a probe row by key.
-        if let (Some(order), Some((_, want))) = (window_order, window)
-            && leaves[0].all_lowered()
-            && steps.iter().enumerate().all(|(j, st)| {
-                let leaf = &leaves[j + 1];
-                match st.build_keys.as_slice() {
-                    [r] => match st.kind {
-                        JoinKind::Inner | JoinKind::Left => leaf.def.primary_key == [leaf.cols[*r]],
-                        JoinKind::Semi | JoinKind::Anti => leaf.keyed(reader, *r),
-                    },
-                    _ => false,
-                }
+        let name = |l: usize, ls: usize| {
+            let leaf: &Leaf = &leaves[l];
+            format!(
+                "{}.{}",
+                leaf.def.name,
+                leaf.def.columns[leaf.cols[ls].index()].name
+            )
+        };
+        let key_text = (0..joins.len())
+            .map(|j| {
+                keys[j]
+                    .iter()
+                    .map(|&(l, r)| {
+                        let (ll, ls) = owner[l];
+                        format!("{} = {}", name(ll, ls), name(j + 1, r))
+                    })
+                    .collect()
             })
-        {
+            .collect();
+        // A window plan: every join reads at most one row a probe row by key.
+        let window = match (window_order, window) {
+            (Some(order), Some((_, want)))
+                if leaves[0].all_lowered()
+                    && steps.iter().enumerate().all(|(j, st)| {
+                        let leaf = &leaves[j + 1];
+                        match st.build_keys.as_slice() {
+                            [r] => match st.kind {
+                                JoinKind::Inner | JoinKind::Left => {
+                                    leaf.def.primary_key == [leaf.cols[*r]]
+                                }
+                                JoinKind::Semi | JoinKind::Anti => leaf.keyed(reader, *r),
+                            },
+                            _ => false,
+                        }
+                    }) =>
+            {
+                Some((order, want))
+            }
+            _ => None,
+        };
+        Ok(Some(Self {
+            leaves,
+            steps,
+            keys,
+            key_text,
+            outputs,
+            window,
+        }))
+    }
+
+    /// The plan text: the joins, left-deep, over each table's scan.
+    fn explain(&self, reader: &impl Reader) -> Result<String> {
+        fn indent(out: &mut String, depth: usize, text: &str) {
+            for line in text.lines() {
+                out.push_str(&"  ".repeat(depth));
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        let leaf_text = |l: usize| -> Result<String> {
+            let leaf = &self.leaves[l];
+            let scan = match &self.window {
+                Some((order, want)) if l == 0 => leaf.scan(reader, None, order, Some(*want))?,
+                _ => leaf.scan(reader, None, &[], None)?,
+            };
+            Ok(scan.map_or_else(|| format!("Scan {}", leaf.def.name), |s| s.plan.to_string()))
+        };
+        let mut out = String::new();
+        let n = self.steps.len();
+        for (depth, j) in (0..n).rev().enumerate() {
+            let st = &self.steps[j];
+            let mut line = format!("Join {} on=[{}]", st.kind, self.key_text[j].join(", "));
+            if st.residual.is_some() {
+                line.push_str(" +residual");
+            }
+            if st.after.is_some() {
+                line.push_str(" +filter");
+            }
+            if self.window.is_some() {
+                line.push_str(" by=key");
+            }
+            indent(&mut out, depth, &line);
+            indent(&mut out, depth + 1, &leaf_text(j + 1)?);
+        }
+        indent(&mut out, n, &leaf_text(0)?);
+        Ok(out.trim_end().to_owned())
+    }
+}
+
+impl JoinTree {
+    /// Reads `shape`'s hashed sides (or none, for a window plan).
+    fn build(reader: &impl Reader, shape: Shape) -> Result<Option<Self>> {
+        let Shape {
+            leaves,
+            steps,
+            keys,
+            outputs,
+            window,
+            ..
+        } = shape;
+        let guard = crate::budget::BudgetGuard::new();
+        if let Some((order, want)) = window {
             return Ok(Some(Self {
                 leaves,
                 steps,
@@ -1501,7 +1620,7 @@ impl JoinTree {
 impl JoinTree {
     /// Plans `select`'s joined rows producing its items, named as its items are. `None` when
     /// it does not plan as a join tree.
-    pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Option<Self>> {
+    pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
         let bound = rizzdb_sql::bind_and_coerce_select(
             &super::ReaderCatalog(reader),
             select,
@@ -1510,7 +1629,8 @@ impl JoinTree {
         )?;
         let outputs: Vec<TypedExpr> = bound.projections.iter().map(|p| p.expr.clone()).collect();
         Ok(Self::plan(reader, &bound, &outputs)?
-            .map(|t| t.named(bound.projections.iter().map(|p| p.name.clone()).collect())))
+            .ok_or_else(unsupported)?
+            .named(bound.projections.iter().map(|p| p.name.clone()).collect()))
     }
 
     pub(super) fn named(mut self, names: Vec<String>) -> Self {
@@ -1529,48 +1649,117 @@ impl JoinTree {
 
 /// Runs a `SELECT` over joined tables on a join tree. `None` when it does not bind or does not
 /// plan as one.
-pub(super) fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultSet>> {
-    let Ok(bound) = rizzdb_sql::bind_and_coerce_select(
+/// A statement's bound select, when it is a plain join of tables (the binder's error when it
+/// does not bind).
+fn bind_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<BoundSelect>> {
+    let bound = rizzdb_sql::bind_and_coerce_select(
         &super::ReaderCatalog(reader),
         select,
         BindMode::Strict,
         &mut [],
-    ) else {
+    )?;
+    Ok(
+        (!bound.joins.is_empty() && bound.unions.is_empty() && bound.ctes.is_empty())
+            .then_some(bound),
+    )
+}
+
+/// What a non-aggregate join statement computes: its projections, then the `ORDER BY`
+/// expressions that are not projections.
+struct Outputs {
+    exprs: Vec<TypedExpr>,
+    /// The number of projections.
+    n: usize,
+    /// The output of each `ORDER BY` key.
+    order_at: Vec<usize>,
+    order_keys: Vec<(TypedExpr, rizzdb_core::ast::Order)>,
+    /// The rows an `ORDER BY ... LIMIT` wants (offset included).
+    want: Option<usize>,
+}
+
+impl Outputs {
+    fn new(select: &SelectStmt, bound: &BoundSelect) -> Self {
+        let mut exprs: Vec<TypedExpr> = bound.projections.iter().map(|p| p.expr.clone()).collect();
+        let n = exprs.len();
+        let mut order_at = Vec::with_capacity(bound.order_by.len());
+        for o in &bound.order_by {
+            order_at.push(match &o.target {
+                BoundOrderTarget::OutputSlot(s) => s.0,
+                BoundOrderTarget::Expr(e) => {
+                    exprs.push(e.clone());
+                    exprs.len() - 1
+                }
+            });
+        }
+        let order_keys = bound
+            .order_by
+            .iter()
+            .zip(&order_at)
+            .map(|(o, &at)| (exprs[at].clone(), o.order))
+            .collect::<Vec<_>>();
+        // `ORDER BY ... LIMIT` may read the first table in order a window at a time.
+        let want = match select.limit {
+            Some(limit) if !order_keys.is_empty() && !select.distinct => {
+                Some(select.offset.unwrap_or(0).saturating_add(limit))
+            }
+            _ => None,
+        };
+        Self {
+            exprs,
+            n,
+            order_at,
+            order_keys,
+            want,
+        }
+    }
+
+    fn window(&self) -> Option<(&[(TypedExpr, rizzdb_core::ast::Order)], usize)> {
+        self.want.map(|w| (self.order_keys.as_slice(), w))
+    }
+}
+
+/// The plan text of a join statement (`None`: it is not one).
+pub(super) fn explain_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<String>> {
+    let Some(bound) = bind_join(reader, select)? else {
         return Ok(None);
     };
-    if bound.joins.is_empty() || !bound.unions.is_empty() || !bound.ctes.is_empty() {
-        return Ok(None);
+    let shape = if rizzdb_sql::grouping::select_is_aggregate(select) {
+        let plan = rizzdb_sql::grouping::AggregatePlan::from_bound(&bound)?;
+        let (inputs, _) = super::vec_agg::join_aggregate_inputs(&plan);
+        Shape::new(reader, &bound, &inputs, None)?
+    } else {
+        let o = Outputs::new(select, &bound);
+        Shape::new(reader, &bound, &o.exprs, o.window())?
+    };
+    shape.map(|s| s.explain(reader)).transpose()
+}
+
+/// The error of a join statement that does not plan as a join tree.
+fn unsupported() -> Error {
+    Error::InvalidQuery {
+        message: "unsupported join: a joined input is not a table, or an expression reads \
+                  something other than the joined row"
+            .to_owned(),
     }
+}
+
+/// Runs a `SELECT` whose `FROM` clause joins tables.
+pub(super) fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
+    exec_join(reader, select)?.ok_or_else(unsupported)
+}
+
+fn exec_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultSet>> {
+    let Some(bound) = bind_join(reader, select)? else {
+        return Ok(None);
+    };
     if rizzdb_sql::grouping::select_is_aggregate(select) {
         return super::vec_agg::exec_join_aggregate(reader, select, &bound);
     }
-    let mut outputs: Vec<TypedExpr> = bound.projections.iter().map(|p| p.expr.clone()).collect();
-    let n = outputs.len();
-    let mut order_at = Vec::with_capacity(bound.order_by.len());
-    for o in &bound.order_by {
-        order_at.push(match &o.target {
-            BoundOrderTarget::OutputSlot(s) => s.0,
-            BoundOrderTarget::Expr(e) => {
-                outputs.push(e.clone());
-                outputs.len() - 1
-            }
-        });
-    }
+    let o = Outputs::new(select, &bound);
+    let (outputs, n, order_at) = (&o.exprs, o.n, &o.order_at);
     let offset = select.offset.unwrap_or(0);
-    // `ORDER BY ... LIMIT` may read the first table in order a window at a time.
-    let order_keys: Vec<(TypedExpr, rizzdb_core::ast::Order)> = bound
-        .order_by
-        .iter()
-        .zip(&order_at)
-        .map(|(o, &at)| (outputs[at].clone(), o.order))
-        .collect();
-    let window = match select.limit {
-        Some(limit) if !order_keys.is_empty() && !select.distinct => {
-            Some((order_keys.as_slice(), offset.saturating_add(limit)))
-        }
-        _ => None,
-    };
-    let Some(tree) = JoinTree::plan_ordered(reader, &bound, &outputs, window)? else {
+    let window = o.window();
+    let Some(tree) = JoinTree::plan_ordered(reader, &bound, outputs, window)? else {
         return Ok(None);
     };
     let types = tree.output_types();

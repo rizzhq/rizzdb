@@ -243,20 +243,14 @@ fn run_fold(
     finish(select, fold.plan, agg_rows).map(Some)
 }
 
-/// Runs a grouped `SELECT` over joined tables: the join tree produces the grouping keys and
-/// aggregate arguments, and the fold reads them as columns. `None` when it does not plan as a
-/// join tree.
-pub(super) fn exec_join_aggregate(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    bound: &BoundSelect,
-) -> Result<Option<ResultSet>> {
-    let plan = AggregatePlan::from_bound(bound)?;
-    if !output_reads_agg_row(&plan) {
-        return Ok(None);
-    }
+/// The inputs a join aggregate reads (the group keys, then each aggregate's arguments) and
+/// each aggregate's argument and delimiter among them.
+#[allow(clippy::type_complexity)]
+pub(super) fn join_aggregate_inputs(
+    plan: &AggregatePlan,
+) -> (Vec<TypedExpr>, Vec<(Option<usize>, Option<usize>)>) {
     let mut inputs: Vec<TypedExpr> = plan.groups.clone();
-    let mut at: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(plan.aggs.len());
+    let mut at = Vec::with_capacity(plan.aggs.len());
     for a in &plan.aggs {
         match a {
             PlanAgg::Std(_, None) => at.push((None, None)),
@@ -271,6 +265,22 @@ pub(super) fn exec_join_aggregate(
             }
         }
     }
+    (inputs, at)
+}
+
+/// Runs a grouped `SELECT` over joined tables: the join tree produces the grouping keys and
+/// aggregate arguments, and the fold reads them as columns. `None` when it does not plan as a
+/// join tree.
+pub(super) fn exec_join_aggregate(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    bound: &BoundSelect,
+) -> Result<Option<ResultSet>> {
+    let plan = AggregatePlan::from_bound(bound)?;
+    if !output_reads_agg_row(&plan) {
+        return Ok(None);
+    }
+    let (inputs, at) = join_aggregate_inputs(&plan);
     let Some(tree) = super::join_tree::JoinTree::plan(reader, bound, &inputs)? else {
         return Ok(None);
     };

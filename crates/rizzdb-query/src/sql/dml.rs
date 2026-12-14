@@ -1592,9 +1592,7 @@ fn plan_dml_target(
         if matches!(opt, LogicalPlan::Empty { .. }) {
             return Ok(DmlTarget::Empty);
         }
-        if !contains_join(&opt)
-            && let Ok(mut physical) = plan_logical(txn, &opt)
-        {
+        if let Ok(mut physical) = plan_logical(txn, &opt) {
             if allow_row_scan && def.storage != rizzdb_core::TableStorage::Column {
                 match &physical.scan {
                     crate::plan::Scan::TableColumns { pushdown, .. } => {

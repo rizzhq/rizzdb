@@ -367,8 +367,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Unsupported`] for [`LogicalPlan::Join`] (until hash join execution lands)
-/// or a standalone [`LogicalPlan::Empty`] with no base table.
+/// Returns [`Error::Unsupported`] for a standalone [`LogicalPlan::Empty`] with no base table.
 pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan> {
     let optimized = optimize(logical.clone());
     crate::budget::check_cancel()?;
@@ -453,12 +452,7 @@ pub fn plan_logical(reader: &impl Reader, logical: &LogicalPlan) -> Result<Plan>
                     limit,
                     output,
                 };
-                return plan_bound(reader, *table, def.clone(), bound, *force);
-            }
-            LogicalPlan::Join { .. } => {
-                return Err(Error::Unsupported {
-                    message: "join execution is not implemented yet".to_owned(),
-                });
+                return plan_bound(reader, *table, (**def).clone(), bound, *force);
             }
             LogicalPlan::Empty { .. } => {
                 return Err(Error::Unsupported {
@@ -513,7 +507,7 @@ fn is_empty_logical(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => is_empty_logical(input),
-        LogicalPlan::TableScan { .. } | LogicalPlan::Join { .. } => false,
+        LogicalPlan::TableScan { .. } => false,
     }
 }
 
@@ -528,7 +522,7 @@ fn collect_logical_filters(plan: &LogicalPlan, out: &mut Vec<BoundExpr>) {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => collect_logical_filters(input, out),
-        LogicalPlan::Join { .. } | LogicalPlan::Empty { .. } => {}
+        LogicalPlan::Empty { .. } => {}
     }
 }
 

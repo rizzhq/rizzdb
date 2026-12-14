@@ -3,9 +3,8 @@
 use super::super::parser::{ColRef, OrderTarget, SelectItem, SelectStmt, SqlExpr};
 use super::scan::{
     apply_post_ops_with_keys, build_pruned_base, build_scan_schema, collect_expr_cols,
-    combine_sql_and, eval_row_order_keys, resolve_col_in_meta, rows_to_result_set,
-    select_item_name, split_complex_inner_join_on, split_pushable_filter_with_schema,
-    validate_distinct_order_by,
+    eval_row_order_keys, resolve_col_in_meta, rows_to_result_set, select_item_name,
+    split_pushable_filter_with_schema, validate_distinct_order_by,
 };
 use super::*;
 use crate::reader::Reader;
@@ -311,10 +310,6 @@ pub(crate) fn exec_agg_with_exprs(
         .filter
         .as_ref()
         .is_none_or(|f| !expr_needs_row_eval(f))
-        && select
-            .joins
-            .iter()
-            .all(|j| j.on.as_ref().is_none_or(|on| !expr_needs_row_eval(on)))
         && !select_has_non_coercible_mixed_cmp(reader, select);
     if plain_input
         && let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, select, exec_plain)?
@@ -432,9 +427,7 @@ fn exec_agg_from_rows(
     {
         let (pushable_filter, where_post) =
             split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-        let (base_joins, join_post) =
-            split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
-        let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
+        let post_filter = where_post;
 
         let mut extra_cols: Vec<ColRef> = Vec::new();
         for expr in &select.group_by {
@@ -458,7 +451,7 @@ fn exec_agg_from_rows(
             distinct: false,
             items: base_items,
             from: select.from.clone(),
-            joins: base_joins,
+            joins: Vec::new(),
             filter: pushable_filter,
             group_by: Vec::new(),
             having: None,

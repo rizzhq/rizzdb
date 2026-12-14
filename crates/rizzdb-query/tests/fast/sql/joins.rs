@@ -1029,3 +1029,143 @@ fn join_filter_pushdown_after_drop_column() {
         );
     }
 }
+
+/// Independent nested-loop join oracle over `l` and `r` rows (no hashing, no side swap).
+fn oracle_join(
+    kind: &str,
+    left: &[Vec<Value>],
+    right: &[Vec<Value>],
+    keys: &[usize],
+    theta: bool,
+) -> Vec<Vec<Value>> {
+    let mut out = Vec::new();
+    for l in left {
+        let mut matched = false;
+        for r in right {
+            let keys_ok = keys
+                .iter()
+                .all(|&k| l[k] != Value::Null && r[k] != Value::Null && l[k] == r[k]);
+            let theta_ok =
+                !theta || matches!((&l[3], &r[3]), (Value::Int64(a), Value::Int64(b)) if a < b);
+            if !(keys_ok && theta_ok) {
+                continue;
+            }
+            matched = true;
+            match kind {
+                "JOIN" | "LEFT JOIN" => out.push(l.iter().chain(r).cloned().collect()),
+                _ => break,
+            }
+        }
+        match kind {
+            "LEFT JOIN" if !matched => {
+                let mut padded = l.clone();
+                padded.resize(8, Value::Null);
+                out.push(padded);
+            }
+            "LEFT SEMI JOIN" if matched => out.push(l.clone()),
+            "LEFT ANTI JOIN" if !matched => out.push(l.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn randomized_joins_match_nested_loop_oracle() {
+    use rand::{RngExt, SeedableRng};
+    rizzdb_model::seed::for_each_seed(4, |seed| {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let engine = Engine::create(Arc::new(SimVfs::new(seed)), EngineConfig::default()).unwrap();
+        for t in ["l", "r"] {
+            execute_sql(
+                &engine,
+                &format!("CREATE TABLE {t} (id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT)"),
+            )
+            .unwrap();
+            let n = rng.random_range(0..25_i64);
+            for id in 0..n {
+                let null = |rng: &mut rand_chacha::ChaCha8Rng, s: String| {
+                    if rng.random_bool(0.2) {
+                        "NULL".to_owned()
+                    } else {
+                        s
+                    }
+                };
+                let k1 = rng.random_range(0..5).to_string();
+                let k1 = null(&mut rng, k1);
+                let k2 = format!("'{}'", ["a", "b", "c"][rng.random_range(0..3)]);
+                let k2 = null(&mut rng, k2);
+                let v = rng.random_range(-5..=5).to_string();
+                let v = null(&mut rng, v);
+                execute_sql(
+                    &engine,
+                    &format!("INSERT INTO {t} VALUES ({id}, {k1}, {k2}, {v})"),
+                )
+                .unwrap();
+            }
+        }
+        let l_rows = query_rows(&engine, "SELECT id, k1, k2, v FROM l");
+        let r_rows = query_rows(&engine, "SELECT id, k1, k2, v FROM r");
+        for kind in ["JOIN", "LEFT JOIN", "LEFT SEMI JOIN", "LEFT ANTI JOIN"] {
+            for keys in [vec![1], vec![1, 2], vec![]] {
+                for theta in [false, true] {
+                    let mut on: Vec<String> = keys
+                        .iter()
+                        .map(|&k| {
+                            let c = ["id", "k1", "k2", "v"][k];
+                            format!("l.{c} = r.{c}")
+                        })
+                        .collect();
+                    if theta {
+                        on.push("l.v < r.v".to_owned());
+                    }
+                    if on.is_empty() {
+                        on.push("1 = 1".to_owned());
+                    }
+                    let cols = if kind.contains("SEMI") || kind.contains("ANTI") {
+                        "l.id, l.k1, l.k2, l.v"
+                    } else {
+                        "l.id, l.k1, l.k2, l.v, r.id, r.k1, r.k2, r.v"
+                    };
+                    let sql = format!("SELECT {cols} FROM l {kind} r ON {}", on.join(" AND "));
+                    let mut got = query_rows(&engine, &sql);
+                    let mut exp = oracle_join(kind, &l_rows, &r_rows, &keys, theta);
+                    got.sort();
+                    exp.sort();
+                    assert_eq!(got, exp, "RIZZDB_SEED={seed} {sql}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn join_build_side_is_charged_to_the_query_memory_pool() {
+    let engine = Engine::create(Arc::new(SimVfs::new(3302)), EngineConfig::default()).unwrap();
+    // Distinct payloads past the bytes a query runs uncharged.
+    let big = "x".repeat(2048);
+    for t in ["a", "b"] {
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE {t} (id INT PRIMARY KEY, payload TEXT NOT NULL)"),
+        )
+        .unwrap();
+        let values: Vec<String> = (0..500).map(|i| format!("({i}, '{i}{big}')")).collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO {t} VALUES {}", values.join(", ")),
+        )
+        .unwrap();
+    }
+    let sql = "SELECT a.id, b.payload FROM a JOIN b ON a.id = b.id";
+    let pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    let err = pool
+        .run(|| rizzdb_query::execute_sql_query(&engine.begin_read_only(), sql))
+        .unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(pool.used(), 0, "charges are refunded on error");
+    assert_eq!(query_rows(&engine, sql).len(), 500);
+}

@@ -147,10 +147,6 @@ pub(crate) fn select_needs_expr_eval(select: &SelectStmt) -> bool {
         || select.filter.as_ref().is_some_and(expr_needs_row_eval)
         || select.having.as_ref().is_some_and(expr_needs_row_eval)
         || select
-            .joins
-            .iter()
-            .any(|j| j.on.as_ref().is_some_and(expr_needs_row_eval))
-        || select
             .order_by
             .iter()
             .any(|o| matches!(o.target, OrderTarget::Expr(_)))

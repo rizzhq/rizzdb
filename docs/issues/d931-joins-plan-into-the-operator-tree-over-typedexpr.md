@@ -7,6 +7,7 @@ milestone: MS-0032
 depends: [ISS-gkw3]
 split-from: ISS-gkw3
 created: 2026-12-14
+adrs: [ADR-0070]
 ---
 
 # ISS-d931 — Joins plan into the operator tree over TypedExpr instead of execute_logical and the expression join loop
@@ -58,9 +59,6 @@ Steps:
    Measure with `eshop-analytics` and the join benches against the parent. Then delete
    `execute_logical` and the `LogicalPlan::Join` evaluation.
 
-Step 1 is in place (`sql/join_tree.rs`): statements the logical binder rejects run on the bound
-join tree, and the aggregate row loop is gone. The pg_catalog join row loop stays until the
-catalog tables plan as scans.
 
 Step 2 design (the tree runs every join statement):
 - **Conjunct placement.** Each `WHERE` conjunct runs at the first step where all its slots exist:
@@ -87,3 +85,52 @@ Step 2 design (the tree runs every join statement):
   (20) covers: point probe, small build, range, `ORDER BY ... LIMIT`, a star aggregate, an
   expression aggregate, `LEFT ... IS NULL`, `SEMI` with a residual, an inner residual, and a
   filtered row join.
+
+## Outcome
+
+Every join statement runs on the bound join tree (`sql/join_tree.rs`, ADR-0070):
+- Removed:
+  - `execute_logical`'s join evaluation (`join.rs`, `join/stream.rs`, `join/lookup.rs`);
+  - `LogicalPlan::Join` and the logical binder's join building;
+  - the join pushdown in `rewrite.rs`;
+  - the expression interpreter's join handling.
+- `execute_logical` remains for single-table logical plans (HAVING / sort / project over an
+  aggregate) in `logical_exec.rs`.
+- A join that does not plan as a tree fails with the binder's error or "unsupported join"; there
+  is no fallback executor.
+- `EXPLAIN` and `EXPLAIN ANALYZE` print the tree (joins left-deep over each leaf's physical
+  scan). The tree counts `join_build_rows` / `join_probe_rows`.
+- `pg_class` gained `relpartbound` (NULL), which psql's `\d` reads and which the old
+  interpreter never resolved.
+- `tests/fast/hash_join.rs` (logical-plan API) is ported to SQL in `sql/joins.rs`:
+  - the randomized nested-loop oracle over all four join kinds, keys and a residual;
+  - the build side charged to the query pool.
+
+  The three-way e-shop aggregate was already covered there.
+
+Edge statements match the previous build (derived tables, CTEs, correlated subqueries with
+joins, `EXISTS`, functions in `ON`, `UNION`, `OR` in `ON`, comma / `CROSS JOIN`, `IN
+(subquery)`, `DISTINCT ... ORDER BY ... LIMIT`, `LEFT` / `SEMI`). A three-way self join that
+exceeded the 64 MiB budget on the old path now runs.
+
+Measurements (same host, alternating; parent `83e4f10`):
+
+| Benchmark | Change |
+|---|---|
+| `eshop-analytics`, 1M lines (Q1–Q3 warm medians) | in noise, slightly faster (Q2 4.70 → 4.47 ms) |
+| `j_pk_point` | −17% |
+| `j_small_build` | −52% |
+| `j_agg_star` | −73% |
+| `j_agg_2` | −69% |
+| `j_left_null` | −61% |
+| `j_semi` | −22% |
+| `j_residual` | −13% |
+| `j_range_rows`, `j_rows_all` | in noise |
+| `j_limit_order` | 35 → 40 µs median; +4.5% instructions per query (callgrind) |
+
+`j_limit_order`'s extra work is the generic key read (planner `IN` list → batch get → hash build)
+in place of the old dedicated primary-key lookup. It is part of the short-query debt the
+milestone closeout measures against `046e439`.
+
+Lines: −4,174 / +489 in this step.
+

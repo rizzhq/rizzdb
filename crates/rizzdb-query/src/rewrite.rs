@@ -5,7 +5,7 @@
 //! 2. Top-level filter contradiction elimination (preserving un-grouped aggregates over 0 rows,
 //!    and keeping forced-path scans intact for tests).
 //! 3. Filter merging (`Filter(p1, Filter(p2, x))` → `Filter(p1 AND p2, x)`).
-//! 4. Predicate pushdown (into `TableScan.filters` and across `Join` nodes).
+//! 4. Predicate pushdown (into `TableScan.filters`).
 //! 5. Projection pruning (top-down required columns on `TableScan.projection`).
 //! 6. Limit folding (`Limit(a, Limit(b, x))` → `Limit(a.min(b), x)`, `Limit(0, x)` → `Empty`).
 
@@ -15,7 +15,7 @@ use std::ops::Bound;
 use rizzdb_core::{ColumnId, DataType, Value};
 
 use crate::ast::InList;
-use crate::logical::{JoinKind, LogicalPlan};
+use crate::logical::LogicalPlan;
 use crate::{BoundExpr, CmpOp};
 pub(crate) use rizzdb_sql::combine_conjuncts;
 
@@ -200,7 +200,6 @@ fn has_forced_scan(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => has_forced_scan(input),
-        LogicalPlan::Join { left, right, .. } => has_forced_scan(left) || has_forced_scan(right),
         LogicalPlan::Empty { .. } => false,
     }
 }
@@ -467,41 +466,11 @@ fn simplify_and_fold(plan: LogicalPlan) -> LogicalPlan {
                 },
             }
         }
-        LogicalPlan::Join {
-            kind,
-            left,
-            right,
-            on,
-            filter,
-            schema,
-        } => {
-            let left = simplify_and_fold(*left);
-            let right = simplify_and_fold(*right);
-            let filter = filter
-                .map(simplify_expr)
-                .filter(|f| !matches!(f, BoundExpr::Literal(Value::Bool(true))));
-            if matches!(left, LogicalPlan::Empty { .. }) {
-                return LogicalPlan::Empty { schema };
-            }
-            if matches!(right, LogicalPlan::Empty { .. })
-                && matches!(kind, JoinKind::Inner | JoinKind::Semi)
-            {
-                return LogicalPlan::Empty { schema };
-            }
-            LogicalPlan::Join {
-                kind,
-                left: Box::new(left),
-                right: Box::new(right),
-                on,
-                filter,
-                schema,
-            }
-        }
         empty @ LogicalPlan::Empty { .. } => empty,
     }
 }
 
-/// Pass 2: push `Filter` conjuncts into `TableScan.filters` and across `Join` nodes.
+/// Pass 2: push `Filter` conjuncts into `TableScan.filters`.
 fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
     match plan {
         LogicalPlan::Filter { predicate, input } => {
@@ -523,56 +492,6 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                         projection,
                         filters,
                         force,
-                    }
-                }
-                LogicalPlan::Join {
-                    kind,
-                    left,
-                    right,
-                    on,
-                    filter,
-                    schema,
-                } => {
-                    let left_len = left.schema().len();
-                    let mut left_preds = Vec::new();
-                    let mut right_preds = Vec::new();
-                    let mut remaining = Vec::new();
-
-                    let mut conjuncts = Vec::new();
-                    predicate.push_conjuncts(&mut conjuncts);
-                    for c in conjuncts {
-                        let mut cols = Vec::new();
-                        c.columns(&mut cols);
-                        let all_left =
-                            !cols.is_empty() && cols.iter().all(|id| id.index() < left_len);
-                        let all_right =
-                            !cols.is_empty() && cols.iter().all(|id| id.index() >= left_len);
-                        if all_left {
-                            left_preds.push(c.clone());
-                        } else if all_right && matches!(kind, JoinKind::Inner) {
-                            right_preds.push(shift_columns(c, left_len));
-                        } else {
-                            remaining.push(c.clone());
-                        }
-                    }
-
-                    let left = push_positional_predicates(*left, left_preds);
-                    let right = push_positional_predicates(*right, right_preds);
-
-                    let join = LogicalPlan::Join {
-                        kind,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                        on,
-                        filter,
-                        schema,
-                    };
-                    match combine_conjuncts(remaining) {
-                        Some(p) => LogicalPlan::Filter {
-                            predicate: p,
-                            input: Box::new(join),
-                        },
-                        None => join,
                     }
                 }
                 other => LogicalPlan::Filter {
@@ -609,137 +528,8 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
             count,
             input: Box::new(push_down_predicates(*input)),
         },
-        LogicalPlan::Join {
-            kind,
-            left,
-            right,
-            on,
-            filter,
-            schema,
-        } => {
-            let left_len = left.schema().len();
-            let mut left_preds = Vec::new();
-            let mut right_preds = Vec::new();
-            let mut remaining = Vec::new();
-            if let Some(f) = filter {
-                let mut conjuncts = Vec::new();
-                f.push_conjuncts(&mut conjuncts);
-                for c in conjuncts {
-                    let mut cols = Vec::new();
-                    c.columns(&mut cols);
-                    let all_left = !cols.is_empty() && cols.iter().all(|id| id.index() < left_len);
-                    let all_right =
-                        !cols.is_empty() && cols.iter().all(|id| id.index() >= left_len);
-                    if all_right {
-                        right_preds.push(shift_columns(c, left_len));
-                    } else if all_left && matches!(kind, JoinKind::Inner) {
-                        left_preds.push(c.clone());
-                    } else {
-                        remaining.push(c.clone());
-                    }
-                }
-            }
-            let left = push_positional_predicates(push_down_predicates(*left), left_preds);
-            let right = push_positional_predicates(push_down_predicates(*right), right_preds);
-            LogicalPlan::Join {
-                kind,
-                left: Box::new(left),
-                right: Box::new(right),
-                on,
-                filter: combine_conjuncts(remaining),
-                schema,
-            }
-        }
         other @ (LogicalPlan::TableScan { .. } | LogicalPlan::Empty { .. }) => other,
     }
-}
-
-/// Pushes join-derived predicates (carrying 0-based positions into `plan.schema()`) into a join
-/// child. When the child is a `TableScan`, positional indices are remapped to the table's
-/// physical `ColumnId`s (accounting for `projection` and dropped columns); when the child is
-/// another `Join`, predicates continue down through `push_down_predicates` in positional space.
-fn push_positional_predicates(plan: LogicalPlan, preds: Vec<BoundExpr>) -> LogicalPlan {
-    if preds.is_empty() {
-        return plan;
-    }
-    match plan {
-        LogicalPlan::TableScan {
-            table,
-            def,
-            projection,
-            mut filters,
-            force,
-        } => {
-            let pos_to_col: Vec<ColumnId> = match &projection {
-                Some(cols) => cols.clone(),
-                None => def.live_columns().map(|(id, _)| id).collect(),
-            };
-            for pred in preds {
-                let remapped = remap_columns(&pred, &|c| pos_to_col[c.index()]);
-                let mut conjuncts = Vec::new();
-                remapped.push_conjuncts(&mut conjuncts);
-                filters.extend(conjuncts.into_iter().cloned());
-            }
-            LogicalPlan::TableScan {
-                table,
-                def,
-                projection,
-                filters,
-                force,
-            }
-        }
-        other => match combine_conjuncts(preds) {
-            Some(p) => push_down_predicates(LogicalPlan::Filter {
-                predicate: p,
-                input: Box::new(other),
-            }),
-            None => other,
-        },
-    }
-}
-
-/// Remaps every column reference inside `expr` via `map`.
-fn remap_columns(expr: &BoundExpr, map: &impl Fn(ColumnId) -> ColumnId) -> BoundExpr {
-    match expr {
-        BoundExpr::Column(c, t) => BoundExpr::Column(map(*c), *t),
-        BoundExpr::Literal(v) => BoundExpr::Literal(v.clone()),
-        BoundExpr::Cmp(op, a, b) => BoundExpr::Cmp(
-            *op,
-            Box::new(remap_columns(a, map)),
-            Box::new(remap_columns(b, map)),
-        ),
-        BoundExpr::And(a, b) => BoundExpr::And(
-            Box::new(remap_columns(a, map)),
-            Box::new(remap_columns(b, map)),
-        ),
-        BoundExpr::Or(a, b) => BoundExpr::Or(
-            Box::new(remap_columns(a, map)),
-            Box::new(remap_columns(b, map)),
-        ),
-        BoundExpr::Not(a) => BoundExpr::Not(Box::new(remap_columns(a, map))),
-        BoundExpr::InList(list) => {
-            let column = map(list.column());
-            BoundExpr::InList(std::sync::Arc::new(list.on(column)))
-        }
-        BoundExpr::IsNull(a) => BoundExpr::IsNull(Box::new(remap_columns(a, map))),
-        BoundExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => BoundExpr::Like {
-            expr: Box::new(remap_columns(expr, map)),
-            pattern: Box::new(remap_columns(pattern, map)),
-            negated: *negated,
-        },
-    }
-}
-
-/// Shifts column indices down by `offset` (for predicates pushed to the right side of a join).
-fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
-    remap_columns(expr, &|c| {
-        let shifted = u16::try_from(c.index() - offset).expect("valid right column index");
-        ColumnId::new(shifted)
-    })
 }
 
 /// Pass 3: top-down projection pruning, populating `TableScan.projection` with the minimal
@@ -824,21 +614,6 @@ fn prune_projections(plan: LogicalPlan, required: Option<Vec<ColumnId>>) -> Logi
         LogicalPlan::Limit { count, input } => LogicalPlan::Limit {
             count,
             input: Box::new(prune_projections(*input, required)),
-        },
-        LogicalPlan::Join {
-            kind,
-            left,
-            right,
-            on,
-            filter,
-            schema,
-        } => LogicalPlan::Join {
-            kind,
-            left: Box::new(prune_projections(*left, None)),
-            right: Box::new(prune_projections(*right, None)),
-            on,
-            filter,
-            schema,
         },
         empty @ LogicalPlan::Empty { .. } => empty,
     }
@@ -980,55 +755,6 @@ mod tests {
                 LogicalPlan::Aggregate { ref input, .. } if matches!(**input, LogicalPlan::Empty { .. })
             ),
             "{opt_agg}"
-        );
-    }
-
-    #[test]
-    fn predicate_pushdown_across_inner_join() {
-        let orders = table(
-            "orders",
-            &[("id", DataType::Int64), ("cid", DataType::Int64)],
-        );
-        let custs = table(
-            "custs",
-            &[("id", DataType::Int64), ("tier", DataType::Int64)],
-        );
-        let left = LogicalPlan::TableScan {
-            table: TableId::new(0),
-            def: orders,
-            projection: None,
-            filters: Vec::new(),
-            force: None,
-        };
-        let right = LogicalPlan::TableScan {
-            table: TableId::new(1),
-            def: custs,
-            projection: None,
-            filters: Vec::new(),
-            force: None,
-        };
-        let join = LogicalPlan::join(JoinKind::Inner, left, right, vec![(1, 0)], None).unwrap();
-        // Filter on left col 0 (orders.id = 5) AND right col 3 (custs.tier = 2, shifted to 1).
-        let pred = BoundExpr::And(
-            Box::new(BoundExpr::Cmp(
-                CmpOp::Eq,
-                Box::new(BoundExpr::Column(ColumnId::new(0), DataType::Int64)),
-                Box::new(BoundExpr::Literal(Value::Int64(5))),
-            )),
-            Box::new(BoundExpr::Cmp(
-                CmpOp::Eq,
-                Box::new(BoundExpr::Column(ColumnId::new(3), DataType::Int64)),
-                Box::new(BoundExpr::Literal(Value::Int64(2))),
-            )),
-        );
-        let plan = LogicalPlan::Filter {
-            predicate: pred,
-            input: Box::new(join),
-        };
-        let opt = optimize(plan);
-        assert_eq!(
-            opt.to_string(),
-            "Join Inner on=[(1, 0)]\n  TableScan orders filters=[(id = 5)]\n  TableScan custs filters=[(tier = 2)]\n"
         );
     }
 

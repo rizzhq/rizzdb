@@ -81,8 +81,8 @@ flowchart TB
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
 | `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, inverted FTS index, dynamic JSON path bitmap index, `.idx` persistence, synchronous representation framework. | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
 | `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, per-table authorities, background maintenance & `Executor`, online backup, direct-run bulk load, FTS/JSON-bitmap store lifecycles. | Owns publication, locks, pins, and horizons across storage and index crates. |
-| `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser, `CatalogLookup` seam, metadata describer (statement descriptions read the bound plan), binder, typed `LogicalPlan` IR, the `BindScope` namespace that alone implements the `FROM` clause's scoping rules (ADR-0068), the grouping rules and the `AggregatePlan` every grouped `SELECT` runs from (ADR-0069), and the `Limit` table every frontend bound is checked through (ADR-0066). | Depends solely on `rizzdb-core`. |
-| `crates/rizzdb-query` | Logical rewrites, physical access-path planner, vectorized execution kernels, joins, aggregates, faceted queries, SQL execution runtime, `QueryMemoryPool`, virtual `pg_catalog` / `information_schema`. | Bridges `rizzdb-sql` and `rizzdb-txn`. |
+| `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser, `CatalogLookup` seam, metadata describer (statement descriptions read the bound plan), binder, typed single-table `LogicalPlan` IR, the `BindScope` namespace that alone implements the `FROM` clause's scoping rules (ADR-0068), the grouping rules and the `AggregatePlan` every grouped `SELECT` runs from (ADR-0069), and the `Limit` table every frontend bound is checked through (ADR-0066). | Depends solely on `rizzdb-core`. |
+| `crates/rizzdb-query` | Logical rewrites, physical access-path planner, vectorized execution kernels, the bound join tree every join runs on (ADR-0070), aggregates, faceted queries, SQL execution runtime, `QueryMemoryPool`, virtual `pg_catalog` / `information_schema`. | Bridges `rizzdb-sql` and `rizzdb-txn`. |
 | `crates/rizzdb` | Public embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`, metrics). | Minimal runtime dependencies; zero TLS/HTTP/experimental deps. |
 | `crates/rizzdb-server` | Standalone PostgreSQL v3.0 wire-protocol server (`Simple` & `Extended` query, `COPY FROM STDIN`, `SCRAM-SHA-256`, optional `rustls` TLS feature, connection/timeout/memory caps, `/metrics`). | Production server binary built over `rizzdb`. |
 | `crates/rizzdb-demo-shop`, `crates/rizzdb-bench` | 1M-product demo e-shop (with `web/` Preact frontend) and benchmark/memory harness. | Non-core applications. |
@@ -380,7 +380,9 @@ Query execution flows cleanly from `rizzdb-sql` through `rizzdb-query` over an M
 ```mermaid
 flowchart TD
     sqlText["SQL Text"] --> parse["Lexer & Parser (rizzdb-sql) — bounded by the Limit table (ADR-0066)"]
-    parse --> bind["Binder & Lowering (rizzdb-sql) — CatalogLookup → LogicalPlan"]
+    parse --> bind["Binder & Lowering (rizzdb-sql) — CatalogLookup → bound plan; one table → LogicalPlan"]
+    bind --> joins["Join Tree (rizzdb-query::sql::join_tree) — joins of the bound plan: pushed leaf scans, hashed builds, streamed probes (ADR-0070)"]
+    joins --> plan
     bind --> opt["Logical Optimizer (rizzdb-query::rewrite) — 3VL folding, predicate pushdown, projection pruning, limit folding"]
     opt --> plan["Physical Planner (rizzdb-query::plan) — RowPoint/Range, OrderedIndex, Bitmap, TableColumns + zone maps, FTS/JSON pushdowns"]
     plan --> exec["Vectorized Execution (rizzdb-query) — columnar Batches, joins, aggregates, top-K, CTEs, subqueries, pg_catalog"]
