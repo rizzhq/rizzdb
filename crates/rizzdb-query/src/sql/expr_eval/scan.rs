@@ -90,9 +90,6 @@ pub(crate) fn try_stream_select_with_exprs(
     let Ok(scan_schema) = build_scan_schema(reader, select) else {
         return Ok(None);
     };
-    if has_complex_outer_join(&select.joins, &scan_schema) {
-        return Ok(None);
-    }
     let (pushable_filter, post_filter) =
         split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
     let Ok((base_items, col_qualifiers, kept, schema)) =
@@ -247,77 +244,73 @@ fn exec_scan_with_exprs(
     }
 
     let scan_schema = build_scan_schema(reader, select)?;
-    let (base_rs, col_qualifiers, post_filter, pushed_order_limit) =
-        if has_complex_outer_join(&select.joins, &scan_schema) {
-            let (rs, quals) = exec_joins_with_expr_on(reader, select, exec_plain)?;
-            (rs, quals, select.filter.clone(), false)
-        } else {
-            let (pushable_filter, where_post) =
-                split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
-            let (base_joins, join_post) =
-                split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
-            let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
+    let (base_rs, col_qualifiers, post_filter, pushed_order_limit) = {
+        let (pushable_filter, where_post) =
+            split_pushable_filter_with_schema(select.filter.as_ref(), &scan_schema);
+        let (base_joins, join_post) =
+            split_complex_inner_join_on(select.from.as_ref(), &select.joins, &scan_schema);
+        let post_filter = combine_sql_and(where_post.into_iter().chain(join_post).collect());
 
-            let mut extra_cols = Vec::new();
-            collect_order_by_cols(select, &mut extra_cols);
-            let (base_items, col_qualifiers, kept, schema) =
-                build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, true)?;
+        let mut extra_cols = Vec::new();
+        collect_order_by_cols(select, &mut extra_cols);
+        let (base_items, col_qualifiers, kept, schema) =
+            build_pruned_base(reader, select, post_filter.as_ref(), &extra_cols, true)?;
 
-            let pushed_order =
-                try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
-            let pushed_order_limit = pushed_order.is_some();
+        let pushed_order =
+            try_push_order_limit(select, post_filter.as_ref(), kept.as_deref(), &schema);
+        let pushed_order_limit = pushed_order.is_some();
 
-            let base_stmt = SelectStmt {
-                ctes: Vec::new(),
-                distinct: false,
-                items: base_items,
-                from: select.from.clone(),
-                joins: base_joins,
-                filter: pushable_filter,
-                group_by: Vec::new(),
-                having: None,
-                order_by: pushed_order.unwrap_or_default(),
-                limit: if pushed_order_limit {
-                    select.limit
-                } else {
-                    None
-                },
-                offset: if pushed_order_limit {
-                    select.offset
-                } else {
-                    None
-                },
-                limit_expr: None,
-                offset_expr: None,
-                unions: Vec::new(),
-            };
-            if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(
-                reader,
-                select,
-                &base_stmt,
-                post_filter.as_ref(),
-                &col_qualifiers,
-                pushed_order_limit,
-            )? {
-                return Ok(rs);
-            }
-            // What the vector scan cannot compile fails as the binder rejects it (catalog
-            // relations expose columns the binder does not know).
-            if !super::super::pg_catalog::select_references_catalog(select) {
-                rizzdb_sql::bind_and_coerce_select(
-                    &super::super::ReaderCatalog(reader),
-                    select,
-                    rizzdb_sql::BindMode::Strict,
-                    &mut [],
-                )?;
-            }
-            (
-                exec_plain(&base_stmt)?,
-                col_qualifiers,
-                post_filter,
-                pushed_order_limit,
-            )
+        let base_stmt = SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: base_items,
+            from: select.from.clone(),
+            joins: base_joins,
+            filter: pushable_filter,
+            group_by: Vec::new(),
+            having: None,
+            order_by: pushed_order.unwrap_or_default(),
+            limit: if pushed_order_limit {
+                select.limit
+            } else {
+                None
+            },
+            offset: if pushed_order_limit {
+                select.offset
+            } else {
+                None
+            },
+            limit_expr: None,
+            offset_expr: None,
+            unions: Vec::new(),
         };
+        if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(
+            reader,
+            select,
+            &base_stmt,
+            post_filter.as_ref(),
+            &col_qualifiers,
+            pushed_order_limit,
+        )? {
+            return Ok(rs);
+        }
+        // What the vector scan cannot compile fails as the binder rejects it (catalog
+        // relations expose columns the binder does not know).
+        if !super::super::pg_catalog::select_references_catalog(select) {
+            rizzdb_sql::bind_and_coerce_select(
+                &super::super::ReaderCatalog(reader),
+                select,
+                rizzdb_sql::BindMode::Strict,
+                &mut [],
+            )?;
+        }
+        (
+            exec_plain(&base_stmt)?,
+            col_qualifiers,
+            post_filter,
+            pushed_order_limit,
+        )
+    };
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::FilterProject);
     let base_cols = base_rs.columns().to_vec();
     if crate::budget::metered() {
@@ -855,196 +848,6 @@ pub(crate) fn split_pushable_filter_with_schema(
         }
     }
     (combine_sql_and(plain), combine_sql_and(post))
-}
-
-pub(crate) fn has_complex_outer_join(
-    joins: &[JoinClause],
-    schema: &[(String, String, DataType)],
-) -> bool {
-    joins.iter().any(|jc| {
-        jc.kind != crate::JoinKind::Inner
-            && jc.on.as_ref().is_some_and(|on| {
-                expr_needs_row_eval(on) || expr_has_non_coercible_mixed_cmp(on, schema)
-            })
-    })
-}
-
-pub(crate) fn exec_joins_with_expr_on(
-    _reader: &impl Reader,
-    select: &SelectStmt,
-    exec_plain: &dyn Fn(&SelectStmt) -> Result<ResultSet>,
-) -> Result<(ResultSet, Vec<String>)> {
-    let Some(from) = &select.from else {
-        return Err(invalid("JOIN requires a FROM clause"));
-    };
-    let metered = crate::budget::metered();
-    type ScannedTable = (Vec<(String, DataType)>, Vec<String>, Vec<Vec<Value>>);
-    let scan_table = |table: &super::super::parser::TableRef| -> Result<ScannedTable> {
-        let stmt = SelectStmt {
-            ctes: Vec::new(),
-            distinct: false,
-            items: vec![SelectItem::Wildcard],
-            from: Some(table.clone()),
-            joins: Vec::new(),
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            offset: None,
-            limit_expr: None,
-            offset_expr: None,
-            unions: Vec::new(),
-        };
-        let rs = exec_plain(&stmt)?;
-        if metered {
-            crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
-        }
-        let cols = rs.columns().to_vec();
-        let qual = table.qualifier();
-        let quals = vec![qual; cols.len()];
-        Ok((cols, quals, rs.to_rows()))
-    };
-
-    if select
-        .joins
-        .iter()
-        .any(|j| j.on.as_ref().is_some_and(super::expr_contains_agg))
-    {
-        return Err(invalid("aggregate functions are not allowed in JOIN ON"));
-    }
-
-    let (mut cur_cols, mut cur_quals, mut cur_rows) = scan_table(from)?;
-    let mut join_guard = crate::budget::BudgetGuard::new();
-
-    for jc in &select.joins {
-        let (r_cols, r_quals, r_rows) = scan_table(&jc.table)?;
-        let left_len = cur_cols.len();
-        // The namespace rules give the NATURAL common columns; the right one of each pair is
-        // left out of the joined rows (reachable through neither `*` nor its name here).
-        let joined =
-            rizzdb_sql::BindScope::from_meta(rizzdb_sql::ScopeId(0), &cur_cols, &cur_quals)
-                .push_join(Some(jc.table.qualifier()), &r_cols, jc.natural)?;
-        let natural_pairs: Vec<(usize, usize)> = joined
-            .natural_pairs
-            .iter()
-            .map(|&(l, r)| (l, r - left_len))
-            .collect();
-        let r_keep: Vec<usize> = (0..r_cols.len())
-            .filter(|ri| !natural_pairs.iter().any(|&(_, r)| r == *ri))
-            .collect();
-
-        let mut eval_cols = Vec::with_capacity(left_len + r_cols.len());
-        eval_cols.extend_from_slice(&cur_cols);
-        eval_cols.extend_from_slice(&r_cols);
-        let mut eval_quals = Vec::with_capacity(left_len + r_quals.len());
-        eval_quals.extend_from_slice(&cur_quals);
-        eval_quals.extend_from_slice(&r_quals);
-
-        let on = jc
-            .on
-            .as_ref()
-            .map(|on| {
-                rizzdb_sql::bind_expr_in_meta(on, &eval_cols, &eval_quals)
-                    .map(rizzdb_sql::TypeCoercer::coerce_expr)
-            })
-            .transpose()?;
-        let mut pair: Vec<Value> = Vec::with_capacity(eval_cols.len());
-        let mut next_rows: Vec<Vec<Value>> = Vec::new();
-        let mut pending_bytes = 0usize;
-        let charge_row = |row: &[Value],
-                          pending: &mut usize,
-                          guard: &mut crate::budget::BudgetGuard|
-         -> Result<()> {
-            if metered {
-                *pending += std::mem::size_of::<Vec<Value>>()
-                    + row.iter().map(crate::budget::value_bytes).sum::<usize>();
-                if *pending >= 64 * 1024 {
-                    guard.reserve(*pending)?;
-                    *pending = 0;
-                }
-            }
-            Ok(())
-        };
-
-        for l_row in &cur_rows {
-            crate::budget::check_cancel()?;
-            let mut matched = false;
-            for (ri_idx, r_row) in r_rows.iter().enumerate() {
-                if ri_idx & 0x3ff == 0 {
-                    crate::budget::check_cancel()?;
-                }
-                let mut ok = true;
-                for &(li, ri) in &natural_pairs {
-                    if !matches!(safe_sql_cmp(&l_row[li], &r_row[ri])?, Some(Ordering::Equal)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                if let Some(on) = &on {
-                    pair.clear();
-                    pair.extend_from_slice(l_row);
-                    pair.extend_from_slice(r_row);
-                    if !expect_bool_condition(super::eval_typed_expr(on, &pair, &[])?, "JOIN ON")? {
-                        continue;
-                    }
-                }
-                match jc.kind {
-                    crate::JoinKind::Inner | crate::JoinKind::Left => {
-                        matched = true;
-                        let mut combined = Vec::with_capacity(l_row.len() + r_keep.len());
-                        combined.extend_from_slice(l_row);
-                        for &ri in &r_keep {
-                            combined.push(r_row[ri].clone());
-                        }
-                        charge_row(&combined, &mut pending_bytes, &mut join_guard)?;
-                        next_rows.push(combined);
-                    }
-                    crate::JoinKind::Semi => {
-                        matched = true;
-                        charge_row(l_row, &mut pending_bytes, &mut join_guard)?;
-                        next_rows.push(l_row.clone());
-                        break;
-                    }
-                    crate::JoinKind::Anti => {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                match jc.kind {
-                    crate::JoinKind::Left => {
-                        let mut padded = Vec::with_capacity(l_row.len() + r_keep.len());
-                        padded.extend_from_slice(l_row);
-                        padded.resize(l_row.len() + r_keep.len(), Value::Null);
-                        charge_row(&padded, &mut pending_bytes, &mut join_guard)?;
-                        next_rows.push(padded);
-                    }
-                    crate::JoinKind::Anti => {
-                        charge_row(l_row, &mut pending_bytes, &mut join_guard)?;
-                        next_rows.push(l_row.clone());
-                    }
-                    crate::JoinKind::Inner | crate::JoinKind::Semi => {}
-                }
-            }
-        }
-        if metered && pending_bytes > 0 {
-            join_guard.reserve(pending_bytes)?;
-        }
-        cur_rows = next_rows;
-        if matches!(jc.kind, crate::JoinKind::Inner | crate::JoinKind::Left) {
-            for &ri in &r_keep {
-                cur_cols.push(r_cols[ri].clone());
-                cur_quals.push(r_quals[ri].clone());
-            }
-        }
-    }
-
-    Ok((rows_to_result_set(cur_cols, cur_rows)?, cur_quals))
 }
 
 pub(crate) fn qualify_expr_cols(

@@ -16,6 +16,7 @@ use pk_fast::{
 };
 mod fk;
 pub(crate) mod fts_pushdown;
+mod join_tree;
 pub(crate) mod json_pushdown;
 mod pg_catalog;
 mod regex;
@@ -594,7 +595,7 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     let rs = match plain_res {
         Ok(rs) => rs,
         Err(Error::NumericOverflow) if select_has_sum_agg(select) => {
-            return expr_eval::exec_agg_widening(reader, select, &|s| exec_select_plain(reader, s));
+            return expr_eval::exec_agg_widening(reader, select);
         }
         Err(e) => return Err(e),
     };
@@ -711,6 +712,7 @@ fn exec_select_stream(
 /// Pre-planned base scan for vectorized expression evaluation (`vec_expr`), avoiding duplicate
 /// binding/planning and enabling single-table batch streaming via [`crate::exec::run_each`].
 pub(super) struct PlainPlan {
+    joined: Option<Box<join_tree::JoinTree>>,
     opt: LogicalPlan,
     physical: Option<crate::plan::Plan>,
     distinct: bool,
@@ -721,8 +723,31 @@ pub(super) struct PlainPlan {
 impl PlainPlan {
     pub(super) fn prepare(reader: &impl Reader, select: &SelectStmt) -> Result<Self> {
         use rizzdb_core::profile::{self, Phase};
+        let logical = match binder::bind_select(&ReaderCatalog(reader), select) {
+            Ok(l) => l,
+            Err(e) => {
+                // A join whose `ON` the logical binder cannot express runs on the bound join
+                // tree.
+                if select.joins.is_empty() {
+                    return Err(e);
+                }
+                let Some(tree) = join_tree::JoinTree::prepare(reader, select)? else {
+                    return Err(e);
+                };
+                return Ok(Self {
+                    opt: LogicalPlan::Empty {
+                        schema: tree.schema(),
+                    },
+                    joined: Some(Box::new(tree)),
+                    physical: None,
+                    distinct: select.distinct,
+                    offset: select.offset.unwrap_or(0),
+                    limit: select.limit,
+                });
+            }
+        };
         let (opt, physical) = profile::timed(Phase::Plan, || {
-            let opt = optimize(binder::bind_select(&ReaderCatalog(reader), select)?);
+            let opt = optimize(logical);
             crate::budget::check_cancel()?;
             let physical = if !contains_join(&opt) && !matches!(opt, LogicalPlan::Empty { .. }) {
                 plan_logical(reader, &opt).ok()
@@ -732,6 +757,7 @@ impl PlainPlan {
             Ok::<_, Error>((opt, physical))
         })?;
         Ok(Self {
+            joined: None,
             opt,
             physical,
             distinct: select.distinct,
@@ -829,6 +855,29 @@ impl PlainPlan {
             if self.distinct || self.offset > 0 {
                 rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
             }
+            for rb in rs.into_batches() {
+                if !rb.is_empty() {
+                    sink(rb)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tree) = self.joined {
+            if !self.distinct && self.offset == 0 && self.limit.is_none() {
+                return tree.stream(reader, &mut sink);
+            }
+            let schema = tree.schema();
+            let mut batches = Vec::new();
+            tree.stream(reader, &mut |b| {
+                batches.push(b);
+                Ok(())
+            })?;
+            let rs = apply_distinct_and_offset(
+                ResultSet::new(schema, batches),
+                self.distinct,
+                self.offset,
+                self.limit,
+            )?;
             for rb in rs.into_batches() {
                 if !rb.is_empty() {
                     sink(rb)?;
