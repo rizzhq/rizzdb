@@ -1024,6 +1024,10 @@ pub struct BoundSelect {
     pub limit: Option<usize>,
     /// Optional `OFFSET`.
     pub offset: Option<usize>,
+    /// Bound `LIMIT` expression (`Int64`), when it is not a constant.
+    pub limit_expr: Option<TypedExpr>,
+    /// Bound `OFFSET` expression (`Int64`), when it is not a constant.
+    pub offset_expr: Option<TypedExpr>,
     /// Bound `UNION [ALL]` branches.
     pub unions: Vec<BoundUnionBranch>,
     /// Unified output schema `(name, data_type)` shared by `DESCRIBE`, planning, and execution.
@@ -1381,13 +1385,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 });
             }
 
-            for e in [&select.limit_expr, &select.offset_expr]
-                .into_iter()
-                .flatten()
-            {
-                let mut bound = self.bind_expr_inner(e, params)?;
-                param_as(&mut bound, DataType::Int64, params);
-            }
+            let mut bind_count = |e: &Option<Box<SqlExpr>>| -> Result<Option<TypedExpr>> {
+                e.as_ref()
+                    .map(|e| {
+                        let mut bound = self.bind_expr_inner(e, params)?;
+                        param_as(&mut bound, DataType::Int64, params);
+                        Ok(bound)
+                    })
+                    .transpose()
+            };
+            let limit_expr = bind_count(&select.limit_expr)?;
+            let offset_expr = bind_count(&select.offset_expr)?;
 
             // Bind UNION [ALL] branches outside the left arm's FROM scope (but with same CTEs).
             let mut unions = Vec::with_capacity(select.unions.len());
@@ -1479,6 +1487,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 order_by,
                 limit: select.limit,
                 offset: select.offset,
+                limit_expr,
+                offset_expr,
                 unions,
                 output_schema,
                 outer_refs,

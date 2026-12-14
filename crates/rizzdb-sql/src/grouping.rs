@@ -312,6 +312,31 @@ impl PlanBuilder<'_> {
                     }
                 }
             }
+            TypedExpr::Exists { subquery, .. }
+            | TypedExpr::InSubquery { subquery, .. }
+            | TypedExpr::ScalarSubquery { subquery, .. }
+            | TypedExpr::ArraySubquery { subquery } => {
+                // A subquery reads one row of its group: only grouped columns of it.
+                for b in subquery.outer_refs.iter().filter(|b| b.depth == 1) {
+                    if !self
+                        .groups
+                        .iter()
+                        .any(|g| matches!(g, TypedExpr::Column(gb) if gb.slot == b.slot))
+                    {
+                        let name = self
+                            .scope
+                            .col_ref_for_slot(b.slot)
+                            .map_or_else(|| format!("#{}", b.slot.0), |c: ColRef| c.column);
+                        return Err(invalid(format!(
+                            "subquery uses ungrouped column {name:?} from outer query; it must \
+                             appear in GROUP BY"
+                        )));
+                    }
+                }
+                if let TypedExpr::InSubquery { expr, .. } = e {
+                    self.rewrite_in_place(expr)?;
+                }
+            }
             _ => {
                 let mut res = Ok(());
                 e.for_each_child_mut(|c| {

@@ -6,6 +6,7 @@ priority: P1
 milestone: MS-0032
 depends: [ISS-d931, ISS-k0cf, ISS-h7w8]
 created: 2026-12-14
+adrs: [ADR-0074]
 ---
 
 # ISS-4k7w — Correlated subqueries evaluate bound TypedExpr against outer rows instead of AST substitution

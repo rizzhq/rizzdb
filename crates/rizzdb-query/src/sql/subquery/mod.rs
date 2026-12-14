@@ -80,11 +80,10 @@ pub(crate) fn expr_has_subquery(expr: &SqlExpr) -> bool {
     }
 }
 
-mod correlated;
+mod bound_exec;
 mod decorrelate;
 pub(super) mod virtual_reader;
 
-use correlated::try_exec_correlated;
 use virtual_reader::VirtualReader;
 
 /// Materializes all CTEs, derived tables, and expression subqueries in `select` against `reader`
@@ -169,7 +168,7 @@ fn exec_in_virtual<R: Reader>(
         // 2b. If any expression subquery references columns from the outer FROM/JOIN scope,
         // evaluate it per outer row and execute the outer projection/order/limit over the result.
         if let Some(ref outer_from) = from
-            && let Some(rs) = try_exec_correlated(vreader, select, outer_from, &joins)?
+            && let Some(rs) = bound_exec::exec_correlated(vreader, select, outer_from, &joins)?
         {
             return Ok(rs);
         }
