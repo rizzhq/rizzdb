@@ -6,8 +6,8 @@ use rizzdb_lsm::colscan::ColumnScanInput;
 use rizzdb_lsm::memtable::{DeltaRoot, DeltaWriter};
 use rizzdb_lsm::{KeyLogRoot, KeyLogWriter, Mem, Tree, Version};
 
-use rizzdb_base::locks::LockClass;
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::locks::LockClass;
+use rizzdb_sync::sync::Ordering;
 
 #[cfg(doc)]
 use super::LsmEnv;
@@ -118,7 +118,7 @@ impl Sources<MemRoot, Frozen, Version> {
     /// The column scan's input from a loaded root (an associated function: the loom switch's
     /// `Arc` is not a receiver type): the root itself as the hold, the memtables' row roots in
     /// the order the scan reads them (active, then frozen newest first) and the version.
-    pub(super) fn column_scan_input(root: rizzdb_base::sync::Arc<Self>) -> ColumnScanInput {
+    pub(super) fn column_scan_input(root: rizzdb_sync::sync::Arc<Self>) -> ColumnScanInput {
         ColumnScanInput::new(root, |root| {
             let mems = std::iter::once(root.mem.rows.clone())
                 .chain(root.frozen.iter().map(|f| f.mem.rows.clone()))
@@ -155,7 +155,7 @@ pub(crate) struct MemMerge {
 }
 
 impl LsmAuthority {
-    pub(super) fn load(&self) -> rizzdb_base::sync::Arc<LsmRoot> {
+    pub(super) fn load(&self) -> rizzdb_sync::sync::Arc<LsmRoot> {
         self.publisher.load(&self.locks)
     }
 
@@ -239,7 +239,7 @@ impl LsmAuthority {
     /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
     /// sequenced, unpublished commit at or below a later freeze point.
     pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
-        rizzdb_base::locks::assert_held(rizzdb_base::locks::rank::COMMIT, "freeze_at");
+        rizzdb_sync::locks::assert_held(rizzdb_sync::locks::rank::COMMIT, "freeze_at");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if w.is_empty() {
             return false;
@@ -255,7 +255,7 @@ impl LsmAuthority {
     /// **Tests:** [`LsmAuthority::freeze_at`] the last applied commit.
     #[cfg(all(test, not(loom)))]
     pub(crate) fn freeze(&self) -> bool {
-        let _commit = rizzdb_base::locks::ranked(rizzdb_base::locks::rank::COMMIT);
+        let _commit = rizzdb_sync::locks::ranked(rizzdb_sync::locks::rank::COMMIT);
         self.freeze_at(Timestamp::new(self.applied.load(Ordering::Relaxed)))
     }
 
@@ -278,7 +278,7 @@ impl LsmAuthority {
     /// caller holds the commit section, maintenance priority; O(runs)). A merge of a memtable
     /// frozen meanwhile does not install. Returns whether one did.
     pub(crate) fn install_memtable_merge(&self, merged: MemMerge) -> bool {
-        rizzdb_base::locks::assert_held(rizzdb_base::locks::rank::COMMIT, "install_memtable_merge");
+        rizzdb_sync::locks::assert_held(rizzdb_sync::locks::rank::COMMIT, "install_memtable_merge");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         let mut installed = false;
         if let Some(m) = merged.rows {

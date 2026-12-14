@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rizzdb_base::sync::check_pct;
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Value};
 use rizzdb_log::{DurableConfig, SimVfs, Vfs};
+use rizzdb_sync::sync::check_pct;
 use shuttle::thread;
 
 use crate::{

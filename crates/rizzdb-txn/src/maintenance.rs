@@ -4,8 +4,8 @@
 use rizzdb_core::{IndexId, TableId, Timestamp};
 
 use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, TaskName, locks};
-use rizzdb_base::locks::ranked;
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::locks::ranked;
+use rizzdb_sync::sync::Ordering;
 
 impl EngineInner {
     /// One maintenance round without an executor: advances every index, each under
@@ -78,7 +78,7 @@ impl EngineInner {
 
     /// One step of `rep`; the caller holds its maintenance mutex.
     fn maintain_locked(&self, rep: RepId) -> Step {
-        rizzdb_base::locks::assert_held(locks::rank::MAINTENANCE, "maintain_locked");
+        rizzdb_sync::locks::assert_held(locks::rank::MAINTENANCE, "maintain_locked");
         let RepId::Index(i) = rep;
         let progress = self
             .index_state(i)

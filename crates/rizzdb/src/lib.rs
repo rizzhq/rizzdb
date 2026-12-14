@@ -1,6 +1,6 @@
 //! Public embedding facade for RizzDB.
 //!
-//! Hides internal crates (`rizzdb-lsm`, `rizzdb-base`, `rizzdb-index`) and `EngineInner`
+//! Hides internal crates (`rizzdb-lsm`, `rizzdb-sync`, `rizzdb-index`) and `EngineInner`
 //! behind an ergonomic SQL + session API:
 //!
 //! ```

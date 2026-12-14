@@ -11,7 +11,7 @@ use crate::shared::IndexShared;
 #[cfg(feature = "testing")]
 use crate::sync_rep::INJECTED_PANIC;
 use crate::sync_rep::{SyncReps, SyncStats, SyncWriter};
-use rizzdb_base::locks::LockStats;
+use rizzdb_sync::locks::LockStats;
 
 use super::{IndexWriter, bump};
 

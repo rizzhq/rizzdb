@@ -14,8 +14,8 @@
 
 #![allow(clippy::unwrap_used)]
 
-use rizzdb_base::clock::SystemClock;
-use rizzdb_base::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
+use rizzdb_sync::clock::SystemClock;
+use rizzdb_sync::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
 
 use super::{Shared, Status};
 use crate::executor::{Step, TaskName};

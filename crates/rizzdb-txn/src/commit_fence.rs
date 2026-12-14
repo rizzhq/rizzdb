@@ -5,12 +5,12 @@
 //! handling (`ADR-0003`, `ADR-0051`, `ADR-0060`), and exclusive `bulk_gate` rank discipline
 //! cannot diverge across `Txn::commit`, transactional/autocommit DDL, and `bulk_load`.
 
-use rizzdb_base::locks::{RankGuard, ranked};
-use rizzdb_base::sync::{Ordering, RwLockWriteGuard, write};
 use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp, TxnId};
 use rizzdb_log::checkpoint::{Checkpointer, InstallOutcome};
 use rizzdb_log::manifest::ManifestEdit;
 use rizzdb_log::{CatalogRecord, CommitRecord, Record};
+use rizzdb_sync::locks::{RankGuard, ranked};
+use rizzdb_sync::sync::{Ordering, RwLockWriteGuard, write};
 
 use crate::authority::lock_manifest;
 use crate::{CommitGuard, EngineInner, anatomy, locks};

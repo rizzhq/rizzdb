@@ -1,6 +1,6 @@
 //! Fixture of `cargo xtask check-disallowed` (ADR-0019): raw `std::sync::{Mutex, RwLock}`
 //! constructors (and any `std::sync::RwLock` type) in engine production code must either use
-//! `rizzdb_base::sync` or carry an explicit `// lock: <rank or leaf justification>` marker.
+//! `rizzdb_sync::sync` or carry an explicit `// lock: <rank or leaf justification>` marker.
 //! The rule must report exactly the lines ending with a VIOLATION comment.
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,9 +22,9 @@ pub fn constructors() {
     // lock: rank::LEAF
     let _ok1 = std::sync::Mutex::new(1);
     let _ok2 = Mutex::new(2); // lock: leaf (local scratch)
-    // A `rizzdb_base::sync` constructor is loom-aware and allowed without a marker.
-    let _loom_ok = rizzdb_base::sync::Mutex::new(4);
-    let _loom_rw_ok = rizzdb_base::sync::RwLock::new(5);
+    // A `rizzdb_sync::sync` constructor is loom-aware and allowed without a marker.
+    let _loom_ok = rizzdb_sync::sync::Mutex::new(4);
+    let _loom_rw_ok = rizzdb_sync::sync::RwLock::new(5);
     let _arc = Arc::new(0);
 }
 

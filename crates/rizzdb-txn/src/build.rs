@@ -33,9 +33,9 @@ use crate::clock::MonoTime;
 use crate::executor::Step;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
 use crate::{EngineInner, locks};
-use rizzdb_base::locks::ranked;
-use rizzdb_base::sync::Ordering;
 use rizzdb_index::ordered::OrderedIx;
+use rizzdb_sync::locks::ranked;
+use rizzdb_sync::sync::Ordering;
 
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
 const ENTRY_OVERHEAD: usize = 24;
@@ -1083,7 +1083,7 @@ fn retryable(e: &Error) -> bool {
 /// the flag outside it, so a commit validated in between commits above `F` unchecked.
 #[cfg(all(test, loom))]
 mod loom_flag {
-    use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, check_builder, lock};
+    use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, check_builder, lock};
 
     fn model(flag_in_section: bool) {
         let mut builder = loom::model::Builder::new();

@@ -108,7 +108,7 @@ impl EngineInner {
             .saturating_mul(1u32 << k.saturating_sub(1).min(20));
         let at = self.clock().now().saturating_add(backoff);
         ctl.retry_at
-            .store(at.0, rizzdb_base::sync::Ordering::Release);
+            .store(at.0, rizzdb_sync::sync::Ordering::Release);
         ctl.set_lifecycle(Lifecycle::Registered);
     }
 
@@ -128,7 +128,7 @@ impl EngineInner {
             return;
         }
         ctl.rebuilds
-            .fetch_add(1, rizzdb_base::sync::Ordering::AcqRel);
+            .fetch_add(1, rizzdb_sync::sync::Ordering::AcqRel);
         self.reps
             .sync_stats
             .build_failures
@@ -156,7 +156,7 @@ impl EngineInner {
                 .now()
                 .saturating_add(self.config.rebuild_backoff);
             ctl.retry_at
-                .store(at.0, rizzdb_base::sync::Ordering::Release);
+                .store(at.0, rizzdb_sync::sync::Ordering::Release);
             ctl.set_lifecycle(Lifecycle::Registered);
         }
     }
@@ -222,7 +222,7 @@ impl EngineInner {
         let mut round = sub.len().max(1);
         // Set once commits arrive faster than the catch-up applies them: committers wait at
         // the priority gate until the attempt ends, and the catch-up ends at the deadline.
-        let mut slowdown: Option<(Slowdown<'_>, rizzdb_base::clock::MonoTime)> = None;
+        let mut slowdown: Option<(Slowdown<'_>, rizzdb_sync::clock::MonoTime)> = None;
         loop {
             // 4. Catch up outside the section until at most N records are behind. Bounded by
             // work and time, not by rounds: a round applies what was queued when it started;
@@ -401,7 +401,7 @@ pub(crate) mod testing {
     pub(crate) struct LogBuild {
         pub rep: RepId,
         pub table: TableId,
-        pub shared: rizzdb_base::sync::Arc<LogShared>,
+        pub shared: rizzdb_sync::sync::Arc<LogShared>,
         /// Builds that panic before the next one succeeds (`u32::MAX`: every one).
         pub panics: AtomicU32,
         /// Runs inside every build, after the pin and the subscription exist.

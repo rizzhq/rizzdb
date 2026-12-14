@@ -1,24 +1,24 @@
 Fixture of `cargo xtask check-disallowed` (ADR-0041): direct dependency edges of workspace
 members, as `cargo metadata` prints them (`FROM -> TO (KIND)`). Every workspace-to-workspace
-edge is allow-listed by layer, a crate's dev edge to itself is excepted, and `rizzdb-base` and
+edge is allow-listed by layer, a crate's dev edge to itself is excepted, and `rizzdb-sync` and
 `rizzdb-index` also allow-list their external dependencies. The check expects exactly the lines
 that end with a VIOLATION comment to be reported.
-rizzdb-txn -> rizzdb-base (normal)
+rizzdb-txn -> rizzdb-sync (normal)
 rizzdb-txn -> rizzdb-index (normal)
 rizzdb-txn -> rizzdb-txn (dev)
-rizzdb-index -> rizzdb-base (normal)
+rizzdb-index -> rizzdb-sync (normal)
 rizzdb-index -> rizzdb-index (dev)
-rizzdb-base -> rizzdb-core (normal)
-rizzdb-base -> rizzdb-log (normal)
+rizzdb-sync -> rizzdb-core (normal)
+rizzdb-sync -> rizzdb-log (normal)
 rizzdb-query -> rizzdb-txn (normal)
-rizzdb-query -> rizzdb-base (normal) // VIOLATION: a crate above the engine
+rizzdb-query -> rizzdb-sync (normal) // VIOLATION: a crate above the engine
 rizzdb-bench -> rizzdb-index (dev) // VIOLATION: a dev edge counts
-rizzdb-lsm -> rizzdb-base (build) // VIOLATION: a build edge counts
-rizzdb-base -> rizzdb-index (normal) // VIOLATION: the foundation names the index crate
-rizzdb-base -> rizzdb-base (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
+rizzdb-lsm -> rizzdb-sync (build) // VIOLATION: a build edge counts
+rizzdb-sync -> rizzdb-index (normal) // VIOLATION: the foundation names the index crate
+rizzdb-sync -> rizzdb-sync (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
 rizzdb-model -> rizzdb-index (dev) // VIOLATION: the model
 rizzdb-index -> rizzdb-txn (normal) // VIOLATION: the index crate depends on no engine crate
-rizzdb-base -> loom (normal)
+rizzdb-sync -> loom (normal)
 rizzdb-index -> rizzdb-core (normal)
 rizzdb-index -> rizzdb-log (normal)
 rizzdb-index -> roaring (normal)
@@ -30,8 +30,8 @@ rizzdb-index -> rizzdb-lsm (normal) // VIOLATION: the index crate must not depen
 rizzdb-index -> rizzdb-lsm (dev) // VIOLATION: nor in its tests
 rizzdb-index -> proptest (normal) // VIOLATION: a test crate as a normal dependency
 rizzdb-index -> serde_json (normal) // VIOLATION: a crate not on the list
-rizzdb-base -> roaring (normal) // VIOLATION: the foundation's list is shorter
-rizzdb-base -> proptest (dev) // VIOLATION: the foundation has no dev list
+rizzdb-sync -> roaring (normal) // VIOLATION: the foundation's list is shorter
+rizzdb-sync -> proptest (dev) // VIOLATION: the foundation has no dev list
 rizzdb-core -> rizzdb-seed (dev)
 rizzdb-core -> rizzdb-log (normal) // VIOLATION: core has no normal workspace deps
 rizzdb-lsm -> rizzdb-core (normal)

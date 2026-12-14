@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use rizzdb_core::{IndexDef, Row, SnapshotInterval, Timestamp, Value};
 
 use crate::rep::{HasLower, Lifecycle, RepShared, Root};
-use rizzdb_base::locks::{LockClass, LockStats};
+use rizzdb_sync::locks::{LockClass, LockStats};
 
 use crate::root::IndexRoot;
 

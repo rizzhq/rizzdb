@@ -25,9 +25,9 @@ use rizzdb_log::recovery::OwnedPrev;
 
 use crate::authority::{Applied, Prev};
 use crate::table::Table;
-use rizzdb_base::cell::RootCell;
-use rizzdb_base::locks::LockStats;
-use rizzdb_base::sync::{AtomicU64, Ordering};
+use rizzdb_sync::cell::RootCell;
+use rizzdb_sync::locks::LockStats;
+use rizzdb_sync::sync::{AtomicU64, Ordering};
 
 /// One DDL step.
 #[derive(Clone, Debug)]
@@ -504,10 +504,10 @@ pub(crate) fn publish(
 pub(crate) fn swap_for_ddl(
     locks: &LockStats,
     cell: &RootCell<CatalogSnapshot>,
-    section_catalog: &mut rizzdb_base::sync::Arc<CatalogSnapshot>,
+    section_catalog: &mut rizzdb_sync::sync::Arc<CatalogSnapshot>,
     next: CatalogSnapshot,
-) -> rizzdb_base::sync::Arc<CatalogSnapshot> {
-    let next = rizzdb_base::sync::Arc::new(next);
+) -> rizzdb_sync::sync::Arc<CatalogSnapshot> {
+    let next = rizzdb_sync::sync::Arc::new(next);
     *section_catalog = next.clone();
     cell.swap(locks, next)
 }
@@ -632,9 +632,9 @@ mod tests {
 mod loom_tests {
     use super::*;
     use crate::reference::RefAuthority;
-    use rizzdb_base::locks::LockClass;
     use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TxnId, Value};
     use rizzdb_log::{MutationOp, Record};
+    use rizzdb_sync::locks::LockClass;
 
     fn one_column(t: u32) -> TableDef {
         TableDef {
@@ -717,10 +717,10 @@ mod loom_tests {
     }
 
     /// The engine's catalog cell holding `snapshot`.
-    fn cell(snapshot: CatalogSnapshot) -> rizzdb_base::sync::Arc<RootCell<CatalogSnapshot>> {
-        rizzdb_base::sync::Arc::new(RootCell::new(
+    fn cell(snapshot: CatalogSnapshot) -> rizzdb_sync::sync::Arc<RootCell<CatalogSnapshot>> {
+        rizzdb_sync::sync::Arc::new(RootCell::new(
             LockClass::Catalog,
-            rizzdb_base::sync::Arc::new(snapshot),
+            rizzdb_sync::sync::Arc::new(snapshot),
         ))
     }
 
@@ -747,7 +747,7 @@ mod loom_tests {
     /// runs on the loaded snapshot, holding no catalog lock.
     fn rows_at(snapshot: &CatalogSnapshot, table: u32, ts: Timestamp) -> usize {
         let table = snapshot.table(TableId::new(table)).clone();
-        crate::table::read_all(&*table.reader, ts, rizzdb_base::locks::WORK_BOUND)
+        crate::table::read_all(&*table.reader, ts, rizzdb_sync::locks::WORK_BOUND)
             .expect("the reference authority never fails a read")
             .len()
     }
@@ -776,7 +776,7 @@ mod loom_tests {
         builder.preemption_bound = Some(3);
         builder.check(|| {
             let cell = cell(snapshot_with_tables(1));
-            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let visible = rizzdb_sync::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 publish_2(&c1, &v1, &commit_2(&[0], 2), || ());
@@ -804,7 +804,7 @@ mod loom_tests {
             // Every table holds a row committed at 1: the untouched table's row is read at every
             // snapshot.
             let cell = cell(snapshot_with_rows(3, &[0, 1, 2]));
-            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let visible = rizzdb_sync::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 publish_2(&c1, &v1, &commit_2(&[0, 1], 1), || ());
@@ -845,7 +845,7 @@ mod loom_tests {
         builder.check(|| {
             // Table 0 holds a row committed at 1, read at every snapshot.
             let cell = cell(snapshot_with_rows(1, &[0]));
-            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let visible = rizzdb_sync::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 let locks = LockStats::default();
@@ -908,7 +908,7 @@ mod loom_tests {
             let snapshot = snapshot_with_tables(1);
             snapshot.apply_test_commit(&commit_2(&[0], 2));
             let cell = cell(snapshot);
-            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(2));
+            let visible = rizzdb_sync::sync::Arc::new(AtomicU64::new(2));
             let table = cell
                 .load(&LockStats::default())
                 .table(TableId::ZERO)
@@ -956,8 +956,8 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
-            let sub = std::sync::Arc::new(rizzdb_base::stream::Subscription::new(4));
+            let visible = rizzdb_sync::sync::Arc::new(AtomicU64::new(1));
+            let sub = std::sync::Arc::new(rizzdb_sync::stream::Subscription::new(4));
             let (v1, sub1) = (visible.clone(), sub.clone());
             let writer = loom::thread::spawn(move || {
                 let record = Record::Commit(CommitRecord {
@@ -972,7 +972,7 @@ mod loom_tests {
                     || (),
                     || {
                         sub1.push(std::sync::Arc::new(
-                            rizzdb_base::stream::Published::without_patches(record),
+                            rizzdb_sync::stream::Published::without_patches(record),
                         ));
                     },
                 );

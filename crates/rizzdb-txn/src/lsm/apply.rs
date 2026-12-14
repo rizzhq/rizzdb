@@ -6,8 +6,8 @@ use rizzdb_lsm::{KeyLogWriter, Levels, Tree};
 
 use crate::authority::Applied;
 use crate::table::ApplySink;
-use rizzdb_base::locks::LockClass;
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::locks::LockClass;
+use rizzdb_sync::sync::Ordering;
 
 use super::{LsmAuthority, MemWriter, SchemaSnapshot, std_lock};
 

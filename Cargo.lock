@@ -526,16 +526,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizzdb-base"
-version = "0.1.0"
-dependencies = [
- "loom",
- "rizzdb-core",
- "rizzdb-log",
- "shuttle",
-]
-
-[[package]]
 name = "rizzdb-bench"
 version = "0.1.0"
 dependencies = [
@@ -604,11 +594,11 @@ dependencies = [
  "proptest",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
- "rizzdb-base",
  "rizzdb-core",
  "rizzdb-index",
  "rizzdb-log",
  "rizzdb-seed",
+ "rizzdb-sync",
  "roaring",
 ]
 
@@ -713,6 +703,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizzdb-sync"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "rizzdb-core",
+ "rizzdb-log",
+ "shuttle",
+]
+
+[[package]]
 name = "rizzdb-txn"
 version = "0.1.0"
 dependencies = [
@@ -720,13 +720,13 @@ dependencies = [
  "proptest",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
- "rizzdb-base",
  "rizzdb-core",
  "rizzdb-index",
  "rizzdb-log",
  "rizzdb-lsm",
  "rizzdb-model",
  "rizzdb-seed",
+ "rizzdb-sync",
  "rizzdb-txn",
  "shuttle",
  "stats_alloc",

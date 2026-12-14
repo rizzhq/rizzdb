@@ -18,7 +18,7 @@ use crate::pipeline::Durability;
 use crate::registry::{PinKind, SnapshotPin};
 use crate::table::ApplySink;
 
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::sync::Ordering;
 
 /// Net effect of a transaction's writes to one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub struct Txn<'e> {
     durability: Durability,
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts`: every catalog read
     /// of the transaction uses it, without a lock.
-    pub(crate) catalog: rizzdb_base::sync::Arc<CatalogSnapshot>,
+    pub(crate) catalog: rizzdb_sync::sync::Arc<CatalogSnapshot>,
     /// Ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: rizzdb_index::ordered::TxnIndexes,
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
@@ -209,7 +209,7 @@ pub type ReadTxn<'e> = Txn<'e>;
 /// Runs inside the commit section (the only place the table is pruned).
 pub(crate) fn prune_then_check_liveness(
     conflicts: &mut crate::conflict::ConflictTable,
-    conflict_horizon: &rizzdb_base::sync::AtomicU64,
+    conflict_horizon: &rizzdb_sync::sync::AtomicU64,
     budget: usize,
     live: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -677,9 +677,9 @@ mod loom_tests {
     use crate::reference::RefAuthority;
     use crate::registry::SnapshotRegistry;
     use crate::table::Gc;
-    use rizzdb_base::sync::{AtomicU64, Mutex};
     use rizzdb_core::{ColumnDef, ConflictTarget, DataType, TableDef};
     use rizzdb_log::{MutationOp, RowMutation};
+    use rizzdb_sync::sync::{AtomicU64, Mutex};
     use std::time::Duration;
 
     const T: TableId = TableId::ZERO;
@@ -815,7 +815,7 @@ mod loom_tests {
             });
             let outcome = {
                 let mut table = section.lock().unwrap();
-                let _flag = rizzdb_base::locks::enter_commit_section();
+                let _flag = rizzdb_sync::locks::enter_commit_section();
                 prune_then_check_liveness(&mut table, &conflict_horizon, 1_024, || pin.check_live())
                     .and_then(|()| {
                         if table.row_changed_after(T, id(0), Timestamp::new(1)) {

@@ -1,6 +1,6 @@
 //! Loom models 1–4, 6 and 7 of the LSM publication protocols,
 //! driving the real [`Publisher`] (the root cell and the `install` mutex through the
-//! `rizzdb_base::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
+//! `rizzdb_sync::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
 //! holds, a frozen memtable that list plus its token, a version a list of runs. Each model has
 //! a `should_panic` twin with the protocol broken the way the spec names (the must-fail
 //! checks, run with every loom pass).
@@ -11,8 +11,8 @@ use rizzdb_core::Timestamp;
 
 use super::{Publisher, Sources, Tokened};
 use crate::loom_read_guard::{Guarded, exact_or_too_old};
-use rizzdb_base::locks::LockStats;
-use rizzdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
+use rizzdb_sync::locks::LockStats;
+use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
 #[derive(Clone, Debug, Default)]
 struct Mem(Vec<u64>);
@@ -155,7 +155,7 @@ fn install_never_loses_a_commit(stale: bool) {
             })]);
             if stale {
                 let cur = kp.root.load(&kl);
-                let guard = kl.lock(&kp.install, rizzdb_base::locks::LockClass::Lsm);
+                let guard = kl.lock(&kp.install, rizzdb_sync::locks::LockClass::Lsm);
                 let next = Sources {
                     mem: cur.mem.clone(),
                     frozen: cur.frozen.clone(),

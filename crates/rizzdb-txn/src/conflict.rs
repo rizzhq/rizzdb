@@ -295,7 +295,7 @@ impl ConflictTable {
     /// Only the commit section prunes (ADR-0017 amendment 6; asserted in debug builds).
     pub fn prune(&mut self, horizon: Timestamp, max: usize) -> usize {
         debug_assert!(
-            rizzdb_base::locks::in_commit_section(),
+            rizzdb_sync::locks::in_commit_section(),
             "the recent-change table is pruned only inside the commit section"
         );
         let mut popped = 0;
@@ -408,7 +408,7 @@ mod tests {
     /// index's) and prune like keys.
     #[test]
     fn index_tuples_are_a_key_space_of_their_own() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let (i, j) = (IndexId::new(1), IndexId::new(2));
         let k = key(7);
@@ -426,7 +426,7 @@ mod tests {
     /// Pruning removes an entry only if no newer write replaced it.
     #[test]
     fn prune_keeps_newer_writes() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let k = key(1);
         c.record(ts(2), [(T, r(0), Some(k.clone()))], []);
@@ -441,7 +441,7 @@ mod tests {
     /// At most `max` entries per call, resuming inside a commit's entries.
     #[test]
     fn prune_is_bounded() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let keys: Vec<Key> = (0..5).map(key).collect();
         c.record(
@@ -461,7 +461,7 @@ mod tests {
     /// drains a batch per call.
     #[test]
     fn bulk_load_stays_bounded() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let per_commit: u64 = 2_000;
         let recorded = ConflictTable::entries_of(2_000, 0, 0);
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn direct_bulk_load_horizon_and_prune() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let other = TableId::new(2);
         let idx = IndexId::new(1);
@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn symmetric_key_refs_and_freed_spaces_conflict_and_prune() {
-        let _section = rizzdb_base::locks::enter_commit_section();
+        let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let parent = TableId::new(1);
         let child = TableId::new(2);

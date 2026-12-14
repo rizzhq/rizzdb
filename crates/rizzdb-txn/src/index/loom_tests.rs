@@ -2,11 +2,11 @@ use super::*;
 use crate::catalog::{CatalogEntry, CatalogSnapshot};
 use crate::reference::RefAuthority;
 use crate::repr::RepId;
-use rizzdb_base::sync::{AtomicU64, Mutex, lock};
 use rizzdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
 use rizzdb_index::rep::Lifecycle;
 use rizzdb_index::sync_rep::{SyncReps, SyncStats};
 use rizzdb_log::CommitRecord;
+use rizzdb_sync::sync::{AtomicU64, Mutex, lock};
 
 pub(crate) const T: TableId = TableId::ZERO;
 

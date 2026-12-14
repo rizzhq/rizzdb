@@ -46,7 +46,7 @@ use crate::lsm::{
     CompactStep, FlushStep, LsmAuthority, LsmConfig, LsmStatus, MemMerge, StorageView,
 };
 #[cfg(feature = "testing")]
-use rizzdb_base::locks::WORK_BOUND;
+use rizzdb_sync::locks::WORK_BOUND;
 
 /// Which columns a read returns (ADR-0024 decision 1).
 #[derive(Clone, Copy, Debug)]
@@ -749,7 +749,7 @@ pub trait Gc: Send + Sync {
     /// reflect, under one lock hold. Used for incremental per-row index prunes. Work: the
     /// versions walked, at least 1 per row; the prefix ends before the row that would take the
     /// work above `max`, but always contains the first row. A row whose retained chain is
-    /// longer than [`WORK_BOUND`](rizzdb_base::locks::WORK_BOUND) is not walked (`None`, 1
+    /// longer than [`WORK_BOUND`](rizzdb_sync::locks::WORK_BOUND) is not walked (`None`, 1
     /// item): the caller leaves it alone. Rows the table no longer holds are omitted from
     /// [`RetainedBatch::rows`] (1 item each). No row is cloned.
     ///
@@ -836,7 +836,7 @@ pub struct SinkCalls {
 pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
-/// at `applied_through`, in chunks of [`WORK_BOUND`](rizzdb_base::locks::WORK_BOUND).
+/// at `applied_through`, in chunks of [`WORK_BOUND`](rizzdb_sync::locks::WORK_BOUND).
 ///
 /// # Errors
 ///
@@ -1076,7 +1076,7 @@ impl LsmStorage {
     /// As the LSM table's `flush_step`.
     pub fn flush_step(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<FlushStep> {
         self.0.flush_step(manifest, task)
@@ -1089,7 +1089,7 @@ impl LsmStorage {
     /// As the LSM table's `flush_oldest`.
     pub fn flush_oldest(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.flush_oldest(manifest)
     }
@@ -1111,7 +1111,7 @@ impl LsmStorage {
     /// As the LSM table's `spill`.
     pub fn spill(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         allowed: &dyn Fn() -> bool,
     ) -> Result<()> {
         self.0.spill(manifest, allowed)
@@ -1135,7 +1135,7 @@ impl LsmStorage {
     pub fn compact_step(
         &self,
         tree: Tree,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         task: bool,
     ) -> Result<CompactStep> {
         self.0.compact_step(tree, manifest, task)
@@ -1165,7 +1165,7 @@ impl LsmStorage {
     pub fn finish_compaction_job(
         &self,
         tree: Tree,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<()> {
         self.0.finish_compaction_job(tree, manifest)
     }
@@ -1177,7 +1177,7 @@ impl LsmStorage {
     /// As the LSM table's `compact_all`.
     pub fn compact_all(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<()> {
         self.0.compact_all(manifest)
     }
@@ -1213,7 +1213,7 @@ impl LsmStorage {
         t0: Timestamp,
         entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
         split: bool,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         self.0
@@ -1239,7 +1239,7 @@ impl LsmStorage {
         index: IndexId,
         t0: Timestamp,
         runs: &[RunRef],
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.install_backfill(index, t0, runs, manifest)
     }
@@ -1266,7 +1266,7 @@ impl LsmStorage {
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<Row>>,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
         max_key_buf_bytes: Option<usize>,
@@ -1333,7 +1333,7 @@ impl LsmHooks<'_> {
     /// As the LSM table's `flush_oldest`.
     pub fn flush_oldest(
         &self,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.flush_oldest(manifest)
     }
@@ -1346,7 +1346,7 @@ impl LsmHooks<'_> {
     pub fn compact(
         &self,
         tree: Tree,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.compact(tree, manifest)
     }
@@ -1359,7 +1359,7 @@ impl LsmHooks<'_> {
     pub fn compact_level0(
         &self,
         tree: Tree,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         self.0.compact_level0(tree, manifest)
     }

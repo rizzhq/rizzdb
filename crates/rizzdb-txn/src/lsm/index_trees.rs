@@ -47,7 +47,7 @@ impl LsmAuthority {
         t0: Timestamp,
         entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
         split: bool,
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         let tree = Tree::Index(index);
@@ -142,7 +142,7 @@ impl LsmAuthority {
         index: rizzdb_core::IndexId,
         t0: Timestamp,
         runs: &[RunRef],
-        manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
         let tree = Tree::Index(index);
         let ready = |m: &Checkpointer| {

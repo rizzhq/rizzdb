@@ -43,17 +43,17 @@ use crate::repr::RepId;
 #[cfg(doc)]
 use crate::txn::Txn;
 #[cfg(all(test, not(loom)))]
-use rizzdb_base::locks::LockClass;
-#[cfg(all(test, loom))]
-use rizzdb_base::locks::LockStats;
-#[cfg(test)]
-use rizzdb_base::sync::{Arc, Ordering};
-#[cfg(all(test, not(loom)))]
 use rizzdb_index::rep::Lifecycle;
 #[cfg(test)]
 use rizzdb_index::rep::Root;
 #[cfg(any(doc, all(test, loom)))]
 use rizzdb_index::sync_rep::SyncWriter;
+#[cfg(all(test, not(loom)))]
+use rizzdb_sync::locks::LockClass;
+#[cfg(all(test, loom))]
+use rizzdb_sync::locks::LockStats;
+#[cfg(test)]
+use rizzdb_sync::sync::{Arc, Ordering};
 
 mod maintain;
 mod read;

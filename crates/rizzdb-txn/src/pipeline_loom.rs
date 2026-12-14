@@ -1,6 +1,6 @@
 //! Loom models of the commit pipeline (ADR-0023 decision 2), driving the
 //! real [`DurabilityLeader`], [`await_visible`] and publish-queue helpers through the
-//! `rizzdb_base::sync` shims. The WAL is modelled by its sync point (the appended-through timestamp;
+//! `rizzdb_sync::sync` shims. The WAL is modelled by its sync point (the appended-through timestamp;
 //! a sync makes everything up to it durable), the commit section by a loom mutex around the
 //! queue.
 
@@ -12,8 +12,8 @@ use super::{
     Durability, DurabilityLeader, NO_PENDING_SYNC, Queued, Watermarks, await_visible,
     next_publishable, refresh_pending_sync,
 };
-use rizzdb_base::locks::LockStats;
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
+use rizzdb_sync::locks::LockStats;
+use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
 
 /// A queued commit of the model.
 #[derive(Debug)]
@@ -146,7 +146,7 @@ impl Model {
 fn loom_leader_handoff_loses_no_wakeup() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
-    rizzdb_base::sync::check_builder("leader_handoff_loses_no_wakeup", builder, 4, || {
+    rizzdb_sync::sync::check_builder("leader_handoff_loses_no_wakeup", builder, 4, || {
         let m = Arc::new(Model::new());
         let waiters: Vec<_> = [Durability::Sync, Durability::Sync]
             .into_iter()
@@ -179,7 +179,7 @@ fn loom_leader_handoff_loses_no_wakeup() {
 fn loom_flat_combining_publishes_in_ts_order() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(2);
-    rizzdb_base::sync::check_builder("flat_combining_publishes_in_ts_order", builder, 4, || {
+    rizzdb_sync::sync::check_builder("flat_combining_publishes_in_ts_order", builder, 4, || {
         let m = Arc::new(Model::new());
         let threads: Vec<_> = [Durability::Sync, Durability::Async, Durability::Sync]
             .into_iter()
@@ -207,7 +207,7 @@ fn loom_flat_combining_publishes_in_ts_order() {
 fn loom_failed_sync_wakes_every_waiter() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
-    rizzdb_base::sync::check_builder("failed_sync_wakes_every_waiter", builder, 4, || {
+    rizzdb_sync::sync::check_builder("failed_sync_wakes_every_waiter", builder, 4, || {
         let m = Arc::new(Model::new());
         let a = m.sequence(Durability::Sync);
         let b = m.sequence(Durability::Sync);
@@ -239,11 +239,11 @@ fn loom_failed_sync_wakes_every_waiter() {
 /// timestamps `1..=3`.
 #[test]
 fn loom_bulk_gate_excludes_commits_and_preserves_dense_watermarks() {
-    use rizzdb_base::sync::{RwLock, read, write};
+    use rizzdb_sync::sync::{RwLock, read, write};
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(2);
-    rizzdb_base::sync::check_builder(
+    rizzdb_sync::sync::check_builder(
         "bulk_gate_excludes_commits_and_preserves_dense_watermarks",
         builder,
         4,

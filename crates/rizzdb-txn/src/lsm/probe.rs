@@ -11,7 +11,7 @@ use rizzdb_lsm::{LEVELS, Levels, Tree};
 #[cfg(feature = "testing")]
 use crate::table::ApplySink;
 use crate::table::TableProbe;
-use rizzdb_base::sync::Ordering;
+use rizzdb_sync::sync::Ordering;
 
 use super::{LsmAuthority, LsmConfig, LsmRoot, std_lock};
 

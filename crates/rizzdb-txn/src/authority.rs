@@ -14,7 +14,7 @@ use rizzdb_log::files::{FileId, FileKind};
 pub use rizzdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
 use rizzdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
-use rizzdb_base::locks::{WORK_BOUND, rank};
+use rizzdb_sync::locks::{WORK_BOUND, rank};
 
 /// Defined beside the index code that consumes them (the keep-sets and the ordered deltas);
 /// the storage traits and the storages keep naming them here.
@@ -112,7 +112,7 @@ pub struct CheckpointTicket {
 /// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
 /// checkpoint hook before every chunk read.
 pub struct ComponentFiles<'a> {
-    manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
     vfs: &'a dyn Vfs,
     created: Vec<(FileId, FileKind)>,
     max_buffered: usize,
@@ -131,13 +131,13 @@ impl std::fmt::Debug for ComponentFiles<'_> {
 /// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
 /// lock is held (an `allocate` may write a lease-extension manifest).
 pub(crate) fn lock_manifest(
-    manifest: &rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
 ) -> (
-    rizzdb_base::sync::EngineMutexGuard<'_, Checkpointer>,
-    rizzdb_base::locks::RankGuard,
+    rizzdb_sync::sync::EngineMutexGuard<'_, Checkpointer>,
+    rizzdb_sync::locks::RankGuard,
 ) {
-    rizzdb_base::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
-    let rank = rizzdb_base::locks::ranked(rank::MANIFEST);
+    rizzdb_sync::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
+    let rank = rizzdb_sync::locks::ranked(rank::MANIFEST);
     let guard = manifest
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -148,7 +148,7 @@ impl<'a> ComponentFiles<'a> {
     /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
     /// `before_read` runs before every chunk read.
     pub(crate) fn new(
-        manifest: &'a rizzdb_base::sync::EngineMutex<Checkpointer>,
+        manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
         vfs: &'a dyn Vfs,
         before_read: Option<&'a (dyn Fn() + 'a)>,
     ) -> Self {
@@ -179,7 +179,7 @@ impl<'a> ComponentFiles<'a> {
     /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`: they
     /// allocate and install through it themselves, so their runs are never recorded as this
     /// checkpoint's files.
-    pub(crate) fn manifest(&self) -> &'a rizzdb_base::sync::EngineMutex<Checkpointer> {
+    pub(crate) fn manifest(&self) -> &'a rizzdb_sync::sync::EngineMutex<Checkpointer> {
         self.manifest
     }
 
@@ -218,7 +218,7 @@ impl<'a> ComponentFiles<'a> {
 /// mutex); not a publication protocol, so plain `std` types also under loom.
 #[derive(Debug, Default)]
 pub(crate) struct FullStateDurability {
-    component: rizzdb_base::sync::EngineMutex<Option<TableComponent>>,
+    component: rizzdb_sync::sync::EngineMutex<Option<TableComponent>>,
     /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
     last_mutation_ts: std::sync::atomic::AtomicU64,
 }
@@ -229,7 +229,7 @@ impl FullStateDurability {
     pub(crate) fn new(component: Option<TableComponent>) -> Self {
         Self {
             // lock: rank::AUTHORITY (component cell)
-            component: rizzdb_base::sync::EngineMutex::new(component),
+            component: rizzdb_sync::sync::EngineMutex::new(component),
             last_mutation_ts: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -237,10 +237,10 @@ impl FullStateDurability {
     fn cell(
         &self,
     ) -> (
-        rizzdb_base::sync::EngineMutexGuard<'_, Option<TableComponent>>,
-        rizzdb_base::locks::RankGuard,
+        rizzdb_sync::sync::EngineMutexGuard<'_, Option<TableComponent>>,
+        rizzdb_sync::locks::RankGuard,
     ) {
-        let rank = rizzdb_base::locks::ranked(rank::AUTHORITY);
+        let rank = rizzdb_sync::locks::ranked(rank::AUTHORITY);
         let guard = self
             .component
             .lock()
@@ -367,7 +367,7 @@ pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize
 /// Asserts (debug builds) that the commit section does not read an authority.
 pub(crate) fn assert_outside_commit_section() {
     debug_assert!(
-        !rizzdb_base::locks::in_commit_section(),
+        !rizzdb_sync::locks::in_commit_section(),
         "engine bug: the commit section read an authority"
     );
 }

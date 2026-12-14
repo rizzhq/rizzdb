@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -253,3 +253,14 @@ depend on `EXPERIMENTAL_CRATES` (only `rizzdb-demo-shop` and `rizzdb-bench` reta
 dependencies until `MS-0022` decouples the demo over `pgwire`). CI `fast` checks compilation of
 `experimental/` via `cargo check --manifest-path experimental/Cargo.toml --all-targets` without
 gating core work on experimental test matrices.
+
+### 2026-12-14, ISS-b4a6
+
+Renamed the concurrency and publication crate `crates/rizzdb-base` to `crates/rizzdb-sync` to
+match its actual layer and role (`rizzdb-core ← rizzdb-log ← rizzdb-sync ← rizzdb-index ← rizzdb-txn`):
+it sits above both `rizzdb-core` and `rizzdb-log` and holds `sync` (`loom`/`shuttle` switch),
+`locks`, `cell`, `stream`, and `clock`, depended on exclusively by `rizzdb-index` and `rizzdb-txn`.
+Updated `WORKSPACE_DAG`, lock re-export checks, and fixtures in `tools/xtask/src/lint.rs` and
+`tests/fixtures/`, plus living documentation (`README.md`, `docs/architecture.md`, `docs/testing.md`).
+All dependency-direction and hidden-call invariants of ADR-0041 remain unchanged.
+

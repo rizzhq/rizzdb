@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rizzdb_base::sync::Arc;
 use rizzdb_core::Result;
+use rizzdb_sync::sync::Arc;
 use roaring::RoaringBitmap;
 
 use super::disk::{

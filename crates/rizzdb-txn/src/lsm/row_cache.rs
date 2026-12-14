@@ -28,8 +28,8 @@ use shuttle::sync::atomic::{AtomicUsize, fence as atomic_fence};
 #[cfg(not(any(loom, shuttle)))]
 use std::sync::atomic::{AtomicUsize, fence as atomic_fence};
 
-use rizzdb_base::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering, lock};
 use rizzdb_core::{Row, RowId, Timestamp};
+use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering, lock};
 
 const SHARDS: usize = 16;
 const NONE: usize = usize::MAX;

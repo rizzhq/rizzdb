@@ -11,7 +11,7 @@ use rizzdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{MonoTime, SimClock};
 use crate::registry::{PinKind, SnapshotPin, SnapshotRegistry};
-use rizzdb_base::sync::{Arc, AtomicU64, Ordering};
+use rizzdb_sync::sync::{Arc, AtomicU64, Ordering};
 
 /// A read-only pin and the registry and `visible_ts` it lives in.
 #[derive(Clone)]
@@ -86,7 +86,7 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
     use rizzdb_core::{DataType, RowId, Value};
     use rizzdb_lsm::memtable::oracle::DeltaStore;
 
-    use rizzdb_base::sync::{RwLock, read, write};
+    use rizzdb_sync::sync::{RwLock, read, write};
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);

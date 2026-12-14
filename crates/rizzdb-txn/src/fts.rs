@@ -15,7 +15,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rizzdb_base::sync::Arc;
 use rizzdb_core::{
     Column, ColumnId, ColumnVec, Error, IndexDef, IndexId, IndexKind, Json, Result, Row, RowId,
     TableDef, TableId, Timestamp, Value,
@@ -24,6 +23,7 @@ use rizzdb_index::RoaringBitmap;
 use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
 use rizzdb_index::pbitmap::Candidates;
 use rizzdb_log::{CatalogChange, CatalogRecord, MutationOp, Record, Vfs};
+use rizzdb_sync::sync::Arc;
 
 use crate::catalog::IndexEntry;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};

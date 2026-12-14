@@ -6,8 +6,8 @@ use rizzdb_core::{Batch, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId,
 
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp, overlay};
-use rizzdb_base::sync::Ordering;
 use rizzdb_index::rep::LiveRoot;
+use rizzdb_sync::sync::Ordering;
 
 use super::IndexRoot;
 

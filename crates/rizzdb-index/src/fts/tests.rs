@@ -1,5 +1,5 @@
 use super::*;
-use rizzdb_base::sync::{AtomicU64, Ordering as AtomicOrdering};
+use rizzdb_sync::sync::{AtomicU64, Ordering as AtomicOrdering};
 
 struct CountingInner {
     data: Vec<u8>,
@@ -1200,7 +1200,7 @@ fn exact_phrase_search_positions_field_gap_compounds_lazy_io_and_overlay() {
     // Position cache must still be empty after a non-phrase query!
     let seg = fresh_disk.base.as_ref().expect("disk segment");
     assert_eq!(
-        rizzdb_base::sync::lock(&seg.position_cache).total_bytes(),
+        rizzdb_sync::sync::lock(&seg.position_cache).total_bytes(),
         0,
         "non-phrase query must not populate position_cache"
     );

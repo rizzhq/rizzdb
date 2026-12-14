@@ -94,8 +94,6 @@ pub use registry::{
 pub use repr::RepId;
 pub(crate) use retention::RetentionCounters;
 pub use retention::RetentionStats;
-pub use rizzdb_base::locks::WaitHistogram;
-pub use rizzdb_base::stream::{Published, Subscription};
 pub use rizzdb_index::RoaringBitmap;
 pub use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn,
@@ -109,6 +107,8 @@ pub use rizzdb_index::rep::Lifecycle;
 pub use rizzdb_index::rep::Lifecycle as SyncLifecycle;
 pub use rizzdb_index::sync_rep::SyncStats;
 pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
+pub use rizzdb_sync::locks::WaitHistogram;
+pub use rizzdb_sync::stream::{Published, Subscription};
 pub use stats::{BlockCacheMetrics, EngineMetrics, IndexMetrics};
 pub use storage::LsmStats;
 #[cfg(feature = "testing")]
@@ -130,7 +130,7 @@ pub use rizzdb_log::{InvalidRecordPolicy, Truncation};
 pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering};
+use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (no row mirror).
@@ -205,7 +205,7 @@ impl CommitSection {
 impl CommitSection {
     /// Pushes a published record to every subscription; a full queue disconnects it.
     pub fn publish(&mut self, record: &Record, images: &[Option<rizzdb_core::Row>]) {
-        rizzdb_base::stream::publish_to(&mut self.subscriptions, record, images);
+        rizzdb_sync::stream::publish_to(&mut self.subscriptions, record, images);
     }
 }
 
@@ -228,9 +228,9 @@ impl Drop for PoisonOnUnwind<'_> {
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
     timed: Option<
-        rizzdb_base::locks::Timed<'a, rizzdb_base::sync::EngineMutexGuard<'a, CommitSection>>,
+        rizzdb_sync::locks::Timed<'a, rizzdb_sync::sync::EngineMutexGuard<'a, CommitSection>>,
     >,
-    flag: Option<rizzdb_base::locks::SectionGuard>,
+    flag: Option<rizzdb_sync::locks::SectionGuard>,
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
     maintenance: Option<&'a std::sync::atomic::AtomicU64>,
@@ -239,8 +239,8 @@ pub(crate) struct CommitGuard<'a> {
     anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
     /// Shared read lock held while in the commit section so direct-run bulk loads can install
     /// a manifest edit atomically without racing commits (dropped after the commit mutex).
-    _bulk: Option<rizzdb_base::sync::RwLockReadGuard<'a, ()>>,
-    _bulk_rank: Option<rizzdb_base::locks::RankGuard>,
+    _bulk: Option<rizzdb_sync::sync::RwLockReadGuard<'a, ()>>,
+    _bulk_rank: Option<rizzdb_sync::locks::RankGuard>,
 }
 
 impl CommitGuard<'_> {
@@ -550,7 +550,7 @@ pub struct EngineInner {
     /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
     pub(crate) snapshots: Snapshots,
     /// The catalog and every table's authority (a catalog lock, not held across row work).
-    pub(crate) catalog: rizzdb_base::cell::RootCell<CatalogSnapshot>,
+    pub(crate) catalog: rizzdb_sync::cell::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR-0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
@@ -587,14 +587,14 @@ struct CommitPipeline {
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (
-        rizzdb_base::sync::EngineMutex<()>,
-        rizzdb_base::sync::EngineCondvar,
+        rizzdb_sync::sync::EngineMutex<()>,
+        rizzdb_sync::sync::EngineCondvar,
     ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
     /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
-    pub(crate) bulk_gate: rizzdb_base::sync::RwLock<()>,
+    pub(crate) bulk_gate: rizzdb_sync::sync::RwLock<()>,
     /// The commit section; a plain std mutex normally, shuttle mutex under `--cfg shuttle`.
-    pub(crate) section: rizzdb_base::sync::EngineMutex<CommitSection>,
+    pub(crate) section: rizzdb_sync::sync::EngineMutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
     /// (ADR-0023 decision 1).
     pub(crate) visible_ts: AtomicU64,
@@ -644,7 +644,7 @@ struct Snapshots {
     pub(crate) registry: Arc<SnapshotRegistry>,
     /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
     /// index lock at a time).
-    gc: rizzdb_base::sync::EngineMutex<()>,
+    gc: rizzdb_sync::sync::EngineMutex<()>,
     retention: RetentionCounters,
     next_txn_id: AtomicU64,
 }
@@ -654,11 +654,11 @@ struct Checkpoints {
     /// The checkpoint-run mutex (rank 1): serializes `checkpoint()` calls for their whole
     /// duration; taken by nothing else. Checkpoints read rows from a maintenance pin outside
     /// the commit section.
-    checkpoint_run: rizzdb_base::sync::EngineMutex<()>,
+    checkpoint_run: rizzdb_sync::sync::EngineMutex<()>,
     /// The manifest mutex (rank 6; ADR-0012's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
     /// held; the commit section never takes it.
-    manifest: rizzdb_base::sync::EngineMutex<Checkpointer>,
+    manifest: rizzdb_sync::sync::EngineMutex<Checkpointer>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
@@ -695,7 +695,7 @@ struct Tasks {
     /// task).
     spares_seen: AtomicU64,
     /// The GC task's due rule (ADR-0042 decision 3; a leaf lock, never held across a pass).
-    gc_task: rizzdb_base::sync::Mutex<retention::GcTaskState>,
+    gc_task: rizzdb_sync::sync::Mutex<retention::GcTaskState>,
     /// The tasks' unresolved failures (ADR-0042 decision 4).
     errors: events::BackgroundErrors,
     /// Registered with the clock (`Clock::on_advance`): a move notifies every index's waits
@@ -832,13 +832,13 @@ impl EngineInner {
 
     fn lock_section_mode(&self, take_bulk_read: bool) -> Option<CommitGuard<'_>> {
         let (_bulk_rank, _bulk) = if take_bulk_read {
-            let r = rizzdb_base::locks::ranked(locks::rank::BULK_GATE);
-            let g = rizzdb_base::sync::read(&self.commit.bulk_gate);
+            let r = rizzdb_sync::locks::ranked(locks::rank::BULK_GATE);
+            let g = rizzdb_sync::sync::read(&self.commit.bulk_gate);
             (Some(r), Some(g))
         } else {
             (None, None)
         };
-        let flag = rizzdb_base::locks::enter_commit_section();
+        let flag = rizzdb_sync::locks::enter_commit_section();
         let timed = self
             .locks
             .lock_std(&self.commit.section, LockClass::Commit)?;
@@ -1167,7 +1167,7 @@ impl EngineInner {
             }
         }
         if first.is_none() {
-            first = rizzdb_base::sync::lock(&self.tasks.errors).first_error();
+            first = rizzdb_sync::sync::lock(&self.tasks.errors).first_error();
         }
         first.map_or(Ok(()), Err)
     }

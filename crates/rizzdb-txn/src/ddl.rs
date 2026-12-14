@@ -10,7 +10,7 @@ use rizzdb_log::{CatalogChange, CatalogRecord, Record};
 use crate::EngineInner;
 use crate::catalog::{CatalogSnapshot, IndexEntry};
 use crate::commit_fence::CommitFence;
-use rizzdb_base::sync::{Arc, Ordering};
+use rizzdb_sync::sync::{Arc, Ordering};
 
 impl EngineInner {
     /// Publishes a DDL commit in its drained section: the next snapshot is the section's with

@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use rizzdb_base::sync::{Condvar, Mutex, lock};
 use rizzdb_core::{Error, Result};
+use rizzdb_sync::sync::{Condvar, Mutex, lock};
 
 use crate::clock::MonoTime;
 use crate::{EngineInner, RepId, Step, StorageTask, TaskName};

@@ -13,8 +13,8 @@ use std::time::Duration;
 use rizzdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
-use rizzdb_base::locks::{LockClass, LockStats, WORK_BOUND};
-use rizzdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
+use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND};
+use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Why the engine pins a snapshot for itself (ADR-0017: maintenance pins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -277,7 +277,7 @@ impl SnapshotRegistry {
         })
     }
 
-    fn pins(&self) -> rizzdb_base::locks::Timed<'_, MutexGuard<'_, Pins>> {
+    fn pins(&self) -> rizzdb_sync::locks::Timed<'_, MutexGuard<'_, Pins>> {
         self.locks.lock(&self.pins, LockClass::Registry)
     }
 
@@ -857,7 +857,7 @@ mod loom_tests {
     const LIMIT: Duration = Duration::from_secs(1);
 
     fn model(name: &str, f: impl Fn() + Sync + Send + 'static) {
-        rizzdb_base::sync::check_model(name, 4, f);
+        rizzdb_sync::sync::check_model(name, 4, f);
     }
 
     /// A registry with an expired read-write pin at 1 (`visible_ts` 1, clock past the limit).
@@ -943,7 +943,7 @@ mod loom_tests {
     fn loom_registry_concurrent_pin_exclude_and_drop_horizons() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
-        rizzdb_base::sync::check_builder(
+        rizzdb_sync::sync::check_builder(
             "registry_concurrent_pin_exclude_and_drop_horizons",
             builder,
             4,

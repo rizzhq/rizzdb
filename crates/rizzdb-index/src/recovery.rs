@@ -26,7 +26,7 @@ use crate::shared::{IndexShared, IndexStats};
 use crate::source::RowSource;
 use crate::sync_rep::{SyncStats, SyncWriter, with_injection};
 use crate::writer::{LoadedIndexWriter, SettlePath};
-use rizzdb_base::sync::Arc;
+use rizzdb_sync::sync::Arc;
 
 /// The shared states of the representations recovery handles, created before the engine so the
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine
