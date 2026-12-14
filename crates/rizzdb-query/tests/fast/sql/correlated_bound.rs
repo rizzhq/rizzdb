@@ -95,15 +95,32 @@ fn a_join_condition_reads_the_outer_row() {
         &e,
         "SELECT o.id, \
             (SELECT COUNT(*) FROM cb_i a JOIN cb_i b ON a.o = b.o AND a.o = o.id), \
-            (SELECT COUNT(b.id) FROM cb_i a LEFT JOIN cb_i b ON b.id = a.id + o.id) \
+            (SELECT COUNT(b.id) FROM cb_i a LEFT JOIN cb_i b ON b.id = a.id + o.id), \
+            (SELECT COUNT(*) FROM cb_i a NATURAL JOIN cb_i b \
+                LEFT SEMI JOIN cb_i c ON c.o = o.id AND c.id >= a.id) \
          FROM cb_o o ORDER BY o.id",
     );
     assert_eq!(
         rows,
         vec![
-            vec![Value::Int64(1), Value::Int64(4), Value::Int64(1)],
-            vec![Value::Int64(2), Value::Int64(1), Value::Int64(0)],
-            vec![Value::Int64(3), Value::Int64(0), Value::Int64(0)],
+            vec![
+                Value::Int64(1),
+                Value::Int64(4),
+                Value::Int64(1),
+                Value::Int64(2)
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::Int64(3)
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0)
+            ],
         ]
     );
 }

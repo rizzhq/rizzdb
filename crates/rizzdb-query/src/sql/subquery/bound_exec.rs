@@ -719,23 +719,15 @@ impl<R: Reader> BoundExec<'_, '_, R> {
         outer: &[&[Value]],
     ) -> Result<Rows> {
         let (mut rows, cols) = self.relation_rows(from)?;
-        // Column names of the joined scope, and whether each is a shadowed NATURAL column.
-        let mut names: Vec<(String, bool)> = cols.into_iter().map(|c| (c, false)).collect();
+        // The joined scope, laid out by the binder's own join rules.
+        let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
+        scope.push_item(Some(from.qualifier()), cols)?;
         for (jc, bj) in joins.iter().zip(&b.joins) {
             let (right, right_cols) = self.relation_rows(&jc.table)?;
             let width = right_cols.len();
-            let mut pairs = Vec::new();
-            if bj.natural {
-                for (r, name) in right_cols.iter().enumerate() {
-                    let mut left = names
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (n, shadow))| !shadow && n == name);
-                    if let (Some((l, _)), None) = (left.next(), left.next()) {
-                        pairs.push((l, names.len() + r));
-                    }
-                }
-            }
+            let joined = scope.push_join(Some(jc.table.qualifier()), right_cols, bj.natural)?;
+            scope.close_join(bj.kind, &joined);
+            let pairs = joined.natural_pairs;
             let semi = matches!(
                 bj.kind,
                 rizzdb_sql::JoinKind::Semi | rizzdb_sql::JoinKind::Anti
@@ -785,19 +777,13 @@ impl<R: Reader> BoundExec<'_, '_, R> {
                 }
             }
             rows = out;
-            if !semi {
-                let start = names.len();
-                names.extend(right_cols.into_iter().enumerate().map(|(r, n)| {
-                    let shadow = pairs.iter().any(|&(_, z)| z == start + r);
-                    (n, shadow)
-                }));
-            }
         }
         Ok(rows)
     }
 
-    /// Every row and column name of one relation of the reader.
-    fn relation_rows(&mut self, tr: &TableRef) -> Result<(Rows, Vec<String>)> {
+    /// Every row and column of one relation of the reader.
+    #[allow(clippy::type_complexity)]
+    fn relation_rows(&mut self, tr: &TableRef) -> Result<(Rows, Vec<(String, DataType)>)> {
         let stmt = SelectStmt {
             ctes: Vec::new(),
             distinct: false,
@@ -815,7 +801,7 @@ impl<R: Reader> BoundExec<'_, '_, R> {
             unions: Vec::new(),
         };
         let rs = super::exec_in_virtual(self.vreader, &stmt)?;
-        let names = rs.columns().iter().map(|(n, _)| n.clone()).collect();
+        let names = rs.columns().to_vec();
         let rows = rs.to_rows();
         self.charge(&rows)?;
         Ok((rows, names))
