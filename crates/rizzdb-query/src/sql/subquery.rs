@@ -1272,14 +1272,9 @@ fn rewrite_filter_expr(
                 .map(|a| rewrite_filter_expr(a, resolve))
                 .collect::<Option<Vec<_>>>()?,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(rewrite_filter_expr(expr, resolve)?),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSet {
             expr,
@@ -1610,14 +1605,9 @@ fn rewrite_outer_expr(
                 .map(|a| rewrite_outer_expr(a, resolve, allow_aggs))
                 .collect::<Option<Vec<_>>>()?,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(rewrite_outer_expr(expr, resolve, allow_aggs)?),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSet {
             expr,
@@ -2158,14 +2148,9 @@ fn materialize_expr<R: Reader>(
                 .map(|a| materialize_expr(vreader, a))
                 .collect::<Result<Vec<_>>>()?,
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(materialize_expr(vreader, expr)?),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSet {
             expr,
@@ -2949,11 +2934,7 @@ fn subst_outer_in_expr<R: Reader>(
                 })
                 .collect(),
         },
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => SqlExpr::Cast {
+        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
             expr: Box::new(subst_outer_in_expr(
                 vreader,
                 expr,
@@ -2962,8 +2943,7 @@ fn subst_outer_in_expr<R: Reader>(
                 inner_quals,
                 inner_cols,
             )),
-            data_type: *data_type,
-            bound: *bound,
+            target: target.clone(),
         },
         SqlExpr::InSet {
             expr,
@@ -4097,17 +4077,12 @@ fn eval_corr_expr_lazy<R: Reader>(
             };
             super::expr_eval::eval_sql_expr(&shallow, &resolve_outer, &no_agg)
         }
-        SqlExpr::Cast {
-            expr,
-            data_type,
-            bound,
-        } => {
+        SqlExpr::Cast { expr, target } => {
             let mut ign = None;
             let va = eval_corr_expr_lazy(vreader, expr, outer_schema, outer_row, &mut ign)?;
             let shallow = SqlExpr::Cast {
                 expr: Box::new(SqlExpr::Literal(va)),
-                data_type: *data_type,
-                bound: *bound,
+                target: target.clone(),
             };
             super::expr_eval::eval_sql_expr(&shallow, &resolve_outer, &no_agg)
         }
@@ -4123,20 +4098,9 @@ fn eval_corr_expr_lazy<R: Reader>(
         SqlExpr::Func { name, args } => {
             let mut ign = None;
             let mut lit_args = Vec::with_capacity(args.len());
-            if name.eq_ignore_ascii_case("PG_CAST_ARRAY")
-                || name.eq_ignore_ascii_case("PG_CAST_ARRAY_NUMERIC")
-            {
-                if let Some((first, rest)) = args.split_first() {
-                    let va =
-                        eval_corr_expr_lazy(vreader, first, outer_schema, outer_row, &mut ign)?;
-                    lit_args.push(SqlExpr::Literal(va));
-                    lit_args.extend(rest.iter().cloned());
-                }
-            } else {
-                for a in args {
-                    let va = eval_corr_expr_lazy(vreader, a, outer_schema, outer_row, &mut ign)?;
-                    lit_args.push(SqlExpr::Literal(va));
-                }
+            for a in args {
+                let va = eval_corr_expr_lazy(vreader, a, outer_schema, outer_row, &mut ign)?;
+                lit_args.push(SqlExpr::Literal(va));
             }
             let shallow = SqlExpr::Func {
                 name: name.clone(),
@@ -4661,11 +4625,7 @@ fn try_exec_correlated<R: Reader>(
                     .map(|a| extract_corr(vreader, a, outer_schema, resolve_col, corr_nodes))
                     .collect::<Result<Vec<_>>>()?,
             },
-            SqlExpr::Cast {
-                expr,
-                data_type,
-                bound,
-            } => SqlExpr::Cast {
+            SqlExpr::Cast { expr, target } => SqlExpr::Cast {
                 expr: Box::new(extract_corr(
                     vreader,
                     expr,
@@ -4673,8 +4633,7 @@ fn try_exec_correlated<R: Reader>(
                     resolve_col,
                     corr_nodes,
                 )?),
-                data_type: *data_type,
-                bound: *bound,
+                target: target.clone(),
             },
             SqlExpr::InSet {
                 expr,

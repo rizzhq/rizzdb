@@ -71,54 +71,22 @@ fn cmp_op_tag(op: CmpOp) -> &'static str {
     }
 }
 
-fn cast_array_element(
-    expr: SqlExpr,
-    data_type: DataType,
-    bound: Option<ColumnTypeBound>,
-    is_bare_numeric: bool,
-) -> SqlExpr {
-    if is_bare_numeric {
-        SqlExpr::Func {
-            name: "PG_CAST_NUMERIC".to_owned(),
-            args: vec![expr],
+fn apply_cast_target(expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
+    match (expr, target) {
+        (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
+            if name == "PG_ARRAY" =>
+        {
+            SqlExpr::Func {
+                name,
+                args: args
+                    .into_iter()
+                    .map(|a| apply_cast_target(a, (*elem_target).clone()))
+                    .collect(),
+            }
         }
-    } else {
-        SqlExpr::Cast {
-            expr: Box::new(expr),
-            data_type,
-            bound,
-        }
-    }
-}
-
-fn apply_array_cast(
-    expr: SqlExpr,
-    data_type: DataType,
-    bound: Option<ColumnTypeBound>,
-    is_bare_numeric: bool,
-) -> SqlExpr {
-    match expr {
-        SqlExpr::Func { name, args } if name == "PG_ARRAY" => SqlExpr::Func {
-            name,
-            args: args
-                .into_iter()
-                .map(|a| cast_array_element(a, data_type, bound, is_bare_numeric))
-                .collect(),
-        },
-        other if is_bare_numeric => SqlExpr::Func {
-            name: "PG_CAST_ARRAY_NUMERIC".to_owned(),
-            args: vec![other],
-        },
-        other => SqlExpr::Func {
-            name: "PG_CAST_ARRAY".to_owned(),
-            args: vec![
-                other,
-                SqlExpr::Cast {
-                    expr: Box::new(SqlExpr::Literal(Value::Null)),
-                    data_type,
-                    bound,
-                },
-            ],
+        (other, target) => SqlExpr::Cast {
+            expr: Box::new(other),
+            target,
         },
     }
 }
@@ -596,10 +564,8 @@ pub enum SqlExpr {
     Cast {
         /// Inner expression.
         expr: Box<SqlExpr>,
-        /// Target SQL type.
-        data_type: DataType,
-        /// Optional PostgreSQL type bound (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
-        bound: Option<ColumnTypeBound>,
+        /// Canonical target type, optional bound, and array dimensions.
+        target: rizzdb_core::CastTarget,
     },
     /// `expr [NOT] IN (SELECT ...)`.
     InSubquery {
@@ -633,30 +599,11 @@ pub enum SqlExpr {
     ArraySubquery(Box<SelectStmt>),
 }
 
-/// Wrapper around [`Value`] providing canonical SQL set equality and hashing (`1 == 1.0 == 1.00`,
-/// `-0.0 == +0.0`; ADR-0026). `InValueSet::insert` excludes `NULL` and `NaN`.
-#[derive(Clone, Debug)]
-struct HashedValue(Value);
-
-impl PartialEq for HashedValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.sql_set_eq(&other.0)
-    }
-}
-
-impl Eq for HashedValue {}
-
-impl std::hash::Hash for HashedValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.sql_set_hash(state);
-    }
-}
-
 /// Deduplicated, O(1)-lookup value set materialized from an `IN (SELECT ...)` subquery.
 #[derive(Debug)]
 pub struct InValueSet {
     values: Vec<Value>,
-    hashed: std::collections::HashSet<HashedValue>,
+    hashed: std::collections::HashSet<rizzdb_core::SqlSetKey>,
     /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
     /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
     dec_as_f64: std::sync::OnceLock<std::collections::HashSet<rizzdb_core::F64>>,
@@ -699,7 +646,7 @@ impl InValueSet {
         if v.sql_cmp(&v).is_none() {
             return false;
         }
-        if self.hashed.insert(HashedValue(v.clone())) {
+        if self.hashed.insert(rizzdb_core::SqlSetKey(v.clone())) {
             self.values.push(v);
             true
         } else {
@@ -751,7 +698,8 @@ impl InValueSet {
                 && let Some(f) = lv.decimal_to_f64()
             {
                 // Match `Value::sql_cmp_mixed` / PostgreSQL `numeric = float8` semantics.
-                self.hashed.contains(&HashedValue(Value::Float64(f)))
+                self.hashed
+                    .contains(&rizzdb_core::SqlSetKey(Value::Float64(f)))
             } else if let Value::Float64(f) = lv
                 && set_dt.is_decimal()
             {
@@ -763,9 +711,9 @@ impl InValueSet {
                 });
                 fset.contains(f)
             } else if mixed_compat || lv_dt == set_dt || set_dt.admits(lv) {
-                self.hashed.contains(&HashedValue(lv.clone()))
+                self.hashed.contains(&rizzdb_core::SqlSetKey(lv.clone()))
             } else if let Ok(coerced) = lv.clone().coerce_to_type(set_dt) {
-                self.hashed.contains(&HashedValue(coerced))
+                self.hashed.contains(&rizzdb_core::SqlSetKey(coerced))
             } else {
                 false
             }
@@ -2951,9 +2899,14 @@ impl<'a> Parser<'a> {
                 max_h += 1;
                 self.check_height(max_h)?;
                 self.bump_nodes(elems.len())?;
+                let elem_target = if is_bare_numeric {
+                    rizzdb_core::CastTarget::UnboundedNumeric
+                } else {
+                    rizzdb_core::CastTarget::scalar_bounded(elem_dt, elem_bound)
+                };
                 elems = elems
                     .into_iter()
-                    .map(|e| cast_array_element(e, elem_dt, elem_bound, is_bare_numeric))
+                    .map(|e| apply_cast_target(e, elem_target.clone()))
                     .collect();
             }
             self.expect(&Token::RParen)?;
@@ -3376,31 +3329,24 @@ impl<'a> Parser<'a> {
                     };
                 } else {
                     let (data_type, bound) = self.parse_data_type_with_bound()?;
-                    let is_array = if self.consume_if(&Token::LBracket) {
+                    let mut array_dims = 0usize;
+                    while self.consume_if(&Token::LBracket) {
                         self.expect(&Token::RBracket)?;
-                        true
+                        array_dims += 1;
+                    }
+                    let base = if is_bare_numeric {
+                        rizzdb_core::CastTarget::UnboundedNumeric
                     } else {
-                        false
+                        rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
                     };
-                    lhs = if is_array {
-                        if let SqlExpr::Func { name, args } = &lhs
-                            && name == "PG_ARRAY"
-                        {
-                            self.bump_nodes(args.len())?;
-                        }
-                        apply_array_cast(lhs, data_type, bound, is_bare_numeric)
-                    } else if is_bare_numeric {
-                        SqlExpr::Func {
-                            name: "PG_CAST_NUMERIC".to_owned(),
-                            args: vec![lhs],
-                        }
-                    } else {
-                        SqlExpr::Cast {
-                            expr: Box::new(lhs),
-                            data_type,
-                            bound,
-                        }
-                    };
+                    let target = base.with_array_dims(array_dims);
+                    if array_dims > 0
+                        && let SqlExpr::Func { name, args } = &lhs
+                        && name == "PG_ARRAY"
+                    {
+                        self.bump_nodes(args.len())?;
+                    }
+                    lhs = apply_cast_target(lhs, target);
                 }
             } else if self.consume_if(&Token::LBracket) {
                 chain += 1;
@@ -3576,8 +3522,7 @@ impl<'a> Parser<'a> {
                 self.last_height = 2;
                 return Ok(SqlExpr::Cast {
                     expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
-                    data_type,
-                    bound,
+                    target: rizzdb_core::CastTarget::scalar_bounded(data_type, bound),
                 });
             }
         }
@@ -3603,39 +3548,32 @@ impl<'a> Parser<'a> {
                 )
                 && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
         let (data_type, bound) = self.parse_data_type_with_bound()?;
-        let is_array = if self.consume_if(&Token::LBracket) {
+        let mut array_dims = 0usize;
+        while self.consume_if(&Token::LBracket) {
             self.expect(&Token::RBracket)?;
-            true
-        } else {
-            false
-        };
+            array_dims += 1;
+        }
         self.expect(&Token::RParen)?;
         self.check_height(h)?;
-        if is_array {
-            if let SqlExpr::Func { name, args } = &expr
-                && name == "PG_ARRAY"
-            {
-                self.bump_nodes(args.len())?;
-            }
-            return Ok(apply_array_cast(expr, data_type, bound, is_bare_numeric));
-        }
-        if is_regclass {
+        if is_regclass && array_dims == 0 {
             return Ok(SqlExpr::Func {
                 name: "PG_REGCLASS".to_owned(),
                 args: vec![expr],
             });
         }
-        if is_bare_numeric {
-            return Ok(SqlExpr::Func {
-                name: "PG_CAST_NUMERIC".to_owned(),
-                args: vec![expr],
-            });
+        let base = if is_bare_numeric {
+            rizzdb_core::CastTarget::UnboundedNumeric
+        } else {
+            rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
+        };
+        let target = base.with_array_dims(array_dims);
+        if array_dims > 0
+            && let SqlExpr::Func { name, args } = &expr
+            && name == "PG_ARRAY"
+        {
+            self.bump_nodes(args.len())?;
         }
-        Ok(SqlExpr::Cast {
-            expr: Box::new(expr),
-            data_type,
-            bound,
-        })
+        Ok(apply_cast_target(expr, target))
     }
 
     #[inline(never)]

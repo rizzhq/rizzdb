@@ -802,47 +802,17 @@ impl JsonBitmapIndex {
             }
             match v {
                 Value::Float64(f) if (pb.type_mask & TYPE_INT64) != 0 => {
-                    let fv = f.get();
-                    const TWO_53: f64 = (1u64 << 53) as f64;
-                    const TWO_63: f64 = (1u64 << 63) as f64;
-                    if fv.is_finite() && fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv <= TWO_63
-                    {
-                        if fv.abs() < TWO_53 {
-                            let iv = fv as i64;
-                            if Value::float(iv as f64) == *v
-                                && let Some(bm) = pb.values.get(&Value::Int64(iv))
+                    if let Some((lo, hi)) = rizzdb_core::f64_rounding_i64_range(*f) {
+                        if lo == hi {
+                            if rizzdb_core::i64_rounds_to_f64(lo, *f)
+                                && let Some(bm) = pb.values.get(&Value::Int64(lo))
                             {
                                 hits |= bm;
                             }
                         } else {
-                            // Above 2^53, multiple distinct `i64` values round to the same `f64`
-                            // (including `[i64::MAX - 511, i64::MAX]` rounding to `2^63`). Bracket
-                            // the exact neighborhood with `next_down`/`next_up` and check equality.
-                            let lo = if fv <= i64::MIN as f64 {
-                                i64::MIN
-                            } else if fv >= TWO_63 {
-                                i64::MAX - 2048
-                            } else {
-                                let prev = fv.next_down();
-                                if prev <= i64::MIN as f64 {
-                                    i64::MIN
-                                } else {
-                                    prev as i64
-                                }
-                            };
-                            let hi = if fv >= TWO_63 {
-                                i64::MAX
-                            } else {
-                                let next = fv.next_up();
-                                if next >= TWO_63 {
-                                    i64::MAX
-                                } else {
-                                    next as i64
-                                }
-                            };
                             for (k, bm) in pb.values.range(Value::Int64(lo)..=Value::Int64(hi)) {
                                 if let Value::Int64(iv) = k
-                                    && Value::float(*iv as f64) == *v
+                                    && rizzdb_core::i64_rounds_to_f64(*iv, *f)
                                 {
                                     hits |= bm;
                                 }
