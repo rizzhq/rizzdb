@@ -1266,7 +1266,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         if let Some(top) = self.scope_stack.last_mut() {
                             *top = scope.clone();
                         }
-                        Some(self.bind_expr_inner(on_expr, params)?)
+                        Some(self.bind_condition(on_expr, "JOIN ON", params)?)
                     }
                     None => None,
                 };
@@ -1285,7 +1285,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let filter = select
                 .filter
                 .as_ref()
-                .map(|f| self.bind_expr_inner(f, params))
+                .map(|f| self.bind_condition(f, "WHERE", params))
                 .transpose()?;
             let group_by_sql = crate::grouping::expand_group_by_aliases(select, &scope);
             let group_by: Vec<TypedExpr> = group_by_sql
@@ -1297,7 +1297,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .as_ref()
                 .map(|h| {
                     let h = crate::grouping::resolve_having_aliases(h, select, &group_by_sql);
-                    self.bind_expr_inner(&h, params)
+                    self.bind_condition(&h, "HAVING", params)
                 })
                 .transpose()?;
 
@@ -1890,6 +1890,26 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             args: bound_args,
             ty,
         })
+    }
+
+    /// Binds a `WHERE` / `HAVING` / `JOIN ON` condition, which must be boolean (or `NULL`).
+    fn bind_condition(
+        &mut self,
+        expr: &SqlExpr,
+        clause: &str,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound = self.bind_expr_inner(expr, params)?;
+        if self.mode == BindMode::Strict
+            && let ExprType::Known(dt) = bound.expr_type()
+            && dt != DataType::Bool
+        {
+            return Err(invalid(format!(
+                "{clause} condition must be boolean, found {:?}",
+                Some(dt)
+            )));
+        }
+        Ok(bound)
     }
 
     #[inline(never)]
