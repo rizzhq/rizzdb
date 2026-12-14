@@ -615,7 +615,7 @@ pub(super) fn run_logical(reader: &impl Reader, logical: LogicalPlan) -> Result<
             LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
         }
         let ctx = crate::ExecCtx::current();
-        let res = crate::run_with_ctx(reader, &physical, &ctx);
+        let res = crate::exec::run_falling_back(reader, &physical, &ctx);
         if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
             LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
         }
@@ -883,7 +883,7 @@ impl PlainPlan {
                 });
             }
             let ctx = crate::ExecCtx::current();
-            let mut rs = crate::run_with_ctx(reader, &physical, &ctx)?;
+            let mut rs = crate::exec::run_falling_back(reader, &physical, &ctx)?;
             if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
                 LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
             }

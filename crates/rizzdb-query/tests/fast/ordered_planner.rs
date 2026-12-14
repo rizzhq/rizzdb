@@ -232,6 +232,10 @@ fn a_dropped_index_is_not_chosen() {
         rizzdb_query::run(&old, &planned),
         Err(rizzdb_core::Error::NotCovered { .. })
     ));
+    // The SQL front end runs its plans this way: the dropped index falls back.
+    let ctx = rizzdb_query::ExecCtx::current();
+    let fell_back = rizzdb_query::run_falling_back(&old, &planned, &ctx).unwrap();
+    assert_eq!(fell_back.to_rows(), want.to_rows());
     assert!(matches!(
         execute(&old, &q.clone().force_access_path(AccessPath::Index)),
         Err(rizzdb_core::Error::AccessPathUnavailable { .. })

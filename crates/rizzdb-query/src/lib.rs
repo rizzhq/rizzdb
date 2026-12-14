@@ -76,7 +76,9 @@ pub use budget::{
     estimate_result_set_bytes, with_query_control, with_query_control_hook,
 };
 pub use coop::{EnsureCooperative, EvaluationType, PhysicalNode, PlanProperties, SchedulingType};
-pub use exec::{Trace, execute, execute_traced, execute_with_ctx, run, run_with_ctx};
+pub use exec::{
+    Trace, execute, execute_traced, execute_with_ctx, run, run_falling_back, run_with_ctx,
+};
 pub use facets::{
     FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,
     facet_rows_after, facets,
