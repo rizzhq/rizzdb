@@ -520,44 +520,6 @@ pub(crate) use scan::{
     exec_select_with_exprs, select_has_non_coercible_mixed_cmp, try_stream_select_with_exprs,
 };
 
-/// Statically infers the SQL [`DataType`] of `expr` using column and scalar-subquery resolvers
-/// via the unified SQL IR typing helpers (`ADR-0062`).
-pub(super) fn infer_expr_static_dt(
-    expr: &SqlExpr,
-    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
-    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
-) -> Option<DataType> {
-    infer_expr_type_with(expr, col_dt, subq_dt).as_data_type()
-}
-
-fn infer_expr_type_with(
-    expr: &SqlExpr,
-    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
-    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
-) -> rizzdb_sql::ExprType {
-    use rizzdb_sql::{ExprType, TypedExpr};
-    let mut cols: Vec<(String, DataType)> = Vec::new();
-    let mut quals: Vec<String> = Vec::new();
-    let mut seen: Vec<ColRef> = Vec::new();
-    collect_expr_cols(expr, &mut seen);
-    for c in seen {
-        if let Some(dt) = col_dt(&c) {
-            cols.push((c.column, dt));
-            quals.push(c.table.unwrap_or_default());
-        }
-    }
-    let bound = rizzdb_sql::bind_expr_in_meta_permissive(expr, &cols, &quals, &mut []);
-    let coerced = rizzdb_sql::TypeCoercer::coerce_expr(bound);
-    if let TypedExpr::ScalarSubquery { subquery, .. } = &coerced {
-        return subquery
-            .original
-            .as_deref()
-            .and_then(subq_dt)
-            .map_or(ExprType::Unknown, ExprType::Known);
-    }
-    coerced.expr_type()
-}
-
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
 /// column lookups; `ADR-0062`).
