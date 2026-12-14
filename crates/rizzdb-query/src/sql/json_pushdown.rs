@@ -14,8 +14,7 @@ use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
 use crate::reader::Reader;
 use crate::{CmpOp, Order, Scan, optimize, plan_logical};
 
-use super::expr_eval::select_item_name;
-use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
+use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, TypedExpr};
 
 /// Pre-ordered Top-N selection produced by walking a readable ordered index (or PK) intersected
 /// with a live `JsonBitmap` index.
@@ -37,13 +36,12 @@ pub(super) struct OrderedTopNPlan {
 pub(crate) struct JsonSubcolPlan {
     pub(super) table_id: TableId,
     pub(crate) def: std::sync::Arc<TableDef>,
-    pub(super) qualifier: String,
     pub(crate) needed_cols: Vec<ColumnId>,
     pub(super) range_filters: Vec<ValueRange>,
     pub(super) text_filters: Vec<TextFilter>,
     pub(super) json_filters: Vec<JsonPathFilter>,
     pub(crate) json_projs: Vec<JsonPathProj>,
-    pub(super) post_filter: Option<SqlExpr>,
+    pub(super) post_filter: Option<TypedExpr>,
     /// When selective, the `(index_name, exact_candidates)` chosen from a live `JsonBitmap` index.
     pub(super) json_bitmap: Option<(String, Vec<RowId>)>,
     /// Budget reservation covering `json_bitmap` `Vec<RowId>`, refunded automatically on drop.
@@ -57,8 +55,8 @@ pub(crate) struct JsonSubcolPlan {
 
 impl JsonSubcolPlan {
     /// The position in `json_projs` of the literal-path JSON extractor `expr`.
-    pub(super) fn json_proj_of(&self, expr: &SqlExpr) -> Option<usize> {
-        let (col_id, path, target) = parse_json_extract_call(expr, &self.def, &self.qualifier)?;
+    pub(super) fn json_proj_of(&self, expr: &TypedExpr) -> Option<usize> {
+        let (col_id, path, target) = parse_json_extract_call(expr, &self.def)?;
         self.json_projs
             .iter()
             .position(|jp| jp.column == col_id && jp.path == path && jp.target_type == target)
@@ -394,34 +392,40 @@ fn json_func_target_type(name: &str) -> Option<DataType> {
     }
 }
 
-fn resolve_table_col(c: &ColRef, def: &TableDef, qualifier: &str) -> Option<ColumnId> {
-    if let Some(t) = &c.table
-        && t != qualifier
-    {
+/// The column of `def` that `expr` reads in the statement's own scope.
+fn column_of(expr: &TypedExpr, def: &TableDef) -> Option<ColumnId> {
+    let TypedExpr::Column(c) = expr else {
+        return None;
+    };
+    if c.depth != 0 {
         return None;
     }
-    def.live_column_named(&c.column)
+    def.live_columns().nth(c.slot.0).map(|(cid, _)| cid)
+}
+
+/// The constant `expr` (`None` for anything else).
+fn literal_of(expr: &TypedExpr) -> Option<&Value> {
+    match expr {
+        TypedExpr::Literal(v, _) => Some(v),
+        _ => None,
+    }
 }
 
 fn parse_json_extract_call(
-    expr: &SqlExpr,
+    expr: &TypedExpr,
     def: &TableDef,
-    qualifier: &str,
 ) -> Option<(ColumnId, String, DataType)> {
-    let SqlExpr::Func { name, args } = expr else {
+    let TypedExpr::Func { name, args, .. } = expr else {
         return None;
     };
     let target = json_func_target_type(name)?;
     if args.len() != 2 {
         return None;
     }
-    let SqlExpr::Column(c) = &args[0] else {
+    let cid = column_of(&args[0], def)?;
+    let Some(Value::Text(raw_path)) = literal_of(&args[1]) else {
         return None;
     };
-    let SqlExpr::Literal(Value::Text(raw_path)) = &args[1] else {
-        return None;
-    };
-    let cid = resolve_table_col(c, def, qualifier)?;
     if def.columns[cid.index()].data_type != DataType::Json {
         return None;
     }
@@ -459,9 +463,9 @@ fn flip_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-fn flatten_and<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
+fn flatten_and<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
     match expr {
-        SqlExpr::And(a, b) => {
+        TypedExpr::And(a, b) => {
             flatten_and(a, out);
             flatten_and(b, out);
         }
@@ -470,24 +474,24 @@ fn flatten_and<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
 }
 
 fn try_extract_filter(
-    conj: &SqlExpr,
+    conj: &TypedExpr,
     def: &TableDef,
-    qualifier: &str,
     range_filters: &mut Vec<ValueRange>,
     text_filters: &mut Vec<TextFilter>,
     json_filters: &mut Vec<JsonPathFilter>,
 ) -> bool {
     match conj {
-        SqlExpr::Cmp(op, a, b) => {
+        TypedExpr::Cmp { op, lhs, rhs } => {
             // Plain column op literal (or literal op column).
-            let plain = match (a.as_ref(), b.as_ref()) {
-                (SqlExpr::Column(c), SqlExpr::Literal(v)) => Some((c, *op, v)),
-                (SqlExpr::Literal(v), SqlExpr::Column(c)) => Some((c, flip_cmp(*op), v)),
-                _ => None,
+            let plain = match (column_of(lhs, def), literal_of(rhs)) {
+                (Some(c), Some(v)) => Some((c, *op, v)),
+                _ => match (literal_of(lhs), column_of(rhs, def)) {
+                    (Some(v), Some(c)) => Some((c, flip_cmp(*op), v)),
+                    _ => None,
+                },
             };
-            if let Some((c, op, v)) = plain
+            if let Some((cid, op, v)) = plain
                 && *v != Value::Null
-                && let Some(cid) = resolve_table_col(c, def, qualifier)
                 && (op == CmpOp::Eq || def.columns[cid.index()].data_type.is_orderable())
                 && def.columns[cid.index()].data_type.admits(v)
                 && let Some(vr) = cmp_to_range(cid, op, v.clone())
@@ -496,13 +500,9 @@ fn try_extract_filter(
                 return true;
             }
             // Typed JSON extractor op literal (or literal op JSON extractor).
-            let json_side = match (a.as_ref(), b.as_ref()) {
-                (lhs, SqlExpr::Literal(v)) => {
-                    parse_json_extract_call(lhs, def, qualifier).map(|j| (j, *op, v))
-                }
-                (SqlExpr::Literal(v), rhs) => {
-                    parse_json_extract_call(rhs, def, qualifier).map(|j| (j, flip_cmp(*op), v))
-                }
+            let json_side = match (literal_of(lhs), literal_of(rhs)) {
+                (None, Some(v)) => parse_json_extract_call(lhs, def).map(|j| (j, *op, v)),
+                (Some(v), None) => parse_json_extract_call(rhs, def).map(|j| (j, flip_cmp(*op), v)),
                 _ => None,
             };
             if let Some(((cid, path, target), op, v)) = json_side
@@ -521,14 +521,12 @@ fn try_extract_filter(
             }
             false
         }
-        SqlExpr::Like {
+        TypedExpr::Like {
             expr,
             pattern,
             negated,
         } => {
-            if let (SqlExpr::Column(c), SqlExpr::Literal(Value::Text(pat))) =
-                (expr.as_ref(), pattern.as_ref())
-                && let Some(cid) = resolve_table_col(c, def, qualifier)
+            if let (Some(cid), Some(Value::Text(pat))) = (column_of(expr, def), literal_of(pattern))
                 && def.columns[cid.index()].data_type == DataType::Text
             {
                 text_filters.push(TextFilter::like(cid, pat, *negated));
@@ -541,13 +539,12 @@ fn try_extract_filter(
 }
 
 fn collect_refs(
-    expr: &SqlExpr,
+    expr: &TypedExpr,
     def: &TableDef,
-    qualifier: &str,
     needed_cols: &mut Vec<ColumnId>,
     json_projs: &mut Vec<JsonPathProj>,
 ) {
-    if let Some((cid, path, target)) = parse_json_extract_call(expr, def, qualifier) {
+    if let Some((cid, path, target)) = parse_json_extract_call(expr, def) {
         if !json_projs
             .iter()
             .any(|p| p.column == cid && p.path == path && p.target_type == target)
@@ -560,79 +557,29 @@ fn collect_refs(
         }
         return;
     }
-    match expr {
-        SqlExpr::Column(c) => {
-            if let Some(cid) = resolve_table_col(c, def, qualifier)
-                && !needed_cols.contains(&cid)
-            {
-                needed_cols.push(cid);
-            }
+    if let Some(cid) = column_of(expr, def) {
+        if !needed_cols.contains(&cid) {
+            needed_cols.push(cid);
         }
-        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
-        SqlExpr::Agg { arg, .. } => {
-            if let Some(a) = arg {
-                collect_refs(a, def, qualifier, needed_cols, json_projs);
-            }
-        }
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            collect_refs(a, def, qualifier, needed_cols, json_projs);
-            collect_refs(b, def, qualifier, needed_cols, json_projs);
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            collect_refs(a, def, qualifier, needed_cols, json_projs);
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            collect_refs(expr, def, qualifier, needed_cols, json_projs);
-            collect_refs(pattern, def, qualifier, needed_cols, json_projs);
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                collect_refs(op, def, qualifier, needed_cols, json_projs);
-            }
-            for (w, t) in branches {
-                collect_refs(w, def, qualifier, needed_cols, json_projs);
-                collect_refs(t, def, qualifier, needed_cols, json_projs);
-            }
-            if let Some(el) = else_expr {
-                collect_refs(el, def, qualifier, needed_cols, json_projs);
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                collect_refs(a, def, qualifier, needed_cols, json_projs);
-            }
-        }
-        SqlExpr::InSet { expr, .. } => {
-            collect_refs(expr, def, qualifier, needed_cols, json_projs);
-        }
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
+        return;
     }
+    expr.for_each_child(|c| collect_refs(c, def, needed_cols, json_projs));
 }
 
 /// Physical-optimizer entrypoint for non-aggregate JSON bitmap / subcolumn scans.
 pub(crate) fn plan_json_subcol_scan(
     reader: &impl Reader,
-    select: &SelectStmt,
+    b: &BoundSelect,
 ) -> Result<Option<JsonSubcolPlan>> {
-    Ok(try_plan_json_subcol_scan(reader, select, false))
+    Ok(try_plan_json_subcol_scan(reader, b, false))
 }
 
 /// Physical-optimizer entrypoint for aggregate JSON bitmap / subcolumn scans.
 pub(crate) fn plan_json_subcol_agg(
     reader: &impl Reader,
-    select: &SelectStmt,
+    b: &BoundSelect,
 ) -> Result<Option<JsonSubcolPlan>> {
-    Ok(try_plan_json_subcol_scan(reader, select, true))
+    Ok(try_plan_json_subcol_scan(reader, b, true))
 }
 
 /// Attempts to build a [`JsonSubcolPlan`] for a single-table query using JSON path extractors.
@@ -645,25 +592,23 @@ pub(crate) fn plan_json_subcol_agg(
 ///   pushable `WHERE` conjuncts (preserving index selectivity).
 pub(crate) fn try_plan_json_subcol_scan(
     reader: &impl Reader,
-    select: &SelectStmt,
+    b: &BoundSelect,
     aggregate: bool,
 ) -> Option<JsonSubcolPlan> {
-    if !select.joins.is_empty() {
+    if !b.joins.is_empty() || !b.unions.is_empty() || !b.ctes.is_empty() {
         return None;
     }
-    let from = select.from.as_ref()?;
-    if from.subquery.is_some() {
+    let Some(BoundFrom::Table { table_id, def, .. }) = &b.from else {
         return None;
-    }
-    let tid = reader.table_id(&from.name).ok()?;
-    let def = reader.table_def(tid).ok()?;
+    };
+    let tid = *table_id;
+    let def = std::sync::Arc::clone(def);
     if !def
         .live_columns()
         .any(|(_, c)| c.data_type == DataType::Json)
     {
         return None;
     }
-    let qualifier = from.alias.as_deref().unwrap_or(&from.name).to_owned();
 
     let is_non_agg = !aggregate;
 
@@ -671,14 +616,13 @@ pub(crate) fn try_plan_json_subcol_scan(
     let mut text_filters = Vec::new();
     let mut json_filters = Vec::new();
     let mut leftover = Vec::new();
-    if let Some(f) = &select.filter {
+    if let Some(f) = &b.filter {
         let mut conjs = Vec::new();
         flatten_and(f, &mut conjs);
         for c in conjs {
             if !try_extract_filter(
                 c,
                 &def,
-                &qualifier,
                 &mut range_filters,
                 &mut text_filters,
                 &mut json_filters,
@@ -689,76 +633,26 @@ pub(crate) fn try_plan_json_subcol_scan(
     }
     let post_filter = leftover
         .into_iter()
-        .reduce(|a, b| SqlExpr::And(Box::new(a), Box::new(b)));
+        .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)));
 
     let mut needed_cols: Vec<ColumnId> = Vec::new();
     let mut json_projs: Vec<JsonPathProj> = Vec::new();
-    if select
-        .items
-        .iter()
-        .any(|it| matches!(it, SelectItem::QualifiedWildcard(q) if q != &qualifier))
-    {
-        return None;
+    for p in &b.projections {
+        collect_refs(&p.expr, &def, &mut needed_cols, &mut json_projs);
     }
-    if select
-        .items
-        .iter()
-        .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)))
-    {
-        for (id, _) in def.live_columns() {
-            needed_cols.push(id);
+    for o in &b.order_by {
+        if let BoundOrderTarget::Expr(e) = &o.target {
+            collect_refs(e, &def, &mut needed_cols, &mut json_projs);
         }
     }
-    {
-        for item in &select.items {
-            match item {
-                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
-                SelectItem::Column { col, .. } => {
-                    if let Some(cid) = resolve_table_col(col, &def, &qualifier)
-                        && !needed_cols.contains(&cid)
-                    {
-                        needed_cols.push(cid);
-                    }
-                }
-                SelectItem::Agg { col: Some(c), .. } => {
-                    if let Some(cid) = resolve_table_col(c, &def, &qualifier)
-                        && !needed_cols.contains(&cid)
-                    {
-                        needed_cols.push(cid);
-                    }
-                }
-                SelectItem::Agg { col: None, .. } => {}
-                SelectItem::Expr { expr, .. } => {
-                    collect_refs(expr, &def, &qualifier, &mut needed_cols, &mut json_projs);
-                }
-            }
-        }
-        for o in &select.order_by {
-            match &o.target {
-                OrderTarget::Col(c) => {
-                    if let Some(cid) = resolve_table_col(c, &def, &qualifier)
-                        && !needed_cols.contains(&cid)
-                    {
-                        needed_cols.push(cid);
-                    }
-                }
-                OrderTarget::Expr(e) => {
-                    collect_refs(e, &def, &qualifier, &mut needed_cols, &mut json_projs);
-                }
-                OrderTarget::Agg { .. } | OrderTarget::Ordinal(_) => {}
-            }
-        }
+    for g in &b.group_by {
+        collect_refs(g, &def, &mut needed_cols, &mut json_projs);
     }
-    // A `GROUP BY` alias or ordinal names a select item, collected above; a name that resolves to
-    // no column of the table adds nothing.
-    for g in &select.group_by {
-        collect_refs(g, &def, &qualifier, &mut needed_cols, &mut json_projs);
-    }
-    if let Some(h) = &select.having {
-        collect_refs(h, &def, &qualifier, &mut needed_cols, &mut json_projs);
+    if let Some(h) = &b.having {
+        collect_refs(h, &def, &mut needed_cols, &mut json_projs);
     }
     if let Some(pf) = &post_filter {
-        collect_refs(pf, &def, &qualifier, &mut needed_cols, &mut json_projs);
+        collect_refs(pf, &def, &mut needed_cols, &mut json_projs);
     }
 
     if json_filters.is_empty() && json_projs.is_empty() {
@@ -810,9 +704,11 @@ pub(crate) fn try_plan_json_subcol_scan(
     };
 
     let ordered_top_n_shape = is_non_agg
-        && !select.distinct
-        && !select.order_by.is_empty()
-        && select.limit.is_some()
+        && !b.distinct
+        && !b.order_by.is_empty()
+        && b.limit.is_some()
+        && b.limit_expr.is_none()
+        && b.offset_expr.is_none()
         && post_filter.is_none()
         && text_filters.is_empty()
         && !json_filters.is_empty();
@@ -832,26 +728,24 @@ pub(crate) fn try_plan_json_subcol_scan(
             && json_filters
                 .iter()
                 .all(|jf| json_bitmap_covered_cols.contains(&jf.column))
-            && let Some(lim) = select.limit
+            && let Some(lim) = b.limit
             && let Some(top_n) = try_plan_ordered_json_top_n(
                 reader,
-                select,
+                b,
                 tid,
                 &def,
-                &qualifier,
                 &idxs,
                 &range_filters,
                 false,
                 cands,
                 idx_name,
                 lim,
-                select.offset.unwrap_or(0),
+                b.offset.unwrap_or(0),
             )
         {
             return Some(JsonSubcolPlan {
                 table_id: tid,
                 def,
-                qualifier,
                 needed_cols,
                 range_filters,
                 text_filters,
@@ -870,14 +764,7 @@ pub(crate) fn try_plan_json_subcol_scan(
     // Respect index plans when plain pushable WHERE conjuncts can use an index. When the plain
     // filter selects a scalar `BitmapScan`, retain it so we can intersect it with any live
     // `JsonBitmap` index rather than discarding the JSON index.
-    let pushed_scan = rizzdb_sql::bind_and_coerce_select(
-        &crate::reader::ReaderCatalog(reader),
-        select,
-        rizzdb_sql::BindMode::Strict,
-        &mut [],
-    )
-    .ok()
-    .and_then(|bound| super::vec_expr::pushed_filter_scan(&bound));
+    let pushed_scan = super::vec_expr::pushed_filter_scan(b);
     let mut scalar_bitmap_scan: Option<rizzdb_txn::BitmapScan> = None;
     let mut scalar_bitmap_est: Option<u64> = None;
     let mut scalar_bitmap_exact = false;
@@ -936,21 +823,20 @@ pub(crate) fn try_plan_json_subcol_scan(
             && json_filters
                 .iter()
                 .all(|jf| json_bitmap_covered_cols.contains(&jf.column))
-            && let Some(lim) = select.limit
+            && let Some(lim) = b.limit
         {
             ordered_top_n = try_plan_ordered_json_top_n(
                 reader,
-                select,
+                b,
                 tid,
                 &def,
-                &qualifier,
                 indexes.as_deref().unwrap_or(&[]),
                 &range_filters,
                 true,
                 &cands,
                 &idx_name,
                 lim,
-                select.offset.unwrap_or(0),
+                b.offset.unwrap_or(0),
             );
         }
 
@@ -970,10 +856,13 @@ pub(crate) fn try_plan_json_subcol_scan(
                 .table_rows_estimate(tid)
                 .unwrap_or_else(|| cands.len().saturating_mul(4));
             let cand_len = cands.len();
-            let unordered_limit = if is_non_agg && select.order_by.is_empty() && !select.distinct {
-                select
-                    .limit
-                    .map(|l| select.offset.unwrap_or(0).saturating_add(l))
+            let unordered_limit = if is_non_agg
+                && b.order_by.is_empty()
+                && !b.distinct
+                && b.limit_expr.is_none()
+                && b.offset_expr.is_none()
+            {
+                b.limit.map(|l| b.offset.unwrap_or(0).saturating_add(l))
             } else {
                 None
             };
@@ -1041,7 +930,6 @@ pub(crate) fn try_plan_json_subcol_scan(
     Some(JsonSubcolPlan {
         table_id: tid,
         def,
-        qualifier,
         needed_cols,
         range_filters,
         text_filters,
@@ -1055,81 +943,16 @@ pub(crate) fn try_plan_json_subcol_scan(
     })
 }
 
-/// Resolves `order_by` to plain non-nullable key-typed table columns for ordered-index walks.
-fn resolve_plain_order_cols(
-    order_by: &[OrderItem],
-    select: &SelectStmt,
-    def: &TableDef,
-    qualifier: &str,
-) -> Option<Vec<(ColumnId, Order)>> {
-    let mut expanded: Vec<(String, Option<ColumnId>)> = Vec::new();
-    for (i, item) in select.items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard => {
-                for (cid, col) in def.live_columns() {
-                    expanded.push((col.name.clone(), Some(cid)));
-                }
-            }
-            SelectItem::QualifiedWildcard(q) if q == qualifier => {
-                for (cid, col) in def.live_columns() {
-                    expanded.push((col.name.clone(), Some(cid)));
-                }
-            }
-            SelectItem::QualifiedWildcard(_) => return None,
-            SelectItem::Column { col, alias } => {
-                let cid = resolve_table_col(col, def, qualifier)?;
-                let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                expanded.push((name, Some(cid)));
-            }
-            SelectItem::Expr { expr, .. } => {
-                let name = select_item_name(item, i);
-                let cid = match expr {
-                    SqlExpr::Column(c) => resolve_table_col(c, def, qualifier),
-                    _ => None,
-                };
-                expanded.push((name, cid));
-            }
-            SelectItem::Agg { .. } => return None,
-        }
-        if rizzdb_sql::Limit::Columns.max() < expanded.len() {
-            return None;
-        }
-    }
-
-    let mut out = Vec::with_capacity(order_by.len());
-    for item in order_by {
-        let cid = match &item.target {
-            OrderTarget::Col(col) => {
-                if let Some(t) = &col.table {
-                    if t != qualifier {
-                        return None;
-                    }
-                    def.live_column_named(&col.column)?
-                } else {
-                    let matches: Vec<usize> = expanded
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (n, _))| *n == col.column)
-                        .map(|(i, _)| i)
-                        .collect();
-                    match matches.as_slice() {
-                        [one] => expanded[*one].1?,
-                        [] => def.live_column_named(&col.column)?,
-                        _ => return None,
-                    }
-                }
-            }
-            OrderTarget::Ordinal(n) => expanded.get(n.checked_sub(1)?)?.1?,
-            OrderTarget::Expr(SqlExpr::Column(c)) => {
-                if let Some(t) = &c.table
-                    && t != qualifier
-                {
-                    return None;
-                }
-                def.live_column_named(&c.column)?
-            }
-            _ => return None,
+/// Resolves `b`'s `ORDER BY` to plain non-nullable key-typed table columns for ordered-index
+/// walks.
+fn resolve_plain_order_cols(b: &BoundSelect, def: &TableDef) -> Option<Vec<(ColumnId, Order)>> {
+    let mut out = Vec::with_capacity(b.order_by.len());
+    for item in &b.order_by {
+        let expr = match &item.target {
+            BoundOrderTarget::OutputSlot(slot) => &b.projections.get(slot.0)?.expr,
+            BoundOrderTarget::Expr(e) => e,
         };
+        let cid = column_of(expr, def)?;
         let col_def = &def.columns[cid.index()];
         if col_def.nullable
             || !col_def.data_type.is_key_type()
@@ -1147,10 +970,9 @@ fn resolve_plain_order_cols(
 #[allow(clippy::too_many_arguments)]
 fn try_plan_ordered_json_top_n(
     reader: &impl Reader,
-    select: &SelectStmt,
+    b: &BoundSelect,
     tid: TableId,
     def: &TableDef,
-    qualifier: &str,
     indexes: &[IndexDef],
     range_filters: &[ValueRange],
     scalar_exact_in_cands: bool,
@@ -1165,7 +987,7 @@ fn try_plan_ordered_json_top_n(
     if take_n > WALK_PAGE_MAX {
         return None;
     }
-    let order_cols = resolve_plain_order_cols(&select.order_by, select, def, qualifier)?;
+    let order_cols = resolve_plain_order_cols(b, def)?;
     if limit == 0 || cands.is_empty() {
         return Some(OrderedTopNPlan {
             ordered_name: "empty".to_owned(),
@@ -1399,10 +1221,10 @@ fn try_plan_ordered_json_top_n(
     None
 }
 
-/// Whether `select` calls a JSON extractor anywhere.
-pub(super) fn select_has_json_extract(select: &SelectStmt) -> bool {
-    fn has(e: &SqlExpr) -> bool {
-        if let SqlExpr::Func { name, .. } = e
+/// Whether `b` calls a JSON extractor anywhere in its own clauses.
+pub(super) fn bound_has_json_extract(b: &BoundSelect) -> bool {
+    fn has(e: &TypedExpr) -> bool {
+        if let TypedExpr::Func { name, .. } = e
             && json_func_target_type(name).is_some()
         {
             return true;
@@ -1411,15 +1233,13 @@ pub(super) fn select_has_json_extract(select: &SelectStmt) -> bool {
         e.for_each_child(|c| found = found || has(c));
         found
     }
-    select.items.iter().any(|it| match it {
-        SelectItem::Expr { expr, .. } => has(expr),
-        _ => false,
-    }) || select.filter.as_ref().is_some_and(has)
-        || select.group_by.iter().any(has)
-        || select.having.as_ref().is_some_and(has)
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Expr(e) => has(e),
-            _ => false,
+    b.projections.iter().any(|p| has(&p.expr))
+        || b.filter.as_ref().is_some_and(has)
+        || b.group_by.iter().any(has)
+        || b.having.as_ref().is_some_and(has)
+        || b.order_by.iter().any(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => has(e),
+            BoundOrderTarget::OutputSlot(_) => false,
         })
 }
 
@@ -1450,37 +1270,36 @@ impl<R: Reader> super::subquery::virtual_reader::LazySource<R> for JsonScan {
     }
 }
 
-/// The JSON pushdown of `select`, when the planner picks one: shredded subcolumns,
-/// `JsonBitmap` candidates or an ordered top-N walk.
+/// The JSON pushdown of `b`, when the planner picks one: shredded subcolumns, `JsonBitmap`
+/// candidates or an ordered top-N walk.
 pub(super) fn pushdown<'a, R: Reader + 'a>(
     reader: &R,
-    select: &SelectStmt,
+    b: &BoundSelect,
 ) -> Result<Option<super::pushdown::Pushed<'a, R>>> {
     use crate::plan::optimizer::{OptimizeTarget, SqlPhysicalPlan, optimize_sql_physical};
-    let is_agg = rizzdb_sql::grouping::select_is_aggregate(select);
+    let is_agg = b.is_aggregate();
     let target = if is_agg {
         OptimizeTarget::JsonAgg
     } else {
         OptimizeTarget::JsonScan
     };
-    let mut plan = match optimize_sql_physical(reader, select, target, false)? {
+    let mut plan = match optimize_sql_physical(reader, b, target, false)? {
         SqlPhysicalPlan::JsonBitmapScan { plan } | SqlPhysicalPlan::JsonBitmapAgg { plan } => *plan,
         _ => return Ok(None),
     };
     let plan_line = plan.plan_line();
-    let qualifier = plan.qualifier.clone();
-    let base_len = plan.def.columns.len();
+    let computed: Vec<DataType> = plan.json_projs.iter().map(|jp| jp.target_type).collect();
     let mut rewritten = {
         let plan = &plan;
-        let mut subst = |e: &SqlExpr| -> Result<Option<SqlExpr>> {
-            Ok(plan
-                .json_proj_of(e)
-                .map(|k| super::pushdown::computed_ref(&qualifier, k)))
+        let mut subst = |e: &TypedExpr| -> Result<Option<TypedExpr>> {
+            Ok(plan.json_proj_of(e).map(|k| {
+                super::pushdown::computed_column(b, &plan.def, k, plan.json_projs[k].target_type)
+            }))
         };
-        super::pushdown::rewrite_select(
-            select,
+        super::pushdown::rewrite_bound(
+            b,
             &plan.def,
-            &qualifier,
+            &computed,
             plan.post_filter.as_ref(),
             &mut subst,
         )?
@@ -1489,23 +1308,22 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
         // The walk already skipped `OFFSET`.
         rewritten.offset = None;
     }
-    let computed: Vec<DataType> = plan.json_projs.iter().map(|jp| jp.target_type).collect();
     let def = super::pushdown::overlay_def(&plan.def, &computed);
-    plan.needed_cols = super::pushdown::referenced_columns(&rewritten, &plan.def, &qualifier)
-        .into_iter()
-        .filter(|c| c.index() < base_len)
-        .collect();
-    let limit_hint = if !is_agg && select.order_by.is_empty() && !select.distinct {
-        select
-            .limit
-            .map(|l| select.offset.unwrap_or(0).saturating_add(l))
+    plan.needed_cols = super::pushdown::bound_referenced_columns(&rewritten, &plan.def);
+    let limit_hint = if !is_agg
+        && b.order_by.is_empty()
+        && !b.distinct
+        && b.limit_expr.is_none()
+        && b.offset_expr.is_none()
+    {
+        b.limit.map(|l| b.offset.unwrap_or(0).saturating_add(l))
     } else {
         None
     };
     Ok(Some(super::pushdown::Pushed {
         def,
         source: Box::new(JsonScan { plan, limit_hint }),
-        select: rewritten,
+        stmt: super::pushdown::PushedStmt::Bound(rewritten),
         plan_line,
         rows_final: false,
     }))

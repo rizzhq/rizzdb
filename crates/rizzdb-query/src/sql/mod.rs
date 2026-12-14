@@ -536,14 +536,14 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
     let rewritten = rewrite_json_dot_paths(reader, select);
     let select = rewritten.as_ref().unwrap_or(select);
-    if let Some(rs) = pushdown::exec_select(reader, select)? {
-        return Ok(rs);
-    }
     exec_select_typed(reader, select)
 }
 
 /// Binds a single-table `select` (ADR-0062).
-fn bind_select(reader: &impl Reader, select: &SelectStmt) -> Result<rizzdb_sql::BoundSelect> {
+pub(crate) fn bind_select(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Result<rizzdb_sql::BoundSelect> {
     rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
         rizzdb_sql::bind_and_coerce_select(
             &ReaderCatalog(reader),
@@ -562,10 +562,23 @@ fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<Result
     exec_bound_select(reader, &bound)
 }
 
-/// Runs the bound statement `bound` of a single table or a join (no FTS /
-/// JSON pushdown): a join on the join tree; one table on the plain plan when the statement
-/// lowers to it, else on the typed operators, which evaluate any bound statement.
+/// Runs the bound statement `bound` of a single table or a join: through its FTS pushdown when
+/// it calls a full-text function; a join on the join tree; one table on the plain plan when the
+/// statement lowers to it, else on the typed operators, which evaluate any bound statement.
 pub(super) fn exec_bound_select(
+    reader: &impl Reader,
+    bound: &rizzdb_sql::BoundSelect,
+) -> Result<ResultSet> {
+    if let Some(rs) = pushdown::exec_bound(reader, bound)? {
+        return Ok(rs);
+    }
+    exec_bound_unpushed(reader, bound)
+}
+
+/// [`exec_bound_select`] without the pushdowns: the entry for a reader that a pushdown or the
+/// row executor already wrapped in a `VirtualReader`, which must not wrap it again (each wrap is a
+/// new reader type, so a cycle of wraps never stops monomorphizing).
+pub(super) fn exec_bound_unpushed(
     reader: &impl Reader,
     bound: &rizzdb_sql::BoundSelect,
 ) -> Result<ResultSet> {
@@ -673,7 +686,7 @@ fn exec_select_stream(
                 return Ok(total);
             }
         } else if let Some(total) =
-            expr_eval::try_stream_select_with_exprs(reader, eff, &bound, &mut sink)?
+            expr_eval::try_stream_select_with_exprs(reader, &bound, &mut sink)?
         {
             return Ok(total);
         }
@@ -956,7 +969,9 @@ fn exec_explain(
         let rows = rs?.row_count();
         return Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")));
     }
-    if let Some(plan) = fts_pushdown::explain_fts_select(reader, select)? {
+    if fts_pushdown::select_has_fts_expr(select)
+        && let Some(plan) = fts_pushdown::explain_fts_select(reader, &bind_select(reader, select)?)?
+    {
         return Ok(plan);
     }
     let cat = pg_catalog::CatalogReader::new(reader);

@@ -6,7 +6,7 @@
 //! validated by [`super::sanity_checker::verify_sql_physical_plan`].
 
 use rizzdb_core::{ColumnId, DataType, KeyRange, Result, TableDef, TableId, Value};
-use rizzdb_sql::SelectStmt;
+use rizzdb_sql::BoundSelect;
 
 use crate::reader::Reader;
 use crate::sql::fts_pushdown::FtsSelectPlan;
@@ -101,55 +101,26 @@ impl SqlPhysicalPlan {
 /// Mode requested by the caller when running [`PhysicalOptimizer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OptimizeTarget {
-    /// Full-text search access-path rules.
-    Fts,
     /// JSON bitmap / shredded-subcolumn scan rules.
     JsonScan,
     /// JSON bitmap / shredded-subcolumn aggregate rules.
     JsonAgg,
 }
 
-/// One physical optimization rule lowering a [`SelectStmt`] into a specialized
+/// One physical optimization rule lowering a [`BoundSelect`] into a specialized
 /// [`SqlPhysicalPlan`].
 pub(crate) trait PhysicalOptimizerRule<R: Reader> {
     /// Rule name for diagnostics.
     fn name(&self) -> &'static str;
 
-    /// Attempts to refine `plan` using `reader` and `select`. Rules that do not apply return
+    /// Attempts to refine `plan` using `reader` and `b`. Rules that do not apply return
     /// `Ok(plan)` unchanged.
     fn optimize(
         &self,
         reader: &R,
-        select: &SelectStmt,
+        b: &BoundSelect,
         plan: SqlPhysicalPlan,
     ) -> Result<SqlPhysicalPlan>;
-}
-
-/// Rule lowering single-table `FTS_MATCH` / `BM25` Block-Max WAND queries into
-/// [`SqlPhysicalPlan::FtsPushdown`].
-pub(crate) struct FtsPushdownRule;
-
-impl<R: Reader> PhysicalOptimizerRule<R> for FtsPushdownRule {
-    fn name(&self) -> &'static str {
-        "fts_pushdown"
-    }
-
-    fn optimize(
-        &self,
-        reader: &R,
-        select: &SelectStmt,
-        plan: SqlPhysicalPlan,
-    ) -> Result<SqlPhysicalPlan> {
-        if !matches!(plan, SqlPhysicalPlan::Generic) {
-            return Ok(plan);
-        }
-        match crate::sql::fts_pushdown::plan_fts_select(reader, select)? {
-            Some(fts_plan) => Ok(SqlPhysicalPlan::FtsPushdown {
-                plan: Box::new(fts_plan),
-            }),
-            None => Ok(plan),
-        }
-    }
 }
 
 /// Rule lowering single-table JSON bitmap / shredded subcolumn scan queries into
@@ -164,13 +135,13 @@ impl<R: Reader> PhysicalOptimizerRule<R> for JsonBitmapScanRule {
     fn optimize(
         &self,
         reader: &R,
-        select: &SelectStmt,
+        b: &BoundSelect,
         plan: SqlPhysicalPlan,
     ) -> Result<SqlPhysicalPlan> {
         if !matches!(plan, SqlPhysicalPlan::Generic) {
             return Ok(plan);
         }
-        match crate::sql::json_pushdown::plan_json_subcol_scan(reader, select)? {
+        match crate::sql::json_pushdown::plan_json_subcol_scan(reader, b)? {
             Some(jp) => Ok(SqlPhysicalPlan::JsonBitmapScan { plan: Box::new(jp) }),
             None => Ok(plan),
         }
@@ -189,13 +160,13 @@ impl<R: Reader> PhysicalOptimizerRule<R> for JsonBitmapAggRule {
     fn optimize(
         &self,
         reader: &R,
-        select: &SelectStmt,
+        b: &BoundSelect,
         plan: SqlPhysicalPlan,
     ) -> Result<SqlPhysicalPlan> {
         if !matches!(plan, SqlPhysicalPlan::Generic) {
             return Ok(plan);
         }
-        match crate::sql::json_pushdown::plan_json_subcol_agg(reader, select)? {
+        match crate::sql::json_pushdown::plan_json_subcol_agg(reader, b)? {
             Some(jp) => Ok(SqlPhysicalPlan::JsonBitmapAgg { plan: Box::new(jp) }),
             None => Ok(plan),
         }
@@ -207,23 +178,19 @@ impl<R: Reader> PhysicalOptimizerRule<R> for JsonBitmapAggRule {
 /// when `verify_always` is `true`).
 pub(crate) fn optimize_sql_physical<R: Reader>(
     reader: &R,
-    select: &SelectStmt,
+    b: &BoundSelect,
     target: OptimizeTarget,
     verify_always: bool,
 ) -> Result<SqlPhysicalPlan> {
     crate::budget::check_cancel()?;
     let (rule_name, plan) = match target {
-        OptimizeTarget::Fts => (
-            <FtsPushdownRule as PhysicalOptimizerRule<R>>::name(&FtsPushdownRule),
-            FtsPushdownRule.optimize(reader, select, SqlPhysicalPlan::Generic)?,
-        ),
         OptimizeTarget::JsonScan => (
             <JsonBitmapScanRule as PhysicalOptimizerRule<R>>::name(&JsonBitmapScanRule),
-            JsonBitmapScanRule.optimize(reader, select, SqlPhysicalPlan::Generic)?,
+            JsonBitmapScanRule.optimize(reader, b, SqlPhysicalPlan::Generic)?,
         ),
         OptimizeTarget::JsonAgg => (
             <JsonBitmapAggRule as PhysicalOptimizerRule<R>>::name(&JsonBitmapAggRule),
-            JsonBitmapAggRule.optimize(reader, select, SqlPhysicalPlan::Generic)?,
+            JsonBitmapAggRule.optimize(reader, b, SqlPhysicalPlan::Generic)?,
         ),
     };
     if cfg!(debug_assertions) || verify_always {
@@ -291,7 +258,14 @@ mod tests {
         .unwrap() else {
             panic!("expected SELECT");
         };
-        let fts_plan = optimize_sql_physical(&ro, &fts_sel, OptimizeTarget::Fts, true).unwrap();
+        let fts_bound = crate::sql::bind_select(&ro, &fts_sel).unwrap();
+        let fts_plan = crate::sql::fts_pushdown::plan_fts_select(&ro, &fts_bound)
+            .unwrap()
+            .expect("an FTS plan");
+        let fts_plan = finalize_sql_physical_plan(SqlPhysicalPlan::FtsPushdown {
+            plan: Box::new(fts_plan),
+        })
+        .unwrap();
         assert_eq!(fts_plan.kind_name(), "FtsPushdown");
 
         let Statement::Select(json_sel) = parse_sql(
@@ -301,8 +275,13 @@ mod tests {
         .unwrap() else {
             panic!("expected SELECT");
         };
-        let json_plan =
-            optimize_sql_physical(&ro, &json_sel, OptimizeTarget::JsonScan, true).unwrap();
+        let json_plan = optimize_sql_physical(
+            &ro,
+            &crate::sql::bind_select(&ro, &json_sel).unwrap(),
+            OptimizeTarget::JsonScan,
+            true,
+        )
+        .unwrap();
         assert_eq!(json_plan.kind_name(), "JsonBitmapScan");
 
         let Statement::Select(json_agg) = parse_sql(
@@ -312,8 +291,13 @@ mod tests {
         .unwrap() else {
             panic!("expected SELECT");
         };
-        let agg_plan =
-            optimize_sql_physical(&ro, &json_agg, OptimizeTarget::JsonAgg, true).unwrap();
+        let agg_plan = optimize_sql_physical(
+            &ro,
+            &crate::sql::bind_select(&ro, &json_agg).unwrap(),
+            OptimizeTarget::JsonAgg,
+            true,
+        )
+        .unwrap();
         assert_eq!(agg_plan.kind_name(), "JsonBitmapAgg");
 
         // PK point/range/IN prepared fast paths respect cancellation and output aliases uniformly.

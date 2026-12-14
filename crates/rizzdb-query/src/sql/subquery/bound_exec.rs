@@ -315,7 +315,7 @@ impl<R: Reader> Relations for VirtualReader<'_, R> {
         super::exec_in_virtual(self, stmt)
     }
     fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
-        super::super::exec_bound_select(self, b)
+        super::super::exec_bound_unpushed(self, b)
     }
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
@@ -358,7 +358,7 @@ impl<R: Reader> Relations for Direct<'_, R> {
     fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
         // The statements run here read plain columns of tables: the plain plan or the join
         // tree, never a pushdown (which would wrap the reader again).
-        super::super::exec_bound_select(self.0, b)
+        super::super::exec_bound_unpushed(self.0, b)
     }
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint::default()

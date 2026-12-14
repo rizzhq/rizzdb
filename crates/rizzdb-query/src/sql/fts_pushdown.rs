@@ -17,8 +17,9 @@ use rizzdb_txn::Candidates;
 use crate::Order;
 use crate::reader::Reader;
 
-use super::expr_eval::{cmp_order_val, reconcile_sort_keys, select_item_name};
-use super::parser::{ColRef, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlExpr};
+use rizzdb_sql::{BoundFrom, BoundOrderItem, BoundOrderTarget, BoundSelect, TypedExpr};
+
+use super::expr_eval::{cmp_order_val, reconcile_sort_keys};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
@@ -37,57 +38,37 @@ fn is_fts_func_name(name: &str) -> bool {
     matches!(name, "FTS_MATCH" | "FTS_MATCH_COLS" | "BM25")
 }
 
-fn expr_has_fts(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Func { name, args } => is_fts_func_name(name) || args.iter().any(expr_has_fts),
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => expr_has_fts(a) || expr_has_fts(b),
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            expr_has_fts(a)
-        }
-        SqlExpr::Like { expr, pattern, .. } => expr_has_fts(expr) || expr_has_fts(pattern),
-        SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_has_fts),
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_has_fts)
-                || branches
-                    .iter()
-                    .any(|(w, t)| expr_has_fts(w) || expr_has_fts(t))
-                || else_expr.as_deref().is_some_and(expr_has_fts)
-        }
-        SqlExpr::InSet { expr, .. } => expr_has_fts(expr),
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
+fn expr_has_fts(expr: &TypedExpr) -> bool {
+    if let TypedExpr::Func { name, .. } = expr
+        && is_fts_func_name(name)
+    {
+        return true;
     }
+    let mut hit = false;
+    expr.for_each_child(|c| hit |= expr_has_fts(c));
+    hit
 }
 
-/// Returns `true` if any clause of `select` references `FTS_MATCH`, `MATCH ... AGAINST`, or `BM25`.
-pub(super) fn select_has_fts_expr(select: &SelectStmt) -> bool {
-    select.filter.as_ref().is_some_and(expr_has_fts)
-        || select.having.as_ref().is_some_and(expr_has_fts)
-        || select.group_by.iter().any(expr_has_fts)
-        || select.items.iter().any(|it| match it {
-            SelectItem::Expr { expr, .. } => expr_has_fts(expr),
-            _ => false,
-        })
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Expr(e) => expr_has_fts(e),
-            _ => false,
-        })
+/// The expressions `b` evaluates over its own rows.
+fn statement_exprs(b: &BoundSelect) -> impl Iterator<Item = &TypedExpr> {
+    b.filter
+        .iter()
+        .chain(&b.group_by)
+        .chain(&b.having)
+        .chain(b.projections.iter().map(|p| &p.expr))
+        .chain(b.order_by.iter().filter_map(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
 }
 
-fn split_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
-    if let SqlExpr::And(a, b) = expr {
+/// Whether any clause of `b` calls `FTS_MATCH`, `MATCH ... AGAINST` or `BM25`.
+pub(super) fn bound_has_fts(b: &BoundSelect) -> bool {
+    statement_exprs(b).any(expr_has_fts)
+}
+
+fn split_conjuncts<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
+    if let TypedExpr::And(a, b) = expr {
         split_conjuncts(a, out);
         split_conjuncts(b, out);
     } else {
@@ -95,13 +76,21 @@ fn split_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
     }
 }
 
-fn literal_text(expr: &SqlExpr, context: &str) -> Result<Option<String>> {
+fn literal_text(expr: &TypedExpr, context: &str) -> Result<Option<String>> {
     match expr {
-        SqlExpr::Literal(Value::Text(s)) => Ok(Some(s.to_string())),
-        SqlExpr::Literal(Value::Null) => Ok(None),
+        TypedExpr::Literal(Value::Text(s), _) => Ok(Some(s.to_string())),
+        TypedExpr::Literal(Value::Null, _) => Ok(None),
         _ => Err(invalid(format!(
             "{context} expects a TEXT literal or parameter"
         ))),
+    }
+}
+
+/// The table column a local column expression reads.
+fn column_of(expr: &TypedExpr, def: &TableDef) -> Option<ColumnId> {
+    match expr {
+        TypedExpr::Column(b) if b.depth == 0 => def.live_columns().nth(b.slot.0).map(|(id, _)| id),
+        _ => None,
     }
 }
 
@@ -174,11 +163,11 @@ fn resolve_cols_fts_index<'a>(
 /// Parses an `FTS_MATCH` or `FTS_MATCH_COLS` call into `Some(Some(spec))` (valid non-null query),
 /// `Some(None)` (NULL query -> always false), or `None` (not an FTS match function).
 fn parse_fts_match_call(
-    expr: &SqlExpr,
+    expr: &TypedExpr,
     def: &TableDef,
     indexes: &[IndexDef],
 ) -> Result<Option<Option<FtsSpec>>> {
-    let SqlExpr::Func { name, args } = expr else {
+    let TypedExpr::Func { name, args, .. } = expr else {
         return Ok(None);
     };
     match name.as_str() {
@@ -218,14 +207,8 @@ fn parse_fts_match_call(
             }
             let mut cols = Vec::with_capacity(args.len() - 1);
             for a in &args[..args.len() - 1] {
-                let SqlExpr::Column(c) = a else {
-                    return Err(invalid("MATCH (...) expects column names"));
-                };
                 let cid =
-                    def.live_column_named(&c.column)
-                        .ok_or_else(|| Error::UnknownColumnName {
-                            name: c.column.clone(),
-                        })?;
+                    column_of(a, def).ok_or_else(|| invalid("MATCH (...) expects column names"))?;
                 cols.push(cid);
             }
             let idx = resolve_cols_fts_index(def, indexes, &cols)?;
@@ -252,12 +235,12 @@ enum DefaultBm25<'a> {
 
 /// Parses a `BM25` call into `Some(Some(spec))`, `Some(None)` (NULL query -> 0.0), or `None`.
 fn parse_bm25_call(
-    expr: &SqlExpr,
+    expr: &TypedExpr,
     def: &TableDef,
     indexes: &[IndexDef],
     default_spec: DefaultBm25<'_>,
 ) -> Result<Option<Option<FtsSpec>>> {
-    let SqlExpr::Func { name, args } = expr else {
+    let TypedExpr::Func { name, args, .. } = expr else {
         return Ok(None);
     };
     if name != "BM25" {
@@ -302,7 +285,7 @@ fn parse_bm25_call(
 
 /// Collects all distinct `FTS_MATCH*` and `BM25` specs anywhere inside `expr`.
 fn collect_expr_fts_specs(
-    expr: &SqlExpr,
+    expr: &TypedExpr,
     def: &TableDef,
     indexes: &[IndexDef],
     default_spec: DefaultBm25<'_>,
@@ -325,119 +308,57 @@ fn collect_expr_fts_specs(
         }
         return Ok(());
     }
-    match expr {
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                collect_expr_fts_specs(a, def, indexes, default_spec, match_specs, bm25_specs)?;
-            }
+    let mut res = Ok(());
+    expr.for_each_child(|c| {
+        if res.is_ok() {
+            res = collect_expr_fts_specs(c, def, indexes, default_spec, match_specs, bm25_specs);
         }
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            collect_expr_fts_specs(a, def, indexes, default_spec, match_specs, bm25_specs)?;
-            collect_expr_fts_specs(b, def, indexes, default_spec, match_specs, bm25_specs)?;
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            collect_expr_fts_specs(a, def, indexes, default_spec, match_specs, bm25_specs)?;
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            collect_expr_fts_specs(expr, def, indexes, default_spec, match_specs, bm25_specs)?;
-            collect_expr_fts_specs(pattern, def, indexes, default_spec, match_specs, bm25_specs)?;
-        }
-        SqlExpr::Agg { arg, .. } => {
-            if let Some(a) = arg {
-                collect_expr_fts_specs(a, def, indexes, default_spec, match_specs, bm25_specs)?;
-            }
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(o) = operand {
-                collect_expr_fts_specs(o, def, indexes, default_spec, match_specs, bm25_specs)?;
-            }
-            for (w, t) in branches {
-                collect_expr_fts_specs(w, def, indexes, default_spec, match_specs, bm25_specs)?;
-                collect_expr_fts_specs(t, def, indexes, default_spec, match_specs, bm25_specs)?;
-            }
-            if let Some(el) = else_expr {
-                collect_expr_fts_specs(el, def, indexes, default_spec, match_specs, bm25_specs)?;
-            }
-        }
-        SqlExpr::InSet { expr, .. } => {
-            collect_expr_fts_specs(expr, def, indexes, default_spec, match_specs, bm25_specs)?;
-        }
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
-    }
-    Ok(())
+    });
+    res
 }
 
-/// Collects non-FTS column references inside `expr` (skips columns inside `FTS_MATCH_COLS`).
-fn collect_non_fts_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
-    if let SqlExpr::Func { name, .. } = expr
-        && is_fts_func_name(name)
-    {
-        return;
-    }
+/// The table columns `expr` reads outside FTS calls; `None` when it reads anything else (an
+/// outer column, a subquery).
+fn non_fts_columns(expr: &TypedExpr, def: &TableDef, out: &mut BTreeSet<ColumnId>) -> Option<()> {
     match expr {
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                collect_non_fts_cols(a, out);
-            }
+        TypedExpr::Func { name, .. } if is_fts_func_name(name) => Some(()),
+        TypedExpr::Column(_) => {
+            out.insert(column_of(expr, def)?);
+            Some(())
         }
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            collect_non_fts_cols(a, out);
-            collect_non_fts_cols(b, out);
+        TypedExpr::UnresolvedColumn(_)
+        | TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::ScalarSubquery { .. }
+        | TypedExpr::ArraySubquery { .. } => None,
+        _ => {
+            let mut ok = Some(());
+            expr.for_each_child(|c| {
+                if ok.is_some() {
+                    ok = non_fts_columns(c, def, out);
+                }
+            });
+            ok
         }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => collect_non_fts_cols(a, out),
-        SqlExpr::Like { expr, pattern, .. } => {
-            collect_non_fts_cols(expr, out);
-            collect_non_fts_cols(pattern, out);
-        }
-        SqlExpr::Agg { arg, .. } => {
-            if let Some(a) = arg {
-                collect_non_fts_cols(a, out);
-            }
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(o) = operand {
-                collect_non_fts_cols(o, out);
-            }
-            for (w, t) in branches {
-                collect_non_fts_cols(w, out);
-                collect_non_fts_cols(t, out);
-            }
-            if let Some(el) = else_expr {
-                collect_non_fts_cols(el, out);
-            }
-        }
-        SqlExpr::Column(c) => out.push(c.clone()),
-        SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
     }
+}
+
+/// `expr` reading the row laid out as `cols` (each table column read at its position there).
+fn over_columns(expr: &TypedExpr, def: &TableDef, cols: &[ColumnId]) -> TypedExpr {
+    let mut e = expr.clone();
+    fn walk(e: &mut TypedExpr, def: &TableDef, cols: &[ColumnId]) {
+        if let TypedExpr::Column(b) = e {
+            if let Some(cid) = def.live_columns().nth(b.slot.0).map(|(id, _)| id)
+                && let Some(pos) = cols.iter().position(|c| *c == cid)
+            {
+                b.slot = rizzdb_sql::SlotId(pos);
+            }
+            return;
+        }
+        e.for_each_child_mut(|c| walk(c, def, cols));
+    }
+    walk(&mut e, def, cols);
+    e
 }
 
 /// Resolved non-FTS trailing tie-breaker expression for `ORDER BY bm25(...) DESC, ... LIMIT k`.
@@ -446,8 +367,8 @@ enum TieKeyExpr {
     /// Direct live column of the base table (enables zero-alloc column extraction and PK /
     /// ordered-index tie-group walks).
     Col(ColumnId),
-    /// General non-FTS SQL expression evaluated over `tie_cols`.
-    Expr(SqlExpr),
+    /// General non-FTS expression over the row of `tie_cols`.
+    Expr(TypedExpr),
 }
 
 /// Planned Block-Max WAND Top-K pushdown for `WHERE fts_match(...) ORDER BY bm25(...) DESC [, ...]
@@ -458,8 +379,6 @@ struct TopKBm25Plan {
     offset: usize,
     tie_keys: Vec<(TieKeyExpr, Order)>,
     tie_cols: Vec<ColumnId>,
-    tie_meta: Vec<(String, DataType)>,
-    tie_quals: Vec<String>,
 }
 
 /// Planned single-table SQL FTS query.
@@ -471,7 +390,7 @@ pub(crate) struct FtsSelectPlan {
     /// True when a `WHERE` FTS conjunct had a `NULL` query (always matches 0 rows).
     null_where_fts: bool,
     default_spec: Option<FtsSpec>,
-    post_filter: Option<SqlExpr>,
+    post_filter: Option<TypedExpr>,
     all_match_specs: Vec<FtsSpec>,
     all_bm25_specs: Vec<FtsSpec>,
     /// When `Some`, `ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT limit [OFFSET offset]`
@@ -509,278 +428,103 @@ impl FtsSelectPlan {
     }
 }
 
-fn resolve_table_col(col: &ColRef, def: &TableDef, qualifier: &str) -> Option<ColumnId> {
-    if let Some(t) = &col.table
-        && t != qualifier
-    {
-        return None;
+/// The expression an `ORDER BY` item of `b` sorts by.
+fn order_expr<'b>(b: &'b BoundSelect, item: &'b BoundOrderItem) -> Option<&'b TypedExpr> {
+    match &item.target {
+        BoundOrderTarget::OutputSlot(s) => b.projections.get(s.0).map(|p| &p.expr),
+        BoundOrderTarget::Expr(e) => Some(e),
     }
-    def.live_column_named(&col.column)
 }
 
-struct ResolvedTieKeys {
-    tie_keys: Vec<(TieKeyExpr, Order)>,
-    tie_cols: Vec<ColumnId>,
-    tie_meta: Vec<(String, DataType)>,
-    tie_quals: Vec<String>,
-}
+/// Tie-breaker keys with their directions, and the table columns they read.
+type TieKeys = (Vec<(TieKeyExpr, Order)>, Vec<ColumnId>);
 
-/// Resolves trailing `ORDER BY` items (`select.order_by[1..]`) into concrete non-FTS tie-breaker
-/// keys and the minimal set of table columns needed to evaluate them. Returns `None` if any
-/// trailing item references an FTS function, an aggregate, `Json`, an invalid ordinal, or an
-/// ambiguous alias (deferring cleanly to the general path).
+/// Resolves trailing `ORDER BY` items into non-FTS tie-breaker keys and the table columns they
+/// read. `None` if an item calls an FTS function or an aggregate, sorts a Json column, or reads
+/// anything but the table's columns (deferring to the general path).
 fn resolve_tie_keys(
-    order_tail: &[OrderItem],
-    select: &SelectStmt,
+    order_tail: &[BoundOrderItem],
+    b: &BoundSelect,
     def: &TableDef,
-    qualifier: &str,
-) -> Option<ResolvedTieKeys> {
-    if order_tail.is_empty() {
-        return Some(ResolvedTieKeys {
-            tie_keys: Vec::new(),
-            tie_cols: Vec::new(),
-            tie_meta: Vec::new(),
-            tie_quals: Vec::new(),
-        });
-    }
-
-    enum SelectTarget {
-        Col(ColumnId),
-        Expr(SqlExpr),
-        Fts,
-    }
-
-    let mut expanded: Vec<(String, SelectTarget)> = Vec::new();
-    for (i, item) in select.items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard => {
-                for (cid, col) in def.live_columns() {
-                    expanded.push((col.name.clone(), SelectTarget::Col(cid)));
-                }
-            }
-            SelectItem::QualifiedWildcard(q) if q == qualifier => {
-                for (cid, col) in def.live_columns() {
-                    expanded.push((col.name.clone(), SelectTarget::Col(cid)));
-                }
-            }
-            SelectItem::QualifiedWildcard(_) => return None,
-            SelectItem::Column { col, alias } => {
-                let cid = resolve_table_col(col, def, qualifier)?;
-                let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                expanded.push((name, SelectTarget::Col(cid)));
-            }
-            SelectItem::Expr { expr, .. } => {
-                let name = select_item_name(item, i);
-                if expr_has_fts(expr) {
-                    expanded.push((name, SelectTarget::Fts));
-                } else if let SqlExpr::Column(c) = expr {
-                    let cid = resolve_table_col(c, def, qualifier)?;
-                    expanded.push((name, SelectTarget::Col(cid)));
-                } else {
-                    expanded.push((name, SelectTarget::Expr(expr.clone())));
-                }
-            }
-            SelectItem::Agg { .. } => return None,
-        }
-        if rizzdb_sql::Limit::Columns.max() < expanded.len() {
+) -> Option<TieKeys> {
+    let mut keys = Vec::with_capacity(order_tail.len());
+    let mut cols: BTreeSet<ColumnId> = BTreeSet::new();
+    for item in order_tail {
+        let e = order_expr(b, item)?;
+        if expr_has_fts(e) || matches!(e, TypedExpr::Agg { .. }) {
             return None;
         }
-    }
-
-    let mut tie_keys = Vec::with_capacity(order_tail.len());
-    let mut tie_col_set: BTreeSet<ColumnId> = BTreeSet::new();
-    for item in order_tail {
-        let key_expr = match &item.target {
-            OrderTarget::Col(col) => {
-                if col.table.is_some() {
-                    let cid = resolve_table_col(col, def, qualifier)?;
-                    TieKeyExpr::Col(cid)
-                } else {
-                    let matches: Vec<usize> = expanded
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (n, _))| *n == col.column)
-                        .map(|(i, _)| i)
-                        .collect();
-                    match matches.as_slice() {
-                        [one] => match &expanded[*one].1 {
-                            SelectTarget::Col(cid) => TieKeyExpr::Col(*cid),
-                            SelectTarget::Expr(e) => TieKeyExpr::Expr(e.clone()),
-                            SelectTarget::Fts => return None,
-                        },
-                        [] => TieKeyExpr::Col(resolve_table_col(col, def, qualifier)?),
-                        _ => return None,
-                    }
-                }
-            }
-            OrderTarget::Ordinal(n) => {
-                let idx = n.checked_sub(1)?;
-                match &expanded.get(idx)?.1 {
-                    SelectTarget::Col(cid) => TieKeyExpr::Col(*cid),
-                    SelectTarget::Expr(e) => TieKeyExpr::Expr(e.clone()),
-                    SelectTarget::Fts => return None,
-                }
-            }
-            OrderTarget::Expr(e) => {
-                if expr_has_fts(e) {
-                    return None;
-                }
-                if let SqlExpr::Column(c) = e {
-                    TieKeyExpr::Col(resolve_table_col(c, def, qualifier)?)
-                } else {
-                    TieKeyExpr::Expr(e.clone())
-                }
-            }
-            OrderTarget::Agg { .. } => return None,
-        };
-        match &key_expr {
-            TieKeyExpr::Col(cid) => {
+        let key = match column_of(e, def) {
+            Some(cid) => {
                 if def.columns[cid.index()].data_type == DataType::Json {
                     return None;
                 }
-                tie_col_set.insert(*cid);
+                cols.insert(cid);
+                TieKeyExpr::Col(cid)
             }
-            TieKeyExpr::Expr(e) => {
-                let mut refs = Vec::new();
-                collect_non_fts_cols(e, &mut refs);
-                for c in refs {
-                    let cid = resolve_table_col(&c, def, qualifier)?;
-                    tie_col_set.insert(cid);
-                }
+            None => {
+                non_fts_columns(e, def, &mut cols)?;
+                TieKeyExpr::Expr(e.clone())
             }
-        }
-        tie_keys.push((key_expr, item.order));
+        };
+        keys.push((key, item.order));
     }
-
-    let tie_cols: Vec<ColumnId> = tie_col_set.into_iter().collect();
-    let tie_meta: Vec<(String, DataType)> = tie_cols
-        .iter()
-        .map(|cid| {
-            let col = &def.columns[cid.index()];
-            (col.name.clone(), col.data_type)
+    let cols: Vec<ColumnId> = cols.into_iter().collect();
+    let keys = keys
+        .into_iter()
+        .map(|(k, o)| match k {
+            TieKeyExpr::Expr(e) => (TieKeyExpr::Expr(over_columns(&e, def, &cols)), o),
+            col => (col, o),
         })
         .collect();
-    let tie_quals = vec![qualifier.to_owned(); tie_cols.len()];
-    Some(ResolvedTieKeys {
-        tie_keys,
-        tie_cols,
-        tie_meta,
-        tie_quals,
-    })
+    Some((keys, cols))
 }
 
-/// Checks if `order` orders descending by a `BM25` expression matching `spec` (either directly,
-/// by SELECT alias, or by 1-based ordinal).
+/// Whether `order` sorts descending by a `BM25` call matching `spec`.
 fn order_matches_bm25_desc(
-    order: &OrderItem,
-    select: &SelectStmt,
+    order: &BoundOrderItem,
+    b: &BoundSelect,
     def: &TableDef,
     indexes: &[IndexDef],
     spec: &FtsSpec,
 ) -> bool {
-    if !order.order.is_desc() {
-        return false;
-    }
-    let check_expr = |e: &SqlExpr| -> bool {
-        matches!(
-            parse_bm25_call(e, def, indexes, DefaultBm25::Spec(spec)),
-            Ok(Some(Some(ref s))) if s == spec
-        )
-    };
-    let live_cols: Vec<&str> = def.live_columns().map(|(_, c)| c.name.as_str()).collect();
-    match &order.target {
-        OrderTarget::Expr(e) => check_expr(e),
-        OrderTarget::Col(c) if c.table.is_none() => {
-            let mut match_count = 0usize;
-            let mut matched_bm25 = false;
-            for (i, item) in select.items.iter().enumerate() {
-                match item {
-                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                        for &col_name in &live_cols {
-                            if col_name == c.column {
-                                match_count += 1;
-                                matched_bm25 = false;
-                            }
-                        }
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        if select_item_name(item, i) == c.column {
-                            match_count += 1;
-                            matched_bm25 = check_expr(expr);
-                        }
-                    }
-                    _ => {
-                        if select_item_name(item, i) == c.column {
-                            match_count += 1;
-                            matched_bm25 = false;
-                        }
-                    }
-                }
-            }
-            match_count == 1 && matched_bm25
-        }
-        OrderTarget::Ordinal(ord) => {
-            let Some(target_idx) = ord.checked_sub(1) else {
-                return false;
-            };
-            let mut expanded_idx = 0usize;
-            for item in &select.items {
-                match item {
-                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                        expanded_idx += live_cols.len();
-                        if target_idx < expanded_idx {
-                            return false;
-                        }
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        if expanded_idx == target_idx {
-                            return check_expr(expr);
-                        }
-                        expanded_idx += 1;
-                    }
-                    _ => {
-                        if expanded_idx == target_idx {
-                            return false;
-                        }
-                        expanded_idx += 1;
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
+    order.order.is_desc()
+        && order_expr(b, order).is_some_and(|e| {
+            matches!(
+                parse_bm25_call(e, def, indexes, DefaultBm25::Spec(spec)),
+                Ok(Some(Some(ref s))) if s == spec
+            )
+        })
 }
 
 pub(crate) fn plan_fts_select(
     reader: &impl Reader,
-    select: &SelectStmt,
+    b: &BoundSelect,
 ) -> Result<Option<FtsSelectPlan>> {
-    if !select_has_fts_expr(select) {
+    if !bound_has_fts(b) {
         return Ok(None);
     }
-    if !select.joins.is_empty() {
+    if !b.joins.is_empty() {
         return Err(invalid(
             "fts_match / MATCH ... AGAINST / bm25 are currently supported on single-table queries",
         ));
     }
-    let Some(from) = &select.from else {
+    let Some(from) = &b.from else {
         return Err(invalid("fts_match / bm25 requires a FROM table"));
     };
-    if from.subquery.is_some() {
+    let BoundFrom::Table { table_id, def, .. } = from else {
         return Err(invalid(
             "fts_match / bm25 requires a base table in FROM, not a subquery",
         ));
-    }
-    let table_id = reader.table_id(&from.name)?;
-    let def = reader.table_def(table_id)?;
+    };
+    let table_id = *table_id;
+    let def = std::sync::Arc::clone(def);
     let indexes = reader.indexes_of(table_id);
-    let qualifier = from.alias.clone().unwrap_or_else(|| from.name.clone());
 
     let mut where_fts: Vec<FtsSpec> = Vec::new();
     let mut null_where_fts = false;
-    let mut rest_conjuncts: Vec<SqlExpr> = Vec::new();
-    if let Some(f) = &select.filter {
+    let mut rest_conjuncts: Vec<TypedExpr> = Vec::new();
+    if let Some(f) = &b.filter {
         let mut conj = Vec::new();
         split_conjuncts(f, &mut conj);
         for c in conj {
@@ -800,7 +544,7 @@ pub(crate) fn plan_fts_select(
     }
     let post_filter = rest_conjuncts
         .into_iter()
-        .reduce(|a, b| SqlExpr::And(Box::new(a), Box::new(b)));
+        .reduce(|a, c| TypedExpr::And(Box::new(a), Box::new(c)));
     let default_spec = if where_fts.len() == 1 && !null_where_fts {
         Some(where_fts[0].clone())
     } else {
@@ -814,90 +558,44 @@ pub(crate) fn plan_fts_select(
 
     let mut all_match_specs = where_fts.clone();
     let mut all_bm25_specs = Vec::new();
-    if let Some(pf) = &post_filter {
-        collect_expr_fts_specs(
-            pf,
-            &def,
-            &indexes,
-            default_bm25,
-            &mut all_match_specs,
-            &mut all_bm25_specs,
-        )?;
-    }
-    for item in &select.items {
-        if let SelectItem::Expr { expr, .. } = item {
-            collect_expr_fts_specs(
-                expr,
-                &def,
-                &indexes,
-                default_bm25,
-                &mut all_match_specs,
-                &mut all_bm25_specs,
-            )?;
-        }
-    }
-    for g in &select.group_by {
-        collect_expr_fts_specs(
-            g,
-            &def,
-            &indexes,
-            default_bm25,
-            &mut all_match_specs,
-            &mut all_bm25_specs,
-        )?;
-    }
-    if let Some(h) = &select.having {
-        collect_expr_fts_specs(
-            h,
-            &def,
-            &indexes,
-            default_bm25,
-            &mut all_match_specs,
-            &mut all_bm25_specs,
-        )?;
-    }
-    for o in &select.order_by {
-        if let OrderTarget::Expr(e) = &o.target {
-            collect_expr_fts_specs(
-                e,
-                &def,
-                &indexes,
-                default_bm25,
-                &mut all_match_specs,
-                &mut all_bm25_specs,
-            )?;
-        }
-    }
-
-    let is_agg = rizzdb_sql::grouping::select_is_aggregate(select);
-
-    if select
-        .items
+    let rest = post_filter
         .iter()
-        .any(|it| matches!(it, SelectItem::QualifiedWildcard(q) if q != &qualifier))
-    {
-        return Ok(None);
+        .chain(&b.group_by)
+        .chain(&b.having)
+        .chain(b.projections.iter().map(|p| &p.expr))
+        .chain(b.order_by.iter().filter_map(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }));
+    for e in rest {
+        collect_expr_fts_specs(
+            e,
+            &def,
+            &indexes,
+            default_bm25,
+            &mut all_match_specs,
+            &mut all_bm25_specs,
+        )?;
     }
+
     const TOP_K_BM25_MAX_ASK: usize = 4_096;
     let top_k_bm25 = if !null_where_fts
         && where_fts.len() == 1
         && post_filter.is_none()
-        && !is_agg
-        && !select.distinct
-        && !select.order_by.is_empty()
-        && let Some(lim) = select.limit
-        && select.offset.unwrap_or(0).saturating_add(lim) <= TOP_K_BM25_MAX_ASK
-        && order_matches_bm25_desc(&select.order_by[0], select, &def, &indexes, &where_fts[0])
-        && let Some(resolved) = resolve_tie_keys(&select.order_by[1..], select, &def, &qualifier)
+        && !b.is_aggregate()
+        && !b.distinct
+        && !b.order_by.is_empty()
+        && let Some(lim) = b.limit
+        && b.offset.unwrap_or(0).saturating_add(lim) <= TOP_K_BM25_MAX_ASK
+        && order_matches_bm25_desc(&b.order_by[0], b, &def, &indexes, &where_fts[0])
+        && let Some((tie_keys, tie_cols)) = resolve_tie_keys(&b.order_by[1..], b, &def)
     {
         Some(TopKBm25Plan {
             spec: where_fts[0].clone(),
             limit: lim,
-            offset: select.offset.unwrap_or(0),
-            tie_keys: resolved.tie_keys,
-            tie_cols: resolved.tie_cols,
-            tie_meta: resolved.tie_meta,
-            tie_quals: resolved.tie_quals,
+            offset: b.offset.unwrap_or(0),
+            tie_keys,
+            tie_cols,
         })
     } else {
         None
@@ -917,13 +615,10 @@ pub(crate) fn plan_fts_select(
     }))
 }
 
-/// Returns the `EXPLAIN` plan text for a single-table SQL FTS query, or `None` if `select` does
+/// Returns the `EXPLAIN` plan text for a single-table SQL FTS query, or `None` if `b` does
 /// not reference FTS functions.
-pub(super) fn explain_fts_select(
-    reader: &impl Reader,
-    select: &SelectStmt,
-) -> Result<Option<String>> {
-    let Some(plan) = plan_fts_select(reader, select)? else {
+pub(super) fn explain_fts_select(reader: &impl Reader, b: &BoundSelect) -> Result<Option<String>> {
+    let Some(plan) = plan_fts_select(reader, b)? else {
         return Ok(None);
     };
     Ok(Some(plan.plan_line()))
@@ -1079,15 +774,14 @@ fn select_by_tie_keys(
     }
     let take = take.min(rows.len());
     // Each expression key bound once over the tie columns (in `tie_cols` order).
-    let bound_keys: Vec<Option<rizzdb_sql::TypedExpr>> = tk
+    let bound_keys: Vec<Option<&TypedExpr>> = tk
         .tie_keys
         .iter()
         .map(|(expr, _)| match expr {
-            TieKeyExpr::Col(_) => Ok(None),
-            TieKeyExpr::Expr(e) => rizzdb_sql::bind_expr_in_meta(e, &tk.tie_meta, &tk.tie_quals)
-                .map(|b| Some(rizzdb_sql::TypeCoercer::coerce_expr(b))),
+            TieKeyExpr::Col(_) => None,
+            TieKeyExpr::Expr(e) => Some(e),
         })
-        .collect::<Result<_>>()?;
+        .collect();
 
     // Constant-only tie-breakers require no table fetch; evaluate once for validation.
     if tk.tie_cols.is_empty() {
@@ -1419,64 +1113,57 @@ impl<R: Reader> super::subquery::virtual_reader::LazySource<R> for FtsScan {
     }
 }
 
-/// The FTS pushdown of `select`: `WHERE`'s FTS conjuncts select the rows (or Block-Max WAND
-/// selects the top-K page of `ORDER BY bm25(...) DESC LIMIT k`), and every FTS call becomes a
-/// computed column.
+/// Whether `select` calls `FTS_MATCH`, `MATCH ... AGAINST` or `BM25` (a syntactic check: the
+/// pushdown itself plans from the bound statement).
+pub(super) fn select_has_fts_expr(select: &super::parser::SelectStmt) -> bool {
+    use super::parser::{OrderTarget, SelectItem, SqlExpr};
+    fn calls(e: &SqlExpr) -> bool {
+        if let SqlExpr::Func { name, .. } = e
+            && is_fts_func_name(name)
+        {
+            return true;
+        }
+        let mut hit = false;
+        e.for_each_child(|c| hit |= calls(c));
+        hit
+    }
+    select.filter.as_ref().is_some_and(calls)
+        || select.having.as_ref().is_some_and(calls)
+        || select.group_by.iter().any(calls)
+        || select.items.iter().any(|it| match it {
+            SelectItem::Expr { expr, .. } => calls(expr),
+            _ => false,
+        })
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => calls(e),
+            _ => false,
+        })
+}
+
+/// The FTS pushdown of `b`: `WHERE`'s FTS conjuncts select the rows (or Block-Max WAND selects
+/// the top-K page of `ORDER BY bm25(...) DESC LIMIT k`), and every FTS call becomes a computed
+/// column.
 pub(super) fn pushdown<'a, R: Reader + 'a>(
     reader: &R,
-    select: &SelectStmt,
+    b: &BoundSelect,
 ) -> Result<Option<super::pushdown::Pushed<'a, R>>> {
+    let Some(plan) = plan_fts_select(reader, b)? else {
+        return Ok(None);
+    };
     let crate::plan::optimizer::SqlPhysicalPlan::FtsPushdown { plan } =
-        crate::plan::optimizer::optimize_sql_physical(
-            reader,
-            select,
-            crate::plan::optimizer::OptimizeTarget::Fts,
-            false,
+        crate::plan::optimizer::finalize_sql_physical_plan(
+            crate::plan::optimizer::SqlPhysicalPlan::FtsPushdown {
+                plan: Box::new(plan),
+            },
         )?
     else {
         return Ok(None);
     };
-    let Some(from) = select.from.as_ref() else {
-        return Ok(None);
-    };
-    let qualifier = from.alias.clone().unwrap_or_else(|| from.name.clone());
     let n_match = plan.all_match_specs.len();
     let default_bm25 = match &plan.default_spec {
         Some(spec) => DefaultBm25::Spec(spec),
         None if plan.null_where_fts && plan.where_fts.is_empty() => DefaultBm25::NullQuery,
         None => DefaultBm25::None,
-    };
-    let mut rewritten = {
-        let mut subst = |e: &SqlExpr| -> Result<Option<SqlExpr>> {
-            if let Some(spec) = parse_fts_match_call(e, &plan.def, &plan.indexes)? {
-                return Ok(Some(match spec {
-                    Some(spec) => {
-                        let i = plan.all_match_specs.iter().position(|s| *s == spec);
-                        let i = i.ok_or_else(|| invalid("internal error: unplanned fts_match"))?;
-                        super::pushdown::computed_ref(&qualifier, i)
-                    }
-                    None => SqlExpr::Literal(Value::Bool(false)),
-                }));
-            }
-            if let Some(spec) = parse_bm25_call(e, &plan.def, &plan.indexes, default_bm25)? {
-                return Ok(Some(match spec {
-                    Some(spec) => {
-                        let i = plan.all_bm25_specs.iter().position(|s| *s == spec);
-                        let i = i.ok_or_else(|| invalid("internal error: unplanned bm25"))?;
-                        super::pushdown::computed_ref(&qualifier, n_match + i)
-                    }
-                    None => SqlExpr::Literal(Value::float(0.0)),
-                }));
-            }
-            Ok(None)
-        };
-        super::pushdown::rewrite_select(
-            select,
-            &plan.def,
-            &qualifier,
-            plan.post_filter.as_ref(),
-            &mut subst,
-        )?
     };
     let computed: Vec<DataType> = std::iter::repeat_n(DataType::Bool, n_match)
         .chain(std::iter::repeat_n(
@@ -1484,8 +1171,45 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
             plan.all_bm25_specs.len(),
         ))
         .collect();
+    let mut rewritten = {
+        let mut subst = |e: &TypedExpr| -> Result<Option<TypedExpr>> {
+            if let Some(spec) = parse_fts_match_call(e, &plan.def, &plan.indexes)? {
+                return Ok(Some(match spec {
+                    Some(spec) => {
+                        let i = plan.all_match_specs.iter().position(|s| *s == spec);
+                        let i = i.ok_or_else(|| invalid("internal error: unplanned fts_match"))?;
+                        super::pushdown::computed_column(b, &plan.def, i, DataType::Bool)
+                    }
+                    None => super::pushdown::literal(Value::Bool(false), DataType::Bool),
+                }));
+            }
+            if let Some(spec) = parse_bm25_call(e, &plan.def, &plan.indexes, default_bm25)? {
+                return Ok(Some(match spec {
+                    Some(spec) => {
+                        let i = plan.all_bm25_specs.iter().position(|s| *s == spec);
+                        let i = i.ok_or_else(|| invalid("internal error: unplanned bm25"))?;
+                        super::pushdown::computed_column(
+                            b,
+                            &plan.def,
+                            n_match + i,
+                            DataType::Float64,
+                        )
+                    }
+                    None => super::pushdown::literal(Value::float(0.0), DataType::Float64),
+                }));
+            }
+            Ok(None)
+        };
+        super::pushdown::rewrite_bound(
+            b,
+            &plan.def,
+            &computed,
+            plan.post_filter.as_ref(),
+            &mut subst,
+        )?
+    };
     let def = super::pushdown::overlay_def(&plan.def, &computed);
-    let mut fetch_cols = super::pushdown::referenced_columns(&rewritten, &plan.def, &qualifier);
+    let mut fetch_cols = super::pushdown::bound_referenced_columns(&rewritten, &plan.def);
     // At least one column, so the read checks each row's visibility (`COUNT(*)`).
     if fetch_cols.is_empty()
         && let Some((first, _)) = plan.def.live_columns().next()
@@ -1608,7 +1332,7 @@ pub(super) fn pushdown<'a, R: Reader + 'a>(
     Ok(Some(super::pushdown::Pushed {
         def,
         source: Box::new(scan),
-        select: rewritten,
+        stmt: super::pushdown::PushedStmt::Bound(rewritten),
         plan_line: plan.plan_line(),
         rows_final,
     }))
