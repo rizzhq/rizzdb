@@ -1200,7 +1200,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .map(|f| self.bind_condition(f, "WHERE", params))
                 .transpose()?;
             let group_by_sql = match self.scope_stack.last() {
-                Some(top) => crate::grouping::expand_group_by_aliases(select, top),
+                Some(top) => crate::grouping::expand_group_by_aliases(select, top)?,
                 None => select.group_by.clone(),
             };
             let group_by: Vec<TypedExpr> = group_by_sql

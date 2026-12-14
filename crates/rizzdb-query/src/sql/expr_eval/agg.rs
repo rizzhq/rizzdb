@@ -316,6 +316,11 @@ pub(crate) fn expand_group_by_aliases(
         .group_by
         .iter()
         .map(|g| {
+            // An ordinal names its select item; one it cannot name stays for the binder to
+            // reject.
+            if let Ok(Some(item)) = rizzdb_sql::grouping::group_by_ordinal(select, g) {
+                return item;
+            }
             if let SqlExpr::Column(col) = g
                 && col.table.is_none()
             {
