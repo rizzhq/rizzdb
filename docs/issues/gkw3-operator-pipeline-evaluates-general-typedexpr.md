@@ -24,3 +24,10 @@ When this issue closes, the `Operator` pipeline evaluates general `TypedExpr` (v
 every SQL `SELECT` plans into one physical plan (cf.
 `refs/duckdb/src/execution/physical_plan_generator.cpp`), and `expr_eval/scan.rs` and
 `expr_eval/agg.rs` are deleted. Same-host benchmarks stay within the milestone's noise bound.
+
+The branch-unification lowering goes with it (moved from ISS-g9mk): once the evaluator
+consumes coerced `TypedExpr`, `expr_eval::unify_float_branch_exprs`,
+`rizzdb_sql::coerce_select_branches_in_meta` and `lower_coerced_preserving_colrefs` have no
+consumer and are deleted, so no `SqlExpr -> TypedExpr -> SqlExpr` lowering remains in the query
+path.
+

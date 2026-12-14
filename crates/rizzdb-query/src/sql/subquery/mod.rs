@@ -284,213 +284,28 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
-    fn resolve_table_ref_col_names<R: Reader>(
-        vr: &VirtualReader<'_, R>,
-        tr: &TableRef,
-        ctes: &std::collections::HashMap<String, Vec<String>>,
-        depth: usize,
-    ) -> Option<Vec<String>> {
-        if depth > 64 {
-            return None;
-        }
-        let mut names = if let Some(sub) = &tr.subquery {
-            select_output_col_names(vr, sub, ctes, depth + 1)?
-        } else if tr.table_func.is_some() {
-            let mut cols = vec![tr.name.clone()];
-            if tr.with_ordinality {
-                cols.push("ordinality".to_owned());
-            }
-            cols
-        } else if let Some(cte_names) = ctes.get(&tr.name) {
-            cte_names.clone()
-        } else {
-            let tid = vr.table_id(&tr.name).ok()?;
-            let def = vr.table_def(tid).ok()?;
-            def.live_columns().map(|(_, c)| c.name.clone()).collect()
-        };
-        for (dst, alias) in names.iter_mut().zip(&tr.column_aliases) {
-            *dst = alias.clone();
-        }
-        Some(names)
-    }
-    type ScopeColsResult = (
-        Vec<(String, String)>,
-        Vec<bool>,
-        std::collections::HashMap<String, Vec<String>>,
-    );
-    fn build_scope_cols<R: Reader>(
-        vr: &VirtualReader<'_, R>,
-        stmt: &SelectStmt,
-        outer_ctes: &std::collections::HashMap<String, Vec<String>>,
-        depth: usize,
-    ) -> Option<ScopeColsResult> {
-        if depth > 64 {
-            return None;
-        }
-        let mut local_ctes = outer_ctes.clone();
-        for cte in &stmt.ctes {
-            let mut cols = select_output_col_names(vr, &cte.query, &local_ctes, depth + 1)?;
-            if let Some(rename) = &cte.columns {
-                for (dst, new_name) in cols.iter_mut().zip(rename) {
-                    *dst = new_name.clone();
-                }
-            }
-            local_ctes.insert(cte.name.clone(), cols);
-        }
-        // Names only: every column takes one placeholder type, so the namespace's NATURAL
-        // pairing never rejects a pair for its types here.
-        let mut scope = rizzdb_sql::BindScope::new(rizzdb_sql::ScopeId(0));
-        let item_cols = |tr: &TableRef| -> Option<Vec<(String, rizzdb_core::DataType)>> {
-            let names = resolve_table_ref_col_names(vr, tr, &local_ctes, depth + 1)?;
-            Some(
-                names
-                    .into_iter()
-                    .map(|n| (n, rizzdb_core::DataType::Int64))
-                    .collect(),
-            )
-        };
-        if let Some(f) = &stmt.from {
-            scope.push_item(Some(f.qualifier()), &item_cols(f)?).ok()?;
-        }
-        for j in &stmt.joins {
-            let joined = scope
-                .push_join(Some(j.table.qualifier()), &item_cols(&j.table)?, j.natural)
-                .ok()?;
-            scope.close_join(j.kind, &joined);
-        }
-        let (scope_cols, scope_shadow) = scope
-            .entries
-            .into_iter()
-            // scope: the namespace as names with their shadow flags.
-            .map(|e| ((e.qualifier.unwrap_or_default(), e.name), e.natural_shadow))
-            .unzip();
-        Some((scope_cols, scope_shadow, local_ctes))
-    }
-    fn select_output_col_names<R: Reader>(
-        vr: &VirtualReader<'_, R>,
-        stmt: &SelectStmt,
-        outer_ctes: &std::collections::HashMap<String, Vec<String>>,
-        depth: usize,
-    ) -> Option<Vec<String>> {
-        let needs_scope = stmt
-            .items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
-        let scope = if needs_scope {
-            Some(build_scope_cols(vr, stmt, outer_ctes, depth)?)
-        } else {
-            None
-        };
-        let mut out = Vec::with_capacity(stmt.items.len());
-        for (idx, item) in stmt.items.iter().enumerate() {
-            match item {
-                SelectItem::Wildcard => {
-                    let (scope_cols, scope_shadow, _) = scope.as_ref()?;
-                    for ((_, name), sh) in scope_cols.iter().zip(scope_shadow.iter()) {
-                        if !*sh {
-                            out.push(name.clone());
-                        }
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    let (scope_cols, _, _) = scope.as_ref()?;
-                    for (q, name) in scope_cols {
-                        if q == qual {
-                            out.push(name.clone());
-                        }
-                    }
-                }
-                SelectItem::Column { col, alias } => {
-                    out.push(alias.clone().unwrap_or_else(|| col.column.clone()));
-                }
-                SelectItem::Agg { func, col, alias } => {
-                    out.push(alias.clone().unwrap_or_else(|| {
-                        func.output_name(col.as_ref().map(|c| c.column.as_str()))
-                    }));
-                }
-                SelectItem::Expr { alias, .. } => {
-                    out.push(alias.clone().unwrap_or_else(|| format!("expr_{idx}")));
-                }
-            }
-        }
-        Some(out)
-    }
-    fn expanded_untyped_null_mask<R: Reader>(
-        vr: &VirtualReader<'_, R>,
-        stmt: &SelectStmt,
-        ncols: usize,
-    ) -> Vec<bool> {
-        let mut mask = Vec::with_capacity(ncols);
-        let empty_ctes = std::collections::HashMap::new();
-        let needs_scope = stmt
-            .items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)));
-        let scope = if needs_scope {
-            build_scope_cols(vr, stmt, &empty_ctes, 0)
-        } else {
-            None
-        };
-        for item in &stmt.items {
-            match item {
-                SelectItem::Wildcard => {
-                    let Some((_, scope_shadow, _)) = &scope else {
-                        return vec![false; ncols];
-                    };
-                    for sh in scope_shadow {
-                        if !*sh {
-                            mask.push(false);
-                        }
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    let Some((scope_cols, _, _)) = &scope else {
-                        return vec![false; ncols];
-                    };
-                    for (q, _) in scope_cols {
-                        if q == qual {
-                            mask.push(false);
-                        }
-                    }
-                }
-                SelectItem::Expr {
-                    expr: SqlExpr::Literal(Value::Null),
-                    ..
-                } => mask.push(true),
-                _ => mask.push(false),
-            }
-        }
-        if mask.len() != ncols {
-            return vec![false; ncols];
-        }
-        for (_, branch) in &stmt.unions {
-            let sub_mask = expanded_untyped_null_mask(vr, branch, ncols);
-            for (dst, src) in mask.iter_mut().zip(sub_mask) {
-                *dst = *dst && src;
-            }
-        }
-        mask
-    }
-    let untyped_mask = |vr: &VirtualReader<'_, R>,
-                        stmt: &SelectStmt,
-                        rows: &[Vec<Value>],
-                        ncols: usize|
-     -> Vec<bool> {
-        let expanded = expanded_untyped_null_mask(vr, stmt, ncols);
-        (0..ncols)
-            .map(|ci| {
-                expanded[ci]
-                    && (stmt.unions.is_empty()
-                        || rows
-                            .iter()
-                            .all(|row| matches!(row.get(ci), Some(Value::Null) | None)))
-            })
-            .collect()
-    };
-    let mut schema = first_rs.columns().to_vec();
+    // The output types are the bound plan's (ADR-0068): the binder unifies the branches' column
+    // types (an untyped `NULL` takes its peers' type), as `DESCRIBE` reports them.
+    let bound = rizzdb_sql::bind_and_coerce_select(
+        &crate::reader::ReaderCatalog(&*vreader),
+        select,
+        rizzdb_sql::BindMode::Strict,
+        &mut [],
+    )?;
     let first_rows = first_rs.to_rows();
-    let mut col_untyped: Vec<bool> =
-        untyped_mask(vreader, &first_branch, &first_rows, schema.len());
+    if bound.output_schema.len() != first_rs.columns().len() {
+        return Err(invalid(format!(
+            "each UNION query must have the same number of columns ({} vs {})",
+            bound.output_schema.len(),
+            first_rs.columns().len()
+        )));
+    }
+    let schema: Vec<(String, rizzdb_core::DataType)> = first_rs
+        .columns()
+        .iter()
+        .zip(&bound.output_schema)
+        .map(|((name, _), (_, ty))| (name.clone(), *ty))
+        .collect();
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
     branches.push((true, first_rows));
 
@@ -507,25 +322,7 @@ fn exec_union_in_virtual<R: Reader>(
         if metered {
             union_guard.reserve(crate::budget::result_rows_bytes(&br_rs))?;
         }
-        let br_cols = br_rs.columns().to_vec();
         let br_rows = br_rs.to_rows();
-        let br_untyped_mask = untyped_mask(vreader, branch, &br_rows, schema.len());
-        for (ci, (dst, (_, src_ty))) in schema.iter_mut().zip(br_cols.iter()).enumerate() {
-            if br_untyped_mask[ci] {
-                continue;
-            }
-            if col_untyped[ci] {
-                dst.1 = *src_ty;
-                col_untyped[ci] = false;
-            } else if dst.1 != *src_ty {
-                dst.1 = dst.1.common_type(*src_ty).ok_or_else(|| {
-                    invalid(format!(
-                        "UNION types {:?} and {:?} cannot be matched",
-                        dst.1, *src_ty
-                    ))
-                })?;
-            }
-        }
         branches.push((*all, br_rows));
     }
 
