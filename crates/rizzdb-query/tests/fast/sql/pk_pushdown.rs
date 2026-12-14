@@ -1482,3 +1482,55 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
         "own deleted row must be excluded"
     );
 }
+
+/// A primary-key range and an ordered-index range read whole charge the query's memory pool
+/// while the storage fills them, so a range past the pool fails with `MemoryBudgetExceeded`
+/// and returns every byte, and a range that fits answers in the same pool.
+#[test]
+fn whole_range_scans_fail_cleanly_past_the_query_pool() {
+    let vfs = Arc::new(SimVfs::new(4410));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide (id INT PRIMARY KEY, cat INT, pad TEXT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX wide_cat ON wide (cat)").unwrap();
+    let tid = engine.begin_read_only().table("wide").unwrap();
+    let pad = "w".repeat(400);
+    let mut tx = engine.begin();
+    for id in 0..8_000i64 {
+        tx.insert(
+            tid,
+            rizzdb_core::Row::new(vec![
+                Value::Int64(id),
+                Value::Int64(id % 4),
+                Value::text(&pad),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    wait_ordered_indexes_ready(&engine, "wide");
+    let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
+    for (sql, fits) in [
+        ("SELECT pad FROM wide WHERE id BETWEEN 0 AND 7999", false),
+        ("SELECT pad FROM wide WHERE cat = 1", false),
+        ("SELECT pad FROM wide WHERE id BETWEEN 10 AND 19", true),
+        (
+            "SELECT id FROM wide WHERE cat = 1 ORDER BY cat LIMIT 3",
+            true,
+        ),
+    ] {
+        let out = pool.run(|| execute_sql(&engine, sql));
+        if fits {
+            assert!(out.is_ok(), "{sql}: {out:?}");
+        } else {
+            assert!(
+                matches!(out, Err(rizzdb_core::Error::MemoryBudgetExceeded { .. })),
+                "{sql}: {out:?}"
+            );
+        }
+        assert_eq!(pool.used(), 0, "{sql}: the pool gets every byte back");
+    }
+}

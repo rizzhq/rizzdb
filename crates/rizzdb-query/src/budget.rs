@@ -387,6 +387,7 @@ impl ExecCtx {
         pool: Option<Arc<QueryMemoryPool>>,
         cancel_token: CancelToken,
     ) -> (Self, ExecCtxGuard) {
+        install_core_hooks();
         let meter = pool.map(|p| Rc::new(RefCell::new(Meter::new(p))));
         let guard = ExecCtxGuard {
             meter: meter.clone(),
@@ -767,6 +768,7 @@ impl Drop for MemoryReservation {
 impl QueryMemoryPool {
     /// A pool of `limit` bytes.
     pub fn new(limit: usize) -> Arc<Self> {
+        install_core_hooks();
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
@@ -886,6 +888,43 @@ impl QueryMemoryPool {
         }
         Ok((out, reservation))
     }
+}
+
+/// Lets the storage and transaction layers charge the running query's pool for the buffers
+/// they fill (`rizzdb_core::ReadBudget`).
+fn install_core_hooks() {
+    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
+        reserve: core_reserve,
+        try_reserve: core_try_reserve,
+        release: core_release,
+    });
+}
+
+fn core_reserve(bytes: usize) -> Result<usize> {
+    CURRENT.with(|c| match c.borrow().as_ref() {
+        Some(m) => {
+            let mut m = m.borrow_mut();
+            let pooled = m.charge(bytes);
+            m.check()?;
+            Ok(pooled)
+        }
+        None => Ok(0),
+    })
+}
+
+fn core_try_reserve(bytes: usize) -> Option<usize> {
+    CURRENT.with(|c| match c.borrow().as_ref() {
+        Some(m) => m.borrow_mut().try_charge(bytes),
+        None => Some(0),
+    })
+}
+
+fn core_release(bytes: usize) {
+    CURRENT.with(|c| {
+        if let Some(m) = c.borrow().as_ref() {
+            m.borrow_mut().release(bytes);
+        }
+    });
 }
 
 /// Charges `bytes` to the running query's pool (no-op outside a pool). A charge that would
@@ -1173,25 +1212,16 @@ pub(crate) fn remaining_bytes() -> Option<usize> {
     CURRENT.with(|c| c.borrow().as_ref().map(|m| m.borrow().remaining_bytes()))
 }
 
-/// The heap bytes of one `Arc<str>` / `Arc<[u8]>` value beyond its length: the slice pointer
-/// in the column (16), the `Arc` header (16) and the allocator's rounding and header (~16).
-const VALUE_OVERHEAD: usize = 48;
+use rizzdb_core::query_memory::VALUE_OVERHEAD;
 
 /// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
 pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
-    let heap = match v {
-        rizzdb_core::Value::Text(s) => s.len() + VALUE_OVERHEAD,
-        rizzdb_core::Value::Json(j) => j.as_str().len() + VALUE_OVERHEAD,
-        rizzdb_core::Value::Bytes(b) => b.len() + VALUE_OVERHEAD,
-        _ => 0,
-    };
-    std::mem::size_of::<rizzdb_core::Value>() + heap
+    rizzdb_core::query_memory::value_bytes(v)
 }
 
 /// Approximate heap + inline bytes of a materialized row (`Vec<Value>` or [`rizzdb_core::Row`]).
 pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
-    std::mem::size_of::<Vec<rizzdb_core::Value>>()
-        .saturating_add(vals.iter().map(value_bytes).sum::<usize>())
+    rizzdb_core::query_memory::values_bytes(vals)
 }
 
 /// Approximate bytes of materializing `rs` into `Vec<Vec<Value>>` rows.
@@ -1231,39 +1261,13 @@ pub(crate) fn result_rows_bytes(rs: &crate::ResultSet) -> usize {
 
 /// About the heap and inline bytes of `rows` rows of `cols`.
 pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
-    let mut bytes = rows * (cols.len() * std::mem::size_of::<i64>() + 1);
-    for col in cols {
-        match col.data() {
-            ColumnVec::Text(v) => {
-                bytes += v.iter().map(|s| s.len() + VALUE_OVERHEAD).sum::<usize>();
-            }
-            ColumnVec::Dict(d) => {
-                bytes += d
-                    .dict
-                    .iter()
-                    .chain(d.extra().iter())
-                    .map(|s| s.len())
-                    .sum::<usize>();
-            }
-            ColumnVec::Json(v) => {
-                bytes += v
-                    .iter()
-                    .map(|j| j.as_str().len() + VALUE_OVERHEAD)
-                    .sum::<usize>();
-            }
-            ColumnVec::Bytes(v) => {
-                bytes += v.iter().map(|b| b.len() + VALUE_OVERHEAD).sum::<usize>();
-            }
-            _ => {}
-        }
-    }
-    bytes
+    rizzdb_core::query_memory::columns_bytes(cols, rows)
 }
 
 /// [`charge`] a batch kept whole (no-op outside a pool).
 /// Byte estimate for a fetched columnar [`Batch`] (columns + row-id vector).
 pub(crate) fn batch_bytes(batch: &Batch) -> usize {
-    columns_bytes(&batch.columns, batch.len()).saturating_add(batch.len().saturating_mul(8))
+    rizzdb_core::query_memory::batch_bytes(batch)
 }
 
 pub(crate) fn charge_batch(batch: &Batch) {

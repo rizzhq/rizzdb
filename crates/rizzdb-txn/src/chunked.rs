@@ -529,3 +529,21 @@ pub(crate) fn collect_key_range(
         }
     }
 }
+
+/// About the bytes of overlaid key or index entries kept in a read buffer: the encoded key,
+/// its `RowId` and an own row image's values (counted against the query's memory pool by
+/// [`rizzdb_core::ReadBudget`]).
+pub(crate) fn key_entries_bytes(entries: &[(rizzdb_core::Key, RowId, Option<Row>)]) -> usize {
+    entries
+        .iter()
+        .map(|(key, _, own)| {
+            let row = own
+                .as_ref()
+                .map_or(0, rizzdb_core::query_memory::row_entry_bytes);
+            key.as_bytes()
+                .len()
+                .saturating_add(rizzdb_core::query_memory::VALUE_OVERHEAD + 16)
+                .saturating_add(row)
+        })
+        .sum()
+}

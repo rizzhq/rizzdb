@@ -381,22 +381,45 @@ impl Txn<'_> {
             .index_stats
             .store_fetches
             .fetch_add(1, Ordering::Relaxed);
-        // One projected `multi_get` (the storage may decode only `columns`).
-        let batch = authority
-            .multi_get(
-                self.snapshot.read_ts,
-                ids,
-                Projection::Columns {
-                    def: table,
-                    columns,
-                },
-            )?
-            .into_batch()
-            .expect("a projected read");
-        if let Some(missing) = first_missing(ids, batch.row_ids.iter().copied()) {
-            return Err(self.missing_index_row(missing).expect_err("never a row"));
+        // Projected `multi_get`s of at most a work batch each (the storage may decode only
+        // `columns`), polling cancellation and charging the query's memory pool between them.
+        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut out: Option<Batch> = None;
+        for part in ids.chunks(self.engine.work_batch().max(1)) {
+            budget.grow(0)?;
+            let batch = authority
+                .multi_get(
+                    self.snapshot.read_ts,
+                    part,
+                    Projection::Columns {
+                        def: table,
+                        columns,
+                    },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            if let Some(missing) = first_missing(part, batch.row_ids.iter().copied()) {
+                return Err(self.missing_index_row(missing).expect_err("never a row"));
+            }
+            match &mut out {
+                None => out = Some(batch),
+                Some(dst) => {
+                    budget.grow(rizzdb_core::query_memory::batch_bytes(&batch))?;
+                    let n = batch.row_ids.len();
+                    dst.row_ids.extend_from_slice(&batch.row_ids);
+                    for (col, src) in dst.columns.iter_mut().zip(&batch.columns) {
+                        col.append(src, 0..n);
+                    }
+                }
+            }
         }
-        Ok(batch)
+        Ok(out.unwrap_or_else(|| Batch {
+            row_ids: Vec::new(),
+            columns: columns
+                .iter()
+                .map(|c| rizzdb_core::Column::empty(table.columns[c.index()].data_type))
+                .collect(),
+        }))
     }
 
     /// Fetches the visible rows among `ids` at the transaction's snapshot with its write set

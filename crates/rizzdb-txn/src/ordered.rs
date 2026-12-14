@@ -32,6 +32,15 @@ pub fn thread_ordered_entries_asked() -> usize {
     THREAD_ORDERED_ENTRIES_ASKED.with(std::cell::Cell::get)
 }
 
+/// The most bytes of entries an [`Txn::index_entries_within_range`] walk keeps before it gives
+/// up for the caller's fallback plan (its tie group past the cut can be a whole range).
+const MAX_WALK_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+/// About the bytes one chunk of `n` `RowId`s adds to a read buffer.
+fn chunk_ids_bytes(n: usize) -> usize {
+    n.saturating_mul(std::mem::size_of::<RowId>())
+}
+
 fn record_ordered_entries_asked(stats: &crate::index::IndexStats, max: usize) {
     stats
         .ordered_entries_asked
@@ -303,6 +312,7 @@ impl crate::Txn<'_> {
                     // while the entry past the cut ties (mirror of `IndexKeep::First`).
                     let mut limit = n.saturating_add(1);
                     loop {
+                        rizzdb_core::check_query_cancel()?;
                         let (ix, mut read) = self.index_read_rev(i, range, Some(limit))?;
                         if read.len() <= *n {
                             read.reverse();
@@ -325,6 +335,7 @@ impl crate::Txn<'_> {
                     // Read `n + 1` entries, doubling while the entry after the cut ties.
                     let mut limit = n.saturating_add(1);
                     loop {
+                        rizzdb_core::check_query_cancel()?;
                         let (ix, mut read) = self.index_read(i, range, Some(limit))?;
                         if read.len() <= *n {
                             break read;
@@ -836,6 +847,10 @@ impl crate::Txn<'_> {
             let mut out: Vec<(Vec<Value>, RowId)> = Vec::with_capacity(limit.min(1024));
             let mut cut: Option<Vec<Value>> = None;
             let mut walked = 0usize;
+            // The entries kept (the tie group past the cut included) are charged to the query's
+            // memory pool; past the pool's room or `MAX_WALK_ENTRY_BYTES` the walk gives up
+            // (`None`) and the caller falls back to a plan that does not hold them.
+            let mut budget = rizzdb_core::ReadBudget::new();
             loop {
                 rizzdb_core::check_query_cancel()?;
                 let (ix, entries) = if desc {
@@ -857,6 +872,14 @@ impl crate::Txn<'_> {
                             reason: format!("index {i}: entry {key:?} is not one of its entries"),
                         });
                     };
+                    if within
+                        && !budget.try_grow(
+                            rizzdb_core::query_memory::values_bytes(&tuple).saturating_add(16),
+                            MAX_WALK_ENTRY_BYTES,
+                        )?
+                    {
+                        return Ok(None);
+                    }
                     match &cut {
                         Some(at) if tuple[..tie] != at[..] => return Ok(Some(out)),
                         Some(_) if !within => {}
@@ -1027,9 +1050,10 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut row_ids: Vec<RowId> = Vec::new();
+        let mut budget = rizzdb_core::ReadBudget::new();
         let mut after: Option<Key> = None;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            budget.grow(chunk_ids_bytes(batch))?;
             let chunk = match reader.index_entries(
                 self.snapshot.read_ts,
                 i,
@@ -1117,6 +1141,7 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut budget = rizzdb_core::ReadBudget::new();
         let mut after: Option<Key> = None;
         // A limited read asks for the entries it still needs, not a whole work batch. The
         // storage's `max` bounds the keys walked, not the visible entries (tombstones and
@@ -1146,6 +1171,7 @@ impl crate::Txn<'_> {
             } else {
                 0
             };
+            let kept_before = committed.len();
             committed.extend(
                 chunk
                     .entries
@@ -1153,6 +1179,7 @@ impl crate::Txn<'_> {
                     .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
                     .map(|(key, id)| (key, id, None)),
             );
+            budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
             // Own rows only add entries, so the first `limit` committed ones suffice.
             if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
                 break;
@@ -1222,6 +1249,7 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut budget = rizzdb_core::ReadBudget::new();
         let mut before: Option<Key> = None;
         let mut ask = 0;
         loop {
@@ -1248,6 +1276,7 @@ impl crate::Txn<'_> {
             } else {
                 0
             };
+            let kept_before = committed.len();
             committed.extend(
                 chunk
                     .entries
@@ -1255,6 +1284,7 @@ impl crate::Txn<'_> {
                     .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
                     .map(|(key, id)| (key, id, None)),
             );
+            budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
             if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
                 break;
             }

@@ -3,7 +3,7 @@ id: ADR-0064
 title: "By-construction decode bounds, ExecCtx memory/cancel plumbing, and EnsureCooperative"
 status: accepted
 created: 2026-12-14
-issues: [ISS-7rva]
+issues: [ISS-7rva, ISS-0wfc]
 ---
 
 # ADR-0064 — By-construction decode bounds, ExecCtx memory/cancel plumbing, and EnsureCooperative
@@ -64,3 +64,29 @@ discipline to construction-time invariants across `rizzdb-lsm` and `rizzdb-query
 - Legacy SQL row-evaluation paths outside the `Operator` pipeline (`expr_eval`, `subquery`,
   `rizzdb-txn` scans) still rely on the `ExecCtx::enter` thread-local bridge and
   `rizzdb_core::check_query_cancel()` until migrated to streaming operators.
+
+## Amendments
+
+### 2026-12-14, ISS-0wfc
+
+Buffers that `rizzdb-txn` fills for a whole key or index range now count against the running
+query's `QueryMemoryPool` through a crate-boundary bridge, mirroring the cancellation hook:
+
+- `rizzdb_core::query_memory` defines `QueryMemoryHooks` (`reserve`, `try_reserve`, `release`),
+  installed once per process by `rizzdb-query` (`QueryMemoryPool::new`, `ExecCtx::new`); each
+  hook acts on the meter of the query entered on the calling thread and is a no-op without one.
+- `rizzdb_core::ReadBudget` is the RAII handle a lower layer holds while it fills a buffer:
+  `grow` polls `check_query_cancel()` and charges (failing with `MemoryBudgetExceeded`),
+  `try_grow` charges only if the pool has room and a fixed cap allows (for walks that can fall
+  back to another plan), and drop refunds, so the caller's own charge of the finished buffer is
+  not counted twice.
+- The byte estimators (`value_bytes`, `columns_bytes`, `batch_bytes`) live in
+  `rizzdb_core::query_memory`; `rizzdb-query`'s budget module delegates to them.
+- PK range reads (`scan_range*`, `key_read`, `pk_extreme`), ordered-index reads (`index_read`,
+  `index_read_rev`, `index_read_row_ids`, keep/tie loops), and the projected row fetch
+  (`fetch_from_store`, now chunked by the work batch) poll cancellation per chunk and hold a
+  `ReadBudget`; ordered-index walks give up (`None`) when their tie group outgrows the pool or
+  64 MiB.
+
+This is a bridge for the `Vec`-returning `Txn` read API; streaming cursors that are bounded
+inside `next_batch()` replace it where the query layer pulls chunks itself.

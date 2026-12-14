@@ -25,6 +25,7 @@ mod patch;
 mod persisted_decisions;
 mod persisted_recovery;
 mod persisted_writes;
+mod read_bounds;
 mod read_errors;
 mod recovery_v2;
 mod storage_policy;

@@ -10,6 +10,7 @@ pub mod json;
 pub mod key;
 pub mod like;
 pub mod profile;
+pub mod query_memory;
 pub mod range;
 pub mod result;
 pub mod schema;
@@ -37,6 +38,7 @@ pub use json::{
 };
 pub use key::{IndexColumn, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};
 pub use like::{LikePattern, LikeToken, TextFilter};
+pub use query_memory::{QueryMemoryHooks, ReadBudget};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
