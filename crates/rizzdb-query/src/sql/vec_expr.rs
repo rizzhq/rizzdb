@@ -1882,7 +1882,18 @@ fn filter_batch(batch: ResultBatch, post_filter: &CompiledExpr) -> Result<Option
 
 enum CompiledScanItem {
     Wildcard,
-    Expr { expr: CompiledExpr },
+    /// `t.*`: the input columns of one qualifier.
+    Cols(Vec<usize>),
+    Expr {
+        expr: CompiledExpr,
+    },
+}
+
+/// An `ORDER BY` key: an output column (as the binder resolved it) or an expression over the
+/// scan's input.
+enum OrderKey {
+    Out(usize),
+    Expr(CompiledExpr),
 }
 
 struct CompiledVecScan {
@@ -1890,6 +1901,8 @@ struct CompiledVecScan {
     compiled_filter: Option<CompiledExpr>,
     compiled_items: Vec<CompiledScanItem>,
     out_meta: Vec<(String, DataType)>,
+    /// `Some` when `ORDER BY` / `DISTINCT` / `LIMIT` / `OFFSET` run after the scan.
+    post_ops: Option<Vec<OrderKey>>,
 }
 
 fn compile_vec_scan(
@@ -1908,10 +1921,6 @@ fn compile_vec_scan(
             || select.distinct
             || select.offset.unwrap_or(0) > 0
             || select.limit.is_some());
-    if needs_post_ops {
-        return None;
-    }
-
     let plan = super::PlainPlan::prepare(reader, base_stmt).ok()?;
     let base_schema = plan.schema();
     let compiled_filter = match post_filter {
@@ -1930,7 +1939,16 @@ fn compile_vec_scan(
                 compiled_items.push(CompiledScanItem::Wildcard);
                 out_meta.extend_from_slice(&base_schema);
             }
-            SelectItem::QualifiedWildcard(_) => return None,
+            SelectItem::QualifiedWildcard(qual) => {
+                let idxs: Vec<usize> = (0..base_schema.len())
+                    .filter(|&i| col_qualifiers.get(i).is_some_and(|q| q == qual))
+                    .collect();
+                if idxs.is_empty() {
+                    return None;
+                }
+                out_meta.extend(idxs.iter().map(|&i| base_schema[i].clone()));
+                compiled_items.push(CompiledScanItem::Cols(idxs));
+            }
             SelectItem::Column { col, alias } => {
                 let idx = resolve_col_in_meta(col, &base_schema, col_qualifiers).ok()?;
                 let dt = base_schema[idx].1;
@@ -1953,12 +1971,125 @@ fn compile_vec_scan(
             return None;
         }
     }
+    let post_ops = if needs_post_ops {
+        Some(compile_order_keys(
+            reader,
+            select,
+            &base_schema,
+            col_qualifiers,
+        )?)
+    } else {
+        None
+    };
     Some(CompiledVecScan {
         plan,
         compiled_filter,
         compiled_items,
         out_meta,
+        post_ops,
     })
+}
+
+/// Compiles `select`'s `ORDER BY` keys. The binder decides whether a key names an output
+/// column (an alias, an ordinal, or a name the output resolves first) or an expression over
+/// the input; an expression key compiles against the scan's input columns.
+fn compile_order_keys(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    base_schema: &[(String, DataType)],
+    col_qualifiers: &[String],
+) -> Option<Vec<OrderKey>> {
+    if select.order_by.is_empty() {
+        return Some(Vec::new());
+    }
+    let bound = rizzdb_sql::bind_and_coerce_select(
+        &crate::reader::ReaderCatalog(reader),
+        select,
+        rizzdb_sql::BindMode::Strict,
+        &mut [],
+    )
+    .ok()?;
+    if bound.order_by.len() != select.order_by.len() {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(select.order_by.len());
+    for (item, b) in select.order_by.iter().zip(&bound.order_by) {
+        keys.push(match &b.target {
+            rizzdb_sql::BoundOrderTarget::OutputSlot(slot) => OrderKey::Out(slot.0),
+            rizzdb_sql::BoundOrderTarget::Expr(_) => {
+                let expr = match &item.target {
+                    OrderTarget::Expr(e) => e.clone(),
+                    OrderTarget::Col(c) => SqlExpr::Column(c.clone()),
+                    OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => return None,
+                };
+                OrderKey::Expr(compile_expr(&expr, base_schema, col_qualifiers)?)
+            }
+        });
+    }
+    Some(keys)
+}
+
+/// Runs the scan, then `ORDER BY` (keys evaluated per batch), `DISTINCT`, `OFFSET` and `LIMIT`
+/// over the collected rows.
+fn exec_scan_post_ops(
+    reader: &impl Reader,
+    select: &SelectStmt,
+    plan: super::PlainPlan,
+    compiled_filter: Option<&CompiledExpr>,
+    compiled_items: &[CompiledScanItem],
+    mut meta: Vec<(String, DataType)>,
+    keys: &[OrderKey],
+) -> Result<ResultSet> {
+    let width = meta.len();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut sort_keys: Vec<Vec<Value>> = Vec::new();
+    let mut guard = crate::budget::BudgetGuard::new();
+    plan.stream(reader, |batch| {
+        let Some((out, input)) =
+            eval_vec_scan_input(compiled_filter, compiled_items, width, batch)?
+        else {
+            return Ok(());
+        };
+        let key_cols: Vec<Column> = keys
+            .iter()
+            .map(|k| match k {
+                OrderKey::Out(i) => Ok(out.columns()[*i].clone()),
+                OrderKey::Expr(e) => eval_column(e, &input),
+            })
+            .collect::<Result<_>>()?;
+        let start = rows.len();
+        rows.extend(batch_rows(&out));
+        sort_keys.extend((0..out.len()).map(|i| key_cols.iter().map(|c| c.get(i)).collect()));
+        if guard.metered() {
+            let bytes: usize = rows[start..]
+                .iter()
+                .chain(&sort_keys[start..])
+                .map(|r| crate::budget::row_values_bytes(r))
+                .sum();
+            guard.reserve(bytes)?;
+        }
+        Ok(())
+    })?;
+    if sort_keys
+        .iter()
+        .flatten()
+        .any(|v| matches!(v, Value::Json(_)))
+    {
+        return Err(Error::InvalidQuery {
+            message: "ORDER BY on Json".to_owned(),
+        });
+    }
+    super::expr_eval::validate_distinct_order_by(select, &meta)?;
+    super::expr_eval::apply_post_ops_with_keys(
+        &mut rows,
+        (!keys.is_empty()).then_some(sort_keys),
+        &mut meta,
+        &select.order_by,
+        select.distinct,
+        select.offset.unwrap_or(0),
+        select.limit,
+    )?;
+    super::expr_eval::rows_to_result_set(meta, rows)
 }
 
 fn has_row_item(items: &[CompiledScanItem]) -> bool {
@@ -1978,6 +2109,16 @@ fn eval_vec_scan_batch(
     width: usize,
     batch: ResultBatch,
 ) -> Result<Option<ResultBatch>> {
+    Ok(eval_vec_scan_input(compiled_filter, compiled_items, width, batch)?.map(|(out, _)| out))
+}
+
+/// [`eval_vec_scan_batch`], also returning the filtered input batch (for `ORDER BY` keys).
+fn eval_vec_scan_input(
+    compiled_filter: Option<&CompiledExpr>,
+    compiled_items: &[CompiledScanItem],
+    width: usize,
+    batch: ResultBatch,
+) -> Result<Option<(ResultBatch, ResultBatch)>> {
     let _t = profile::timer(Phase::FilterProject);
     let batch = match compiled_filter {
         Some(pf) => match filter_batch(batch, pf)? {
@@ -1993,10 +2134,17 @@ fn eval_vec_scan_batch(
     for item in compiled_items {
         match item {
             CompiledScanItem::Wildcard => cols.extend_from_slice(batch.columns()),
+            CompiledScanItem::Cols(idxs) => {
+                cols.extend(idxs.iter().map(|&i| batch.columns()[i].clone()));
+            }
             CompiledScanItem::Expr { expr } => cols.push(eval_column(expr, &batch)?),
         }
     }
-    Ok(Some(ResultBatch::new(cols)))
+    Ok(Some((ResultBatch::new(cols), batch)))
+}
+
+fn batch_rows(b: &ResultBatch) -> impl Iterator<Item = Vec<Value>> + '_ {
+    (0..b.len()).map(move |i| b.columns().iter().map(|c| c.get(i)).collect())
 }
 
 /// returns `Ok(None)` to fall back to the row interpreter.
@@ -2023,8 +2171,21 @@ pub(super) fn try_exec_scan_vectorized(
         compiled_filter,
         compiled_items,
         out_meta,
+        post_ops,
     } = compiled;
     let width = out_meta.len();
+    if let Some(keys) = post_ops {
+        return exec_scan_post_ops(
+            reader,
+            select,
+            plan,
+            compiled_filter.as_ref(),
+            &compiled_items,
+            out_meta,
+            &keys,
+        )
+        .map(Some);
+    }
     let mut out_batches: Vec<ResultBatch> = Vec::new();
     plan.stream(reader, |batch| {
         if let Some(rb) =
@@ -2038,10 +2199,7 @@ pub(super) fn try_exec_scan_vectorized(
     })?;
     if has_row_item(&compiled_items) {
         // Per-row columns are typed per batch: reconcile the result's columns once.
-        let rows: Vec<Vec<Value>> = out_batches
-            .iter()
-            .flat_map(|b| (0..b.len()).map(move |i| b.columns().iter().map(|c| c.get(i)).collect()))
-            .collect();
+        let rows: Vec<Vec<Value>> = out_batches.iter().flat_map(batch_rows).collect();
         return super::expr_eval::rows_to_result_set(out_meta, rows).map(Some);
     }
     Ok(Some(ResultSet::new(out_meta, out_batches)))
@@ -2069,7 +2227,10 @@ pub(super) fn try_stream_scan_vectorized(
     ) else {
         return Ok(None);
     };
-    if !compiled.plan.can_stream() || has_row_item(&compiled.compiled_items) {
+    if !compiled.plan.can_stream()
+        || has_row_item(&compiled.compiled_items)
+        || compiled.post_ops.is_some()
+    {
         return Ok(None);
     }
     let CompiledVecScan {
@@ -2077,6 +2238,7 @@ pub(super) fn try_stream_scan_vectorized(
         compiled_filter,
         compiled_items,
         out_meta,
+        ..
     } = compiled;
     sink(super::StreamItem::Columns(&out_meta))?;
     let width = out_meta.len();
