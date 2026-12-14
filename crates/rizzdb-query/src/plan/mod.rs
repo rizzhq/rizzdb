@@ -259,8 +259,12 @@ pub struct Plan {
 
 mod bitmap;
 mod display;
+pub(crate) mod optimizer;
 mod ordered;
 mod pk_keyset;
+pub mod sanity_checker;
+
+pub use sanity_checker::verify_plan;
 
 pub(crate) use bitmap::{bitmap_index_on, bitmap_prefilter_scan, equality_condition, position_on};
 pub(crate) use display::{expr_text, literal};
@@ -476,7 +480,7 @@ fn plan_from_optimized(
     if is_empty_logical(logical) {
         bound.filter = None;
         let needed = bound.needed_columns_with_filter(None);
-        return Ok(Plan {
+        let plan = Plan {
             table,
             def,
             query: bound,
@@ -484,12 +488,18 @@ fn plan_from_optimized(
             residual: None,
             scan: Scan::Empty,
             forced: force.is_some(),
-        });
+        };
+        #[cfg(debug_assertions)]
+        sanity_checker::verify_plan(&plan)?;
+        return Ok(plan);
     }
     let mut filters = Vec::new();
     collect_logical_filters(logical, &mut filters);
     bound.filter = combine_conjuncts(filters);
-    plan_bound(reader, table, def, bound, force)
+    let plan = plan_bound(reader, table, def, bound, force)?;
+    #[cfg(debug_assertions)]
+    sanity_checker::verify_plan(&plan)?;
+    Ok(plan)
 }
 
 fn is_empty_logical(plan: &LogicalPlan) -> bool {

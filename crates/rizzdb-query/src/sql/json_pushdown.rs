@@ -35,17 +35,17 @@ pub(super) struct OrderedTopNPlan {
 /// Plan for executing a single-table query via `Reader::table_columns_json` (shredded subcolumns),
 /// `JsonBitmapScan` (selective dynamic JSON path bitmap candidates), or `JsonOrderedTopNScan`
 /// (ordered-index walk intersected with a `JsonBitmap` under `ORDER BY ... LIMIT`).
-pub(super) struct JsonSubcolPlan {
+pub(crate) struct JsonSubcolPlan {
     pub(super) table_id: TableId,
-    pub(super) def: TableDef,
+    pub(crate) def: TableDef,
     pub(super) qualifier: String,
-    pub(super) needed_cols: Vec<ColumnId>,
-    pub(super) needed_meta: Vec<(String, DataType)>,
-    pub(super) needed_quals: Vec<String>,
+    pub(crate) needed_cols: Vec<ColumnId>,
+    pub(crate) needed_meta: Vec<(String, DataType)>,
+    pub(crate) needed_quals: Vec<String>,
     pub(super) range_filters: Vec<ValueRange>,
     pub(super) text_filters: Vec<TextFilter>,
     pub(super) json_filters: Vec<JsonPathFilter>,
-    pub(super) json_projs: Vec<JsonPathProj>,
+    pub(crate) json_projs: Vec<JsonPathProj>,
     pub(super) post_filter: Option<SqlExpr>,
     /// When selective, the `(index_name, exact_candidates)` chosen from a live `JsonBitmap` index.
     pub(super) json_bitmap: Option<(String, Vec<RowId>)>,
@@ -547,6 +547,63 @@ fn collect_refs(
     }
 }
 
+/// Physical-optimizer entrypoint for non-aggregate JSON bitmap / subcolumn scans.
+pub(crate) fn plan_json_subcol_scan(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Result<Option<JsonSubcolPlan>> {
+    Ok(try_plan_json_subcol_scan(reader, select, &[], &[]))
+}
+
+/// Physical-optimizer entrypoint for aggregate JSON bitmap / subcolumn scans.
+pub(crate) fn plan_json_subcol_agg(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Result<Option<JsonSubcolPlan>> {
+    if !select.joins.is_empty() {
+        return Ok(None);
+    }
+    let Some(from) = &select.from else {
+        return Ok(None);
+    };
+    if from.subquery.is_some() {
+        return Ok(None);
+    }
+    let Ok(tid) = reader.table_id(&from.name) else {
+        return Ok(None);
+    };
+    let Ok(def) = reader.table_def(tid) else {
+        return Ok(None);
+    };
+    let aggs = super::expr_eval::agg::collect_select_aggs(select)?;
+    let std_aggs: Option<Vec<(AggFunc, Option<SqlExpr>)>> = aggs
+        .iter()
+        .map(|s| match s {
+            super::expr_eval::AggSpec::Std(f, a) => Some((*f, a.clone())),
+            super::expr_eval::AggSpec::StringAgg { .. } => None,
+        })
+        .collect();
+    let Some(std) = std_aggs else {
+        return Ok(None);
+    };
+    let full_quals: Vec<String> = super::expr_eval::build_scan_schema(reader, select)?
+        .into_iter()
+        .map(|(q, _, _)| q)
+        .collect();
+    let full_meta: Vec<(String, DataType)> = def
+        .live_columns()
+        .map(|(_, c)| (c.name.clone(), c.data_type))
+        .collect();
+    let effective_group_by =
+        super::expr_eval::expand_group_by_aliases(select, &full_meta, &full_quals);
+    Ok(try_plan_json_subcol_scan(
+        reader,
+        select,
+        &std,
+        &effective_group_by,
+    ))
+}
+
 /// Attempts to build a [`JsonSubcolPlan`] for a single-table query using JSON path extractors.
 ///
 /// Returns `None` when:
@@ -555,7 +612,7 @@ fn collect_refs(
 ///   subcolumn projections; or
 /// - an index scan (`OrderedIndex`, `Bitmap`, `PrimaryKey`) would be chosen for the plain
 ///   pushable `WHERE` conjuncts (preserving index selectivity).
-pub(super) fn try_plan_json_subcol_scan(
+pub(crate) fn try_plan_json_subcol_scan(
     reader: &impl Reader,
     select: &SelectStmt,
     aggs: &[(AggFunc, Option<SqlExpr>)],

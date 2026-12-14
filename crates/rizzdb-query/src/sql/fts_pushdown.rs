@@ -468,9 +468,9 @@ struct TopKBm25Plan {
 }
 
 /// Planned single-table SQL FTS query.
-struct FtsSelectPlan {
+pub(crate) struct FtsSelectPlan {
     table_id: TableId,
-    def: TableDef,
+    pub(crate) def: TableDef,
     indexes: Vec<IndexDef>,
     where_fts: Vec<FtsSpec>,
     /// True when a `WHERE` FTS conjunct had a `NULL` query (always matches 0 rows).
@@ -479,9 +479,9 @@ struct FtsSelectPlan {
     post_filter: Option<SqlExpr>,
     all_match_specs: Vec<FtsSpec>,
     all_bm25_specs: Vec<FtsSpec>,
-    needed_cols: Vec<ColumnId>,
-    needed_meta: Vec<(String, DataType)>,
-    needed_quals: Vec<String>,
+    pub(crate) needed_cols: Vec<ColumnId>,
+    pub(crate) needed_meta: Vec<(String, DataType)>,
+    pub(crate) needed_quals: Vec<String>,
     is_agg: bool,
     /// When `Some`, `ORDER BY bm25(...) DESC [, tie_breakers...] LIMIT limit [OFFSET offset]`
     /// is answered by Block-Max WAND (`fts_rank_scored` / `fts_rank_scored_with_ties`).
@@ -761,7 +761,10 @@ fn order_matches_bm25_desc(
     }
 }
 
-fn plan_fts_select(reader: &impl Reader, select: &SelectStmt) -> Result<Option<FtsSelectPlan>> {
+pub(crate) fn plan_fts_select(
+    reader: &impl Reader,
+    select: &SelectStmt,
+) -> Result<Option<FtsSelectPlan>> {
     if !select_has_fts_expr(select) {
         return Ok(None);
     }
@@ -1427,7 +1430,14 @@ pub(super) fn try_exec_fts_select(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Result<Option<ResultSet>> {
-    let Some(plan) = plan_fts_select(reader, select)? else {
+    let crate::plan::optimizer::SqlPhysicalPlan::FtsPushdown { plan } =
+        crate::plan::optimizer::optimize_sql_physical(
+            reader,
+            select,
+            crate::plan::optimizer::OptimizeTarget::Fts,
+            false,
+        )?
+    else {
         return Ok(None);
     };
     super::record_analyze_plan(plan.plan_line());

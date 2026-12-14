@@ -15,8 +15,8 @@ use pk_fast::{
     try_stream_pk_in_list, try_stream_pk_range,
 };
 mod fk;
-mod fts_pushdown;
-mod json_pushdown;
+pub(crate) mod fts_pushdown;
+pub(crate) mod json_pushdown;
 mod pg_catalog;
 mod regex;
 mod subquery;

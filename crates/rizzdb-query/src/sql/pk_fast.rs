@@ -150,16 +150,35 @@ pub(super) fn try_exec_pk_select(
         .iter()
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
-    if fp.limit_zero {
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+    let crate::plan::optimizer::SqlPhysicalPlan::PkPoint {
+        table_id,
+        key,
+        projection,
+        schema,
+        limit_zero,
+        ..
+    } = crate::plan::optimizer::finalize_sql_physical_plan(
+        crate::plan::optimizer::SqlPhysicalPlan::PkPoint {
+            table_id,
+            def,
+            key: key_val,
+            projection: out_cols,
+            schema: meta,
+            limit_zero: fp.limit_zero,
+        },
+    )?
+    else {
+        unreachable!("finalize_sql_physical_plan preserves PkPoint variant");
+    };
+    if limit_zero || matches!(key, Value::Null) {
+        return Ok(Some(ResultSet::from_rows(schema, Vec::new())));
     }
-    crate::budget::check_cancel()?;
-    let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
-    let Some((_, vals)) = reader.get_by_pk_projected(table_id, &[key_val], &col_ids)? else {
-        return Ok(Some(ResultSet::new(meta, Vec::new())));
+    let col_ids: Vec<ColumnId> = projection.iter().map(|(id, _, _)| *id).collect();
+    let Some((_, vals)) = reader.get_by_pk_projected(table_id, &[key], &col_ids)? else {
+        return Ok(Some(ResultSet::new(schema, Vec::new())));
     };
     let mut cols: Vec<rizzdb_core::Column> = Vec::with_capacity(vals.len());
-    for ((_, _, dt), v) in out_cols.iter().zip(&vals) {
+    for ((_, _, dt), v) in projection.iter().zip(&vals) {
         let mut col = rizzdb_core::Column::with_capacity(*dt, 1);
         col.push(v);
         cols.push(col);
@@ -167,7 +186,7 @@ pub(super) fn try_exec_pk_select(
     let batch = rizzdb_core::ResultBatch::new(cols);
     crate::budget::charge_result(&batch);
     crate::budget::check()?;
-    Ok(Some(ResultSet::new(meta, vec![batch])))
+    Ok(Some(ResultSet::new(schema, vec![batch])))
 }
 
 fn collect_eq_or_args(
@@ -302,11 +321,31 @@ pub(super) fn try_stream_pk_in_list(
         .iter()
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
-    sink(StreamItem::Columns(&meta))?;
-    if fp.limit_zero || keys.is_empty() {
+    let crate::plan::optimizer::SqlPhysicalPlan::PkInList {
+        table_id,
+        keys,
+        projection,
+        schema,
+        limit_zero,
+        ..
+    } = crate::plan::optimizer::finalize_sql_physical_plan(
+        crate::plan::optimizer::SqlPhysicalPlan::PkInList {
+            table_id,
+            def,
+            keys,
+            projection: out_cols,
+            schema: meta,
+            limit_zero: fp.limit_zero,
+        },
+    )?
+    else {
+        unreachable!("finalize_sql_physical_plan preserves PkInList variant");
+    };
+    sink(StreamItem::Columns(&schema))?;
+    if limit_zero || keys.is_empty() {
         return Ok(Some(0));
     }
-    let col_ids: Vec<ColumnId> = out_cols.iter().map(|(id, _, _)| *id).collect();
+    let col_ids: Vec<ColumnId> = projection.iter().map(|(id, _, _)| *id).collect();
     let mut total_emitted = 0usize;
     for key_chunk in keys.chunks(256) {
         crate::budget::check_cancel()?;
@@ -570,21 +609,41 @@ pub(super) fn try_stream_pk_range(
         .iter()
         .map(|(_, name, dt)| (name.clone(), *dt))
         .collect();
-    sink(StreamItem::Columns(&meta))?;
     let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
+        sink(StreamItem::Columns(&meta))?;
         return Ok(Some(0));
     };
-    if fp.limit == Some(0) {
-        return Ok(Some(0));
-    }
     let range = KeyRange { lower, upper };
-    if range.is_empty() {
+    let crate::plan::optimizer::SqlPhysicalPlan::PkRange {
+        table_id,
+        def,
+        range,
+        projection,
+        schema,
+        limit,
+        offset,
+    } = crate::plan::optimizer::finalize_sql_physical_plan(
+        crate::plan::optimizer::SqlPhysicalPlan::PkRange {
+            table_id,
+            def,
+            range,
+            projection: out_cols,
+            schema: meta,
+            limit: fp.limit,
+            offset: fp.offset,
+        },
+    )?
+    else {
+        unreachable!("finalize_sql_physical_plan preserves PkRange variant");
+    };
+    sink(StreamItem::Columns(&schema))?;
+    if limit == Some(0) || range.is_empty() {
         return Ok(Some(0));
     }
-    crate::budget::check_cancel()?;
-    let limit_hint = fp.limit.map(|lim| fp.offset.saturating_add(lim));
-    let mut remaining_offset = fp.offset;
-    let mut remaining_limit = fp.limit;
+    let out_cols = projection;
+    let limit_hint = limit.map(|lim| offset.saturating_add(lim));
+    let mut remaining_offset = offset;
+    let mut remaining_limit = limit;
     let mut total_emitted = 0usize;
     reader.scan_range_chunks(table_id, &range, limit_hint, &mut |chunk| {
         crate::budget::check_cancel()?;
