@@ -111,7 +111,7 @@ fn select_output_column_names<R: Reader>(
             .unwrap_or_else(|| select_output_column_names(vreader, &cte.query, &ctes));
         ctes.push((cte.name.clone(), cols));
     }
-    let cap = rizzdb_sql::MAX_COLUMNS + 1;
+    let cap = rizzdb_sql::Limit::Columns.max() + 1;
     let mut out = Vec::new();
     for (i, item) in select.items.iter().enumerate() {
         if out.len() >= cap {
@@ -183,7 +183,7 @@ fn inner_scope_tables_with_ctes<R: Reader>(
 ) -> (Vec<String>, Vec<String>) {
     let mut quals = Vec::new();
     let mut col_names = Vec::new();
-    let cap = rizzdb_sql::MAX_COLUMNS + 1;
+    let cap = rizzdb_sql::Limit::Columns.max() + 1;
     let mut add_tr = |tr: &TableRef| {
         quals.push(table_ref_qualifier(tr));
         col_names.extend(table_ref_column_names(vreader, tr, local_ctes, cap));
@@ -229,7 +229,7 @@ fn join_on_scope_with_ctes<R: Reader>(
     let mut quals = inner_quals.to_vec();
     let mut cols = inner_cols.to_vec();
     if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
-        let cap = rizzdb_sql::MAX_COLUMNS + 1;
+        let cap = rizzdb_sql::Limit::Columns.max() + 1;
         quals.push(table_ref_qualifier(&j.table));
         cols.extend(table_ref_column_names(vreader, &j.table, local_ctes, cap));
     }
@@ -2242,10 +2242,11 @@ pub(super) fn try_exec_correlated<R: Reader>(
                     )?;
                     let SqlExpr::InSet {
                         values, negated, ..
-                    } = mat
+                    } = &mat
                     else {
                         unreachable!("materialize_expr(InSubquery) returns InSet");
                     };
+                    let (values, negated) = (values.clone(), *negated);
                     let new_lhs =
                         extract_corr(vreader, lhs, outer_schema, resolve_col, corr_nodes)?;
                     SqlExpr::InSet {
@@ -2486,12 +2487,10 @@ pub(super) fn try_exec_correlated<R: Reader>(
         match item {
             SelectItem::Wildcard => {
                 let visible_count = outer_shadow.iter().filter(|&&sh| !sh).count();
-                if new_items.len().saturating_add(visible_count) > rizzdb_sql::MAX_COLUMNS {
-                    return Err(invalid(format!(
-                        "SELECT projection exceeds maximum column limit ({})",
-                        rizzdb_sql::MAX_COLUMNS
-                    )));
-                }
+                rizzdb_sql::Limit::Columns
+                    .check(new_items.len().saturating_add(visible_count), || {
+                        "SELECT projection".into()
+                    })?;
                 for (i, (_, cname, _)) in outer_schema.iter().enumerate() {
                     if outer_shadow[i] {
                         continue;
@@ -2510,12 +2509,8 @@ pub(super) fn try_exec_correlated<R: Reader>(
                 for (i, (q, cname, _)) in outer_schema.iter().enumerate() {
                     if q == qual {
                         found = true;
-                        if new_items.len() >= rizzdb_sql::MAX_COLUMNS {
-                            return Err(invalid(format!(
-                                "SELECT projection exceeds maximum column limit ({})",
-                                rizzdb_sql::MAX_COLUMNS
-                            )));
-                        }
+                        rizzdb_sql::Limit::Columns
+                            .check(new_items.len() + 1, || "SELECT projection".into())?;
                         new_items.push(SelectItem::Column {
                             col: ColRef {
                                 table: None,

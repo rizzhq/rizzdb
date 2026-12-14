@@ -7,6 +7,7 @@ use rizzdb_core::{
 };
 
 use crate::lexer::{Token, tokenize_spanned};
+use crate::limits::Limit;
 use crate::logical::JoinKind;
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
@@ -22,16 +23,6 @@ fn balanced(mut parts: Vec<SqlExpr>, combine: &impl Fn(SqlExpr, SqlExpr) -> SqlE
     combine(balanced(parts, combine), balanced(right, combine))
 }
 
-/// Maximum expression nesting depth accepted by the parser.
-pub const MAX_EXPR_DEPTH: usize = 64;
-
-/// Maximum number of operators in one unparenthesised chain of `+ -` or of `* /`.
-pub const MAX_ARITH_CHAIN: usize = 256;
-
-/// Maximum cumulative expression tree height across nested parentheses and left-deep operator
-/// chains. Prevents deeply nested chains from overflowing the call stack during recursive walks.
-pub const MAX_TREE_DEPTH: usize = 257;
-
 fn balanced_extra_depth(n: usize) -> usize {
     if n <= 1 {
         0
@@ -39,26 +30,6 @@ fn balanced_extra_depth(n: usize) -> usize {
         (usize::BITS - (n - 1).leading_zeros()) as usize
     }
 }
-
-/// Maximum number of columns allowed in a single table, scope, or `SELECT` projection (matches
-/// PostgreSQL's `MaxTupleAttributeNumber` and guarantees column counts fit in `i16`/`u16`).
-pub const MAX_COLUMNS: usize = 1_600;
-
-/// Maximum number of table/column constraints (`UNIQUE`, `CHECK`, `FOREIGN KEY`) accepted in a
-/// single `CREATE TABLE` statement.
-pub const MAX_TABLE_CONSTRAINTS: usize = 1_600;
-
-/// Maximum total AST expression nodes accepted in a single SQL statement.
-/// Prevents pathological inputs from amplifying memory during parsing or evaluation
-/// while still admitting legitimate wide `IN (...)` / `OR` lists (up to ~20k items).
-pub const MAX_AST_NODES: usize = 131_072;
-
-/// Maximum total CTE definitions (`WITH ...`) accepted in a single SQL statement.
-pub const MAX_CTES: usize = 64;
-
-/// Maximum `JOIN` clauses (comma joins included) in one `SELECT`'s `FROM` (SQLite's limit of
-/// 64 tables per join): bounds the left-deep join trees every later walk recurses through.
-pub const MAX_JOINS: usize = 64;
 
 fn is_leaf_expr(e: &SqlExpr) -> bool {
     matches!(
@@ -78,21 +49,22 @@ fn cmp_op_tag(op: CmpOp) -> &'static str {
     }
 }
 
-fn apply_cast_target(expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
-    match (expr, target) {
+fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
+    match (&mut expr, target) {
         (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
             if name == "PG_ARRAY" =>
         {
+            let args = std::mem::take(args)
+                .into_iter()
+                .map(|a| apply_cast_target(a, (*elem_target).clone()))
+                .collect();
             SqlExpr::Func {
-                name,
-                args: args
-                    .into_iter()
-                    .map(|a| apply_cast_target(a, (*elem_target).clone()))
-                    .collect(),
+                name: std::mem::take(name),
+                args,
             }
         }
-        (other, target) => SqlExpr::Cast {
-            expr: Box::new(other),
+        (_, target) => SqlExpr::Cast {
+            expr: Box::new(expr),
             target,
         },
     }
@@ -100,7 +72,7 @@ fn apply_cast_target(expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr 
 
 /// Counts how many `SqlExpr::Cast` nodes `apply_cast_target` will allocate for `expr` with
 /// `dims` array dimensions, walking nested `PG_ARRAY` literals so chained multi-dimensional
-/// array casts cannot bypass `MAX_AST_NODES`.
+/// array casts cannot bypass [`Limit::AstNodes`].
 fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
     if dims == 0 {
         return 1;
@@ -621,6 +593,101 @@ pub enum SqlExpr {
     ArraySubquery(Box<SelectStmt>),
 }
 
+impl SqlExpr {
+    /// Whether the node owns no expression subtree (subqueries aside).
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            SqlExpr::Column(_)
+                | SqlExpr::Literal(_)
+                | SqlExpr::Param(_)
+                | SqlExpr::Agg { arg: None, .. }
+                | SqlExpr::Exists { .. }
+                | SqlExpr::ScalarSubquery(_)
+                | SqlExpr::ArraySubquery(_)
+        )
+    }
+
+    /// Moves the expression out, leaving a leaf that owns nothing.
+    pub fn take(&mut self) -> SqlExpr {
+        std::mem::replace(self, SqlExpr::Param(0))
+    }
+
+    /// The column reference this expression is, or the expression itself.
+    pub fn into_column(mut self) -> std::result::Result<ColRef, SqlExpr> {
+        match &mut self {
+            SqlExpr::Column(c) => Ok(ColRef {
+                table: c.table.take(),
+                column: std::mem::take(&mut c.column),
+            }),
+            _ => Err(self),
+        }
+    }
+
+    /// Calls `f` on each direct child expression, subqueries aside.
+    pub fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut SqlExpr)) {
+        match self {
+            SqlExpr::Column(_)
+            | SqlExpr::Literal(_)
+            | SqlExpr::Param(_)
+            | SqlExpr::Exists { .. }
+            | SqlExpr::ScalarSubquery(_)
+            | SqlExpr::ArraySubquery(_) => {}
+            SqlExpr::Agg { arg, .. } => arg.iter_mut().for_each(|a| f(a)),
+            SqlExpr::Cmp(_, a, b)
+            | SqlExpr::And(a, b)
+            | SqlExpr::Or(a, b)
+            | SqlExpr::BinOp(_, a, b)
+            | SqlExpr::Like {
+                expr: a,
+                pattern: b,
+                ..
+            } => {
+                f(a);
+                f(b);
+            }
+            SqlExpr::Not(a)
+            | SqlExpr::IsNull(a)
+            | SqlExpr::Neg(a)
+            | SqlExpr::Cast { expr: a, .. }
+            | SqlExpr::InSubquery { expr: a, .. }
+            | SqlExpr::InSet { expr: a, .. } => f(a),
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.iter_mut().for_each(|a| f(a));
+                for (w, t) in branches {
+                    f(w);
+                    f(t);
+                }
+                else_expr.iter_mut().for_each(|a| f(a));
+            }
+            SqlExpr::Func { args, .. } => args.iter_mut().for_each(f),
+        }
+    }
+}
+
+/// Drops the tree with an explicit stack, so dropping an expression takes the same stack
+/// however tall it is (subqueries are dropped as their own trees; ADR-0066).
+impl Drop for SqlExpr {
+    fn drop(&mut self) {
+        fn take_subtrees(e: &mut SqlExpr, stack: &mut Vec<SqlExpr>) {
+            e.for_each_child_mut(|c| {
+                if !c.is_leaf() {
+                    stack.push(c.take());
+                }
+            });
+        }
+        let mut stack = Vec::new();
+        take_subtrees(self, &mut stack);
+        while let Some(mut e) = stack.pop() {
+            take_subtrees(&mut e, &mut stack);
+        }
+    }
+}
+
 /// Deduplicated, O(1)-lookup value set materialized from an `IN (SELECT ...)` subquery.
 #[derive(Debug)]
 pub struct InValueSet {
@@ -752,18 +819,18 @@ impl InValueSet {
     }
 }
 
-/// Parses a single SQL statement (trailing `;` optional) with the default [`crate::MAX_TOKENS`]
+/// Parses a single SQL statement (trailing `;` optional) with the default [`Limit::Tokens`]
 /// lexer token ceiling.
 pub fn parse_sql(sql: &str) -> Result<Statement> {
-    parse_sql_with_token_limit(sql, crate::lexer::MAX_TOKENS)
+    parse_sql_with_token_limit(sql, Limit::Tokens.max())
 }
 
 /// Parses a single SQL statement (trailing `;` optional), capping tokenization at
-/// `max_tokens.min(MAX_TOKENS)` to bound transient lexer memory before AST construction.
+/// `max_tokens` (at most [`Limit::Tokens`]) to bound transient lexer memory before AST construction.
 pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statement> {
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
     let spanned =
-        crate::lexer::tokenize_spanned_with_limit(sql, max_tokens.min(crate::lexer::MAX_TOKENS))?;
+        crate::lexer::tokenize_spanned_with_limit(sql, max_tokens.min(Limit::Tokens.max()))?;
     let (tokens, spans): (Vec<_>, Vec<_>) =
         spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
     let mut p = Parser {
@@ -1078,9 +1145,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("WITH") {
             loop {
                 self.total_ctes += 1;
-                if self.total_ctes > MAX_CTES {
-                    return Err(self.err(format!("query exceeds maximum CTE count ({MAX_CTES})")));
-                }
+                Limit::Ctes.check(self.total_ctes, || "query".into())?;
                 let name = self.parse_ident()?;
                 let columns = if self.consume_if(&Token::LParen) {
                     let mut cols = Vec::new();
@@ -1251,11 +1316,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::LParen)?;
                 let mut row = Vec::new();
                 loop {
-                    if row.len() >= MAX_COLUMNS {
-                        return Err(self.err(format!(
-                            "VALUES tuple exceeds maximum column limit of {MAX_COLUMNS}"
-                        )));
-                    }
+                    Limit::Columns.check(row.len() + 1, || "VALUES tuple".into())?;
                     row.push(self.parse_expr()?);
                     if !self.consume_if(&Token::Comma) {
                         break;
@@ -1301,11 +1362,7 @@ impl<'a> Parser<'a> {
         let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
         loop {
-            if items.len() >= MAX_COLUMNS {
-                return Err(self.err(format!(
-                    "SELECT list exceeds maximum column limit ({MAX_COLUMNS})"
-                )));
-            }
+            Limit::Columns.check(items.len() + 1, || "SELECT list".into())?;
             items.push(self.parse_select_item()?);
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -1319,12 +1376,8 @@ impl<'a> Parser<'a> {
         let mut joins = Vec::new();
         if from.is_some() {
             loop {
-                if joins.len() >= MAX_JOINS
-                    && (self.peek() == Some(&Token::Comma) || self.peek_join_keyword())
-                {
-                    return Err(self.err(format!(
-                        "query exceeds maximum join count ({MAX_JOINS}) in one FROM clause"
-                    )));
+                if self.peek() == Some(&Token::Comma) || self.peek_join_keyword() {
+                    Limit::Joins.check(joins.len() + 1, || "FROM clause".into())?;
                 }
                 if self.consume_if(&Token::Comma) {
                     self.bump_nodes(1)?;
@@ -1682,11 +1735,7 @@ impl<'a> Parser<'a> {
     fn parse_returning_list(&mut self) -> Result<Vec<SelectItem>> {
         let mut items = Vec::new();
         loop {
-            if items.len() >= MAX_COLUMNS {
-                return Err(self.err(format!(
-                    "RETURNING list exceeds maximum column limit ({MAX_COLUMNS})"
-                )));
-            }
+            Limit::Columns.check(items.len() + 1, || "RETURNING list".into())?;
             items.push(self.parse_select_item()?);
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -1818,11 +1867,7 @@ impl<'a> Parser<'a> {
                     self.expect(&Token::LParen)?;
                     loop {
                         self.bump_nodes(1)?;
-                        if primary_key.len() >= MAX_COLUMNS {
-                            return Err(self.err(format!(
-                                "PRIMARY KEY exceeds maximum column limit ({MAX_COLUMNS})"
-                            )));
-                        }
+                        Limit::Columns.check(primary_key.len() + 1, || "PRIMARY KEY".into())?;
                         primary_key.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1831,20 +1876,12 @@ impl<'a> Parser<'a> {
                     self.expect(&Token::RParen)?;
                 } else if self.eat_kw("UNIQUE") {
                     constraint_count += 1;
-                    if constraint_count > MAX_TABLE_CONSTRAINTS {
-                        return Err(self.err(format!(
-                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                        )));
-                    }
+                    Limit::TableConstraints.check(constraint_count, || "CREATE TABLE".into())?;
                     self.expect(&Token::LParen)?;
                     let mut cols = Vec::new();
                     loop {
                         self.bump_nodes(1)?;
-                        if cols.len() >= MAX_COLUMNS {
-                            return Err(self.err(format!(
-                                "UNIQUE constraint exceeds maximum column limit ({MAX_COLUMNS})"
-                            )));
-                        }
+                        Limit::Columns.check(cols.len() + 1, || "UNIQUE constraint".into())?;
                         cols.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1854,21 +1891,13 @@ impl<'a> Parser<'a> {
                     unique_constraints.push((constraint_name, cols));
                 } else if self.eat_kw("FOREIGN") {
                     constraint_count += 1;
-                    if constraint_count > MAX_TABLE_CONSTRAINTS {
-                        return Err(self.err(format!(
-                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                        )));
-                    }
+                    Limit::TableConstraints.check(constraint_count, || "CREATE TABLE".into())?;
                     self.expect_kw("KEY")?;
                     self.expect(&Token::LParen)?;
                     let mut cols = Vec::new();
                     loop {
                         self.bump_nodes(1)?;
-                        if cols.len() >= MAX_COLUMNS {
-                            return Err(self.err(format!(
-                                "FOREIGN KEY exceeds maximum column limit ({MAX_COLUMNS})"
-                            )));
-                        }
+                        Limit::Columns.check(cols.len() + 1, || "FOREIGN KEY".into())?;
                         cols.push(self.parse_ident()?);
                         if !self.consume_if(&Token::Comma) {
                             break;
@@ -1879,11 +1908,7 @@ impl<'a> Parser<'a> {
                     foreign_keys.push(self.parse_references_clause(constraint_name, cols)?);
                 } else if self.eat_kw("CHECK") {
                     constraint_count += 1;
-                    if constraint_count > MAX_TABLE_CONSTRAINTS {
-                        return Err(self.err(format!(
-                            "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                        )));
-                    }
+                    Limit::TableConstraints.check(constraint_count, || "CREATE TABLE".into())?;
                     self.expect(&Token::LParen)?;
                     let start = self.pos;
                     let _ = self.parse_expr()?;
@@ -1899,11 +1924,7 @@ impl<'a> Parser<'a> {
                         self.peek()
                     )));
                 } else {
-                    if columns.len() >= MAX_COLUMNS {
-                        return Err(self.err(format!(
-                            "CREATE TABLE exceeds maximum column limit ({MAX_COLUMNS})"
-                        )));
-                    }
+                    Limit::Columns.check(columns.len() + 1, || "CREATE TABLE".into())?;
                     let col_name = self.parse_ident()?;
                     if !seen_cols.insert(col_name.clone()) {
                         return Err(self.err(format!("duplicate column name {col_name:?}")));
@@ -1938,19 +1959,13 @@ impl<'a> Parser<'a> {
                             primary_key.push(col_name.clone());
                         } else if self.eat_kw("UNIQUE") {
                             constraint_count += 1;
-                            if constraint_count > MAX_TABLE_CONSTRAINTS {
-                                return Err(self.err(format!(
-                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                                )));
-                            }
+                            Limit::TableConstraints
+                                .check(constraint_count, || "CREATE TABLE".into())?;
                             unique_constraints.push((col_constraint_name, vec![col_name.clone()]));
                         } else if self.eat_kw("REFERENCES") {
                             constraint_count += 1;
-                            if constraint_count > MAX_TABLE_CONSTRAINTS {
-                                return Err(self.err(format!(
-                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                                )));
-                            }
+                            Limit::TableConstraints
+                                .check(constraint_count, || "CREATE TABLE".into())?;
                             foreign_keys.push(self.parse_references_clause(
                                 col_constraint_name,
                                 vec![col_name.clone()],
@@ -1968,11 +1983,8 @@ impl<'a> Parser<'a> {
                             has_default = true;
                         } else if self.eat_kw("CHECK") {
                             constraint_count += 1;
-                            if constraint_count > MAX_TABLE_CONSTRAINTS {
-                                return Err(self.err(format!(
-                                    "CREATE TABLE exceeds maximum constraint limit ({MAX_TABLE_CONSTRAINTS})"
-                                )));
-                            }
+                            Limit::TableConstraints
+                                .check(constraint_count, || "CREATE TABLE".into())?;
                             self.expect(&Token::LParen)?;
                             let start = self.pos;
                             let _ = self.parse_expr()?;
@@ -2489,32 +2501,19 @@ impl<'a> Parser<'a> {
 
     fn enter_depth(&mut self) -> Result<()> {
         self.depth += 1;
-        if self.depth > MAX_EXPR_DEPTH {
-            return Err(self.err(format!(
-                "expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"
-            )));
-        }
+        Limit::ExprDepth.check(self.depth, || "expression nesting".into())?;
         self.bump_nodes(1)
     }
 
     fn bump_nodes(&mut self, n: usize) -> Result<()> {
         self.nodes = self.nodes.saturating_add(n);
-        if self.nodes > MAX_AST_NODES {
-            return Err(self.err(format!(
-                "statement expression exceeds maximum complexity of {MAX_AST_NODES} nodes"
-            )));
-        }
-        Ok(())
+        Limit::AstNodes.check(self.nodes, || "statement expression".into())
     }
 
     /// Records the AST height `h` of the expression just constructed and rejects any tree taller
-    /// than `MAX_TREE_DEPTH`, preventing stack overflow during recursive walks and drops.
+    /// than [`Limit::TreeDepth`], preventing stack overflow during recursive walks and drops.
     fn check_height(&mut self, h: usize) -> Result<()> {
-        if h > MAX_TREE_DEPTH {
-            return Err(self.err(format!(
-                "expression height exceeds maximum depth of {MAX_TREE_DEPTH}"
-            )));
-        }
+        Limit::TreeDepth.check(h, || "expression height".into())?;
         self.last_height = h;
         if h > self.select_max_height {
             self.select_max_height = h;
@@ -2523,11 +2522,7 @@ impl<'a> Parser<'a> {
     }
 
     fn enter_chain_step(&mut self, operators: usize) -> Result<()> {
-        if operators > MAX_ARITH_CHAIN {
-            return Err(self.err(format!(
-                "an arithmetic expression chains more than {MAX_ARITH_CHAIN} operators"
-            )));
-        }
+        Limit::ArithChain.check(operators, || "an arithmetic expression".into())?;
         self.bump_nodes(1)
     }
 
@@ -4252,22 +4247,22 @@ mod tests {
             .spawn(|| {
                 let nested_expr = format!(
                     "{}1{}",
-                    "(".repeat(super::MAX_EXPR_DEPTH - 1),
-                    ")".repeat(super::MAX_EXPR_DEPTH - 1),
+                    "(".repeat(crate::limits::MAX_EXPR_DEPTH - 1),
+                    ")".repeat(crate::limits::MAX_EXPR_DEPTH - 1),
                 );
                 assert!(super::parse_sql_expr(&nested_expr).is_ok());
 
                 let nested_select = format!(
                     "SELECT {}1{}",
-                    "(".repeat(super::MAX_EXPR_DEPTH - 2),
-                    ")".repeat(super::MAX_EXPR_DEPTH - 2),
+                    "(".repeat(crate::limits::MAX_EXPR_DEPTH - 2),
+                    ")".repeat(crate::limits::MAX_EXPR_DEPTH - 2),
                 );
                 assert!(parse_sql(&nested_select).is_ok());
 
                 let too_deep = format!(
                     "SELECT {}1{}",
-                    "(".repeat(super::MAX_EXPR_DEPTH),
-                    ")".repeat(super::MAX_EXPR_DEPTH),
+                    "(".repeat(crate::limits::MAX_EXPR_DEPTH),
+                    ")".repeat(crate::limits::MAX_EXPR_DEPTH),
                 );
                 assert!(parse_sql(&too_deep).is_err());
             })
@@ -4320,7 +4315,7 @@ mod tests {
 
         // 4. Exceeding MAX_AST_NODES returns a clean error instead of unbounded allocation.
         let mut big_or = String::from("SELECT * FROM t WHERE 1 = 1");
-        for _ in 0..(super::MAX_AST_NODES / 2 + 100) {
+        for _ in 0..(crate::limits::MAX_AST_NODES / 2 + 100) {
             big_or.push_str(" OR 1 = 1");
         }
         let err = parse_sql(&big_or).unwrap_err();
@@ -4330,7 +4325,7 @@ mod tests {
         );
 
         // 5. Exceeding MAX_TOKENS is rejected cleanly in the lexer before allocating a huge Vec.
-        let too_many_tokens = "(".repeat(crate::MAX_TOKENS + 16);
+        let too_many_tokens = "(".repeat(crate::limits::MAX_TOKENS + 16);
         let err = parse_sql(&too_many_tokens).unwrap_err();
         assert!(
             err.to_string().contains("maximum token limit"),

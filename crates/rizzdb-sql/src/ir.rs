@@ -965,12 +965,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
 
             let check_col_limit = |count: usize| -> Result<()> {
-                if count > crate::parser::MAX_COLUMNS {
-                    return Err(invalid(format!(
-                        "query exceeds maximum column count ({})",
-                        crate::parser::MAX_COLUMNS
-                    )));
-                }
+                crate::Limit::Columns.check(count, || "query".into())?;
                 Ok(())
             };
 

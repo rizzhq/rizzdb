@@ -1237,8 +1237,8 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
             SelectItem::Column { col, alias } => {
                 let resolved = resolve_inner(col)?;
                 let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
-                match resolved {
-                    SqlExpr::Column(inner_col) => {
+                match resolved.into_column() {
+                    Ok(inner_col) => {
                         let keep_alias = if alias.is_some() || inner_col.column != out_name {
                             Some(out_name)
                         } else {
@@ -1249,7 +1249,7 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                             alias: keep_alias,
                         });
                     }
-                    other => items.push(SelectItem::Expr {
+                    Err(other) => items.push(SelectItem::Expr {
                         expr: other,
                         alias: Some(out_name),
                     }),
@@ -1266,13 +1266,13 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                     let default_alias = alias
                         .clone()
                         .or_else(|| Some(func.output_name(Some(&c.column))));
-                    match resolved {
-                        SqlExpr::Column(inner_col) => items.push(SelectItem::Agg {
+                    match resolved.into_column() {
+                        Ok(inner_col) => items.push(SelectItem::Agg {
                             func: *func,
                             col: Some(inner_col),
                             alias: default_alias,
                         }),
-                        other => items.push(SelectItem::Expr {
+                        Err(other) => items.push(SelectItem::Expr {
                             expr: SqlExpr::Agg {
                                 func: *func,
                                 arg: Some(Box::new(other)),
@@ -1342,8 +1342,8 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                     if alias_hits == 1 {
                         OrderTarget::Col(c.clone())
                     } else {
-                        match resolve_inner(c)? {
-                            SqlExpr::Column(mut inner_col) => {
+                        match resolve_inner(c)?.into_column() {
+                            Ok(mut inner_col) => {
                                 if inner_col.table.is_none()
                                     && count_outer_alias(&inner_col.column) > 0
                                 {
@@ -1351,19 +1351,19 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                                 }
                                 OrderTarget::Col(inner_col)
                             }
-                            other => OrderTarget::Expr(other),
+                            Err(other) => OrderTarget::Expr(other),
                         }
                     }
                 } else {
-                    match resolve_inner(c)? {
-                        SqlExpr::Column(mut inner_col) => {
+                    match resolve_inner(c)?.into_column() {
+                        Ok(mut inner_col) => {
                             if inner_col.table.is_none() && count_outer_alias(&inner_col.column) > 0
                             {
                                 inner_col.table = Some(inner_single_qual.clone()?);
                             }
                             OrderTarget::Col(inner_col)
                         }
-                        other => OrderTarget::Expr(other),
+                        Err(other) => OrderTarget::Expr(other),
                     }
                 }
             }
@@ -1372,12 +1372,12 @@ fn flatten_derived_select(select: &SelectStmt) -> Option<SelectStmt> {
                     func: *func,
                     col: None,
                 },
-                Some(c) => match resolve_inner(c)? {
-                    SqlExpr::Column(inner_col) => OrderTarget::Agg {
+                Some(c) => match resolve_inner(c)?.into_column() {
+                    Ok(inner_col) => OrderTarget::Agg {
                         func: *func,
                         col: Some(inner_col),
                     },
-                    other => OrderTarget::Expr(SqlExpr::Agg {
+                    Err(other) => OrderTarget::Expr(SqlExpr::Agg {
                         func: *func,
                         arg: Some(Box::new(other)),
                     }),

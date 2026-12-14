@@ -549,7 +549,7 @@ fn very_long_chains_run_or_are_refused() {
         vec![vec![Value::Int64(210)]]
     );
     let err = execute_sql(&engine, &sum(500)).unwrap_err();
-    assert!(err.to_string().contains("chains more than"), "{err}");
+    assert!(err.to_string().contains("maximum operator chain"), "{err}");
     let product = format!("SELECT v * {} FROM t", vec!["1"; 500].join(" * "));
     assert!(execute_sql(&engine, &product).is_err());
 }
