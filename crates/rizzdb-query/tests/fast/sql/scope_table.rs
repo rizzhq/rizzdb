@@ -69,6 +69,35 @@ fn every_scoping_rule_is_described_as_it_executes() {
     }
 }
 
+/// `RETURNING` lists, described before the statement runs (it writes).
+const RETURNING: &[&str] = &[
+    "INSERT INTO sc_l VALUES (10, 7, 'n') RETURNING *",
+    "INSERT INTO sc_l VALUES (11, 7, 'n') RETURNING sc_l.*, id * 2, a AS label",
+    "UPDATE sc_l SET k = k + 1 WHERE id = 1 RETURNING id, k::TEXT, NULL AS gone",
+    "DELETE FROM sc_l WHERE id = 2 RETURNING a, (id + k) * 1.5 AS n, upper(a)",
+];
+
+#[test]
+fn returning_is_described_as_it_executes() {
+    let e = engine();
+    for sql in RETURNING {
+        let described = {
+            let ro = e.begin_read_only();
+            prepare_sql(sql)
+                .and_then(|p| p.describe(&ro))
+                .unwrap_or_else(|err| panic!("describe {sql}: {err}"))
+                .columns
+                .unwrap_or_else(|| panic!("{sql}: no columns described"))
+        };
+        let SqlResult::Query(rs) =
+            execute_sql(&e, sql).unwrap_or_else(|err| panic!("{sql}: {err}"))
+        else {
+            panic!("{sql}: no RETURNING rows");
+        };
+        assert_eq!(described, rs.columns(), "{sql}");
+    }
+}
+
 #[test]
 fn semi_and_anti_joins_match_their_exists_forms() {
     let e = engine();

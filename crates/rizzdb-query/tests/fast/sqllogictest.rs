@@ -324,6 +324,19 @@ fn run_slt(name: &str, content: &str, storage: RowStorage, seed: u64) {
                     "[{storage:?}] {name}:{header_line}: expected Query result, got {other:?}\nSQL:\n{sql}"
                 ),
             };
+            // DESCRIBE reads names and types from the bound plan, so it must agree with what
+            // execution returns for every query in the corpus.
+            {
+                let ro = engine.begin_read_only();
+                let described = rizzdb_query::prepare_sql(&sql)
+                    .and_then(|p| p.describe(&ro))
+                    .map(|d| d.columns);
+                assert!(
+                    matches!(&described, Ok(Some(c)) if c.as_slice() == rs.columns()),
+                    "[{storage:?}] {name}:{header_line}: DESCRIBE {described:?} != executed {:?}\nSQL:\n{sql}",
+                    rs.columns()
+                );
+            }
             let rows_vec = rs.to_rows();
             let mut flat_values: Vec<String> = rows_vec
                 .iter()
