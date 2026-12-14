@@ -16,6 +16,7 @@ mod json_facets;
 mod keyless;
 mod ordered_index;
 mod pk_pushdown;
+mod scope_limits;
 
 fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
     match execute_sql(engine, sql).unwrap_or_else(|e| panic!("SQL failed: {sql}\nerror: {e}")) {

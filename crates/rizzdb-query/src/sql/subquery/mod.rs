@@ -1728,17 +1728,27 @@ fn materialize_expr<R: Reader>(
                     rs.columns().len()
                 )));
             }
+            let col_dt = rs.columns()[0].1;
+            // A NULL keeps the subquery's static type (`CAST(NULL AS t)`), so the expression
+            // around it (`COALESCE`, `CASE`, arithmetic) resolves its type as with the subquery.
+            let typed_null = || SqlExpr::Cast {
+                expr: Box::new(SqlExpr::Literal(Value::Null)),
+                target: rizzdb_core::CastTarget::scalar(col_dt),
+            };
             let rows = rs.to_rows();
             match rows.len() {
-                0 => SqlExpr::Literal(Value::Null),
-                1 => SqlExpr::Literal(
-                    rows.into_iter()
-                        .next()
-                        .expect("single row")
-                        .into_iter()
-                        .next()
-                        .expect("single column"),
-                ),
+                0 => typed_null(),
+                1 => match rows
+                    .into_iter()
+                    .next()
+                    .expect("single row")
+                    .into_iter()
+                    .next()
+                    .expect("single column")
+                {
+                    Value::Null => typed_null(),
+                    v => SqlExpr::Literal(v),
+                },
                 _ => {
                     return Err(Error::CardinalityViolation {
                         message: "more than one row returned by a subquery used as an expression"
