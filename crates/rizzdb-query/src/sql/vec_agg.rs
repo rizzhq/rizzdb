@@ -40,7 +40,8 @@ fn bind_plan(
 /// Runs a grouped `SELECT` whose keys are columns and whose aggregates read columns on the plain
 /// aggregation lowered from the same bound statement (the planner's own aggregation, index and
 /// key-range reads included), then the plan's output expressions over its rows. `Ok(None)` when the plan reads expressions, or
-/// `SUM` overflows `Int64` (the fold widens it).
+/// `SUM` passes `Int64` (the row fold tells an overflow from a total that
+/// passes `i64` only on the way).
 pub(super) fn exec_aggregate_native(
     reader: &impl Reader,
     select: &SelectStmt,
@@ -124,7 +125,7 @@ fn output_reads_agg_row(plan: &AggregatePlan) -> bool {
 }
 
 /// Folds `scan` and finishes the statement. When `SUM` passes `Int64` in the columnar fold, it
-/// folds again (`again`) with the widening accumulators.
+/// folds again (`again`) with the row accumulators, which pass `i64` only on the way.
 fn run_fold(
     reader: &impl Reader,
     select: &SelectStmt,

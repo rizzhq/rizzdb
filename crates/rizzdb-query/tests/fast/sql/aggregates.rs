@@ -1302,3 +1302,47 @@ fn aggregate_argument_batches_are_charged_to_the_pool() {
         assert_eq!(pool.used(), 0, "{sql}");
     }
 }
+
+/// `SUM` of integers is `int8` as described (ADR-0058, amended): a total past `i64` fails with
+/// `NumericOverflow` (SQLSTATE 22003) on every execution path, a total that passes `i64` only
+/// on the way is exact, and a decimal column's sum stays decimal.
+#[test]
+fn integer_sums_are_int8_or_overflow() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5a3)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE s (id INT PRIMARY KEY, g INT NOT NULL, x BIGINT, d DECIMAL(18, 0))",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO s VALUES (1, 1, 9223372036854775807, 7),
+            (2, 1, 1, 1), (3, 2, 9223372036854775807, 1), (4, 2, 1, 1), (5, 2, -1, 1)",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT SUM(x) FROM s",
+        "SELECT SUM(x) FROM s WHERE g = 1",
+        "SELECT g, SUM(x) FROM s GROUP BY g",
+        "SELECT SUM(x + 0) FROM s WHERE g = 1",
+        "SELECT g, SUM(x) + 1 FROM s GROUP BY g",
+        "SELECT SUM(a.x) FROM s a JOIN s b ON a.id = b.id WHERE a.g = 1",
+        "SELECT id FROM s o WHERE 0 < (SELECT SUM(x) FROM s i WHERE i.g = o.g AND i.g = 1)",
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err();
+        assert!(matches!(err, Error::NumericOverflow), "{sql}: {err:?}");
+    }
+    let max = Value::Int64(i64::MAX);
+    for sql in [
+        "SELECT SUM(x) FROM s WHERE g = 2",
+        "SELECT SUM(x + 0) FROM s WHERE g = 2",
+        "SELECT SUM(a.x) FROM s a JOIN s b ON a.id = b.id WHERE a.g = 2",
+    ] {
+        assert_eq!(query_rows(&engine, sql), vec![vec![max.clone()]], "{sql}");
+    }
+    let rows = query_rows(&engine, "SELECT SUM(d) FROM s WHERE g = 1");
+    assert!(
+        matches!(&rows[..], [r] if matches!(r[..], [Value::Decimal(d)] if d.units() == 8)),
+        "{rows:?}"
+    );
+}

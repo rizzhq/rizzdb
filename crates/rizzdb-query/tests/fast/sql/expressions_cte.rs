@@ -3655,13 +3655,15 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
             Err(Error::NumericOverflow)
         ));
 
-        // 4. SUM(int) widens to exact NUMERIC on i64 overflow (both subquery and real table).
-        assert_eq!(
-            query_rows(
-                &engine,
-                "SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1) t"
+        // 4. SUM(int) is int8: a total past i64 overflows (subquery and real table).
+        assert!(
+            matches!(
+                execute_sql(
+                    &engine,
+                    "SELECT sum(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 1) t"
+                ),
+                Err(Error::NumericOverflow)
             ),
-            vec![vec![Value::decimal(9_223_372_036_854_775_808, 0).unwrap()]],
             "storage={storage}"
         );
         execute_sql(&engine, "CREATE TABLE bigs (id INT PRIMARY KEY, x BIGINT)").unwrap();
@@ -3670,9 +3672,11 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
             "INSERT INTO bigs VALUES (1, 9223372036854775807), (2, 1)",
         )
         .unwrap();
-        assert_eq!(
-            query_rows(&engine, "SELECT sum(x) FROM bigs"),
-            vec![vec![Value::decimal(9_223_372_036_854_775_808, 0).unwrap()]],
+        assert!(
+            matches!(
+                execute_sql(&engine, "SELECT sum(x) FROM bigs"),
+                Err(Error::NumericOverflow)
+            ),
             "storage={storage}"
         );
 
@@ -6230,7 +6234,8 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
             "{storage:?}: GROUP BY SelectItem::Column alias with aggregate expression"
         );
 
-        // 5. P1-3: `SUM` overflow widening to Decimal when `SUM(...)` appears in HAVING / ORDER BY.
+        // 5. `SUM` is int8 (ADR-0058, amended): a group total past i64 overflows also when
+        //    `SUM(...)` appears only in HAVING / ORDER BY.
         execute_sql(
             &engine,
             "CREATE TABLE big_sum (id INT PRIMARY KEY, grp INT, v BIGINT)",
@@ -6243,29 +6248,22 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
              (3, 2, 10), (4, 2, 20)",
         )
         .unwrap();
+        for sql in [
+            "SELECT grp FROM big_sum GROUP BY grp HAVING SUM(v) > 100 ORDER BY grp",
+            "SELECT grp FROM big_sum GROUP BY grp ORDER BY SUM(v) DESC",
+        ] {
+            assert!(
+                matches!(execute_sql(&engine, sql), Err(Error::NumericOverflow)),
+                "{storage:?}: {sql}"
+            );
+        }
         assert_eq!(
             query_rows(
                 &engine,
-                "SELECT grp FROM big_sum GROUP BY grp HAVING SUM(v) > 100 ORDER BY grp"
+                "SELECT grp FROM big_sum WHERE grp = 2 GROUP BY grp HAVING SUM(v) > 10"
             ),
-            vec![vec![Value::Int64(1)]],
-            "{storage:?}: HAVING SUM(v) > 100 overflow must widen to Decimal via exec_agg_widening"
-        );
-        assert_eq!(
-            query_rows(
-                &engine,
-                "SELECT grp FROM big_sum GROUP BY grp HAVING SUM(v) > 10000000000000000000"
-            ),
-            vec![vec![Value::Int64(1)]],
-            "{storage:?}: HAVING SUM(v) > 10^19 must widen to Decimal and compare mixed-numeric"
-        );
-        assert_eq!(
-            query_rows(
-                &engine,
-                "SELECT grp FROM big_sum GROUP BY grp ORDER BY SUM(v) DESC"
-            ),
-            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
-            "{storage:?}: ORDER BY SUM(v) overflow must widen to Decimal"
+            vec![vec![Value::Int64(2)]],
+            "{storage:?}"
         );
 
         // 6. P1-4: Left-to-right column qualification when lifting complex INNER JOIN ON past

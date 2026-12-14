@@ -3838,6 +3838,21 @@ impl Value {
         }
     }
 
+    /// The result of an integer `SUM` folded with [`Value::sum_accum`]: an accumulator that
+    /// passed `i64` only on the way is back to `Int64`; one still past it is `NumericOverflow`.
+    ///
+    /// # Errors
+    ///
+    /// `NumericOverflow` when the total does not fit `i64`.
+    pub fn finish_int_sum(self) -> Result<Value> {
+        match self {
+            Value::Decimal(d) => i64::try_from(d.units())
+                .map(Value::Int64)
+                .map_err(|_| Error::NumericOverflow),
+            other => Ok(other),
+        }
+    }
+
     /// Accumulates a non-null numeric value (`Int64`, `Float64`, or `Decimal`) into a running
     /// `SUM` accumulator (`ADR-0026` type dispatch), widening mixed numeric types along
     /// `Int64 -> Decimal -> Float64`.

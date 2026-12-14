@@ -15,6 +15,9 @@ pub(crate) enum ExprAggState {
     Sum {
         distinct: Option<HashSet<SqlSetValue>>,
         acc: Option<Value>,
+        /// Every input so far was `Int64`: the sum is `int8` and may pass `i64` only on the way
+        /// (ADR-0058, amended).
+        ints: bool,
     },
     Avg {
         distinct: Option<HashSet<SqlSetValue>>,
@@ -38,10 +41,12 @@ impl ExprAggState {
             AggSpec::Std(AggFunc::Sum, _) => Self::Sum {
                 distinct: None,
                 acc: None,
+                ints: true,
             },
             AggSpec::Std(AggFunc::SumDistinct, _) => Self::Sum {
                 distinct: Some(HashSet::new()),
                 acc: None,
+                ints: true,
             },
             AggSpec::Std(AggFunc::Avg, _) => Self::Avg {
                 distinct: None,
@@ -100,7 +105,11 @@ impl ExprAggState {
                     crate::budget::charge_checked(bytes)?;
                 }
             }
-            Self::Sum { distinct, acc } => {
+            Self::Sum {
+                distinct,
+                acc,
+                ints,
+            } => {
                 if let Some(set) = distinct {
                     let bytes = if crate::budget::metered() {
                         crate::budget::value_bytes(&val) + 16
@@ -114,6 +123,7 @@ impl ExprAggState {
                         crate::budget::charge_checked(bytes)?;
                     }
                 }
+                *ints &= matches!(val, Value::Int64(_));
                 *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
             Self::Avg { distinct, acc } => {
@@ -236,6 +246,12 @@ impl ExprAggState {
             Self::CountDistinct(set) => {
                 Ok(Value::Int64(i64::try_from(set.len()).unwrap_or(i64::MAX)))
             }
+            // An integer sum widens only on the way; its result is `int8` or an overflow.
+            Self::Sum {
+                acc: Some(acc),
+                ints: true,
+                ..
+            } => acc.finish_int_sum(),
             Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),
             Self::Avg { acc, .. } => acc.finish(),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
