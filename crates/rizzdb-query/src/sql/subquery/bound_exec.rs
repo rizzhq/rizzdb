@@ -73,7 +73,7 @@ pub(super) fn exec_correlated<R: Reader>(
         registrations: Vec::new(),
         next_registration: 1,
     };
-    let rows = exec.run(&bound, &stmt, &[])?;
+    let rows = exec.run(&bound, Some(&stmt), &[])?;
     let meta = bound
         .projections
         .iter()
@@ -86,7 +86,6 @@ pub(super) fn exec_correlated<R: Reader>(
 /// do not compile (a function or type they lack) evaluates here as [`TypedExpr`].
 pub(in crate::sql) fn exec_bound_with<R: Reader>(
     reader: &R,
-    select: &SelectStmt,
     bound: &BoundSelect,
 ) -> Result<ResultSet> {
     let mut direct = Direct(reader);
@@ -99,7 +98,7 @@ pub(in crate::sql) fn exec_bound_with<R: Reader>(
         registrations: Vec::new(),
         next_registration: 1,
     };
-    let rows = exec.run(bound, select, &[])?;
+    let rows = exec.run(bound, None, &[])?;
     let meta = bound
         .projections
         .iter()
@@ -285,6 +284,8 @@ trait Relations {
     fn reader(&self) -> &Self::Rd;
     /// Runs a statement over these relations.
     fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet>;
+    /// Runs a bound statement of tables over these relations.
+    fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet>;
     /// What [`Relations::restore`] returns to: the virtual tables registered so far.
     fn checkpoint(&self) -> Checkpoint;
     fn restore(&mut self, at: Checkpoint);
@@ -312,6 +313,9 @@ impl<R: Reader> Relations for VirtualReader<'_, R> {
     }
     fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet> {
         super::exec_in_virtual(self, stmt)
+    }
+    fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
+        super::super::exec_bound_select(self, b)
     }
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
@@ -348,30 +352,78 @@ impl<R: Reader> Relations for Direct<'_, R> {
     fn reader(&self) -> &R {
         self.0
     }
-    fn exec(&mut self, stmt: &SelectStmt) -> Result<ResultSet> {
-        // The statements run here read plain columns of the FROM: the plain plan, never a
-        // pushdown (which would wrap the reader again).
-        super::super::exec_select_plain(self.0, stmt)
+    fn exec(&mut self, _: &SelectStmt) -> Result<ResultSet> {
+        Err(unmaterialized())
+    }
+    fn exec_bound(&mut self, b: &BoundSelect) -> Result<ResultSet> {
+        // The statements run here read plain columns of tables: the plain plan or the join
+        // tree, never a pushdown (which would wrap the reader again).
+        super::super::exec_bound_select(self.0, b)
     }
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint::default()
     }
     fn restore(&mut self, _: Checkpoint) {}
     fn register(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<()> {
-        Err(Self::unmaterialized())
+        Err(unmaterialized())
     }
     fn register_derived(&mut self, _: &str, _: Option<&[String]>, _: ResultSet) -> Result<String> {
-        Err(Self::unmaterialized())
+        Err(unmaterialized())
     }
     fn materialize(&mut self, _: &TableRef) -> Result<TableRef> {
-        Err(Self::unmaterialized())
+        Err(unmaterialized())
     }
 }
 
-impl<R: Reader> Direct<'_, R> {
-    fn unmaterialized() -> Error {
-        invalid("a WITH item or derived table reached the row executor unmaterialized")
+/// Whether every `FROM` item of `b` is a base table.
+fn from_is_tables(b: &BoundSelect) -> bool {
+    std::iter::once(b.from.as_ref())
+        .flatten()
+        .chain(b.joins.iter().map(|j| &j.right))
+        .all(|f| matches!(f, BoundFrom::Table { .. }))
+}
+
+/// The statement that reads `b`'s input: every column of its `FROM` items and joins, in input
+/// slot order.
+fn input_statement(b: &BoundSelect) -> BoundSelect {
+    let projections: Vec<rizzdb_sql::BoundProjection> = b
+        .input_scope
+        .entries
+        .iter()
+        .map(|e| rizzdb_sql::BoundProjection {
+            name: e.name.clone(),
+            expr: TypedExpr::Column(e.binding),
+            data_type: e.binding.data_type,
+        })
+        .collect();
+    BoundSelect {
+        input_scope: b.input_scope.clone(),
+        ctes: Vec::new(),
+        distinct: false,
+        from: b.from.clone(),
+        joins: b.joins.clone(),
+        filter: None,
+        group_by: Vec::new(),
+        having: None,
+        output_schema: projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect(),
+        projections,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_expr: None,
+        offset_expr: None,
+        unions: Vec::new(),
+        outer_refs: Vec::new(),
+        wildcard: false,
+        original: None,
     }
+}
+
+fn unmaterialized() -> Error {
+    invalid("a WITH item or derived table reached the row executor unmaterialized")
 }
 
 struct BoundExec<'a, S: Relations> {
@@ -431,7 +483,12 @@ impl<S: Relations> BoundExec<'_, S> {
 
     /// The rows of statement `b` (parsed as `ast`) under the outer rows `outer` (innermost
     /// first).
-    fn run(&mut self, b: &BoundSelect, ast: &SelectStmt, outer: &[&[Value]]) -> Result<Rows> {
+    fn run(
+        &mut self,
+        b: &BoundSelect,
+        ast: Option<&SelectStmt>,
+        outer: &[&[Value]],
+    ) -> Result<Rows> {
         let mark = self.work.reserved();
         let rows = self.run_scoped(b, ast, outer);
         // What the statement held while it ran is released; the caller holds its rows.
@@ -444,7 +501,7 @@ impl<S: Relations> BoundExec<'_, S> {
     fn run_scoped(
         &mut self,
         b: &BoundSelect,
-        ast: &SelectStmt,
+        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<Rows> {
         let saved = self.enter_ctes(b, ast, outer)?;
@@ -462,7 +519,7 @@ impl<S: Relations> BoundExec<'_, S> {
     fn enter_ctes(
         &mut self,
         b: &BoundSelect,
-        ast: &SelectStmt,
+        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<
         Option<(
@@ -473,6 +530,7 @@ impl<S: Relations> BoundExec<'_, S> {
         if b.ctes.is_empty() {
             return Ok(None);
         }
+        let ast = ast.ok_or_else(unmaterialized)?;
         let saved = self.src.checkpoint();
         let saved = (saved.next_id, saved.by_name);
         // Each `WITH` item already reads under this registration: a later item reads an
@@ -484,7 +542,7 @@ impl<S: Relations> BoundExec<'_, S> {
         stack.extend_from_slice(outer);
         let mut register = || -> Result<()> {
             for ((name, cte), def) in b.ctes.iter().zip(&ast.ctes) {
-                let rows = self.run(cte, &def.query, &stack)?;
+                let rows = self.run(cte, Some(&def.query), &stack)?;
                 let rs = rows_to_result_set(cte.output_schema.clone(), rows)?;
                 self.src.register(name, def.columns.as_deref(), rs)?;
             }
@@ -504,7 +562,7 @@ impl<S: Relations> BoundExec<'_, S> {
     fn run_registered(
         &mut self,
         b: &BoundSelect,
-        ast: &SelectStmt,
+        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<Rows> {
         if b.unions.is_empty() {
@@ -532,7 +590,7 @@ impl<S: Relations> BoundExec<'_, S> {
             let Some(arm_ast) = u.select.original.as_deref() else {
                 return Err(invalid("a UNION arm keeps its parsed statement"));
             };
-            let arm = self.run(&u.select, arm_ast, outer)?;
+            let arm = self.run(&u.select, Some(arm_ast), outer)?;
             add(&mut rows, !u.all, arm);
         }
         let keyed = rows
@@ -566,7 +624,7 @@ impl<S: Relations> BoundExec<'_, S> {
     fn body(
         &mut self,
         b: &BoundSelect,
-        ast: &SelectStmt,
+        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<Vec<(Vec<Value>, Vec<Value>)>> {
         let (input, residual) = self.input(b, ast, outer)?;
@@ -793,7 +851,7 @@ impl<S: Relations> BoundExec<'_, S> {
     fn input<'e>(
         &mut self,
         b: &'e BoundSelect,
-        ast: &SelectStmt,
+        ast: Option<&SelectStmt>,
         outer: &[&[Value]],
     ) -> Result<(Rc<Rows>, Vec<&'e TypedExpr>)> {
         let mut all = Vec::new();
@@ -872,6 +930,25 @@ impl<S: Relations> BoundExec<'_, S> {
         if once && let Some(rows) = self.inputs.get(&at) {
             return Ok((Rc::clone(rows), all));
         }
+        if !reads_outer && from_is_tables(b) {
+            // Tables only: the bound input statement runs on the join tree or the plain plan.
+            let rows = if b.from.is_none() {
+                vec![Vec::new()]
+            } else {
+                self.src.exec_bound(&input_statement(b))?.to_rows()
+            };
+            if once {
+                self.charge(&rows)?;
+            } else {
+                self.hold_rows(&rows)?;
+            }
+            let rows = Rc::new(rows);
+            if once {
+                self.inputs.insert(at, Rc::clone(&rows));
+            }
+            return Ok((rows, all));
+        }
+        let ast = ast.ok_or_else(unmaterialized)?;
         let saved_next = self.src.checkpoint();
         let mut from = ast.from.clone();
         let mut joins = ast.joins.clone();
@@ -1058,7 +1135,7 @@ impl<S: Relations> BoundExec<'_, S> {
                 let empty: &[Value] = &[];
                 let mut stack = vec![empty];
                 stack.extend_from_slice(outer);
-                let rows = self.run(query, sub_ast, &stack)?;
+                let rows = self.run(query, Some(sub_ast), &stack)?;
                 let rs = rows_to_result_set(query.output_schema.clone(), rows)?;
                 let renames = super::resolve_table_column_aliases(tr, rs.columns())?;
                 let exposed = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
@@ -1122,7 +1199,7 @@ impl<S: Relations> BoundExec<'_, S> {
             return Err(invalid("a subquery keeps its parsed statement"));
         };
         let mark = self.work.reserved();
-        let rows = self.run(sub, ast, &stack)?;
+        let rows = self.run(sub, Some(ast), &stack)?;
         // The memo keeps the rows: they move from the work to the cache charge.
         self.work.release(self.work.reserved().saturating_sub(mark));
         self.charge(&rows)?;

@@ -1655,7 +1655,7 @@ struct Outputs {
 }
 
 impl Outputs {
-    fn new(select: &SelectStmt, bound: &BoundSelect) -> Self {
+    fn new(bound: &BoundSelect) -> Self {
         let mut exprs: Vec<TypedExpr> = bound.projections.iter().map(|p| p.expr.clone()).collect();
         let n = exprs.len();
         let mut order_at = Vec::with_capacity(bound.order_by.len());
@@ -1675,9 +1675,9 @@ impl Outputs {
             .map(|(o, &at)| (exprs[at].clone(), o.order))
             .collect::<Vec<_>>();
         // `ORDER BY ... LIMIT` may read the first table in order a window at a time.
-        let want = match select.limit {
-            Some(limit) if !order_keys.is_empty() && !select.distinct => {
-                Some(select.offset.unwrap_or(0).saturating_add(limit))
+        let want = match bound.limit {
+            Some(limit) if !order_keys.is_empty() && !bound.distinct => {
+                Some(bound.offset.unwrap_or(0).saturating_add(limit))
             }
             _ => None,
         };
@@ -1700,12 +1700,12 @@ pub(super) fn explain_select(reader: &impl Reader, select: &SelectStmt) -> Resul
     let Some(bound) = bind_join(reader, select)? else {
         return Ok(None);
     };
-    let shape = if rizzdb_sql::grouping::select_is_aggregate(select) {
+    let shape = if bound.is_aggregate() {
         let plan = rizzdb_sql::grouping::AggregatePlan::from_bound(&bound)?;
         let (inputs, _) = super::vec_agg::join_aggregate_inputs(&plan);
         Shape::new(reader, &bound, &inputs, None)?
     } else {
-        let o = Outputs::new(select, &bound);
+        let o = Outputs::new(&bound);
         Shape::new(reader, &bound, &o.exprs, o.window())?
     };
     shape.map(|s| s.explain(reader)).transpose()
@@ -1720,23 +1720,23 @@ fn unsupported() -> Error {
     }
 }
 
-/// Runs a `SELECT` whose `FROM` clause joins tables.
-pub(super) fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    exec_join(reader, select)?.ok_or_else(unsupported)
+/// Runs a bound `SELECT` whose `FROM` clause joins tables.
+pub(super) fn exec_bound(reader: &impl Reader, bound: &BoundSelect) -> Result<ResultSet> {
+    exec_join(reader, bound)?.ok_or_else(unsupported)
 }
 
-fn exec_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultSet>> {
-    let Some(bound) = bind_join(reader, select)? else {
+fn exec_join(reader: &impl Reader, bound: &BoundSelect) -> Result<Option<ResultSet>> {
+    if bound.joins.is_empty() || !bound.unions.is_empty() || !bound.ctes.is_empty() {
         return Ok(None);
-    };
-    if rizzdb_sql::grouping::select_is_aggregate(select) {
-        return super::vec_agg::exec_join_aggregate(reader, select, &bound);
     }
-    let o = Outputs::new(select, &bound);
+    if bound.is_aggregate() {
+        return super::vec_agg::exec_join_aggregate(reader, bound);
+    }
+    let o = Outputs::new(bound);
     let (outputs, n, order_at) = (&o.exprs, o.n, &o.order_at);
-    let offset = select.offset.unwrap_or(0);
+    let offset = bound.offset.unwrap_or(0);
     let window = o.window();
-    let Some(tree) = JoinTree::plan_ordered(reader, &bound, outputs, window)? else {
+    let Some(tree) = JoinTree::plan_ordered(reader, bound, outputs, window)? else {
         return Ok(None);
     };
     let types = tree.output_types();
@@ -1746,9 +1746,9 @@ fn exec_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultS
         .zip(&types)
         .map(|(p, t)| (p.name.clone(), *t))
         .collect();
-    if (order_at.is_empty() || tree.ordered()) && !select.distinct {
+    if (order_at.is_empty() || tree.ordered()) && !bound.distinct {
         let mut skip = offset;
-        let mut rem = select.limit;
+        let mut rem = bound.limit;
         let mut out = Vec::new();
         tree.stream(reader, &mut |rb| {
             if rem == Some(0) {
@@ -1799,9 +1799,9 @@ fn exec_join(reader: &impl Reader, select: &SelectStmt) -> Result<Option<ResultS
         keys,
         &mut meta,
         &super::expr_eval::orders(&bound.order_by),
-        select.distinct,
+        bound.distinct,
         offset,
-        select.limit,
+        bound.limit,
     )?;
     super::expr_eval::rows_to_result_set(meta, rows).map(Some)
 }
