@@ -31,3 +31,8 @@ consumes coerced `TypedExpr`, `expr_eval::unify_float_branch_exprs`,
 consumer and are deleted, so no `SqlExpr -> TypedExpr -> SqlExpr` lowering remains in the query
 path.
 
+Performance to recover here: at `ee0fcc3` short queries (`rizzdb-sqlbench`, 50k rows:
+`UNION` over small PK ranges, a CTE `UNION`, a scalar subquery, `SELECT id, 5 ... WHERE id < 50`)
+run 5% to 25% slower than at the baseline `046e439` (tens of microseconds, accumulated over
+ISS-4gts, ISS-1mda and ISS-vjtv). The milestone's performance gate needs them back within noise.
+

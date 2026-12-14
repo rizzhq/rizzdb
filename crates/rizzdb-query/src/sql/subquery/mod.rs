@@ -284,47 +284,63 @@ fn exec_union_in_virtual<R: Reader>(
     if metered {
         union_guard.reserve(crate::budget::result_rows_bytes(&first_rs))?;
     }
-    // The output types are the bound plan's (ADR-0068): the binder unifies the branches' column
-    // types (an untyped `NULL` takes its peers' type), as `DESCRIBE` reports them.
-    let bound = rizzdb_sql::bind_and_coerce_select(
-        &crate::reader::ReaderCatalog(&*vreader),
-        select,
-        rizzdb_sql::BindMode::Strict,
-        &mut [],
-    )?;
-    let first_rows = first_rs.to_rows();
-    if bound.output_schema.len() != first_rs.columns().len() {
-        return Err(invalid(format!(
-            "each UNION query must have the same number of columns ({} vs {})",
-            bound.output_schema.len(),
-            first_rs.columns().len()
-        )));
-    }
-    let schema: Vec<(String, rizzdb_core::DataType)> = first_rs
-        .columns()
-        .iter()
-        .zip(&bound.output_schema)
-        .map(|((name, _), (_, ty))| (name.clone(), *ty))
-        .collect();
+    let width = first_rs.columns().len();
+    let mut names_types: Vec<(String, rizzdb_core::DataType)> = first_rs.columns().to_vec();
+    let mut same_types = true;
     let mut branches: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(1 + select.unions.len());
-    branches.push((true, first_rows));
-
+    branches.push((true, first_rs.to_rows()));
     for (all, branch) in &select.unions {
         crate::budget::check_cancel()?;
         let br_rs = exec_in_virtual(vreader, branch)?;
-        if br_rs.columns().len() != schema.len() {
+        if br_rs.columns().len() != width {
             return Err(invalid(format!(
-                "each UNION query must have the same number of columns ({} vs {})",
-                schema.len(),
+                "each UNION query must have the same number of columns ({width} vs {})",
                 br_rs.columns().len()
             )));
         }
+        same_types &= br_rs
+            .columns()
+            .iter()
+            .zip(&names_types)
+            .all(|((_, a), (_, b))| a == b);
         if metered {
             union_guard.reserve(crate::budget::result_rows_bytes(&br_rs))?;
         }
-        let br_rows = br_rs.to_rows();
-        branches.push((*all, br_rows));
+        branches.push((*all, br_rs.to_rows()));
     }
+    // The output types are the bound plan's (ADR-0068): the binder unifies the branches' column
+    // types (an untyped `NULL` takes its peers' type), as `DESCRIBE` reports them. When every
+    // branch returned the same types and none has a bare `NULL` item, that unification is the
+    // identity, so the binder is not run again.
+    let bare_null = |q: &SelectStmt| {
+        q.items.iter().any(|it| {
+            matches!(
+                it,
+                SelectItem::Expr {
+                    expr: SqlExpr::Literal(Value::Null),
+                    ..
+                }
+            )
+        })
+    };
+    if !same_types || bare_null(select) || select.unions.iter().any(|(_, b)| bare_null(b)) {
+        let bound = rizzdb_sql::bind_and_coerce_select(
+            &crate::reader::ReaderCatalog(&*vreader),
+            select,
+            rizzdb_sql::BindMode::Strict,
+            &mut [],
+        )?;
+        if bound.output_schema.len() != width {
+            return Err(invalid(format!(
+                "each UNION query must have the same number of columns ({} vs {width})",
+                bound.output_schema.len()
+            )));
+        }
+        for (dst, (_, ty)) in names_types.iter_mut().zip(&bound.output_schema) {
+            dst.1 = *ty;
+        }
+    }
+    let schema = names_types;
 
     // Coerce values in every branch to the unified column types BEFORE deduplication so
     // `SELECT 1 UNION SELECT 1.0`, `SELECT 1.0 UNION SELECT 1.00`, and `DATE UNION TIMESTAMP`

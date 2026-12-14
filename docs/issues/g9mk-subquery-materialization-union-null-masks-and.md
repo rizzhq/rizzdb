@@ -51,6 +51,10 @@ the query path, and materialized subquery results keep their static type (typed 
   `coerce_select_branches_in_meta` (the `SqlExpr -> TypedExpr -> SqlExpr` lowering) needs the
   row evaluator to consume `TypedExpr`, which is ISS-gkw3's change; doing it first in
   `expr_eval` would build the evaluator twice. The lowering's only consumer is that evaluator.
-- No same-host A/B: the change binds once per `UNION` execution on the subquery path, not in a
-  per-row or scan loop.
-
+- Same-host A/B (`rizzdb-sqlbench`, 50k-row `items`, five `UNION` / scalar-subquery queries,
+  5 alternating runs, medians): binding every `UNION` again cost +4% to +9% on sub-millisecond
+  queries, so the executor binds only when the branches returned different types or one has a
+  bare `NULL` item (otherwise the unification is the identity). After that the change is within
+  noise against its parent (-2% to +5%). The milestone's earlier issues together leave short
+  queries 5% to 25% slower than the baseline (tens of microseconds); ISS-gkw3 tracks recovering
+  that before the milestone's performance gate.
