@@ -3841,8 +3841,102 @@ pub(super) fn build_agg_base_cols(
     agg_cols
 }
 
-fn fold_common_dt(iter: impl IntoIterator<Item = Option<DataType>>) -> Option<DataType> {
-    rizzdb_core::select_common_type_opt(iter)
+fn substitute_agg_slots(
+    expr: &SqlExpr,
+    effective_group_by: &[SqlExpr],
+    aggs: &[AggSpec],
+    base_cols: &[(String, DataType)],
+) -> SqlExpr {
+    let gb_len = effective_group_by.len();
+    if let Some(p) = effective_group_by
+        .iter()
+        .position(|g| group_expr_matches(expr, g))
+    {
+        return SqlExpr::Column(ColRef {
+            table: None,
+            column: base_cols[p].0.clone(),
+        });
+    }
+    match expr {
+        SqlExpr::Column(col) => effective_group_by
+            .iter()
+            .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
+            .map_or_else(
+                || expr.clone(),
+                |p| {
+                    SqlExpr::Column(ColRef {
+                        table: None,
+                        column: base_cols[p].0.clone(),
+                    })
+                },
+            ),
+        SqlExpr::Agg { func, arg } => {
+            let arg_expr = arg.as_deref().cloned();
+            aggs.iter()
+                .position(|s| matches!(s, AggSpec::Std(f, a) if f == func && a == &arg_expr))
+                .map_or_else(
+                    || expr.clone(),
+                    |p| {
+                        SqlExpr::Column(ColRef {
+                            table: None,
+                            column: base_cols[gb_len + p].0.clone(),
+                        })
+                    },
+                )
+        }
+        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(substitute_agg_slots(
+            a,
+            effective_group_by,
+            aggs,
+            base_cols,
+        ))),
+        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
+            *op,
+            Box::new(substitute_agg_slots(a, effective_group_by, aggs, base_cols)),
+            Box::new(substitute_agg_slots(b, effective_group_by, aggs, base_cols)),
+        ),
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => SqlExpr::Case {
+            operand: operand
+                .as_deref()
+                .map(|e| Box::new(substitute_agg_slots(e, effective_group_by, aggs, base_cols))),
+            branches: branches
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        substitute_agg_slots(w, effective_group_by, aggs, base_cols),
+                        substitute_agg_slots(t, effective_group_by, aggs, base_cols),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr
+                .as_deref()
+                .map(|e| Box::new(substitute_agg_slots(e, effective_group_by, aggs, base_cols))),
+        },
+        SqlExpr::Func { name, args } => SqlExpr::Func {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| substitute_agg_slots(a, effective_group_by, aggs, base_cols))
+                .collect(),
+        },
+        SqlExpr::Cast {
+            expr: inner,
+            target,
+        } => SqlExpr::Cast {
+            expr: Box::new(substitute_agg_slots(
+                inner,
+                effective_group_by,
+                aggs,
+                base_cols,
+            )),
+            target: target.clone(),
+        },
+        other => other.clone(),
+    }
 }
 
 fn infer_agg_expr_dt(
@@ -3851,111 +3945,9 @@ fn infer_agg_expr_dt(
     aggs: &[AggSpec],
     base_cols: &[(String, DataType)],
 ) -> Option<DataType> {
-    let gb_len = effective_group_by.len();
-    if let Some(p) = effective_group_by
-        .iter()
-        .position(|g| group_expr_matches(expr, g))
-    {
-        return Some(base_cols[p].1);
-    }
-    match expr {
-        SqlExpr::Column(col) => effective_group_by
-            .iter()
-            .position(|g| matches!(g, SqlExpr::Column(gc) if col_ref_matches(col, gc)))
-            .map(|p| base_cols[p].1),
-        SqlExpr::Literal(v) => value_data_type(v),
-        SqlExpr::Agg { func, arg } => {
-            let arg_expr = arg.as_deref().cloned();
-            aggs.iter()
-                .position(|s| matches!(s, AggSpec::Std(f, a) if f == func && a == &arg_expr))
-                .map(|p| base_cols[gb_len + p].1)
-                .or_else(|| Some(default_agg_type(*func)))
-        }
-        SqlExpr::Cmp(..)
-        | SqlExpr::And(..)
-        | SqlExpr::Or(..)
-        | SqlExpr::Not(_)
-        | SqlExpr::IsNull(_)
-        | SqlExpr::Like { .. }
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::InSet { .. }
-        | SqlExpr::Exists { .. } => Some(DataType::Bool),
-        SqlExpr::Neg(a) => infer_agg_expr_dt(a, effective_group_by, aggs, base_cols),
-        SqlExpr::BinOp(_, a, b) => fold_common_dt([
-            infer_agg_expr_dt(a, effective_group_by, aggs, base_cols),
-            infer_agg_expr_dt(b, effective_group_by, aggs, base_cols),
-        ]),
-        SqlExpr::Case {
-            branches,
-            else_expr,
-            ..
-        } => fold_common_dt(
-            branches
-                .iter()
-                .map(|(_, t)| infer_agg_expr_dt(t, effective_group_by, aggs, base_cols))
-                .chain(
-                    else_expr
-                        .as_deref()
-                        .map(|e| infer_agg_expr_dt(e, effective_group_by, aggs, base_cols)),
-                ),
-        ),
-        SqlExpr::Func { name, args } => match name.as_str() {
-            "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "POSITION"
-            | "STRPOS" | "JSON_INT" => Some(DataType::Int64),
-            "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
-                Some(DataType::Float64)
-            }
-            "JSON_BOOL"
-            | "IS_DISTINCT_FROM"
-            | "IS_NOT_DISTINCT_FROM"
-            | "PG_IS_TRUE"
-            | "PG_IS_NOT_TRUE"
-            | "PG_IS_FALSE"
-            | "PG_IS_NOT_FALSE"
-            | "PG_BETWEEN"
-            | "PG_IN_LIST"
-            | "PG_CMP_ANY_LIST"
-            | "PG_CMP_ALL_LIST"
-            | "PG_CMP_ANY_ARRAY"
-            | "PG_CMP_ALL_ARRAY"
-            | "PG_ANY_EQ"
-            | "PG_REGEX_MATCH"
-            | "PG_REGEX_IMATCH"
-            | "FTS_MATCH"
-            | "FTS_MATCH_COLS" => Some(DataType::Bool),
-            "JSON_EXTRACT" | "JSON_FIELD" => Some(DataType::Json),
-            "LOWER"
-            | "UPPER"
-            | "TRIM"
-            | "LTRIM"
-            | "RTRIM"
-            | "BTRIM"
-            | "SUBSTR"
-            | "SUBSTRING"
-            | "REPEAT"
-            | "LEFT"
-            | "RIGHT"
-            | "REVERSE"
-            | "REPLACE"
-            | "CONCAT_WS"
-            | "CONCAT"
-            | "JSON_TEXT"
-            | "JSON_FIELD_TEXT"
-            | "STRING_AGG"
-            | "STRING_AGG_DISTINCT" => Some(DataType::Text),
-            "COALESCE" | "GREATEST" | "LEAST" => fold_common_dt(
-                args.iter()
-                    .map(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
-            ),
-            "ABS" | "NULLIF" => args
-                .first()
-                .and_then(|a| infer_agg_expr_dt(a, effective_group_by, aggs, base_cols)),
-            _ => None,
-        },
-        SqlExpr::Cast { target, .. } => Some(target.output_data_type()),
-        SqlExpr::ArraySubquery(_) => Some(DataType::Text),
-        SqlExpr::Param(_) | SqlExpr::ScalarSubquery(_) => None,
-    }
+    let rewritten = substitute_agg_slots(expr, effective_group_by, aggs, base_cols);
+    let empty_quals: Vec<String> = vec![String::new(); base_cols.len()];
+    super::describe::infer_expr_type_in_meta(&rewritten, base_cols, &empty_quals)
 }
 
 fn infer_agg_select_meta(
@@ -4556,18 +4548,15 @@ fn infer_plain_operand_dt(
     expr: &SqlExpr,
     schema: &[(String, String, DataType)],
 ) -> Option<DataType> {
-    match expr {
-        SqlExpr::Column(c) => resolve_col_in_schema(c, schema).map(|idx| schema[idx].2),
-        SqlExpr::Literal(v) => DataType::of_literal(v),
-        SqlExpr::Agg { func, arg } => match func {
-            AggFunc::Count | AggFunc::CountDistinct => Some(DataType::Int64),
-            AggFunc::Avg | AggFunc::AvgDistinct => Some(DataType::Float64),
-            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => arg
-                .as_deref()
-                .and_then(|a| infer_plain_operand_dt(a, schema)),
-        },
-        _ => None,
+    if !matches!(
+        expr,
+        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Agg { .. }
+    ) {
+        return None;
     }
+    let cols: Vec<(String, DataType)> = schema.iter().map(|(_, n, dt)| (n.clone(), *dt)).collect();
+    let quals: Vec<String> = schema.iter().map(|(q, _, _)| q.clone()).collect();
+    rizzdb_sql::infer_expr_type_in_meta(expr, &cols, &quals)
 }
 
 pub(crate) fn expr_has_non_coercible_mixed_cmp(
@@ -5794,369 +5783,48 @@ pub(super) fn rows_to_result_set(
     Ok(ResultSet::new(meta, vec![ResultBatch::new(cols)]))
 }
 
-fn expr_has_branch_coercion_candidate(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Case { .. } => true,
-        SqlExpr::Func { name, args } => {
-            matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST")
-                || args.iter().any(expr_has_branch_coercion_candidate)
-        }
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            expr_has_branch_coercion_candidate(a) || expr_has_branch_coercion_candidate(b)
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_has_branch_coercion_candidate(a),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_has_branch_coercion_candidate(expr) || expr_has_branch_coercion_candidate(pattern)
-        }
-        SqlExpr::Agg { arg, .. } => arg
-            .as_deref()
-            .is_some_and(expr_has_branch_coercion_candidate),
-        SqlExpr::InSubquery { expr, .. } => expr_has_branch_coercion_candidate(expr),
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-    }
-}
-
-fn select_has_branch_coercion_candidate(select: &SelectStmt) -> bool {
-    select.items.iter().any(|it| match it {
-        SelectItem::Expr { expr, .. } => expr_has_branch_coercion_candidate(expr),
-        _ => false,
-    }) || select.joins.iter().any(|j| {
-        j.on.as_ref()
-            .is_some_and(expr_has_branch_coercion_candidate)
-    }) || select
-        .filter
-        .as_ref()
-        .is_some_and(expr_has_branch_coercion_candidate)
-        || select
-            .group_by
-            .iter()
-            .any(expr_has_branch_coercion_candidate)
-        || select
-            .having
-            .as_ref()
-            .is_some_and(expr_has_branch_coercion_candidate)
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Expr(e) => expr_has_branch_coercion_candidate(e),
-            _ => false,
-        })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InferredDt {
-    Known(DataType),
-    Null,
-    Unknown,
-}
-
-fn fold_inferred_common_dt(iter: impl IntoIterator<Item = InferredDt>) -> InferredDt {
-    let mut acc: Option<DataType> = None;
-    for item in iter {
-        match item {
-            InferredDt::Null => {}
-            InferredDt::Unknown => return InferredDt::Unknown,
-            InferredDt::Known(dt) => match acc {
-                None => acc = Some(dt),
-                Some(prev) => match rizzdb_core::BinaryTypeCoercer::common_type(prev, dt) {
-                    Some(c) => acc = Some(c),
-                    None => return InferredDt::Unknown,
-                },
-            },
-        }
-    }
-    acc.map_or(InferredDt::Null, InferredDt::Known)
-}
-
-fn infer_scan_expr_dt(
-    expr: &SqlExpr,
-    col_dt: &impl Fn(&ColRef) -> Option<DataType>,
-    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
-) -> InferredDt {
-    match expr {
-        SqlExpr::Column(c) => col_dt(c).map_or(InferredDt::Unknown, InferredDt::Known),
-        SqlExpr::Literal(Value::Null) => InferredDt::Null,
-        SqlExpr::Literal(v) => value_data_type(v).map_or(InferredDt::Unknown, InferredDt::Known),
-        SqlExpr::Cast { target, .. } => InferredDt::Known(target.output_data_type()),
-        SqlExpr::Neg(a) => infer_scan_expr_dt(a, col_dt, subq_dt),
-        SqlExpr::BinOp(_, a, b) => fold_inferred_common_dt([
-            infer_scan_expr_dt(a, col_dt, subq_dt),
-            infer_scan_expr_dt(b, col_dt, subq_dt),
-        ]),
-        SqlExpr::Case {
-            branches,
-            else_expr,
-            ..
-        } => fold_inferred_common_dt(
-            branches
-                .iter()
-                .map(|(_, t)| infer_scan_expr_dt(t, col_dt, subq_dt))
-                .chain(
-                    else_expr
-                        .as_deref()
-                        .map(|e| infer_scan_expr_dt(e, col_dt, subq_dt)),
-                ),
-        ),
-        SqlExpr::Func { name, args } => match name.as_str() {
-            "NULLIF" => args.first().map_or(InferredDt::Unknown, |a| {
-                infer_scan_expr_dt(a, col_dt, subq_dt)
-            }),
-            "COALESCE" | "GREATEST" | "LEAST" | "ABS" | "ROUND" | "FLOOR" | "CEIL" => {
-                fold_inferred_common_dt(args.iter().map(|a| infer_scan_expr_dt(a, col_dt, subq_dt)))
-            }
-            "JSON_FLOAT" | "BM25" | "SQRT" | "POWER" | "POW" | "EXP" | "LN" => {
-                InferredDt::Known(DataType::Float64)
-            }
-            "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "POSITION"
-            | "STRPOS" | "JSON_INT" => InferredDt::Known(DataType::Int64),
-            "UPPER" | "LOWER" | "TRIM" | "BTRIM" | "LTRIM" | "RTRIM" | "SUBSTR" | "SUBSTRING"
-            | "CONCAT" | "CONCAT_WS" | "CONCAT_OP" | "REPLACE" | "LEFT" | "RIGHT" | "LPAD"
-            | "RPAD" | "REVERSE" | "REPEAT" | "JSON_TEXT" | "JSON_FIELD_TEXT" => {
-                InferredDt::Known(DataType::Text)
-            }
-            "JSON_EXTRACT" | "JSON_FIELD" => InferredDt::Known(DataType::Json),
-            "JSON_BOOL" => InferredDt::Known(DataType::Bool),
-            _ => InferredDt::Unknown,
-        },
-        SqlExpr::Cmp(..)
-        | SqlExpr::And(..)
-        | SqlExpr::Or(..)
-        | SqlExpr::Not(_)
-        | SqlExpr::IsNull(_)
-        | SqlExpr::Like { .. }
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::InSet { .. }
-        | SqlExpr::Exists { .. } => InferredDt::Known(DataType::Bool),
-        SqlExpr::Agg { func, arg } => match func {
-            AggFunc::Count | AggFunc::CountDistinct => InferredDt::Known(DataType::Int64),
-            AggFunc::Avg | AggFunc::AvgDistinct => {
-                match arg.as_deref().map_or(InferredDt::Unknown, |a| {
-                    infer_scan_expr_dt(a, col_dt, subq_dt)
-                }) {
-                    InferredDt::Known(dt) => {
-                        InferredDt::Known(dt.avg_type().unwrap_or(DataType::Float64))
-                    }
-                    InferredDt::Null => InferredDt::Known(DataType::Float64),
-                    InferredDt::Unknown => InferredDt::Unknown,
-                }
-            }
-            AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Min | AggFunc::Max => {
-                arg.as_deref().map_or(InferredDt::Unknown, |a| {
-                    infer_scan_expr_dt(a, col_dt, subq_dt)
-                })
-            }
-        },
-        SqlExpr::ScalarSubquery(sub) => subq_dt(sub).map_or(InferredDt::Unknown, InferredDt::Known),
-        SqlExpr::ArraySubquery(_) => InferredDt::Known(DataType::Text),
-        SqlExpr::Param(_) => InferredDt::Unknown,
-    }
-}
-
-/// Statically infers the SQL [`DataType`] of `expr` using column and scalar-subquery resolvers.
+/// Statically infers the SQL [`DataType`] of `expr` using column and scalar-subquery resolvers
+/// via the unified SQL IR typing helpers (`ADR-0062`).
 pub(super) fn infer_expr_static_dt(
     expr: &SqlExpr,
     col_dt: &impl Fn(&ColRef) -> Option<DataType>,
     subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
 ) -> Option<DataType> {
-    match infer_scan_expr_dt(expr, col_dt, subq_dt) {
-        InferredDt::Known(dt) => Some(dt),
-        InferredDt::Null | InferredDt::Unknown => None,
-    }
+    infer_expr_type_with(expr, col_dt, subq_dt).as_data_type()
 }
 
-fn wrap_branch_common_dt(node: SqlExpr, branch_dts: &[InferredDt], changed: &mut bool) -> SqlExpr {
-    let InferredDt::Known(common_dt) = fold_inferred_common_dt(branch_dts.iter().copied()) else {
-        return node;
-    };
-    if common_dt.is_decimal() {
-        if branch_dts
-            .iter()
-            .any(|dt| matches!(dt, InferredDt::Known(t) if !t.is_decimal()))
-        {
-            *changed = true;
-            if DataType::decimal(38, 19).is_ok_and(|cap| cap.decimal_scale_ge(common_dt)) {
-                return SqlExpr::Cast {
-                    expr: Box::new(node),
-                    target: rizzdb_core::CastTarget::scalar(common_dt),
-                };
-            }
-            return SqlExpr::Cast {
-                expr: Box::new(node),
-                target: rizzdb_core::CastTarget::UnboundedNumeric,
-            };
-        }
-        return node;
-    }
-    if branch_dts
-        .iter()
-        .any(|dt| matches!(dt, InferredDt::Known(t) if *t != common_dt))
-    {
-        *changed = true;
-        return SqlExpr::Cast {
-            expr: Box::new(node),
-            target: rizzdb_core::CastTarget::scalar(common_dt),
-        };
-    }
-    node
-}
-
-fn unify_float_branches_in_expr(
+fn infer_expr_type_with(
     expr: &SqlExpr,
     col_dt: &impl Fn(&ColRef) -> Option<DataType>,
-    changed: &mut bool,
-) -> SqlExpr {
-    let no_subq = |_: &SelectStmt| None;
-    match expr {
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            let new_op = operand
-                .as_deref()
-                .map(|e| Box::new(unify_float_branches_in_expr(e, col_dt, changed)));
-            let new_branches: Vec<(SqlExpr, SqlExpr)> = branches
-                .iter()
-                .map(|(w, t)| {
-                    (
-                        unify_float_branches_in_expr(w, col_dt, changed),
-                        unify_float_branches_in_expr(t, col_dt, changed),
-                    )
-                })
-                .collect();
-            let new_else = else_expr
-                .as_deref()
-                .map(|e| Box::new(unify_float_branches_in_expr(e, col_dt, changed)));
-            let branch_dts: Vec<InferredDt> = new_branches
-                .iter()
-                .map(|(_, t)| infer_scan_expr_dt(t, col_dt, &no_subq))
-                .chain(
-                    new_else
-                        .as_deref()
-                        .map(|e| infer_scan_expr_dt(e, col_dt, &no_subq)),
-                )
-                .collect();
-            let node = SqlExpr::Case {
-                operand: new_op,
-                branches: new_branches,
-                else_expr: new_else,
-            };
-            wrap_branch_common_dt(node, &branch_dts, changed)
+    subq_dt: &impl Fn(&SelectStmt) -> Option<DataType>,
+) -> rizzdb_sql::ExprType {
+    use rizzdb_sql::{ExprType, TypedExpr};
+    let mut cols: Vec<(String, DataType)> = Vec::new();
+    let mut quals: Vec<String> = Vec::new();
+    let mut seen: Vec<ColRef> = Vec::new();
+    collect_expr_cols(expr, &mut seen);
+    for c in seen {
+        if let Some(dt) = col_dt(&c) {
+            cols.push((c.column, dt));
+            quals.push(c.table.unwrap_or_default());
         }
-        SqlExpr::Func { name, args } => {
-            let new_args: Vec<SqlExpr> = args
-                .iter()
-                .map(|a| unify_float_branches_in_expr(a, col_dt, changed))
-                .collect();
-            let branch_dts: Vec<InferredDt> =
-                if matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") {
-                    new_args
-                        .iter()
-                        .map(|a| infer_scan_expr_dt(a, col_dt, &no_subq))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            let node = SqlExpr::Func {
-                name: name.clone(),
-                args: new_args,
-            };
-            if branch_dts.is_empty() {
-                node
-            } else {
-                wrap_branch_common_dt(node, &branch_dts, changed)
-            }
-        }
-        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-            *op,
-            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
-            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
-        ),
-        SqlExpr::And(a, b) => SqlExpr::And(
-            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
-            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
-        ),
-        SqlExpr::Or(a, b) => SqlExpr::Or(
-            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
-            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
-        ),
-        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-            *op,
-            Box::new(unify_float_branches_in_expr(a, col_dt, changed)),
-            Box::new(unify_float_branches_in_expr(b, col_dt, changed)),
-        ),
-        SqlExpr::Not(a) => SqlExpr::Not(Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
-        SqlExpr::IsNull(a) => {
-            SqlExpr::IsNull(Box::new(unify_float_branches_in_expr(a, col_dt, changed)))
-        }
-        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
-        SqlExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => SqlExpr::Like {
-            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
-            pattern: Box::new(unify_float_branches_in_expr(pattern, col_dt, changed)),
-            negated: *negated,
-        },
-        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
-            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
-            target: target.clone(),
-        },
-        SqlExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => SqlExpr::InSet {
-            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
-            values: std::sync::Arc::clone(values),
-            negated: *negated,
-        },
-        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
-            func: *func,
-            arg: arg
-                .as_deref()
-                .map(|a| Box::new(unify_float_branches_in_expr(a, col_dt, changed))),
-        },
-        SqlExpr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => SqlExpr::InSubquery {
-            expr: Box::new(unify_float_branches_in_expr(expr, col_dt, changed)),
-            subquery: subquery.clone(),
-            negated: *negated,
-        },
-        SqlExpr::Column(_)
-        | SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => expr.clone(),
     }
+    let bound = rizzdb_sql::bind_expr_in_meta_permissive(expr, &cols, &quals, &mut []);
+    let coerced = rizzdb_sql::TypeCoercer::coerce_expr(bound);
+    if let TypedExpr::ScalarSubquery { subquery, .. } = &coerced {
+        return subq_dt(&subquery.original).map_or(ExprType::Unknown, ExprType::Known);
+    }
+    coerced.expr_type()
 }
 
 /// Resolves mixed-type `CASE`/`COALESCE`/`GREATEST`/`LEAST` expressions (`Int64`+`Decimal`,
-/// `Int64`/`Decimal`+`Float64`, `Date`+`Timestamp`) by wrapping them in an explicit coercion up
-/// front, so arithmetic (`/`), `JOIN ON`, `GROUP BY`, `SELECT DISTINCT`, and
-/// `COUNT/SUM/AVG(DISTINCT)` operate on the unified SQL expression type.
+/// `Int64`/`Decimal`+`Float64`, `Date`+`Timestamp`) via the single [`rizzdb_sql::TypeCoercer`]
+/// pass (`ADR-0062`), so `DESCRIBE`, arithmetic (`/`), `JOIN ON`, `GROUP BY`, `SELECT DISTINCT`,
+/// vectorized evaluation, and row evaluation all observe identical typed expressions.
 pub(super) fn unify_float_branch_exprs(
     reader: &impl Reader,
     select: &SelectStmt,
 ) -> Option<SelectStmt> {
-    if !select_has_branch_coercion_candidate(select) {
-        return None;
-    }
     let schema = if select.from.is_some() {
         build_scan_schema(reader, select).unwrap_or_default()
     } else {
@@ -6164,71 +5832,316 @@ pub(super) fn unify_float_branch_exprs(
     };
     let quals: Vec<String> = schema.iter().map(|(q, _, _)| q.clone()).collect();
     let meta: Vec<(String, DataType)> = schema.into_iter().map(|(_, n, dt)| (n, dt)).collect();
-    let col_dt = |c: &ColRef| -> Option<DataType> {
-        resolve_col_in_meta(c, &meta, &quals)
-            .ok()
-            .map(|idx| meta[idx].1)
-    };
+    rizzdb_sql::coerce_select_branches_in_meta(&super::ReaderCatalog(reader), select, &meta, &quals)
+}
 
-    let mut changed = false;
-    let items: Vec<SelectItem> = select
-        .items
-        .iter()
-        .map(|it| match it {
-            SelectItem::Expr { expr, alias } => SelectItem::Expr {
-                expr: unify_float_branches_in_expr(expr, &col_dt, &mut changed),
-                alias: alias.clone(),
-            },
-            other => other.clone(),
-        })
-        .collect();
-    let joins = select
-        .joins
-        .iter()
-        .map(|j| {
-            let mut nj = j.clone();
-            nj.on =
-                j.on.as_ref()
-                    .map(|on| unify_float_branches_in_expr(on, &col_dt, &mut changed));
-            nj
-        })
-        .collect();
-    let filter = select
-        .filter
-        .as_ref()
-        .map(|f| unify_float_branches_in_expr(f, &col_dt, &mut changed));
-    let group_by: Vec<SqlExpr> = select
-        .group_by
-        .iter()
-        .map(|g| unify_float_branches_in_expr(g, &col_dt, &mut changed))
-        .collect();
-    let having = select
-        .having
-        .as_ref()
-        .map(|h| unify_float_branches_in_expr(h, &col_dt, &mut changed));
-    let order_by: Vec<OrderItem> = select
-        .order_by
-        .iter()
-        .map(|o| OrderItem {
-            target: match &o.target {
-                OrderTarget::Expr(e) => {
-                    OrderTarget::Expr(unify_float_branches_in_expr(e, &col_dt, &mut changed))
+/// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
+/// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
+/// column lookups; `ADR-0062`).
+#[allow(dead_code)]
+pub(super) fn eval_typed_expr(
+    expr: &rizzdb_sql::TypedExpr,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+) -> Result<Value> {
+    use rizzdb_sql::TypedExpr;
+    crate::budget::check_cancel()?;
+    match expr {
+        TypedExpr::Column(b) => {
+            let src = if b.depth == 0 {
+                row
+            } else {
+                outer_rows
+                    .get(usize::from(b.depth - 1))
+                    .copied()
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "correlated outer scope depth {} out of bounds",
+                            b.depth
+                        ))
+                    })?
+            };
+            src.get(b.slot.0).cloned().ok_or_else(|| {
+                invalid(format!(
+                    "bound column slot {} out of bounds (row len {})",
+                    b.slot.0,
+                    src.len()
+                ))
+            })
+        }
+        TypedExpr::UnresolvedColumn(c) => Err(Error::UnknownColumnName {
+            name: c.column.clone(),
+        }),
+        TypedExpr::Literal(v, _) => Ok(v.clone()),
+        TypedExpr::Param { index, .. } => Err(invalid(format!(
+            "unbound parameter ${index}; execute via PreparedSql with params"
+        ))),
+        TypedExpr::Cast { expr, target } => {
+            let v = eval_typed_expr(expr, row, outer_rows)?;
+            eval_cast_target(v, target)
+        }
+        TypedExpr::Neg { expr, .. } => match eval_typed_expr(expr, row, outer_rows)? {
+            Value::Null => Ok(Value::Null),
+            Value::Int64(x) => x
+                .checked_neg()
+                .map(Value::Int64)
+                .ok_or(Error::NumericOverflow),
+            Value::Float64(f) => Ok(Value::float(-f.get())),
+            other => {
+                if let Some(res) = other.try_neg_decimal() {
+                    return res;
                 }
-                other => other.clone(),
-            },
-            order: o.order,
-        })
-        .collect();
-
-    if !changed {
-        return None;
+                Err(invalid(format!(
+                    "unary '-' requires numeric operand, found {:?}",
+                    value_data_type(&other)
+                )))
+            }
+        },
+        TypedExpr::BinOp { op, lhs, rhs, .. } => {
+            let lv = eval_typed_expr(lhs, row, outer_rows)?;
+            let rv = eval_typed_expr(rhs, row, outer_rows)?;
+            eval_arith(*op, lv, rv)
+        }
+        TypedExpr::Cmp { op, lhs, rhs } => {
+            let lv = eval_typed_expr(lhs, row, outer_rows)?;
+            let rv = eval_typed_expr(rhs, row, outer_rows)?;
+            if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
+                && !matches!(op, crate::CmpOp::Eq | crate::CmpOp::Ne)
+            {
+                return Err(invalid("Json supports only = and <>"));
+            }
+            Ok(match safe_sql_cmp(&lv, &rv)? {
+                None => Value::Null,
+                Some(ord) => Value::Bool(op.holds(ord)),
+            })
+        }
+        TypedExpr::And(a, b) => {
+            let lv = eval_typed_expr(a, row, outer_rows)?;
+            if lv == Value::Bool(false) {
+                return Ok(Value::Bool(false));
+            }
+            if !matches!(lv, Value::Bool(true) | Value::Null) {
+                return Err(invalid("AND needs boolean operands"));
+            }
+            let rv = eval_typed_expr(b, row, outer_rows)?;
+            Ok(match (lv, rv) {
+                (_, Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
+                _ => return Err(invalid("AND needs boolean operands")),
+            })
+        }
+        TypedExpr::Or(a, b) => {
+            let lv = eval_typed_expr(a, row, outer_rows)?;
+            if lv == Value::Bool(true) {
+                return Ok(Value::Bool(true));
+            }
+            if !matches!(lv, Value::Bool(false) | Value::Null) {
+                return Err(invalid("OR needs boolean operands"));
+            }
+            let rv = eval_typed_expr(b, row, outer_rows)?;
+            Ok(match (lv, rv) {
+                (_, Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
+                _ => return Err(invalid("OR needs boolean operands")),
+            })
+        }
+        TypedExpr::Not(a) => match eval_typed_expr(a, row, outer_rows)? {
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            Value::Null => Ok(Value::Null),
+            _ => Err(invalid("NOT needs a boolean operand")),
+        },
+        TypedExpr::IsNull(a) => Ok(Value::Bool(
+            eval_typed_expr(a, row, outer_rows)? == Value::Null,
+        )),
+        TypedExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let s = eval_typed_expr(expr, row, outer_rows)?;
+            let p = eval_typed_expr(pattern, row, outer_rows)?;
+            for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
+                if let Some(dt) = value_data_type(val)
+                    && dt != DataType::Text
+                {
+                    return Err(invalid(format!("{side} requires Text, found {dt:?}")));
+                }
+            }
+            match (&s, &p) {
+                (Value::Text(s), Value::Text(p)) => {
+                    let pat = rizzdb_core::LikePattern::new(p);
+                    let m = pat.matches_with_cancel(s, &mut crate::budget::check_cancel)?;
+                    Ok(Value::Bool(m ^ *negated))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        TypedExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => {
+            let lv = eval_typed_expr(expr, row, outer_rows)?;
+            values.eval(&lv, *negated)
+        }
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            if let Some(op_expr) = operand {
+                let ov = eval_typed_expr(op_expr, row, outer_rows)?;
+                if ov != Value::Null {
+                    for (when_expr, then_expr) in branches {
+                        let wv = eval_typed_expr(when_expr, row, outer_rows)?;
+                        if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
+                            return eval_typed_expr(then_expr, row, outer_rows);
+                        }
+                    }
+                }
+            } else {
+                for (when_expr, then_expr) in branches {
+                    let cond = eval_typed_expr(when_expr, row, outer_rows)?;
+                    if expect_bool_condition(cond, "CASE WHEN")? {
+                        return eval_typed_expr(then_expr, row, outer_rows);
+                    }
+                }
+            }
+            match else_expr {
+                Some(el) => eval_typed_expr(el, row, outer_rows),
+                None => Ok(Value::Null),
+            }
+        }
+        TypedExpr::Func { name, args, .. } => {
+            if name == "COALESCE" {
+                if args.is_empty() {
+                    return Err(invalid("COALESCE requires at least 1 argument"));
+                }
+                for a in args {
+                    let v = eval_typed_expr(a, row, outer_rows)?;
+                    if v != Value::Null {
+                        return Ok(v);
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_typed_expr(a, row, outer_rows)?);
+            }
+            eval_strict_scalar_func(name, &vals)
+        }
+        TypedExpr::Agg { .. } => Err(invalid(
+            "unexpected unlowered aggregate in typed expression",
+        )),
+        TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::ScalarSubquery { .. }
+        | TypedExpr::ArraySubquery { .. } => Err(invalid(
+            "unmaterialized subquery in typed expression evaluation",
+        )),
     }
-    let mut out = select.clone();
-    out.items = items;
-    out.joins = joins;
-    out.filter = filter;
-    out.group_by = group_by;
-    out.having = having;
-    out.order_by = order_by;
-    Some(out)
+}
+
+#[cfg(test)]
+mod typed_ir_tests {
+    use super::*;
+    use rizzdb_sql::{
+        BindMode, ColumnBinding, ExprType, ScopeId, SlotId, Statement, TypedExpr,
+        bind_and_coerce_select, describe_stmt, parse_sql,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn describe_binder_vec_expr_and_eval_typed_expr_agree_on_types_and_values() {
+        let engine = rizzdb_txn::Engine::create(
+            Arc::new(rizzdb_log::SimVfs::new(0x17A9)),
+            rizzdb_txn::EngineConfig::default(),
+        )
+        .unwrap();
+        super::super::execute_sql(
+            &engine,
+            "CREATE TABLE items (id INT PRIMARY KEY, weight FLOAT64, qty INT)",
+        )
+        .unwrap();
+        super::super::execute_sql(
+            &engine,
+            "INSERT INTO items VALUES (1, 2.5, 4), (2, 1.5, 10)",
+        )
+        .unwrap();
+
+        let sql = "SELECT CASE WHEN qty > 5 THEN id ELSE weight END AS mix, \
+                   qty * 2 + 1 AS score FROM items";
+        let stmt = parse_sql(sql).unwrap();
+        let Statement::Select(sel) = &stmt else {
+            panic!("expected SELECT");
+        };
+        let txn = engine.begin_read_only();
+        let catalog = super::super::ReaderCatalog(&txn);
+        let desc = describe_stmt(&catalog, &stmt, 0).unwrap();
+        let mut params = [];
+        let bound = bind_and_coerce_select(&catalog, sel, BindMode::Strict, &mut params).unwrap();
+        assert_eq!(
+            desc.columns.as_deref(),
+            Some(bound.output_schema.as_slice())
+        );
+        assert_eq!(
+            bound.output_schema[0],
+            ("mix".to_owned(), DataType::Float64)
+        );
+        assert_eq!(
+            bound.output_schema[1],
+            ("score".to_owned(), DataType::Int64)
+        );
+
+        // Vectorized compiler consumes the exact coerced TypedExpr via SlotId without string lookup.
+        let compiled_score = super::super::vec_expr::compile_typed_expr(&bound.projections[1].expr)
+            .expect("score must compile cleanly in vec_expr");
+        assert_eq!(compiled_score.data_type(), DataType::Int64);
+
+        // Row-level SlotId evaluator matches exact coerced types and values.
+        let row0 = vec![Value::Int64(1), Value::float(2.5), Value::Int64(4)];
+        let row1 = vec![Value::Int64(2), Value::float(1.5), Value::Int64(10)];
+        assert_eq!(
+            eval_typed_expr(&bound.projections[0].expr, &row0, &[]).unwrap(),
+            Value::float(2.5)
+        );
+        assert_eq!(
+            eval_typed_expr(&bound.projections[0].expr, &row1, &[]).unwrap(),
+            Value::float(2.0)
+        );
+        assert_eq!(
+            eval_typed_expr(&bound.projections[1].expr, &row1, &[]).unwrap(),
+            Value::Int64(21)
+        );
+
+        // Correlated outer slot (`depth = 1`) resolves by integer coordinate with zero string lookup.
+        let corr = TypedExpr::Cmp {
+            op: CmpOp::Eq,
+            lhs: Box::new(TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(1),
+                slot: SlotId(0),
+                depth: 0,
+                data_type: DataType::Int64,
+            })),
+            rhs: Box::new(TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(2),
+                depth: 1,
+                data_type: DataType::Int64,
+            })),
+        };
+        assert_eq!(
+            eval_typed_expr(&corr, &[Value::Int64(10)], &[&row1]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval_typed_expr(&corr, &[Value::Int64(99)], &[&row1]).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(corr.expr_type(), ExprType::Known(DataType::Bool));
+    }
 }

@@ -5,7 +5,9 @@
 //! and execution.
 
 pub mod binder;
+pub mod coercion;
 pub mod describe;
+pub mod ir;
 pub(crate) mod lexer;
 pub mod logical;
 pub mod parser;
@@ -14,9 +16,15 @@ use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use binder::bind_select;
+pub use coercion::{TypeCoercer, bind_and_coerce_select, coerce_select_branches_in_meta};
 pub use describe::{
     PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
     infer_expr_type_in_meta, rewrite_json_dot_paths,
+};
+pub use ir::{
+    BindMode, BindScope, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection,
+    BoundSelect, BoundUnionBranch, ColumnBinding, ExprType, ScopeEntry, ScopeId, SlotId, SqlBinder,
+    TypedExpr, bind_expr_in_meta, bind_expr_in_meta_permissive,
 };
 pub use lexer::MAX_TOKENS;
 pub use logical::{JoinKind, LogicalPlan, Schema, logical_plan};

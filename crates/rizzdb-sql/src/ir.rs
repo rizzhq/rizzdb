@@ -1,0 +1,1801 @@
+//! Unified typed SQL intermediate representation (`BoundSelect`, `TypedExpr`) and scope-aware
+//! [`SqlBinder`] (`ADR-0062`).
+//!
+//! Replaces ad-hoc string column resolution and duplicated type-inference passes across `describe`,
+//! `binder`, `expr_eval`, `vec_expr`, and `subquery` with one integer-indexed (`ScopeId`,
+//! `SlotId`, `ColumnBinding`) frontend representation.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rizzdb_core::ast::{AggFunc, CmpOp, Order};
+use rizzdb_core::{
+    BinaryTypeCoercer, CastTarget, DataType, Error, Result, TableDef, TableId, Value,
+};
+
+use crate::CatalogLookup;
+use crate::logical::JoinKind;
+use crate::parser::{
+    ColRef, InValueSet, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr,
+    TableRef,
+};
+
+/// Logical scope identifier allocated monotonically by [`SqlBinder`] within a bound query tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ScopeId(pub u32);
+
+/// Positional column slot within a scope or materialized row tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SlotId(pub usize);
+
+/// Bound column coordinate resolving a [`ColRef`] to an integer `(scope, slot, depth, data_type)`.
+///
+/// `depth == 0` references the active query scope; `depth > 0` references an enclosing outer scope
+/// for correlated subqueries without synthetic string aliases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColumnBinding {
+    /// Scope that owns this column slot.
+    pub scope: ScopeId,
+    /// Positional slot within `scope`'s input schema.
+    pub slot: SlotId,
+    /// Lexical nesting depth (`0` = local scope, `1` = immediate parent query, ...).
+    pub depth: u16,
+    /// Static SQL [`DataType`] of the column.
+    pub data_type: DataType,
+}
+
+/// Tri-state static SQL expression type tracked on every [`TypedExpr`] node.
+///
+/// Distinguishing untyped `NULL` from genuinely `Unknown` (e.g. an unconstrained `$N` parameter or
+/// opaque function) prevents `TypeCoercion` from inserting speculative casts over unknown branches
+/// while allowing `NULL` literals to unify cleanly with typed sibling branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExprType {
+    /// Statically known concrete SQL type.
+    Known(DataType),
+    /// Untyped SQL `NULL` literal.
+    Null,
+    /// Statically unknown type (unconstrained parameter, opaque function, or unresolved node).
+    Unknown,
+}
+
+impl ExprType {
+    /// Returns the concrete [`DataType`] when [`Self::Known`], or `None` for `Null`/`Unknown`.
+    #[inline]
+    #[must_use]
+    pub const fn as_data_type(self) -> Option<DataType> {
+        match self {
+            Self::Known(dt) => Some(dt),
+            Self::Null | Self::Unknown => None,
+        }
+    }
+
+    /// Infers the [`ExprType`] of a constant [`Value`].
+    #[inline]
+    #[must_use]
+    pub fn of_value(v: &Value) -> Self {
+        if *v == Value::Null {
+            return Self::Null;
+        }
+        DataType::of_literal(v).map_or(Self::Unknown, Self::Known)
+    }
+
+    /// Strict tri-state common-type fold for `TypeCoercion`: ignores `Null`, aborts to `Unknown`
+    /// on any `Unknown` or incompatible pair, and widens concrete types via
+    /// [`BinaryTypeCoercer::common_type`].
+    #[must_use]
+    pub fn fold_common(iter: impl IntoIterator<Item = Self>) -> Self {
+        let mut acc: Option<DataType> = None;
+        for item in iter {
+            match item {
+                Self::Null => {}
+                Self::Unknown => return Self::Unknown,
+                Self::Known(dt) => match acc {
+                    None => acc = Some(dt),
+                    Some(prev) => match BinaryTypeCoercer::common_type(prev, dt) {
+                        Some(common) => acc = Some(common),
+                        None => return Self::Unknown,
+                    },
+                },
+            }
+        }
+        acc.map_or(Self::Null, Self::Known)
+    }
+
+    /// Permissive common-type fold for metadata description (`DESCRIBE`): ignores `Null` and
+    /// `Unknown` items so `CASE WHEN cond THEN 1.5 ELSE $1 END` still reports `Float64`.
+    #[must_use]
+    pub fn fold_known_only(iter: impl IntoIterator<Item = Self>) -> Option<DataType> {
+        rizzdb_core::select_common_type_opt(iter.into_iter().map(Self::as_data_type))
+    }
+}
+
+/// Output [`DataType`] of an aggregate function `func` over an optional input expression type.
+#[must_use]
+pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
+    match func {
+        AggFunc::Count | AggFunc::CountDistinct => DataType::Int64,
+        AggFunc::Avg | AggFunc::AvgDistinct => input
+            .and_then(DataType::avg_type)
+            .unwrap_or(DataType::Float64),
+        AggFunc::Sum | AggFunc::SumDistinct => input
+            .and_then(DataType::sum_type)
+            .unwrap_or(DataType::Int64),
+        AggFunc::Min | AggFunc::Max => input.unwrap_or(DataType::Int64),
+    }
+}
+
+/// One column entry inside a [`BindScope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeEntry {
+    /// Table name or alias qualifying this column (`None` for unqualified synthetic scopes).
+    pub qualifier: Option<String>,
+    /// Column name.
+    pub name: String,
+    /// Integer slot coordinate and static type.
+    pub binding: ColumnBinding,
+    /// `true` for the right-hand common column of a `NATURAL JOIN`, hidden from `SELECT *` and
+    /// unqualified column lookups (still reachable when table-qualified).
+    pub natural_shadow: bool,
+}
+
+/// Lexical scope frame mapping `[table.]column` names to [`ColumnBinding`] slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindScope {
+    /// Identifier of this scope frame.
+    pub scope_id: ScopeId,
+    /// Columns in positional slot order (`slot == SlotId(index)`).
+    pub entries: Vec<ScopeEntry>,
+}
+
+impl BindScope {
+    /// Creates an empty scope with `scope_id`.
+    #[must_use]
+    pub fn new(scope_id: ScopeId) -> Self {
+        Self {
+            scope_id,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Builds a single-scope [`BindScope`] from positional `(name, DataType)` metadata and
+    /// matching qualifier strings (empty string means unqualified).
+    #[must_use]
+    pub fn from_meta(scope_id: ScopeId, cols: &[(String, DataType)], quals: &[String]) -> Self {
+        let entries = cols
+            .iter()
+            .enumerate()
+            .map(|(slot, (name, dt))| ScopeEntry {
+                qualifier: quals.get(slot).filter(|q| !q.is_empty()).cloned(),
+                name: name.clone(),
+                binding: ColumnBinding {
+                    scope: scope_id,
+                    slot: SlotId(slot),
+                    depth: 0,
+                    data_type: *dt,
+                },
+                natural_shadow: false,
+            })
+            .collect();
+        Self { scope_id, entries }
+    }
+
+    /// Builds a [`BindScope`] from a catalog [`TableDef`].
+    #[must_use]
+    pub fn from_table_def(scope_id: ScopeId, qualifier: String, def: &TableDef) -> Self {
+        let entries = def
+            .live_columns()
+            .enumerate()
+            .map(|(slot, (_, col))| ScopeEntry {
+                qualifier: Some(qualifier.clone()),
+                name: col.name.clone(),
+                binding: ColumnBinding {
+                    scope: scope_id,
+                    slot: SlotId(slot),
+                    depth: 0,
+                    data_type: col.data_type,
+                },
+                natural_shadow: false,
+            })
+            .collect();
+        Self { scope_id, entries }
+    }
+
+    /// Resolves `r` within this single scope frame (no parent lookup).
+    ///
+    /// Returns `Ok(Some(binding))` on an unambiguous match, `Ok(None)` when absent, and
+    /// `Err(Error::InvalidQuery)` when multiple columns match.
+    pub fn resolve_local(&self, r: &ColRef) -> Result<Option<ColumnBinding>> {
+        let mut found: Option<ColumnBinding> = None;
+        for entry in &self.entries {
+            if entry.name != r.column {
+                continue;
+            }
+            let matched = match &r.table {
+                Some(t) => entry.qualifier.as_deref() == Some(t.as_str()),
+                None => !entry.natural_shadow,
+            };
+            if matched {
+                if found.is_some() {
+                    return Err(invalid(format!("ambiguous column {:?}", r.column)));
+                }
+                found = Some(entry.binding);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Returns the `(name, DataType)` output schema for all slots in this scope.
+    #[must_use]
+    pub fn schema(&self) -> Vec<(String, DataType)> {
+        self.entries
+            .iter()
+            .map(|e| (e.name.clone(), e.binding.data_type))
+            .collect()
+    }
+
+    /// Reconstructs a [`ColRef`] for a local `SlotId` (used when lowering back to [`SqlExpr`]).
+    #[must_use]
+    pub fn col_ref_for_slot(&self, slot: SlotId) -> Option<ColRef> {
+        self.entries.get(slot.0).map(|e| ColRef {
+            table: e.qualifier.clone(),
+            column: e.name.clone(),
+        })
+    }
+}
+
+/// Typed SQL expression IR where every bound column is an integer [`ColumnBinding`] and every node
+/// carries its inferred [`ExprType`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypedExpr {
+    /// Bound column reference resolved to `(scope, slot, depth, data_type)`.
+    Column(ColumnBinding),
+    /// Unresolved column reference retained only in [`BindMode::Permissive`] metadata binding
+    /// (never emitted in [`BindMode::Strict`]).
+    UnresolvedColumn(ColRef),
+    /// Constant literal with its inferred [`ExprType`].
+    Literal(Value, ExprType),
+    /// Positional parameter (`$1`, `$2`, ...; 1-based) with its inferred [`ExprType`].
+    Param {
+        /// 1-based parameter index.
+        index: usize,
+        /// Inferred or hinted parameter type.
+        ty: ExprType,
+    },
+    /// Explicit type cast `CAST(expr AS target)`.
+    Cast {
+        /// Inner expression.
+        expr: Box<TypedExpr>,
+        /// Canonical cast target from `rizzdb_core`.
+        target: CastTarget,
+    },
+    /// Unary negation `-expr`.
+    Neg {
+        /// Inner expression.
+        expr: Box<TypedExpr>,
+        /// Result expression type.
+        ty: ExprType,
+    },
+    /// Binary arithmetic `+`, `-`, `*`, `/`, `%`.
+    BinOp {
+        /// Arithmetic operator.
+        op: SqlArithOp,
+        /// Left operand.
+        lhs: Box<TypedExpr>,
+        /// Right operand.
+        rhs: Box<TypedExpr>,
+        /// Result expression type.
+        ty: ExprType,
+    },
+    /// Comparison producing `Bool`.
+    Cmp {
+        /// Comparison operator.
+        op: CmpOp,
+        /// Left operand.
+        lhs: Box<TypedExpr>,
+        /// Right operand.
+        rhs: Box<TypedExpr>,
+    },
+    /// Three-valued `AND`.
+    And(Box<TypedExpr>, Box<TypedExpr>),
+    /// Three-valued `OR`.
+    Or(Box<TypedExpr>, Box<TypedExpr>),
+    /// Three-valued `NOT`.
+    Not(Box<TypedExpr>),
+    /// `IS NULL`.
+    IsNull(Box<TypedExpr>),
+    /// `[NOT] LIKE`.
+    Like {
+        /// Subject expression.
+        expr: Box<TypedExpr>,
+        /// Pattern expression.
+        pattern: Box<TypedExpr>,
+        /// `true` for `NOT LIKE`.
+        negated: bool,
+    },
+    /// Materialized `expr [NOT] IN (<hashed value set>)`.
+    InSet {
+        /// Left-hand expression.
+        expr: Box<TypedExpr>,
+        /// Hashed set of subquery values.
+        values: Arc<InValueSet>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`.
+    Case {
+        /// Optional simple-CASE operand.
+        operand: Option<Box<TypedExpr>>,
+        /// `(when, then)` branches in order.
+        branches: Vec<(TypedExpr, TypedExpr)>,
+        /// Optional `ELSE` branch.
+        else_expr: Option<Box<TypedExpr>>,
+        /// Unified result type (strict tri-state).
+        ty: ExprType,
+    },
+    /// Scalar function call `FUNC(args...)`.
+    Func {
+        /// Uppercase function name.
+        name: String,
+        /// Bound argument expressions.
+        args: Vec<TypedExpr>,
+        /// Inferred return type.
+        ty: ExprType,
+    },
+    /// Aggregate call (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`).
+    Agg {
+        /// Aggregate function.
+        func: AggFunc,
+        /// Bound input expression (`None` for `COUNT(*)`).
+        arg: Option<Box<TypedExpr>>,
+        /// Concrete output [`DataType`].
+        ty: DataType,
+    },
+    /// `[NOT] EXISTS (SELECT ...)`.
+    Exists {
+        /// Bound subquery.
+        subquery: Box<BoundSelect>,
+        /// `true` for `NOT EXISTS`.
+        negated: bool,
+    },
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        /// Left-hand expression.
+        expr: Box<TypedExpr>,
+        /// Bound subquery.
+        subquery: Box<BoundSelect>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// Scalar subquery `(SELECT ...)`.
+    ScalarSubquery {
+        /// Bound subquery.
+        subquery: Box<BoundSelect>,
+        /// Output column type of the scalar subquery.
+        ty: ExprType,
+    },
+    /// Array constructor subquery `ARRAY(SELECT ...)`.
+    ArraySubquery {
+        /// Bound subquery.
+        subquery: Box<BoundSelect>,
+    },
+}
+
+impl TypedExpr {
+    /// Returns the tri-state [`ExprType`] of this expression node.
+    #[must_use]
+    pub fn expr_type(&self) -> ExprType {
+        match self {
+            Self::Column(b) => ExprType::Known(b.data_type),
+            Self::UnresolvedColumn(_) => ExprType::Unknown,
+            Self::Literal(_, ty)
+            | Self::Param { ty, .. }
+            | Self::Neg { ty, .. }
+            | Self::BinOp { ty, .. }
+            | Self::Case { ty, .. }
+            | Self::Func { ty, .. }
+            | Self::ScalarSubquery { ty, .. } => *ty,
+            Self::Cast { target, .. } => ExprType::Known(target.output_data_type()),
+            Self::Agg { ty, .. } => ExprType::Known(*ty),
+            Self::Cmp { .. }
+            | Self::And(..)
+            | Self::Or(..)
+            | Self::Not(_)
+            | Self::IsNull(_)
+            | Self::Like { .. }
+            | Self::InSet { .. }
+            | Self::Exists { .. }
+            | Self::InSubquery { .. } => ExprType::Known(DataType::Bool),
+            Self::ArraySubquery { .. } => ExprType::Known(DataType::Text),
+        }
+    }
+
+    /// Returns the concrete [`DataType`] of this node if statically known (`ExprType::Known`).
+    #[inline]
+    #[must_use]
+    pub fn data_type(&self) -> Option<DataType> {
+        self.expr_type().as_data_type()
+    }
+
+    /// Permissive metadata [`DataType`] inference for `DESCRIBE` / empty-result metadata: when a
+    /// `CASE` or `COALESCE`/`GREATEST`/`LEAST`/`MOD` has an `Unknown` branch alongside a typed
+    /// branch, falls back to folding the known branches rather than returning `None`.
+    #[must_use]
+    pub fn describe_data_type(&self) -> Option<DataType> {
+        if let Some(dt) = self.data_type() {
+            return Some(dt);
+        }
+        match self {
+            Self::Case {
+                branches,
+                else_expr,
+                ..
+            } => rizzdb_core::select_common_type_opt(
+                branches
+                    .iter()
+                    .map(|(_, t)| t.describe_data_type())
+                    .chain(else_expr.as_deref().map(Self::describe_data_type)),
+            ),
+            Self::Func { name, args, .. }
+                if matches!(name.as_str(), "COALESCE" | "MOD" | "GREATEST" | "LEAST") =>
+            {
+                rizzdb_core::select_common_type_opt(args.iter().map(Self::describe_data_type))
+            }
+            Self::Neg { expr, .. } => expr.describe_data_type(),
+            Self::BinOp { op, lhs, rhs, .. } => {
+                match (lhs.describe_data_type(), rhs.describe_data_type()) {
+                    (Some(a), Some(b)) => a.arith_result(b, matches!(op, SqlArithOp::Div)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical scalar-function return type inference shared by `DESCRIBE`, `TypeCoercion`,
+    /// planning, and expression evaluation.
+    #[must_use]
+    pub fn infer_func_type(name: &str, args: &[TypedExpr]) -> ExprType {
+        match name {
+            "LENGTH"
+            | "CHAR_LENGTH"
+            | "CHARACTER_LENGTH"
+            | "OCTET_LENGTH"
+            | "POSITION"
+            | "STRPOS"
+            | "JSON_INT"
+            | "PG_BACKEND_PID"
+            | "ARRAY_UPPER"
+            | "PG_PARTITION_ANCESTORS"
+            | "TO_REGTYPE"
+            | "TO_REGCLASS"
+            | "TO_REGNAMESPACE" => ExprType::Known(DataType::Int64),
+            "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" | "SQRT" | "POWER" | "POW" | "EXP"
+            | "LN" => ExprType::Known(DataType::Float64),
+            "JSON_BOOL"
+            | "IS_DISTINCT_FROM"
+            | "IS_NOT_DISTINCT_FROM"
+            | "PG_IS_TRUE"
+            | "PG_IS_NOT_TRUE"
+            | "PG_IS_FALSE"
+            | "PG_IS_NOT_FALSE"
+            | "PG_BETWEEN"
+            | "PG_IN_LIST"
+            | "PG_CMP_ANY_LIST"
+            | "PG_CMP_ALL_LIST"
+            | "PG_CMP_ANY_ARRAY"
+            | "PG_CMP_ALL_ARRAY"
+            | "FTS_MATCH"
+            | "FTS_MATCH_COLS"
+            | "PG_TABLE_IS_VISIBLE"
+            | "PG_TYPE_IS_VISIBLE"
+            | "PG_REGEX_MATCH"
+            | "PG_REGEX_IMATCH"
+            | "PG_ANY_EQ"
+            | "PG_RELATION_IS_PUBLISHABLE"
+            | "PG_LIKE_ESCAPE"
+            | "PG_ILIKE_ESCAPE"
+            | "PG_COLLATION_IS_VISIBLE" => ExprType::Known(DataType::Bool),
+            "JSON_EXTRACT" | "JSON_FIELD" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
+                ExprType::Known(DataType::Json)
+            }
+            "PG_REGCLASS" => {
+                if args.first().and_then(Self::data_type) == Some(DataType::Text) {
+                    ExprType::Known(DataType::Int64)
+                } else {
+                    ExprType::Known(DataType::Text)
+                }
+            }
+            "LOWER"
+            | "UPPER"
+            | "TRIM"
+            | "LTRIM"
+            | "RTRIM"
+            | "BTRIM"
+            | "SUBSTR"
+            | "SUBSTRING"
+            | "REPEAT"
+            | "LEFT"
+            | "RIGHT"
+            | "LPAD"
+            | "RPAD"
+            | "REVERSE"
+            | "REPLACE"
+            | "CONCAT_WS"
+            | "JSON_TEXT"
+            | "JSON_FIELD_TEXT"
+            | "CONCAT_OP"
+            | "CONCAT"
+            | "VERSION"
+            | "CURRENT_DATABASE"
+            | "CURRENT_SCHEMA"
+            | "CURRENT_SCHEMAS"
+            | "CURRENT_USER"
+            | "SESSION_USER"
+            | "PG_GET_USERBYID"
+            | "FORMAT_TYPE"
+            | "PG_GET_EXPR"
+            | "PG_GET_CONSTRAINTDEF"
+            | "PG_GET_INDEXDEF"
+            | "PG_GET_TRIGGERDEF"
+            | "OBJ_DESCRIPTION"
+            | "COL_DESCRIPTION"
+            | "PG_GET_SERIAL_SEQUENCE"
+            | "PG_ENCODING_TO_CHAR"
+            | "CURRENT_SETTING"
+            | "QUOTE_IDENT"
+            | "PG_ARRAY"
+            | "PG_ARRAY_SUBQUERY"
+            | "ARRAY_TO_STRING"
+            | "PG_ARRAY_INDEX"
+            | "PG_GET_STATISTICSOBJDEF_COLUMNS"
+            | "STRING_AGG"
+            | "STRING_AGG_DISTINCT" => ExprType::Known(DataType::Text),
+            "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => {
+                DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
+            }
+            "CURRENT_DATE" => {
+                DataType::from_sql_name("DATE").map_or(ExprType::Unknown, ExprType::Known)
+            }
+            "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
+                ExprType::fold_common(args.iter().map(Self::expr_type))
+            }
+            "ROUND" => {
+                let digits = match args.get(1) {
+                    None => None,
+                    Some(Self::Literal(Value::Int64(d), _)) => Some(*d),
+                    Some(_) => Some(18),
+                };
+                match args.first().map(Self::expr_type) {
+                    Some(ExprType::Known(dt)) => dt
+                        .round_result(digits)
+                        .map_or(ExprType::Unknown, ExprType::Known),
+                    Some(ExprType::Null) => ExprType::Null,
+                    _ => ExprType::Unknown,
+                }
+            }
+            "FLOOR" | "CEIL" | "CEILING" => match args.first().map(Self::expr_type) {
+                Some(ExprType::Known(dt)) => dt
+                    .round_result(None)
+                    .map_or(ExprType::Unknown, ExprType::Known),
+                Some(ExprType::Null) => ExprType::Null,
+                _ => ExprType::Unknown,
+            },
+            "ABS" => args.first().map_or(ExprType::Unknown, Self::expr_type),
+            "NULLIF" => match (args.first(), args.get(1)) {
+                (Some(a), Some(b)) => match (a.expr_type(), b.expr_type()) {
+                    (ExprType::Known(ta), ExprType::Known(tb)) => {
+                        BinaryTypeCoercer::nullif_type(Some(ta), Some(tb))
+                            .map_or(ExprType::Known(ta), ExprType::Known)
+                    }
+                    (ty, _) => ty,
+                },
+                (Some(a), None) => a.expr_type(),
+                _ => ExprType::Unknown,
+            },
+            _ => ExprType::Unknown,
+        }
+    }
+
+    /// Infers the binary arithmetic result [`ExprType`] of `lhs op rhs`.
+    #[must_use]
+    pub fn infer_binop_type(op: SqlArithOp, lhs: ExprType, rhs: ExprType) -> ExprType {
+        match (lhs, rhs) {
+            (ExprType::Known(a), ExprType::Known(b)) => {
+                let is_div = matches!(op, SqlArithOp::Div);
+                a.arith_result(b, is_div)
+                    .or_else(|| BinaryTypeCoercer::arithmetic_type(a, b, is_div))
+                    .map_or(ExprType::Unknown, ExprType::Known)
+            }
+            (ExprType::Null, ExprType::Known(a)) | (ExprType::Known(a), ExprType::Null) => {
+                ExprType::Known(a)
+            }
+            (ExprType::Null, ExprType::Null) => ExprType::Null,
+            _ => ExprType::Unknown,
+        }
+    }
+
+    /// Lowers a [`TypedExpr`] back to [`SqlExpr`] using `resolve_col` to map each integer
+    /// [`ColumnBinding`] back to a qualified [`ColRef`].
+    #[must_use]
+    pub fn to_sql_expr(&self, resolve_col: &impl Fn(ColumnBinding) -> ColRef) -> SqlExpr {
+        match self {
+            Self::Column(b) => SqlExpr::Column(resolve_col(*b)),
+            Self::UnresolvedColumn(c) => SqlExpr::Column(c.clone()),
+            Self::Literal(v, _) => SqlExpr::Literal(v.clone()),
+            Self::Param { index, .. } => SqlExpr::Param(*index),
+            Self::Cast { expr, target } => SqlExpr::Cast {
+                expr: Box::new(expr.to_sql_expr(resolve_col)),
+                target: target.clone(),
+            },
+            Self::Neg { expr, .. } => SqlExpr::Neg(Box::new(expr.to_sql_expr(resolve_col))),
+            Self::BinOp { op, lhs, rhs, .. } => SqlExpr::BinOp(
+                *op,
+                Box::new(lhs.to_sql_expr(resolve_col)),
+                Box::new(rhs.to_sql_expr(resolve_col)),
+            ),
+            Self::Cmp { op, lhs, rhs } => SqlExpr::Cmp(
+                *op,
+                Box::new(lhs.to_sql_expr(resolve_col)),
+                Box::new(rhs.to_sql_expr(resolve_col)),
+            ),
+            Self::And(a, b) => SqlExpr::And(
+                Box::new(a.to_sql_expr(resolve_col)),
+                Box::new(b.to_sql_expr(resolve_col)),
+            ),
+            Self::Or(a, b) => SqlExpr::Or(
+                Box::new(a.to_sql_expr(resolve_col)),
+                Box::new(b.to_sql_expr(resolve_col)),
+            ),
+            Self::Not(a) => SqlExpr::Not(Box::new(a.to_sql_expr(resolve_col))),
+            Self::IsNull(a) => SqlExpr::IsNull(Box::new(a.to_sql_expr(resolve_col))),
+            Self::Like {
+                expr,
+                pattern,
+                negated,
+            } => SqlExpr::Like {
+                expr: Box::new(expr.to_sql_expr(resolve_col)),
+                pattern: Box::new(pattern.to_sql_expr(resolve_col)),
+                negated: *negated,
+            },
+            Self::InSet {
+                expr,
+                values,
+                negated,
+            } => SqlExpr::InSet {
+                expr: Box::new(expr.to_sql_expr(resolve_col)),
+                values: Arc::clone(values),
+                negated: *negated,
+            },
+            Self::Case {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => SqlExpr::Case {
+                operand: operand
+                    .as_deref()
+                    .map(|e| Box::new(e.to_sql_expr(resolve_col))),
+                branches: branches
+                    .iter()
+                    .map(|(w, t)| (w.to_sql_expr(resolve_col), t.to_sql_expr(resolve_col)))
+                    .collect(),
+                else_expr: else_expr
+                    .as_deref()
+                    .map(|e| Box::new(e.to_sql_expr(resolve_col))),
+            },
+            Self::Func { name, args, .. } => SqlExpr::Func {
+                name: name.clone(),
+                args: args.iter().map(|a| a.to_sql_expr(resolve_col)).collect(),
+            },
+            Self::Agg { func, arg, .. } => SqlExpr::Agg {
+                func: *func,
+                arg: arg.as_deref().map(|a| Box::new(a.to_sql_expr(resolve_col))),
+            },
+            Self::Exists { subquery, negated } => SqlExpr::Exists {
+                subquery: Box::new(subquery.original.clone()),
+                negated: *negated,
+            },
+            Self::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => SqlExpr::InSubquery {
+                expr: Box::new(expr.to_sql_expr(resolve_col)),
+                subquery: Box::new(subquery.original.clone()),
+                negated: *negated,
+            },
+            Self::ScalarSubquery { subquery, .. } => {
+                SqlExpr::ScalarSubquery(Box::new(subquery.original.clone()))
+            }
+            Self::ArraySubquery { subquery } => {
+                SqlExpr::ArraySubquery(Box::new(subquery.original.clone()))
+            }
+        }
+    }
+}
+
+/// A bound relation source in `FROM` or `JOIN`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundFrom {
+    /// Base catalog table.
+    Table {
+        /// Catalog table identifier.
+        table_id: TableId,
+        /// Snapshot table definition.
+        def: TableDef,
+        /// Effective table qualifier (alias or bare table name).
+        qualifier: String,
+    },
+    /// Derived table `(SELECT ...) AS alias`.
+    Subquery {
+        /// Bound inner query.
+        query: Box<BoundSelect>,
+        /// Effective table qualifier.
+        qualifier: String,
+    },
+    /// Reference to an in-scope `WITH` CTE.
+    CteRef {
+        /// CTE name.
+        cte_name: String,
+        /// Effective table qualifier.
+        qualifier: String,
+        /// Output columns of the CTE (after optional column-alias renaming).
+        columns: Vec<(String, DataType)>,
+    },
+    /// Table-valued function (`generate_series`, `unnest`, ...).
+    TableFunc {
+        /// Uppercase function name.
+        name: String,
+        /// Bound function arguments.
+        args: Vec<TypedExpr>,
+        /// Effective table qualifier.
+        qualifier: String,
+        /// Output columns.
+        columns: Vec<(String, DataType)>,
+        /// Whether `WITH ORDINALITY` was specified.
+        with_ordinality: bool,
+    },
+    /// Virtual or catalog relation (`pg_catalog.*`, `information_schema.*`) whose schema was
+    /// resolved outside the base user catalog.
+    Virtual {
+        /// Relation name.
+        name: String,
+        /// Effective qualifier.
+        qualifier: String,
+        /// Output columns (empty if opaque in permissive mode).
+        columns: Vec<(String, DataType)>,
+    },
+}
+
+/// A bound `JOIN` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundJoin {
+    /// Join kind (`Inner`, `Left`, `Semi`, `Anti`).
+    pub kind: JoinKind,
+    /// Whether `NATURAL` was specified.
+    pub natural: bool,
+    /// Right-hand relation source.
+    pub right: BoundFrom,
+    /// Bound `ON` predicate (with `SlotId` coordinates into the combined join scope).
+    pub on: Option<TypedExpr>,
+}
+
+/// One projected output column of a [`BoundSelect`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundProjection {
+    /// Output column name (explicit alias or derived default name).
+    pub name: String,
+    /// Bound expression producing this output column.
+    pub expr: TypedExpr,
+    /// Concrete output [`DataType`] (resolved via [`TypedExpr::describe_data_type`] defaulting to
+    /// `Int64` for completely unconstrained `NULL` / untyped items).
+    pub data_type: DataType,
+}
+
+/// Target of a bound `ORDER BY` item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundOrderTarget {
+    /// 0-based index into [`BoundSelect::projections`].
+    OutputSlot(SlotId),
+    /// General bound expression over the scan/aggregate scope.
+    Expr(TypedExpr),
+}
+
+/// One bound `ORDER BY` sort key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundOrderItem {
+    /// Sort target.
+    pub target: BoundOrderTarget,
+    /// Sort direction.
+    pub order: Order,
+}
+
+/// One bound `UNION [ALL]` branch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundUnionBranch {
+    /// `true` for `UNION ALL`, `false` for `UNION`.
+    pub all: bool,
+    /// Bound branch query.
+    pub select: BoundSelect,
+}
+
+/// A bound and typed `SELECT` query produced by [`SqlBinder`] and refined by
+/// [`crate::coercion::TypeCoercer`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundSelect {
+    /// Scope frame for this query's `FROM` / `JOIN` input columns (`SlotId(0..N)`).
+    pub input_scope: BindScope,
+    /// Bound `WITH` CTEs in definition order (`(name, bound_select)`).
+    pub ctes: Vec<(String, BoundSelect)>,
+    /// `SELECT DISTINCT`.
+    pub distinct: bool,
+    /// Optional base `FROM` relation (`None` for `SELECT` without `FROM`).
+    pub from: Option<BoundFrom>,
+    /// Bound `JOIN` clauses.
+    pub joins: Vec<BoundJoin>,
+    /// Bound `WHERE` predicate.
+    pub filter: Option<TypedExpr>,
+    /// Bound `GROUP BY` expressions.
+    pub group_by: Vec<TypedExpr>,
+    /// Bound `HAVING` predicate.
+    pub having: Option<TypedExpr>,
+    /// Bound `SELECT` projection list (wildcards expanded to explicit [`TypedExpr::Column`]).
+    pub projections: Vec<BoundProjection>,
+    /// Bound `ORDER BY` items.
+    pub order_by: Vec<BoundOrderItem>,
+    /// Optional `LIMIT`.
+    pub limit: Option<usize>,
+    /// Optional `OFFSET`.
+    pub offset: Option<usize>,
+    /// Bound `UNION [ALL]` branches.
+    pub unions: Vec<BoundUnionBranch>,
+    /// Unified output schema `(name, data_type)` shared by `DESCRIBE`, planning, and execution.
+    pub output_schema: Vec<(String, DataType)>,
+    /// Correlated outer [`ColumnBinding`]s referenced anywhere inside this query (`depth > 0`).
+    pub outer_refs: Vec<ColumnBinding>,
+    /// Original parsed [`SelectStmt`] retained for incremental lowering paths.
+    pub original: SelectStmt,
+}
+
+/// Binding strictness mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindMode {
+    /// Reject unknown tables and unknown columns with errors (used by planning & execution).
+    Strict,
+    /// Retain unresolved columns / opaque virtual tables as [`ExprType::Unknown`] without failing
+    /// (used by metadata `DESCRIBE` on virtual catalog views and forward-reference heuristics).
+    Permissive,
+}
+
+type BoundTableRef = (BoundFrom, Vec<(String, DataType)>, String);
+
+/// Unified SQL binder translating [`SelectStmt`] and [`SqlExpr`] into [`BoundSelect`] and
+/// [`TypedExpr`] with integer [`ColumnBinding`] / [`SlotId`] coordinates (`ADR-0062`).
+pub struct SqlBinder<'a, C: CatalogLookup> {
+    catalog: &'a C,
+    mode: BindMode,
+    next_scope_id: u32,
+    scope_stack: Vec<BindScope>,
+    cte_schemas: HashMap<String, Vec<(String, DataType)>>,
+    outer_ref_stack: Vec<Vec<ColumnBinding>>,
+}
+
+impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
+    /// Creates a new [`SqlBinder`] over `catalog` with the given [`BindMode`].
+    #[must_use]
+    pub fn new(catalog: &'a C, mode: BindMode) -> Self {
+        Self {
+            catalog,
+            mode,
+            next_scope_id: 0,
+            scope_stack: Vec::new(),
+            cte_schemas: HashMap::new(),
+            outer_ref_stack: Vec::new(),
+        }
+    }
+
+    fn alloc_scope_id(&mut self) -> ScopeId {
+        let id = ScopeId(self.next_scope_id);
+        self.next_scope_id = self.next_scope_id.wrapping_add(1);
+        id
+    }
+
+    /// Resolves `r` across the lexical scope stack (`depth == 0` is active scope, `depth > 0`
+    /// walks outer scopes and records correlated references in `outer_ref_stack`).
+    fn resolve_col(&mut self, r: &ColRef) -> Result<Option<ColumnBinding>> {
+        let stack_len = self.scope_stack.len();
+        for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
+            if let Some(mut binding) = scope.resolve_local(r)? {
+                let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+                binding.depth = depth;
+                if depth > 0
+                    && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                    && !outer_refs.contains(&binding)
+                {
+                    outer_refs.push(binding);
+                }
+                return Ok(Some(binding));
+            }
+        }
+        let _ = stack_len;
+        if self.mode == BindMode::Permissive {
+            return Ok(None);
+        }
+        Err(Error::UnknownColumnName {
+            name: match &r.table {
+                Some(t) => format!("{t}.{}", r.column),
+                None => r.column.clone(),
+            },
+        })
+    }
+
+    /// Binds a [`SelectStmt`] into a typed [`BoundSelect`], also inferring any positional parameter
+    /// types in `params`.
+    pub fn bind_select(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<BoundSelect> {
+        let saved_ctes = self.cte_schemas.clone();
+        let mut bound_ctes = Vec::with_capacity(select.ctes.len());
+        for cte in &select.ctes {
+            let bound_cte = self.bind_select(&cte.query, params)?;
+            let mut cols = bound_cte.output_schema.clone();
+            if let Some(rename) = &cte.columns {
+                for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                    dst.0 = new_name.clone();
+                }
+            }
+            self.cte_schemas.insert(cte.name.clone(), cols);
+            bound_ctes.push((cte.name.clone(), bound_cte));
+        }
+
+        let scope_id = self.alloc_scope_id();
+        let mut scope = BindScope::new(scope_id);
+
+        // Bind FROM relation.
+        let bound_from = match &select.from {
+            Some(tr) => {
+                let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
+                append_scope_cols(&mut scope, qual, &cols, false);
+                Some(bf)
+            }
+            None => None,
+        };
+
+        // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so far.
+        let mut bound_joins = Vec::with_capacity(select.joins.len());
+        for join in &select.joins {
+            let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+            if join.natural {
+                let left_names: std::collections::HashSet<String> = scope
+                    .entries
+                    .iter()
+                    .filter(|e| !e.natural_shadow)
+                    .map(|e| e.name.clone())
+                    .collect();
+                for (name, dt) in &cols {
+                    let slot = SlotId(scope.entries.len());
+                    scope.entries.push(ScopeEntry {
+                        qualifier: Some(qual.clone()),
+                        name: name.clone(),
+                        binding: ColumnBinding {
+                            scope: scope_id,
+                            slot,
+                            depth: 0,
+                            data_type: *dt,
+                        },
+                        natural_shadow: left_names.contains(name),
+                    });
+                }
+            } else {
+                append_scope_cols(&mut scope, qual, &cols, false);
+            }
+            let bound_on = match &join.on {
+                Some(on_expr) => {
+                    self.scope_stack.push(scope.clone());
+                    self.outer_ref_stack.push(Vec::new());
+                    let res = self.bind_expr_inner(on_expr, params);
+                    let join_outer = self.outer_ref_stack.pop().unwrap_or_default();
+                    self.scope_stack.pop();
+                    if let Some(parent_outer) = self.outer_ref_stack.last_mut() {
+                        for b in join_outer {
+                            if b.depth > 1 {
+                                let lifted = ColumnBinding {
+                                    depth: b.depth - 1,
+                                    ..b
+                                };
+                                if !parent_outer.contains(&lifted) {
+                                    parent_outer.push(lifted);
+                                }
+                            }
+                        }
+                    }
+                    Some(res?)
+                }
+                None => None,
+            };
+            bound_joins.push(BoundJoin {
+                kind: join.kind,
+                natural: join.natural,
+                right,
+                on: bound_on,
+            });
+        }
+
+        // Push this query's scope and outer-ref collector.
+        self.scope_stack.push(scope.clone());
+        self.outer_ref_stack.push(Vec::new());
+
+        let result = (|| -> Result<BoundSelect> {
+            let filter = select
+                .filter
+                .as_ref()
+                .map(|f| self.bind_expr_inner(f, params))
+                .transpose()?;
+            let group_by: Vec<TypedExpr> = select
+                .group_by
+                .iter()
+                .map(|g| self.bind_expr_inner(g, params))
+                .collect::<Result<_>>()?;
+            let having = select
+                .having
+                .as_ref()
+                .map(|h| self.bind_expr_inner(h, params))
+                .transpose()?;
+
+            // Bind SELECT projections (expanding `*` and `table.*`).
+            let mut projections = Vec::new();
+            for (idx, item) in select.items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard => {
+                        for entry in &scope.entries {
+                            if entry.natural_shadow {
+                                continue;
+                            }
+                            projections.push(BoundProjection {
+                                name: entry.name.clone(),
+                                expr: TypedExpr::Column(entry.binding),
+                                data_type: entry.binding.data_type,
+                            });
+                        }
+                    }
+                    SelectItem::QualifiedWildcard(qual) => {
+                        let mut matched = false;
+                        for entry in &scope.entries {
+                            if entry.qualifier.as_deref() == Some(qual.as_str()) {
+                                matched = true;
+                                projections.push(BoundProjection {
+                                    name: entry.name.clone(),
+                                    expr: TypedExpr::Column(entry.binding),
+                                    data_type: entry.binding.data_type,
+                                });
+                            }
+                        }
+                        if !matched && self.mode == BindMode::Strict {
+                            return Err(Error::UnknownTableName { name: qual.clone() });
+                        }
+                    }
+                    SelectItem::Column { col, alias } => {
+                        let expr = self.bind_expr_inner(&SqlExpr::Column(col.clone()), params)?;
+                        let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
+                        let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                        projections.push(BoundProjection {
+                            name,
+                            expr,
+                            data_type: dt,
+                        });
+                    }
+                    SelectItem::Agg { func, col, alias } => {
+                        let arg_expr = col
+                            .as_ref()
+                            .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                            .transpose()?;
+                        let out_ty = agg_output_type(
+                            *func,
+                            arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                        );
+                        let name = alias.clone().unwrap_or_else(|| {
+                            func.output_name(col.as_ref().map(|c| c.column.as_str()))
+                        });
+                        projections.push(BoundProjection {
+                            name,
+                            expr: TypedExpr::Agg {
+                                func: *func,
+                                arg: arg_expr.map(Box::new),
+                                ty: out_ty,
+                            },
+                            data_type: out_ty,
+                        });
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        let bound_expr = self.bind_expr_inner(expr, params)?;
+                        let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
+                        let name = alias.clone().unwrap_or_else(|| format!("expr_{idx}"));
+                        projections.push(BoundProjection {
+                            name,
+                            expr: bound_expr,
+                            data_type: dt,
+                        });
+                    }
+                }
+            }
+
+            // Bind ORDER BY items (checking output aliases/ordinals cleanly).
+            let mut order_by = Vec::with_capacity(select.order_by.len());
+            for OrderItem { target, order } in &select.order_by {
+                let bound_target = match target {
+                    OrderTarget::Ordinal(ord) => {
+                        if *ord == 0 || *ord > projections.len() {
+                            if self.mode == BindMode::Strict {
+                                return Err(invalid(format!(
+                                    "ORDER BY position {ord} is out of range (1..={})",
+                                    projections.len()
+                                )));
+                            }
+                            BoundOrderTarget::OutputSlot(SlotId(0))
+                        } else {
+                            BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
+                        }
+                    }
+                    OrderTarget::Col(col) => {
+                        // Try input scope first; fall back to unambiguous SELECT output alias.
+                        match self.resolve_col(col) {
+                            Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
+                            Ok(None) | Err(Error::UnknownColumnName { .. }) => {
+                                if col.table.is_none()
+                                    && let Some(pos) =
+                                        projections.iter().position(|p| p.name == col.column)
+                                {
+                                    BoundOrderTarget::OutputSlot(SlotId(pos))
+                                } else if self.mode == BindMode::Permissive {
+                                    BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
+                                } else {
+                                    return Err(Error::UnknownColumnName {
+                                        name: col.column.clone(),
+                                    });
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    OrderTarget::Agg { func, col } => {
+                        let arg_expr = col
+                            .as_ref()
+                            .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                            .transpose()?;
+                        let out_ty = agg_output_type(
+                            *func,
+                            arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                        );
+                        BoundOrderTarget::Expr(TypedExpr::Agg {
+                            func: *func,
+                            arg: arg_expr.map(Box::new),
+                            ty: out_ty,
+                        })
+                    }
+                    OrderTarget::Expr(e) => {
+                        BoundOrderTarget::Expr(self.bind_expr_inner(e, params)?)
+                    }
+                };
+                order_by.push(BoundOrderItem {
+                    target: bound_target,
+                    order: *order,
+                });
+            }
+
+            if let Some(le) = &select.limit_expr {
+                let _ = self.bind_expr_inner(le, params)?;
+            }
+            if let Some(oe) = &select.offset_expr {
+                let _ = self.bind_expr_inner(oe, params)?;
+            }
+
+            // Bind UNION [ALL] branches outside the left arm's FROM scope (but with same CTEs).
+            let mut unions = Vec::with_capacity(select.unions.len());
+            if !select.unions.is_empty() {
+                let saved_scope = self.scope_stack.pop();
+                for (all, branch) in &select.unions {
+                    let bound_branch = self.bind_select(branch, params)?;
+                    unions.push(BoundUnionBranch {
+                        all: *all,
+                        select: bound_branch,
+                    });
+                }
+                if let Some(s) = saved_scope {
+                    self.scope_stack.push(s);
+                }
+            }
+
+            // Compute unified output schema (folding UNION branch column types via select_common_type).
+            let mut output_schema: Vec<(String, DataType)> = projections
+                .iter()
+                .map(|p| (p.name.clone(), p.data_type))
+                .collect();
+            for ub in &unions {
+                for (dst, (_, b_dt)) in output_schema.iter_mut().zip(ub.select.output_schema.iter())
+                {
+                    if let Some(common) = BinaryTypeCoercer::common_type(dst.1, *b_dt) {
+                        dst.1 = common;
+                    }
+                }
+            }
+
+            let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
+
+            Ok(BoundSelect {
+                input_scope: scope,
+                ctes: bound_ctes,
+                distinct: select.distinct,
+                from: bound_from,
+                joins: bound_joins,
+                filter,
+                group_by,
+                having,
+                projections,
+                order_by,
+                limit: select.limit,
+                offset: select.offset,
+                unions,
+                output_schema,
+                outer_refs,
+                original: select.clone(),
+            })
+        })();
+
+        let my_outer_refs = self.outer_ref_stack.pop().unwrap_or_default();
+        self.scope_stack.pop();
+        self.cte_schemas = saved_ctes;
+
+        // Propagate any outer refs targeting grandparents (`depth > 1`) up to the enclosing query.
+        if let Some(parent_outer) = self.outer_ref_stack.last_mut() {
+            for b in my_outer_refs {
+                if b.depth > 1 {
+                    let lifted = ColumnBinding {
+                        depth: b.depth - 1,
+                        ..b
+                    };
+                    if !parent_outer.contains(&lifted) {
+                        parent_outer.push(lifted);
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    fn bind_table_ref(
+        &mut self,
+        tr: &TableRef,
+        params: &mut [Option<DataType>],
+    ) -> Result<BoundTableRef> {
+        let qualifier = tr.alias.clone().unwrap_or_else(|| {
+            tr.name
+                .rsplit_once('.')
+                .map_or_else(|| tr.name.clone(), |(_, tbl)| tbl.to_owned())
+        });
+        if let Some(sub) = &tr.subquery {
+            let bound = self.bind_select(sub, params)?;
+            let mut cols = bound.output_schema.clone();
+            apply_col_aliases(&mut cols, &tr.column_aliases);
+            return Ok((
+                BoundFrom::Subquery {
+                    query: Box::new(bound),
+                    qualifier: qualifier.clone(),
+                },
+                cols,
+                qualifier,
+            ));
+        }
+        if let Some((func_name, args)) = &tr.table_func {
+            let bound_args: Vec<TypedExpr> = args
+                .iter()
+                .map(|a| self.bind_expr_inner(a, params))
+                .collect::<Result<_>>()?;
+            let mut cols = table_func_columns(func_name, &bound_args, tr.with_ordinality);
+            apply_col_aliases(&mut cols, &tr.column_aliases);
+            return Ok((
+                BoundFrom::TableFunc {
+                    name: func_name.clone(),
+                    args: bound_args,
+                    qualifier: qualifier.clone(),
+                    columns: cols.clone(),
+                    with_ordinality: tr.with_ordinality,
+                },
+                cols,
+                qualifier,
+            ));
+        }
+        if let Some(cte_cols) = self.cte_schemas.get(&tr.name).cloned() {
+            let mut cols = cte_cols;
+            apply_col_aliases(&mut cols, &tr.column_aliases);
+            return Ok((
+                BoundFrom::CteRef {
+                    cte_name: tr.name.clone(),
+                    qualifier: qualifier.clone(),
+                    columns: cols.clone(),
+                },
+                cols,
+                qualifier,
+            ));
+        }
+        match self.catalog.table_id(&tr.name) {
+            Ok(tid) => {
+                let def = self.catalog.table_def(tid)?;
+                let mut cols: Vec<(String, DataType)> = def
+                    .live_columns()
+                    .map(|(_, c)| (c.name.clone(), c.data_type))
+                    .collect();
+                apply_col_aliases(&mut cols, &tr.column_aliases);
+                Ok((
+                    BoundFrom::Table {
+                        table_id: tid,
+                        def,
+                        qualifier: qualifier.clone(),
+                    },
+                    cols,
+                    qualifier,
+                ))
+            }
+            Err(_e) if self.mode == BindMode::Permissive => Ok((
+                BoundFrom::Virtual {
+                    name: tr.name.clone(),
+                    qualifier: qualifier.clone(),
+                    columns: Vec::new(),
+                },
+                Vec::new(),
+                qualifier,
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Binds `expr` against `scope` with optional parameter type inference.
+    pub fn bind_expr(
+        &mut self,
+        expr: &SqlExpr,
+        scope: &BindScope,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        self.scope_stack.push(scope.clone());
+        let res = self.bind_expr_inner(expr, params);
+        self.scope_stack.pop();
+        res
+    }
+
+    fn bind_expr_inner(
+        &mut self,
+        expr: &SqlExpr,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        Ok(match expr {
+            SqlExpr::Column(col) => match self.resolve_col(col)? {
+                Some(b) => TypedExpr::Column(b),
+                None => TypedExpr::UnresolvedColumn(col.clone()),
+            },
+            SqlExpr::Literal(v) => TypedExpr::Literal(v.clone(), ExprType::of_value(v)),
+            SqlExpr::Param(idx) => {
+                let ty = idx
+                    .checked_sub(1)
+                    .and_then(|i| params.get(i).copied().flatten())
+                    .map_or(ExprType::Unknown, ExprType::Known);
+                TypedExpr::Param { index: *idx, ty }
+            }
+            SqlExpr::Cast { expr, target } => self.bind_cast_expr(expr, target, params)?,
+            SqlExpr::Neg(inner) => {
+                let bound = self.bind_expr_inner(inner, params)?;
+                let ty = bound.expr_type();
+                TypedExpr::Neg {
+                    expr: Box::new(bound),
+                    ty,
+                }
+            }
+            SqlExpr::BinOp(op, a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                propagate_binary_param_types(&mut lhs, &mut rhs, params);
+                let ty = TypedExpr::infer_binop_type(*op, lhs.expr_type(), rhs.expr_type());
+                TypedExpr::BinOp {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    ty,
+                }
+            }
+            SqlExpr::Cmp(op, a, b) => {
+                let mut lhs = self.bind_expr_inner(a, params)?;
+                let mut rhs = self.bind_expr_inner(b, params)?;
+                propagate_binary_param_types(&mut lhs, &mut rhs, params);
+                TypedExpr::Cmp {
+                    op: *op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }
+            }
+            SqlExpr::And(a, b) => {
+                let lhs = self.bind_expr_inner(a, params)?;
+                let rhs = self.bind_expr_inner(b, params)?;
+                TypedExpr::And(Box::new(lhs), Box::new(rhs))
+            }
+            SqlExpr::Or(a, b) => {
+                let lhs = self.bind_expr_inner(a, params)?;
+                let rhs = self.bind_expr_inner(b, params)?;
+                TypedExpr::Or(Box::new(lhs), Box::new(rhs))
+            }
+            SqlExpr::Not(a) => TypedExpr::Not(Box::new(self.bind_expr_inner(a, params)?)),
+            SqlExpr::IsNull(a) => TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?)),
+            SqlExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => self.bind_like_expr(expr, pattern, *negated, params)?,
+            SqlExpr::InSet {
+                expr,
+                values,
+                negated,
+            } => self.bind_inset_expr(expr, values, *negated, params)?,
+            SqlExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
+            SqlExpr::Func { name, args } => self.bind_func_expr(name, args, params)?,
+            SqlExpr::Agg { func, arg } => self.bind_agg_expr(*func, arg.as_deref(), params)?,
+            SqlExpr::Exists { subquery, negated } => {
+                self.bind_exists_expr(subquery, *negated, params)?
+            }
+            SqlExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => self.bind_in_subquery_expr(expr, subquery, *negated, params)?,
+            SqlExpr::ScalarSubquery(subquery) => {
+                self.bind_scalar_subquery_expr(subquery, params)?
+            }
+            SqlExpr::ArraySubquery(subquery) => self.bind_array_subquery_expr(subquery, params)?,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_cast_expr(
+        &mut self,
+        expr: &SqlExpr,
+        target: &CastTarget,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let inner = self.bind_expr_inner(expr, params)?;
+        if let TypedExpr::Param { index, .. } = &inner {
+            set_param(params, *index, target.output_data_type());
+        }
+        Ok(TypedExpr::Cast {
+            expr: Box::new(inner),
+            target: target.clone(),
+        })
+    }
+
+    #[inline(never)]
+    fn bind_like_expr(
+        &mut self,
+        expr: &SqlExpr,
+        pattern: &SqlExpr,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let lhs = self.bind_expr_inner(expr, params)?;
+        let mut pat = self.bind_expr_inner(pattern, params)?;
+        if let TypedExpr::Param { index, ty } = &mut pat {
+            set_param(params, *index, DataType::Text);
+            if *ty == ExprType::Unknown {
+                *ty = ExprType::Known(DataType::Text);
+            }
+        }
+        Ok(TypedExpr::Like {
+            expr: Box::new(lhs),
+            pattern: Box::new(pat),
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_inset_expr(
+        &mut self,
+        expr: &SqlExpr,
+        values: &Arc<InValueSet>,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut lhs = self.bind_expr_inner(expr, params)?;
+        if let (TypedExpr::Param { index, ty }, Some(set_dt)) = (&mut lhs, values.data_type()) {
+            set_param(params, *index, set_dt);
+            if *ty == ExprType::Unknown {
+                *ty = ExprType::Known(set_dt);
+            }
+        }
+        Ok(TypedExpr::InSet {
+            expr: Box::new(lhs),
+            values: Arc::clone(values),
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_case_expr(
+        &mut self,
+        operand: Option<&SqlExpr>,
+        branches: &[(SqlExpr, SqlExpr)],
+        else_expr: Option<&SqlExpr>,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_op = operand
+            .map(|e| self.bind_expr_inner(e, params))
+            .transpose()?;
+        let mut bound_branches = Vec::with_capacity(branches.len());
+        for (w, t) in branches {
+            let mut bw = self.bind_expr_inner(w, params)?;
+            if let (Some(op), TypedExpr::Param { index, ty }) = (&bound_op, &mut bw)
+                && let Some(op_dt) = op.data_type()
+            {
+                set_param(params, *index, op_dt);
+                if *ty == ExprType::Unknown {
+                    *ty = ExprType::Known(op_dt);
+                }
+            }
+            let bt = self.bind_expr_inner(t, params)?;
+            bound_branches.push((bw, bt));
+        }
+        let bound_else = else_expr
+            .map(|e| self.bind_expr_inner(e, params))
+            .transpose()?;
+        let ty = ExprType::fold_common(
+            bound_branches
+                .iter()
+                .map(|(_, t)| t.expr_type())
+                .chain(bound_else.as_ref().map(TypedExpr::expr_type)),
+        );
+        Ok(TypedExpr::Case {
+            operand: bound_op.map(Box::new),
+            branches: bound_branches,
+            else_expr: bound_else.map(Box::new),
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_func_expr(
+        &mut self,
+        name: &str,
+        args: &[SqlExpr],
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_args: Vec<TypedExpr> = args
+            .iter()
+            .map(|a| self.bind_expr_inner(a, params))
+            .collect::<Result<_>>()?;
+        let ty = TypedExpr::infer_func_type(name, &bound_args);
+        Ok(TypedExpr::Func {
+            name: name.to_owned(),
+            args: bound_args,
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_agg_expr(
+        &mut self,
+        func: AggFunc,
+        arg: Option<&SqlExpr>,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        let ty = agg_output_type(
+            func,
+            bound_arg.as_ref().and_then(TypedExpr::describe_data_type),
+        );
+        Ok(TypedExpr::Agg {
+            func,
+            arg: bound_arg.map(Box::new),
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_exists_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        Ok(TypedExpr::Exists {
+            subquery: bound_sub,
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_in_subquery_expr(
+        &mut self,
+        expr: &SqlExpr,
+        subquery: &SelectStmt,
+        negated: bool,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let mut lhs = self.bind_expr_inner(expr, params)?;
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        if let (TypedExpr::Param { index, ty }, Some((_, sub_dt))) =
+            (&mut lhs, bound_sub.output_schema.first())
+        {
+            set_param(params, *index, *sub_dt);
+            if *ty == ExprType::Unknown {
+                *ty = ExprType::Known(*sub_dt);
+            }
+        }
+        Ok(TypedExpr::InSubquery {
+            expr: Box::new(lhs),
+            subquery: bound_sub,
+            negated,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_scalar_subquery_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        let ty = bound_sub
+            .output_schema
+            .first()
+            .map_or(ExprType::Unknown, |(_, dt)| ExprType::Known(*dt));
+        Ok(TypedExpr::ScalarSubquery {
+            subquery: bound_sub,
+            ty,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_array_subquery_expr(
+        &mut self,
+        subquery: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        Ok(TypedExpr::ArraySubquery {
+            subquery: bound_sub,
+        })
+    }
+}
+
+/// Empty catalog stub used by [`bind_expr_in_meta`] when binding expressions against an already
+/// materialized `(name, DataType)` schema without catalog table lookups.
+struct EmptyCatalog;
+
+impl CatalogLookup for EmptyCatalog {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        Err(Error::UnknownTableName {
+            name: name.to_owned(),
+        })
+    }
+
+    fn table_def(&self, table: TableId) -> Result<TableDef> {
+        Err(Error::UnknownTable { table })
+    }
+}
+
+/// Binds a standalone [`SqlExpr`] against a flat `(name, DataType)` + qualifier schema using
+/// [`SqlBinder`] in [`BindMode::Strict`] (every column becomes an integer [`ColumnBinding`]).
+pub fn bind_expr_in_meta(
+    expr: &SqlExpr,
+    base_cols: &[(String, DataType)],
+    quals: &[String],
+) -> Result<TypedExpr> {
+    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
+    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
+    binder.bind_expr(expr, &scope, &mut [])
+}
+
+/// Binds a standalone [`SqlExpr`] against a flat `(name, DataType)` + qualifier schema in
+/// [`BindMode::Permissive`] (used for metadata inference where subqueries or opaque catalog
+/// columns degrade cleanly to [`ExprType::Unknown`]).
+#[must_use]
+pub fn bind_expr_in_meta_permissive(
+    expr: &SqlExpr,
+    base_cols: &[(String, DataType)],
+    quals: &[String],
+    params: &mut [Option<DataType>],
+) -> TypedExpr {
+    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
+    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Permissive);
+    binder
+        .bind_expr(expr, &scope, params)
+        .unwrap_or_else(|_| TypedExpr::Literal(Value::Null, ExprType::Unknown))
+}
+
+fn append_scope_cols(
+    scope: &mut BindScope,
+    qualifier: String,
+    cols: &[(String, DataType)],
+    natural_shadow: bool,
+) {
+    let scope_id = scope.scope_id;
+    for (name, dt) in cols {
+        let slot = SlotId(scope.entries.len());
+        scope.entries.push(ScopeEntry {
+            qualifier: Some(qualifier.clone()),
+            name: name.clone(),
+            binding: ColumnBinding {
+                scope: scope_id,
+                slot,
+                depth: 0,
+                data_type: *dt,
+            },
+            natural_shadow,
+        });
+    }
+}
+
+fn apply_col_aliases(cols: &mut [(String, DataType)], aliases: &[String]) {
+    for (dst, alias) in cols.iter_mut().zip(aliases.iter()) {
+        dst.0 = alias.clone();
+    }
+}
+
+fn table_func_columns(
+    name: &str,
+    args: &[TypedExpr],
+    with_ordinality: bool,
+) -> Vec<(String, DataType)> {
+    let mut cols = match name {
+        "GENERATE_SERIES" => {
+            let dt = args
+                .first()
+                .and_then(TypedExpr::data_type)
+                .unwrap_or(DataType::Int64);
+            vec![("generate_series".to_owned(), dt)]
+        }
+        "UNNEST" => vec![("unnest".to_owned(), DataType::Text)],
+        "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int64)],
+        _ => vec![(name.to_ascii_lowercase(), DataType::Text)],
+    };
+    if with_ordinality {
+        cols.push(("ordinality".to_owned(), DataType::Int64));
+    }
+    cols
+}
+
+fn set_param(params: &mut [Option<DataType>], idx: usize, ty: DataType) {
+    if idx > 0
+        && let Some(slot) = params.get_mut(idx - 1)
+        && slot.is_none()
+    {
+        *slot = Some(ty);
+    }
+}
+
+fn propagate_binary_param_types(
+    lhs: &mut TypedExpr,
+    rhs: &mut TypedExpr,
+    params: &mut [Option<DataType>],
+) {
+    if let (TypedExpr::Param { index, ty }, Some(other_dt)) = (&mut *lhs, rhs.data_type()) {
+        set_param(params, *index, other_dt);
+        if *ty == ExprType::Unknown {
+            *ty = ExprType::Known(other_dt);
+        }
+    } else if let (Some(other_dt), TypedExpr::Param { index, ty }) = (lhs.data_type(), &mut *rhs) {
+        set_param(params, *index, other_dt);
+        if *ty == ExprType::Unknown {
+            *ty = ExprType::Known(other_dt);
+        }
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}

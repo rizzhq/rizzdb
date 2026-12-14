@@ -1,0 +1,61 @@
+---
+id: ADR-0062
+title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
+status: accepted
+created: 2026-12-14
+issues: [ISS-17np]
+---
+
+# ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
+
+## Context
+
+Five separate column-resolution and type-inference passes accumulated across `rizzdb-sql`
+(`describe.rs`, `binder.rs`) and `rizzdb-query` (`expr_eval.rs`, `vec_expr.rs`, `subquery.rs`).
+Because each pass re-walked raw `SqlExpr` ASTs with string `ColRef` names and local typing
+switches, fixing a coercion or scoping edge case in one path repeatedly left sibling paths out of
+sync and forced correlated subqueries to rely on fragile synthetic column renames.
+
+## Decision
+
+Introduce a single typed frontend IR and coercion pass in `rizzdb-sql` (`ir.rs` and `coercion.rs`,
+sitting below storage and transaction crates per `ADR-0041`):
+
+1. **Integer slot binding (`SqlBinder` -> `BoundSelect` / `TypedExpr`):** Every resolved column
+   reference becomes a `ColumnBinding { scope: ScopeId, slot: SlotId, depth: u16, data_type }`
+   (`depth == 0` for the active scope; `depth > 0` for enclosing outer query scopes, recorded in
+   `BoundSelect::outer_refs`). Post-bind planning, vectorized compilation (`vec_expr`), and typed
+   row evaluation (`eval_typed_expr`) index slots by integer `SlotId` with zero string lookups.
+2. **Tri-state static typing (`ExprType`):** Every `TypedExpr` carries `ExprType::{Known(DataType),
+   Null, Unknown}`. Untyped `NULL` literals unify cleanly with typed sibling branches, whereas
+   genuinely `Unknown` expressions (unconstrained `$N` parameters, unresolved virtual columns,
+   opaque subqueries) never trigger speculative casts.
+3. **Single idempotent `TypeCoercer` pass:** Walks bound IR once using canonical `rizzdb-core`
+   coercion primitives (`BinaryTypeCoercer`, `select_common_type_opt`, `CastTarget`):
+   - Inserts explicit `TypedExpr::Cast` nodes on mismatched `CASE`, `COALESCE`, `GREATEST`, and
+     `LEAST` branches (preserving mixed-scale decimals without unnecessary re-casts and using
+     `CastTarget::UnboundedNumeric` when wide decimals exceed `DECIMAL(38, 19)`).
+   - Coerces only **lossless** comparison literals (`Value::try_coerce_cmp_literal`) and never
+     inserts lossy `Int64 -> Float64` casts inside `Cmp` (preserving exact `sql_cmp_mixed`
+     comparisons above `2^53` per `ADR-0026`).
+   - Unifies `UNION [ALL]` output schemas column-by-column and inserts explicit arm casts.
+   - Recomputes `BoundSelect::output_schema` so `DESCRIBE`, empty-result metadata, logical
+     planning, vectorized evaluation, and row evaluation observe identical output types.
+
+## Alternatives considered
+
+- **Keep string-named `SqlExpr` and share only a helper function:** Still leaves correlated
+  subqueries, derived tables, and vectorized compilation doing repeated string lookups and
+  vulnerable to alias shadowing.
+- **Insert unconditional `Int64 -> Float64` casts in `TypeCoercer` for mixed comparisons (as in
+  DataFusion):** Rejected because `i64 as f64` loses precision above `2^53`, breaking exact
+  PostgreSQL numeric comparison semantics (`9007199254740993 != 9007199254740992.0`).
+
+## Consequences
+
+- `describe.rs`, `expr_eval.rs`, `vec_expr.rs`, and `subquery.rs` all share one expression-typing
+  table and one coercion lattice, eliminating cross-path typing drift.
+- `ColumnBinding { scope, slot, depth }` and `BoundSelect::outer_refs` provide the exact algebraic
+  coordinates needed for IR subquery decorrelation and physical-plan optimization rules.
+- Any new SQL scalar function or type rule is added once in `rizzdb-core::semantics` /
+  `TypedExpr::infer_func_type` instead of five separate crates/modules.
