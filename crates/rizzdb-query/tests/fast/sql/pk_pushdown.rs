@@ -1540,3 +1540,72 @@ fn range_scans_stream_within_the_query_pool() {
         assert_eq!(pool.used(), 0, "{sql}: the pool gets every byte back");
     }
 }
+
+/// A prepared key lookup names its columns as the binder does: the same rows and output names
+/// as the full path (forced by an extra always-true conjunct), and the same errors.
+#[test]
+fn prepared_key_lookups_name_columns_as_the_binder_does() {
+    let vfs = Arc::new(SimVfs::new(4413));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, w TEXT)",
+    )
+    .unwrap();
+    let values: Vec<String> = (0..40)
+        .map(|i| format!("({i}, {}, 'w{}')", 40 - i, i % 3))
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    let run = |sql: &str, params: &[Value]| {
+        let prep = rizzdb_query::prepare_sql(sql).unwrap();
+        prep.execute(&engine, params).map(|r| match r {
+            SqlResult::Query(rs) => (
+                rs.columns()
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect::<Vec<_>>(),
+                rs.to_rows(),
+            ),
+            other => panic!("expected rows, got {other:?}"),
+        })
+    };
+    for (fast, full) in [
+        (
+            "SELECT v AS id, id AS k FROM t x WHERE x.id = $1",
+            "SELECT v AS id, id AS k FROM t x WHERE x.id = $1 AND 1 = 1",
+        ),
+        (
+            "SELECT * FROM t WHERE id = $1 OR id = 7",
+            "SELECT * FROM t WHERE (id = $1 OR id = 7) AND 1 = 1",
+        ),
+        (
+            "SELECT id AS x, w FROM t WHERE id >= $1 AND id < 20 ORDER BY x LIMIT 4",
+            "SELECT id AS x, w FROM t WHERE id >= $1 AND id < 20 AND 1 = 1 ORDER BY x LIMIT 4",
+        ),
+        // `ORDER BY id` names the output `id` (column `v`), not the key: no key order.
+        (
+            "SELECT v AS id FROM t WHERE id >= $1 AND id < 20 ORDER BY id LIMIT 4",
+            "SELECT v AS id FROM t WHERE id >= $1 AND id < 20 AND 1 = 1 ORDER BY id LIMIT 4",
+        ),
+        (
+            "SELECT nope FROM t WHERE id = $1",
+            "SELECT nope FROM t WHERE id = $1 AND 1 = 1",
+        ),
+        (
+            "SELECT id FROM t x WHERE t.id = $1",
+            "SELECT id FROM t x WHERE t.id = $1 AND 1 = 1",
+        ),
+    ] {
+        let params = [Value::Int64(3)];
+        let (a, b) = (run(fast, &params), run(full, &params));
+        match (&a, &b) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "{fast}"),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{fast}"),
+            _ => panic!("{fast}: {a:?} vs {b:?}"),
+        }
+    }
+}

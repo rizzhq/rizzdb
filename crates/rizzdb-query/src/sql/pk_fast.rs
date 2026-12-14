@@ -1,168 +1,78 @@
-//! Primary-key point, `IN`-list, and range scan fast-paths (`ADR-0062`).
+//! Primary-key point, `IN`-list, and range scan fast-paths (`ADR-0062`). The statement's shape
+//! and the resolution of its column names are `rizzdb_sql::key_lookup`'s, so the shortcut names
+//! every column as the binder does (ADR-0068).
+
+use rizzdb_sql::key_lookup::{ArgBound, KeyArgs, KeyLookup, ResolvedLookup};
 
 use super::dml::resolve_arg;
 use super::*;
 
+/// A prepared `SELECT` that a primary-key point read, batch of point reads or range scan
+/// answers, skipping binder, optimizer and planner.
 #[derive(Clone, Debug)]
 pub(super) enum SelectFastPath {
-    Point(PkSelectFastPath),
-    InList(PkInListFastPath),
-    Range(PkRangeFastPath),
+    Point(KeyLookup),
+    InList(KeyLookup),
+    Range(KeyLookup),
 }
 
-/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> = $N | <lit>` (single-table,
-/// no joins/grouping/ordering) so repeated OLTP point reads skip binder, optimizer, and planner.
-#[derive(Clone, Debug)]
-pub(super) struct PkSelectFastPath {
-    table: String,
-    key_col: String,
-    key_arg: SqlArg,
-    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
-    projection: Option<Vec<(String, String)>>,
-    limit_zero: bool,
+impl SelectFastPath {
+    pub(super) fn analyze(select: &SelectStmt) -> Option<Self> {
+        let lookup = KeyLookup::analyze(select)?;
+        Some(match lookup.args() {
+            KeyArgs::Point(_) => Self::Point(lookup),
+            KeyArgs::InList(_) => Self::InList(lookup),
+            KeyArgs::Range { .. } => Self::Range(lookup),
+        })
+    }
 }
 
-/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> IN (<lit|$N>, ...)` (or an
-/// equivalent `OR` tree of equalities on one column, single-table, no joins/grouping/ordering)
-/// so batched PK lookups skip AST substitution, binder, optimizer, and planner.
-#[derive(Clone, Debug)]
-pub(super) struct PkInListFastPath {
-    table: String,
-    key_col: String,
-    key_args: Vec<SqlArg>,
-    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
-    projection: Option<Vec<(String, String)>>,
-    limit_zero: bool,
+/// `fp`'s table, its definition and `fp` resolved against it, when the shortcut applies.
+fn resolve(
+    reader: &impl Reader,
+    fp: &KeyLookup,
+) -> Result<
+    Option<(
+        rizzdb_core::TableId,
+        std::sync::Arc<TableDef>,
+        ResolvedLookup,
+    )>,
+> {
+    let table_id = reader.table_id(fp.table())?;
+    let def = reader.table_def(table_id)?;
+    Ok(fp.resolve(&def)?.map(|r| (table_id, def, r)))
 }
 
-#[derive(Clone, Debug)]
-enum ArgBound {
-    Unbounded,
-    Included(SqlArg),
-    Excluded(SqlArg),
-}
-
-/// Pre-analyzed shape of `SELECT <cols> FROM <table> WHERE <col> >= $1 AND <col> < $2 [ORDER BY
-/// <col> ASC] [LIMIT N] [OFFSET M]` (single-table, no joins/grouping/distinct) so repeated OLTP
-/// range scans skip binder, optimizer, and planner.
-#[derive(Clone, Debug)]
-pub(super) struct PkRangeFastPath {
-    table: String,
-    key_col: String,
-    lower: ArgBound,
-    upper: ArgBound,
-    /// `None` for `*`, or `Some(vec![(col_name, output_name)])`.
-    projection: Option<Vec<(String, String)>>,
-    limit: Option<usize>,
-    offset: usize,
-}
-
-/// Whether `select` outputs only plain columns (and orders by them): the shape a key lookup
-/// answers without evaluating expressions.
-fn outputs_plain_columns(select: &SelectStmt) -> bool {
-    select
-        .items
+fn schema_of(r: &ResolvedLookup) -> Vec<(String, rizzdb_core::DataType)> {
+    r.projection
         .iter()
-        .all(|it| !matches!(it, SelectItem::Expr { .. }))
-        && select
-            .order_by
-            .iter()
-            .all(|o| !matches!(o.target, crate::sql::parser::OrderTarget::Expr(_)))
-}
-
-pub(super) fn analyze_pk_select(select: &SelectStmt) -> Option<PkSelectFastPath> {
-    if select.distinct
-        || select.offset.is_some()
-        || select.having.is_some()
-        || !select.joins.is_empty()
-        || !select.group_by.is_empty()
-        || !select.order_by.is_empty()
-        || subquery::select_has_subqueries(select)
-        || !outputs_plain_columns(select)
-    {
-        return None;
-    }
-    let from = select.from.as_ref()?;
-    let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = select.filter.as_ref()? else {
-        return None;
-    };
-    let (col_ref, key_arg) =
-        match (lhs.as_ref(), rhs.as_ref()) {
-            (SqlExpr::Column(c), SqlExpr::Param(idx))
-            | (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx)),
-            (SqlExpr::Column(c), SqlExpr::Literal(v))
-            | (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone())),
-            _ => return None,
-        };
-    if let Some(t) = &col_ref.table {
-        let alias = from.alias.as_deref().unwrap_or(&from.name);
-        if t != alias {
-            return None;
-        }
-    }
-    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
-        None
-    } else {
-        let mut cols = Vec::with_capacity(select.items.len());
-        for item in &select.items {
-            match item {
-                SelectItem::Column { col, alias } => {
-                    if let Some(t) = &col.table {
-                        let table_alias = from.alias.as_deref().unwrap_or(&from.name);
-                        if t != table_alias {
-                            return None;
-                        }
-                    }
-                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
-                    cols.push((col.column.clone(), out_name));
-                }
-                _ => return None,
-            }
-        }
-        Some(cols)
-    };
-    Some(PkSelectFastPath {
-        table: from.name.clone(),
-        key_col: col_ref.column.clone(),
-        key_arg,
-        projection,
-        limit_zero: select.limit == Some(0),
-    })
+        .map(|(_, name, dt)| (name.clone(), *dt))
+        .collect()
 }
 
 pub(super) fn try_exec_pk_select(
     reader: &impl Reader,
-    fp: &PkSelectFastPath,
+    fp: &KeyLookup,
     params: &[Value],
 ) -> Result<Option<ResultSet>> {
-    let table_id = reader.table_id(&fp.table)?;
-    let def = reader.table_def(table_id)?;
-    if def.primary_key.len() != 1 {
+    let KeyArgs::Point(key_arg) = fp.args() else {
         return Ok(None);
-    }
-    let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    };
+    let Some((table_id, def, resolved)) = resolve(reader, fp)? else {
         return Ok(None);
-    }
-    let key_val = resolve_arg(&fp.key_arg, params)?;
+    };
+    let pk_col = &def.columns[resolved.key.index()];
+    let key_val = resolve_arg(key_arg, params)?;
     if matches!(key_val, Value::Null) {
         // SQL `pk = NULL` evaluates to UNKNOWN -> 0 rows.
-        let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
-        let meta = out_cols
-            .into_iter()
-            .map(|(_, name, dt)| (name, dt))
-            .collect();
-        return Ok(Some(ResultSet::from_rows(meta, Vec::new())));
+        return Ok(Some(ResultSet::from_rows(schema_of(&resolved), Vec::new())));
     }
     if !pk_col.data_type.admits(&key_val) {
         // Fall back to full binder for type-mismatch diagnostics.
         return Ok(None);
     }
-    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
-    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
-        .iter()
-        .map(|(_, name, dt)| (name.clone(), *dt))
-        .collect();
+    let meta = schema_of(&resolved);
+    let out_cols = resolved.projection;
     let crate::plan::optimizer::SqlPhysicalPlan::PkPoint {
         table_id,
         key,
@@ -177,7 +87,7 @@ pub(super) fn try_exec_pk_select(
             key: key_val,
             projection: out_cols,
             schema: meta,
-            limit_zero: fp.limit_zero,
+            limit_zero: fp.limit() == Some(0),
         },
     )?
     else {
@@ -202,113 +112,23 @@ pub(super) fn try_exec_pk_select(
     Ok(Some(ResultSet::new(schema, vec![batch])))
 }
 
-fn collect_eq_or_args(
-    expr: &SqlExpr,
-    from: &TableRef,
-    key_col: &mut Option<String>,
-    out: &mut Vec<SqlArg>,
-) -> bool {
-    match expr {
-        SqlExpr::Or(lhs, rhs) => {
-            collect_eq_or_args(lhs, from, key_col, out)
-                && collect_eq_or_args(rhs, from, key_col, out)
-        }
-        SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) => {
-            let (col_ref, arg) = match (lhs.as_ref(), rhs.as_ref()) {
-                (SqlExpr::Column(c), SqlExpr::Param(idx))
-                | (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx)),
-                (SqlExpr::Column(c), SqlExpr::Literal(v))
-                | (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone())),
-                _ => return false,
-            };
-            if !col_matches_table(col_ref, from) {
-                return false;
-            }
-            match key_col {
-                None => *key_col = Some(col_ref.column.clone()),
-                Some(existing) if existing == &col_ref.column => {}
-                Some(_) => return false,
-            }
-            out.push(arg);
-            true
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn analyze_pk_in_list(select: &SelectStmt) -> Option<PkInListFastPath> {
-    if select.distinct
-        || select.offset.is_some()
-        || select.having.is_some()
-        || !select.joins.is_empty()
-        || !select.group_by.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.is_some_and(|n| n > 0)
-        || subquery::select_has_subqueries(select)
-        || !outputs_plain_columns(select)
-    {
-        return None;
-    }
-    let from = select.from.as_ref()?;
-    let filter = select.filter.as_ref()?;
-    if !matches!(filter, SqlExpr::Or(_, _)) {
-        return None;
-    }
-    let mut key_col = None;
-    let mut key_args = Vec::new();
-    if !collect_eq_or_args(filter, from, &mut key_col, &mut key_args) {
-        return None;
-    }
-    let key_col = key_col?;
-    if key_args.len() < 2 {
-        return None;
-    }
-    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
-        None
-    } else {
-        let mut cols = Vec::with_capacity(select.items.len());
-        for item in &select.items {
-            match item {
-                SelectItem::Column { col, alias } => {
-                    if !col_matches_table(col, from) {
-                        return None;
-                    }
-                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
-                    cols.push((col.column.clone(), out_name));
-                }
-                _ => return None,
-            }
-        }
-        Some(cols)
-    };
-    Some(PkInListFastPath {
-        table: from.name.clone(),
-        key_col,
-        key_args,
-        projection,
-        limit_zero: select.limit == Some(0),
-    })
-}
-
 pub(super) fn try_stream_pk_in_list(
     reader: &impl Reader,
-    fp: &PkInListFastPath,
+    fp: &KeyLookup,
     params: &[Value],
     mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
-    let table_id = reader.table_id(&fp.table)?;
-    let def = reader.table_def(table_id)?;
-    if def.primary_key.len() != 1 {
+    let KeyArgs::InList(key_args) = fp.args() else {
         return Ok(None);
-    }
-    let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    };
+    let Some((table_id, def, resolved)) = resolve(reader, fp)? else {
         return Ok(None);
-    }
+    };
+    let pk_col = &def.columns[resolved.key.index()];
     crate::budget::check_cancel()?;
     let mut key_guard = crate::budget::BudgetGuard::new();
     let metered = crate::budget::metered();
-    let init_cap = fp.key_args.len().min(crate::plan::MAX_POINT_KEYS + 1);
+    let init_cap = key_args.len().min(crate::plan::MAX_POINT_KEYS + 1);
     if metered {
         key_guard.reserve(
             init_cap.saturating_mul(std::mem::size_of::<Value>() + std::mem::size_of::<Key>() + 16),
@@ -316,7 +136,7 @@ pub(super) fn try_stream_pk_in_list(
     }
     let mut seen = std::collections::HashSet::with_capacity(init_cap);
     let mut keys = Vec::with_capacity(init_cap);
-    for (i, arg) in fp.key_args.iter().enumerate() {
+    for (i, arg) in key_args.iter().enumerate() {
         if i & 0x3ff == 0 {
             crate::budget::check_cancel()?;
         }
@@ -341,11 +161,8 @@ pub(super) fn try_stream_pk_in_list(
             keys.push(val);
         }
     }
-    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
-    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
-        .iter()
-        .map(|(_, name, dt)| (name.clone(), *dt))
-        .collect();
+    let meta = schema_of(&resolved);
+    let out_cols = resolved.projection;
     let crate::plan::optimizer::SqlPhysicalPlan::PkInList {
         table_id,
         keys,
@@ -360,7 +177,7 @@ pub(super) fn try_stream_pk_in_list(
             keys,
             projection: out_cols,
             schema: meta,
-            limit_zero: fp.limit_zero,
+            limit_zero: fp.limit() == Some(0),
         },
     )?
     else {
@@ -387,7 +204,7 @@ pub(super) fn try_stream_pk_in_list(
 
 fn try_exec_pk_in_list(
     reader: &impl Reader,
-    fp: &PkInListFastPath,
+    fp: &KeyLookup,
     params: &[Value],
 ) -> Result<Option<ResultSet>> {
     let mut meta_out = Vec::new();
@@ -423,184 +240,19 @@ pub(super) fn try_exec_fast_path(
     }
 }
 
-fn col_matches_table(col: &ColRef, from: &TableRef) -> bool {
-    match &col.table {
-        None => true,
-        Some(t) => {
-            let alias = from.alias.as_deref().unwrap_or(&from.name);
-            t == alias
-        }
-    }
-}
-
-/// Extracts `(col_name, is_lower, inclusive, arg)` from a single range comparison.
-fn extract_range_cmp(expr: &SqlExpr, from: &TableRef) -> Option<(String, bool, bool, SqlArg)> {
-    let SqlExpr::Cmp(op, lhs, rhs) = expr else {
-        return None;
-    };
-    let (col_ref, arg, flipped) = match (lhs.as_ref(), rhs.as_ref()) {
-        (SqlExpr::Column(c), SqlExpr::Param(idx)) => (c, SqlArg::Param(*idx), false),
-        (SqlExpr::Column(c), SqlExpr::Literal(v)) => (c, SqlArg::Literal(v.clone()), false),
-        (SqlExpr::Param(idx), SqlExpr::Column(c)) => (c, SqlArg::Param(*idx), true),
-        (SqlExpr::Literal(v), SqlExpr::Column(c)) => (c, SqlArg::Literal(v.clone()), true),
-        _ => return None,
-    };
-    if !col_matches_table(col_ref, from) {
-        return None;
-    }
-    let effective = if flipped {
-        match op {
-            CmpOp::Lt => CmpOp::Gt,
-            CmpOp::Le => CmpOp::Ge,
-            CmpOp::Gt => CmpOp::Lt,
-            CmpOp::Ge => CmpOp::Le,
-            CmpOp::Eq | CmpOp::Ne => return None,
-        }
-    } else {
-        *op
-    };
-    let (is_lower, inclusive) = match effective {
-        CmpOp::Ge => (true, true),
-        CmpOp::Gt => (true, false),
-        CmpOp::Le => (false, true),
-        CmpOp::Lt => (false, false),
-        CmpOp::Eq | CmpOp::Ne => return None,
-    };
-    Some((col_ref.column.clone(), is_lower, inclusive, arg))
-}
-
-pub(super) fn analyze_pk_range(select: &SelectStmt) -> Option<PkRangeFastPath> {
-    if select.distinct
-        || select.having.is_some()
-        || !select.joins.is_empty()
-        || !select.group_by.is_empty()
-        || subquery::select_has_subqueries(select)
-        || !outputs_plain_columns(select)
-    {
-        return None;
-    }
-    let from = select.from.as_ref()?;
-    let filter = select.filter.as_ref()?;
-    let (key_col, lower, upper) = match filter {
-        SqlExpr::And(lhs, rhs) => {
-            let (c1, lo1, inc1, arg1) = extract_range_cmp(lhs, from)?;
-            let (c2, lo2, inc2, arg2) = extract_range_cmp(rhs, from)?;
-            if c1 != c2 || lo1 == lo2 {
-                return None;
-            }
-            let make_bound = |inc: bool, arg: SqlArg| {
-                if inc {
-                    ArgBound::Included(arg)
-                } else {
-                    ArgBound::Excluded(arg)
-                }
-            };
-            if lo1 {
-                (c1, make_bound(inc1, arg1), make_bound(inc2, arg2))
-            } else {
-                (c1, make_bound(inc2, arg2), make_bound(inc1, arg1))
-            }
-        }
-        other => {
-            let (col, is_lower, inc, arg) = extract_range_cmp(other, from)?;
-            let b = if inc {
-                ArgBound::Included(arg)
-            } else {
-                ArgBound::Excluded(arg)
-            };
-            if is_lower {
-                (col, b, ArgBound::Unbounded)
-            } else {
-                (col, ArgBound::Unbounded, b)
-            }
-        }
-    };
-    if !select.order_by.is_empty() {
-        if select.order_by.len() != 1 {
-            return None;
-        }
-        let o = &select.order_by[0];
-        let OrderTarget::Col(ref col) = o.target else {
-            return None;
-        };
-        if o.order.is_desc() || !col_matches_table(col, from) || col.column != key_col {
-            return None;
-        }
-        // PostgreSQL resolves unqualified `ORDER BY <name>` against SELECT output aliases before
-        // base-table columns (`SELECT v AS id FROM t WHERE id >= 1 ORDER BY id`). Decline the
-        // PK-order fast path whenever an output alias matches `col.column` unless it uniquely
-        // names the PK column itself.
-        if col.table.is_none() {
-            let mut alias_matches = 0usize;
-            for item in &select.items {
-                match item {
-                    SelectItem::Column {
-                        col: src,
-                        alias: Some(a),
-                    } if *a == col.column => {
-                        alias_matches += 1;
-                        if !col_matches_table(src, from) || src.column != key_col {
-                            return None;
-                        }
-                    }
-                    SelectItem::Expr { alias: Some(a), .. }
-                    | SelectItem::Agg { alias: Some(a), .. }
-                        if *a == col.column =>
-                    {
-                        return None;
-                    }
-                    _ => {}
-                }
-            }
-            if alias_matches > 1 {
-                return None;
-            }
-        }
-    }
-    let projection = if select.items.len() == 1 && matches!(select.items[0], SelectItem::Wildcard) {
-        None
-    } else {
-        let mut cols = Vec::with_capacity(select.items.len());
-        for item in &select.items {
-            match item {
-                SelectItem::Column { col, alias } => {
-                    if !col_matches_table(col, from) {
-                        return None;
-                    }
-                    let out_name = alias.clone().unwrap_or_else(|| col.column.clone());
-                    cols.push((col.column.clone(), out_name));
-                }
-                _ => return None,
-            }
-        }
-        Some(cols)
-    };
-    Some(PkRangeFastPath {
-        table: from.name.clone(),
-        key_col,
-        lower,
-        upper,
-        projection,
-        limit: select.limit,
-        offset: select.offset.unwrap_or(0),
-    })
-}
-
 pub(super) fn try_stream_pk_range(
     reader: &impl Reader,
-    fp: &PkRangeFastPath,
+    fp: &KeyLookup,
     params: &[Value],
     mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
-    let table_id = reader.table_id(&fp.table)?;
-    let def = reader.table_def(table_id)?;
-    if def.primary_key.len() != 1 {
+    let KeyArgs::Range { lower, upper } = fp.args() else {
         return Ok(None);
-    }
-    let pk_col = &def.columns[def.primary_key[0].index()];
-    if pk_col.name != fp.key_col {
+    };
+    let Some((table_id, def, resolved)) = resolve(reader, fp)? else {
         return Ok(None);
-    }
+    };
+    let pk_col = &def.columns[resolved.key.index()];
     let encode_bound = |b: &ArgBound| -> Result<Option<Option<Bound<Key>>>> {
         // Outer Option: None => fallback to full planner (type mismatch / NaN).
         // Inner Option: None => SQL NULL comparison => 0 rows.
@@ -623,17 +275,14 @@ pub(super) fn try_stream_pk_range(
             Bound::Excluded(key)
         })))
     };
-    let Some(lower_opt) = encode_bound(&fp.lower)? else {
+    let Some(lower_opt) = encode_bound(lower)? else {
         return Ok(None);
     };
-    let Some(upper_opt) = encode_bound(&fp.upper)? else {
+    let Some(upper_opt) = encode_bound(upper)? else {
         return Ok(None);
     };
-    let out_cols = resolve_fast_path_columns(&def, fp.projection.as_deref())?;
-    let meta: Vec<(String, rizzdb_core::DataType)> = out_cols
-        .iter()
-        .map(|(_, name, dt)| (name.clone(), *dt))
-        .collect();
+    let meta = schema_of(&resolved);
+    let out_cols = resolved.projection;
     let (Some(lower), Some(upper)) = (lower_opt, upper_opt) else {
         sink(StreamItem::Columns(&meta))?;
         return Ok(Some(0));
@@ -654,8 +303,8 @@ pub(super) fn try_stream_pk_range(
             range,
             projection: out_cols,
             schema: meta,
-            limit: fp.limit,
-            offset: fp.offset,
+            limit: fp.limit(),
+            offset: fp.offset(),
         },
     )?
     else {
@@ -731,7 +380,7 @@ pub(super) fn try_stream_pk_range(
 
 fn try_exec_pk_range(
     reader: &impl Reader,
-    fp: &PkRangeFastPath,
+    fp: &KeyLookup,
     params: &[Value],
 ) -> Result<Option<ResultSet>> {
     let mut meta_out = Vec::new();
@@ -752,33 +401,4 @@ fn try_exec_pk_range(
         return Ok(None);
     };
     Ok(Some(ResultSet::new(meta_out, batches)))
-}
-
-fn resolve_fast_path_columns(
-    def: &rizzdb_core::TableDef,
-    projection: Option<&[(String, String)]>,
-) -> Result<Vec<(ColumnId, String, rizzdb_core::DataType)>> {
-    match projection {
-        None => Ok(def
-            .live_columns()
-            .map(|(id, c)| (id, c.name.clone(), c.data_type))
-            .collect()),
-        Some(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for (col_name, out_name) in items {
-                let id = live_col_ci(def, col_name).ok_or_else(|| Error::UnknownColumnName {
-                    name: col_name.clone(),
-                })?;
-                let display = if out_name.eq_ignore_ascii_case(&def.columns[id.index()].name)
-                    && out_name == col_name
-                {
-                    def.columns[id.index()].name.clone()
-                } else {
-                    out_name.clone()
-                };
-                out.push((id, display, def.columns[id.index()].data_type));
-            }
-            Ok(out)
-        }
-    }
 }

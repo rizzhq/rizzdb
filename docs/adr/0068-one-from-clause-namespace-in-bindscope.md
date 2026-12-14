@@ -3,7 +3,7 @@ id: ADR-0068
 title: "One FROM-clause namespace in BindScope"
 status: accepted
 created: 2026-12-14
-issues: [ISS-1mda, ISS-vjtv]
+issues: [ISS-1mda, ISS-vjtv, ISS-29pn]
 ---
 
 # ADR-0068 — One FROM-clause namespace in BindScope
@@ -81,3 +81,15 @@ The describer's own scope building and expression walker are gone. Aggregate col
 described with the names execution returns (`count(*)`, `sum(val)`), not `count` / `sum`. The
 SQL logic test runner asserts, for every query in the corpora, that the description equals the
 executed result's names and types.
+
+### 2026-12-14, ISS-29pn
+
+The primary-key shortcuts for prepared statements (point read, `IN` list, key range) keep
+their shape analysis on the parsed statement, which happens once at prepare time without a
+catalog, but no longer resolve names themselves. `rizzdb_sql::key_lookup` holds the shape
+and resolves its column references at execution with the binder's rules: `resolve_named` for
+a column under the table's qualifier, and the binder's `ORDER BY` rule (an unqualified name
+names an output column first, `order_output_hits`). A reference that does not resolve, or a
+column that is not the key, sends the statement down the full path, which reports the error.
+Binding the statement for each execution instead was rejected: it would add the binder's cost
+to every ad hoc point read, which the shortcut exists to avoid.
