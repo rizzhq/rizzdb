@@ -400,6 +400,7 @@ pub struct SqlQueryStats {
 }
 
 thread_local! {
+    static CAPTURE_SQL_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static LAST_SQL_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
@@ -408,8 +409,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+struct CaptureSqlPlanGuard {
+    prev: bool,
+}
+
+impl CaptureSqlPlanGuard {
+    fn enter() -> Self {
+        let prev = CAPTURE_SQL_PLAN.with(|c| c.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for CaptureSqlPlanGuard {
+    fn drop(&mut self) {
+        CAPTURE_SQL_PLAN.with(|c| c.set(self.prev));
+    }
+}
+
 pub(super) fn record_analyze_plan(plan: String) {
-    LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan.clone());
+    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan.clone());
+    }
     ANALYZE_PLANS.with(|p| {
         if let Some(plans) = p.borrow_mut().as_mut() {
             plans.push(plan);
@@ -433,6 +453,7 @@ pub fn execute_sql_query_with_stats(
     reader: &impl Reader,
     sql: &str,
 ) -> Result<(ResultSet, SqlQueryStats)> {
+    let _capture = CaptureSqlPlanGuard::enter();
     LAST_SQL_PLAN.with(|p| p.borrow_mut().clear());
     LAST_SQL_ROWS_FETCHED.with(|f| f.set(0));
     let rs = execute_sql_query(reader, sql)?;
@@ -550,19 +571,25 @@ fn exec_select_plain(reader: &impl Reader, select: &SelectStmt) -> Result<Result
         }
     });
     let plain_res = if let Some(physical) = physical {
-        let scan_line = format!("{physical}")
-            .lines()
-            .last()
-            .unwrap_or("physical")
-            .trim()
-            .to_owned();
-        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
+        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+            let scan_line = format!("{physical}")
+                .lines()
+                .last()
+                .unwrap_or("physical")
+                .trim()
+                .to_owned();
+            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
+        }
         let ctx = crate::ExecCtx::current();
         let res = crate::run_with_ctx(reader, &physical, &ctx);
-        LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
+        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+            LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
+        }
         res
     } else {
-        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
+        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
+        }
         execute_logical(reader, &opt)
     };
     let rs = match plain_res {
@@ -746,13 +773,15 @@ impl PlainPlan {
             }
         });
         if let Some(physical) = self.physical {
-            let scan_line = format!("{physical}")
-                .lines()
-                .last()
-                .unwrap_or("physical")
-                .trim()
-                .to_owned();
-            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
+            if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+                let scan_line = format!("{physical}")
+                    .lines()
+                    .last()
+                    .unwrap_or("physical")
+                    .trim()
+                    .to_owned();
+                LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
+            }
             if !physical.query.is_aggregate()
                 && physical.query.order_by.is_empty()
                 && !self.distinct
@@ -795,7 +824,9 @@ impl PlainPlan {
             }
             let ctx = crate::ExecCtx::current();
             let mut rs = crate::run_with_ctx(reader, &physical, &ctx)?;
-            LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
+            if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+                LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
+            }
             if self.distinct || self.offset > 0 {
                 rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
             }
@@ -806,7 +837,9 @@ impl PlainPlan {
             }
             return Ok(());
         }
-        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
+        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
+        }
         let mut rs = execute_logical(reader, &self.opt)?;
         if self.distinct || self.offset > 0 {
             rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;

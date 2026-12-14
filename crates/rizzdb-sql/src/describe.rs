@@ -784,6 +784,82 @@ pub fn describe_stmt_with_hints(
     }
 }
 
+fn expr_has_matching_col(expr: &SqlExpr, pred: &dyn Fn(&ColRef) -> bool) -> bool {
+    match expr {
+        SqlExpr::Column(c) => pred(c),
+        SqlExpr::Agg { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|a| expr_has_matching_col(a, pred)),
+        SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => false,
+        SqlExpr::Cmp(_, a, b)
+        | SqlExpr::And(a, b)
+        | SqlExpr::Or(a, b)
+        | SqlExpr::BinOp(_, a, b) => {
+            expr_has_matching_col(a, pred) || expr_has_matching_col(b, pred)
+        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. }
+        | SqlExpr::InSet { expr: a, .. } => expr_has_matching_col(a, pred),
+        SqlExpr::Like { expr, pattern, .. } => {
+            expr_has_matching_col(expr, pred) || expr_has_matching_col(pattern, pred)
+        }
+        SqlExpr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_has_matching_col(e, pred))
+                || branches
+                    .iter()
+                    .any(|(w, t)| expr_has_matching_col(w, pred) || expr_has_matching_col(t, pred))
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_has_matching_col(e, pred))
+        }
+        SqlExpr::Func { args, .. } => args.iter().any(|a| expr_has_matching_col(a, pred)),
+    }
+}
+
+fn select_has_matching_col(select: &SelectStmt, pred: &dyn Fn(&ColRef) -> bool) -> bool {
+    select.items.iter().any(|it| match it {
+        SelectItem::Column { col, .. } => pred(col),
+        SelectItem::Agg { col: Some(c), .. } => pred(c),
+        SelectItem::Expr { expr, .. } => expr_has_matching_col(expr, pred),
+        SelectItem::Wildcard
+        | SelectItem::QualifiedWildcard(_)
+        | SelectItem::Agg { col: None, .. } => false,
+    }) || select
+        .filter
+        .as_ref()
+        .is_some_and(|f| expr_has_matching_col(f, pred))
+        || select
+            .group_by
+            .iter()
+            .any(|g| expr_has_matching_col(g, pred))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|h| expr_has_matching_col(h, pred))
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Col(c) => pred(c),
+            OrderTarget::Expr(e) => expr_has_matching_col(e, pred),
+            OrderTarget::Agg { .. } | OrderTarget::Ordinal(_) => false,
+        })
+        || select.joins.iter().any(|j| {
+            j.on.as_ref()
+                .is_some_and(|e| expr_has_matching_col(e, pred))
+        })
+}
+
 /// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` when
 /// `json_col` does not match any table or alias in scope and uniquely names a live `DataType::Json`
 /// column (ADR-0049). Returns `None` if no rewrite is needed.
@@ -792,6 +868,9 @@ pub fn rewrite_json_dot_paths(
     select: &SelectStmt,
 ) -> Option<SelectStmt> {
     let from = select.from.as_ref()?;
+    if !select_has_matching_col(select, &|c| c.table.is_some()) {
+        return None;
+    }
     let mut qualifiers: Vec<String> = Vec::new();
     let mut json_cols: Vec<String> = Vec::new();
     let mut inspect_tref = |tr: &TableRef| {
@@ -828,6 +907,10 @@ pub fn rewrite_json_dot_paths(
         }
         json_cols.iter().filter(|jc| *jc == prefix).count() == 1
     };
+
+    if !select_has_matching_col(select, &is_json_dot) {
+        return None;
+    }
 
     let mut changed = false;
     let rewrite_col = |c: &ColRef, changed: &mut bool| -> SqlExpr {
