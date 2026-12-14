@@ -1203,10 +1203,30 @@ impl ValueChunk {
                             let mut c = Column::with_capacity(sc.data_type, tile_len);
                             sc.chunk.decode_range(tile_start..tile_end, &mut c, None)?;
                             let col_bytes: usize = match c.data() {
-                                ColumnVec::Text(v) => v.iter().map(|s| s.len()).sum(),
-                                ColumnVec::Json(v) => v.iter().map(|j| j.as_str().len()).sum(),
-                                ColumnVec::Bytes(v) => v.iter().map(|b| b.len()).sum(),
-                                _ => tile_len.saturating_mul(8),
+                                ColumnVec::Text(v) => v
+                                    .iter()
+                                    .zip(c.validity().iter())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(s, _)| s.len())
+                                    .sum(),
+                                ColumnVec::Json(v) => v
+                                    .iter()
+                                    .zip(c.validity().iter())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(j, _)| j.as_str().len())
+                                    .sum(),
+                                ColumnVec::Bytes(v) => v
+                                    .iter()
+                                    .zip(c.validity().iter())
+                                    .filter(|&(_, valid)| *valid)
+                                    .map(|(b, _)| b.len())
+                                    .sum(),
+                                _ => c
+                                    .validity()
+                                    .iter()
+                                    .filter(|&&valid| valid)
+                                    .count()
+                                    .saturating_mul(8),
                             };
                             subcol_sink.charge(col_bytes)?;
                             decoded_subs.push(c);

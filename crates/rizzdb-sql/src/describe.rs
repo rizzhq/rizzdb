@@ -416,6 +416,7 @@ fn describe_select_opt(
         scope.extend(cols);
     }
     for j in &select.joins {
+        let prev_len = scope.len();
         let right = describe_table_ref(reader, &j.table, &ctes, params)?;
         if j.natural {
             for rc in right {
@@ -430,6 +431,9 @@ fn describe_select_opt(
         }
         if let Some(on) = &j.on {
             infer_expr_params(on, &scope, params);
+        }
+        if matches!(j.kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
+            scope.truncate(prev_len);
         }
     }
     if let Some(f) = &select.filter {
@@ -535,6 +539,20 @@ fn describe_select_opt(
         }
     }
     Ok(out)
+}
+
+/// Returns a per-output-column boolean mask identifying expanded output positions of `select`
+/// whose inferred type is untyped `NULL` (so `UNION` can adopt a peer branch's concrete type
+/// even when earlier items are wildcards `*` / `t.*`).
+pub fn describe_select_untyped_nulls(
+    reader: &impl CatalogLookup,
+    select: &SelectStmt,
+) -> Vec<bool> {
+    let mut params = Vec::new();
+    match describe_select_opt(reader, select, &[], &mut params) {
+        Ok(cols) => cols.into_iter().map(|(_, ty)| ty.is_none()).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn agg_fn_name(func: AggFunc) -> &'static str {

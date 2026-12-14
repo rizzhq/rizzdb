@@ -979,6 +979,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if let Some(top) = self.scope_stack.last_mut() {
                     *top = BindScope::new(scope_id);
                 }
+                let prev_len = scope.entries.len();
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
                 if join.natural {
                     let left_names: std::collections::HashSet<String> = scope
@@ -1013,6 +1014,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                     None => None,
                 };
+                // Semi/Anti joins filter left rows without emitting right-hand columns.
+                if matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
+                    scope.entries.truncate(prev_len);
+                }
                 bound_joins.push(BoundJoin {
                     kind: join.kind,
                     natural: join.natural,
@@ -1245,12 +1250,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     let first_dt = projections
                         .get(col_idx)
                         .and_then(|p| p.expr.expr_type().as_data_type());
-                    let branch_dts = std::iter::once(first_dt).chain(unions.iter().map(|ub| {
-                        ub.select
-                            .projections
-                            .get(col_idx)
-                            .and_then(|p| p.expr.expr_type().as_data_type())
-                    }));
+                    let branch_dts = std::iter::once(first_dt).chain(
+                        unions
+                            .iter()
+                            .map(|ub| bound_select_col_type(&ub.select, col_idx)),
+                    );
                     if let Some(common) = rizzdb_core::select_common_type_opt(branch_dts) {
                         *col_dt = common;
                     }
@@ -1826,6 +1830,24 @@ fn propagate_binary_param_types(
             *ty = ExprType::Known(other_dt);
         }
     }
+}
+
+/// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
+/// nested `UNION`/`VALUES` branches, returning `None` only when every branch yields untyped `NULL`.
+pub(crate) fn bound_select_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
+    let first = bs
+        .projections
+        .get(col_idx)
+        .and_then(|p| p.expr.expr_type().as_data_type());
+    if bs.unions.is_empty() {
+        return first;
+    }
+    let dts = std::iter::once(first).chain(
+        bs.unions
+            .iter()
+            .map(|ub| bound_select_col_type(&ub.select, col_idx)),
+    );
+    rizzdb_core::select_common_type_opt(dts)
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

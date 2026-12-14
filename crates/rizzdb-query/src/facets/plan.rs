@@ -600,6 +600,15 @@ pub(super) fn banded_ranges(
                             crate::plan::tighter(lower.clone(), lo, true).as_ref(),
                             crate::plan::tighter(upper.clone(), hi, false).as_ref(),
                         )?;
+                        crate::budget::check_cancel()?;
+                        let mut range_guard = crate::budget::BudgetGuard::new();
+                        if crate::budget::metered() {
+                            let est = reader.index_range_count(ordered.id, &range)?;
+                            let est_bytes = usize::try_from(est)
+                                .unwrap_or(usize::MAX)
+                                .saturating_mul(std::mem::size_of::<RowId>());
+                            range_guard.reserve(est_bytes)?;
+                        }
                         let batch = reader.index_range_keep_columns(
                             def.id,
                             ordered.id,
@@ -607,8 +616,12 @@ pub(super) fn banded_ranges(
                             &rizzdb_txn::IndexKeep::All,
                             &[],
                         )?;
-                        crate::budget::charge_batch(&batch);
-                        crate::budget::check()?;
+                        if crate::budget::metered() {
+                            let actual = crate::budget::batch_bytes(&batch);
+                            if actual > range_guard.reserved() {
+                                range_guard.reserve(actual - range_guard.reserved())?;
+                            }
+                        }
                         inside = inside.or(&Candidates::from_sorted(
                             batch.row_ids.iter().map(|id| id.sequence),
                         ));
@@ -616,19 +629,40 @@ pub(super) fn banded_ranges(
                     edge_rows.and_not(&inside)
                 }
                 None => {
-                    let ids: Vec<RowId> = edge_rows.iter().map(RowId::new).collect();
-                    let batch = reader.fetch_rows_columns(def.id, &ids, &[c])?;
-                    crate::budget::charge_batch(&batch);
-                    crate::budget::check()?;
                     let range = rizzdb_core::ValueRange {
                         column: c,
                         lower: lower.clone(),
                         upper: upper.clone(),
                     };
-                    let column = &batch.columns[0];
-                    let seqs = (0..batch.row_ids.len())
-                        .filter(|r| !range.matches(&column.get(*r)))
-                        .map(|r| batch.row_ids[r].sequence);
+                    let metered = crate::budget::metered();
+                    let mut seqs_guard = crate::budget::BudgetGuard::new();
+                    let mut seqs: Vec<u64> = Vec::new();
+                    let mut chunk = Vec::with_capacity(4_096);
+                    let mut iter = edge_rows.iter().map(RowId::new);
+                    loop {
+                        chunk.clear();
+                        chunk.extend(iter.by_ref().take(4_096));
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        crate::budget::check_cancel()?;
+                        let batch = reader.fetch_rows_columns(def.id, &chunk, &[c])?;
+                        let mut chunk_guard = crate::budget::BudgetGuard::new();
+                        if metered {
+                            chunk_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                        }
+                        let column = &batch.columns[0];
+                        let before = seqs.len();
+                        for r in 0..batch.row_ids.len() {
+                            if !range.matches(&column.get(r)) {
+                                seqs.push(batch.row_ids[r].sequence);
+                            }
+                        }
+                        if metered {
+                            let added = seqs.len() - before;
+                            seqs_guard.reserve(added.saturating_mul(std::mem::size_of::<u64>()))?;
+                        }
+                    }
                     Candidates::from_sorted(seqs)
                 }
             };
@@ -680,6 +714,15 @@ pub(super) fn ordered_ranges(
     };
     let ranged = ranged_columns(def, rest);
     let read = |index: &IndexDef, range: &rizzdb_core::KeyRange| -> Result<Candidates> {
+        crate::budget::check_cancel()?;
+        let mut range_guard = crate::budget::BudgetGuard::new();
+        if crate::budget::metered() {
+            let est = reader.index_range_count(index.id, range)?;
+            let est_bytes = usize::try_from(est)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(std::mem::size_of::<RowId>());
+            range_guard.reserve(est_bytes)?;
+        }
         let batch = reader.index_range_keep_columns(
             def.id,
             index.id,
@@ -687,8 +730,12 @@ pub(super) fn ordered_ranges(
             &rizzdb_txn::IndexKeep::All,
             &[],
         )?;
-        crate::budget::charge_batch(&batch);
-        crate::budget::check()?;
+        if crate::budget::metered() {
+            let actual = crate::budget::batch_bytes(&batch);
+            if actual > range_guard.reserved() {
+                range_guard.reserve(actual - range_guard.reserved())?;
+            }
+        }
         Ok(profile::timed(Phase::SetBuild, || {
             Candidates::from_sorted(batch.row_ids.iter().map(|id| id.sequence))
         }))

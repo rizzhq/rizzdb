@@ -478,6 +478,20 @@ pub trait Reader {
         let _ = r;
         Ok(None)
     }
+    /// Candidate [`RowId`]s for the `Fetch` facet path without materializing row payloads,
+    /// allowing bounded chunked fetching. Default: `None` (caller falls back to `facet_candidates`).
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::facet_candidate_ids`.
+    fn facet_candidate_ids(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        wait: bool,
+    ) -> Result<Option<Vec<RowId>>> {
+        let _ = (r, wait);
+        Ok(None)
+    }
     /// The first `limit` entries of ordered index `i` whose row is in `allowed`, with
     /// their ties (`Txn::index_entries_within`). Default: `None` (no such walk).
     ///
@@ -1230,6 +1244,17 @@ impl Reader for Txn<'_> {
             profile::count(Counter::FacetCandidates, rows.len());
         }
         Ok(rows)
+    }
+    fn facet_candidate_ids(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        wait: bool,
+    ) -> Result<Option<Vec<RowId>>> {
+        let ids = profile::timed(Phase::FacetCandidates, || {
+            Txn::facet_candidate_ids(self, r, wait)
+        })?;
+        profile::count(Counter::FacetCandidates, ids.len() as u64);
+        Ok(Some(ids))
     }
     fn index_entries_within(
         &self,

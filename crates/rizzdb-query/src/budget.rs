@@ -90,6 +90,45 @@ impl Meter {
         }
     }
 
+    /// Attempts to charge `bytes` atomically without latching `self.exceeded` on failure.
+    /// Returns `Some(pool_bytes)` on success, or `None` if headroom is insufficient (leaving
+    /// `self.free`, `self.charged`, and `self.exceeded` unchanged).
+    fn try_charge(&mut self, bytes: usize) -> Option<usize> {
+        if bytes == 0 || self.released {
+            return Some(0);
+        }
+        if self.exceeded.is_some() {
+            return None;
+        }
+        let from_free = bytes.min(self.free);
+        let pool_need = bytes - from_free;
+        if pool_need == 0 {
+            self.free -= from_free;
+            return Some(0);
+        }
+        let mut cur = self.pool.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(pool_need);
+            if next > self.pool.limit {
+                return None;
+            }
+            match self.pool.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.free -= from_free;
+                    self.charged += pool_need;
+                    self.peak_charged = self.peak_charged.max(self.charged);
+                    return Some(pool_need);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn release(&mut self, bytes: usize) {
         if bytes == 0 {
             return;
@@ -893,7 +932,6 @@ impl BudgetGuard {
     }
 
     /// Total bytes currently held by this guard.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn reserved(&self) -> usize {
         self.reserved
@@ -913,6 +951,26 @@ impl BudgetGuard {
             self.charged = self.charged.saturating_add(from_pool);
         }
         Ok(())
+    }
+
+    /// Attempts to reserve `bytes` atomically without latching `Meter::exceeded` on insufficient
+    /// headroom. Returns `Ok(true)` if reserved, `Ok(false)` if insufficient headroom (allowing
+    /// clean fallback), or `Err(QueryCancelled)` if cancelled.
+    pub(crate) fn try_reserve(&mut self, bytes: usize) -> Result<bool> {
+        self.cancel_token.check()?;
+        if bytes > 0 {
+            let mut from_pool = 0usize;
+            if let Some(m) = &self.meter {
+                let mut m = m.borrow_mut();
+                let Some(pool_bytes) = m.try_charge(bytes) else {
+                    return Ok(false);
+                };
+                from_pool = pool_bytes;
+            }
+            self.reserved = self.reserved.saturating_add(bytes);
+            self.charged = self.charged.saturating_add(from_pool);
+        }
+        Ok(true)
     }
 
     /// Releases up to `bytes` of this guard's tracked reservation immediately.

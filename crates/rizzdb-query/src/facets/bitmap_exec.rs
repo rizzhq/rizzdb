@@ -515,6 +515,40 @@ pub(super) fn facets_on_path(
                         Err(e) => return Err(e),
                     }
                 }
+                let ids_opt = match reader.facet_candidate_ids(&fetch_req, plan.forced) {
+                    Ok(opt) => opt,
+                    Err(e) if !plan.forced && not_covered(&e) => {
+                        return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(ids) = ids_opt {
+                    let _t = profile::timer(Phase::FacetCount);
+                    let metered = crate::budget::metered();
+                    let mut ids_guard = crate::budget::BudgetGuard::new();
+                    if metered {
+                        ids_guard
+                            .reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                    }
+                    let mut counter = Counter::new(&plan);
+                    for chunk in ids.chunks(4_096) {
+                        crate::budget::check_cancel()?;
+                        let batch = match reader.fetch_rows_columns(plan.table, chunk, &plan.needed)
+                        {
+                            Ok(b) => b,
+                            Err(e) if !plan.forced && not_covered(&e) => {
+                                return Ok((scan_counts(reader, &plan)?, FacetPath::Scan));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let mut batch_guard = crate::budget::BudgetGuard::new();
+                        if metered {
+                            batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
+                        }
+                        counter.fold(&batch)?;
+                    }
+                    return Ok((counter.finish(), FacetPath::Fetch));
+                }
                 if plan.forced {
                     reader.facet_candidates(&fetch_req, &plan.needed)
                 } else {

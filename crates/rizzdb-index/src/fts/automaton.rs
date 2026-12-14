@@ -316,11 +316,12 @@ pub(super) fn collect_btree_typo_terms<'a, V, F>(
     postings: &'a BTreeMap<TermKey, V>,
     tok: &str,
     mut on_match: F,
-) where
+) -> rizzdb_core::Result<()>
+where
     F: FnMut(&'a str) -> bool,
 {
     if postings.is_empty() {
-        return;
+        return Ok(());
     }
     // Small delta: fast range-bounded scan or exact probes.
     let tb = tok.as_bytes();
@@ -339,16 +340,20 @@ pub(super) fn collect_btree_typo_terms<'a, V, F>(
         found.dedup();
         for term in found {
             if !on_match(term) {
-                return;
+                return Ok(());
             }
         }
-        return;
+        return Ok(());
     }
 
     // For tiny deltas (<= 256 terms) or very long tokens (> 30 chars), scan in lexicographic order.
-    for term in postings.keys() {
+    for (idx, term) in postings.keys().enumerate() {
+        if (idx & 0xff) == 0 {
+            rizzdb_core::check_query_cancel()?;
+        }
         if within_edit_distance_one(tok, term.as_ref()) && !on_match(term.as_ref()) {
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }
