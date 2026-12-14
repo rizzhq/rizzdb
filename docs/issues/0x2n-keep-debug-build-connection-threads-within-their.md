@@ -14,7 +14,8 @@ created: 2026-12-14
 Found by the MS-0032 closeout audit ([review](../reviews/2026-12-14-claude.md)) (resource domain). In a debug build a connection thread (2 MiB stack)
 overflows below the parser's own limits: about 60 nested derived tables, 180 `||` operands, or 200
 arithmetic or cast operands abort the server. A release server handles every shape up to the
-limits (verified at 256 operators and 63 nested derived tables), so this affects debug builds and
+limits (verified at 256 operators, and at 60 nested derived tables, past which the nesting limit
+rejects the statement), so this affects debug builds and
 debug-built tests only.
 
 Done when debug builds survive every shape the limits admit (bigger connection stacks, or fewer

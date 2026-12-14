@@ -1,0 +1,7 @@
+simple select sum(x) from sw where id = 1 [('sum(x)', 20)] [(9223372036854775807,)]
+extended select sum(x) from sw where id = 1 [('sum(x)', 20)] [(9223372036854775807,)]
+extended-binary select sum(x) from sw where id = 1 [('sum(x)', 20)] [(9223372036854775807,)]
+simple select sum(x) from sw [('sum(x)', 1700)] [(Decimal('9223372036854775808'),)]
+extended select sum(x) from sw [('sum(x)', 20)] [(9223372036854775808,)]
+extended-binary select sum(x) from sw [('sum(x)', 20)] [(1407392063422464,)]
+describe_prepared oid: 20

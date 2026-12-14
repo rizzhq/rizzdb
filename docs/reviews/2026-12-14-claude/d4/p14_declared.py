@@ -1,0 +1,23 @@
+import struct
+from pgw import *
+c = Conn()
+def run(label, data):
+    c.send(data); print(label, [m for m in pretty(c.until_ready()) if m[0] in ("ParamDesc","RowDesc","DataRow","Error","Complete")])
+run("setup", Q("DROP TABLE IF EXISTS dc; CREATE TABLE dc (id INT PRIMARY KEY, a INT, b TEXT, s SMALLINT, n NUMERIC(5,2), d DATE)"))
+run("float into int", P("", "INSERT INTO dc VALUES (1, $1, 'x')", [701]) + B("", "", ["1.7"]) + E("") + S)
+run("text into int", P("", "INSERT INTO dc VALUES (2, $1, 'x')", [25]) + B("", "", ["abc"]) + E("") + S)
+run("int8 into smallint overflow", P("", "INSERT INTO dc (id, s) VALUES (3, $1)") + B("", "", ["99999"]) + E("") + S)
+run("int8 binary into smallint", P("", "INSERT INTO dc (id, s) VALUES (4, $1)") + B("", "", [struct.pack("!q", 2**40)], pfmts=[1]) + E("") + S)
+run("numeric overflow", P("", "INSERT INTO dc (id, n) VALUES (5, $1)") + B("", "", ["123456.789"]) + E("") + S)
+run("int4 bin as int8 inferred", P("", "INSERT INTO dc (id, a) VALUES (6, $1)") + B("", "", [struct.pack("!i", -5)], pfmts=[1]) + E("") + S)
+run("bin 3 bytes", P("", "INSERT INTO dc (id, a) VALUES (7, $1)") + B("", "", [b"\x01\x02\x03"], pfmts=[1]) + E("") + S)
+run("date bin extreme", P("", "INSERT INTO dc (id, d) VALUES (8, $1)") + B("", "", [struct.pack("!i", 2**31-1)], pfmts=[1]) + E("") + S)
+run("ts bin extreme", P("", "SELECT $1::timestamp", [1114]) + B("", "", [struct.pack("!q", 2**63-1)], pfmts=[1]) + E("") + S)
+run("ts bin min", P("", "SELECT $1::timestamp", [1114]) + B("", "", [struct.pack("!q", -2**63)], pfmts=[1]) + E("") + S)
+run("numeric bin weird", P("", "SELECT $1", [1700]) + B("", "", [struct.pack("!hhHH", 1, -32768, 0, 0) + struct.pack("!h", 1)], pfmts=[1]) + E("") + S)
+run("numeric bin weird2", P("", "SELECT $1", [1700]) + B("", "", [struct.pack("!hhHH", 2, 32767, 0, 38) + struct.pack("!hh", 0, 1)], pfmts=[1]) + E("") + S)
+run("float nan", P("", "SELECT $1", [701]) + B("", "", [struct.pack("!d", float("nan"))], pfmts=[1]) + E("") + S)
+run("bad fmt code", P("", "SELECT $1") + B("", "", ["1"], pfmts=[7]) + E("") + S)
+run("bad result fmt", P("", "SELECT 1") + B("", "", [], rfmts=[7]) + D(b"P", "") + E("") + S)
+run("rfmt count mismatch", P("", "SELECT 1, 2, 3") + B("", "", [], rfmts=[1, 1]) + D(b"P", "") + E("") + S)
+run("select", Q("SELECT * FROM dc ORDER BY id"))

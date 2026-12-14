@@ -1,0 +1,17 @@
+Q: create table j1 (id int primary key, g int)
+   OK CREATE TABLE
+Q: create table j2 (id int primary key, h int)
+   OK CREATE TABLE
+Q: insert into j1 values (1,1),(2,1),(3,2)
+   OK INSERT 0 3
+Q: insert into j2 values (1,5),(2,6)
+   OK INSERT 0 2
+Q: select count(*) from j1 join j2 on j1.id = j2.id
+   ERR SyntaxError: invalid query: unsupported join: a joined input is not a table, or an expression reads something other than the joined row
+Q: select j1.g, sum(j2.h) from j1 join j2 on j1.id = j2.id group by j1.g order by 1
+   ERR SyntaxError: invalid query: unsupported join: a joined input is not a table, or an expression reads something other than the joined row
+Q: select count(*) from j1 cross join j2
+   ERR SyntaxError: invalid query: unsupported join: a joined input is not a table, or an expression reads something other than the joined row
+Q: select count(*) from (select j1.g from j1 join j2 on j1.id = j2.id) d
+   cols=[('count(*)', 20)]
+   rows=[(2,)]

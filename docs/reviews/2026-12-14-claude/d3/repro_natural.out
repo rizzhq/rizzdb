@@ -1,0 +1,17 @@
+Q: create table a1 (id int primary key, k int, va text)
+   OK CREATE TABLE
+Q: create table c3 (q int primary key, k int)
+   OK CREATE TABLE
+Q: insert into a1 values (1,1,'a1'),(2,2,'a2'),(3,null,'a3')
+   OK INSERT 0 3
+Q: insert into c3 values (7,1),(8,2)
+   OK INSERT 0 2
+Q: select * from a1 natural join c3 order by id
+   cols=[('id', 20), ('k', 20), ('va', 25), ('q', 20)]
+   rows=[(1, 1, 'a1', 7), (2, 2, 'a2', 8)]
+Q: select * from a1 natural join (select 1 as k, 2 as k) d
+   cols=[('id', 20), ('k', 20), ('va', 25)]
+   rows=[]
+Q: select * from a1, a1
+   cols=[('id', 20), ('k', 20), ('va', 25), ('id', 20), ('k', 20), ('va', 25)]
+   rows=[(1, 1, 'a1', 1, 1, 'a1'), (1, 1, 'a1', 2, 2, 'a2'), (1, 1, 'a1', 3, None, 'a3'), (2, 2, 'a2', 1, 1, 'a1'), (2, 2, 'a2', 2, 2, 'a2'), (2, 2, 'a2', 3, None, 'a3'), (3, None, 'a3', 1, 1, 'a1'), (3, None, 'a3', 2, 2, 'a2'), (3, None, 'a3', 3, None, 'a3')]
