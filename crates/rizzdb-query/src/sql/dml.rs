@@ -1,6 +1,6 @@
 //! SQL DML execution (`INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `RETURNING`, constraints; `ADR-0061`, `ADR-0062`).
 
-use super::row_expr::{RowExpr, RowScope, eval_constant_expr};
+use super::row_expr::{LazyRowBinder, RowClause, RowEval, RowExpr, RowScope};
 use super::*;
 
 fn parse_finite_float_text(text: &str) -> Result<Value> {
@@ -35,6 +35,27 @@ pub(super) fn resolve_arg(arg: &SqlArg, params: &[Value]) -> Result<Value> {
     }
 }
 
+const DEFAULT_CLAUSE: RowClause<'static> = RowClause {
+    place: "in DEFAULT expression",
+    params: false,
+};
+const VALUES_CLAUSE: RowClause<'static> = RowClause {
+    place: "in VALUES expression",
+    params: true,
+};
+const CHECK_CLAUSE: RowClause<'static> = RowClause {
+    place: "in CHECK constraint",
+    params: false,
+};
+
+/// A clause without parameters (they are substituted before binding).
+const fn row_clause(place: &str) -> RowClause<'_> {
+    RowClause {
+        place,
+        params: false,
+    }
+}
+
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
 /// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (ADR-0056).
 pub struct CompiledTableConstraints {
@@ -48,13 +69,18 @@ impl CompiledTableConstraints {
         let mut defaults = HashMap::with_capacity(def.constraints.default_exprs.len());
         for (&cid, expr_sql) in &def.constraints.default_exprs {
             if !def.is_dropped(cid) {
-                let bound = RowExpr::bind(&parse_sql_expr(expr_sql)?, &RowScope::Constant)?;
+                let bound = RowExpr::bind(
+                    &parse_sql_expr(expr_sql)?,
+                    RowScope::Constant,
+                    DEFAULT_CLAUSE,
+                )?;
                 defaults.insert(cid, (expr_sql.clone(), bound));
             }
         }
         let mut checks = Vec::with_capacity(def.constraints.checks.len());
+        let binder = LazyRowBinder::new(RowScope::Table(def));
         for chk in &def.constraints.checks {
-            let bound = RowExpr::bind(&parse_sql_expr(&chk.expr)?, &RowScope::Table(def))?;
+            let bound = binder.bind(&parse_sql_expr(&chk.expr)?, CHECK_CLAUSE)?;
             checks.push((chk.name.clone(), bound));
         }
         Ok(Self { defaults, checks })
@@ -256,217 +282,6 @@ impl InsertFkValidator {
     }
 }
 
-fn validate_expr_restrictions(
-    expr: &SqlExpr,
-    ctx: &str,
-    allow_cols: Option<(&str, &[ColumnDef])>,
-    allow_params: bool,
-) -> Result<()> {
-    match expr {
-        SqlExpr::Column(c) => match allow_cols {
-            None => {
-                return Err(Error::InvalidQuery {
-                    message: format!("column reference {:?} is not allowed in {ctx}", c.column),
-                });
-            }
-            Some((table_name, cols)) => {
-                if let Some(t) = &c.table
-                    && t != table_name
-                {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "table qualifier {t:?} does not match target table {table_name:?} in {ctx}"
-                        ),
-                    });
-                }
-                if !cols.iter().any(|col| col.name == c.column) {
-                    return Err(Error::UnknownColumnName {
-                        name: c.column.clone(),
-                    });
-                }
-            }
-        },
-        SqlExpr::Param(_) if !allow_params => {
-            return Err(Error::InvalidQuery {
-                message: format!("parameters are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::Agg { .. } => {
-            return Err(Error::InvalidQuery {
-                message: format!("aggregate functions are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {
-            return Err(Error::InvalidQuery {
-                message: format!("subqueries are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            validate_expr_restrictions(a, ctx, allow_cols, allow_params)?;
-            validate_expr_restrictions(b, ctx, allow_cols, allow_params)?;
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            validate_expr_restrictions(a, ctx, allow_cols, allow_params)?;
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            validate_expr_restrictions(expr, ctx, allow_cols, allow_params)?;
-            validate_expr_restrictions(pattern, ctx, allow_cols, allow_params)?;
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                validate_expr_restrictions(op, ctx, allow_cols, allow_params)?;
-            }
-            for (w, t) in branches {
-                validate_expr_restrictions(w, ctx, allow_cols, allow_params)?;
-                validate_expr_restrictions(t, ctx, allow_cols, allow_params)?;
-            }
-            if let Some(el) = else_expr {
-                validate_expr_restrictions(el, ctx, allow_cols, allow_params)?;
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                validate_expr_restrictions(a, ctx, allow_cols, allow_params)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_live_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<()> {
-    match expr {
-        SqlExpr::Column(c) => {
-            if let Some(t) = &c.table
-                && t != &def.name
-            {
-                return Err(Error::InvalidQuery {
-                    message: format!(
-                        "table qualifier {t:?} does not match target table {:?} in {ctx}",
-                        def.name
-                    ),
-                });
-            }
-            if live_col_ci(def, &c.column).is_none() {
-                return Err(Error::UnknownColumnName {
-                    name: c.column.clone(),
-                });
-            }
-        }
-        SqlExpr::Agg { .. } => {
-            return Err(Error::InvalidQuery {
-                message: format!("aggregate functions are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {
-            return Err(Error::InvalidQuery {
-                message: format!("subqueries are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            validate_live_row_expr(a, def, ctx)?;
-            validate_live_row_expr(b, def, ctx)?;
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            validate_live_row_expr(a, def, ctx)?;
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            validate_live_row_expr(expr, def, ctx)?;
-            validate_live_row_expr(pattern, def, ctx)?;
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                validate_live_row_expr(op, def, ctx)?;
-            }
-            for (w, t) in branches {
-                validate_live_row_expr(w, def, ctx)?;
-                validate_live_row_expr(t, def, ctx)?;
-            }
-            if let Some(el) = else_expr {
-                validate_live_row_expr(el, def, ctx)?;
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                validate_live_row_expr(a, def, ctx)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn expr_references_col(expr: &SqlExpr, col_name: &str) -> bool {
-    match expr {
-        SqlExpr::Column(c) => c.column == col_name,
-        SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::Agg { .. }
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            expr_references_col(a, col_name) || expr_references_col(b, col_name)
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_references_col(a, col_name),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_references_col(expr, col_name) || expr_references_col(pattern, col_name)
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(|e| expr_references_col(e, col_name))
-                || branches.iter().any(|(w, t)| {
-                    expr_references_col(w, col_name) || expr_references_col(t, col_name)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(|e| expr_references_col(e, col_name))
-        }
-        SqlExpr::Func { args, .. } => args.iter().any(|a| expr_references_col(a, col_name)),
-    }
-}
-
 pub(super) fn build_table_constraints(
     table_name: &str,
     columns: &[ColumnDef],
@@ -502,11 +317,11 @@ pub(super) fn build_table_constraints(
         })?);
         let col = &columns[pos];
         let parsed = parse_sql_expr(expr_sql)?;
-        validate_expr_restrictions(&parsed, "DEFAULT expression", None, false)?;
+        let bound = RowExpr::bind(&parsed, RowScope::Constant, DEFAULT_CLAUSE)?;
         let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
             v
         } else {
-            let v = check_finite_float(eval_constant_expr(&parsed)?)?;
+            let v = check_finite_float(bound.eval_constant()?)?;
             if let Value::Text(s) = &v
                 && col.data_type != rizzdb_core::DataType::Text
             {
@@ -535,11 +350,13 @@ pub(super) fn build_table_constraints(
     let mut validated_checks = Vec::with_capacity(checks.len());
     for chk in checks {
         let parsed = parse_sql_expr(&chk.expr)?;
-        validate_expr_restrictions(
+        RowExpr::bind(
             &parsed,
-            "CHECK constraint",
-            Some((table_name, columns)),
-            false,
+            RowScope::Columns {
+                table: table_name,
+                columns,
+            },
+            CHECK_CLAUSE,
         )?;
         validated_checks.push(chk.clone());
     }
@@ -555,16 +372,9 @@ pub(super) fn validate_table_checks(def: &TableDef) -> Result<()> {
     if def.constraints.checks.is_empty() {
         return Ok(());
     }
-    let live_cols: Vec<rizzdb_core::ColumnDef> =
-        def.live_columns().map(|(_, c)| c.clone()).collect();
+    let binder = LazyRowBinder::new(RowScope::Table(def));
     for chk in &def.constraints.checks {
-        let parsed = parse_sql_expr(&chk.expr)?;
-        validate_expr_restrictions(
-            &parsed,
-            "CHECK constraint",
-            Some((&def.name, &live_cols)),
-            false,
-        )?;
+        binder.bind(&parse_sql_expr(&chk.expr)?, CHECK_CLAUSE)?;
     }
     Ok(())
 }
@@ -586,7 +396,6 @@ fn resolve_insert_value(
             parse_finite_float_text(s)?.coerce_numeric_literal(target)
         }
         InsertValue::Expr(expr) => {
-            validate_expr_restrictions(expr, "VALUES expression", None, true)?;
             if let SqlExpr::Literal(Value::Text(s)) = expr
                 && target != DataType::Text
             {
@@ -595,7 +404,9 @@ fn resolve_insert_value(
             let bound = subst_expr(expr, params)?;
             let evaluated = match &bound {
                 SqlExpr::Literal(v) => check_finite_float(v.clone())?,
-                _ => check_finite_float(eval_constant_expr(&bound)?)?,
+                _ => check_finite_float(
+                    RowExpr::bind(&bound, RowScope::Constant, VALUES_CLAUSE)?.eval_constant()?,
+                )?,
             };
             evaluated.coerce_numeric_literal(target)
         }
@@ -619,83 +430,6 @@ fn init_insert_row(
     Ok(full)
 }
 
-fn validate_conflict_row_expr(expr: &SqlExpr, def: &TableDef, ctx: &str) -> Result<()> {
-    match expr {
-        SqlExpr::Column(c) => {
-            if let Some(t) = &c.table
-                && t != &def.name
-                && t != "excluded"
-            {
-                return Err(Error::InvalidQuery {
-                    message: format!(
-                        "table qualifier {t:?} does not match target table {:?} or EXCLUDED in {ctx}",
-                        def.name
-                    ),
-                });
-            }
-            if live_col_ci(def, &c.column).is_none() {
-                return Err(Error::UnknownColumnName {
-                    name: c.column.clone(),
-                });
-            }
-        }
-        SqlExpr::Agg { .. } => {
-            return Err(Error::InvalidQuery {
-                message: format!("aggregate functions are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {
-            return Err(Error::InvalidQuery {
-                message: format!("subqueries are not allowed in {ctx}"),
-            });
-        }
-        SqlExpr::Literal(_) | SqlExpr::Param(_) => {}
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            validate_conflict_row_expr(a, def, ctx)?;
-            validate_conflict_row_expr(b, def, ctx)?;
-        }
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => {
-            validate_conflict_row_expr(a, def, ctx)?;
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            validate_conflict_row_expr(expr, def, ctx)?;
-            validate_conflict_row_expr(pattern, def, ctx)?;
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                validate_conflict_row_expr(op, def, ctx)?;
-            }
-            for (w, t) in branches {
-                validate_conflict_row_expr(w, def, ctx)?;
-                validate_conflict_row_expr(t, def, ctx)?;
-            }
-            if let Some(el) = else_expr {
-                validate_conflict_row_expr(el, def, ctx)?;
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                validate_conflict_row_expr(a, def, ctx)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 enum ConflictArbiter {
     PrimaryKey,
     UniqueIndex(rizzdb_core::IndexId),
@@ -717,7 +451,7 @@ struct CompiledOnConflict {
 
 fn bind_conflict_update_expr(
     expr: &SqlUpdateExpr,
-    def: &TableDef,
+    binder: &LazyRowBinder<'_>,
     target_type: DataType,
     params: &[Value],
 ) -> Result<BoundUpdateExpr> {
@@ -738,13 +472,12 @@ fn bind_conflict_update_expr(
                 ));
             }
             let bound = subst_expr(e, params)?;
-            validate_conflict_row_expr(&bound, def, "ON CONFLICT DO UPDATE SET")?;
             if let SqlExpr::Literal(v) = &bound {
                 return Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?));
             }
-            Ok(BoundUpdateExpr::Expr(RowExpr::bind(
+            Ok(BoundUpdateExpr::Expr(binder.bind(
                 &bound,
-                &RowScope::Conflict(def),
+                row_clause("in ON CONFLICT DO UPDATE SET"),
             )?))
         }
     }
@@ -806,6 +539,7 @@ fn compile_on_conflict(
             assignments,
             filter,
         } => {
+            let binder = LazyRowBinder::new(RowScope::Conflict(def));
             let mut bound_assignments = Vec::with_capacity(assignments.len());
             for (col_name, expr) in assignments {
                 let cid = live_col_ci(def, col_name).ok_or_else(|| Error::UnknownColumnName {
@@ -819,14 +553,14 @@ fn compile_on_conflict(
                     });
                 }
                 let ty = def.columns[cid.index()].data_type;
-                bound_assignments.push((cid, bind_conflict_update_expr(expr, def, ty, params)?));
+                bound_assignments
+                    .push((cid, bind_conflict_update_expr(expr, &binder, ty, params)?));
             }
             let bound_filter = filter
                 .as_ref()
                 .map(|f| -> Result<RowExpr> {
                     let b = subst_expr(f, params)?;
-                    validate_conflict_row_expr(&b, def, "ON CONFLICT WHERE")?;
-                    RowExpr::bind(&b, &RowScope::Conflict(def))
+                    binder.bind(&b, row_clause("in ON CONFLICT WHERE"))
                 })
                 .transpose()?;
             BoundConflictAction::DoUpdate {
@@ -891,57 +625,38 @@ fn project_returning_rows(
     rows: &[Row],
     params: &[Value],
 ) -> Result<ResultSet> {
-    let mut param_types: Vec<Option<DataType>> =
-        params.iter().map(expr_eval::value_data_type).collect();
-    let mut meta = describe::describe_returning_items(def, items, &mut param_types)?;
-    rizzdb_sql::Limit::Columns.check(meta.len(), || "RETURNING projection".into())?;
-    let mut bound_items = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            SelectItem::Wildcard => bound_items.push(BoundReturningItem::Wildcard),
-            SelectItem::QualifiedWildcard(qual) => {
-                if qual != &def.name {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "table qualifier {qual:?} does not match target table {:?} in RETURNING",
-                            def.name
-                        ),
-                    });
+    // Parameters are substituted first: a bound row expression evaluates without them.
+    let substituted;
+    let items = if params.is_empty() {
+        items
+    } else {
+        substituted = items
+            .iter()
+            .map(|item| match item {
+                SelectItem::Expr { expr, alias } => Ok(SelectItem::Expr {
+                    expr: subst_expr(expr, params)?,
+                    alias: alias.clone(),
+                }),
+                other => Ok(other.clone()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        &substituted
+    };
+    let bound = rizzdb_sql::row_bind::bind_returning(def, items, &mut [])?;
+    let mut meta = bound.columns;
+    let bound_items: Vec<BoundReturningItem> = bound
+        .items
+        .into_iter()
+        .map(|item| match item {
+            rizzdb_sql::row_bind::ReturningItem::Wildcard => BoundReturningItem::Wildcard,
+            rizzdb_sql::row_bind::ReturningItem::Expr(e) => match (&e.expr, e.inputs.as_slice()) {
+                (rizzdb_sql::TypedExpr::Column(_), &[(false, cid)]) => {
+                    BoundReturningItem::Column(cid)
                 }
-                bound_items.push(BoundReturningItem::Wildcard);
-            }
-            SelectItem::Column { col, .. } => {
-                if let Some(t) = &col.table
-                    && t != &def.name
-                {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "table qualifier {t:?} does not match target table {:?} in RETURNING",
-                            def.name
-                        ),
-                    });
-                }
-                let cid =
-                    live_col_ci(def, &col.column).ok_or_else(|| Error::UnknownColumnName {
-                        name: col.column.clone(),
-                    })?;
-                bound_items.push(BoundReturningItem::Column(cid));
-            }
-            SelectItem::Agg { .. } => {
-                return Err(Error::InvalidQuery {
-                    message: "aggregate functions are not allowed in RETURNING".to_owned(),
-                });
-            }
-            SelectItem::Expr { expr, .. } => {
-                let bound = subst_expr(expr, params)?;
-                validate_live_row_expr(&bound, def, "RETURNING")?;
-                bound_items.push(BoundReturningItem::Expr(RowExpr::bind(
-                    &bound,
-                    &RowScope::Table(def),
-                )?));
-            }
-        }
-    }
+                _ => BoundReturningItem::Expr(e),
+            },
+        })
+        .collect();
     if rows.is_empty() {
         return Ok(ResultSet::new(meta, Vec::new()));
     }
@@ -1200,33 +915,6 @@ pub(super) fn exec_insert(
     }
 }
 
-/// If `filter` is `pk_col = <non-null literal>` for a single-column primary key, returns the
-/// literal value so `UPDATE`/`DELETE` can use O(1) `get_by_pk` instead of a full table scan.
-fn single_pk_eq_literal(def: &TableDef, filter: Option<&SqlExpr>) -> Option<Value> {
-    if def.primary_key.len() != 1 {
-        return None;
-    }
-    let pk_col = &def.columns[def.primary_key[0].index()];
-    let SqlExpr::Cmp(crate::CmpOp::Eq, lhs, rhs) = filter? else {
-        return None;
-    };
-    let (col_ref, lit) = match (lhs.as_ref(), rhs.as_ref()) {
-        (SqlExpr::Column(c), SqlExpr::Literal(v)) | (SqlExpr::Literal(v), SqlExpr::Column(c)) => {
-            (c, v)
-        }
-        _ => return None,
-    };
-    if col_ref.table.is_none()
-        && col_ref.column == pk_col.name
-        && !matches!(lit, Value::Null)
-        && pk_col.data_type.admits(lit)
-    {
-        Some(lit.clone())
-    } else {
-        None
-    }
-}
-
 enum BoundUpdateExpr {
     Default,
     Literal(Value),
@@ -1235,7 +923,7 @@ enum BoundUpdateExpr {
 
 fn bind_update_expr(
     expr: &SqlUpdateExpr,
-    def: &TableDef,
+    binder: &LazyRowBinder<'_>,
     target_type: DataType,
     params: &[Value],
 ) -> Result<BoundUpdateExpr> {
@@ -1256,14 +944,12 @@ fn bind_update_expr(
                 ));
             }
             let bound = subst_expr(e, params)?;
-            validate_live_row_expr(&bound, def, "UPDATE SET expression")?;
             if let SqlExpr::Literal(v) = &bound {
                 return Ok(BoundUpdateExpr::Literal(check_finite_float(v.clone())?));
             }
-            Ok(BoundUpdateExpr::Expr(RowExpr::bind(
-                &bound,
-                &RowScope::Table(def),
-            )?))
+            Ok(BoundUpdateExpr::Expr(
+                binder.bind(&bound, row_clause("in UPDATE SET expression"))?,
+            ))
         }
     }
 }
@@ -1279,23 +965,6 @@ fn eval_bound_update_expr(
         BoundUpdateExpr::Default => compiled.eval_default(def, col_id),
         BoundUpdateExpr::Literal(v) => Ok(v.clone()),
         BoundUpdateExpr::Expr(e) => check_finite_float(e.eval_row(def, row, None)?),
-    }
-}
-
-/// Picks a column already referenced by `expr` (if any) so the DML scan projects no extra column
-/// beyond what the predicate itself needs.
-fn first_filter_column<'a>(expr: &'a SqlExpr, def: &rizzdb_core::TableDef) -> Option<&'a str> {
-    match expr {
-        SqlExpr::Column(c) => live_col_ci(def, &c.column).map(|_| c.column.as_str()),
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            first_filter_column(a, def).or_else(|| first_filter_column(b, def))
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) => first_filter_column(a, def),
-        SqlExpr::Like { expr, .. } => first_filter_column(expr, def),
-        _ => None,
     }
 }
 
@@ -1454,6 +1123,38 @@ fn row_ids_matching_keyless(
     Ok(ids)
 }
 
+/// Outputs the first column the bound filter reads, so the target scan projects no column
+/// beyond what the predicate needs.
+fn project_first_filter_column(bound: &mut rizzdb_sql::BoundSelect, def: &TableDef) {
+    fn first(e: &rizzdb_sql::TypedExpr) -> Option<rizzdb_sql::ColumnBinding> {
+        if let rizzdb_sql::TypedExpr::Column(b) = e
+            && b.depth == 0
+        {
+            return Some(*b);
+        }
+        let mut hit = None;
+        e.for_each_child(|c| {
+            if hit.is_none() {
+                hit = first(c);
+            }
+        });
+        hit
+    }
+    let Some(b) = bound.filter.as_ref().and_then(first) else {
+        return;
+    };
+    let Some((_, col)) = def.live_columns().nth(b.slot.0) else {
+        return;
+    };
+    if let [p] = bound.projections.as_mut_slice() {
+        *p = rizzdb_sql::BoundProjection {
+            name: col.name.clone(),
+            expr: rizzdb_sql::TypedExpr::Column(b),
+            data_type: b.data_type,
+        };
+    }
+}
+
 enum DmlTarget {
     Empty,
     RowIds(Vec<rizzdb_core::RowId>),
@@ -1478,19 +1179,18 @@ fn plan_dml_target(
     filter: Option<&SqlExpr>,
     allow_row_scan: bool,
 ) -> Result<DmlTarget> {
-    if let Some(pk_val) = single_pk_eq_literal(def, filter) {
-        return Ok(match txn.row_id_by_pk(table_id, &[pk_val])? {
-            Some(row_id) => DmlTarget::RowIds(vec![row_id]),
-            None => DmlTarget::Empty,
-        });
+    if let Some((_, pk_val)) = filter.and_then(|f| rizzdb_sql::key_lookup::point_key(def, f)) {
+        return Ok(
+            match txn.row_id_by_pk(table_id, std::slice::from_ref(pk_val))? {
+                Some(row_id) => DmlTarget::RowIds(vec![row_id]),
+                None => DmlTarget::Empty,
+            },
+        );
     }
-    let probe_col = filter
-        .and_then(|f| first_filter_column(f, def))
-        .or_else(|| {
-            def.primary_key
-                .first()
-                .map(|c| def.columns[c.index()].name.as_str())
-        })
+    let probe_col = def
+        .primary_key
+        .first()
+        .map(|c| def.columns[c.index()].name.as_str())
         .or_else(|| def.live_columns().next().map(|(_, c)| c.name.as_str()))
         .ok_or_else(|| Error::InvalidSchema {
             message: format!("table {:?} has no live columns", def.name),
@@ -1527,12 +1227,13 @@ fn plan_dml_target(
     let plain = if subquery::select_has_subqueries(&select) {
         None
     } else {
-        let bound = rizzdb_sql::bind_and_coerce_select(
+        let mut bound = rizzdb_sql::bind_and_coerce_select(
             &ReaderCatalog(txn),
             &select,
             rizzdb_sql::BindMode::Strict,
             &mut [],
         )?;
+        project_first_filter_column(&mut bound, def);
         rizzdb_sql::lower_select(&bound).ok()
     };
     if let Some(logical) = plain {
@@ -1622,6 +1323,7 @@ pub(super) fn exec_update(
     let table_id = txn.table(table)?;
     let def = txn.table_def(table_id)?;
     let compiled = CompiledTableConstraints::compile(&def)?;
+    let binder = LazyRowBinder::new(RowScope::Table(&def));
     let mut updates: Vec<(ColumnId, BoundUpdateExpr)> = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
         let id = live_col_ci(&def, name)
@@ -1632,7 +1334,7 @@ pub(super) fn exec_update(
             });
         }
         let target_ty = def.columns[id.index()].data_type;
-        updates.push((id, bind_update_expr(expr, &def, target_ty, params)?));
+        updates.push((id, bind_update_expr(expr, &binder, target_ty, params)?));
     }
     let updated_cols: Vec<ColumnId> = updates.iter().map(|(id, _)| *id).collect();
     let any_pk = updated_cols.iter().any(|id| def.is_key_column(*id));

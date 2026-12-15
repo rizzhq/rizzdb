@@ -1710,6 +1710,21 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         res
     }
 
+    /// [`Self::bind_expr`] against a scope lent for the call instead of copied.
+    pub fn bind_expr_lent(
+        &mut self,
+        expr: &SqlExpr,
+        scope: &mut BindScope,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        let id = scope.scope_id;
+        self.scope_stack
+            .push(std::mem::replace(scope, BindScope::new(id)));
+        let res = self.bind_expr_inner(expr, params);
+        *scope = self.scope_stack.pop().expect("the lent scope is on top");
+        res
+    }
+
     fn bind_expr_inner(
         &mut self,
         expr: &SqlExpr,

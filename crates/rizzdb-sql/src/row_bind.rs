@@ -1,0 +1,415 @@
+//! Expressions over at most one table row: constants (`DEFAULT`, `VALUES`, `LIMIT`), `CHECK`,
+//! `UPDATE SET`, `RETURNING`, and `ON CONFLICT` over the existing and the `EXCLUDED` row. Each
+//! binds through the SQL binder against a scope of the row's live columns, by the binder's own
+//! name rule, and is coerced by [`TypeCoercer`] (ADR-0062), so it follows the typing and naming
+//! rules of `SELECT`. The clause restrictions (no column outside the row, no aggregate, no
+//! subquery, parameters only where allowed) are checked here, once, for every DML clause.
+
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Result, TableDef};
+
+use crate::coercion::TypeCoercer;
+use crate::grouping::contains_agg;
+use crate::ir::{BindMode, BindScope, EmptyCatalog, ScopeId, SqlBinder, TypedExpr};
+use crate::parser::{SelectItem, SqlExpr};
+
+/// The rows an expression may read.
+#[derive(Clone, Copy)]
+pub enum RowScope<'a> {
+    /// No row: a column reference is an error.
+    Constant,
+    /// One row of the table, optionally qualified by its name.
+    Table(&'a TableDef),
+    /// The live columns of a table being created, in order (the `CHECK` constraints of
+    /// `CREATE TABLE`).
+    Columns {
+        /// The table's name.
+        table: &'a str,
+        /// Its columns.
+        columns: &'a [ColumnDef],
+    },
+    /// The existing row of the table and the proposed row, qualified `EXCLUDED`.
+    Conflict(&'a TableDef),
+}
+
+/// The clause an expression appears in, for the restriction errors.
+#[derive(Clone, Copy)]
+pub struct RowClause<'a> {
+    /// Where the expression is, as the errors name it ("in RETURNING"; "here").
+    pub place: &'a str,
+    /// Whether positional parameters are allowed.
+    pub params: bool,
+}
+
+impl RowClause<'static> {
+    /// A clause whose errors say "here" and that allows parameters.
+    pub const ANY: Self = Self {
+        place: "here",
+        params: true,
+    };
+}
+
+/// A bound, coerced row expression and the row columns it reads, in slot order: slot `i` of
+/// the expression reads `inputs[i]` (`true` for the `EXCLUDED` row).
+#[derive(Clone, Debug)]
+pub struct BoundRowExpr {
+    /// The expression; its depth-0 columns are slots into [`Self::inputs`].
+    pub expr: TypedExpr,
+    /// The columns read, by slot.
+    pub inputs: Vec<(bool, ColumnId)>,
+}
+
+impl BoundRowExpr {
+    /// Binds `expr` against `scope`, enforcing `clause`'s restrictions (see [`RowBinder`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`RowBinder::bind`].
+    pub fn bind(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<Self> {
+        RowBinder::new(scope)?.bind(expr, clause)
+    }
+
+    /// Whether the expression reads column `id` of the target (not the `EXCLUDED`) row.
+    #[must_use]
+    pub fn reads(&self, id: ColumnId) -> bool {
+        self.inputs.contains(&(false, id))
+    }
+}
+
+/// The binder scope of one row, built once and reused for every expression of a statement.
+pub struct RowBinder<'a> {
+    scope: RowScope<'a>,
+    bind_scope: std::cell::RefCell<BindScope>,
+    /// The column id of each target slot (the `EXCLUDED` slots follow, in the same order).
+    ids: Vec<ColumnId>,
+}
+
+impl<'a> RowBinder<'a> {
+    /// The scope of `scope`'s row: its live columns, qualified by the table's name, then (for
+    /// `ON CONFLICT`) the `EXCLUDED` row, reachable only qualified.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` past the column limit.
+    pub fn new(scope: RowScope<'a>) -> Result<Self> {
+        let (bind_scope, ids) = match scope {
+            RowScope::Constant => (BindScope::new(ScopeId(0)), Vec::new()),
+            RowScope::Table(def) => (
+                BindScope::from_table_def(ScopeId(0), def.name.clone(), def),
+                def.live_columns().map(|(id, _)| id).collect(),
+            ),
+            RowScope::Conflict(def) => {
+                let mut s = BindScope::from_table_def(ScopeId(0), def.name.clone(), def);
+                // As a `NATURAL` right side, every `EXCLUDED` column shares its name with a
+                // target column and is reachable only qualified.
+                s.push_join(
+                    Some("excluded".to_owned()),
+                    def.live_columns()
+                        .map(|(_, c)| (c.name.clone(), c.data_type))
+                        .collect(),
+                    true,
+                )?;
+                (s, def.live_columns().map(|(id, _)| id).collect())
+            }
+            RowScope::Columns { table, columns } => {
+                let mut s = BindScope::new(ScopeId(0));
+                s.push_item(
+                    Some(table.to_owned()),
+                    columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.data_type))
+                        .collect(),
+                )?;
+                let ids = (0..columns.len())
+                    .map(|i| {
+                        u16::try_from(i)
+                            .map(ColumnId::new)
+                            .map_err(|_| Error::InvalidSchema {
+                                message: format!("table {table:?} has too many columns"),
+                            })
+                    })
+                    .collect::<Result<_>>()?;
+                (s, ids)
+            }
+        };
+        Ok(Self {
+            scope,
+            bind_scope: std::cell::RefCell::new(bind_scope),
+            ids,
+        })
+    }
+
+    /// Binds `expr`, enforcing `clause`'s restrictions.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` for a column reference outside the scope, a qualifier other than the
+    /// table's (or `EXCLUDED`), an aggregate, a subquery, or a parameter where none is allowed;
+    /// `UnknownColumnName` for a name the row lacks; any binding error.
+    pub fn bind(&self, expr: &SqlExpr, clause: RowClause<'_>) -> Result<BoundRowExpr> {
+        self.bind_inferring(expr, clause, &mut [])
+    }
+
+    /// [`Self::bind`], inferring the types of the positional parameters in `params`.
+    fn bind_inferring(
+        &self,
+        expr: &SqlExpr,
+        clause: RowClause<'_>,
+        params: &mut [Option<DataType>],
+    ) -> Result<BoundRowExpr> {
+        check_restrictions(expr, self.scope, clause)?;
+        if contains_agg(expr) {
+            return Err(not_allowed("aggregate functions are", clause));
+        }
+        let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
+        let mut bound = TypeCoercer::coerce_expr(binder.bind_expr_lent(
+            expr,
+            &mut self.bind_scope.borrow_mut(),
+            params,
+        )?);
+        let mut used = Vec::new();
+        collect_slots(&bound, &mut used);
+        used.sort_unstable();
+        used.dedup();
+        remap_slots(&mut bound, &used);
+        let n = self.ids.len();
+        let inputs = used
+            .into_iter()
+            .map(|s| {
+                if s < n {
+                    (false, self.ids[s])
+                } else {
+                    (true, self.ids[s - n])
+                }
+            })
+            .collect();
+        Ok(BoundRowExpr {
+            expr: bound,
+            inputs,
+        })
+    }
+}
+
+/// One item of a `RETURNING` list.
+#[derive(Clone, Debug)]
+pub enum ReturningItem {
+    /// `*` or `table.*`: every live column.
+    Wildcard,
+    /// An expression over the row (a plain column included).
+    Expr(BoundRowExpr),
+}
+
+/// A bound `RETURNING` list.
+#[derive(Clone, Debug)]
+pub struct BoundReturning {
+    /// The output columns (name, type).
+    pub columns: Vec<(String, DataType)>,
+    /// The items, in order.
+    pub items: Vec<ReturningItem>,
+}
+
+/// Binds the `RETURNING` list `items` of a statement writing `def`, inferring the types of
+/// its positional parameters in `params` (a parameter binds as [`TypedExpr::Param`], to
+/// substitute before evaluation).
+///
+/// # Errors
+///
+/// As [`RowBinder::bind`] in a `RETURNING` clause; `InvalidQuery` for `table.*` naming
+/// another table or past the column limit.
+pub fn bind_returning(
+    def: &TableDef,
+    items: &[SelectItem],
+    params: &mut [Option<DataType>],
+) -> Result<BoundReturning> {
+    let clause = RowClause {
+        place: "in RETURNING",
+        params: true,
+    };
+    let binder = RowBinder::new(RowScope::Table(def))?;
+    let mut cols = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let wildcard = matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+        );
+        // Each wildcard adds the whole table: check the width before expanding it.
+        let add = if wildcard { binder.ids.len() } else { 1 };
+        crate::Limit::Columns.check(cols.len().saturating_add(add), || {
+            "RETURNING projection".into()
+        })?;
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                if let SelectItem::QualifiedWildcard(qual) = item
+                    && qual != &def.name
+                {
+                    return Err(qualifier_mismatch(qual, &def.name, "", clause));
+                }
+                cols.extend(
+                    def.live_columns()
+                        .map(|(_, c)| (c.name.clone(), c.data_type)),
+                );
+                out.push(ReturningItem::Wildcard);
+            }
+            SelectItem::Column { col, alias } => {
+                let e = binder.bind_inferring(&SqlExpr::Column(col.clone()), clause, params)?;
+                let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
+                cols.push((alias.clone().unwrap_or_else(|| col.column.clone()), dt));
+                out.push(ReturningItem::Expr(e));
+            }
+            SelectItem::Agg { .. } => return Err(not_allowed("aggregate functions are", clause)),
+            SelectItem::Expr { expr, alias } => {
+                let e = binder.bind_inferring(expr, clause, params)?;
+                let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
+                cols.push((alias.clone().unwrap_or_else(|| format!("expr_{i}")), dt));
+                out.push(ReturningItem::Expr(e));
+            }
+        }
+    }
+    Ok(BoundReturning {
+        columns: cols,
+        items: out,
+    })
+}
+
+fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
+    Error::InvalidQuery {
+        message: format!("{what} not allowed {}", clause.place),
+    }
+}
+
+/// The clause restrictions: what the binder alone would accept but the clause does not.
+fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
+    match expr {
+        SqlExpr::Column(c) => {
+            let table = match scope {
+                RowScope::Constant => {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "column reference {:?} is not allowed {}",
+                            c.column, clause.place
+                        ),
+                    });
+                }
+                RowScope::Table(def) => {
+                    if let Some(t) = &c.table
+                        && t != &def.name
+                    {
+                        return Err(qualifier_mismatch(t, &def.name, "", clause));
+                    }
+                    return Ok(());
+                }
+                RowScope::Columns { table, .. } => table,
+                RowScope::Conflict(def) => {
+                    if let Some(t) = &c.table
+                        && t != &def.name
+                        && t != "excluded"
+                    {
+                        return Err(qualifier_mismatch(t, &def.name, " or EXCLUDED", clause));
+                    }
+                    return Ok(());
+                }
+            };
+            if let Some(t) = &c.table
+                && t != table
+            {
+                return Err(qualifier_mismatch(t, table, "", clause));
+            }
+            Ok(())
+        }
+        SqlExpr::Param(_) if !clause.params => Err(not_allowed("parameters are", clause)),
+        SqlExpr::Agg { .. } => Err(not_allowed("aggregate functions are", clause)),
+        SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_)
+        | SqlExpr::ArraySubquery(_) => Err(not_allowed("subqueries are", clause)),
+        _ => {
+            let mut res = Ok(());
+            expr.for_each_child(|c| {
+                if res.is_ok() {
+                    res = check_restrictions(c, scope, clause);
+                }
+            });
+            res
+        }
+    }
+}
+
+fn qualifier_mismatch(t: &str, table: &str, or: &str, clause: RowClause<'_>) -> Error {
+    Error::InvalidQuery {
+        message: format!(
+            "table qualifier {t:?} does not match target table {table:?}{or} {}",
+            clause.place
+        ),
+    }
+}
+
+fn collect_slots(e: &TypedExpr, out: &mut Vec<usize>) {
+    match e {
+        TypedExpr::Column(b) if b.depth == 0 => out.push(b.slot.0),
+        _ => e.for_each_child(|c| collect_slots(c, out)),
+    }
+}
+
+fn remap_slots(e: &mut TypedExpr, used: &[usize]) {
+    match e {
+        TypedExpr::Column(b) if b.depth == 0 => {
+            if let Ok(p) = used.binary_search(&b.slot.0) {
+                b.slot = crate::ir::SlotId(p);
+            }
+        }
+        _ => e.for_each_child_mut(|c| remap_slots(c, used)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_sql_expr;
+
+    fn clause() -> RowClause<'static> {
+        RowClause {
+            place: "in TEST",
+            params: false,
+        }
+    }
+
+    #[test]
+    fn restrictions_name_the_clause() {
+        for (sql, msg) in [
+            ("a", "column reference \"a\" is not allowed in TEST"),
+            ("$1", "parameters are not allowed in TEST"),
+            ("count(*)", "aggregate functions are not allowed in TEST"),
+            ("(SELECT 1)", "subqueries are not allowed in TEST"),
+        ] {
+            let e = parse_sql_expr(sql).unwrap();
+            let err = BoundRowExpr::bind(&e, RowScope::Constant, clause()).unwrap_err();
+            assert!(err.to_string().contains(msg), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn columns_scope_binds_by_position_and_checks_the_qualifier() {
+        let col = |name: &str, data_type| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable: true,
+        };
+        let cols = vec![col("a", DataType::Int64), col("b", DataType::Text)];
+        let scope = RowScope::Columns {
+            table: "t",
+            columns: &cols,
+        };
+        let e = parse_sql_expr("t.b = 'x' AND a > 1").unwrap();
+        let b = BoundRowExpr::bind(&e, scope, clause()).unwrap();
+        assert_eq!(
+            b.inputs,
+            vec![(false, ColumnId::new(0)), (false, ColumnId::new(1))]
+        );
+        let e = parse_sql_expr("u.a > 1").unwrap();
+        let err = BoundRowExpr::bind(&e, scope, clause()).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match target table"),
+            "{err}"
+        );
+    }
+}

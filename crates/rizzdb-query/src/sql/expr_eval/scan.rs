@@ -1,6 +1,5 @@
 //! Computed scan, join, JSON pushdown, sort, distinct, and post-op execution (`ADR-0062`).
 
-use super::super::parser::{ColRef, SqlExpr};
 use super::agg::exec_agg_with_exprs;
 use super::*;
 use crate::reader::Reader;
@@ -108,59 +107,6 @@ fn exec_scan_with_exprs(
         return Ok(rs);
     }
     super::super::subquery::bound_exec::exec_bound_with(reader, bound)
-}
-
-pub(crate) fn collect_expr_cols(expr: &SqlExpr, out: &mut Vec<ColRef>) {
-    match expr {
-        SqlExpr::Column(c) => out.push(c.clone()),
-        SqlExpr::Literal(_)
-        | SqlExpr::Param(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => {}
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => {
-            collect_expr_cols(a, out);
-            collect_expr_cols(b, out);
-        }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::InSet { expr: a, .. } => {
-            collect_expr_cols(a, out)
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            collect_expr_cols(expr, out);
-            collect_expr_cols(pattern, out);
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                collect_expr_cols(op, out);
-            }
-            for (w, t) in branches {
-                collect_expr_cols(w, out);
-                collect_expr_cols(t, out);
-            }
-            if let Some(el) = else_expr {
-                collect_expr_cols(el, out);
-            }
-        }
-        SqlExpr::Func { args, .. } => {
-            for a in args {
-                collect_expr_cols(a, out);
-            }
-        }
-        SqlExpr::Cast { expr, .. } => collect_expr_cols(expr, out),
-        SqlExpr::Agg { arg, .. } => {
-            if let Some(a) = arg {
-                collect_expr_cols(a, out);
-            }
-        }
-    }
 }
 
 pub(crate) fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {

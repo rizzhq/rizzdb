@@ -223,6 +223,37 @@ impl KeyLookup {
     }
 }
 
+/// The key and value of a `key = <literal>` filter on `def`'s one-column primary key, by the
+/// same shape and name rules as [`KeyLookup`] (`UPDATE`/`DELETE` of one row by key). `None`
+/// for any other filter, a `NULL` or a value of another type.
+#[must_use]
+pub fn point_key<'f>(
+    def: &TableDef,
+    filter: &'f SqlExpr,
+) -> Option<(ColumnId, &'f rizzdb_core::Value)> {
+    let [pk] = def.primary_key.as_slice() else {
+        return None;
+    };
+    let SqlExpr::Cmp(CmpOp::Eq, lhs, rhs) = filter else {
+        return None;
+    };
+    let (col, value) = match (lhs.as_ref(), rhs.as_ref()) {
+        (SqlExpr::Column(c), SqlExpr::Literal(v)) | (SqlExpr::Literal(v), SqlExpr::Column(c)) => {
+            (c, v)
+        }
+        _ => return None,
+    };
+    let i = resolve_named(
+        col,
+        def.live_columns()
+            .map(|(_, c)| (c.name.as_str(), Some(def.name.as_str()))),
+    )
+    .ok()??;
+    let (id, c) = def.live_columns().nth(i)?;
+    (id == *pk && !matches!(value, rizzdb_core::Value::Null) && c.data_type.admits(value))
+        .then_some((id, value))
+}
+
 /// `col = arg` (either side), with `arg` a literal or a parameter.
 fn equality(e: &SqlExpr) -> Option<(&ColRef, SqlArg)> {
     let SqlExpr::Cmp(CmpOp::Eq, lhs, rhs) = e else {

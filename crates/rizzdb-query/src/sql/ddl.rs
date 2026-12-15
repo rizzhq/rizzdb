@@ -1,8 +1,7 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
 use super::dml::{
-    build_table_constraints, exec_delete, exec_insert, exec_update, expr_references_col,
-    validate_table_checks,
+    build_table_constraints, exec_delete, exec_insert, exec_update, validate_table_checks,
 };
 use super::*;
 
@@ -259,9 +258,7 @@ pub(super) fn exec_stmt_in_txn(
                         .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                     let col_name = &def.columns[cid.index()].name;
                     for chk in &def.constraints.checks {
-                        if let Ok(expr) = parse_sql_expr(&chk.expr)
-                            && expr_references_col(&expr, col_name)
-                        {
+                        if check_reads_column(&def, &chk.expr, cid) {
                             return Err(Error::InvalidQuery {
                                 message: format!(
                                     "cannot drop column {col_name:?} because a CHECK constraint depends on it"
@@ -671,9 +668,7 @@ pub(super) fn exec_stmt_on_engine(
                         .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                     let col_name = &def.columns[cid.index()].name;
                     for chk in &def.constraints.checks {
-                        if let Ok(expr) = parse_sql_expr(&chk.expr)
-                            && expr_references_col(&expr, col_name)
-                        {
+                        if check_reads_column(&def, &chk.expr, cid) {
                             return Err(Error::InvalidQuery {
                                 message: format!(
                                     "cannot drop column {col_name:?} because a CHECK constraint depends on it"
@@ -742,4 +737,18 @@ pub(super) fn exec_stmt_on_engine(
             message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
         }),
     }
+}
+
+/// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's
+/// name rule.
+fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
+    parse_sql_expr(sql)
+        .and_then(|e| {
+            rizzdb_sql::row_bind::BoundRowExpr::bind(
+                &e,
+                rizzdb_sql::row_bind::RowScope::Table(def),
+                rizzdb_sql::row_bind::RowClause::ANY,
+            )
+        })
+        .is_ok_and(|b| b.reads(cid))
 }

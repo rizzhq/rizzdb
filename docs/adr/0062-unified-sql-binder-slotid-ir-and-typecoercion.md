@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np, ISS-eacx]
+issues: [ISS-17np, ISS-eacx, ISS-xyhn]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -75,3 +75,20 @@ sitting below storage and transaction crates per `ADR-0041`):
   nodes. A fixture-tested `canonical_semantics` rule in `tools/xtask` rejects duplicate set-key
   wrappers, legacy cast shims, and ad-hoc lossy `Value::float(... as f64)` casts outside
   `rizzdb-core`.
+
+### 2026-12-14, ISS-xyhn
+
+- **One row binder for DML (`rizzdb_sql::row_bind`):** `DEFAULT`, `VALUES`, `CHECK`, `UPDATE
+  SET`, `RETURNING` and `ON CONFLICT` expressions bind through `RowBinder` against a scope of
+  the row's live columns, qualified by the table's name, with the `EXCLUDED` row as a `NATURAL`
+  right side (reachable only qualified). The clause restrictions (columns outside the row,
+  qualifiers, aggregates, subqueries, parameters) are checked there once, with the clause named
+  in the error; the bound expression carries the `(EXCLUDED?, ColumnId)` it reads per slot.
+- **`RETURNING` is bound once** for both its description and its evaluation
+  (`bind_returning`); `DESCRIBE` of a `RETURNING` list reports the same errors as execution.
+- **DML fast paths use the binder's name rule:** a one-row `UPDATE`/`DELETE` by key is found by
+  `key_lookup::point_key` (so `t.id = 1` qualifies, as in `SELECT`), and the target scan outputs
+  the first column of the bound filter. A `DROP COLUMN` blocked by a `CHECK` asks the bound
+  expression which columns it reads.
+- **`SqlBinder::bind_expr_lent`** binds against a scope lent for the call, so a statement's
+  row scope is built once and never copied per expression.

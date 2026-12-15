@@ -121,8 +121,8 @@ mod scan;
 pub(super) use agg::ExprAggState;
 pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
 pub(super) use scan::{
-    apply_post_ops_with_keys, cmp_order_val, collect_expr_cols, orders, reconcile_result_columns,
-    reconcile_sort_keys, rows_to_result_set,
+    apply_post_ops_with_keys, cmp_order_val, orders, reconcile_result_columns, reconcile_sort_keys,
+    rows_to_result_set,
 };
 pub(crate) use scan::{exec_select_with_exprs, try_stream_select_with_exprs};
 
