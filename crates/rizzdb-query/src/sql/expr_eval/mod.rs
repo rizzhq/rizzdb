@@ -89,18 +89,24 @@ pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
 /// column lookups; `ADR-0062`).
-pub(super) fn eval_typed_expr(
-    expr: &rizzdb_sql::TypedExpr,
-    row: &[Value],
-    outer_rows: &[&[Value]],
-) -> Result<Value> {
+/// Runs `f` with the evaluation environment of the running statement: its budget and the
+/// catalog functions.
+pub(in crate::sql) fn with_env<R>(f: impl FnOnce(&rizzdb_exec::expr::Env<'_>) -> R) -> R {
     let rc = super::catalog_funcs::BudgetResources::current();
     let env = rizzdb_exec::expr::Env {
         params: &[],
         rc: &rc,
         catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
     };
-    rizzdb_exec::expr::eval_row(expr, row, outer_rows, &env)
+    f(&env)
+}
+
+pub(super) fn eval_typed_expr(
+    expr: &rizzdb_sql::TypedExpr,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+) -> Result<Value> {
+    with_env(|env| rizzdb_exec::expr::eval_row(expr, row, outer_rows, env))
 }
 
 #[cfg(test)]

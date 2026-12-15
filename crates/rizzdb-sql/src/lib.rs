@@ -52,6 +52,8 @@ pub use ir::{
 pub use limits::Limit;
 pub use logical::{JoinKind, LogicalPlan, Schema, eval_table_row_expr, logical_plan};
 pub use lower::{lower_aggregate_input, lower_select, lower_table_predicate, plan_select};
+/// The arithmetic operator of [`TypedExpr::BinOp`].
+pub use parser::SqlArithOp;
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
 ///
