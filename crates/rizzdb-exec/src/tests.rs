@@ -149,11 +149,6 @@ fn uncovered_shapes_prepare_to_none() {
         .unwrap()
         .is_none()
     );
-    assert!(
-        prepare(&bind("SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.k = b.k"))
-            .unwrap()
-            .is_none()
-    );
     let begin = rizzdb_sql::bind(&rizzdb_sql::parse("BEGIN").unwrap(), &EmptyCatalog, &[]);
     assert!(prepare(&begin.unwrap()).unwrap().is_none());
 }
@@ -728,6 +723,27 @@ fn inner_left_and_chained_joins() {
     );
     let sql = "SELECT a.k, b.k FROM t a CROSS JOIN t b WHERE a.k + b.k = 1 ORDER BY a.k";
     assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 1]);
+}
+
+#[test]
+fn semi_anti_and_derived_joins() {
+    let e = engine();
+    let sql = "SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.n = b.k ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![1, 3, 5, 7, 9]);
+    let sql = "SELECT a.k FROM t a LEFT ANTI JOIN t b ON a.n = b.k ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 2, 4, 6, 8]);
+    let sql = "SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.n = b.k AND b.k > 9";
+    assert!(run(&e, sql, &[]).unwrap().is_empty());
+    let sql = "SELECT a.k FROM t a LEFT ANTI JOIN t b ON a.n = b.k AND b.k > 9 ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()).len(), 10);
+    let sql = "SELECT a.k, d.k FROM t a JOIN (SELECT k FROM t WHERE k < 3) d ON a.k = d.k \
+               ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 1, 2]);
+    let sql = "WITH w AS (SELECT k, v FROM t WHERE k > 7) \
+               SELECT a.k, w.v FROM t a LEFT JOIN w ON a.k = w.k WHERE a.k > 6 ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    let v: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
+    assert_eq!(v, vec![Value::Null, Value::text("v2"), Value::text("v0")]);
 }
 
 #[test]
