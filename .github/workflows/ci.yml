@@ -18,6 +18,10 @@ on:
       - "rust-toolchain.toml"
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
+      # The scripts `compat-smoke` runs.
+      - "scripts/compat-smoke.py"
+      - "scripts/verify-pg-compat.py"
+      - "scripts/verify-orm-compat.py"
   workflow_dispatch:
 
 concurrency:
@@ -89,3 +93,54 @@ jobs:
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
+      # The `rizzdb-bench` bin targets' unit tests (`[profile.ci]` leaves the package out).
+      - run: cargo nextest run -p rizzdb-bench --bins --profile ci --ignore-default-filter
+        env:
+          PROPTEST_CASES: "32"
+          RIZZDB_SEED_CAP: "1"
+
+  # Type checks of the `--cfg loom` and `--cfg shuttle` builds whose tests `nightly.yml` runs, in
+  # their own target directories (as `scripts/check-closeout.py --pre-push` does).
+  cfg-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: cargo check (loom)
+        run: cargo check -p rizzdb-log -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
+        env:
+          RUSTFLAGS: --cfg loom -D warnings
+          CARGO_TARGET_DIR: target/loom
+      - name: cargo check (shuttle)
+        run: cargo check -p rizzdb-txn --lib --profile test
+        env:
+          RUSTFLAGS: --cfg shuttle -D warnings
+          CARGO_TARGET_DIR: target/shuttle
+
+  # Short PostgreSQL 19 and ORM compatibility smoke (`scripts/compat-smoke.py`): pg-regress and
+  # pgwire against a live PostgreSQL 19, and the SQLAlchemy and psycopg suites. The other suites
+  # stay in `nightly.yml`.
+  compat-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Ensure PostgreSQL 19 and the Python clients are installed
+        run: |
+          if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-common ca-certificates
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y -qq postgresql-19
+          fi
+          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
+      - run: scripts/compat-smoke.py --require

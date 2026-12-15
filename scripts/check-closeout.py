@@ -5,7 +5,8 @@ Usage:
     scripts/check-closeout.py [--pre-push | --differentials | --lsm-tiny | --storage-column] [--cargo-profile PROFILE] [--dry-run]
 
 Modes:
-- `--pre-push`: fast local gate matching `.github/workflows/ci.yml` (`fast` job) 1:1.
+- `--pre-push`: fast local gate matching push `.github/workflows/ci.yml` 1:1 (`fast`, `cfg-checks`
+  and `compat-smoke`; the smoke skips with a message where PostgreSQL 19 is not installed).
 - `--differentials`: release-mode `[profile.differentials]` suite (`tests/diff/`, `column_scan`,
   and unit `mod diff`).
 - `--lsm-tiny`: `RIZZDB_LSM_TINY=1` scoped to storage-dependent crates.
@@ -53,6 +54,9 @@ DIFFERENTIAL_CRATES = (
     "rizzdb-query",
     "rizzdb-txn",
 )
+
+# Crates whose `loom_` tests `nightly.yml` runs under `--cfg loom`.
+LOOM_CRATES = ("rizzdb-log", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
 
 PER_CRATE_CHECKS = (
     "rizzdb-sync",
@@ -120,6 +124,24 @@ def storage_scoped_cmd(cargo_profile: str | None = None, archive_file: str | Non
     return cmd
 
 
+def cfg_check_steps() -> list[Step]:
+    """Return the `--cfg loom` / `--cfg shuttle` type checks of the crates `nightly.yml` tests under them."""
+    loom = ["cargo", "check", *(arg for pkg in LOOM_CRATES for arg in ("-p", pkg)), "--lib", "--profile", "test"]
+    return [
+        ("cargo check (loom)", loom, {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}),
+        (
+            "cargo check (shuttle)",
+            ["cargo", "check", "-p", "rizzdb-txn", "--lib", "--profile", "test"],
+            {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
+        ),
+    ]
+
+
+def bench_bins_cmd() -> list[str]:
+    """Return the `rizzdb-bench` bin-target unit tests (outside `[profile.ci]`'s default filter)."""
+    return ["cargo", "nextest", "run", "-p", "rizzdb-bench", "--bins", "--profile", "ci", "--ignore-default-filter"]
+
+
 def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
     """Return fast-tier sampling defaults that are not already set by the caller."""
     return {k: v for k, v in CI_NEXTEST_DEFAULTS.items() if k not in base_env}
@@ -152,8 +174,9 @@ def detect_fast_linker_env(
 
 
 def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False) -> list[Step]:
-    """Return the fast push gate steps matching `.github/workflows/ci.yml` (`fast` job) 1:1."""
+    """Return the push gate steps matching `.github/workflows/ci.yml` 1:1."""
     xtask_env = {"XTASK_NO_CACHE": "1"} if uncached_xtask else {}
+    sampling = ci_nextest_env(base_env)
     return [
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
@@ -166,7 +189,10 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
             ["cargo", "check", "--manifest-path", "experimental/Cargo.toml", "--all-targets"],
             {},
         ),
-        ("nextest (ci)", ci_nextest_cmd(), ci_nextest_env(base_env)),
+        *cfg_check_steps(),
+        ("nextest (ci)", ci_nextest_cmd(), sampling),
+        ("nextest (rizzdb-bench bins)", bench_bins_cmd(), sampling),
+        ("compat smoke", [sys.executable, "scripts/compat-smoke.py"], {}),
     ]
 
 
@@ -199,7 +225,9 @@ def steps(
             )
         ]
 
-    plan = pre_push_steps(caller_env, uncached_xtask=True)[:-1]
+    # The full matrix runs loom and shuttle tests and the whole workspace instead.
+    superseded = {"cargo check (loom)", "cargo check (shuttle)", "nextest (ci)", "nextest (rizzdb-bench bins)"}
+    plan = [step for step in pre_push_steps(caller_env, uncached_xtask=True) if step[0] not in superseded]
     plan.extend(
         [
             (

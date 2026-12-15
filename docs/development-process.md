@@ -169,7 +169,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 ## Definition of done
 
 - **Before every push:** run `scripts/check-closeout.py --pre-push` (1:1 parity with push
-  `ci.yml` `fast`; see [docs/testing.md](testing.md)).
+  `ci.yml`; see [docs/testing.md](testing.md)).
 - **At issue close, once:** run `scripts/check-closeout.py --pre-push` plus any relevant deep
   checks (`--differentials`, `scripts/check-closeout.py`, or `gh workflow run nightly.yml`), and a
   crash campaign (`scripts/crash-campaign.py`) when touching durability or recovery.

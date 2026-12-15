@@ -100,7 +100,7 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| **`ci.yml`** | Push to `main` (code/config paths) | Fast gate: `frontend` (`npm run check`) + `fast` (fmt, clippy `--all-targets` & `--lib --bins`, uncached `xtask`, `rustdoc`, `experimental` check, `records.py check`, scoped `nextest --profile ci`). |
+| **`ci.yml`** | Push to `main` (code/config paths) | Fast gate: `frontend` (`npm run check`) + `fast` (fmt, clippy `--all-targets` & `--lib --bins`, uncached `xtask`, `rustdoc`, `experimental` check, `records.py check`, scoped `nextest --profile ci`, `rizzdb-bench` bin-target unit tests) + `cfg-checks` (`cargo check --cfg loom` / `--cfg shuttle` of the crates whose tests run under them) + `compat-smoke` (`scripts/compat-smoke.py --require`: `pg-regress` and `pgwire` against a live PostgreSQL 19, and the `sqlalchemy-upstream`, `sqlalchemy-orm` and `psycopg` ORM suites; about 15 s after the server build). |
 | **`nightly.yml`** | Daily cron + `workflow_dispatch` | Full verification matrix. `build-artifacts` compiles the `release-checked` `cargo nextest archive` and `target/debug/rizzdb-server` **once**, then fans out to `full`, `lsm-tiny`, `storage-column`, `pg-drivers`, `pg-compat`, and `orm-compat` without duplicate compilation, alongside parallel `differentials`, `fuzz-smoke`, and `macos-smoke`. |
 | **`crash-campaign.yml`** | Weekly / `workflow_dispatch` | 300-run multi-seed `release-checked` crash recovery campaign (`scripts/crash-campaign.py`). |
 | **`scripts.yml`** | Push touching `scripts/` | Runs `scripts/check-scripts.py` (`ruff`, `py_compile`, `bash -n`, `shellcheck`, and all `scripts/tests/`). |
@@ -115,7 +115,8 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 cargo nextest run -p rizzdb-txn --profile ci
 cargo clippy -p rizzdb-txn --all-targets
 
-# 2. Local pre-push gate (1:1 parity with push ci.yml `fast`; auto-enables mold/lld on Linux x86_64)
+# 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64; the
+#    compat smoke skips with a message without PostgreSQL 19, psycopg/sqlalchemy/pytest or as root)
 scripts/check-closeout.py --pre-push
 
 # 3. Deeper local verification or full hosted matrix
@@ -130,7 +131,7 @@ For targeted non-Rust checks:
 - Python/tooling changes: `scripts/check-scripts.py`
 - Frontend changes: `(cd web && npm run check)`
 - Live PG / driver / ORM / fuzz suites locally: `scripts/verify-pg-compat.py`, `scripts/test-pg-drivers.py`, `scripts/verify-orm-compat.py`, `scripts/fuzz-smoke.py`, `scripts/crash-campaign.py`.
-- pgwire protocol or result-type changes: run `scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server` (about a minute; needs `pip install "psycopg[binary]" sqlalchemy pytest`) and `scripts/verify-pg-compat.py` before pushing: push CI does not run them.
+- pgwire protocol or result-type changes: push CI runs `scripts/compat-smoke.py` (pg-regress, pgwire, SQLAlchemy, psycopg); run the full `scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server --require-all` (about a minute; needs `pip install "psycopg[binary]" sqlalchemy pytest`) and `scripts/verify-pg-compat.py` before pushing too: their other suites (TLP/4-way, isolation, SQLsmith, Drizzle, sqlx, psql) run only nightly.
 - One `pg_regress` file against a local PostgreSQL: `scripts/verify-pg-compat.py --pg-regress-file <file> --pg-bin <dir> --expect-pg-major <n>` after `pip install "psycopg[binary]"`; `initdb` refuses root, so run it as an unprivileged user (`useradd`, `su`).
 - SQL plan text (`EXPLAIN`, `EXPLAIN ANALYZE`) is also covered by the `rizzdb` facade crate: include `-p rizzdb` in targeted runs of `rizzdb-query`/`rizzdb-sql` changes.
 
