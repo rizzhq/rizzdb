@@ -362,6 +362,19 @@ MS36_PIPELINE = (
                                "--rounds", "7")),
 )
 
+# The bitmap-index prototype (ADR-0080, experimental/rizzdb-bitmap-proto): the e-shop's facet
+# queries and fts-probe's facet query on the resident index and on 1 to 64 immutable pieces,
+# with a quarter and a twentieth of the rows rewritten by the newer pieces.
+BITMAP_PROTO = "experimental/target/release/rizzdb-bitmap-proto"
+MS36_BITMAP = (
+    Cmd("bitmap-proto-build", ("cargo", "build", "--release", "-q", "--manifest-path",
+                               "experimental/Cargo.toml", "-p", "rizzdb-bitmap-proto")),
+    Cmd("bitmap-proto-25", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-25", "--rounds", "15",
+                            "--rewritten", "25")),
+    Cmd("bitmap-proto-5", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-5", "--rounds", "15",
+                           "--rewritten", "5")),
+)
+
 # Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
 # 1-thread embedded vs SQLite (bundled rusqlite), and 10M order_lines analytics vs DuckDB
 # (v1.5.6 default/1-thread and v1.1.3 1-thread), 3 seeds/runs each, plus per-command wall times.
@@ -399,6 +412,7 @@ STANDING_TABLE = (
 
 SUITES = {
     "compare-write": COMPARE_WRITE,
+    "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "standing-table": STANDING_TABLE,
     "smoke": (

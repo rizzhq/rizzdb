@@ -1,7 +1,7 @@
 ---
 id: ISS-jcnp
 title: "Prototype and ADR: bitmap index as segments versus inside data runs"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0036
 depends: []

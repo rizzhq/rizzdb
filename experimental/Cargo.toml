@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel", "rizzdb-pipeline-proto"]
+members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel", "rizzdb-pipeline-proto", "rizzdb-bitmap-proto"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/rizzhq/rizzdb"
 
 [workspace.dependencies]
 rizzdb = { path = "../crates/rizzdb" }
+rizzdb-bench = { path = "../crates/rizzdb-bench" }
 rizzdb-core = { path = "../crates/rizzdb-core" }
 rizzdb-log = { path = "../crates/rizzdb-log" }
 rizzdb-query = { path = "../crates/rizzdb-query" }
@@ -19,6 +20,8 @@ rizzdb-txn = { path = "../crates/rizzdb-txn" }
 rizzdb-events = { path = "rizzdb-events" }
 rizzdb-http = { path = "rizzdb-http" }
 rizzdb-otel = { path = "rizzdb-otel" }
+rand = "0.10"
+rand_chacha = "0.10"
 roaring = "0.10"
 serde_json = "1"
 rustix = { version = "1", features = ["fs"] }

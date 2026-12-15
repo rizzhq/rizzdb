@@ -9,6 +9,8 @@ production `rizzdb` library or `rizzdb-server` binary**:
   Monitoring UI built on column-primary RizzDB tables.
 - **`rizzdb-pipeline-proto`** — Prototype of the pull and push operator interfaces (scan, filter,
   hash aggregate, hash join) and the benchmark that chose between them (ADR-0078).
+- **`rizzdb-bitmap-proto`** — Prototype of a bitmap index made of immutable pieces (segments, or one
+  per data run) and the benchmark against the resident index (ADR-0080).
 - **`rizzdb-http`** — Minimal zero-dependency HTTP/1.1 transport shared by the experimental
   services and legacy embedded demo.
 

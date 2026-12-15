@@ -16,6 +16,7 @@
   "facets",
   "facets-multi",
   "indexes",
+  "ms36-bitmap",
   "ms36-pipeline",
   "ops",
   "ops-pre",
@@ -3683,6 +3684,7 @@
     "facets",
     "facets-multi",
     "indexes",
+    "ms36-bitmap",
     "ms36-pipeline",
     "ops",
     "ops-pre",
@@ -3715,6 +3717,7 @@
     "facets",
     "facets-multi",
     "indexes",
+    "ms36-bitmap",
     "ms36-pipeline",
     "ops",
     "ops-pre",
@@ -10597,6 +10600,276 @@
      "pipeline-proto-column.txt": null,
      "pipeline-proto-row.time": null,
      "pipeline-proto-row.txt": null
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "ms36-bitmap",
+   "env": {},
+   "dry": [
+    "bitmap-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-bitmap-proto",
+    "bitmap-proto-25: experimental/target/release/rizzdb-bitmap-proto --dir /mnt/nvme/bitmap-proto-25 --rounds 15 --rewritten 25",
+    "bitmap-proto-5: experimental/target/release/rizzdb-bitmap-proto --dir /mnt/nvme/bitmap-proto-5 --rounds 15 --rewritten 5"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "bitmap-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-bitmap-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-25",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-25",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "25"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-5",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-5",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bitmap-proto-25.time": null,
+     "bitmap-proto-25.txt": null,
+     "bitmap-proto-5.time": null,
+     "bitmap-proto-5.txt": null,
+     "bitmap-proto-build.time": null,
+     "bitmap-proto-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "bitmap-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-bitmap-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-25",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-25",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "25"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-5",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-5",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bitmap-proto-25.time": null,
+     "bitmap-proto-25.txt": null,
+     "bitmap-proto-5.time": null,
+     "bitmap-proto-5.txt": null,
+     "bitmap-proto-build.time": null,
+     "bitmap-proto-build.txt": null,
+     "failures.txt": "bitmap-proto-build exit 3\nbitmap-proto-25 exit 3\nbitmap-proto-5 exit 3\n"
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "ms36-bitmap",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "dry": [
+    "bitmap-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-bitmap-proto",
+    "bitmap-proto-25: experimental/target/release/rizzdb-bitmap-proto --dir /mnt/nvme/bitmap-proto-25 --rounds 15 --rewritten 25",
+    "bitmap-proto-5: experimental/target/release/rizzdb-bitmap-proto --dir /mnt/nvme/bitmap-proto-5 --rounds 15 --rewritten 5"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "bitmap-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-bitmap-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-25",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-25",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "25"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-5",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-5",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bitmap-proto-25.time": null,
+     "bitmap-proto-25.txt": null,
+     "bitmap-proto-5.time": null,
+     "bitmap-proto-5.txt": null,
+     "bitmap-proto-build.time": null,
+     "bitmap-proto-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "bitmap-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-bitmap-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-25",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-25",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "25"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bitmap-proto-5",
+      "experimental/target/release/rizzdb-bitmap-proto",
+      "--dir",
+      "{root}/mnt/nvme/bitmap-proto-5",
+      "--rounds",
+      "15",
+      "--rewritten",
+      "5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bitmap-proto-25.time": null,
+     "bitmap-proto-25.txt": null,
+     "bitmap-proto-5.time": null,
+     "bitmap-proto-5.txt": null,
+     "bitmap-proto-build.time": null,
+     "bitmap-proto-build.txt": null,
+     "failures.txt": "bitmap-proto-build exit 3\nbitmap-proto-25 exit 3\nbitmap-proto-5 exit 3\n"
     },
     "stdout": []
    }

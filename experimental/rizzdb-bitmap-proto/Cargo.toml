@@ -1,0 +1,26 @@
+[package]
+name = "rizzdb-bitmap-proto"
+version.workspace = true
+description = "Experimental prototype: a bitmap index as immutable pieces (segments or per data run) against the resident index (ADR-0080)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rand.workspace = true
+rand_chacha.workspace = true
+rizzdb.workspace = true
+rizzdb-bench.workspace = true
+rizzdb-core.workspace = true
+rizzdb-log.workspace = true
+rizzdb-query.workspace = true
+rizzdb-txn.workspace = true
+roaring.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
