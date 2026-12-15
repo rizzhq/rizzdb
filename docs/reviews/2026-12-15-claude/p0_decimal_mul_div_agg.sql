@@ -1,0 +1,16 @@
+drop table if exists dm;
+create table dm (id int primary key, d numeric(10,2), g int);
+insert into dm values (1, 99.52, 1), (2, 10.00, 1), (3, 1.25, 2);
+select d * d, d / 3 from dm order by id;
+select max(d * d), sum(d * d), avg(d * d), max(1.5 * d) from dm;
+select max(d / 3), sum(d / 3), min(d / 7) from dm;
+select sum(1.5 * 1.5) from dm;
+with c as (select d * d as x from dm) select max(x) from c;
+select d * d from dm union all select d from dm;
+select max(round(d * d, 3)) from dm;
+select d * d, count(*) from dm group by d * d order by 1;
+select d / 3, count(*) from dm group by 1 order by 1;
+drop table if exists pr;
+create table pr (id int primary key, price numeric, qty numeric);
+insert into pr values (1, 19.99, 3), (2, 5.50, 2);
+select sum(price * qty) from pr;
