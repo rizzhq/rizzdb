@@ -1726,6 +1726,64 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// At most `max` (≥ 1) committed rows of `t` with key in `range`, projected to `columns`, in
+    /// key order (the storage decodes only those slots where it can), and whether rows may
+    /// follow, read again after the last row's key: `None` when the transaction wrote `t`,
+    /// whose own writes this read does not merge.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`, `Unsupported` for a keyless table, or a storage
+    /// read error.
+    pub fn key_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+        max: usize,
+    ) -> Result<Option<(Batch, bool)>> {
+        if self.wrote_table(t) {
+            return Ok(None);
+        }
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            require_pk(&def)?;
+            crate::chunked::column_positions(&def, columns, &[])?;
+            if range.is_empty() {
+                let columns = columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect();
+                return Ok(Some((
+                    Batch {
+                        row_ids: Vec::new(),
+                        columns,
+                    },
+                    false,
+                )));
+            }
+            let mut cursor = authority.reader.key_range(
+                self.snapshot.read_ts,
+                range,
+                crate::table::Projection::Columns { def: &def, columns },
+            )?;
+            rizzdb_core::check_query_cancel()?;
+            let chunk = cursor.next_chunk(max.max(1))?;
+            self.pin.check_live()?;
+            let batch = match chunk.fetched {
+                crate::table::Fetched::Columns(b) => b,
+                crate::table::Fetched::Rows(_) => {
+                    return Err(Error::InvalidQuery {
+                        message: "a column projection read rows".to_owned(),
+                    });
+                }
+            };
+            Ok(Some((batch, chunk.more)))
+        })
+    }
+
     /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
     /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
     /// (the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into one batch.

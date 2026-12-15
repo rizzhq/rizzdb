@@ -2,7 +2,8 @@
 //! ranges and `IN` sets, and index extremes for `ORDER BY key LIMIT n`. The plan keeps what the
 //! filter says about each column; the paths and their prices are resolved at execution, from
 //! the parameter values, the snapshot's indexes and its estimates, so a cached plan follows
-//! both. A path only narrows the rows read: the filter still runs on every row it hands out.
+//! both. A path narrows the rows read; the filter still runs on every row it hands out unless
+//! the primary-key read answers each of its conjuncts.
 
 use std::ops::{Bound, Range};
 
@@ -364,19 +365,71 @@ pub(crate) struct Target<'a> {
     pub slots: &'a [ColumnId],
     /// Columns the scan reads.
     pub read_cols: usize,
+    /// Its primary key, as [`PkKey::of`] gives it.
+    pub pk: Option<&'a PkKey>,
+}
+
+/// A table's primary key as the key read uses it: the key columns' slots, index columns and
+/// types.
+#[derive(Clone, Debug)]
+pub(crate) struct PkKey {
+    slots: Vec<usize>,
+    icols: Vec<IndexColumn>,
+    dts: Vec<DataType>,
+}
+
+impl PkKey {
+    /// The key of `def` read through `slots`, or `None` when it has none a key read uses.
+    pub(crate) fn of(def: &TableDef, slots: &[ColumnId]) -> Option<Self> {
+        if def.primary_key.is_empty() {
+            return None;
+        }
+        let key = key_slots(def, slots, &def.primary_key)?;
+        let icols: Vec<IndexColumn> = def
+            .primary_key
+            .iter()
+            .map(|c| IndexColumn::of(def, *c))
+            .collect();
+        let dts = icols.iter().map(|c| c.data_type).collect();
+        Some(Self {
+            slots: key,
+            icols,
+            dts,
+        })
+    }
 }
 
 /// The cheapest read of the table for `facts`, at the snapshot of `storage` and the
 /// parameter values of `env`. `keep` is the number of rows the limit and offset take, when
-/// known.
+/// known. With it, whether the read answers every conjunct of the filter: each row it hands
+/// out satisfies them all, so the filter need not run.
 pub(crate) fn choose(
     facts: &Facts,
     t: &Target<'_>,
     keep: Option<usize>,
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Read> {
+) -> Result<(Read, bool)> {
     let def = t.def;
+    // Primary key: points of the whole key, or nothing, need no price.
+    let mut pk = None;
+    if let Some(key) = t.pk {
+        let u = key_use(facts, &key.slots, &key.icols);
+        // The conjuncts the key read answers: rows in a range of key-encoded values satisfy
+        // the comparisons that bound it (Float64 keys have no `PkKey`).
+        let answered = match u.lead_in {
+            Some(_) if u.eq.is_empty() && key.dts.len() == 1 => 1,
+            Some(_) => usize::MAX,
+            None => u.eq.len() + usize::from(u.lower.is_some()) + usize::from(u.upper.is_some()),
+        };
+        let exact = answered == facts.conjuncts;
+        if let Some(read) = pk_read(def, &u, &key.dts, facts, keep, env)? {
+            if matches!(read, Read::Points(_) | Read::Nothing) || u.eq.len() == key.dts.len() {
+                return Ok((read, exact));
+            }
+            pk = Some((read, exact, u));
+        }
+    }
     // Without an estimate, a table is assumed large enough that a key read pays.
     let rows = storage.table_rows_estimate(def.id).unwrap_or(ASSUMED_ROWS);
     let price = |entries: u64, answered: usize| {
@@ -393,56 +446,35 @@ pub(crate) fn choose(
         (c.bitmap, c.scan)
     };
     let (_, full) = price(0, 0);
-    let mut best = (full, Read::Full);
+    let mut best = (full, Read::Full, false);
 
-    // Primary key.
-    if !def.primary_key.is_empty()
-        && let Some(key) = key_slots(def, t.slots, &def.primary_key)
-    {
-        let icols: Vec<IndexColumn> = def
-            .primary_key
-            .iter()
-            .map(|c| IndexColumn::of(def, *c))
-            .collect();
-        let dts: Vec<DataType> = icols.iter().map(|c| c.data_type).collect();
-        let u = key_use(facts, &key, &icols);
-        if let Some(read) = pk_read(def, &u, &dts, facts, keep, env)? {
-            let entries = match &read {
-                Read::Nothing => 0,
-                Read::Points(p) => p.len() as u64,
-                Read::Pk(_, IndexKeep::First { n, .. } | IndexKeep::Last { n, .. }) => *n as u64,
-                // No estimate of a key range: a share of the table by how much of the key
-                // the conjuncts bind.
-                Read::Pk(..) if u.eq.len() == dts.len() => 1,
-                Read::Pk(..) => {
-                    let all = rows;
-                    let bounds = usize::from(u.lower.is_some()) + usize::from(u.upper.is_some());
-                    if u.eq.is_empty() {
-                        all / (2 * bounds as u64).max(1)
-                    } else {
-                        all / 100
-                    }
+    if let Some((read, exact, u)) = pk {
+        let entries = match &read {
+            Read::Pk(_, IndexKeep::First { n, .. } | IndexKeep::Last { n, .. }) => *n as u64,
+            // No estimate of a key range: a share of the table by how much of the key the
+            // conjuncts bind.
+            _ => {
+                let bounds = usize::from(u.lower.is_some()) + usize::from(u.upper.is_some());
+                if u.eq.is_empty() {
+                    rows / (2 * bounds as u64).max(1)
+                } else {
+                    rows / 100
                 }
-                Read::Full | Read::Index(..) | Read::Bitmap(_) => unreachable!("a key read"),
-            };
-            // A key read walks the table in key order: a share of the scan's cost.
-            #[allow(clippy::cast_precision_loss)]
-            let cost = full * (entries as f64 / rows.max(1) as f64);
-            // Points of the whole key, or nothing: no other read is cheaper.
-            if matches!(read, Read::Points(_) | Read::Nothing) || u.eq.len() == dts.len() {
-                return Ok(read);
             }
-            if cost <= best.0 {
-                best = (cost, read);
-            }
+        };
+        // A key read walks the table in key order: a share of the scan's cost.
+        #[allow(clippy::cast_precision_loss)]
+        let cost = full * (entries as f64 / rows.max(1) as f64);
+        if cost <= best.0 {
+            best = (cost, read, exact);
         }
     }
 
     let indexes = storage.indexes_of(def.id);
     match bitmap_read(facts, t, &indexes, env, storage)? {
-        Some(Err(read)) => return Ok(read),
+        Some(Err(read)) => return Ok((read, false)),
         Some(Ok((scan, cost))) if cost < best.0 => {
-            best = (cost, Read::Bitmap(scan));
+            best = (cost, Read::Bitmap(scan), false);
         }
         _ => {}
     }
@@ -464,7 +496,7 @@ pub(crate) fn choose(
             continue;
         };
         let Some(ranges) = ranges else {
-            return Ok(Read::Nothing);
+            return Ok((Read::Nothing, false));
         };
         let mut entries = 0u64;
         for r in &ranges {
@@ -489,10 +521,10 @@ pub(crate) fn choose(
         };
         let (cost, _) = price(entries, u.answered);
         if cost < best.0 {
-            best = (cost, Read::Index(idx.id, ranges, keep_rule));
+            best = (cost, Read::Index(idx.id, ranges, keep_rule), false);
         }
     }
-    Ok(best.1)
+    Ok((best.1, best.2))
 }
 
 /// The bitmap scan of every equality and `IN` set on a column a bitmap index holds unbanded
