@@ -209,6 +209,127 @@ pub(crate) enum Statement {
     /// The rows of `input` with, after its columns, the value of each correlated subquery
     /// for the row.
     Apply(Box<Apply>),
+    /// The rows of a table function.
+    TableFunc(Box<TableFunc>),
+}
+
+/// A table function of the `FROM` list.
+#[derive(Clone, Debug)]
+pub(crate) struct TableFunc {
+    name: String,
+    args: Vec<TypedExpr>,
+    with_ordinality: bool,
+}
+
+/// The most rows `generate_series` gives.
+const SERIES_MAX_ROWS: usize = 1_000_000;
+
+/// Rows per output batch of a table function.
+const TABLE_FUNC_BATCH: usize = 1024;
+
+/// The table function `f` (a `FROM` item), when the engine runs it.
+pub(crate) fn table_func(f: &BoundFrom) -> Option<Statement> {
+    let BoundFrom::TableFunc {
+        name,
+        args,
+        columns,
+        with_ordinality,
+        ..
+    } = f
+    else {
+        return None;
+    };
+    let ok = match name.as_str() {
+        "GENERATE_SERIES" => {
+            (2..=3).contains(&args.len()) && columns.first().map(|c| c.1) == Some(DataType::Int64)
+        }
+        "PG_PARTITION_ANCESTORS" => true,
+        _ => false,
+    };
+    if !ok || !args.iter().all(select::covered) || args.iter().any(reads_row) {
+        return None;
+    }
+    Some(Statement::TableFunc(Box::new(TableFunc {
+        name: name.clone(),
+        args: args.clone(),
+        with_ordinality: *with_ordinality,
+    })))
+}
+
+fn reads_row(e: &TypedExpr) -> bool {
+    let mut found = false;
+    crate::select::walk(e, |n| found |= matches!(n, TypedExpr::Column(_)));
+    found
+}
+
+impl TableFunc {
+    fn run<'a>(&self, env: Env<'a>) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let mut values = Vec::with_capacity(self.args.len());
+        for a in &self.args {
+            values.push(crate::expr::eval_row(a, &[], &[], &env)?);
+        }
+        if self.name != "GENERATE_SERIES" {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let step = values.get(2).cloned().unwrap_or(Value::Int64(1));
+        let (Value::Int64(start), Value::Int64(stop), Value::Int64(step)) =
+            (values[0].clone(), values[1].clone(), step)
+        else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        if step == 0 {
+            return Err(Error::InvalidQuery {
+                message: "step size cannot equal zero in generate_series".into(),
+            });
+        }
+        let with_ordinality = self.with_ordinality;
+        let mut next = Some(start);
+        let mut rows = 0usize;
+        Ok(Box::new(std::iter::from_fn(move || {
+            let mut cur = next?;
+            if !((step > 0 && cur <= stop) || (step < 0 && cur >= stop)) {
+                return None;
+            }
+            if let Err(e) = env.rc.check_cancel() {
+                next = None;
+                return Some(Err(e));
+            }
+            let mut col = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
+            let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
+            while col.len() < TABLE_FUNC_BATCH
+                && ((step > 0 && cur <= stop) || (step < 0 && cur >= stop))
+            {
+                if rows >= SERIES_MAX_ROWS {
+                    next = None;
+                    return Some(Err(Error::InvalidQuery {
+                        message: "generate_series exceeded row limit".into(),
+                    }));
+                }
+                rows += 1;
+                col.push_i64(cur);
+                if with_ordinality {
+                    ord.push_i64(rows as i64);
+                }
+                match cur.checked_add(step) {
+                    Some(n) => cur = n,
+                    None => {
+                        next = None;
+                        let mut cols = vec![col];
+                        if with_ordinality {
+                            cols.push(ord);
+                        }
+                        return Some(Ok(ResultBatch::new(cols)));
+                    }
+                }
+            }
+            next = Some(cur);
+            let mut cols = vec![col];
+            if with_ordinality {
+                cols.push(ord);
+            }
+            Some(Ok(ResultBatch::new(cols)))
+        })))
+    }
 }
 
 /// Subqueries that read outer columns, run once per distinct outer value: their outer columns
@@ -413,6 +534,7 @@ impl Statement {
             Self::Apply(a) => {
                 a.input.reads_clock() || a.subs.iter().any(|c| c.sub.plan.reads_clock())
             }
+            Self::TableFunc(f) => f.args.iter().any(crate::select::reads_clock_expr),
         }
     }
 
@@ -421,6 +543,7 @@ impl Statement {
             Self::Plan(p) => p.limit_without_order(),
             Self::WithSubqueries { probe, .. } => probe.limit_without_order(),
             Self::Apply(a) => a.input.limit_without_order(),
+            Self::TableFunc(_) => false,
         }
     }
 
@@ -437,6 +560,7 @@ impl Statement {
                     .tables()
                     .chain(a.subs.iter().flat_map(|c| c.sub.plan.tables())),
             ),
+            Self::TableFunc(_) => Box::new(std::iter::empty()),
         }
     }
 
@@ -456,7 +580,7 @@ impl Statement {
                 }
                 Ok(())
             }
-            Self::WithSubqueries { .. } | Self::Apply(_) => {
+            Self::WithSubqueries { .. } | Self::Apply(_) | Self::TableFunc(_) => {
                 for b in self.run(env, storage)? {
                     if !f(b?)? {
                         break;
@@ -476,6 +600,7 @@ impl Statement {
         let (select, columns, subs) = match self {
             Self::Plan(p) => return p.run(env, storage),
             Self::Apply(a) => return a.run(env, storage),
+            Self::TableFunc(f) => return f.run(env),
             Self::WithSubqueries {
                 select,
                 columns,
@@ -538,7 +663,6 @@ fn split_correlated(
     columns: &[(String, DataType)],
 ) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
     if !s.unions.is_empty()
-        || s.having.as_ref().is_some_and(has_correlated)
         || s.group_by.iter().any(has_correlated)
         || s.limit_expr
             .iter()
@@ -577,8 +701,13 @@ fn split_correlated(
             BoundOrderTarget::Expr(e) => has_correlated(e),
             BoundOrderTarget::OutputSlot(_) => false,
         });
-    if in_select && aggregates {
-        return None;
+    let in_having = s.having.as_ref().is_some_and(has_correlated);
+    if (in_select || in_having) && aggregates {
+        return if s.filter.as_ref().is_some_and(has_correlated) {
+            None
+        } else {
+            split_aggregate(s, columns)
+        };
     }
     for p in &mut s1.projections {
         pull(&mut p.expr, &mut ok);
@@ -636,6 +765,193 @@ fn split_correlated(
     });
     s1.joins.clear();
     Some((s1, columns.to_vec()))
+}
+
+/// `s`, which aggregates, as its aggregation (a derived table of its other outputs and the
+/// grouped columns its correlated subqueries read) followed by the subqueries over its rows.
+/// Each correlated subquery is a whole select-list or `ORDER BY` item.
+fn split_aggregate(
+    s: &BoundSelect,
+    columns: &[(String, DataType)],
+) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
+    let mut agg = s.clone();
+    agg.projections = Vec::new();
+    agg.order_by = Vec::new();
+    agg.limit = None;
+    agg.offset = None;
+    agg.limit_expr = None;
+    agg.offset_expr = None;
+    agg.distinct = false;
+    agg.wildcard = false;
+    let column = |slot: usize, data_type: DataType| {
+        TypedExpr::Column(ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(slot),
+            depth: 0,
+            data_type,
+        })
+    };
+    // The aggregation's output that carries `e`.
+    let carry = |agg: &mut BoundSelect, e: TypedExpr, data_type: DataType| -> TypedExpr {
+        let at = agg.projections.len();
+        agg.projections.push(BoundProjection {
+            name: format!("c{at}"),
+            expr: e,
+            data_type,
+        });
+        column(at, data_type)
+    };
+    let mut carried: Vec<(usize, usize)> = Vec::new();
+    // `e` with its reads of the statement's grouped columns read from the aggregation.
+    let mut rebind = |agg: &mut BoundSelect, e: &TypedExpr| -> Option<TypedExpr> {
+        let mut e = e.clone();
+        let body = subquery_mut(&mut e)?;
+        let mut reads = Vec::new();
+        visit_at(body, 0, &mut |q, n| {
+            for_each_expr_mut(q, &mut |x| {
+                crate::select::walk(x, |c| {
+                    if let TypedExpr::Column(b) = c
+                        && b.depth == n + 1
+                    {
+                        reads.push((b.slot.0, b.data_type));
+                    }
+                });
+            });
+        });
+        for (slot, data_type) in reads {
+            if carried.iter().any(|&(s, _)| s == slot) {
+                continue;
+            }
+            let grouped = s
+                .group_by
+                .iter()
+                .any(|g| matches!(g, TypedExpr::Column(b) if b.depth == 0 && b.slot.0 == slot));
+            if !grouped {
+                return None;
+            }
+            let at = agg.projections.len();
+            carry(agg, column(slot, data_type), data_type);
+            carried.push((slot, at));
+        }
+        visit_at(body, 0, &mut |q, n| {
+            for_each_expr_mut(q, &mut |x| move_slots(x, n + 1, &carried));
+            q.outer_refs.iter_mut().for_each(|b| {
+                if b.depth == n + 1
+                    && let Some(&(_, at)) = carried.iter().find(|&&(s, _)| s == b.slot.0)
+                {
+                    b.slot = SlotId(at);
+                }
+            });
+        });
+        Some(e)
+    };
+    // `HAVING` conjuncts with a correlated subquery filter the aggregation's rows when the
+    // subqueries are all they read.
+    let mut having = Vec::new();
+    let mut after = Vec::new();
+    if let Some(h) = agg.having.take() {
+        let mut parts = Vec::new();
+        crate::decorrelate::conjuncts(h, &mut parts);
+        for c in parts {
+            if !has_correlated(&c) {
+                having.push(c);
+                continue;
+            }
+            let mut c = c;
+            let mut ok = true;
+            rebind_in(&mut c, &mut |e| rebind(&mut agg, e), &mut ok);
+            if !ok {
+                return None;
+            }
+            after.push(c);
+        }
+    }
+    agg.having = rizzdb_sql::combine_typed_conjuncts(having);
+    let mut projections = Vec::with_capacity(s.projections.len());
+    for p in &s.projections {
+        let expr = if is_correlated(&p.expr) {
+            rebind(&mut agg, &p.expr)?
+        } else if has_correlated(&p.expr) {
+            return None;
+        } else {
+            carry(&mut agg, p.expr.clone(), p.data_type)
+        };
+        projections.push(BoundProjection {
+            name: p.name.clone(),
+            expr,
+            data_type: p.data_type,
+        });
+    }
+    let mut order_by = Vec::with_capacity(s.order_by.len());
+    for o in &s.order_by {
+        let target = match &o.target {
+            BoundOrderTarget::OutputSlot(k) => BoundOrderTarget::OutputSlot(*k),
+            BoundOrderTarget::Expr(e) if is_correlated(e) => {
+                BoundOrderTarget::Expr(rebind(&mut agg, e)?)
+            }
+            BoundOrderTarget::Expr(e) if has_correlated(e) => return None,
+            BoundOrderTarget::Expr(e) => {
+                let data_type = e.data_type().unwrap_or(DataType::Int64);
+                BoundOrderTarget::Expr(carry(&mut agg, e.clone(), data_type))
+            }
+        };
+        order_by.push(rizzdb_sql::BoundOrderItem {
+            target,
+            order: o.order,
+        });
+    }
+    let derived_columns: Vec<(String, DataType)> = agg
+        .projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    agg.output_schema = derived_columns.clone();
+    let mut s2 = s.clone();
+    s2.from = Some(BoundFrom::Subquery {
+        query: Box::new(agg),
+        qualifier: "\u{0}group".into(),
+        columns: derived_columns,
+    });
+    s2.joins.clear();
+    s2.filter = rizzdb_sql::combine_typed_conjuncts(after);
+    s2.group_by.clear();
+    s2.having = None;
+    s2.projections = projections;
+    s2.order_by = order_by;
+    Some((s2, columns.to_vec()))
+}
+
+/// `e` with each correlated subquery replaced by `f`'s; clears `ok` when `e` reads a column or
+/// aggregates outside them, or `f` fails.
+fn rebind_in(e: &mut TypedExpr, f: &mut dyn FnMut(&TypedExpr) -> Option<TypedExpr>, ok: &mut bool) {
+    if is_correlated(e) {
+        match f(e) {
+            Some(r) => *e = r,
+            None => *ok = false,
+        }
+        return;
+    }
+    match e {
+        TypedExpr::Column(_) | TypedExpr::Agg { .. } => *ok = false,
+        TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => *ok = false,
+        _ => {}
+    }
+    if subquery_of(e).is_some() {
+        *ok = false;
+        return;
+    }
+    e.for_each_child_mut(|c| rebind_in(c, f, ok));
+}
+
+/// `e` with each read at `depth` of a carried slot read from its aggregation column.
+fn move_slots(e: &mut TypedExpr, depth: u16, carried: &[(usize, usize)]) {
+    if let TypedExpr::Column(b) = e
+        && b.depth == depth
+        && let Some(&(_, at)) = carried.iter().find(|&&(s, _)| s == b.slot.0)
+    {
+        b.slot = SlotId(at);
+    }
+    e.for_each_child_mut(|c| move_slots(c, depth, carried));
 }
 
 /// Replaces each correlated subquery in `e` by a read of the column after the `FROM` columns
@@ -845,14 +1161,14 @@ fn visit_selects(s: &mut BoundSelect, f: &mut dyn FnMut(&mut BoundSelect, u16)) 
 
 fn visit_at(s: &mut BoundSelect, n: u16, f: &mut dyn FnMut(&mut BoundSelect, u16)) {
     f(s, n);
-    // A derived table or `UNION` arm reads its enclosing statement's outer rows at the same
-    // depth as the statement.
+    // A derived table sees no peer `FROM` item: its outer rows start one level further out.
+    // A `UNION` arm reads them at the statement's depth.
     if let Some(BoundFrom::Subquery { query, .. }) = &mut s.from {
-        visit_at(query, n, f);
+        visit_at(query, n + 1, f);
     }
     for j in &mut s.joins {
         if let BoundFrom::Subquery { query, .. } = &mut j.right {
-            visit_at(query, n, f);
+            visit_at(query, n + 1, f);
         }
     }
     for u in &mut s.unions {

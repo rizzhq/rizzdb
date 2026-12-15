@@ -166,6 +166,9 @@ impl Leaf {
             }
             BoundFrom::Subquery {
                 columns, qualifier, ..
+            }
+            | BoundFrom::TableFunc {
+                columns, qualifier, ..
             } => {
                 let (names, types) = columns.iter().cloned().unzip();
                 (None, Vec::new(), names, types, qualifier)

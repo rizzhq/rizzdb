@@ -779,11 +779,44 @@ fn correlated_subqueries_run_once_per_outer_value() {
     let rows = run(&e, sql, &[]).unwrap();
     assert_eq!(rows[1][1], Value::Bool(true));
     assert_eq!(rows[0][1], Value::Bool(false));
+    let sql = "SELECT a.n, count(*), (SELECT max(b.k) FROM t b WHERE b.n = a.n) FROM t a \
+               GROUP BY a.n ORDER BY a.n LIMIT 2";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(rows, vec![vec![i(1), i(1), i(1)], vec![i(3), i(1), i(3)]]);
+    let sql = "SELECT a.n FROM t a GROUP BY a.n \
+               HAVING (SELECT count(*) FROM t b WHERE b.k > a.n) > 4 ORDER BY a.n";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![1, 3]);
     let sql = "SELECT (SELECT b.k FROM t b WHERE b.k > a.k) FROM t a";
     assert!(matches!(
         run(&e, sql, &[]),
         Err(Error::CardinalityViolation { .. })
     ));
+}
+
+#[test]
+fn generate_series_is_a_source() {
+    let e = engine();
+    let sql = "SELECT g FROM generate_series(1, 10, CAST($1 AS BIGINT)) g ORDER BY g DESC";
+    assert_eq!(
+        ints(&run(&e, sql, &[Value::Int64(4)]).unwrap()),
+        vec![9, 5, 1]
+    );
+    let sql = "SELECT count(*), sum(g) FROM generate_series(1, 5000) g";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int64(5000), Value::Int64(12_502_500)]]
+    );
+    let sql = "SELECT a.k, g.n FROM t a JOIN generate_series(5, 7) WITH ORDINALITY AS g(v, n) \
+               ON a.k = g.v ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    let n: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
+    assert_eq!(n, vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]);
+    let sql = "SELECT * FROM generate_series(1, 3, 0)";
+    assert!(run(&e, sql, &[]).is_err());
+    let sql = "SELECT a.k, (SELECT count(*) FROM generate_series(1, a.k)) FROM t a WHERE a.k = 3";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(rows, vec![vec![Value::Int64(3), Value::Int64(3)]]);
 }
 
 #[test]
