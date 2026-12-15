@@ -1,7 +1,7 @@
 ---
 id: ISS-pygb
 title: "Prototype and ADR: push or pull pipelines for the operator tree"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0036
 depends: []

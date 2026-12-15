@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"]
+members = ["rizzdb-events", "rizzdb-http", "rizzdb-otel", "rizzdb-pipeline-proto"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ repository = "https://github.com/rizzhq/rizzdb"
 rizzdb = { path = "../crates/rizzdb" }
 rizzdb-core = { path = "../crates/rizzdb-core" }
 rizzdb-log = { path = "../crates/rizzdb-log" }
+rizzdb-query = { path = "../crates/rizzdb-query" }
 rizzdb-txn = { path = "../crates/rizzdb-txn" }
 rizzdb-events = { path = "rizzdb-events" }
 rizzdb-http = { path = "rizzdb-http" }

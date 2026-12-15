@@ -1,7 +1,7 @@
 ---
 id: MS-0036
 title: "Target architecture decisions and prototypes"
-status: planned
+status: active
 created: 2026-12-15
 ---
 

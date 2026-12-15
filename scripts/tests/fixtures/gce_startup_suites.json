@@ -16,6 +16,7 @@
   "facets",
   "facets-multi",
   "indexes",
+  "ms36-pipeline",
   "ops",
   "ops-pre",
   "ops-reads",
@@ -3682,6 +3683,7 @@
     "facets",
     "facets-multi",
     "indexes",
+    "ms36-pipeline",
     "ops",
     "ops-pre",
     "ops-reads",
@@ -3713,6 +3715,7 @@
     "facets",
     "facets-multi",
     "indexes",
+    "ms36-pipeline",
     "ops",
     "ops-pre",
     "ops-reads",
@@ -10200,6 +10203,400 @@
      "standing-setup.txt": null,
      "standing-summary.time": null,
      "standing-summary.txt": null
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "ms36-pipeline",
+   "env": {},
+   "dry": [
+    "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
+    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
+    "pipeline-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-pipeline-proto",
+    "pipeline-proto-column: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-column --rounds 15",
+    "pipeline-proto-row: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-row --rounds 7"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "compare-gen",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "gen",
+      "--out",
+      "{root}/mnt/nvme/compare/data"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "compare-build-rizzdb",
+      "env",
+      "RIZZDB_SQLBENCH={root}/bin/rizzdb-sqlbench",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "build",
+      "--data",
+      "{root}/mnt/nvme/compare/data",
+      "--db",
+      "{root}/mnt/nvme/compare/db",
+      "--engines",
+      "rizzdb-row,rizzdb-column"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-pipeline-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-column",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-column",
+      "--rounds",
+      "15"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-row",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-row",
+      "--rounds",
+      "7"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "compare-build-rizzdb.time": null,
+     "compare-build-rizzdb.txt": null,
+     "compare-gen.time": null,
+     "compare-gen.txt": null,
+     "pipeline-proto-build.time": null,
+     "pipeline-proto-build.txt": null,
+     "pipeline-proto-column.time": null,
+     "pipeline-proto-column.txt": null,
+     "pipeline-proto-row.time": null,
+     "pipeline-proto-row.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "compare-gen",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "gen",
+      "--out",
+      "{root}/mnt/nvme/compare/data"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "compare-build-rizzdb",
+      "env",
+      "RIZZDB_SQLBENCH={root}/bin/rizzdb-sqlbench",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "build",
+      "--data",
+      "{root}/mnt/nvme/compare/data",
+      "--db",
+      "{root}/mnt/nvme/compare/db",
+      "--engines",
+      "rizzdb-row,rizzdb-column"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-pipeline-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-column",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-column",
+      "--rounds",
+      "15"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-row",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-row",
+      "--rounds",
+      "7"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "compare-build-rizzdb.time": null,
+     "compare-build-rizzdb.txt": null,
+     "compare-gen.time": null,
+     "compare-gen.txt": null,
+     "failures.txt": "compare-gen exit 3\ncompare-build-rizzdb exit 3\npipeline-proto-build exit 3\npipeline-proto-column exit 3\npipeline-proto-row exit 3\n",
+     "pipeline-proto-build.time": null,
+     "pipeline-proto-build.txt": null,
+     "pipeline-proto-column.time": null,
+     "pipeline-proto-column.txt": null,
+     "pipeline-proto-row.time": null,
+     "pipeline-proto-row.txt": null
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "ms36-pipeline",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "dry": [
+    "compare-gen: python3 scripts/bench/compare/compare.py gen --out /mnt/nvme/compare/data",
+    "compare-build-rizzdb: env RIZZDB_SQLBENCH=/opt/nexdb/target/release/rizzdb-sqlbench python3 scripts/bench/compare/compare.py build --data /mnt/nvme/compare/data --db /mnt/nvme/compare/db --engines rizzdb-row,rizzdb-column",
+    "pipeline-proto-build: cargo build --release -q --manifest-path experimental/Cargo.toml -p rizzdb-pipeline-proto",
+    "pipeline-proto-column: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-column --rounds 15",
+    "pipeline-proto-row: experimental/target/release/rizzdb-pipeline-proto --dir /mnt/nvme/compare/db/rizzdb-row --rounds 7"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "compare-gen",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "gen",
+      "--out",
+      "{root}/mnt/nvme/compare/data"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "compare-build-rizzdb",
+      "env",
+      "RIZZDB_SQLBENCH={root}/bin/rizzdb-sqlbench",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "build",
+      "--data",
+      "{root}/mnt/nvme/compare/data",
+      "--db",
+      "{root}/mnt/nvme/compare/db",
+      "--engines",
+      "rizzdb-row,rizzdb-column"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-pipeline-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-column",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-column",
+      "--rounds",
+      "15"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-row",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-row",
+      "--rounds",
+      "7"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "compare-build-rizzdb.time": null,
+     "compare-build-rizzdb.txt": null,
+     "compare-gen.time": null,
+     "compare-gen.txt": null,
+     "pipeline-proto-build.time": null,
+     "pipeline-proto-build.txt": null,
+     "pipeline-proto-column.time": null,
+     "pipeline-proto-column.txt": null,
+     "pipeline-proto-row.time": null,
+     "pipeline-proto-row.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "compare-gen",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "gen",
+      "--out",
+      "{root}/mnt/nvme/compare/data"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "compare-build-rizzdb",
+      "env",
+      "RIZZDB_SQLBENCH={root}/bin/rizzdb-sqlbench",
+      "python3",
+      "scripts/bench/compare/compare.py",
+      "build",
+      "--data",
+      "{root}/mnt/nvme/compare/data",
+      "--db",
+      "{root}/mnt/nvme/compare/db",
+      "--engines",
+      "rizzdb-row,rizzdb-column"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "experimental/Cargo.toml",
+      "-p",
+      "rizzdb-pipeline-proto"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-column",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-column",
+      "--rounds",
+      "15"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "pipeline-proto-row",
+      "experimental/target/release/rizzdb-pipeline-proto",
+      "--dir",
+      "{root}/mnt/nvme/compare/db/rizzdb-row",
+      "--rounds",
+      "7"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "compare-build-rizzdb.time": null,
+     "compare-build-rizzdb.txt": null,
+     "compare-gen.time": null,
+     "compare-gen.txt": null,
+     "failures.txt": "compare-gen exit 3\ncompare-build-rizzdb exit 3\npipeline-proto-build exit 3\npipeline-proto-column exit 3\npipeline-proto-row exit 3\n",
+     "pipeline-proto-build.time": null,
+     "pipeline-proto-build.txt": null,
+     "pipeline-proto-column.time": null,
+     "pipeline-proto-column.txt": null,
+     "pipeline-proto-row.time": null,
+     "pipeline-proto-row.txt": null
     },
     "stdout": []
    }

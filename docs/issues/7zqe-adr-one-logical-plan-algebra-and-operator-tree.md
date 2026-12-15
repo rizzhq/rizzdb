@@ -4,7 +4,7 @@ title: "ADR: one logical plan algebra and operator tree for every statement"
 status: planned
 priority: P1
 milestone: MS-0036
-depends: []
+depends: [ISS-pygb]
 created: 2026-12-15
 ---
 

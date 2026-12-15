@@ -13,17 +13,16 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-Nothing is active; the next milestone starts in a fresh session.
+- [MS-0036 — Target architecture decisions and prototypes](milestones/0036-target-architecture-decisions-and-prototypes.md):
+  the open design decisions as ADRs backed by prototypes: plan algebra (`ISS-7zqe`), push or
+  pull pipeline (`ISS-pygb`), explicit query context (`ISS-cm08`), bitmap segment or in-run
+  index (`ISS-jcnp`), multi-record transactions (`ISS-nand`), row locks (`ISS-zmk2`).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
 
-- [MS-0036 — Target architecture decisions and prototypes](milestones/0036-target-architecture-decisions-and-prototypes.md):
-  the open design decisions as ADRs backed by prototypes: plan algebra (`ISS-7zqe`), push or
-  pull pipeline (`ISS-pygb`), explicit query context (`ISS-cm08`), bitmap segment or in-run
-  index (`ISS-jcnp`), multi-record transactions (`ISS-nand`), row locks (`ISS-zmk2`).
 - [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
   the gates that replace the audit loop: type/value agreement oracle (`ISS-jazp`),
   resource-bound fuzzing under memory and time caps (`ISS-vtqh`), the seeded deterministic

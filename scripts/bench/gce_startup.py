@@ -345,6 +345,23 @@ COMPARE_WRITE = (
     *_compare("pd", "write,mixed"),
 )
 
+# The pull-versus-push pipeline prototype (ADR-0078, experimental/rizzdb-pipeline-proto) on the
+# comparison's 1M-row tables, row-primary and column-primary: per query the current engine and
+# the prototype's variants, alternated within each round.
+PIPELINE_PROTO = "experimental/target/release/rizzdb-pipeline-proto"
+MS36_PIPELINE = (
+    Cmd("compare-gen", ("python3", COMPARE, "gen", "--out", "{nvme}/compare/data")),
+    Cmd("compare-build-rizzdb", (*COMPARE_ENV, "build", "--data", "{nvme}/compare/data",
+                                 "--db", "{nvme}/compare/db",
+                                 "--engines", "rizzdb-row,rizzdb-column")),
+    Cmd("pipeline-proto-build", ("cargo", "build", "--release", "-q", "--manifest-path",
+                                 "experimental/Cargo.toml", "-p", "rizzdb-pipeline-proto")),
+    Cmd("pipeline-proto-column", (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-column",
+                                  "--rounds", "15")),
+    Cmd("pipeline-proto-row", (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-row",
+                               "--rounds", "7")),
+)
+
 # Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
 # 1-thread embedded vs SQLite (bundled rusqlite), and 10M order_lines analytics vs DuckDB
 # (v1.5.6 default/1-thread and v1.1.3 1-thread), 3 seeds/runs each, plus per-command wall times.
@@ -382,6 +399,7 @@ STANDING_TABLE = (
 
 SUITES = {
     "compare-write": COMPARE_WRITE,
+    "ms36-pipeline": MS36_PIPELINE,
     "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
