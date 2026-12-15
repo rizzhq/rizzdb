@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -111,3 +111,18 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
   check-disallowed` (`ast-module`) rejects that path outside `rizzdb-sql` and `rizzdb-query`,
   test code included. The old engine leaves the allowlist when it is deleted. The facade
   recognizes transaction control by `StatementKind`.
+
+### 2026-12-15, ISS-kwcs
+
+- Join order (stage 4) is resolved at execution, like the access path: the plan holds each
+  table's single-table plan (its pushed conjuncts and carried columns, which do not depend on
+  the order) and the conjuncts between tables. A chain of inner joins starts from the table
+  with the fewest estimated rows and then adds, each time, the connected table that keeps the
+  fewest rows, a key's distinct values counted as its table's rows until statistics provide
+  them. An outer join keeps the statement's order. A cached plan so follows the tables' growth.
+- The first join picks its sides at execution too: a small side (at most 1024 rows) reads the
+  keyed side (its one-column primary key or an index's first column) by its keys (a lookup
+  join); otherwise the larger side streams and the other is hashed. `ORDER BY` the first
+  table's columns with a constant `LIMIT`, every join keyed by a primary key, reads the first
+  table in order a window at a time.
+- Semi and anti joins stay on the old engine until the `Apply` decorrelation slice.
