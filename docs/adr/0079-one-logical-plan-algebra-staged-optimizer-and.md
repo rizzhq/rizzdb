@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -148,3 +148,24 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
   only where the branch is taken), an aggregate of outer columns in a subquery (an aggregate of
   the outer statement), a correlated subquery inside an aggregate's argument, and a correlated
   `IN` outside a `WHERE` conjunct.
+
+### 2026-12-15, ISS-b98m
+
+- `INSERT`, `UPDATE` and `DELETE` bind to their own bound statements: the target rows of
+  `UPDATE` and `DELETE` are a `SELECT *` of the table through the statement's `WHERE`, planned
+  like any query; the row clauses (`SET`, `VALUES`, `ON CONFLICT`, `RETURNING`, the table's
+  `CHECK`s and defaults) bind over the table's row. A bare parameter assigned to a column takes
+  the column's type.
+- The write node reads its child plan whole before the first write (a statement never sees its
+  own writes), finds each target row by its primary key, or in a keyless table by its whole
+  row (equal rows are interchangeable), and writes through `storage::Writer`, the one write
+  interface of the new engine. `RETURNING` is a projection of the written rows.
+- The node enforces what the old engine did, in the same order: each row is completed with
+  defaults, bounded to its column types and checked (`CHECK`, then storage invariants) before
+  an `ON CONFLICT` probe; `DO UPDATE` may change a row once per statement. Referential
+  integrity is the engine's own: written child rows are checked once all the statement's rows
+  are written, and parent deletes and key changes apply `RESTRICT`, `NO ACTION`, `CASCADE` or
+  `SET NULL`, recursively to a bounded depth.
+- In test builds a covered write runs on the new engine in a savepoint rolled back before the
+  old engine runs it; their results and the rows the new engine wrote, read back by primary key,
+  must agree.

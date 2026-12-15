@@ -198,11 +198,8 @@ impl Capture {
     }
 }
 
-/// Plans `d`, or `None` when its shape is not covered: a table without a primary key.
+/// Plans `d`, or `None` when an expression's shape is not covered.
 pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write> {
-    if d.def.primary_key.is_empty() {
-        return None;
-    }
     let live: Vec<_> = d.def.live_columns().map(|(id, _)| id).collect();
     let key = d
         .def
@@ -226,13 +223,10 @@ pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write>
     })))
 }
 
-/// Plans `u`, or `None` when its shape is not covered: a table without a primary key.
+/// Plans `u`, or `None` when an expression's shape is not covered.
 pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write> {
     let def = &u.def;
     let changed: Vec<ColumnId> = u.assignments.iter().map(|(id, _)| *id).collect();
-    if def.primary_key.is_empty() {
-        return None;
-    }
     let child_keys = def
         .constraints
         .foreign_keys
@@ -568,9 +562,11 @@ impl Write {
 impl Delete {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
         let (rows, mut _held) = collect(&self.target, env, &*writer)?;
-        let ids = row_ids(&rows, &self.key, self.table, &env, &*writer)?;
+        let ids = row_ids(&rows, &self.key, &self.def, &env, &*writer)?;
         for row in &rows {
-            cap.key(|| Some(self.key.iter().map(|&i| row[i].clone()).collect()));
+            cap.key(|| {
+                (!self.key.is_empty()).then(|| self.key.iter().map(|&i| row[i].clone()).collect())
+            });
         }
         // The deleted rows whole, for the actions of the keys referencing them.
         let deleted = if self.referenced {
@@ -615,9 +611,12 @@ impl Update {
         let ids = {
             let (rows, _held) = collect(&self.target, env, &*writer)?;
             for row in &rows {
-                cap.key(|| Some(self.key.iter().map(|&i| row[i].clone()).collect()));
+                cap.key(|| {
+                    (!self.key.is_empty())
+                        .then(|| self.key.iter().map(|&i| row[i].clone()).collect())
+                });
             }
-            row_ids(&rows, &self.key, self.table, &env, &*writer)?
+            row_ids(&rows, &self.key, &self.def, &env, &*writer)?
         };
         let def = &*self.def;
         let mut returned = Vec::new();
@@ -1020,20 +1019,24 @@ fn default_value(
     }
 }
 
-/// The row id of each of `rows`, found by its primary key (at positions `key`).
+/// The row id of each of `rows` (the live columns of `def`): found by its primary key (at
+/// positions `key`), or for a keyless table by the whole row.
 fn row_ids(
     rows: &[Vec<Value>],
     key: &[usize],
-    table: TableId,
+    def: &TableDef,
     env: &Env<'_>,
     writer: &dyn Writer,
 ) -> Result<Vec<RowId>> {
+    if key.is_empty() {
+        return writer.row_ids_of(def, rows, env.rc);
+    }
     let mut ids: Vec<RowId> = Vec::with_capacity(rows.len());
     for row in rows {
         env.rc.check_cancel()?;
         let k: Vec<Value> = key.iter().map(|&i| row[i].clone()).collect();
         let id = writer
-            .row_id_by_pk(table, &k)?
+            .row_id_by_pk(def.id, &k)?
             .ok_or_else(|| Error::InvalidQuery {
                 message: "a row the statement read has no primary-key entry".into(),
             })?;
