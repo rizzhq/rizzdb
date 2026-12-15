@@ -176,10 +176,10 @@ pub(super) fn eval_typed_expr(
                 )))
             }
         },
-        TypedExpr::BinOp { op, lhs, rhs, .. } => {
+        TypedExpr::BinOp { op, lhs, rhs, ty } => {
             let lv = eval_typed_expr(lhs, row, outer_rows)?;
             let rv = eval_typed_expr(rhs, row, outer_rows)?;
-            eval_arith(*op, lv, rv)
+            Value::eval_numeric_arith_to(op.numeric_op(), lv, rv, ty.as_data_type())
         }
         TypedExpr::Cmp { op, lhs, rhs } => {
             let lv = eval_typed_expr(lhs, row, outer_rows)?;

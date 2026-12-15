@@ -3,7 +3,7 @@
 use super::expr_eval::*;
 use crate::reader::Reader;
 use crate::{AggFunc, ResultSet};
-use rizzdb_core::{Error, Result, Value};
+use rizzdb_core::{DataType, Error, Result, Value};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -20,6 +20,8 @@ pub(crate) enum ExprAggState {
     Avg {
         distinct: Option<HashSet<SqlSetValue>>,
         acc: rizzdb_core::AvgAcc,
+        /// The argument's static type: a decimal average has the scale `AVG` of it states.
+        input: Option<DataType>,
     },
     Extreme {
         is_min: bool,
@@ -50,10 +52,12 @@ impl ExprAggState {
             AggFunc::Avg => Self::Avg {
                 distinct: None,
                 acc: rizzdb_core::AvgAcc::default(),
+                input: None,
             },
             AggFunc::AvgDistinct => Self::Avg {
                 distinct: Some(HashSet::new()),
                 acc: rizzdb_core::AvgAcc::default(),
+                input: None,
             },
             AggFunc::Min => Self::Extreme {
                 is_min: true,
@@ -68,12 +72,22 @@ impl ExprAggState {
 
     pub(crate) fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
         match agg {
-            rizzdb_sql::PlanAgg::Std(func, _) => Self::new(*func),
+            rizzdb_sql::PlanAgg::Std(func, arg) => {
+                Self::new(*func).with_input(arg.as_ref().and_then(|a| a.data_type()))
+            }
             rizzdb_sql::PlanAgg::StringAgg { distinct, .. } => Self::StringAgg {
                 distinct: distinct.then(HashSet::new),
                 buf: None,
             },
         }
+    }
+
+    /// The aggregate over an argument of static type `ty` (`None`: unknown).
+    pub(crate) fn with_input(mut self, ty: Option<DataType>) -> Self {
+        if let Self::Avg { input, .. } = &mut self {
+            *input = ty;
+        }
+        self
     }
 
     pub(crate) fn push_star(&mut self) {
@@ -121,7 +135,7 @@ impl ExprAggState {
                 *ints &= matches!(val, Value::Int64(_));
                 *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
-            Self::Avg { distinct, acc } => {
+            Self::Avg { distinct, acc, .. } => {
                 if let Some(set) = distinct {
                     let bytes = if crate::budget::metered() {
                         crate::budget::value_bytes(&val) + 16
@@ -248,7 +262,7 @@ impl ExprAggState {
                 ..
             } => acc.finish_int_sum(),
             Self::Sum { acc, .. } => Ok(acc.unwrap_or(Value::Null)),
-            Self::Avg { acc, .. } => acc.finish(),
+            Self::Avg { acc, input, .. } => acc.finish(input),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
             Self::StringAgg { buf, .. } => Ok(buf.map_or(Value::Null, |s| Value::text(&s))),
         }

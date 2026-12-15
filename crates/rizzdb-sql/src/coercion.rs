@@ -154,6 +154,10 @@ impl TypeCoercer {
             // Children are coerced where they stand: the nodes keep their allocations.
             TypedExpr::Cast { mut expr, target } => {
                 Self::coerce_in_place(&mut expr);
+                let target = match target {
+                    CastTarget::UnboundedNumeric => unbounded_numeric_target(expr.expr_type()),
+                    t => t,
+                };
                 TypedExpr::Cast { expr, target }
             }
             TypedExpr::Neg { mut expr, .. } => {
@@ -311,6 +315,21 @@ impl TypeCoercer {
                 ty: common,
             };
         }
+        // An untyped string literal compared by `NULLIF` takes the other operand's type (ADR-0062).
+        if name == "NULLIF" && args.len() == 2 {
+            for (lit, other) in [(0, 1), (1, 0)] {
+                if is_untyped_literal(&args[lit])
+                    && let Some(dt) = args[other].data_type()
+                    && dt != DataType::Text
+                {
+                    let inner = std::mem::replace(
+                        &mut args[lit],
+                        TypedExpr::Literal(Value::Null, ExprType::Null),
+                    );
+                    args[lit] = wrap_with_cast(inner, dt);
+                }
+            }
+        }
         let ty = TypedExpr::infer_func_type(&name, &args);
         TypedExpr::Func { name, args, ty }
     }
@@ -398,24 +417,35 @@ fn needs_branch_cast(branch_ty: ExprType, common_dt: DataType) -> bool {
         return false;
     };
     if common_dt.is_decimal() {
-        !t.is_decimal()
+        // A decimal of another scale too: every value carries the common type's scale.
+        !(t.decimal_scale_ge(common_dt) && common_dt.decimal_scale_ge(t))
     } else {
         t != common_dt
     }
 }
 
 fn wrap_with_cast(expr: TypedExpr, common_dt: DataType) -> TypedExpr {
-    let target = if common_dt.is_decimal()
-        && !DataType::decimal(38, 19).is_ok_and(|cap| cap.decimal_scale_ge(common_dt))
-    {
-        CastTarget::UnboundedNumeric
-    } else {
-        CastTarget::scalar(common_dt)
-    };
     TypedExpr::Cast {
         expr: Box::new(expr),
-        target,
+        target: CastTarget::scalar(common_dt),
     }
+}
+
+/// The scale of a bare `::numeric` over a value whose type states none (text, float, JSON, a
+/// parameter): the minimum scale of a decimal quotient (ADR-0026).
+const UNBOUNDED_NUMERIC_SCALE: u8 = 16;
+
+/// The cast a bare `::numeric` of an `input` expression stands for: every value of an expression
+/// has the scale of its static type (ADR-0026), so a decimal keeps its type, an integer becomes
+/// `Decimal(38, 0)`, and anything else `Decimal(38, 16)`.
+fn unbounded_numeric_target(input: ExprType) -> CastTarget {
+    let dt = match input {
+        ExprType::Known(dt) if dt.is_decimal() => Ok(dt),
+        ExprType::Known(DataType::Int64) => DataType::decimal(38, 0),
+        _ => DataType::decimal(38, UNBOUNDED_NUMERIC_SCALE),
+    };
+    // Both are valid decimal types.
+    dt.map_or(CastTarget::UnboundedNumeric, CastTarget::scalar)
 }
 
 fn apply_union_target_types(select: &mut BoundSelect, col_common: &[Option<DataType>]) {
@@ -632,31 +662,20 @@ mod tests {
     #[test]
     fn type_coercer_never_casts_unknown_or_incompatible_branches() {
         let cat = MemCatalog::new();
-        let sel = parse_select(
-            "SELECT CASE WHEN id = 1 THEN weight ELSE UPPER(tag) END, \
-             CASE WHEN id = 1 THEN weight ELSE $1 END FROM orders",
-        );
+        // Typed branches with no common type fail when bound, as in PostgreSQL.
+        let sel =
+            parse_select("SELECT CASE WHEN id = 1 THEN weight ELSE UPPER(tag) END FROM orders");
+        let err = bind_and_coerce_select(&cat, &sel, BindMode::Strict, &mut []).unwrap_err();
+        assert!(err.to_string().contains("cannot be matched"), "{err:?}");
+        let sel = parse_select("SELECT CASE WHEN id = 1 THEN weight ELSE $1 END FROM orders");
         let mut params = [None];
         let bound = bind_and_coerce_select(&cat, &sel, BindMode::Strict, &mut params).unwrap();
-        let TypedExpr::Case {
-            branches: b0,
-            else_expr: e0,
-            ty: ty0,
-            ..
-        } = &bound.projections[0].expr
-        else {
-            panic!("expected Case");
-        };
-        assert_eq!(*ty0, ExprType::Unknown);
-        assert!(matches!(b0[0].1, TypedExpr::Column(_)));
-        assert!(matches!(e0.as_deref(), Some(TypedExpr::Func { .. })));
-
         let TypedExpr::Case {
             branches: b1,
             else_expr: e1,
             ty: ty1,
             ..
-        } = &bound.projections[1].expr
+        } = &bound.projections[0].expr
         else {
             panic!("expected Case");
         };

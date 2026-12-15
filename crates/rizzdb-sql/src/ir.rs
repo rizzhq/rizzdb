@@ -1967,6 +1967,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .collect(),
             params,
         );
+        check_branch_types(
+            "CASE",
+            bound_branches
+                .iter()
+                .map(|(_, t)| t)
+                .chain(bound_else.as_ref()),
+        )?;
         let ty = ExprType::fold_common(
             bound_branches
                 .iter()
@@ -1993,6 +2000,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             .map(|a| self.bind_expr_inner(a, params))
             .collect::<Result<_>>()?;
         infer_func_params(name, &mut bound_args, params);
+        if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
+            check_branch_types(name, &bound_args)?;
+        }
         let ty = TypedExpr::infer_func_type(name, &bound_args);
         Ok(TypedExpr::Func {
             name: name.to_owned(),
@@ -2338,6 +2348,35 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
         }
         _ => {}
     }
+}
+
+/// Fails, as PostgreSQL does, when two typed result branches of `CASE`, `COALESCE`, `GREATEST`
+/// or `LEAST` have no common type (untyped string literals take their siblings' type, ADR-0062):
+/// a value of the expression must have the type its description states.
+fn check_branch_types<'a>(
+    context: &str,
+    branches: impl IntoIterator<Item = &'a TypedExpr>,
+) -> Result<()> {
+    let mut acc: Option<DataType> = None;
+    for e in branches {
+        if matches!(e, TypedExpr::Literal(Value::Text(_), _)) {
+            continue;
+        }
+        let Some(dt) = e.data_type() else {
+            continue;
+        };
+        acc = Some(match acc {
+            None => dt,
+            Some(prev) => prev.common_type(dt).ok_or_else(|| {
+                invalid(format!(
+                    "{context} types {} and {} cannot be matched",
+                    prev.pg_type_name(),
+                    dt.pg_type_name()
+                ))
+            })?,
+        });
+    }
+    Ok(())
 }
 
 /// Types each bare untyped `$n` in `exprs` as the common type of the typed ones.

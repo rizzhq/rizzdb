@@ -1236,11 +1236,77 @@ fn gen_portable_query(rng: &mut ChaCha8Rng, state: SchemaState) -> (String, bool
 /// Generates a RizzDB typed-extension query `(sql, ordered, float_fuzzy)` exercising mixed-scale
 /// `Decimal`, `JSON` (`u64 > i64::MAX`, `-0.0`, nested objects/arrays, mixed-type paths, dot-path
 /// sugar, `CAST`), and `FTS` / `bm25()`.
+/// A statement whose values are typed by expression rules: decimal arithmetic across scales,
+/// aggregates over products and quotients, `ROUND`, casts, and `CASE` / `COALESCE` / `GREATEST` /
+/// `LEAST` / `NULLIF` mixing untyped literals with typed branches (integral literals, valid
+/// beside integer and decimal operands alike). The type and value agreement
+/// oracle checks every one against its description.
+fn gen_typed_expr_query(rng: &mut ChaCha8Rng, state: SchemaState) -> (String, bool, bool) {
+    let third = if state.evolved { "fee_s3" } else { "price_s2" };
+    let operand = |rng: &mut ChaCha8Rng| -> String {
+        [
+            "price_s2",
+            "tax_s4",
+            third,
+            "id",
+            "DECIMAL '1.5'",
+            "2.125",
+            "3",
+            "(price_s2 * tax_s4)",
+        ][rng.random_range(0..8)]
+        .to_owned()
+    };
+    // `numeric_only`: the argument of an aggregate (no cast to text).
+    let expr = |rng: &mut ChaCha8Rng, numeric_only: bool| -> String {
+        let (a, b) = (operand(rng), operand(rng));
+        match rng.random_range(0..10) {
+            0 => format!("{a} + {b}"),
+            1 => format!("{a} - {b}"),
+            2 => format!("{a} * {b}"),
+            3 => format!("{a} / NULLIF({b}, 0)"),
+            4 => format!("ROUND({a} * {b}, {})", rng.random_range(0..4)),
+            5 => format!("CASE WHEN id % 2 = 0 THEN {a} ELSE '7' END"),
+            6 => format!("COALESCE({a}, '0', {b})"),
+            7 => format!(
+                "{}({a}, {b}, '1')",
+                ["GREATEST", "LEAST"][rng.random_range(0..2)]
+            ),
+            8 => format!("NULLIF({a}, '2')"),
+            _ => format!(
+                "CAST({a} AS {})",
+                ["NUMERIC", "NUMERIC(20, 3)", "FLOAT8", "TEXT"]
+                    [rng.random_range(0..if numeric_only { 3 } else { 4 })]
+            ),
+        }
+    };
+    if rng.random_bool(0.5) {
+        let (e1, e2) = (expr(rng, false), expr(rng, false));
+        let sql = format!(
+            "SELECT id, {e1} AS t1, {e2} AS t2 FROM catalog \
+             WHERE price_s2 IS NOT NULL ORDER BY id ASC"
+        );
+        (sql, true, false)
+    } else {
+        let e = expr(rng, true);
+        let agg = ["SUM", "AVG", "MIN", "MAX"][rng.random_range(0..4)];
+        let sql = format!(
+            "SELECT grp, {agg}({e}) AS a1, AVG(price_s2 * tax_s4) AS a2, \
+             SUM(price_s2 / NULLIF(tax_s4, 0)) AS a3 FROM catalog \
+             GROUP BY grp ORDER BY grp ASC"
+        );
+        // Float averages and casts to float compare within tolerance.
+        (sql, true, true)
+    }
+}
+
 fn gen_extension_query(
     rng: &mut ChaCha8Rng,
     state: SchemaState,
     has_fts: bool,
 ) -> (String, bool, bool) {
+    if rng.random_bool(0.35) {
+        return gen_typed_expr_query(rng, state);
+    }
     let choice_cap = if has_fts { 9 } else { 6 };
     match rng.random_range(0..choice_cap) {
         // 0: Mixed-scale Decimal in CASE, COALESCE, NULLIF, and WHERE comparison

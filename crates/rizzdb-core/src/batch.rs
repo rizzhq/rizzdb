@@ -453,7 +453,9 @@ impl Column {
     /// type).
     #[inline]
     pub fn push(&mut self, value: &Value) {
-        debug_assert!(
+        // Also in release builds with the type and value agreement oracle (feature `type-oracle`).
+        #[cfg(any(debug_assertions, feature = "type-oracle"))]
+        assert!(
             *value == Value::Null || self.data_type.admits(value),
             "{value:?} is not a {:?}",
             self.data_type

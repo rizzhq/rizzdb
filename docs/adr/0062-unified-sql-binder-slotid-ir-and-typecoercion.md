@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc]
+issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc, ISS-jazp]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -105,3 +105,12 @@ value is substituted as a literal, so it resolves the same way (PostgreSQL's uns
 type). `'name'::regclass` for a name that is no relation fails with SQLSTATE 42P01 instead of
 returning the text under an `int8` description.
 
+### 2026-12-15, ISS-jazp
+
+- **Branch types that cannot be matched fail when bound.** Typed result branches of `CASE`,
+  `COALESCE`, `GREATEST` and `LEAST` without a common type (`float8` and `text`, `int8` and
+  `bool`) fail with `InvalidQuery` ("CASE types float8 and text cannot be matched"), as in
+  PostgreSQL, whichever branch would run; untyped string literals still take their siblings'
+  type. They were described as `int8` and returned whichever branch's value ran.
+- **`NULLIF` with an untyped string literal** casts the literal to the other operand's type
+  (`NULLIF(price, '2.125')` compares decimals; `NULLIF(1, 'a')` fails as an invalid integer).
