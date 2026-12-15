@@ -42,6 +42,7 @@ STORAGE_CRATES = (
     "rizzdb",
     "rizzdb-bench",
     "rizzdb-demo-shop",
+    "rizzdb-exec",
     "rizzdb-query",
     "rizzdb-server",
     "rizzdb-txn",
