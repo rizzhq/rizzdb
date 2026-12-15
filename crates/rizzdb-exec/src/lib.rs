@@ -89,15 +89,25 @@ pub struct PreparedWrite {
 ///
 /// None yet; planning errors of later stages.
 pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
-    let BoundStatement::Delete(d) = stmt else {
-        return Ok(None);
-    };
-    let mut d = (**d).clone();
-    decorrelate::decorrelate(&mut d.target);
-    Ok(dml::plan_delete(&d, writer).map(|plan| PreparedWrite {
-        params: d.params.clone(),
-        plan,
-    }))
+    Ok(match stmt {
+        BoundStatement::Delete(d) => {
+            let mut d = (**d).clone();
+            decorrelate::decorrelate(&mut d.target);
+            dml::plan_delete(&d, writer).map(|plan| PreparedWrite {
+                params: d.params.clone(),
+                plan,
+            })
+        }
+        BoundStatement::Update(u) => {
+            let mut u = (**u).clone();
+            decorrelate::decorrelate(&mut u.target);
+            dml::plan_update(&u, writer).map(|plan| PreparedWrite {
+                params: u.params.clone(),
+                plan,
+            })
+        }
+        _ => None,
+    })
 }
 
 impl PreparedWrite {

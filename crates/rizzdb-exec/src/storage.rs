@@ -460,8 +460,9 @@ pub trait Writer: Storage {
     /// The read's error.
     fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>>;
 
-    /// Whether a table's foreign key references `t`.
-    fn referenced(&self, t: TableId) -> bool;
+    /// Whether a table's foreign key references `t`: any of its columns, or with `cols` one of
+    /// those.
+    fn referenced(&self, t: TableId, cols: Option<&[ColumnId]>) -> bool;
 
     /// Deletes the rows `ids` of `t`; how many it deleted.
     ///
@@ -469,6 +470,20 @@ pub trait Writer: Storage {
     ///
     /// The write's error.
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
+
+    /// Updates the columns `changed` of the rows `ids` of `t`: `compute` fills their new
+    /// values (in `changed` order) from each stored row; how many it updated.
+    ///
+    /// # Errors
+    ///
+    /// `compute`'s error, or the write's.
+    fn update_rows(
+        &mut self,
+        t: TableId,
+        ids: &[RowId],
+        changed: &[ColumnId],
+        compute: &mut dyn FnMut(&rizzdb_core::Row, &mut [Value]) -> Result<()>,
+    ) -> Result<usize>;
 }
 
 impl Writer for Txn<'_> {
@@ -476,16 +491,26 @@ impl Writer for Txn<'_> {
         Txn::row_id_by_pk(self, t, key)
     }
 
-    fn referenced(&self, t: TableId) -> bool {
+    fn referenced(&self, t: TableId, cols: Option<&[ColumnId]>) -> bool {
         self.live_tables().iter().any(|d| {
-            d.constraints
-                .foreign_keys
-                .iter()
-                .any(|fk| fk.parent_table == t)
+            d.constraints.foreign_keys.iter().any(|fk| {
+                fk.parent_table == t
+                    && cols.is_none_or(|cols| fk.parent_columns.iter().any(|c| cols.contains(c)))
+            })
         })
     }
 
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize> {
         Txn::delete_batch(self, t, ids)
+    }
+
+    fn update_rows(
+        &mut self,
+        t: TableId,
+        ids: &[RowId],
+        changed: &[ColumnId],
+        compute: &mut dyn FnMut(&rizzdb_core::Row, &mut [Value]) -> Result<()>,
+    ) -> Result<usize> {
+        Txn::update_batch_with(self, t, ids, changed, compute)
     }
 }
