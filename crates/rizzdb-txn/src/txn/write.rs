@@ -784,12 +784,7 @@ impl<'e> Txn<'e> {
                 rows
             };
             if !fetched.is_empty() {
-                let bytes: usize = fetched
-                    .iter()
-                    .map(|(_, _, r)| rizzdb_core::query_memory::row_entry_bytes(r))
-                    .sum();
-                let per_row = bytes.div_ceil(fetched.len()).max(1);
-                len = (crate::chunked::CHUNK_BYTES / per_row).clamp(1, BATCH);
+                len = chunk_len_for(&fetched, BATCH);
             }
             let mut committed = fetched.into_iter().peekable();
             for &id in chunk {
@@ -847,7 +842,12 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
 
-        for chunk in ids.chunks(BATCH) {
+        // Chunks sized as in `update_batch_with` (ADR-0067).
+        let (mut pos, mut len) = (0, 16);
+        while pos < ids.len() {
+            let chunk = &ids[pos..(pos + len).min(ids.len())];
+            pos += chunk.len();
+            rizzdb_core::check_query_cancel()?;
             committed_ids.clear();
             for &id in chunk {
                 if !self.writes.contains_key(&(t, id)) {
@@ -868,6 +868,9 @@ impl<'e> Txn<'e> {
                 self.pin.check_live()?;
                 rows
             };
+            if !fetched.is_empty() {
+                len = chunk_len_for(&fetched, BATCH);
+            }
             let mut committed = fetched.into_iter().peekable();
             for &id in chunk {
                 let (current, prev_len) = match self.writes.get(&(t, id)) {
@@ -1276,4 +1279,16 @@ impl<'e> Txn<'e> {
         }
         Ok(w)
     }
+}
+
+/// The ids of the next chunk of a batched write: about [`crate::chunked::CHUNK_BYTES`] of rows
+/// sized like `fetched` (non-empty), at most `max`, so wide rows do not multiply an id bound
+/// into gigabytes (ADR-0067).
+fn chunk_len_for(fetched: &[(RowId, Timestamp, Row)], max: usize) -> usize {
+    let bytes: usize = fetched
+        .iter()
+        .map(|(_, _, r)| rizzdb_core::query_memory::row_entry_bytes(r))
+        .sum();
+    let per_row = bytes.div_ceil(fetched.len()).max(1);
+    (crate::chunked::CHUNK_BYTES / per_row).clamp(1, max)
 }

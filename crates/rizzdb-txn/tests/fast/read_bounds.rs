@@ -372,3 +372,75 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
         }
     }
 }
+
+/// Table streams of wide rows hand over batches of about 4 MiB of values, not of
+/// `stream_batch_rows` rows: whole rows and projected columns, over rows in runs and in the
+/// memtable, for row and column tables (ADR-0067).
+#[test]
+fn wide_row_streams_hand_over_byte_bounded_batches() {
+    const WIDE: usize = 1 << 20;
+    const N: i64 = 24;
+    for (name, column) in [("lsm", false), ("column", true)] {
+        let cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            column_primary_tables: if column {
+                vec!["wide".to_owned()]
+            } else {
+                Vec::new()
+            },
+            test: TestHooks {
+                work_batch: 1024,
+                ..TestHooks::default()
+            },
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(11)), cfg).unwrap();
+        let c = |name: &str, data_type| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable: false,
+        };
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "wide".to_owned(),
+                columns: vec![c("id", DataType::Int64), c("v", DataType::Text)],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .unwrap();
+        for half in 0..2 {
+            let mut tx = e.begin();
+            for id in (half * N / 2 + 1)..=((half + 1) * N / 2) {
+                let v = format!("{id}{}", "w".repeat(WIDE));
+                tx.insert(t, Row::new(vec![Value::Int64(id), Value::text(&v)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            if half == 0 {
+                e.checkpoint().unwrap(); // half the rows in runs, half in the memtable
+            }
+        }
+        let tx = e.begin();
+        let cols = [ColumnId::new(0), ColumnId::new(1)];
+        let streams: [(&str, rizzdb_txn::BatchStream<'_>); 2] = [
+            ("rows_columns", tx.rows_columns(t, &cols).unwrap()),
+            ("table_columns", tx.table_columns(t, &cols, &[]).unwrap()),
+        ];
+        for (read, stream) in streams {
+            let (mut rows, mut batches) = (0, 0);
+            for batch in stream {
+                let batch = batch.unwrap();
+                batches += 1;
+                rows += batch.len();
+                let bytes = rizzdb_core::query_memory::batch_bytes(&batch);
+                assert!(
+                    bytes <= 6 * WIDE,
+                    "{name} {read}: a batch of {} rows holds {bytes} bytes",
+                    batch.len()
+                );
+            }
+            assert_eq!(rows, usize::try_from(N).unwrap(), "{name} {read}");
+            assert!(batches >= 6, "{name} {read}: {batches} batches");
+        }
+    }
+}

@@ -568,10 +568,24 @@ impl Column {
     /// If this column is `ColumnVec::Dict` with more than `max_codes` distinct entries,
     /// materializes it in place into `ColumnVec::Text` and returns `true`.
     pub fn materialize_dict_if_over(&mut self, max_codes: usize) -> bool {
+        self.materialize_dict_if_over_limits(max_codes, usize::MAX)
+    }
+
+    /// Like [`Column::materialize_dict_if_over`], also materializing a dictionary whose
+    /// strings hold more than `max_bytes`.
+    pub fn materialize_dict_if_over_limits(&mut self, max_codes: usize, max_bytes: usize) -> bool {
         let ColumnVec::Dict(d) = &self.data else {
             return false;
         };
-        if d.code_count() <= max_codes {
+        if d.code_count() <= max_codes
+            && (max_bytes == usize::MAX
+                || d.dict
+                    .iter()
+                    .chain(d.extra().iter())
+                    .map(|s| s.len())
+                    .sum::<usize>()
+                    <= max_bytes)
+        {
             return false;
         }
         let mut out = Vec::with_capacity(d.codes.len());
