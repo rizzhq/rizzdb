@@ -9,8 +9,8 @@ use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{
-    Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, SqlSetKey, TableDef, TableId,
-    Value,
+    Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, SqlSetKey, TableDef,
+    TableId, Value,
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
@@ -269,8 +269,8 @@ fn expr_type(e: &TypedExpr) -> DataType {
 }
 
 /// Whether the evaluator runs `e` here: no aggregate, subquery, correlated or unresolved
-/// column, and only functions of `funcs` (not the full-text and JSON-path ones, which are
-/// access paths, nor those reading the system catalog).
+/// column, and only functions of `funcs` (not the full-text ones, which the full-text path
+/// computes, nor those reading the system catalog).
 fn covered(e: &TypedExpr) -> bool {
     let mut ok = true;
     walk(e, |n| match n {
@@ -456,16 +456,21 @@ impl SelectPlan {
         if let Some(f) = &t.fts {
             let batches = fts::open(f, t.table, &t.def, columns, env, storage, || {
                 let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
-                Self::read(t, read, storage)
+                Self::read(t, read, env, storage)
             })?;
             return Ok((Input::Table(batches), false));
         }
         let (read, exact) = choose(&t.facts, &target, keep, env, storage)?;
-        Ok((Input::Table(Self::read(t, read, storage)?), exact))
+        Ok((Input::Table(Self::read(t, read, env, storage)?), exact))
     }
 
     /// The batches of `read`.
-    fn read<'a>(t: &'a TableSource, read: Read, storage: &'a dyn Storage) -> Result<Batches<'a>> {
+    fn read<'a>(
+        t: &'a TableSource,
+        read: Read,
+        env: &Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Batches<'a>> {
         let columns: &'a [ColumnId] = &t.columns;
         Ok(match read {
             Read::Full => storage.scan(t.table, columns, &[])?,
@@ -481,6 +486,11 @@ impl SelectPlan {
                 Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &[])?,
                 other => Box::new(std::iter::once(other)),
             },
+            Read::Rows(ids) => {
+                let mut held = Reservation::new(env.rc);
+                held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
+                crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))
+            }
         })
     }
 }

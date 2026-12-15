@@ -19,9 +19,6 @@ use crate::storage::{Batches, Storage};
 /// match.
 const TOP_K_MAX_ASK: usize = 4_096;
 
-/// Rows fetched per batch of a read of matching rows.
-const FETCH_ROWS: usize = 1_024;
-
 /// Whether `name` is a full-text function.
 pub(crate) fn is_fts(name: &str) -> bool {
     matches!(name, "FTS_MATCH" | "FTS_MATCH_COLS" | "BM25")
@@ -334,13 +331,7 @@ pub(crate) fn open<'a>(
     let batches: Batches<'a> = match matched {
         Some(m) => {
             let ids: Vec<RowId> = m.iter().map(RowId::new).collect();
-            Box::new(Fetch {
-                storage,
-                table: t,
-                columns,
-                ids,
-                at: 0,
-            })
+            crate::storage::rows_by_ids(storage, t, columns, ids, None)
         }
         None => fallback()?,
     };
@@ -485,29 +476,6 @@ fn in_order(batch: Batch, order: &[RowId]) -> Batch {
     Batch {
         row_ids: rows.iter().map(|r| batch.row_ids[*r]).collect(),
         columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
-    }
-}
-
-/// The rows of `ids` (ascending), fetched a batch at a time.
-struct Fetch<'a> {
-    storage: &'a dyn Storage,
-    table: TableId,
-    columns: &'a [ColumnId],
-    ids: Vec<RowId>,
-    at: usize,
-}
-
-impl Iterator for Fetch<'_> {
-    type Item = Result<Batch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.ids.len() {
-            return None;
-        }
-        let end = self.ids.len().min(self.at + FETCH_ROWS);
-        let ids = &self.ids[self.at..end];
-        self.at = end;
-        Some(self.storage.rows_by_id(self.table, ids, self.columns))
     }
 }
 
