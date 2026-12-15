@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cost;
 pub mod ctx;
 pub mod expr;
+mod fts;
 pub mod funcs;
 mod regex;
 mod select;

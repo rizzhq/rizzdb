@@ -16,6 +16,7 @@ use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, Typ
 
 use crate::access::{Facts, PkKey, Points, Read, Target, choose};
 use crate::expr::{Env, eval_row};
+use crate::fts::{self, Fts, TopK};
 use crate::storage::{Batches, Storage};
 use crate::vector::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
 
@@ -69,6 +70,8 @@ struct TableSource {
     /// The columns the plan reads, in slot order.
     columns: Vec<ColumnId>,
     facts: Facts,
+    /// The full-text calls, computed as the columns after `columns`.
+    fts: Option<Fts>,
 }
 
 /// Plans `s`, or `None` when its shape is outside this slice.
@@ -95,19 +98,34 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         };
         sort.push((pos, o.order));
     }
-    let all = outputs.iter().chain(s.filter.iter());
+    let mut filter = s.filter.clone();
+    // Full-text calls become columns computed after the table's (slot `base + k`).
+    let mut calls = Vec::new();
+    let has_fts = outputs.iter().chain(filter.iter()).any(has_fts);
+    if has_fts {
+        let Some(BoundFrom::Table { def, .. }) = &s.from else {
+            return None;
+        };
+        let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        for e in outputs.iter_mut().chain(filter.iter_mut()) {
+            if !fts::extract(e, slots.len(), &slots, &mut calls) {
+                return None;
+            }
+        }
+    }
+    let all = outputs.iter().chain(filter.iter());
     let mut exprs: Vec<&TypedExpr> = all.collect();
     exprs.extend(s.limit_expr.iter().chain(s.offset_expr.iter()));
     if outputs.is_empty() || !exprs.iter().all(|e| covered(e)) {
         return None;
     }
-    let mut filter = s.filter.clone();
     let source = match &s.from {
         None => Source::OneRow,
         Some(BoundFrom::Table { table_id, def, .. }) => {
             let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+            let base = slots.len();
             let mut read = Vec::new();
-            for e in outputs.iter().chain(s.filter.iter()) {
+            for e in outputs.iter().chain(filter.iter()) {
                 collect_slots(e, &mut read);
             }
             read.sort_unstable();
@@ -115,13 +133,18 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
             let order = sort
                 .iter()
                 .map(|(pos, o)| match &outputs[*pos] {
-                    TypedExpr::Column(b) if b.depth == 0 => Some((b.slot.0, *o)),
+                    TypedExpr::Column(b) if b.depth == 0 && b.slot.0 < base => Some((b.slot.0, *o)),
                     _ => None,
                 })
                 .collect();
             let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
             let facts = Facts::new(s.filter.as_ref(), order, limited);
-            let columns = read.iter().map(|s| slots[*s]).collect();
+            let columns = read
+                .iter()
+                .filter(|s| **s < base)
+                .map(|s| slots[*s])
+                .collect();
+            let fts = has_fts.then(|| fts_of(s, calls, filter.as_ref(), &outputs, &sort, base));
             for e in outputs.iter_mut().chain(filter.iter_mut()) {
                 remap(e, &read);
             }
@@ -132,6 +155,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
                 slots,
                 columns,
                 facts,
+                fts,
             }))
         }
         Some(_) => return None,
@@ -144,7 +168,10 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         (None, None) => None,
     };
     let point = match &source {
-        Source::Table(t) => PointGet::of(t, &outputs, s.distinct || !sort.is_empty()),
+        Source::Table(t) if t.fts.is_none() => {
+            PointGet::of(t, &outputs, s.distinct || !sort.is_empty())
+        }
+        Source::Table(_) => None,
         Source::OneRow => None,
     }
     .filter(|_| matches!(s.offset, None | Some(0)) && s.offset_expr.is_none())
@@ -167,6 +194,74 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         offset: count(s.offset, &s.offset_expr).unwrap_or(Count::Const(0)),
         limit: count(s.limit, &s.limit_expr),
     })
+}
+
+/// The full-text read of `s`, whose calls `calls` are the columns from slot `base` of the
+/// rewritten `filter` and `outputs`.
+fn fts_of(
+    s: &BoundSelect,
+    calls: Vec<fts::Call>,
+    filter: Option<&TypedExpr>,
+    outputs: &[TypedExpr],
+    sort: &[(usize, Order)],
+    base: usize,
+) -> Fts {
+    let call_at = |e: &TypedExpr| match e {
+        TypedExpr::Column(b) if b.depth == 0 && b.slot.0 >= base => Some(b.slot.0 - base),
+        _ => None,
+    };
+    let mut conjuncts = Vec::new();
+    if let Some(f) = filter {
+        split_and(f, &mut conjuncts);
+    }
+    let wheres: Vec<usize> = conjuncts
+        .iter()
+        .filter_map(|c| call_at(c).filter(|k| calls[*k].is_match()))
+        .collect();
+    let only_wheres = !wheres.is_empty() && wheres.len() == conjuncts.len();
+    let reads_call = |e: &TypedExpr| {
+        let mut found = false;
+        walk(e, |n| found |= call_at(n).is_some());
+        found
+    };
+    let top_k = match (sort.split_first(), s.limit, s.offset_expr.is_none()) {
+        (Some(((pos, order), rest)), Some(limit), true)
+            if only_wheres && !s.distinct && s.limit_expr.is_none() && order.is_desc() =>
+        {
+            let bm25 = call_at(&outputs[*pos]).filter(|k| !calls[*k].is_match());
+            let ties_ok = rest.iter().all(|(p, _)| {
+                let e = &outputs[*p];
+                !reads_call(e)
+                    && !matches!(e, TypedExpr::Column(b) if b.data_type == DataType::Json)
+            });
+            let ask = s.offset.unwrap_or(0).saturating_add(limit);
+            bm25.filter(|_| ties_ok)
+                .and_then(|k| TopK::of(k, !rest.is_empty(), ask))
+        }
+        _ => None,
+    };
+    Fts {
+        calls,
+        wheres,
+        top_k,
+    }
+}
+
+fn split_and<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
+    if let TypedExpr::And(a, b) = e {
+        split_and(a, out);
+        split_and(b, out);
+    } else {
+        out.push(e);
+    }
+}
+
+fn has_fts(e: &TypedExpr) -> bool {
+    let mut found = false;
+    walk(e, |n| {
+        found |= matches!(n, TypedExpr::Func { name, .. } if fts::is_fts(name));
+    });
+    found
 }
 
 fn expr_type(e: &TypedExpr) -> DataType {
@@ -358,8 +453,21 @@ impl SelectPlan {
             read_cols: columns.len(),
             pk: t.pk.as_ref(),
         };
+        if let Some(f) = &t.fts {
+            let batches = fts::open(f, t.table, &t.def, columns, env, storage, || {
+                let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
+                Self::read(t, read, storage)
+            })?;
+            return Ok((Input::Table(batches), false));
+        }
         let (read, exact) = choose(&t.facts, &target, keep, env, storage)?;
-        let batches: Batches<'a> = match read {
+        Ok((Input::Table(Self::read(t, read, storage)?), exact))
+    }
+
+    /// The batches of `read`.
+    fn read<'a>(t: &'a TableSource, read: Read, storage: &'a dyn Storage) -> Result<Batches<'a>> {
+        let columns: &'a [ColumnId] = &t.columns;
+        Ok(match read {
             Read::Full => storage.scan(t.table, columns, &[])?,
             Read::Nothing => Box::new(std::iter::empty()),
             Read::Points(keys) => {
@@ -373,8 +481,7 @@ impl SelectPlan {
                 Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &[])?,
                 other => Box::new(std::iter::once(other)),
             },
-        };
-        Ok((Input::Table(batches), exact))
+        })
     }
 }
 

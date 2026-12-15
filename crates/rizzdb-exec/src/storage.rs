@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, TableDef, TableId, Value,
-    ValueRange,
+    Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, RowId, TableDef, TableId,
+    Value, ValueRange,
 };
-use rizzdb_txn::Txn;
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
+use rizzdb_txn::{Candidates, Txn};
 
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
 pub type Batches<'a> = Box<dyn Iterator<Item = Result<Batch>> + 'a>;
@@ -98,6 +98,40 @@ pub trait Storage {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>>;
+
+    /// The visible rows of `t` among `ids`, in `RowId` order (missing ones skipped).
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
+
+    /// The rows (sequences) the full-text `query` matches in index `index`, among `within`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or non-full-text index; the read's error.
+    fn fts_matched(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&Candidates>,
+    ) -> Result<Candidates>;
+
+    /// Up to `limit` rows the full-text `query` matches in index `index` among `within`, by
+    /// descending BM25 score with their scores; with `ties`, every row tied with the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Storage::fts_matched`].
+    fn fts_ranked(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&Candidates>,
+        limit: usize,
+        ties: bool,
+    ) -> Result<Vec<(RowId, f32)>>;
 }
 
 impl Storage for Txn<'_> {
@@ -212,6 +246,34 @@ impl Storage for Txn<'_> {
         Ok(Box::new(Txn::index_ranges_cursor(
             self, i, ranges, keep, false, columns,
         )?))
+    }
+
+    fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
+        Txn::fetch_rows_columns(self, t, ids, columns)
+    }
+
+    fn fts_matched(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&Candidates>,
+    ) -> Result<Candidates> {
+        Ok(Txn::fts_search(self, index, query, within, 0)?.matched)
+    }
+
+    fn fts_ranked(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&Candidates>,
+        limit: usize,
+        ties: bool,
+    ) -> Result<Vec<(RowId, f32)>> {
+        if ties {
+            Txn::fts_rank_scored_with_ties(self, index, query, within, limit)
+        } else {
+            Txn::fts_rank_scored(self, index, query, within, limit)
+        }
     }
 }
 
