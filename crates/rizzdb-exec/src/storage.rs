@@ -500,6 +500,39 @@ pub trait Writer: Storage {
     /// The write's error (a duplicate key, a violated column invariant).
     fn update_row(&mut self, t: TableId, id: RowId, row: rizzdb_core::Row) -> Result<()>;
 
+    /// Checks the outgoing foreign keys of `row` of `def`.
+    ///
+    /// # Errors
+    ///
+    /// `ForeignKeyViolation` for a missing parent key; the read's error.
+    fn check_foreign_keys(&mut self, def: &TableDef, row: &rizzdb_core::Row) -> Result<()>;
+
+    /// Applies the `ON DELETE` actions of the keys referencing `def`, whose rows `deleted`
+    /// the statement deleted.
+    ///
+    /// # Errors
+    ///
+    /// The violation a `RESTRICT` or `NO ACTION` key reports; a cascaded write's error.
+    fn parent_deleted(
+        &mut self,
+        def: &TableDef,
+        deleted: &[rizzdb_core::Row],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<()>;
+
+    /// Applies the `ON UPDATE` actions of the keys referencing `def`, whose rows the statement
+    /// changed from `.0` to `.1`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parent_deleted`].
+    fn parent_updated(
+        &mut self,
+        def: &TableDef,
+        changed: &[(rizzdb_core::Row, rizzdb_core::Row)],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<()>;
+
     /// Inserts `row` (every column, dropped ones `NULL`) into `t`.
     ///
     /// # Errors
@@ -542,6 +575,28 @@ impl Writer for Txn<'_> {
 
     fn insert_row(&mut self, t: TableId, row: rizzdb_core::Row) -> Result<RowId> {
         Txn::insert(self, t, row)
+    }
+
+    fn check_foreign_keys(&mut self, def: &TableDef, row: &rizzdb_core::Row) -> Result<()> {
+        crate::fk::check_row(self, def, row)
+    }
+
+    fn parent_deleted(
+        &mut self,
+        def: &TableDef,
+        deleted: &[rizzdb_core::Row],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<()> {
+        crate::fk::parent_deleted(self, def, deleted, 0, rc)
+    }
+
+    fn parent_updated(
+        &mut self,
+        def: &TableDef,
+        changed: &[(rizzdb_core::Row, rizzdb_core::Row)],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<()> {
+        crate::fk::parent_updated(self, def, changed, 0, rc)
     }
 
     fn unique_indexes(&self, t: TableId) -> Vec<(rizzdb_core::IndexId, Vec<ColumnId>)> {

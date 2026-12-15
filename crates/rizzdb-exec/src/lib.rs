@@ -19,6 +19,7 @@ mod decorrelate;
 pub mod distinct;
 mod dml;
 pub mod expr;
+mod fk;
 mod fts;
 pub mod funcs;
 mod join;

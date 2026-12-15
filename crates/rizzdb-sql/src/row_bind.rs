@@ -361,6 +361,29 @@ fn remap_slots(e: &mut TypedExpr, used: &[usize]) {
     }
 }
 
+/// The `CHECK` constraints of `def` (name, expression over its row).
+///
+/// # Errors
+///
+/// A constraint that no longer parses or binds against the table.
+pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
+    let binder = RowBinder::new(RowScope::Table(def))?;
+    let check = RowClause {
+        place: "in CHECK constraint",
+        params: false,
+    };
+    def.constraints
+        .checks
+        .iter()
+        .map(|c| {
+            Ok((
+                c.name.clone(),
+                binder.bind(&crate::parser::parse_sql_expr(&c.expr)?, check)?,
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

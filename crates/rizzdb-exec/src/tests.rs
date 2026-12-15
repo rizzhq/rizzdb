@@ -943,14 +943,11 @@ fn update_by_filter_with_expressions_defaults_and_returning() {
         rows,
         vec![vec![Value::Null], vec![Value::Null], vec![Value::Int64(9)]]
     );
-    // An assigned key column is not covered yet.
-    let txn = e.begin();
-    let bound = rizzdb_sql::bind(
-        &rizzdb_sql::parse("UPDATE t SET k = 1").unwrap(),
-        &Cat(&txn),
-        &[],
-    );
-    assert!(prepare_write(&bound.unwrap(), &txn).unwrap().is_none());
+    // Storage refuses a primary-key change, as for the old engine.
+    assert!(matches!(
+        write(&e, "UPDATE t SET k = k + 100 WHERE k < 2", &[]),
+        Err(rizzdb_core::Error::PrimaryKeyChanged { .. })
+    ));
 }
 
 #[test]
@@ -1030,4 +1027,71 @@ fn insert_on_conflict_do_nothing_and_do_update() {
     )
     .unwrap();
     assert!(prepare_write(&bound, &txn).is_err());
+}
+
+/// Adds `name(id INT64 PRIMARY KEY, p INT64 NULL REFERENCES t(k))` whose key deletes by
+/// `on_delete`.
+fn child(e: &Engine, name: &str, on_delete: rizzdb_core::ForeignKeyAction) {
+    let col = |name: &str, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable,
+    };
+    let parent = e.begin_read_only().table("t").unwrap();
+    e.create_table_with_options(
+        TableDefInput {
+            name: name.to_owned(),
+            columns: vec![col("id", false), col("p", true)],
+            primary_key: vec![ColumnId::ZERO],
+        },
+        None,
+        rizzdb_core::TableConstraints {
+            foreign_keys: vec![rizzdb_core::ForeignKeyConstraint {
+                name: None,
+                columns: vec![ColumnId::new(1)],
+                parent_table: parent,
+                parent_columns: vec![ColumnId::ZERO],
+                on_delete,
+                on_update: rizzdb_core::ForeignKeyAction::NoAction,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn foreign_keys_check_children_and_act_on_deleted_parents() {
+    use rizzdb_core::{Error, ForeignKeyAction};
+    let e = engine();
+    child(&e, "c", ForeignKeyAction::Cascade);
+    child(&e, "d", ForeignKeyAction::SetNull);
+    child(&e, "r", ForeignKeyAction::Restrict);
+    write(&e, "INSERT INTO c VALUES (1, 1), (2, 2), (3, NULL)", &[]).unwrap();
+    write(&e, "INSERT INTO d VALUES (1, 1), (2, 2)", &[]).unwrap();
+    write(&e, "INSERT INTO r VALUES (1, 5)", &[]).unwrap();
+    assert!(matches!(
+        write(&e, "INSERT INTO c VALUES (4, 42)", &[]),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+    assert!(matches!(
+        write(&e, "UPDATE d SET p = 42 WHERE id = 1", &[]),
+        Err(Error::ForeignKeyViolation { .. })
+    ));
+    assert_eq!(
+        write(&e, "DELETE FROM t WHERE k = 1", &[]).unwrap(),
+        (1, None)
+    );
+    assert_eq!(
+        ints(&run(&e, "SELECT id FROM c ORDER BY id", &[]).unwrap()),
+        vec![2, 3]
+    );
+    assert_eq!(
+        run(&e, "SELECT p FROM d ORDER BY id", &[]).unwrap(),
+        vec![vec![Value::Null], vec![Value::Int64(2)]]
+    );
+    assert!(matches!(
+        write(&e, "DELETE FROM t WHERE k = 5", &[]),
+        Err(Error::RestrictViolation { .. })
+    ));
 }

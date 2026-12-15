@@ -44,6 +44,8 @@ pub(crate) struct Insert {
 struct Conflict {
     arbiter: Arbiter,
     update: Option<ConflictUpdate>,
+    /// Whether a foreign key references the table: its actions apply to updated rows.
+    referenced: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +81,10 @@ pub(crate) struct Update {
     changed: Vec<ColumnId>,
     assigns: Vec<Assign>,
     checks: Vec<(Option<String>, RowSlots)>,
+    /// Whether an assigned column is in a foreign key of the table (its new rows are
+    /// checked) or one referencing it (its actions apply).
+    child_keys: bool,
+    parent_keys: bool,
     returning: Option<Returning>,
 }
 
@@ -133,6 +139,9 @@ impl RowSlots {
 #[derive(Clone, Debug)]
 pub(crate) struct Delete {
     table: TableId,
+    def: Arc<TableDef>,
+    /// Whether a foreign key references the table: its actions apply to the deleted rows.
+    referenced: bool,
     target: Statement,
     /// The position of each primary-key column among the target's columns.
     key: Vec<usize>,
@@ -189,10 +198,9 @@ impl Capture {
     }
 }
 
-/// Plans `d`, or `None` when its shape is not covered: a table without a primary key, or one
-/// a foreign key references.
+/// Plans `d`, or `None` when its shape is not covered: a table without a primary key.
 pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write> {
-    if d.def.primary_key.is_empty() || writer.referenced(d.table, None) {
+    if d.def.primary_key.is_empty() {
         return None;
     }
     let live: Vec<_> = d.def.live_columns().map(|(id, _)| id).collect();
@@ -210,28 +218,27 @@ pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write>
     };
     Some(Write::Delete(Box::new(Delete {
         table: d.table,
+        def: d.def.clone(),
+        referenced: writer.referenced(d.table, None),
         target,
         key,
         returning,
     })))
 }
 
-/// Plans `u`, or `None` when its shape is not covered: a table without a primary key, an
-/// assigned key or foreign-key column, or one a foreign key references.
+/// Plans `u`, or `None` when its shape is not covered: a table without a primary key.
 pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write> {
     let def = &u.def;
     let changed: Vec<ColumnId> = u.assignments.iter().map(|(id, _)| *id).collect();
-    if def.primary_key.is_empty()
-        || changed.iter().any(|id| def.is_key_column(*id))
-        || def
-            .constraints
-            .foreign_keys
-            .iter()
-            .any(|fk| fk.columns.iter().any(|c| changed.contains(c)))
-        || writer.referenced(u.table, Some(&changed))
-    {
+    if def.primary_key.is_empty() {
         return None;
     }
+    let child_keys = def
+        .constraints
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.columns.iter().any(|c| changed.contains(c)));
+    let parent_keys = writer.referenced(u.table, Some(&changed));
     let live: Vec<_> = def.live_columns().map(|(id, _)| id).collect();
     let key = def
         .primary_key
@@ -262,23 +269,20 @@ pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write>
         changed,
         assigns,
         checks,
+        child_keys,
+        parent_keys,
         returning,
     })))
 }
 
-/// Plans `i`, or `None` when its shape is not covered: a table with a foreign key, or an
-/// `ON CONFLICT` on a table a foreign key references.
+/// Plans `i`, or `None` when an expression's shape is not covered.
 ///
 /// # Errors
 ///
 /// `InvalidQuery` for `ON CONFLICT` columns no unique constraint matches.
 pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option<Write>> {
     let def = &i.def;
-    if !def.constraints.foreign_keys.is_empty()
-        || (i.on_conflict.is_some() && writer.referenced(i.table, None))
-    {
-        return Ok(None);
-    }
+
     let conflict = match &i.on_conflict {
         None => None,
         Some(oc) => {
@@ -303,7 +307,11 @@ pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option
                     })
                 }
             };
-            Some(Conflict { arbiter, update })
+            Some(Conflict {
+                arbiter,
+                update,
+                referenced: writer.referenced(i.table, None),
+            })
         }
     };
     Ok(plan_insert_rows(i, conflict))
@@ -559,16 +567,36 @@ impl Write {
 
 impl Delete {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
-        let (rows, _held) = collect(&self.target, env, &*writer)?;
+        let (rows, mut _held) = collect(&self.target, env, &*writer)?;
         let ids = row_ids(&rows, &self.key, self.table, &env, &*writer)?;
         for row in &rows {
             cap.key(|| Some(self.key.iter().map(|&i| row[i].clone()).collect()));
         }
+        // The deleted rows whole, for the actions of the keys referencing them.
+        let deleted = if self.referenced {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in &ids {
+                env.rc.check_cancel()?;
+                if let Some(row) = writer.row(self.table, *id)? {
+                    _held.grow(
+                        row.values()
+                            .iter()
+                            .map(rizzdb_core::query_memory::value_bytes)
+                            .sum(),
+                    )?;
+                    rows.push(row);
+                }
+            }
+            rows
+        } else {
+            Vec::new()
+        };
         let affected = if ids.is_empty() {
             0
         } else {
             writer.delete_rows(self.table, &ids)?
         };
+        writer.parent_deleted(&self.def, &deleted, env.rc)?;
         let returning = self
             .returning
             .as_ref()
@@ -636,8 +664,47 @@ impl Update {
             }
             Ok(())
         };
+        let row_level = self.child_keys
+            || self.parent_keys
+            || self.changed.iter().any(|id| def.is_key_column(*id));
         let affected = if ids.is_empty() {
             0
+        } else if row_level {
+            // One row at a time: a key may move, and the foreign keys see each old and new row.
+            let mut changed_rows = Vec::new();
+            let mut out = vec![Value::Null; self.changed.len()];
+            let mut n = 0;
+            for id in &ids {
+                let Some(old) = writer.row(self.table, *id)? else {
+                    continue;
+                };
+                compute(&old, &mut out)?;
+                let mut values: Vec<Value> = (0..def.columns.len())
+                    .map(|i| {
+                        old.slot(def, ColumnId::new(u16::try_from(i).expect("fits")))
+                            .clone()
+                    })
+                    .collect();
+                for (c, v) in self.changed.iter().zip(&out) {
+                    values[c.index()] = v.clone();
+                }
+                let new = Row::new(values);
+                writer.update_row(self.table, *id, new.clone())?;
+                if self.parent_keys {
+                    changed_rows.push((old, new));
+                }
+                n += 1;
+            }
+            writer.parent_updated(def, &changed_rows, env.rc)?;
+            if self.child_keys {
+                for id in &ids {
+                    env.rc.check_cancel()?;
+                    if let Some(row) = writer.row(self.table, *id)? {
+                        writer.check_foreign_keys(def, &row)?;
+                    }
+                }
+            }
+            n
         } else {
             writer.update_rows(self.table, &ids, &self.changed, &mut compute)?
         };
@@ -663,6 +730,12 @@ impl Insert {
         // The rows this statement inserted or updated: `DO UPDATE` may not touch one twice.
         let mut targets: std::collections::HashSet<RowId> = std::collections::HashSet::new();
         let track = self.conflict.as_ref().is_some_and(|c| c.update.is_some());
+        let has_fks = !def.constraints.foreign_keys.is_empty();
+        let parent_refs = self.conflict.as_ref().is_some_and(|c| c.referenced);
+        // Rows to check against their parents once all are written (a row may reference one
+        // the same statement writes), and the conflict updates of referenced rows.
+        let mut fk_rows: Vec<RowId> = Vec::new();
+        let mut parent_changes: Vec<(Row, Row)> = Vec::new();
         let mut record = |row: &Row| -> Result<()> {
             cap.key(|| {
                 (!def.primary_key.is_empty()).then(|| {
@@ -735,6 +808,12 @@ impl Insert {
                 }
                 let updated = self.finish_row(values, &env)?;
                 record(&updated)?;
+                if has_fks {
+                    fk_rows.push(rid);
+                }
+                if parent_refs {
+                    parent_changes.push((existing, updated.clone()));
+                }
                 writer.update_row(self.table, rid, updated)?;
                 targets.insert(rid);
                 affected += 1;
@@ -744,6 +823,9 @@ impl Insert {
             let rid = writer.insert_row(self.table, row)?;
             if track {
                 targets.insert(rid);
+            }
+            if has_fks {
+                fk_rows.push(rid);
             }
             affected += 1;
             Ok(())
@@ -790,6 +872,13 @@ impl Insert {
                     }
                     write(values, writer)?;
                 }
+            }
+        }
+        writer.parent_updated(def, &parent_changes, env.rc)?;
+        for rid in fk_rows {
+            env.rc.check_cancel()?;
+            if let Some(row) = writer.row(self.table, rid)? {
+                writer.check_foreign_keys(def, &row)?;
             }
         }
         let returning = self
