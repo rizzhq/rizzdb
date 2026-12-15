@@ -61,7 +61,7 @@ fn nested(e: &mut TypedExpr, next: &mut usize) {
     e.for_each_child_mut(|c| nested(c, next));
 }
 
-fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
+pub(crate) fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
     match e {
         TypedExpr::And(a, b) => {
             conjuncts(*a, out);
@@ -86,7 +86,7 @@ fn from_types(f: &BoundFrom) -> Option<Vec<DataType>> {
 
 /// The types of `s`'s slots: its `FROM` item's and its joined items' (semi- and anti-joined
 /// items add none).
-fn slot_types(s: &BoundSelect) -> Option<Vec<DataType>> {
+pub(crate) fn slot_types(s: &BoundSelect) -> Option<Vec<DataType>> {
     let mut types = from_types(s.from.as_ref()?)?;
     for j in &s.joins {
         let t = from_types(&j.right)?;
