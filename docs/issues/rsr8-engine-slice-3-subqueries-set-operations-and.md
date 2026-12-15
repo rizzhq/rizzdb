@@ -1,7 +1,7 @@
 ---
 id: ISS-rsr8
 title: "Engine slice 3: subqueries, set operations and CTEs"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-kwcs]
