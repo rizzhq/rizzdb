@@ -583,6 +583,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizzdb-exec"
+version = "0.1.0"
+dependencies = [
+ "rizzdb-core",
+ "rizzdb-sql",
+]
+
+[[package]]
 name = "rizzdb-http"
 version = "0.1.0"
 
@@ -664,6 +672,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rizzdb-core",
+ "rizzdb-exec",
  "rizzdb-log",
  "rizzdb-model",
  "rizzdb-query",
