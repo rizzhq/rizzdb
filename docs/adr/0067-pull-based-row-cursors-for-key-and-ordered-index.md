@@ -3,7 +3,7 @@ id: ADR-0067
 title: "Pull-based row cursors for key and ordered-index ranges"
 status: accepted
 created: 2026-12-14
-issues: [ISS-4gts, ISS-v17h]
+issues: [ISS-4gts, ISS-v17h, ISS-05x7]
 ---
 
 # ADR-0067 — Pull-based row cursors for key and ordered-index ranges
@@ -63,3 +63,14 @@ passes only with a `// whole-read: <why it is bounded>` marker, so the allowlist
 live at the call sites: chunked id lists, top-N pages, reserved candidate sets, trait defaults
 and forwarding wrappers. A marker comment was chosen over a central list so that a moved or
 renamed caller keeps its reason and a new caller cannot reuse another's.
+
+### 2026-12-15, ISS-05x7
+
+Chunks and batches are bounded by bytes as well as rows. A row bound alone let wide rows (MBs
+each) make one chunk or batch the whole table, outside the query pool and the cancellation
+polls. Every row-reading chunk (row-tree walks, columnar scans) ends at about 4 MiB of values;
+a batch stream hands over a batch at about 4 MiB whatever `stream_batch_rows` allows; id-list
+fetches of DML size each chunk from the rows already read (16 ids first). A row scan's text
+dictionary, kept across chunks, is materialized past 1 MiB of strings. The 4 MiB figure keeps
+narrow-row chunks at their row bound (8 KiB rows still fill 512 rows) while holding a wide-row
+statement near one chunk.

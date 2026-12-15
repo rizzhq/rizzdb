@@ -8,7 +8,9 @@
 //! [`crate::txn::overlay`]'s semantics: a committed row the write set holds is dropped; own
 //! inserts and updates that pass the filter are added, in `RowId` order. A chunk can bring
 //! more rows than the current batch still takes: the surplus is kept (full batches wait in a
-//! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows. The first
+//! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows, and a batch is
+//! handed over once it holds about [`crate::chunked::CHUNK_BYTES`] of values, so wide rows
+//! cannot make one batch the whole table (ADR-0067). The first
 //! batches built from several chunks are smaller ([`FIRST_BATCH_ROWS`], then four times as
 //! many each).
 //!
@@ -74,6 +76,8 @@ pub struct BatchStream<'t> {
     ready: VecDeque<Batch>,
     /// The batch being filled.
     current: Batch,
+    /// About the bytes of the values in `current`.
+    current_bytes: usize,
     batch_rows: usize,
     /// The rows at which the batch being filled is handed over: [`FIRST_BATCH_ROWS`] at
     /// first, four times as many after each such batch, up to `batch_rows`.
@@ -231,6 +235,7 @@ impl<'t> BatchStream<'t> {
             next_own: 0,
             ready: VecDeque::new(),
             current,
+            current_bytes: 0,
             batch_rows: txn.engine.stream_batch_rows(),
             target: txn.engine.stream_batch_rows().min(FIRST_BATCH_ROWS),
             exhausted: false,
@@ -306,14 +311,23 @@ impl<'t> BatchStream<'t> {
         self.batches
     }
 
-    /// Moves `current` to `ready` once it is full.
+    /// Moves `current` to `ready` once it is full: `target` rows or about
+    /// [`crate::chunked::CHUNK_BYTES`] of values.
     fn full_check(&mut self) {
-        if self.current.row_ids.len() >= self.target {
-            let next = empty_batch(self.def, &self.columns, self.json_projs);
-            self.ready
-                .push_back(std::mem::replace(&mut self.current, next));
+        if self.current.row_ids.len() >= self.target
+            || self.current_bytes >= crate::chunked::CHUNK_BYTES
+        {
+            self.hand_over();
             self.target = self.target.saturating_mul(4).min(self.batch_rows);
         }
+    }
+
+    /// Moves `current`, however few rows it holds, to `ready`.
+    fn hand_over(&mut self) {
+        let next = empty_batch(self.def, &self.columns, self.json_projs);
+        self.ready
+            .push_back(std::mem::replace(&mut self.current, next));
+        self.current_bytes = 0;
     }
 
     /// Adds the own rows with `RowId` below `id` (`Some`) or all remaining (`None`); `through`:
@@ -358,9 +372,13 @@ impl<'t> BatchStream<'t> {
 
     fn push_row(&mut self, id: RowId, row: &Row) {
         self.current.row_ids.push(id);
+        let mut bytes = 8;
         for (col, c) in self.current.columns.iter_mut().zip(&self.columns) {
-            col.push(row.slot(self.def, *c));
+            let v = row.slot(self.def, *c);
+            bytes += rizzdb_core::query_memory::value_bytes(v);
+            col.push(v);
         }
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
         let base = self.columns.len();
         for (p_idx, jp) in self.json_projs.iter().enumerate() {
             let v = jp
@@ -389,12 +407,13 @@ impl<'t> BatchStream<'t> {
         );
         let n = batch.row_ids.len();
         self.stats.stream_rows_moved += n as u64;
-        if n <= self.batch_rows {
+        let step = self.batch_rows.min(rows_within_bytes(&batch));
+        if n <= step {
             self.ready.push_back(batch);
             return;
         }
-        for from in (0..n).step_by(self.batch_rows) {
-            let to = (from + self.batch_rows).min(n);
+        for from in (0..n).step_by(step) {
+            let to = (from + step).min(n);
             let mut part = empty_batch(self.def, &self.columns, self.json_projs);
             part.row_ids.extend_from_slice(&batch.row_ids[from..to]);
             for (col, src) in part.columns.iter_mut().zip(&batch.columns) {
@@ -408,9 +427,14 @@ impl<'t> BatchStream<'t> {
     fn bulk_append(&mut self, batch: &Batch) {
         let n = batch.row_ids.len();
         self.stats.stream_rows_bulk += n as u64;
+        let per_row = row_bytes(batch);
         let mut j = 0;
         while j < n {
-            let take = (n - j).min(self.target - self.current.row_ids.len());
+            let by_bytes =
+                (crate::chunked::CHUNK_BYTES.saturating_sub(self.current_bytes) / per_row).max(1);
+            let take = (n - j)
+                .min(self.target - self.current.row_ids.len())
+                .min(by_bytes);
             self.current
                 .row_ids
                 .extend_from_slice(&batch.row_ids[j..j + take]);
@@ -418,6 +442,7 @@ impl<'t> BatchStream<'t> {
                 col.append(src, j..j + take);
             }
             j += take;
+            self.current_bytes = self.current_bytes.saturating_add(take * per_row);
             self.full_check();
         }
     }
@@ -443,9 +468,7 @@ impl<'t> BatchStream<'t> {
                 {
                     // The rows before it are a batch of their own, however few.
                     if !self.current.row_ids.is_empty() {
-                        let next = empty_batch(self.def, &self.columns, self.json_projs);
-                        self.ready
-                            .push_back(std::mem::replace(&mut self.current, next));
+                        self.hand_over();
                     }
                     self.move_through(batch);
                 } else {
@@ -453,6 +476,7 @@ impl<'t> BatchStream<'t> {
                 }
             }
             Fetched::Columns(batch) => {
+                let per_row = row_bytes(&batch);
                 for (j, id) in batch.row_ids.iter().enumerate() {
                     self.merge_own(Some(*id), false);
                     if self.written(*id) {
@@ -463,6 +487,7 @@ impl<'t> BatchStream<'t> {
                         col.push_from(src, j);
                     }
                     self.stats.stream_rows_per_row += 1;
+                    self.current_bytes = self.current_bytes.saturating_add(per_row);
                     self.full_check();
                 }
             }
@@ -484,6 +509,16 @@ impl<'t> BatchStream<'t> {
         }
         Ok(())
     }
+}
+
+/// About the bytes of one row of `batch` (its average; at least 1).
+fn row_bytes(batch: &Batch) -> usize {
+    (rizzdb_core::query_memory::batch_bytes(batch) / batch.row_ids.len().max(1)).max(1)
+}
+
+/// The rows of `batch` that fit in about [`crate::chunked::CHUNK_BYTES`] (at least 1).
+fn rows_within_bytes(batch: &Batch) -> usize {
+    (crate::chunked::CHUNK_BYTES / row_bytes(batch)).max(1)
 }
 
 impl Drop for BatchStream<'_> {

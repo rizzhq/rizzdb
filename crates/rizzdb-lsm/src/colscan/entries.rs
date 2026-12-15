@@ -73,6 +73,11 @@ impl EntriesSource {
 /// back to plain `ColumnVec::Text`.
 pub(super) const MAX_ROW_SCAN_DICT: usize = 2_048;
 
+/// The most string bytes a row scan's text dictionary holds before it is materialized: the
+/// dictionary lives across chunks, so wide strings would otherwise keep every distinct value of
+/// the scan in memory (ADR-0067).
+pub(super) const MAX_ROW_SCAN_DICT_BYTES: usize = 1 << 20;
+
 /// Per-output-column dictionary state for row-primary (`Entries`) scans.
 pub(super) enum EntriesTextDict {
     /// Not a `Text` column, or spilled past [`MAX_ROW_SCAN_DICT`].
@@ -253,6 +258,7 @@ impl LsmColumnScan {
                 let last_seq = *seqs.last().expect("a block holds an entry");
                 let finish_last = e.last_seq_complete(last_seq);
                 while done < units
+                    && !out.full()
                     && pos < seqs.len()
                     && seqs[pos] < b
                     && (finish_last || seqs[pos] != last_seq)
@@ -316,6 +322,7 @@ impl LsmColumnScan {
                     self.stats.values_decoded += all_slots;
                     self.stats.scan.values_boxed += all_slots;
                     out.row_ids.push(row_id(s));
+                    out.bytes = out.bytes.saturating_add(raw.len() + 16);
                     self.stats.scan.rows_emitted += 1;
                 }
             }
@@ -323,6 +330,7 @@ impl LsmColumnScan {
                 let last_seq = *seqs.last().expect("a block holds an entry");
                 let finish_last = e.last_seq_complete(last_seq);
                 while done < units
+                    && !out.full()
                     && pos < seqs.len()
                     && seqs[pos] < b
                     && (finish_last || seqs[pos] != last_seq)
@@ -382,6 +390,7 @@ impl LsmColumnScan {
                         self.stats.values_decoded += all_slots;
                         self.stats.scan.values_boxed += all_slots;
                         out.row_ids.push(row_id(s));
+                        out.bytes = out.bytes.saturating_add(raw.len() + 16);
                         self.stats.scan.rows_emitted += 1;
                     } else {
                         // A row decoded before (a cached block's): its values as the merge reads them.
@@ -418,7 +427,8 @@ impl LsmColumnScan {
         }
         for (c, state) in self.entries_dicts.iter_mut().enumerate() {
             if matches!(state, EntriesTextDict::Active { .. })
-                && out.columns[c].materialize_dict_if_over(MAX_ROW_SCAN_DICT)
+                && out.columns[c]
+                    .materialize_dict_if_over_limits(MAX_ROW_SCAN_DICT, MAX_ROW_SCAN_DICT_BYTES)
             {
                 *state = EntriesTextDict::Off;
             }

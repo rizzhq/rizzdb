@@ -56,6 +56,7 @@ pub use merge_all::MergeAllScan;
 
 use entries::{
     ENTRIES_SPAN_FIRST, EntriesCurrent, EntriesSource, EntriesTextDict, MAX_ROW_SCAN_DICT,
+    MAX_ROW_SCAN_DICT_BYTES,
 };
 use group::{GroupSource, SlotRead};
 
@@ -285,6 +286,36 @@ const _: () = {
 struct Out {
     row_ids: Vec<RowId>,
     columns: Vec<Column>,
+    /// About the bytes of the values emitted so far; a chunk ends once it reaches
+    /// [`CHUNK_BYTES`].
+    bytes: usize,
+}
+
+/// About the bytes of values a chunk holds before it ends, however few rows that is: wide rows
+/// cannot make one chunk the whole table (ADR-0067).
+const CHUNK_BYTES: usize = 4 << 20;
+
+impl Out {
+    /// Whether the chunk holds [`CHUNK_BYTES`].
+    fn full(&self) -> bool {
+        self.bytes >= CHUNK_BYTES
+    }
+
+    /// Counts the values of one emitted row.
+    fn count_values<'v>(&mut self, values: impl IntoIterator<Item = &'v Value>) {
+        let bytes: usize = values.into_iter().map(value_heap_bytes).sum();
+        self.bytes = self.bytes.saturating_add(bytes + 16);
+    }
+}
+
+/// About the heap bytes of `v` (its inline size not counted).
+fn value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Json(j) => j.as_str().len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    }
 }
 
 /// A sequence's deciding entry in one source (the merge).
@@ -909,6 +940,7 @@ impl LsmColumnScan {
                 }
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
+                out.count_values(&values[..self.columns]);
                 for (out_col, val) in out.columns.iter_mut().zip(&values[..self.columns]) {
                     out_col.try_push(val).map_err(|reason| {
                         rizzdb_core::Error::StorageCorrupted {
@@ -951,6 +983,11 @@ impl LsmColumnScan {
                 }
                 out.row_ids.push(row_id(s));
                 self.stats.scan.rows_emitted += 1;
+                let bytes: usize = cols[..self.columns]
+                    .iter()
+                    .map(|c| value_heap_bytes(&c.get(0)))
+                    .sum();
+                out.bytes = out.bytes.saturating_add(bytes + 16);
                 for (out_col, src_col) in out.columns.iter_mut().zip(&cols[..self.columns]) {
                     out_col.push_from(src_col, 0);
                 }
@@ -1113,6 +1150,7 @@ impl ColumnChunks for LsmColumnScan {
         let mut out = Out {
             row_ids: Vec::with_capacity(cap),
             columns,
+            bytes: 0,
         };
         let mut examined = 0;
         let mut more = true;
@@ -1120,7 +1158,7 @@ impl ColumnChunks for LsmColumnScan {
         let has_json = !self.json_filters.is_empty() || !self.json_projs.is_empty();
         let single_entries =
             !has_json && self.sources.len() == 1 && matches!(self.sources[0], Source::Entries(_));
-        while examined < max {
+        while examined < max && !out.full() {
             rizzdb_core::check_query_cancel()?;
             if single_entries {
                 let Some(s) = self.head(0)? else {
@@ -1215,7 +1253,9 @@ impl ColumnChunks for LsmColumnScan {
             let EntriesTextDict::Active { pending, .. } = state else {
                 continue;
             };
-            if out.columns[k].materialize_dict_if_over(MAX_ROW_SCAN_DICT) {
+            if out.columns[k]
+                .materialize_dict_if_over_limits(MAX_ROW_SCAN_DICT, MAX_ROW_SCAN_DICT_BYTES)
+            {
                 *state = EntriesTextDict::Off;
                 continue;
             }
