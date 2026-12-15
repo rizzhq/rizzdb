@@ -11,7 +11,9 @@ created: 2026-12-15
 
 Give bitmap, JSON path and full-text indexes one lifecycle ([target architecture](../target-architecture.md) section 5): a bounded
 in-memory delta and immutable segments registered in the manifest and completed by WAL replay,
-so no index is resident in full, capped in size or rebuilt by a table scan after a crash.
+so no index is resident in full, capped in size or rebuilt by a table scan after a crash. Segments
+are separate files with signed deltas and their own merge policy (ADR-0083); the old value of an
+update comes from the prepared deltas of `MS-0039`.
 
 - Index-versus-scan oracle (`ISS-11ja`).
 - Bitmap and facet indexes (`ISS-kjhz`), JSON path index (`ISS-kbja`), full-text index

@@ -11,6 +11,7 @@ created: 2026-12-15
 
 Remove the three limits of the write path ([target architecture](../target-architecture.md) section 4): work proportional to document
 size under the global commit lock, the one-record transaction, and the absence of row locks.
+Chunked transactions follow ADR-0081 and row locks ADR-0082.
 
 - Index deltas computed in commit preparation (`ISS-e19y`).
 - Chunked WAL transactions with write-set spill (`ISS-d87v`).

@@ -63,33 +63,42 @@ tree, batches streamed to the client.
 | --- | --- | --- |
 | AST | Parser output | Private to `rizzdb-sql` |
 | Bound statement | Slots instead of names, final types, parameters as `Param` nodes | Output of `rizzdb-sql` |
-| Logical plan | One relational algebra for every statement | New planning and execution crate |
-| Physical plan | Operator tree with chosen access paths | Same crate |
+| Logical plan | One relational algebra for every statement | `rizzdb-exec`, the planning and execution crate (ADR-0079) |
+| Physical plan | Pipelines of operators with chosen access paths | Same crate |
 
 **Logical algebra.** Sources: table scan, virtual table scan (`pg_catalog`,
-`information_schema`), `Values`. Relational nodes: filter, projection with expressions, join
-(inner, left, semi, anti; right and full later), aggregate, sort, limit, distinct, set
-operations. Subqueries are a dependent join the optimizer rewrites into ordinary joins. `INSERT`,
-`UPDATE` and `DELETE` are nodes over a child plan; `RETURNING` is a projection. Window functions
-and recursive CTEs are later nodes of the same algebra.
+`information_schema`), `Values`, table functions (full-text and JSON path search), CTE
+references. Relational nodes: filter, projection with expressions, join (inner, left, semi,
+anti; right and full later), aggregate, sort, limit, distinct, set operations. A subquery is an
+`Apply` node the optimizer rewrites into an ordinary join where it can; the rest runs as an apply
+operator. `INSERT`, `UPDATE` and `DELETE` are nodes over a child plan; `RETURNING` is a
+projection. DDL, transaction control and `SET` are utility statements outside the algebra.
+Window functions and recursive CTEs are later nodes of the same algebra.
 
-**Optimizer.** Rewrites (constant folding, predicate pushdown, projection pruning,
-decorrelation); access-path selection where primary-key point and range reads, ordered index,
-bitmap, full-text top-K and JSON path are scan alternatives priced by one cost model; join
-ordering from row counts and distinct-value estimates collected at flush and compaction; a
-checker that verifies schema and ordering of every node after optimization.
+**Optimizer.** Fixed stages (ADR-0079): simplification and constant folding; decorrelation;
+predicate and limit pushdown with projection pruning; join ordering from row counts and
+distinct-value estimates collected at flush and compaction; access-path selection, where
+primary-key point and range reads, ordered index, bitmap, full-text top-K and JSON path are
+alternatives of one physical scan priced by one cost model; order and limit enforcement; a
+checker that verifies schema, types and ordering of every node.
 
 **Execution.** One vectorized expression evaluator for all expressions, functions resolved to a
-registry id at bind time. One batch type (`Batch`). Pipelines of source, operators and sink:
-single-threaded first, with an interface that allows running a pipeline in parallel over parts of
-the data. Results always stream to pgwire. A plan cache keyed by statement text and catalog
-version keeps primary-key reads as fast as a dedicated path.
+registry id at bind time. One batch type (`Batch`). A physical plan is push pipelines
+(ADR-0078): a source hands out batches, stateless transforms pass them on, a sink with
+per-worker state ends the pipeline; a blocking operator is the sink of one pipeline and the
+source of the next. The first driver is single-threaded; a parallel driver runs the same
+operators. The driver is resumable, so results always stream to pgwire and a bounded portal
+suspends the pipeline. An engine-wide plan cache keyed by statement text, parameter types and
+catalog version keeps primary-key reads as fast as a dedicated path.
 
-**Resources.** The query context (memory reservation, cancel flag, deadline, limits) is passed to
-operators. Blocking operators request memory through one interface and spill when a reservation
-fails (the first version may return an error instead; the interface does not change). A batch is
-capped in bytes and charged when created. Every tree walk goes through one visitor with a depth
-check, so a tree produced by a rewrite cannot overflow the stack.
+**Resources.** The query context (memory account, cancel flag, deadline, limits, statement time)
+is passed explicitly to every stage, operator and storage call; no thread-local carries
+per-statement state (ADR-0080). Blocking operators reserve memory through one interface before
+they allocate and spill when a reservation is refused (the first version returns an error
+instead; the interface does not change). A batch is created through the context, capped in rows
+and bytes, and carries its reservation. The pipeline driver checks cancellation at every batch
+handover. Every tree walk goes through one visitor with a depth check, so a tree produced by a
+rewrite cannot overflow the stack.
 
 ## 4. Transactions and commit
 
@@ -106,13 +115,18 @@ DDL stay.
 4. Publish in timestamp order: insert prepared changes into memtables and index deltas. No
    computation.
 
-**Large transactions.** A small transaction stays one WAL record. A large one writes chunks
-tagged with its id; a final commit record makes them valid and recovery discards chunks without
-one. A write set above a memory threshold spills to a private temporary file the transaction
-reads its own writes from.
+**Large transactions** (ADR-0081). A small transaction stays one WAL record. A large one writes
+chunks tagged with its id, outside the commit lock; a final commit record makes them valid and
+recovery discards chunks without one. A write set above a memory threshold spills to private
+sorted run files the transaction reads its own writes from; publish installs those runs instead
+of filling a memtable. Validation of a large transaction runs in passes, with a bounded last
+step under the lock.
 
-**Row locks.** `FOR UPDATE` and `FOR SHARE` as a lock table in the transaction layer with waiting
-and a timeout, so contention on a hot row waits instead of failing with a serialization error.
+**Row locks** (ADR-0082). `FOR UPDATE` and `FOR SHARE` as an in-memory lock table in the
+transaction layer with FIFO waiting, a timeout and deadlock detection; `UPDATE` and `DELETE`
+lock the rows they write. Contention on a hot row waits instead of failing with a
+serialization error. First-committer-wins stays the authority: a statement that waited re-runs
+on a new snapshot when no earlier statement of its transaction used the old one.
 
 **State machines.** The transaction layer combines at least eight state machines and gates. The
 target is one engine lifecycle and one schema-change lock per table; the exact shape needs an
@@ -120,26 +134,27 @@ inventory.
 
 ## 5. Derived indexes as segments
 
-Bitmap, full-text and JSON path indexes share one lifecycle. Ordered indexes already are LSM
-trees of their table and do not change.
+Bitmap, full-text and JSON path indexes share one lifecycle of separate segment files; no index
+data is stored inside data runs (ADR-0083). Ordered indexes already are LSM trees of their table
+and do not change.
 
 - **In-memory delta** with a fixed cap, filled at publish from prepared changes.
 - **Segment:** an immutable file covering a timestamp range, written by flushing the delta, live
   once a synced manifest edit references it.
-- **Segment merging** runs in maintenance beside compaction.
+- **Segment merging** runs in maintenance beside compaction, by the index's own policy: one base
+  segment and a small bounded number of delta segments, merged into the base before they hold
+  more than a few percent of its rows.
 - **Recovery** loads segments from the manifest and replays only the delta from the WAL.
-- **Snapshot reads:** segments and delta return a candidate superset; visibility is checked
-  against the row version (ADR-0008).
-- **Memory:** segments are read through the shared block cache.
+- **Snapshot reads:** segments and delta answer exactly for rows outside the dirty set; dirty
+  rows are rechecked against the row version (ADR-0008).
+- **Memory:** segments are read through the shared block cache; decoded bitmaps of hot values
+  are cached.
 
 | Index | Segment content |
 | --- | --- |
-| Bitmap / facet | Value to row bitmap; the old value on update comes from the row image of commit preparation, so no per-row latest-value table |
+| Bitmap / facet | Base: value to row bitmap. Delta: per value the rows that gained and the rows that lost it; the lost value comes from the row image of commit preparation, so no per-row latest-value table and no masking of older segments |
 | Full-text | Term dictionary, postings, document lengths, deleted bitmap; 64-bit row identity; BM25 statistics summed over segments |
 | JSON path | The bitmap format keyed by path and value |
-
-Open, decided by a prototype on the bitmap index: a separate segment per index versus an index
-stored inside each data run.
 
 ## 6. Storage, memory and catalog
 
@@ -197,5 +212,5 @@ replication and format stability (`MS-0025`) follow step 6.
 | Short queries get slower through a general plan | The plan cache is in the first slice and the performance gate applies from it |
 | Two engines side by side | Only P0s are fixed in the old engine; slices have a defined end |
 | PostgreSQL compatibility lost in the rewrite | The PostgreSQL suites gate every slice |
-| Segments make facets slower | Prototype with measurements before the decision |
+| Segments make facets slower | Signed deltas kept small by the merge policy (ADR-0083: one delta with 1 % of the rows costs 6–9 %); measured again in `MS-0040` with the real delta |
 | A bypass returns under pressure | The AST is not exported and execution has one entry, so a bypass needs an interface change |

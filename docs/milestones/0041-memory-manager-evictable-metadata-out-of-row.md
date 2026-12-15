@@ -10,7 +10,8 @@ created: 2026-12-15
 ## Goal
 
 Make the envelope's first line true ([target architecture](../target-architecture.md) sections 1 and 6): no architectural ceiling on
-data relative to RAM, verified on data 10× the memory budget.
+data relative to RAM, verified on data 10× the memory budget. Operator spill plugs in behind
+the memory-reservation interface of ADR-0080.
 
 - One memory manager with fixed shares (`ISS-gb38`); evictable run metadata (`ISS-eb22`).
 - Out-of-row large values (`ISS-ysfa`).

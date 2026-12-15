@@ -12,7 +12,8 @@ created: 2026-12-15
 Replace everything between the bound statement and rows with one logical plan algebra, one
 optimizer and one physical operator tree ([target architecture](../target-architecture.md) section 3), built beside the current engine and
 switched over at once. At its end a rule of SQL semantics, a resource bound or a type exists in
-one place because no second place can be written.
+one place because no second place can be written. The design is fixed by ADR-0078 (push
+pipelines), ADR-0079 (plan algebra, optimizer stages, `rizzdb-exec`) and ADR-0080 (query context).
 
 - Final types, parameters in the IR, AST private to `rizzdb-sql` (`ISS-zrk8`).
 - Old-versus-new differential oracle (`ISS-0brb`).
