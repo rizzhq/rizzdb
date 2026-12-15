@@ -136,11 +136,7 @@ pub fn eval_row(
                 )))
             }
         },
-        TypedExpr::BinOp { op, lhs, rhs, ty } => {
-            let lv = eval_row(lhs, row, outer_rows, env)?;
-            let rv = eval_row(rhs, row, outer_rows, env)?;
-            Value::eval_numeric_arith_to(op.numeric_op(), lv, rv, ty.as_data_type())
-        }
+        TypedExpr::BinOp { .. } => eval_arith_chain(expr, row, outer_rows, env),
         TypedExpr::Cmp { op, lhs, rhs } => {
             let lv = eval_row(lhs, row, outer_rows, env)?;
             let rv = eval_row(rhs, row, outer_rows, env)?;
@@ -288,4 +284,27 @@ pub fn eval_row(
             "unmaterialized subquery in typed expression evaluation",
         )),
     }
+}
+
+/// An arithmetic chain `((a op b) op c) ...`, folded along its left spine: a chain of any
+/// length takes one stack frame, its steps in the same order and with the same types.
+#[inline(never)]
+fn eval_arith_chain(
+    expr: &TypedExpr,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+    env: &Env<'_>,
+) -> Result<Value> {
+    let mut spine = Vec::new();
+    let mut node = expr;
+    while let TypedExpr::BinOp { op, lhs, rhs, ty } = node {
+        spine.push((*op, &**rhs, *ty));
+        node = lhs;
+    }
+    let mut acc = eval_row(node, row, outer_rows, env)?;
+    for (op, rhs, ty) in spine.into_iter().rev() {
+        let rv = eval_row(rhs, row, outer_rows, env)?;
+        acc = Value::eval_numeric_arith_to(op.numeric_op(), acc, rv, ty.as_data_type())?;
+    }
+    Ok(acc)
 }

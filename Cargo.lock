@@ -587,7 +587,9 @@ name = "rizzdb-exec"
 version = "0.1.0"
 dependencies = [
  "rizzdb-core",
+ "rizzdb-log",
  "rizzdb-sql",
+ "rizzdb-txn",
 ]
 
 [[package]]

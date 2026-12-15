@@ -28,6 +28,106 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     a.sql_cmp_mixed(b)
 }
 
+/// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
+/// arguments lazily, is the evaluator's).
+pub const SCALAR_FUNCTIONS: [&str; 89] = [
+    "ABS",
+    "ARRAY_TO_STRING",
+    "ARRAY_UPPER",
+    "BTRIM",
+    "CEIL",
+    "CEILING",
+    "CHARACTER_LENGTH",
+    "CHAR_LENGTH",
+    "COL_DESCRIPTION",
+    "CONCAT",
+    "CONCAT_OP",
+    "CONCAT_WS",
+    "CURRENT_DATABASE",
+    "CURRENT_DATE",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "CURRENT_SETTING",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DATE_PART",
+    "DATE_TRUNC",
+    "EXP",
+    "EXTRACT",
+    "FLOOR",
+    "FORMAT_TYPE",
+    "GREATEST",
+    "IS_DISTINCT_FROM",
+    "IS_NOT_DISTINCT_FROM",
+    "JSONB_BUILD_OBJECT",
+    "JSON_BUILD_OBJECT",
+    "LEAST",
+    "LEFT",
+    "LENGTH",
+    "LN",
+    "LOWER",
+    "LTRIM",
+    "MOD",
+    "NOW",
+    "NULLIF",
+    "OBJ_DESCRIPTION",
+    "OCTET_LENGTH",
+    "PG_ANY_EQ",
+    "PG_ARRAY",
+    "PG_ARRAY_INDEX",
+    "PG_ARRAY_SUBQUERY",
+    "PG_BACKEND_PID",
+    "PG_BETWEEN",
+    "PG_CMP_ALL_ARRAY",
+    "PG_CMP_ALL_LIST",
+    "PG_CMP_ANY_ARRAY",
+    "PG_CMP_ANY_LIST",
+    "PG_COLLATION_IS_VISIBLE",
+    "PG_ENCODING_TO_CHAR",
+    "PG_GET_EXPR",
+    "PG_GET_SERIAL_SEQUENCE",
+    "PG_GET_STATISTICSOBJDEF_COLUMNS",
+    "PG_GET_TRIGGERDEF",
+    "PG_GET_USERBYID",
+    "PG_ILIKE_ESCAPE",
+    "PG_IN_LIST",
+    "PG_IS_FALSE",
+    "PG_IS_NOT_FALSE",
+    "PG_IS_NOT_TRUE",
+    "PG_IS_TRUE",
+    "PG_LIKE_ESCAPE",
+    "PG_REGEX_IMATCH",
+    "PG_REGEX_MATCH",
+    "PG_RELATION_IS_PUBLISHABLE",
+    "PG_TABLE_IS_VISIBLE",
+    "PG_TYPE_IS_VISIBLE",
+    "POSITION",
+    "POW",
+    "POWER",
+    "QUOTE_IDENT",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
+    "ROUND",
+    "RTRIM",
+    "SESSION_USER",
+    "SQRT",
+    "STRPOS",
+    "SUBSTR",
+    "SUBSTRING",
+    "TO_REGTYPE",
+    "TRIM",
+    "UPPER",
+    "VERSION",
+];
+
+/// Whether [`eval_scalar`] implements `name`.
+#[must_use]
+pub fn is_scalar(name: &str) -> bool {
+    SCALAR_FUNCTIONS.binary_search(&name).is_ok()
+}
+
 /// The functions that read the system catalog: the old engine evaluates them itself, and the
 /// new engine leaves a statement calling one uncovered until system tables are its scan
 /// sources.
@@ -1845,5 +1945,26 @@ fn eval_math_f64(v: Value) -> Result<Option<f64>> {
             "math function expects numeric argument, found {:?}",
             value_data_type(&other)
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::ctx::Unmetered;
+
+    #[test]
+    fn the_function_list_is_what_the_dispatch_knows() {
+        let rc = Unmetered { micros: 0 };
+        assert!(SCALAR_FUNCTIONS.windows(2).all(|w| w[0] < w[1]));
+        for name in SCALAR_FUNCTIONS {
+            if let Err(Error::InvalidQuery { message }) = eval_scalar(name, &[], &rc) {
+                assert!(!message.starts_with("unknown scalar function"), "{name}");
+            }
+        }
+        assert!(matches!(
+            eval_scalar("NO_SUCH_FUNCTION", &[], &rc),
+            Err(Error::InvalidQuery { message }) if message.starts_with("unknown scalar function")
+        ));
     }
 }

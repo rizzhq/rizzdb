@@ -14,3 +14,7 @@ workspace = true
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-sql.workspace = true
+rizzdb-txn.workspace = true
+
+[dev-dependencies]
+rizzdb-log.workspace = true
