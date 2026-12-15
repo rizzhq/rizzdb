@@ -144,7 +144,7 @@ fn uncovered_shapes_prepare_to_none() {
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
     assert!(prepare(&bind("SELECT 1 UNION SELECT 2")).unwrap().is_none());
     assert!(
-        prepare(&bind("SELECT a.k FROM t a JOIN t b ON a.k = b.k"))
+        prepare(&bind("SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.k = b.k"))
             .unwrap()
             .is_none()
     );
@@ -688,4 +688,53 @@ fn a_count_an_index_range_answers_counts_index_entries() {
     );
     assert_eq!(rows, [vec![Value::Int64(1)]]);
     assert_eq!(reads, ["index 1 All"]);
+}
+
+#[test]
+fn inner_left_and_chained_joins() {
+    let e = engine();
+    let sql = "SELECT a.k, b.k FROM t a JOIN t b ON a.n = b.k WHERE a.k < 6 ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    let pairs: Vec<(Value, Value)> = rows
+        .into_iter()
+        .map(|r| (r[0].clone(), r[1].clone()))
+        .collect();
+    let i = Value::Int64;
+    assert_eq!(pairs, vec![(i(1), i(1)), (i(3), i(3)), (i(5), i(5))]);
+    let sql = "SELECT a.k, b.v FROM t a LEFT JOIN t b ON a.n = b.k AND b.k > 2 \
+               WHERE a.k < 4 ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    let v: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
+    assert_eq!(
+        v,
+        vec![Value::Null, Value::Null, Value::Null, Value::text("v0")]
+    );
+    let sql = "SELECT a.k FROM t a LEFT JOIN t b ON a.n = b.k WHERE b.k IS NULL ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 2, 4, 6, 8]);
+    let sql = "SELECT count(*) FROM t a JOIN t b ON a.k = b.k JOIN t c ON b.k = c.k \
+               WHERE c.v = $1";
+    assert_eq!(ints(&run(&e, sql, &[Value::text("v1")]).unwrap()), vec![3]);
+    let sql = "SELECT a.k, b.v FROM t a JOIN t b ON a.n = b.k ORDER BY a.k DESC LIMIT 2";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![i(9), Value::text("v0")], vec![i(7), Value::text("v1")]]
+    );
+    let sql = "SELECT a.k, b.k FROM t a CROSS JOIN t b WHERE a.k + b.k = 1 ORDER BY a.k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 1]);
+}
+
+#[test]
+fn a_small_side_reads_the_keyed_side_by_its_keys() {
+    let e = indexed(false);
+    let sql = "SELECT a.k, b.v FROM t a JOIN t b ON a.n = b.k WHERE a.k = 3";
+    let (rows, reads) = spy(&e, sql, &[]);
+    assert_eq!(rows, vec![vec![Value::Int64(3), Value::text("v0")]]);
+    assert_eq!(reads, vec!["points 1", "points 1"]);
+    // Inner joins start from the smallest table, whichever the statement names first.
+    let sql = "SELECT count(*) FROM t a JOIN t b ON a.k = b.n JOIN t c ON c.k = a.k \
+               WHERE c.k = 7";
+    let (rows, reads) = spy(&e, sql, &[]);
+    assert_eq!(ints(&rows), vec![1]);
+    assert_eq!(reads[..2], ["points 1", "points 1"]);
 }

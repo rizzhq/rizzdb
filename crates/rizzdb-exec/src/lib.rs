@@ -19,6 +19,7 @@ pub mod distinct;
 pub mod expr;
 mod fts;
 pub mod funcs;
+mod join;
 #[doc(hidden)]
 pub mod kernels;
 pub mod meter;

@@ -276,6 +276,16 @@ impl Facts {
         None
     }
 
+    /// These facts with one more conjunct, `slot IN (values)`.
+    pub(crate) fn with_in(&self, slot: usize, values: Vec<Value>) -> Self {
+        let mut facts = self.clone();
+        facts.conjuncts += 1;
+        facts
+            .ins
+            .push((slot, values.into_iter().map(Member::Value).collect()));
+        facts
+    }
+
     /// The facts of `filter` and the sort keys (`None` when one is not a plain column).
     pub(crate) fn new(
         filter: Option<&TypedExpr>,
