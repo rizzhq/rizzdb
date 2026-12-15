@@ -116,6 +116,29 @@ class BenchSmokeTests(unittest.TestCase):
         self.assertIn("PLAN CHANGED p:", lines)
         self.assertIn("ROWS CHANGED d", lines)
 
+    def test_env_reaches_only_the_candidate_runs(self) -> None:
+        seen: list[tuple[str, dict | None]] = []
+
+        def fake_round(bins, work, suites, scale, result, env=None):
+            seen.append((str(work.name), env))
+            return {"m": 1.0}
+
+        real = mod.round_once
+        mod.round_once = fake_round
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base, cand = Path(tmp) / "baseline", Path(tmp) / "candidate"
+                env = {"RIZZDB_ENGINE": "new"}
+                mod.measure([(base, base, {}), (cand, cand, env)], ["oltp"], "quick", 2)
+        finally:
+            mod.round_once = real
+        self.assertEqual(
+            seen,
+            [("baseline", {}), ("candidate", env), ("baseline", {}), ("candidate", env)],
+        )
+        with self.assertRaises(SystemExit):
+            mod.main(["--env", "NOEQUALS", "--bin-dir", "x"])
+
 
 if __name__ == "__main__":
     unittest.main()

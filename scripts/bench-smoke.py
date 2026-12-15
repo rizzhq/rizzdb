@@ -21,6 +21,10 @@ changed, or a query's rows differ. Two ways to compare, both on one host:
 - `--save-baseline PATH` writes a run's metrics, plans and row digests as JSON, and a later
   `--compare PATH` diffs a run against it.
 
+`--env KEY=VALUE` (repeatable) sets a variable for the candidate's runs only: with
+`--baseline-bin-dir` naming the candidate's own directory, one build is compared with itself
+under the variable (`--env RIZZDB_ENGINE=new` measures the new query engine).
+
 `--scale full` (default) uses the protocol's arguments; `--scale quick` is a seconds-long run
 for checking the script itself.
 """
@@ -30,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import shutil
 import statistics
@@ -230,9 +235,16 @@ def sql_metrics(
     return metrics, plans, digests
 
 
-def run(cmd: list[str]) -> str:
-    print("+ " + " ".join(cmd), file=sys.stderr, flush=True)
-    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+def run(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    shown = " ".join(f"{k}={v}" for k, v in (env or {}).items())
+    print("+ " + (shown + " " if shown else "") + " ".join(cmd), file=sys.stderr, flush=True)
+    done = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, **env} if env else None,
+    )
     if done.returncode != 0:
         raise RuntimeError(
             f"{cmd[0]} failed ({done.returncode}):\n{done.stderr[-4000:]}"
@@ -253,7 +265,12 @@ def fresh(path: Path) -> Path:
 
 
 def round_once(
-    bins: Path, work: Path, suites: list[str], scale: dict, result: dict
+    bins: Path,
+    work: Path,
+    suites: list[str],
+    scale: dict,
+    result: dict,
+    env: dict[str, str] | None = None,
 ) -> dict[str, float]:
     """One round of `suites`: their metrics; plans and digests go into `result`."""
     exp, sqlbench = str(bins / "rizzdb-experiment"), str(bins / "rizzdb-sqlbench")
@@ -267,7 +284,8 @@ def round_once(
                 str(fresh(work / "oltp")),
                 *scale["oltp"],
                 "--json",
-            ]
+            ],
+            env,
         )
         metrics |= oltp_metrics(last_json(out, "oltp-embedded"))
     if "fts" in suites:
@@ -279,7 +297,8 @@ def round_once(
                 str(fresh(work / "fts")),
                 *scale["fts"],
                 "--json",
-            ]
+            ],
+            env,
         )
         metrics |= fts_metrics(last_json(out, "fts-probe"))
     if "eshop" in suites:
@@ -291,7 +310,8 @@ def round_once(
                 str(fresh(work / "eshop")),
                 *scale["eshop"],
                 "--json",
-            ]
+            ],
+            env,
         )
         metrics |= eshop_metrics(last_json(out, "eshop-analytics"))
     if "sql" in suites:
@@ -311,7 +331,8 @@ def round_once(
                     "row",
                     "--plan",
                     str(SUITE / plan),
-                ]
+                ],
+                env,
             )
             m, plans, digests = sql_metrics(json_lines(out), prefix)
             metrics |= m
@@ -343,13 +364,16 @@ def load_items(bins: Path, work: Path, rows: int) -> None:
 
 
 def measure(
-    sides: list[tuple[Path, Path]], suites: list[str], scale_name: str, rounds: int
+    sides: list[tuple[Path, Path, dict[str, str]]],
+    suites: list[str],
+    scale_name: str,
+    rounds: int,
 ) -> list[dict]:
-    """The results of each `(bin_dir, work_dir)` side, their rounds interleaved: round 1 of
-    every side, then round 2, so that a host's drift lands on all sides alike."""
+    """The results of each `(bin_dir, work_dir, env)` side, their rounds interleaved: round 1
+    of every side, then round 2, so that a host's drift lands on all sides alike."""
     scale = SCALES[scale_name]
     results = []
-    for bins, work in sides:
+    for bins, work, _ in sides:
         work.mkdir(parents=True, exist_ok=True)
         results.append(
             {
@@ -365,8 +389,10 @@ def measure(
             load_items(bins, work, scale["items"])
     per_round: list[dict[str, list[float]]] = [{} for _ in sides]
     for _ in range(rounds):
-        for (bins, work), result, acc in zip(sides, results, per_round, strict=True):
-            for k, v in round_once(bins, work, suites, scale, result).items():
+        for (bins, work, env), result, acc in zip(
+            sides, results, per_round, strict=True
+        ):
+            for k, v in round_once(bins, work, suites, scale, result, env).items():
                 acc.setdefault(k, []).append(v)
     for result, acc in zip(results, per_round, strict=True):
         result["metrics"] = {
@@ -444,6 +470,13 @@ def main(argv: list[str] | None = None) -> int:
         help="release binaries of the baseline build: run it and the candidate (--bin-dir) "
         "in interleaved rounds and compare them",
     )
+    p.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="environment variable for the candidate's runs only (repeatable)",
+    )
     p.add_argument("--scale", choices=sorted(SCALES), default="full")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--save-baseline", metavar="PATH")
@@ -460,6 +493,12 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--rounds must be at least 1")
     if args.compare and args.baseline_bin_dir:
         p.error("--compare and --baseline-bin-dir exclude each other")
+    env: dict[str, str] = {}
+    for item in args.env:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            p.error(f"--env expects KEY=VALUE, got {item!r}")
+        env[key] = value
     base = (
         json.loads(Path(args.compare).read_text(encoding="utf-8"))
         if args.compare
@@ -468,9 +507,9 @@ def main(argv: list[str] | None = None) -> int:
     work = Path(args.work)
     try:
         bins = Path(args.bin_dir) if args.bin_dir else build()
-        sides = [(bins, work / "candidate")]
+        sides = [(bins, work / "candidate", env)]
         if args.baseline_bin_dir:
-            sides.insert(0, (Path(args.baseline_bin_dir), work / "baseline"))
+            sides.insert(0, (Path(args.baseline_bin_dir), work / "baseline", {}))
         measured = measure(sides, suites, args.scale, args.rounds)
     except RuntimeError as e:
         print(f"bench-smoke: {e}", file=sys.stderr)
