@@ -1,6 +1,6 @@
 //! Grouped and streaming aggregate expression execution (`ADR-0062`).
 
-use super::*;
+use super::expr_eval::*;
 use crate::reader::Reader;
 use crate::{AggFunc, ResultSet};
 use rizzdb_core::{Error, Result, Value};
@@ -259,11 +259,11 @@ pub(crate) fn exec_agg_with_exprs(
     reader: &impl Reader,
     bound: &rizzdb_sql::BoundSelect,
 ) -> Result<ResultSet> {
-    if let Some(rs) = super::super::vec_agg::exec_aggregate_native(reader, bound)? {
+    if let Some(rs) = super::vec_agg::exec_aggregate_native(reader, bound)? {
         return Ok(rs);
     }
-    if let Some(rs) = super::super::vec_agg::exec_aggregate(reader, bound)? {
+    if let Some(rs) = super::vec_agg::exec_aggregate(reader, bound)? {
         return Ok(rs);
     }
-    super::super::subquery::bound_exec::exec_bound_with(reader, bound)
+    super::subquery::bound_exec::exec_bound_with(reader, bound)
 }
