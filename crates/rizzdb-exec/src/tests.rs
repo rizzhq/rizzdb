@@ -915,3 +915,40 @@ fn delete_by_filter_key_and_returning() {
     assert_eq!((n, ret.map(|r| r.len())), (2, Some(2)));
     assert_eq!(write(&e, "DELETE FROM t", &[]).unwrap(), (2, None));
 }
+
+#[test]
+fn update_by_filter_with_expressions_defaults_and_returning() {
+    let e = engine();
+    assert_eq!(
+        write(&e, "UPDATE t SET n = k * 2 WHERE n IS NULL", &[]).unwrap(),
+        (5, None)
+    );
+    let (n, ret) = write(
+        &e,
+        "UPDATE t SET v = $1, n = n + 1 WHERE k = $2 RETURNING k, v, n",
+        &[Value::text("x"), Value::Int64(4)],
+    )
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        ret.unwrap(),
+        vec![vec![Value::Int64(4), Value::text("x"), Value::Int64(9)]]
+    );
+    assert_eq!(
+        write(&e, "UPDATE t SET n = DEFAULT WHERE k < 2", &[]).unwrap(),
+        (2, None)
+    );
+    let rows = run(&e, "SELECT n FROM t WHERE k < 2 OR k = 4 ORDER BY k", &[]).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::Null], vec![Value::Null], vec![Value::Int64(9)]]
+    );
+    // An assigned key column is not covered yet.
+    let txn = e.begin();
+    let bound = rizzdb_sql::bind(
+        &rizzdb_sql::parse("UPDATE t SET k = 1").unwrap(),
+        &Cat(&txn),
+        &[],
+    );
+    assert!(prepare_write(&bound.unwrap(), &txn).unwrap().is_none());
+}

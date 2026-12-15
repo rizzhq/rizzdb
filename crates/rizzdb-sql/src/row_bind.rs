@@ -150,7 +150,7 @@ impl<'a> RowBinder<'a> {
     }
 
     /// [`Self::bind`], inferring the types of the positional parameters in `params`.
-    fn bind_inferring(
+    pub(crate) fn bind_inferring(
         &self,
         expr: &SqlExpr,
         clause: RowClause<'_>,

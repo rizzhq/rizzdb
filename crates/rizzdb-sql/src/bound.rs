@@ -125,6 +125,8 @@ pub enum BoundStatement {
     Query(Box<BoundQuery>),
     /// A `DELETE`.
     Delete(Box<BoundDelete>),
+    /// An `UPDATE`.
+    Update(Box<BoundUpdate>),
     /// A statement without a bound form yet; the engine runs it from its kind.
     Other(StatementKind),
 }
@@ -143,6 +145,38 @@ pub struct BoundDelete {
     pub returning: Option<crate::row_bind::BoundReturning>,
     /// The type of each parameter `$1..=$n`.
     pub params: Vec<DataType>,
+}
+
+/// A bound `UPDATE`: the rows it changes are the rows of [`Self::target`], as for
+/// [`BoundDelete`].
+#[derive(Clone, Debug)]
+pub struct BoundUpdate {
+    /// The table.
+    pub table: rizzdb_core::TableId,
+    /// Its definition in the catalog the statement was bound against.
+    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    /// `SELECT * FROM table WHERE ...`, coerced like a query.
+    pub target: BoundSelect,
+    /// Each assigned column and its new value, in statement order.
+    pub assignments: Vec<(rizzdb_core::ColumnId, BoundAssign)>,
+    /// The table's `CHECK` constraints (name, expression over the new row).
+    pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
+    /// The `RETURNING` list over each new row.
+    pub returning: Option<crate::row_bind::BoundReturning>,
+    /// The type of each parameter `$1..=$n`.
+    pub params: Vec<DataType>,
+}
+
+/// The new value of an assigned column.
+#[derive(Clone, Debug)]
+pub enum BoundAssign {
+    /// `DEFAULT`: the column's default expression (its SQL text and the bound constant), or
+    /// its storage default when it has none.
+    Default(Option<(String, crate::row_bind::BoundRowExpr)>),
+    /// A value fixed at binding: a decimal or text literal parsed for the column's type.
+    Literal(Value),
+    /// An expression over the old row.
+    Expr(crate::row_bind::BoundRowExpr),
 }
 
 /// A bound `SELECT`.
@@ -175,6 +209,22 @@ pub fn bind(
                 catalog,
                 param_hints,
                 table,
+                filter.as_ref(),
+                returning.as_deref(),
+            );
+        }
+        Statement::Update {
+            table,
+            assignments,
+            filter,
+            returning,
+        } => {
+            return bind_update(
+                parsed,
+                catalog,
+                param_hints,
+                table,
+                assignments,
                 filter.as_ref(),
                 returning.as_deref(),
             );
@@ -235,6 +285,61 @@ fn target_select(
     }
 }
 
+/// What a `DELETE` or `UPDATE` binds: its target `SELECT`, its table, the clauses `extra`
+/// binds over the table's row, and its parameter types; `None` when the target is not a base
+/// table. Binds twice when the statement has parameters, as [`bind`] does.
+type Target<X> = (
+    BoundSelect,
+    rizzdb_core::TableId,
+    std::sync::Arc<rizzdb_core::TableDef>,
+    X,
+    Vec<DataType>,
+);
+
+fn bind_target<X>(
+    parsed: &Parsed,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+    table: &str,
+    filter: Option<&crate::parser::SqlExpr>,
+    extra: impl Fn(&rizzdb_core::TableDef, &mut Vec<Option<DataType>>) -> Result<X>,
+) -> Result<Option<Target<X>>> {
+    // The row clauses bind before the filter, so their errors come first.
+    let def = catalog.table_def(catalog.table_id(table)?)?;
+    let select = target_select(table, filter);
+    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
+    params[..param_hints.len()].copy_from_slice(param_hints);
+    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
+        let x = extra(&def, params)?;
+        let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let Some(BoundFrom::Table { table_id, def, .. }) = &target.from else {
+            return Ok(None);
+        };
+        let (table_id, def) = (*table_id, def.clone());
+        Ok(Some((target, table_id, def, x)))
+    };
+    let Some(mut bound) = bind_all(&mut params)? else {
+        return Ok(None);
+    };
+    if !params.is_empty() {
+        for p in &mut params {
+            p.get_or_insert(DataType::Text);
+        }
+        let Some(again) = bind_all(&mut params)? else {
+            return Ok(None);
+        };
+        bound = again;
+    }
+    let (mut target, table, def, x) = bound;
+    finalize_select(&mut target);
+    check_final_types(&target)?;
+    let params = params
+        .into_iter()
+        .map(|p| p.unwrap_or(DataType::Text))
+        .collect();
+    Ok(Some((target, table, def, x, params)))
+}
+
 fn bind_delete(
     parsed: &Parsed,
     catalog: &impl CatalogLookup,
@@ -243,45 +348,156 @@ fn bind_delete(
     filter: Option<&crate::parser::SqlExpr>,
     returning: Option<&[crate::parser::SelectItem]>,
 ) -> Result<BoundStatement> {
-    let select = target_select(table, filter);
-    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
-    params[..param_hints.len()].copy_from_slice(param_hints);
-    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
-        let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
-        let Some(BoundFrom::Table { table_id, def, .. }) = &target.from else {
-            return Ok(None);
-        };
-        let (table_id, def) = (*table_id, def.clone());
-        let returning = returning
-            .map(|items| crate::row_bind::bind_returning(&def, items, params))
-            .transpose()?;
-        Ok(Some((target, table_id, def, returning)))
-    };
-    let Some(mut bound) = bind_all(&mut params)? else {
+    let bound = bind_target(
+        parsed,
+        catalog,
+        param_hints,
+        table,
+        filter,
+        |def, params| {
+            returning
+                .map(|items| crate::row_bind::bind_returning(def, items, params))
+                .transpose()
+        },
+    )?;
+    let Some((target, table, def, returning, params)) = bound else {
         return Ok(BoundStatement::Other(parsed.kind()));
     };
-    if !params.is_empty() {
-        for p in &mut params {
-            p.get_or_insert(DataType::Text);
-        }
-        let Some(again) = bind_all(&mut params)? else {
-            return Ok(BoundStatement::Other(parsed.kind()));
-        };
-        bound = again;
-    }
-    let (mut target, table, def, returning) = bound;
-    finalize_select(&mut target);
-    check_final_types(&target)?;
     Ok(BoundStatement::Delete(Box::new(BoundDelete {
         table,
         def,
         target,
         returning,
-        params: params
-            .into_iter()
-            .map(|p| p.unwrap_or(DataType::Text))
-            .collect(),
+        params,
     })))
+}
+
+/// What [`bind_update`] binds over the row.
+type UpdateClauses = (
+    Vec<(rizzdb_core::ColumnId, BoundAssign)>,
+    Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
+    Option<crate::row_bind::BoundReturning>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn bind_update(
+    parsed: &Parsed,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+    table: &str,
+    assignments: &[(String, crate::parser::SqlUpdateExpr)],
+    filter: Option<&crate::parser::SqlExpr>,
+    returning: Option<&[crate::parser::SelectItem]>,
+) -> Result<BoundStatement> {
+    let bound = bind_target(
+        parsed,
+        catalog,
+        param_hints,
+        table,
+        filter,
+        |def, params| update_clauses(def, assignments, returning, params),
+    )?;
+    let Some((target, table, def, (assignments, checks, returning), params)) = bound else {
+        return Ok(BoundStatement::Other(parsed.kind()));
+    };
+    Ok(BoundStatement::Update(Box::new(BoundUpdate {
+        table,
+        def,
+        target,
+        assignments,
+        checks,
+        returning,
+        params,
+    })))
+}
+
+fn update_clauses(
+    def: &rizzdb_core::TableDef,
+    assignments: &[(String, crate::parser::SqlUpdateExpr)],
+    returning: Option<&[crate::parser::SelectItem]>,
+    params: &mut [Option<DataType>],
+) -> Result<UpdateClauses> {
+    use crate::parser::{SqlExpr, SqlUpdateExpr};
+    use crate::row_bind::{BoundRowExpr, RowBinder, RowClause, RowScope};
+    let binder = RowBinder::new(RowScope::Table(def))?;
+    let set = RowClause {
+        place: "in UPDATE SET expression",
+        params: true,
+    };
+    let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
+    for (name, expr) in assignments {
+        let id = def
+            .live_column_named(name)
+            .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+        if out.iter().any(|(prev, _)| *prev == id) {
+            return Err(Error::InvalidQuery {
+                message: format!("column {name:?} assigned more than once in UPDATE"),
+            });
+        }
+        let ty = def.columns[id.index()].data_type;
+        let assign = match expr {
+            SqlUpdateExpr::Default => {
+                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
+                    Some(sql) => Some((
+                        sql.clone(),
+                        BoundRowExpr::bind(
+                            &crate::parser::parse_sql_expr(sql)?,
+                            RowScope::Constant,
+                            RowClause {
+                                place: "in DEFAULT expression",
+                                params: false,
+                            },
+                        )?,
+                    )),
+                    None => None,
+                })
+            }
+            SqlUpdateExpr::DecimalLiteral(text) => {
+                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                    Some(v) => v,
+                    None => finite_float(text)?,
+                })
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
+                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
+            SqlUpdateExpr::Expr(e) => BoundAssign::Expr(binder.bind_inferring(e, set, params)?),
+        };
+        out.push((id, assign));
+    }
+    let check = RowClause {
+        place: "in CHECK constraint",
+        params: false,
+    };
+    let checks = def
+        .constraints
+        .checks
+        .iter()
+        .map(|c| {
+            Ok((
+                c.name.clone(),
+                binder.bind(&crate::parser::parse_sql_expr(&c.expr)?, check)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let returning = returning
+        .map(|items| crate::row_bind::bind_returning(def, items, params))
+        .transpose()?;
+    Ok((out, checks, returning))
+}
+
+/// The float of the decimal literal `text`, which must be finite.
+fn finite_float(text: &str) -> Result<Value> {
+    let f: f64 = text.parse().map_err(|_| Error::InvalidValue {
+        message: format!("invalid float literal {text:?}"),
+    })?;
+    if !f.is_finite() {
+        return Err(Error::InvalidValue {
+            message: format!("float literal {text:?} is not finite"),
+        });
+    }
+    Ok(Value::float(f))
 }
 
 /// Gives each untyped `NULL` the type its context expects (`Text` where nothing does), as

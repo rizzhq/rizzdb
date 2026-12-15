@@ -5,7 +5,7 @@
 //! multiset, or errors of the same kind. A difference panics, naming the statement.
 //!
 //!
-//! A write (`DELETE`) the new engine covers runs there first, inside a savepoint that is then
+//! A write (`UPDATE`, `DELETE`) the new engine covers runs there first, inside a savepoint that is then
 //! rolled back; the old engine then runs it for real. Their results (the affected count or the
 //! `RETURNING` rows, or the error's kind) and the written table's rows afterwards must agree.
 //!
@@ -174,7 +174,7 @@ fn prepare_write(
     stmt: &Statement,
     params: &[Value],
 ) -> Option<Result<rizzdb_exec::PreparedWrite, Error>> {
-    if mode() == Mode::Off || !matches!(stmt, Statement::Delete { .. }) {
+    if mode() == Mode::Off || !matches!(stmt, Statement::Delete { .. } | Statement::Update { .. }) {
         return None;
     }
     let cat = pg_catalog::CatalogReader::new(txn);
