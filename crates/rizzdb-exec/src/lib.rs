@@ -7,6 +7,7 @@
 //! (the old-versus-new differential).
 
 mod access;
+pub mod cache;
 pub mod cost;
 pub mod ctx;
 pub mod expr;
@@ -131,11 +132,12 @@ impl Prepared {
         self.plan.run(env, storage)
     }
 
-    /// Runs the statement and collects its output.
+    /// Runs the statement and collects its output, the collected rows held against the
+    /// context's memory limit until it returns.
     ///
     /// # Errors
     ///
-    /// The statement's error.
+    /// The statement's error; `MemoryBudgetExceeded` when the output passes the limit.
     pub fn execute_all(
         &self,
         params: &[Value],
@@ -143,9 +145,16 @@ impl Prepared {
         storage: &dyn Storage,
     ) -> Result<ResultSet> {
         let params = self.bind_params(params)?;
-        let batches = self
-            .execute(&params, ctx, storage)?
-            .collect::<Result<Vec<_>>>()?;
+        let mut held = rizzdb_core::ctx::Reservation::new(ctx);
+        let mut batches = Vec::new();
+        for batch in self.execute(&params, ctx, storage)? {
+            let batch = batch?;
+            held.grow(rizzdb_core::query_memory::columns_bytes(
+                batch.columns(),
+                batch.len(),
+            ))?;
+            batches.push(batch);
+        }
         Ok(ResultSet::new(self.columns.clone(), batches))
     }
 }
