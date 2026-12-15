@@ -144,7 +144,7 @@ fn uncovered_shapes_prepare_to_none() {
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
     assert!(
         prepare(&bind(
-            "SELECT (SELECT count(*) FROM t b WHERE b.k = a.n) FROM t a"
+            "SELECT a.k IN (SELECT b.n FROM t b WHERE b.k = a.k) FROM t a"
         ))
         .unwrap()
         .is_none()
@@ -758,6 +758,32 @@ fn correlated_exists_and_in_run_as_semi_and_anti_joins() {
     assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![1, 3, 5, 7, 9]);
     let sql = "SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.k > a.k)";
     assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![9]);
+}
+
+#[test]
+fn correlated_subqueries_run_once_per_outer_value() {
+    let e = engine();
+    let sql = "SELECT a.k, (SELECT count(*) FROM t b WHERE b.k = a.n) FROM t a \
+               WHERE a.k < 4 ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    let c: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
+    let i = Value::Int64;
+    assert_eq!(c, vec![i(0), i(1), i(0), i(1)]);
+    let sql = "SELECT a.k FROM t a WHERE (SELECT max(b.k) FROM t b WHERE b.k < a.k) = $1";
+    assert_eq!(ints(&run(&e, sql, &[i(4)]).unwrap()), vec![5]);
+    let sql = "SELECT a.k FROM t a WHERE a.k < 3 \
+               ORDER BY (SELECT count(*) FROM t b WHERE b.k > a.k) LIMIT 1";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![2]);
+    let sql = "SELECT a.k, EXISTS (SELECT 1 FROM t b WHERE b.k = a.n) FROM t a WHERE a.k < 2 \
+               ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(rows[1][1], Value::Bool(true));
+    assert_eq!(rows[0][1], Value::Bool(false));
+    let sql = "SELECT (SELECT b.k FROM t b WHERE b.k > a.k) FROM t a";
+    assert!(matches!(
+        run(&e, sql, &[]),
+        Err(Error::CardinalityViolation { .. })
+    ));
 }
 
 #[test]

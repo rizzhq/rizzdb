@@ -64,7 +64,7 @@ enum Source {
     /// The rows of joined tables, `WHERE` applied.
     Join(Box<JoinPlan>),
     /// The output rows of a derived table.
-    Derived(Box<SelectPlan>),
+    Derived(Box<crate::subquery::Statement>),
     /// The rows of `UNION` arms: those up to the last arm without `ALL` distinct among
     /// themselves, the later ones appended.
     Union(Box<Union>),
@@ -299,7 +299,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             query,
             columns: cols,
             ..
-        }) => Source::Derived(Box::new(plan(query, cols)?)),
+        }) => Source::Derived(Box::new(crate::subquery::plan(query, cols)?)),
         Some(_) => return None,
     };
     let point = match &source {
