@@ -38,14 +38,25 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (lib/bins)",
                 "rustdoc (default)",
                 "cargo check (experimental)",
+                "cargo check (loom)",
+                "cargo check (shuttle)",
                 "nextest (ci)",
+                "nextest (rizzdb-bench bins)",
+                "compat smoke",
             ],
         )
-        _, cmd, env = plan[-1]
+        by_label = {label: (cmd, env) for label, cmd, env in plan}
+        cmd, env = by_label["nextest (ci)"]
         self.assertEqual(cmd, mod.ci_nextest_cmd())
         self.assertEqual(env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"})
         for skipped in ("diff", "slow", "column_scan"):
             self.assertNotIn(skipped, cmd)
+        cmd, env = by_label["cargo check (loom)"]
+        self.assertEqual(env["RUSTFLAGS"], "--cfg loom -D warnings")
+        for pkg in mod.LOOM_CRATES:
+            self.assertIn(pkg, cmd)
+        self.assertEqual(by_label["cargo check (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings")
+        self.assertIn("--ignore-default-filter", by_label["nextest (rizzdb-bench bins)"][0])
 
     def test_caller_sampling_env_is_preserved(self) -> None:
         env = mod.ci_nextest_env({"PROPTEST_CASES": "256"})
@@ -85,6 +96,7 @@ class CheckCloseoutTests(unittest.TestCase):
             "nextest (release differentials)",
             "nextest (RIZZDB_LSM_TINY=1)",
             "nextest (RIZZDB_STORAGE=column)",
+            "compat smoke",
         ):
             self.assertIn(required, full_labels)
 
@@ -166,6 +178,12 @@ class CheckCloseoutTests(unittest.TestCase):
             self.assertIn(f"--test {target}", ci)
         self.assertIn("--exclude rizzdb-bench", ci)
         self.assertIn("--profile ci", ci)
+        # Every pre-push command runs in push CI.
+        for label, cmd, _ in mod.steps(pre_push=True, base_env={}):
+            if label in ("fmt", "records check", "xtask check-disallowed", "compat smoke"):
+                continue
+            self.assertIn(" ".join(cmd), ci.replace("\n          ", " ").replace("RUSTDOCFLAGS=\"-D warnings\" ", ""), label)
+        self.assertIn("scripts/compat-smoke.py --require", ci)
         self.assertNotIn("nightly-smoke", ci)
         self.assertNotIn("--check-junit", ci)
 
