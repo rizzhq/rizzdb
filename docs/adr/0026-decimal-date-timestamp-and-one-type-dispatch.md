@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
-issues: [ISS-ts8q, ISS-0n52, ISS-4zqk]
+issues: [ISS-ts8q, ISS-0n52, ISS-4zqk, ISS-8jzr]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -170,3 +170,21 @@ while keeping all type-specific dispatch inside `types.rs` (decision 3) and pres
 - **Exact `AVG(Decimal)`:** Decision 5's `Float64` conversion for `AVG(Decimal)` is replaced by
   exact `Decimal(38, s)` computed from the exact 128-bit/192-bit sum divided by `count` using
   `select_div_scale` (`AVG(Int64)` and `AVG(Float64)` continue returning `Float64`).
+
+### 2026-12-15, ISS-8jzr
+
+Every value of a decimal `*` or `/` now has the scale its static type states, because aggregate
+kernels, group keys and column vectors store decimal units at the type's scale; a value at another
+scale was read 10^k off (`sum(price * qty)` returned 70970000 for 70.97) or reached a panic.
+
+- **`*`:** typed at scale `s1 + s2` (capped at 38), which the exact product already carries —
+  PostgreSQL's result.
+- **`/`:** SQL division no longer picks the scale per value (`select_div_scale`). The quotient has
+  `max(s1, s2, 16)` fractional digits (16 = `NUMERIC_MIN_SIG_DIGITS`), fewer only when its integer
+  digits need the room; `DataType::arith_result` states the same scale. `1.00 / 3` returns
+  `0.3333333333333333` (PostgreSQL: 20 digits) and `100000.00 / 3` returns
+  `33333.3333333333333333` (PostgreSQL: 12). The user chose one fixed scale over per-value scales,
+  which no fixed-scale column can hold; the difference from PostgreSQL is listed for the
+  compatibility review.
+- `AVG(Decimal)` keeps `select_div_scale`; it is computed by its accumulator, not a `/` value.
+

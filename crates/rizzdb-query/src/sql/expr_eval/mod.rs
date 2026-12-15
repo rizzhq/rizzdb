@@ -73,14 +73,7 @@ fn current_stmt_utc_micros() -> i64 {
 /// numeric promotion (`Int64 -> Decimal -> Float64`), checked overflow/divide-by-zero, and SQL
 /// `NULL` propagation (`ADR-0026`).
 pub(crate) fn eval_arith(op: SqlArithOp, lhs: Value, rhs: Value) -> Result<Value> {
-    let num_op = match op {
-        SqlArithOp::Add => rizzdb_core::NumericOp::Add,
-        SqlArithOp::Sub => rizzdb_core::NumericOp::Sub,
-        SqlArithOp::Mul => rizzdb_core::NumericOp::Mul,
-        SqlArithOp::Div => rizzdb_core::NumericOp::Div,
-        SqlArithOp::Mod => rizzdb_core::NumericOp::Rem,
-    };
-    Value::eval_numeric_arith(num_op, lhs, rhs)
+    Value::eval_numeric_arith(op.numeric_op(), lhs, rhs)
 }
 
 /// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL

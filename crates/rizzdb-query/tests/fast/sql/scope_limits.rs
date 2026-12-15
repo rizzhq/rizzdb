@@ -208,8 +208,14 @@ fn long_conjunctions_stay_balanced_on_every_path() {
         format!("SELECT id FROM t WHERE {}", chain("a")),
         format!("SELECT id FROM t WHERE id = 1 AND {}", chain("a")),
         format!("SELECT count(*), sum(a) FROM t WHERE {}", chain("a")),
-        format!("SELECT t.id FROM t JOIN u ON u.id = t.id WHERE {}", chain("t.a")),
-        format!("SELECT id FROM (SELECT id, a FROM t) d WHERE {}", chain("a")),
+        format!(
+            "SELECT t.id FROM t JOIN u ON u.id = t.id WHERE {}",
+            chain("t.a")
+        ),
+        format!(
+            "SELECT id FROM (SELECT id, a FROM t) d WHERE {}",
+            chain("a")
+        ),
     ] {
         assert!(!query_rows(&e, &sql).is_empty(), "{}", &sql[..60]);
     }

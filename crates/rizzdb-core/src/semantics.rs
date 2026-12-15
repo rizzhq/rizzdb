@@ -148,13 +148,6 @@ impl BinaryTypeCoercer {
         None
     }
 
-    /// Output [`DataType`] for binary arithmetic `lhs (+|-|*|/|%) rhs`.
-    #[inline]
-    #[must_use]
-    pub fn arithmetic_type(lhs: DataType, rhs: DataType, is_div: bool) -> Option<DataType> {
-        lhs.arith_result(rhs, is_div)
-    }
-
     /// Output [`DataType`] of `NULLIF(first, second)`: PostgreSQL specifies that `NULLIF` always
     /// yields the type of its first operand (never widening it to `second`).
     #[inline]

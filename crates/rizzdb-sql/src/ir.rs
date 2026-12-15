@@ -735,7 +735,7 @@ impl TypedExpr {
             Self::Neg { expr, .. } => expr.describe_data_type(),
             Self::BinOp { op, lhs, rhs, .. } => {
                 match (lhs.describe_data_type(), rhs.describe_data_type()) {
-                    (Some(a), Some(b)) => a.arith_result(b, matches!(op, SqlArithOp::Div)),
+                    (Some(a), Some(b)) => a.arith_result(b, op.numeric_op()),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 }
@@ -893,12 +893,9 @@ impl TypedExpr {
     #[must_use]
     pub fn infer_binop_type(op: SqlArithOp, lhs: ExprType, rhs: ExprType) -> ExprType {
         match (lhs, rhs) {
-            (ExprType::Known(a), ExprType::Known(b)) => {
-                let is_div = matches!(op, SqlArithOp::Div);
-                a.arith_result(b, is_div)
-                    .or_else(|| BinaryTypeCoercer::arithmetic_type(a, b, is_div))
-                    .map_or(ExprType::Unknown, ExprType::Known)
-            }
+            (ExprType::Known(a), ExprType::Known(b)) => a
+                .arith_result(b, op.numeric_op())
+                .map_or(ExprType::Unknown, ExprType::Known),
             (ExprType::Null, ExprType::Known(a)) | (ExprType::Known(a), ExprType::Null) => {
                 ExprType::Known(a)
             }

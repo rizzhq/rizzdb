@@ -501,6 +501,20 @@ pub enum SqlArithOp {
     Mod,
 }
 
+impl SqlArithOp {
+    /// The runtime operator.
+    #[must_use]
+    pub const fn numeric_op(self) -> rizzdb_core::NumericOp {
+        match self {
+            Self::Add => rizzdb_core::NumericOp::Add,
+            Self::Sub => rizzdb_core::NumericOp::Sub,
+            Self::Mul => rizzdb_core::NumericOp::Mul,
+            Self::Div => rizzdb_core::NumericOp::Div,
+            Self::Mod => rizzdb_core::NumericOp::Rem,
+        }
+    }
+}
+
 /// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SqlUpdateExpr {
