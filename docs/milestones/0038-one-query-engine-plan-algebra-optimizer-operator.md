@@ -1,7 +1,7 @@
 ---
 id: MS-0038
 title: "One query engine: plan algebra, optimizer, operator tree"
-status: planned
+status: active
 created: 2026-12-15
 ---
 
@@ -37,7 +37,8 @@ pipelines), ADR-0079 (plan algebra, optimizer stages, `rizzdb-exec`) and ADR-008
 
 ## Protocol
 
-Baseline commit and line counts are recorded at activation. Each slice closes with criteria 3
+Baseline commit and line counts are recorded at activation: commit `ec95baa`; production lines
+(`cargo xtask count-lines`) `rizzdb-sql` 9,578 plus `rizzdb-query` 37,631, total 47,209. Each slice closes with criteria 3
 and 6 for the statements it covers. Performance: the four benchmark suites of `MS-0032` (`oltp-embedded`, `fts-probe`, `eshop-analytics`, `rizzdb-sqlbench`), same host, builds alternated, median per benchmark, a regression is more than 10% slower. While both engines exist, only P0
 defects are fixed in the old one.
 

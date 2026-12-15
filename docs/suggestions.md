@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-15 (ISS-6vzw): cargo xtask count-lines failed on main at activation (crates/rizzdb-txn/src/sim_history_tests.rs not in TEST_FILES): no CI job runs count-lines, so a new *_tests.rs file breaks the line count silently until a milestone needs it. Running count-lines (or its classification check) in push ci.yml's xtask step would catch it at the commit that adds the file.

@@ -13,7 +13,8 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-No milestone is active; `MS-0038` is next and starts in a fresh session.
+[MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md)
+is active.
 
 ## Next
 
