@@ -1445,15 +1445,13 @@ pub(super) fn exec_update(
     let mut returned_rows = Vec::new();
     let mut fk_row_ids_to_check = Vec::new();
     let mut changed_pairs = Vec::new();
-    for id_chunk in ids.chunks(1_024) {
+    let mut chunks = IdChunks::new(&ids);
+    while let Some(id_chunk) = chunks.next_chunk() {
         crate::budget::check_cancel()?;
         let fetched = txn.get_many(table_id, id_chunk)?;
+        let fetched_bytes = chunks.observe(&fetched);
         let mut chunk_guard = crate::budget::BudgetGuard::new();
         if crate::budget::metered() {
-            let fetched_bytes: usize = fetched
-                .iter()
-                .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
-                .sum();
             chunk_guard.reserve(fetched_bytes)?;
         }
         for (row_id, row) in fetched {
@@ -1535,14 +1533,12 @@ pub(super) fn exec_delete(
             DmlTarget::Empty => Vec::new(),
             DmlTarget::RowIds(ids) => {
                 let mut deleted_rows = Vec::new();
-                for id_chunk in ids.chunks(1_024) {
+                let mut chunks = IdChunks::new(&ids);
+                while let Some(id_chunk) = chunks.next_chunk() {
                     crate::budget::check_cancel()?;
                     let fetched = txn.get_many(table_id, id_chunk)?;
+                    let fetched_bytes = chunks.observe(&fetched);
                     if crate::budget::metered() {
-                        let fetched_bytes: usize = fetched
-                            .iter()
-                            .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
-                            .sum();
                         crate::budget::charge_checked(fetched_bytes)?;
                     }
                     let del_ids: Vec<rizzdb_core::RowId> =
@@ -1586,4 +1582,41 @@ pub(super) fn exec_delete(
         })?,
     };
     Ok(SqlResult::Affected(affected))
+}
+
+/// Row ids fetched in chunks sized by the bytes of the rows already read: at most 1,024 ids and
+/// about [`ID_CHUNK_BYTES`] of rows, so a chunk of wide rows stays small before the query's
+/// pool is charged for it (ADR-0067). The first chunk is small until a row size is known.
+struct IdChunks<'a> {
+    ids: &'a [rizzdb_core::RowId],
+    next_len: usize,
+}
+
+/// Bytes of rows one [`IdChunks`] chunk aims at.
+const ID_CHUNK_BYTES: usize = 4 << 20;
+
+impl<'a> IdChunks<'a> {
+    fn new(ids: &'a [rizzdb_core::RowId]) -> Self {
+        Self { ids, next_len: 16 }
+    }
+
+    fn next_chunk(&mut self) -> Option<&'a [rizzdb_core::RowId]> {
+        if self.ids.is_empty() {
+            return None;
+        }
+        let (chunk, rest) = self.ids.split_at(self.next_len.min(self.ids.len()));
+        self.ids = rest;
+        Some(chunk)
+    }
+
+    /// Sizes the next chunk from `fetched`; returns its bytes.
+    fn observe(&mut self, fetched: &[(rizzdb_core::RowId, rizzdb_core::Row)]) -> usize {
+        let bytes: usize = fetched
+            .iter()
+            .map(|(_, r)| crate::budget::row_values_bytes(r.values()))
+            .sum();
+        let per_row = bytes.div_ceil(fetched.len().max(1)).max(1);
+        self.next_len = (ID_CHUNK_BYTES / per_row).clamp(1, 1_024);
+        bytes
+    }
 }
