@@ -223,7 +223,11 @@ impl Storage for Spy<'_> {
         columns: &'b [ColumnId],
         ranges: &'b [rizzdb_core::ValueRange],
     ) -> Result<storage::Batches<'b>> {
-        self.reads.borrow_mut().push("scan".to_owned());
+        let read = match ranges.len() {
+            0 => "scan".to_owned(),
+            n => format!("scan {n} ranges"),
+        };
+        self.reads.borrow_mut().push(read);
         Storage::scan(self.txn, t, columns, ranges)
     }
     fn pk_points(
@@ -601,8 +605,17 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = $1", &[Value::Null]);
     assert!(rows.is_empty());
     assert!(reads.is_empty(), "{reads:?}");
-    // Most rows match: the scan is cheaper than fetching them by id.
+    // Most rows match: the scan is cheaper than fetching them by id. It keeps the rows
+    // inside the constant comparisons' ranges; the filter decides a parameter's.
     let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = 'blue'", &[]);
     assert_eq!(rows.len(), 1980);
     assert_eq!(reads, ["json 1", "scan"]);
+    let e = engine();
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM t WHERE v = 'v1' AND n > $1 ORDER BY k",
+        &[Value::Int64(2)],
+    );
+    assert_eq!(ints(&rows), [7]);
+    assert_eq!(reads, ["scan 1 ranges"]);
 }

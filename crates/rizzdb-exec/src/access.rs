@@ -220,7 +220,44 @@ pub(crate) fn conjuncts(filter: &TypedExpr) -> Vec<&TypedExpr> {
     out
 }
 
+/// The bounds of the values `op v` admits, `None` for `<>`.
+fn bounds(op: CmpOp, v: Value) -> Option<(Bound<Value>, Bound<Value>)> {
+    Some(match op {
+        CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v)),
+        CmpOp::Ge => (Bound::Included(v), Bound::Unbounded),
+        CmpOp::Gt => (Bound::Excluded(v), Bound::Unbounded),
+        CmpOp::Le => (Bound::Unbounded, Bound::Included(v)),
+        CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v)),
+        CmpOp::Ne => return None,
+    })
+}
+
 impl Facts {
+    /// The value ranges of the comparisons with a constant of the column's type, which a
+    /// table scan keeps rows inside of (`Float64` columns aside). A parameter's value is
+    /// known only at execution: the filter decides those comparisons.
+    pub(crate) fn literal_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
+        self.cmps
+            .iter()
+            .filter_map(|(slot, op, e)| {
+                let TypedExpr::Literal(v, _) = e else {
+                    return None;
+                };
+                let column = *slots.get(*slot)?;
+                let dt = def.columns[column.index()].data_type;
+                if *v == Value::Null || dt == DataType::Float64 || !dt.admits(v) {
+                    return None;
+                }
+                let (lower, upper) = bounds(*op, v.clone())?;
+                Some(ValueRange {
+                    column,
+                    lower,
+                    upper,
+                })
+            })
+            .collect()
+    }
+
     /// The points the filter pins `slot` to, when that is all it says.
     pub(crate) fn only_points(&self, slot: usize) -> Option<Points> {
         if self.conjuncts != 1 {
@@ -808,13 +845,8 @@ fn json_read(
             match &f.test {
                 JsonTest::Cmp(op, e) => match key_value(e, f.target, env)? {
                     KeyValue::Value(v) => {
-                        let (lower, upper) = match op {
-                            CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v)),
-                            CmpOp::Ge => (Bound::Included(v), Bound::Unbounded),
-                            CmpOp::Gt => (Bound::Excluded(v), Bound::Unbounded),
-                            CmpOp::Le => (Bound::Unbounded, Bound::Included(v)),
-                            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v)),
-                            CmpOp::Ne => continue,
+                        let Some((lower, upper)) = bounds(*op, v) else {
+                            continue;
                         };
                         let range = ValueRange {
                             column: col,
