@@ -62,6 +62,7 @@ fn bound_once(
         Ok(rizzdb_sql::BoundStatement::Other(kind)) => {
             Err(format!("bound once as a {kind:?}, not a query"))
         }
+        Ok(other) => Err(format!("bound once as {other:?}, not a query")),
         Err(e) => Err(format!("binding once failed: {e}")),
     }
 }

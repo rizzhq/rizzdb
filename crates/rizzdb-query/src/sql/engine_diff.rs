@@ -4,6 +4,11 @@
 //! same parameter values. The two results must agree: the same columns and the same rows as a
 //! multiset, or errors of the same kind. A difference panics, naming the statement.
 //!
+//!
+//! A write (`DELETE`) the new engine covers runs there first, inside a savepoint that is then
+//! rolled back; the old engine then runs it for real. Their results (the affected count or the
+//! `RETURNING` rows, or the error's kind) and the written table's rows afterwards must agree.
+//!
 //! `RIZZDB_ENGINE_DIFF=off` turns the differential off; `RIZZDB_ENGINE_DIFF=strict` also fails
 //! a statement the new engine does not cover (the switch's gate).
 
@@ -13,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::{Error, ResultBatch, Value};
 
-use super::{Statement, StreamItem, pg_catalog};
+use super::{SqlResult, Statement, StreamItem, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
 
 /// Statements both engines ran and compared.
@@ -114,6 +119,144 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
         new,
         rows_open: false,
     })
+}
+
+/// Runs the write `stmt` through `old` on `txn`; when the differential is on and the new
+/// engine covers it, first runs it through the new engine in a savepoint rolled back before
+/// `old` runs, and panics unless the two agree.
+pub(super) fn write(
+    txn: &mut rizzdb_txn::Txn<'_>,
+    stmt: &Statement,
+    params: &[Value],
+    old: impl FnOnce(&mut rizzdb_txn::Txn<'_>) -> Result<SqlResult, Error>,
+) -> Result<SqlResult, Error> {
+    let Some(p) = prepare_write(txn, stmt, params) else {
+        return old(txn);
+    };
+    let p = match p {
+        Ok(p) => p,
+        Err(new) => {
+            let res = old(txn);
+            compare_write(stmt, res.as_ref(), Err(&new), None);
+            return res;
+        }
+    };
+    let table = p.table();
+    let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
+        .with_cancel_check(crate::budget::check_cancel);
+    let sp = txn.savepoint();
+    let new = rizzdb_core::profile::unrecorded(|| {
+        let res = p.execute(params, &ctx, txn);
+        let rows = res.as_ref().ok().and_then(|_| table_rows(txn, table));
+        (res, rows)
+    });
+    txn.rollback_to(sp);
+    let res = old(txn);
+    let old_rows = res
+        .as_ref()
+        .ok()
+        .and_then(|_| rizzdb_core::profile::unrecorded(|| table_rows(txn, table)));
+    let (new, new_rows) = new;
+    let rows = old_rows.zip(new_rows);
+    compare_write(
+        stmt,
+        res.as_ref(),
+        new.as_ref(),
+        rows.as_ref().map(|(a, b)| (a, b)),
+    );
+    res
+}
+
+/// The new engine's plan of the write `stmt`: `None` when the differential is off, it is not a
+/// covered write, or binding fails the same way as for the old engine (`Some(Err)`).
+fn prepare_write(
+    txn: &rizzdb_txn::Txn<'_>,
+    stmt: &Statement,
+    params: &[Value],
+) -> Option<Result<rizzdb_exec::PreparedWrite, Error>> {
+    if mode() == Mode::Off || !matches!(stmt, Statement::Delete { .. }) {
+        return None;
+    }
+    let cat = pg_catalog::CatalogReader::new(txn);
+    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
+    let hints = super::agreement::value_hints(params);
+    let bound = match rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    match rizzdb_exec::prepare_write(&bound, txn) {
+        Err(e) => Some(Err(e)),
+        Ok(Some(p)) if p.reads_clock() || p.tables().any(pg_catalog::CatalogView::is_view) => {
+            uncovered(stmt).and(None)
+        }
+        Ok(Some(p)) => Some(Ok(p)),
+        Ok(None) => uncovered(stmt).and(None),
+    }
+}
+
+/// The rows of `table` as sorted debug strings, or `None` past [`MAX_COMPARED_BYTES`].
+fn table_rows(txn: &rizzdb_txn::Txn<'_>, table: rizzdb_core::TableId) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    for (_, row) in txn.scan(table).ok()? {
+        let s = format!("{:?}", row.values());
+        bytes += s.len();
+        if bytes > MAX_COMPARED_BYTES {
+            return None;
+        }
+        out.push(s);
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Panics unless the old engine's write result `old` agrees with the new engine's `new`, and
+/// the written table's rows after each (`rows`: old, new) agree.
+fn compare_write(
+    stmt: &Statement,
+    old: Result<&SqlResult, &Error>,
+    new: Result<&rizzdb_exec::WriteResult, &Error>,
+    rows: Option<(&Vec<String>, &Vec<String>)>,
+) {
+    let refused = |e: &Error| {
+        matches!(
+            e,
+            Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. }
+        )
+    };
+    if old.is_err_and(refused) || new.is_err_and(refused) {
+        return;
+    }
+    let difference = match (old, new) {
+        (Ok(SqlResult::Affected(a)), Ok(b)) if b.returning.is_none() => {
+            (*a != b.affected).then(|| format!("old affected {a}, new affected {}", b.affected))
+        }
+        (Ok(SqlResult::Query(a)), Ok(b)) => match &b.returning {
+            Some(_) if approx_bytes(a.batches()) > MAX_COMPARED_BYTES => None,
+            Some(r) => compare_results(a, r),
+            None => Some("old returned rows, new did not".into()),
+        },
+        (Ok(a), Ok(b)) => Some(format!("old {a:?}, new {b:?}")),
+        (Err(a), Err(b)) if std::mem::discriminant(a) == std::mem::discriminant(b) => None,
+        (Err(a), Err(b)) => Some(format!("old error {a}, new error {b}")),
+        (Ok(a), Err(b)) => Some(format!("old {a:?}, new failed: {b}")),
+        (Err(a), Ok(b)) => Some(format!("old failed ({a}), new {b:?}")),
+    }
+    .or_else(|| {
+        let (a, b) = rows?;
+        (a != b).then(|| {
+            format!(
+                "the table differs after the write: old {} rows, new {} rows",
+                a.len(),
+                b.len()
+            )
+        })
+    });
+    COMPARED.fetch_add(1, Ordering::Relaxed);
+    tally();
+    if let Some(d) = difference {
+        panic!("old-versus-new engine: {d}\nstatement: {stmt:?}");
+    }
 }
 
 /// The new engine's result of `p`, or `None` once it passes [`MAX_COMPARED_BYTES`] (not

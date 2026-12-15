@@ -869,3 +869,49 @@ fn unions_derived_tables_with_items_and_uncorrelated_subqueries() {
         "{err:?}"
     );
 }
+
+/// Runs the write `sql` and commits it: the affected count and `RETURNING` rows.
+fn write(e: &Engine, sql: &str, params: &[Value]) -> Result<(usize, Option<Vec<Vec<Value>>>)> {
+    let mut txn = e.begin();
+    let hints: Vec<Option<DataType>> = params.iter().map(|_| None).collect();
+    let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql)?, &Cat(&txn), &hints)?;
+    let p = prepare_write(&bound, &txn)?.expect("covered");
+    let ctx = QueryCtx::new(usize::MAX, 0);
+    let out = p.execute(params, &ctx, &mut txn)?;
+    txn.commit()?;
+    Ok((out.affected, out.returning.map(|r| r.to_rows())))
+}
+
+#[test]
+fn delete_by_filter_key_and_returning() {
+    let e = engine();
+    assert_eq!(
+        write(&e, "DELETE FROM t WHERE n IS NULL", &[]).unwrap(),
+        (5, None)
+    );
+    let (n, ret) = write(
+        &e,
+        "DELETE FROM t WHERE k = $1 RETURNING k * 10, v",
+        &[Value::Int64(3)],
+    )
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        ret.unwrap(),
+        vec![vec![Value::Int64(30), Value::text("v0")]]
+    );
+    assert_eq!(
+        write(&e, "DELETE FROM t WHERE k = 3", &[]).unwrap(),
+        (0, None)
+    );
+    let left = run(&e, "SELECT k FROM t ORDER BY k", &[]).unwrap();
+    assert_eq!(ints(&left), vec![1, 5, 7, 9]);
+    let (n, ret) = write(
+        &e,
+        "DELETE FROM t WHERE k IN (SELECT k FROM t WHERE k > 6) RETURNING *",
+        &[],
+    )
+    .unwrap();
+    assert_eq!((n, ret.map(|r| r.len())), (2, Some(2)));
+    assert_eq!(write(&e, "DELETE FROM t", &[]).unwrap(), (2, None));
+}

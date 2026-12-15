@@ -17,6 +17,7 @@ pub mod ctx;
 mod decorrelate;
 #[doc(hidden)]
 pub mod distinct;
+mod dml;
 pub mod expr;
 mod fts;
 pub mod funcs;
@@ -71,6 +72,102 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     }))
 }
 
+pub use dml::WriteResult;
+pub use storage::Writer;
+
+/// A write (`INSERT`, `UPDATE`, `DELETE`) prepared for execution.
+#[derive(Clone, Debug)]
+pub struct PreparedWrite {
+    params: Vec<DataType>,
+    plan: dml::Write,
+}
+
+/// Prepares the write `stmt` against `writer`'s catalog, or `None` when it is not a write or
+/// its shape is not covered yet.
+///
+/// # Errors
+///
+/// None yet; planning errors of later stages.
+pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
+    let BoundStatement::Delete(d) = stmt else {
+        return Ok(None);
+    };
+    let mut d = (**d).clone();
+    decorrelate::decorrelate(&mut d.target);
+    Ok(dml::plan_delete(&d, writer).map(|plan| PreparedWrite {
+        params: d.params.clone(),
+        plan,
+    }))
+}
+
+impl PreparedWrite {
+    /// The `RETURNING` columns, when the statement has a `RETURNING` list.
+    #[must_use]
+    pub fn returning_columns(&self) -> Option<&[(String, DataType)]> {
+        self.plan.returning().map(dml::Returning::columns)
+    }
+
+    /// Whether the statement reads the statement time.
+    #[must_use]
+    pub fn reads_clock(&self) -> bool {
+        self.plan.reads_clock()
+    }
+
+    /// The table the statement writes.
+    #[must_use]
+    pub fn table(&self) -> rizzdb_core::TableId {
+        self.plan.table()
+    }
+
+    /// The base tables the statement reads, the written table included.
+    pub fn tables(&self) -> impl Iterator<Item = rizzdb_core::TableId> + '_ {
+        self.plan.tables()
+    }
+
+    /// Runs the write with `params` through `writer`.
+    ///
+    /// # Errors
+    ///
+    /// The statement's error; the caller rolls its writes back to before the statement.
+    pub fn execute(
+        &self,
+        params: &[Value],
+        ctx: &QueryCtx,
+        writer: &mut dyn Writer,
+    ) -> Result<WriteResult> {
+        let params = bind_param_values(&self.params, params)?;
+        let env = Env {
+            params: &params,
+            rc: ctx,
+            catalog_funcs: None,
+        };
+        self.plan.run(env, writer)
+    }
+}
+
+/// `params` as values of the parameter types `types`.
+fn bind_param_values(types: &[DataType], params: &[Value]) -> Result<Vec<Value>> {
+    if params.len() < types.len() {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "the statement has {} parameters, {} values were given",
+                types.len(),
+                params.len()
+            ),
+        });
+    }
+    params
+        .iter()
+        .zip(types.iter().map(Some).chain(std::iter::repeat(None)))
+        .map(|(v, dt)| match dt {
+            Some(dt) if *v != Value::Null && !dt.admits(v) => {
+                CastRegistry::cast_scalar(v.clone(), *dt)
+            }
+            _ => Ok(v.clone()),
+        })
+        .collect()
+}
+
 impl Prepared {
     /// The type of each parameter `$1..=$n`.
     #[must_use]
@@ -109,25 +206,7 @@ impl Prepared {
     ///
     /// Too few values, or a value that does not cast to its parameter's type.
     pub fn bind_params(&self, params: &[Value]) -> Result<Vec<Value>> {
-        if params.len() < self.params.len() {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "the statement has {} parameters, {} values were given",
-                    self.params.len(),
-                    params.len()
-                ),
-            });
-        }
-        params
-            .iter()
-            .zip(self.params.iter().map(Some).chain(std::iter::repeat(None)))
-            .map(|(v, dt)| match dt {
-                Some(dt) if *v != Value::Null && !dt.admits(v) => {
-                    CastRegistry::cast_scalar(v.clone(), *dt)
-                }
-                _ => Ok(v.clone()),
-            })
-            .collect()
+        bind_param_values(&self.params, params)
     }
 
     /// Runs the statement with `params` (as [`Prepared::bind_params`] returns them) over
