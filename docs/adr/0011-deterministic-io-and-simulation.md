@@ -4,7 +4,7 @@ title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
-issues: [ISS-0017, ISS-zgnp]
+issues: [ISS-0017, ISS-zgnp, ISS-z1aa]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -135,3 +135,41 @@ Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
   test hooks or sleeps. `shuttle` is strictly gated under `[target.'cfg(shuttle)'.dependencies]`
   so production builds carry zero extra dependencies (`ADR-0050`).
 - **CI integration:** Runs as `RUSTFLAGS="--cfg shuttle -D warnings" CARGO_TARGET_DIR=target/shuttle cargo test -p rizzdb-txn --release --lib shuttle_` in `nightly.yml` and full `scripts/check-closeout.py`.
+
+### 2026-12-15, ISS-z1aa
+
+The seeded deterministic executor of the decision exists, under `--cfg shuttle` (feature
+`testing`): `SimExecutor` in `rizzdb-txn`.
+
+- **One schedule:** every background task it is given (`Maintenance::Executor`) and every
+  test driver (`SimExecutor::spawn_driver`, plus the test body) is a shuttle fiber; shuttle's
+  seeded random scheduler picks the next fiber at every synchronization point.
+  `SimExecutor::run(SimConfig::new(seed), body)` runs one execution, so the seed decides the
+  whole interleaving and `RIZZDB_SEED` reproduces it; a failing run prints the exact command.
+- **Time:** the engine's clock is the executor's `SimClock` (`SimExecutor::clock`), moved only
+  by a clock fiber that the scheduler (`QuiescentScheduler`) runs when no other fiber can run.
+  It moves time to the earliest pending timer: a task's `wake_at`, its fallback tick (as the
+  worker pool's), a driver's `SimExecutor::sleep`, or the end of a bounded engine wait
+  announced through `Clock::before_wait`; the clock's `on_advance` hooks wake the engine's
+  waits. No timer pending while every fiber waits is reported as a deadlock, and simulated time
+  past `SimConfig::time_limit` as a liveness failure, both with the seed.
+- **Blocking contract:** engine code that blocks does so on `rizzdb_sync::sync` primitives
+  (`EngineMutex`, `EngineCondvar`, the std/loom/shuttle switch), which yield to the schedule
+  under `--cfg shuttle`. The representation maintenance mutexes, the ordered-index build jobs,
+  the forced-query coverage wait (`RepControl`) and the result hand-off of `run_parallel` and of
+  parallel group encoding (a one-shot slot replacing `std::sync::mpsc`) moved to them. A raw
+  `std::sync` lock remains only as a leaf held for a check or a copy, with no synchronization
+  point inside it.
+- **Still on OS threads, and why:** the production `WorkerPool` and `StdVfs`'s read pool (the
+  simulation replaces both: `SimExecutor` and `SimVfs`); `loom` models (weak memory orderings
+  of extracted protocols); the PCT `shuttle_` scenarios that spawn shuttle threads directly
+  (small races checked exhaustively per schedule depth); and the non-deterministic stress and
+  crash binaries.
+- **Seeded histories:** `shuttle_sim_bank_history_reproduces_and_holds_its_oracles` runs
+  several drivers of transfers, account churn, audits, foreground checkpoints and GC and disk
+  images, with an ordered and a bitmap index built online, over LSM storage with tiny limits
+  and all background tasks on the executor; every snapshot keeps the bank's total, every read
+  and the final state equal the commit-order replay, each image recovers to a prefix holding
+  every commit acknowledged before it, and the same seed gives the same fingerprint.
+  `SeededExecutor` stays for tests that step tasks between foreground operations on one
+  thread.

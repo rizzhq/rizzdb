@@ -445,7 +445,8 @@ under:
 - **Deterministic crash & fault simulation** using `SimVfs` (bit rot, `ENOSPC`, torn writes, I/O
   errors) and `SimClock`.
 - **Concurrency model checking** via `loom` (WAL, caches, commit pipeline, index state transitions)
-  and `shuttle` (deterministic PCT schedules over `EngineInner` + `SimVfs`).
+  and `shuttle` (deterministic PCT schedules over `EngineInner` + `SimVfs`, and the seeded
+  `SimExecutor` that schedules all background tasks, drivers and simulated time from one seed).
 - **Fuzzing** via `cargo-fuzz` over SQL, `pgwire`, HTTP, and all on-disk binary decoders.
 
 See [docs/testing.md](testing.md) for test tier placement, commands, and closeout budgets.

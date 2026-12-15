@@ -87,7 +87,10 @@ impl EngineInner {
     }
 
     /// The maintenance mutex of `rep` (map lock: a leaf).
-    pub(crate) fn rep_mutex(&self, rep: RepId) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+    pub(crate) fn rep_mutex(
+        &self,
+        rep: RepId,
+    ) -> Option<std::sync::Arc<rizzdb_sync::sync::EngineMutex<()>>> {
         self.reps
             .maintenance
             .lock()
