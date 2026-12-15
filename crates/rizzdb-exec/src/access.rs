@@ -428,6 +428,10 @@ pub(crate) fn choose(
             // A key read walks the table in key order: a share of the scan's cost.
             #[allow(clippy::cast_precision_loss)]
             let cost = full * (entries as f64 / rows.max(1) as f64);
+            // Points of the whole key, or nothing: no other read is cheaper.
+            if matches!(read, Read::Points(_) | Read::Nothing) || u.eq.len() == dts.len() {
+                return Ok(read);
+            }
             if cost <= best.0 {
                 best = (cost, read);
             }
