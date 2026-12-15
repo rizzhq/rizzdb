@@ -7,12 +7,21 @@
 //! (the old-versus-new differential).
 
 mod access;
+pub mod agg;
+mod aggregate;
+#[doc(hidden)]
+pub mod aggregator;
 pub mod cache;
 pub mod cost;
 pub mod ctx;
+#[doc(hidden)]
+pub mod distinct;
 pub mod expr;
 mod fts;
 pub mod funcs;
+#[doc(hidden)]
+pub mod kernels;
+pub mod meter;
 mod regex;
 mod select;
 pub mod storage;

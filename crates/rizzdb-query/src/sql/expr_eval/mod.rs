@@ -2,8 +2,6 @@
 //! `CASE [operand] WHEN ... THEN ... [ELSE ...] END`, scalar functions (`COALESCE`, `NULLIF`,
 //! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`).
 
-use std::cmp::Ordering;
-
 use rizzdb_core::{DataType, Error, Result, Value};
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
@@ -17,13 +15,6 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
 }
 
 pub(super) use rizzdb_core::SqlSetKey as SqlSetValue;
-
-/// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
-/// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
-/// compare exactly via 128-bit rescaling; ADR-0026).
-pub(super) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    a.sql_cmp_mixed(b)
-}
 
 thread_local! {
     /// Statement-scoped UTC wall-clock timestamp in microseconds since Unix epoch so
@@ -60,7 +51,7 @@ fn system_utc_micros() -> i64 {
     i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
 }
 
-pub(super) fn current_stmt_utc_micros() -> i64 {
+pub(crate) fn current_stmt_utc_micros() -> i64 {
     STMT_NOW_MICROS
         .with(|c| c.get())
         .unwrap_or_else(system_utc_micros)
@@ -71,12 +62,11 @@ pub(super) fn current_stmt_utc_micros() -> i64 {
 /// silently treating them as `false`.
 pub(super) use rizzdb_exec::expr::expect_bool_condition;
 
-pub(super) use super::agg_state::ExprAggState;
+pub(super) use super::agg_state::{Budget, ExprAggState};
 pub(super) use super::select_exec::{
     apply_post_ops_with_keys, cmp_order_val, orders, reconcile_result_columns, reconcile_sort_keys,
     rows_to_result_set,
 };
-pub(super) use rizzdb_exec::funcs::MAX_SCALAR_STRING_BYTES;
 
 /// Formats values as a PostgreSQL text array, under the thread-local budget.
 pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {

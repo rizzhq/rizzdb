@@ -53,12 +53,13 @@
 //! # }
 //! ```
 
-mod aggregate;
+use rizzdb_exec::aggregator as aggregate;
+#[cfg(test)]
+mod exec_kernel_tests;
 use rizzdb_core::ast;
 mod budget;
 pub mod coop;
 pub use rizzdb_exec::cost;
-mod distinct;
 mod exec;
 mod facets;
 mod kernels;
@@ -83,9 +84,6 @@ pub use facets::{
     FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,
     facet_rows_after, facets,
 };
-#[doc(hidden)]
-#[cfg(feature = "testing")]
-pub use kernels::{group_key_values, kernel_rows};
 pub use logical_exec::execute_logical;
 pub use plan::{
     BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical, verify_plan,
@@ -96,6 +94,9 @@ pub use rizzdb_core::ast::{
     AccessPath, Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, InList, Order, Query,
     ResultSet, RowView, Rows, avg, col, count, count_star, lit, max, min, sum,
 };
+#[doc(hidden)]
+#[cfg(feature = "testing")]
+pub use rizzdb_exec::kernels::{group_key_values, kernel_rows};
 pub use rizzdb_sql::{JoinKind, LogicalPlan, Schema};
 pub use sql::{
     CompiledTableConstraints, InsertFkValidator, Parsed, PreparedDescription, PreparedSql,

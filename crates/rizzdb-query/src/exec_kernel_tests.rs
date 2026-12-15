@@ -2,9 +2,11 @@
 //! oracle: the same `Aggregator` with the kernel off), with the key counter, overflowing sums
 //! across lanes and batches, NULLs, filters, empty batches and the typed array's span bound.
 
-use super::*;
+use crate::aggregate::*;
+use crate::kernels::Layout;
 use crate::{Order, Query, avg, count, count_star, max, min, sum};
 use proptest::prelude::*;
+use rizzdb_core::{Batch, Column, ColumnVec, DataType, ResultBatch, Value};
 use rizzdb_core::{ColumnDef, ColumnId, Dict, RowId, TableDef, TableId};
 use std::sync::Arc;
 
@@ -90,9 +92,11 @@ fn run(q: &Query, batches: &[(Batch, Vec<usize>)], oracle: bool) -> (Vec<Vec<Val
     let def = table();
     let bq = q.bind(&def).unwrap();
     let layout = Layout(&ALL);
-    let mut a = Aggregator::new(&bq);
+    let ctx_a = crate::budget::ExecCtx::current();
+    let mem_a = rizzdb_exec::meter::Meter::new(&ctx_a);
+    let mut a = Aggregator::new(&bq, &mem_a);
     if oracle {
-        a.kernel = None;
+        a.without_kernel();
     }
     let before = kernel_rows();
     for (b, rows) in batches {
@@ -319,9 +323,11 @@ fn kernel_sums_overflow_exactly_across_lanes_and_batches() {
         let def = table();
         let bq = q.bind(&def).unwrap();
         let fold = |oracle: bool| {
-            let mut a = Aggregator::new(&bq);
+            let ctx_a = crate::budget::ExecCtx::current();
+            let mem_a = rizzdb_exec::meter::Meter::new(&ctx_a);
+            let mut a = Aggregator::new(&bq, &mem_a);
             if oracle {
-                a.kernel = None;
+                a.without_kernel();
             }
             for (b, rows) in &batches {
                 a.fold(&Layout(&ALL), b, rows);
@@ -876,7 +882,9 @@ fn compact_sparse_groups_cover_zero_one_many_and_wide_jump() {
         ];
         ovf_rows.extend((0..100_i64).map(|i| (Some(i * 2000), Some(1), Some(1), Some(0), Some(0))));
         let (ovf_batch, _) = all(ovf_rows);
-        let mut agg = Aggregator::new(&bound);
+        let ctx_agg = crate::budget::ExecCtx::current();
+        let mem_agg = rizzdb_exec::meter::Meter::new(&ctx_agg);
+        let mut agg = Aggregator::new(&bound, &mem_agg);
         agg.fold_all(&layout, &ovf_batch);
         assert!(matches!(
             agg.finish(),
@@ -945,8 +953,12 @@ fn dense_grouped_extremes_and_float_sums_match_oracle() {
         let def = table();
         let bq = q.bind(&def).unwrap();
         let layout = Layout(&ALL);
-        let mut fast = Aggregator::new(&bq);
-        let mut slow = Aggregator::new(&bq);
+        let ctx_fast = crate::budget::ExecCtx::current();
+        let mem_fast = rizzdb_exec::meter::Meter::new(&ctx_fast);
+        let mut fast = Aggregator::new(&bq, &mem_fast);
+        let ctx_slow = crate::budget::ExecCtx::current();
+        let mem_slow = rizzdb_exec::meter::Meter::new(&ctx_slow);
+        let mut slow = Aggregator::new(&bq, &mem_slow);
         for (batch, sel) in &batches {
             fast.fold_all(&layout, batch);
             slow.fold_rows(&layout, batch, sel);
@@ -1030,8 +1042,12 @@ fn dense_grouped_extremes_and_float_sums_match_oracle() {
             .agg(sum("x"))
             .agg(avg("x"));
         let b = q.bind(&ft).unwrap();
-        let mut fast = Aggregator::new(&b);
-        let mut slow = Aggregator::new(&b);
+        let ctx_fast = crate::budget::ExecCtx::current();
+        let mem_fast = rizzdb_exec::meter::Meter::new(&ctx_fast);
+        let mut fast = Aggregator::new(&b, &mem_fast);
+        let ctx_slow = crate::budget::ExecCtx::current();
+        let mem_slow = rizzdb_exec::meter::Meter::new(&ctx_slow);
+        let mut slow = Aggregator::new(&b, &mem_slow);
         for batch in &fbatches {
             fast.fold_all(&layout, batch);
             let sel: Vec<usize> = (0..batch.len()).collect();

@@ -10,6 +10,7 @@ mod dml;
 #[cfg(feature = "testing")]
 pub mod engine_diff;
 mod expr_eval;
+pub(crate) use expr_eval::current_stmt_utc_micros as stmt_utc_micros;
 mod pk_fast;
 mod routed;
 
@@ -151,11 +152,11 @@ impl PreparedSql {
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         #[cfg(feature = "testing")]
         let declared = agreement::described(reader, &self.stmt, params);
-        #[cfg(feature = "testing")]
-        let shadow = engine_diff::shadow(reader, &self.stmt, params);
         let res = self.query_unchecked(reader, params);
+        // The new engine runs after the measured run (a `SELECT` writes nothing), so it does
+        // not warm the caches that run reads.
         #[cfg(feature = "testing")]
-        if let Some(shadow) = &shadow {
+        if let Some(shadow) = &engine_diff::shadow(reader, &self.stmt, params) {
             shadow.compare(&self.stmt, None, res.as_ref());
         }
         let rs = res?;
@@ -218,15 +219,14 @@ impl PreparedSql {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
         #[cfg(feature = "testing")]
-        let (ts, shadow) = (
-            engine.visible_ts(),
-            engine_diff::shadow(&engine.begin_read_only(), &self.stmt, params),
-        );
+        let ts = engine.visible_ts();
         let res = self.execute_unchecked(engine, params);
+        // Each run reads its own snapshot: they compare only when no commit came between. The
+        // new engine runs second, so it does not warm the caches the measured run reads.
         #[cfg(feature = "testing")]
-        // Each run read its own snapshot: they compare only when no commit came between.
-        if let Some(shadow) = &shadow
-            && engine.visible_ts() == ts
+        if engine.visible_ts() == ts
+            && let Some(shadow) =
+                &engine_diff::shadow(&engine.begin_read_only(), &self.stmt, params)
         {
             shadow.compare(&self.stmt, None, query_result(&res));
         }
@@ -290,7 +290,6 @@ impl PreparedSql {
         #[cfg(feature = "testing")]
         {
             let declared = agreement::described(reader, &self.stmt, params);
-            let shadow = engine_diff::shadow(reader, &self.stmt, params);
             let mut stream = agreement::Stream::new(&declared, &self.stmt);
             let mut collected = engine_diff::Collector::new();
             let mut sink = sink;
@@ -299,7 +298,7 @@ impl PreparedSql {
                 collected.item(&item);
                 sink(item)
             });
-            if let Some(shadow) = &shadow {
+            if let Some(shadow) = &engine_diff::shadow(reader, &self.stmt, params) {
                 match (&res, collected.finish()) {
                     (Ok(_), Some(rs)) => shadow.compare(&self.stmt, None, Ok(&rs)),
                     (Err(e), _) => shadow.compare(&self.stmt, None, Err(e)),
@@ -574,14 +573,14 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     };
     #[cfg(feature = "testing")]
     let declared = agreement::described(reader, &stmt, &[]);
-    #[cfg(feature = "testing")]
-    let shadow = engine_diff::shadow(reader, &stmt, &[]);
     let res = match routed::query(reader, None, &std::sync::Arc::from(sql), &stmt, &[]) {
         Some(res) => res,
         None => exec_select(reader, select),
     };
+    // The new engine runs after the measured run (a `SELECT` writes nothing), so it does not
+    // warm the caches that run reads.
     #[cfg(feature = "testing")]
-    if let Some(shadow) = &shadow {
+    if let Some(shadow) = &engine_diff::shadow(reader, &stmt, &[]) {
         shadow.compare(&stmt, Some(sql), res.as_ref());
     }
     let rs = res?;
@@ -645,15 +644,13 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
     #[cfg(feature = "testing")]
-    let (ts, shadow) = (
-        engine.visible_ts(),
-        engine_diff::shadow(&engine.begin_read_only(), &stmt, &[]),
-    );
+    let ts = engine.visible_ts();
     let res = exec_stmt_on_engine(engine, &stmt, &[]);
+    // Each run reads its own snapshot: they compare only when no commit came between. The new
+    // engine runs second, so it does not warm the caches the measured run reads.
     #[cfg(feature = "testing")]
-    // Each run read its own snapshot: they compare only when no commit came between.
-    if let Some(shadow) = &shadow
-        && engine.visible_ts() == ts
+    if engine.visible_ts() == ts
+        && let Some(shadow) = &engine_diff::shadow(&engine.begin_read_only(), &stmt, &[])
     {
         shadow.compare(&stmt, Some(sql), query_result(&res));
     }

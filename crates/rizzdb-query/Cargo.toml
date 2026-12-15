@@ -19,7 +19,7 @@ rizzdb-exec = { workspace = true }
 # Phase 29a (criterion 4): the kernel counters (`GROUP_KEY_VALUES`, `KERNEL_ROWS`) are compiled
 # only with this feature; this crate's tests get it through the dev-dependency on itself.
 [features]
-testing = ["rizzdb-txn/testing", "rizzdb-core/type-oracle"]
+testing = ["rizzdb-txn/testing", "rizzdb-core/type-oracle", "rizzdb-exec/testing"]
 
 [dev-dependencies]
 rizzdb-query = { path = ".", features = ["testing"] }

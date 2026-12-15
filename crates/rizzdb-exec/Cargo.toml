@@ -11,6 +11,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only counters of the column kernels.
+testing = []
+
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-sql.workspace = true
@@ -18,3 +22,7 @@ rizzdb-txn.workspace = true
 
 [dev-dependencies]
 rizzdb-log.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rizzdb-seed.workspace = true

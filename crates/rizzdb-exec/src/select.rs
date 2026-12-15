@@ -15,13 +15,14 @@ use rizzdb_core::{
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
 use crate::access::{Facts, PkKey, Points, Read, Target, choose};
+use crate::aggregate::{self, Aggregate};
 use crate::expr::{Env, eval_row};
 use crate::fts::{self, Fts, TopK};
 use crate::storage::{Batches, Storage};
 use crate::vector::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
 
 /// Rows handed out per output batch of a blocking operator.
-const OUT_BATCH_ROWS: usize = 1024;
+pub(crate) const OUT_BATCH_ROWS: usize = 1024;
 
 /// A planned single-table `SELECT`.
 #[derive(Clone, Debug)]
@@ -57,6 +58,8 @@ enum Source {
     /// One empty row (`SELECT` without `FROM`).
     OneRow,
     Table(Box<TableSource>),
+    /// The rows of an aggregation.
+    Aggregate(Box<Aggregate>),
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +72,8 @@ struct TableSource {
     pk: Option<PkKey>,
     /// The columns the plan reads, in slot order.
     columns: Vec<ColumnId>,
+    /// Whether the outputs read any of `columns` (else only the filter does).
+    outputs_read: bool,
     facts: Facts,
     /// The value ranges a table scan keeps rows inside of.
     ranges: Vec<ValueRange>,
@@ -76,8 +81,55 @@ struct TableSource {
     fts: Option<Fts>,
 }
 
-/// Plans `s`, or `None` when its shape is outside this slice.
+/// Plans `s`, or `None` when its shape is outside the engine's slices.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
+    if !s.joins.is_empty() || !s.ctes.is_empty() || !s.unions.is_empty() || !s.outer_refs.is_empty()
+    {
+        return None;
+    }
+    if aggregate::aggregates(s) {
+        return plan_aggregate(s, columns);
+    }
+    plan_rows(s, columns)
+}
+
+/// Plans the aggregating `s`: its rows are the aggregation's.
+fn plan_aggregate(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
+    let (agg, outputs, having) = aggregate::plan(s)?;
+    let visible = columns.len();
+    let mut sort = Vec::new();
+    let mut extra = visible;
+    for o in &s.order_by {
+        match &o.target {
+            BoundOrderTarget::OutputSlot(slot) => sort.push((slot.0, o.order)),
+            BoundOrderTarget::Expr(_) => {
+                sort.push((extra, o.order));
+                extra += 1;
+            }
+        }
+    }
+    let mut exprs: Vec<&TypedExpr> = outputs.iter().chain(having.iter()).collect();
+    exprs.extend(s.limit_expr.iter().chain(s.offset_expr.iter()));
+    if !exprs.iter().all(|e| covered(e)) || has_fts_any(&exprs) {
+        return None;
+    }
+    finish(
+        Source::Aggregate(Box::new(agg)),
+        s,
+        columns,
+        having,
+        outputs,
+        sort,
+        None,
+    )
+}
+
+fn has_fts_any(exprs: &[&TypedExpr]) -> bool {
+    exprs.iter().any(|e| has_fts(e))
+}
+
+/// Plans `s`, which does not aggregate, or `None` when its shape is outside this slice.
+pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
     if !s.joins.is_empty()
         || !s.ctes.is_empty()
         || !s.group_by.is_empty()
@@ -88,7 +140,6 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         return None;
     }
     let mut outputs: Vec<TypedExpr> = s.projections.iter().map(|p| p.expr.clone()).collect();
-    let visible = outputs.len();
     let mut sort = Vec::new();
     for o in &s.order_by {
         let pos = match &o.target {
@@ -127,7 +178,13 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
             let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
             let base = slots.len();
             let mut read = Vec::new();
-            for e in outputs.iter().chain(filter.iter()) {
+            for e in &outputs {
+                collect_slots(e, &mut read);
+            }
+            // Outputs that read no column (a count) need no read once the read answers the
+            // filter.
+            let outputs_read = read.iter().any(|s| *s < base);
+            if let Some(e) = &filter {
                 collect_slots(e, &mut read);
             }
             read.sort_unstable();
@@ -157,6 +214,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
                 pk: PkKey::of(def, &slots),
                 slots,
                 columns,
+                outputs_read,
                 facts,
                 ranges,
                 fts,
@@ -164,6 +222,29 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         }
         Some(_) => return None,
     };
+    let point = match &source {
+        Source::Table(t) if t.fts.is_none() => {
+            PointGet::of(t, &outputs, s.distinct || !sort.is_empty())
+        }
+        _ => None,
+    }
+    .filter(|_| matches!(s.offset, None | Some(0)) && s.offset_expr.is_none())
+    .filter(|_| s.limit.is_none() && s.limit_expr.is_none());
+    finish(source, s, columns, filter, outputs, sort, point)
+}
+
+/// The plan of `source`'s rows through `filter`, `outputs`, `s`'s `DISTINCT`, `sort`,
+/// offset and limit.
+fn finish(
+    source: Source,
+    s: &BoundSelect,
+    columns: &[(String, DataType)],
+    filter: Option<TypedExpr>,
+    outputs: Vec<TypedExpr>,
+    sort: Vec<(usize, Order)>,
+    point: Option<PointGet>,
+) -> Option<SelectPlan> {
+    let visible = columns.len();
     let mut types: Vec<DataType> = columns.iter().map(|(_, t)| *t).collect();
     types.extend(outputs[visible..].iter().map(expr_type));
     let count = |c: Option<usize>, e: &Option<TypedExpr>| match (c, e) {
@@ -171,15 +252,6 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         (Some(n), None) => Some(Count::Const(n)),
         (None, None) => None,
     };
-    let point = match &source {
-        Source::Table(t) if t.fts.is_none() => {
-            PointGet::of(t, &outputs, s.distinct || !sort.is_empty())
-        }
-        Source::Table(_) => None,
-        Source::OneRow => None,
-    }
-    .filter(|_| matches!(s.offset, None | Some(0)) && s.offset_expr.is_none())
-    .filter(|_| s.limit.is_none() && s.limit_expr.is_none());
     // A failed compile refuses the plan.
     let compiled = Compiled::new(filter.as_ref(), &outputs).ok()??;
     let mut with_params = vec![filter.as_ref().is_some_and(has_params)];
@@ -295,7 +367,7 @@ fn covered(e: &TypedExpr) -> bool {
 
 /// Calls `f` on `e` and every expression below it, subquery bodies aside; iterative, so a
 /// deep tree cannot overflow the stack.
-fn walk<'e>(e: &'e TypedExpr, mut f: impl FnMut(&'e TypedExpr)) {
+pub(crate) fn walk<'e>(e: &'e TypedExpr, mut f: impl FnMut(&'e TypedExpr)) {
     let mut stack = vec![e];
     while let Some(n) = stack.pop() {
         f(n);
@@ -325,19 +397,19 @@ impl SelectPlan {
                 }
             });
         }
-        clock
+        clock || matches!(&self.source, Source::Aggregate(a) if a.reads_clock())
     }
 
     pub(crate) fn limit_without_order(&self) -> bool {
         self.sort.is_empty() && (self.limit.is_some() || !matches!(self.offset, Count::Const(0)))
     }
 
-    pub(crate) fn tables(&self) -> impl Iterator<Item = TableId> + '_ {
+    pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
         match &self.source {
-            Source::Table(t) => Some(t.table),
-            Source::OneRow => None,
+            Source::Table(t) => Box::new(std::iter::once(t.table)),
+            Source::OneRow => Box::new(std::iter::empty()),
+            Source::Aggregate(a) => Box::new(a.tables()),
         }
-        .into_iter()
     }
 
     /// The output batches, pulled one at a time.
@@ -367,22 +439,7 @@ impl SelectPlan {
             None => None,
         };
         let keep = limit.map(|n| n.saturating_add(offset));
-        let (input, exact) = self.open(&env, storage, keep)?;
-        let filter = self.filter.is_some() && !exact;
-        let compiled = if self.with_params.contains(&true) || (self.filter.is_some() && exact) {
-            Arc::new(self.bind(env.params, filter)?)
-        } else {
-            Arc::clone(&self.compiled)
-        };
-        let rows = Rows {
-            visible: self.visible,
-            distinct: self.distinct,
-            compiled,
-            env,
-            input,
-            seen: HashSet::new(),
-            held: Reservation::new(env.rc),
-        };
+        let rows = self.filtered(env, storage, keep)?;
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
         } else {
@@ -394,6 +451,37 @@ impl SelectPlan {
             left: limit,
             types: &self.types[..self.visible],
         }))
+    }
+
+    /// The filtered and projected rows of the source, before sort, offset and limit (in the
+    /// types the expressions give); `keep` is how many rows the limit and offset take.
+    fn filtered<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        keep: Option<usize>,
+    ) -> Result<Rows<'a>> {
+        let (input, exact) = self.open(&env, storage, keep)?;
+        let filter = self.filter.is_some() && !exact;
+        let compiled = if self.with_params.contains(&true) || (self.filter.is_some() && exact) {
+            Arc::new(self.bind(env.params, filter)?)
+        } else {
+            Arc::clone(&self.compiled)
+        };
+        Ok(Rows {
+            visible: self.visible,
+            distinct: self.distinct,
+            compiled,
+            env,
+            input,
+            seen: HashSet::new(),
+            held: Reservation::new(env.rc),
+        })
+    }
+
+    /// Every row of a plan without sort, offset or limit, in the types its expressions give.
+    pub(crate) fn rows<'a>(&'a self, env: Env<'a>, storage: &'a dyn Storage) -> Result<Rows<'a>> {
+        self.filtered(env, storage, None)
     }
 
     /// The compiled expressions with `params` bound: those holding a parameter compiled again,
@@ -442,6 +530,51 @@ impl SelectPlan {
         }
     }
 
+    /// How many rows a table plan without outputs reads, when its read answers the whole
+    /// filter without reading rows (an ordered index's ranges, counted in the index, or the
+    /// rows a JSON-path bitmap gives); else `None`.
+    pub(crate) fn count_in_index(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<u64>> {
+        let Source::Table(t) = &self.source else {
+            return Ok(None);
+        };
+        if t.fts.is_some() || t.outputs_read || self.distinct {
+            return Ok(None);
+        }
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: 0,
+            pk: t.pk.as_ref(),
+        };
+        let (read, exact) = choose(&t.facts, &target, None, env, storage)?;
+        if !exact {
+            return Ok(None);
+        }
+        let (i, ranges) = match read {
+            Read::Index(i, ranges, rizzdb_txn::IndexKeep::All) => (i, ranges),
+            Read::Rows(ids) => return Ok(Some(ids.len() as u64)),
+            Read::Nothing => return Ok(Some(0)),
+            _ => return Ok(None),
+        };
+        let mut n = 0u64;
+        for r in &ranges {
+            env.rc.check_cancel()?;
+            if !r.is_empty() {
+                match storage.index_range_count(i, r) {
+                    Ok(c) => n = n.saturating_add(c),
+                    // An index that stopped covering the snapshot: the rows are read instead.
+                    Err(Error::NotCovered { .. }) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(Some(n))
+    }
+
     /// The source's batches of input rows, and whether its read answers the whole filter;
     /// `keep` is how many rows the limit and offset take.
     fn open<'a>(
@@ -450,8 +583,19 @@ impl SelectPlan {
         storage: &'a dyn Storage,
         keep: Option<usize>,
     ) -> Result<(Input<'a>, bool)> {
-        let Source::Table(t) = &self.source else {
-            return Ok((Input::OneRow(true), false));
+        let t = match &self.source {
+            Source::Table(t) => t,
+            Source::OneRow => return Ok((Input::OneRow(true), false)),
+            Source::Aggregate(a) => {
+                let (rows, held) = a.fold(*env, storage)?;
+                return Ok((
+                    Input::Rows {
+                        rows: rows.into_iter(),
+                        _held: held,
+                    },
+                    false,
+                ));
+            }
         };
         let columns: &'a [ColumnId] = &t.columns;
         let target = Target {
@@ -463,22 +607,31 @@ impl SelectPlan {
         if let Some(f) = &t.fts {
             let batches = fts::open(f, t.table, &t.def, columns, env, storage, || {
                 let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
-                Self::read(t, read, env, storage)
+                Self::read(t, read, columns, env, storage)
             })?;
             return Ok((Input::Table(batches), false));
         }
         let (read, exact) = choose(&t.facts, &target, keep, env, storage)?;
-        Ok((Input::Table(Self::read(t, read, env, storage)?), exact))
+        // A read that answers the filter reads no column the outputs do not.
+        let columns = if exact && !t.outputs_read && !matches!(read, Read::Full) {
+            &[]
+        } else {
+            columns
+        };
+        Ok((
+            Input::Table(Self::read(t, read, columns, env, storage)?),
+            exact,
+        ))
     }
 
     /// The batches of `read`.
     fn read<'a>(
         t: &'a TableSource,
         read: Read,
+        columns: &'a [ColumnId],
         env: &Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Batches<'a>> {
-        let columns: &'a [ColumnId] = &t.columns;
         Ok(match read {
             Read::Full => storage.scan(t.table, columns, &t.ranges)?,
             Read::Nothing => Box::new(std::iter::empty()),
@@ -663,6 +816,11 @@ fn remap(e: &mut TypedExpr, read: &[usize]) {
 enum Input<'a> {
     OneRow(bool),
     Table(Batches<'a>),
+    /// Rows already made, and the memory they hold.
+    Rows {
+        rows: std::vec::IntoIter<ResultBatch>,
+        _held: Reservation<'a>,
+    },
 }
 
 impl Iterator for Input<'_> {
@@ -672,6 +830,7 @@ impl Iterator for Input<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Input::OneRow(left) => std::mem::take(left).then(|| Ok(nulls(1))),
+            Input::Rows { rows, .. } => rows.next().map(Ok),
             Input::Table(batches) => loop {
                 let batch: Batch = match batches.next()? {
                     Ok(b) => b,
@@ -699,7 +858,7 @@ fn nulls(n: usize) -> ResultBatch {
 }
 
 /// Filtered and projected batches, distinct when the plan asks, in input order.
-struct Rows<'a> {
+pub(crate) struct Rows<'a> {
     visible: usize,
     distinct: bool,
     compiled: Arc<Compiled>,

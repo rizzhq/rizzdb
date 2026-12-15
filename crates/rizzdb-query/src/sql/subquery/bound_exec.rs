@@ -20,7 +20,7 @@ use rizzdb_sql::{
 };
 
 use super::super::expr_eval::{
-    ExprAggState, SqlSetValue, cmp_order_val, eval_typed_expr, expect_bool_condition,
+    Budget, ExprAggState, SqlSetValue, cmp_order_val, eval_typed_expr, expect_bool_condition,
     format_pg_array_values, reconcile_sort_keys, rows_to_result_set,
 };
 use super::virtual_reader::VirtualReader;
@@ -764,12 +764,12 @@ impl<S: Relations> BoundExec<'_, S> {
                     PlanAgg::Std(_, None) => groups[gid].1[k].push_star(),
                     PlanAgg::Std(_, Some(e)) => {
                         let v = self.eval(e, row, row, outer)?;
-                        groups[gid].1[k].push(v)?;
+                        groups[gid].1[k].push(v, &mut Budget)?;
                     }
                     PlanAgg::StringAgg { expr, delim, .. } => {
                         let v = self.eval(expr, row, row, outer)?;
                         let d = self.eval(delim, row, row, outer)?;
-                        groups[gid].1[k].push_string_agg(v, d)?;
+                        groups[gid].1[k].push_string_agg(v, d, &mut Budget)?;
                     }
                 }
             }

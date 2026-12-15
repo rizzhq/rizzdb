@@ -4,7 +4,7 @@
 //! A value is a 64-bit key: an integer itself, any other value its number in the order of
 //! first appearance (strings and other values are kept once, not once per group). When the
 //! keys lie in a small span (small-range integers, or dictionary/value codes up to
-//! [`DENSE_MAX_SPAN`]), each group marks seen keys in a dense bitset rather than hashing every
+//! `DENSE_MAX_SPAN`), each group marks seen keys in a dense bitset rather than hashing every
 //! `(group, key)` pair; wider spans or larger group counts fall back transparently to a hash
 //! set. The set's memory is charged to the query's budget as it grows.
 
@@ -71,7 +71,7 @@ impl DenseSeen {
     /// Ensures group `g` exists in `self.groups`; returns `false` if allocating it would exceed
     /// `DENSE_MAX_BYTES` (caller should spill to `Hashed`).
     #[inline]
-    fn ensure_group(&mut self, g: usize) -> bool {
+    fn ensure_group(&mut self, g: usize, mem: &crate::meter::Meter<'_>) -> bool {
         if g < self.groups.len() && !self.groups[g].is_empty() {
             return true;
         }
@@ -90,12 +90,12 @@ impl DenseSeen {
         if self.groups[g].is_empty() {
             self.groups[g] = vec![0u64; self.words];
             self.alloc_bytes += self.words * 8;
-            self.charge_alloc();
+            self.charge_alloc(mem);
         }
         true
     }
 
-    fn charge_alloc(&mut self) {
+    fn charge_alloc(&mut self, mem: &crate::meter::Meter<'_>) {
         let total_charged = self.charged_pairs + self.charged_extra;
         if self.alloc_bytes > total_charged {
             let delta = self.alloc_bytes - total_charged;
@@ -105,7 +105,7 @@ impl DenseSeen {
     }
 
     #[inline]
-    fn charge_pair(&mut self) {
+    fn charge_pair(&mut self, mem: &crate::meter::Meter<'_>) {
         if self.charged_extra >= PAIR_BYTES {
             self.charged_extra -= PAIR_BYTES;
         } else {
@@ -118,7 +118,7 @@ impl DenseSeen {
 
     /// Tries to expand `[bbase, bbase + span)` to cover `bkey`; returns `false` if doing so
     /// exceeds `DENSE_MAX_SPAN` or `DENSE_MAX_BYTES`.
-    fn try_expand(&mut self, bkey: u64) -> bool {
+    fn try_expand(&mut self, bkey: u64, mem: &crate::meter::Meter<'_>) -> bool {
         let old_end = u128::from(self.bbase) + self.span as u128;
         let (new_bbase, shift_bits, new_span_u128) = if bkey < self.bbase {
             let shift = self.bbase - bkey;
@@ -166,7 +166,7 @@ impl DenseSeen {
         self.span = new_span;
         self.words = new_words;
         self.alloc_bytes = new_alloc;
-        self.charge_alloc();
+        self.charge_alloc(mem);
         true
     }
 
@@ -208,7 +208,7 @@ impl Seen {
     /// Inserts one `(g, bkey)` (biased key) into `self`, spilling from `Dense` to `Hashed` if
     /// needed; returns `true` iff `(g, bkey)` was not previously seen.
     #[inline]
-    fn insert_biased(&mut self, g: u32, bkey: u64) -> bool {
+    fn insert_biased(&mut self, g: u32, bkey: u64, mem: &crate::meter::Meter<'_>) -> bool {
         loop {
             match self {
                 Self::Empty => {
@@ -216,7 +216,7 @@ impl Seen {
                 }
                 Self::Dense(d) => {
                     let g_idx = g as usize;
-                    if !d.ensure_group(g_idx) {
+                    if !d.ensure_group(g_idx, mem) {
                         self.spill_to_hashed();
                         continue;
                     }
@@ -228,12 +228,12 @@ impl Seen {
                         let mask = 1u64 << (idx & 63);
                         if (*w & mask) == 0 {
                             *w |= mask;
-                            d.charge_pair();
+                            d.charge_pair(mem);
                             return true;
                         }
                         return false;
                     }
-                    if !d.try_expand(bkey) {
+                    if !d.try_expand(bkey, mem) {
                         self.spill_to_hashed();
                         continue;
                     }
@@ -307,7 +307,11 @@ impl Distinct {
     /// Fast path for ungrouped whole-batch `DISTINCT` (`0..col.len()`, all in group `0`),
     /// avoiding `rows` and `group_of` allocations.
     #[allow(clippy::too_many_lines)]
-    pub fn first_rows_whole(&mut self, col: &Column) -> (Vec<usize>, Vec<u32>) {
+    pub fn first_rows_whole(
+        &mut self,
+        col: &Column,
+        mem: &crate::meter::Meter<'_>,
+    ) -> (Vec<usize>, Vec<u32>) {
         let n = col.len();
         if n == 0 {
             return (Vec::new(), Vec::new());
@@ -348,7 +352,7 @@ impl Distinct {
                     }
                 }
                 if let Seen::Dense(d) = &mut self.seen
-                    && d.ensure_group(0)
+                    && d.ensure_group(0, mem)
                 {
                     let bbase = d.bbase;
                     let span_u64 = d.span as u64;
@@ -400,11 +404,11 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        d.charge_pair();
+                        d.charge_pair(mem);
                     }
                     if let Some(start) = fell_out_at {
                         for (r, &x) in v.iter().enumerate().skip(start) {
-                            if valid[r] && self.seen.insert_biased(0, bias_i64(x)) {
+                            if valid[r] && self.seen.insert_biased(0, bias_i64(x), mem) {
                                 out.0.push(r);
                                 out.1.push(0);
                             }
@@ -413,7 +417,7 @@ impl Distinct {
                     return out;
                 }
                 for (r, &x) in v.iter().enumerate() {
-                    if valid[r] && self.seen.insert_biased(0, bias_i64(x)) {
+                    if valid[r] && self.seen.insert_biased(0, bias_i64(x), mem) {
                         out.0.push(r);
                         out.1.push(0);
                     }
@@ -434,7 +438,7 @@ impl Distinct {
                 };
                 if let Seen::Dense(dense) = &mut self.seen
                     && dense.bbase == SIGN_BIT
-                    && dense.ensure_group(0)
+                    && dense.ensure_group(0, mem)
                 {
                     let span_u64 = dense.span as u64;
                     let bits = &mut dense.groups[0];
@@ -447,7 +451,7 @@ impl Distinct {
                         let code = code_u32 as usize;
                         let known = &mut by_code[code];
                         if *known == 0 {
-                            *known = 1 + text_key(&mut self.texts, d.string(code_u32));
+                            *known = 1 + text_key(&mut self.texts, d.string(code_u32), mem);
                         }
                         let key = *known - 1;
                         if key < span_u64 {
@@ -466,7 +470,7 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        dense.charge_pair();
+                        dense.charge_pair(mem);
                     }
                     if let Some(start) = fell_out_at {
                         for (r, &code_u32) in d.codes.iter().enumerate().skip(start) {
@@ -474,10 +478,10 @@ impl Distinct {
                                 let code = code_u32 as usize;
                                 let known = &mut by_code[code];
                                 if *known == 0 {
-                                    *known = 1 + text_key(&mut self.texts, d.string(code_u32));
+                                    *known = 1 + text_key(&mut self.texts, d.string(code_u32), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(0, SIGN_BIT + key) {
+                                if self.seen.insert_biased(0, SIGN_BIT + key, mem) {
                                     out.0.push(r);
                                     out.1.push(0);
                                 }
@@ -491,10 +495,10 @@ impl Distinct {
                         let code = code_u32 as usize;
                         let known = &mut by_code[code];
                         if *known == 0 {
-                            *known = 1 + text_key(&mut self.texts, d.string(code_u32));
+                            *known = 1 + text_key(&mut self.texts, d.string(code_u32), mem);
                         }
                         let key = *known - 1;
-                        if self.seen.insert_biased(0, SIGN_BIT + key) {
+                        if self.seen.insert_biased(0, SIGN_BIT + key, mem) {
                             out.0.push(r);
                             out.1.push(0);
                         }
@@ -505,7 +509,7 @@ impl Distinct {
             _ => {
                 let rows: Vec<usize> = (0..n).collect();
                 let groups = vec![0u32; n];
-                self.first_rows(col, &rows, &groups)
+                self.first_rows(col, &rows, &groups, mem)
             }
         }
     }
@@ -518,6 +522,7 @@ impl Distinct {
         col: &Column,
         rows: &[usize],
         group: &[u32],
+        mem: &crate::meter::Meter<'_>,
     ) -> (Vec<usize>, Vec<u32>) {
         if rows.is_empty() {
             return (Vec::new(), Vec::new());
@@ -557,7 +562,7 @@ impl Distinct {
                 }
                 if let Some(g0) = single_g
                     && let Seen::Dense(d) = &mut self.seen
-                    && d.ensure_group(g0 as usize)
+                    && d.ensure_group(g0 as usize, mem)
                 {
                     let bbase = d.bbase;
                     let span_u64 = d.span as u64;
@@ -587,11 +592,11 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        d.charge_pair();
+                        d.charge_pair(mem);
                     }
                     if let Some(pos) = fell_out_at {
                         for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r])) {
+                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
                                 out.0.push(r);
                                 out.1.push(g);
                             }
@@ -601,7 +606,7 @@ impl Distinct {
                 }
                 // Hoisted multi-group dense loop when all groups fit under DENSE_MAX_BYTES.
                 if let Seen::Dense(d) = &mut self.seen
-                    && (0..=max_g as usize).all(|g| d.ensure_group(g))
+                    && (0..=max_g as usize).all(|g| d.ensure_group(g, mem))
                 {
                     let bbase = d.bbase;
                     let span_u64 = d.span as u64;
@@ -630,11 +635,11 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        d.charge_pair();
+                        d.charge_pair(mem);
                     }
                     if let Some(pos) = fell_out_at {
                         for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r])) {
+                            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
                                 out.0.push(r);
                                 out.1.push(g);
                             }
@@ -643,7 +648,7 @@ impl Distinct {
                     return out;
                 }
                 for (&r, &g) in rows.iter().zip(group) {
-                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r])) {
+                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r]), mem) {
                         out.0.push(r);
                         out.1.push(g);
                     }
@@ -655,8 +660,8 @@ impl Distinct {
                 }
                 for (&r, &g) in rows.iter().zip(group) {
                     if valid[r] {
-                        let key = text_key(&mut self.texts, &v[r]);
-                        if self.seen.insert_biased(g, SIGN_BIT + key) {
+                        let key = text_key(&mut self.texts, &v[r], mem);
+                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -678,7 +683,7 @@ impl Distinct {
                 if let Some(g0) = single_g
                     && let Seen::Dense(dense) = &mut self.seen
                     && dense.bbase == SIGN_BIT
-                    && dense.ensure_group(g0 as usize)
+                    && dense.ensure_group(g0 as usize, mem)
                 {
                     let span_u64 = dense.span as u64;
                     let bits = &mut dense.groups[g0 as usize];
@@ -691,7 +696,7 @@ impl Distinct {
                         let code = d.codes[r] as usize;
                         let known = &mut by_code[code];
                         if *known == 0 {
-                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]));
+                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                         }
                         let key = *known - 1;
                         if key < span_u64 {
@@ -710,7 +715,7 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        dense.charge_pair();
+                        dense.charge_pair(mem);
                     }
                     if let Some(pos) = fell_out_at {
                         for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
@@ -718,10 +723,11 @@ impl Distinct {
                                 let code = d.codes[r] as usize;
                                 let known = &mut by_code[code];
                                 if *known == 0 {
-                                    *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]));
+                                    *known =
+                                        1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(g, SIGN_BIT + key) {
+                                if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
                                     out.0.push(r);
                                     out.1.push(g);
                                 }
@@ -732,7 +738,7 @@ impl Distinct {
                 }
                 if let Seen::Dense(dense) = &mut self.seen
                     && dense.bbase == SIGN_BIT
-                    && (0..=max_g as usize).all(|g| dense.ensure_group(g))
+                    && (0..=max_g as usize).all(|g| dense.ensure_group(g, mem))
                 {
                     let span_u64 = dense.span as u64;
                     let mut new_pairs = 0usize;
@@ -744,7 +750,7 @@ impl Distinct {
                         let code = d.codes[r] as usize;
                         let known = &mut by_code[code];
                         if *known == 0 {
-                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]));
+                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                         }
                         let key = *known - 1;
                         if key < span_u64 {
@@ -763,7 +769,7 @@ impl Distinct {
                         }
                     }
                     for _ in 0..new_pairs {
-                        dense.charge_pair();
+                        dense.charge_pair(mem);
                     }
                     if let Some(pos) = fell_out_at {
                         for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
@@ -771,10 +777,11 @@ impl Distinct {
                                 let code = d.codes[r] as usize;
                                 let known = &mut by_code[code];
                                 if *known == 0 {
-                                    *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]));
+                                    *known =
+                                        1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(g, SIGN_BIT + key) {
+                                if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
                                     out.0.push(r);
                                     out.1.push(g);
                                 }
@@ -788,10 +795,10 @@ impl Distinct {
                         let code = d.codes[r] as usize;
                         let known = &mut by_code[code];
                         if *known == 0 {
-                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]));
+                            *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                         }
                         let key = *known - 1;
-                        if self.seen.insert_biased(g, SIGN_BIT + key) {
+                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -809,7 +816,7 @@ impl Distinct {
                             mem.charge(VALUE_BYTES + rizzdb_core::query_memory::value_bytes(v));
                             next
                         });
-                        if self.seen.insert_biased(g, SIGN_BIT + key) {
+                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -822,7 +829,7 @@ impl Distinct {
 }
 
 /// The number of string `s`, a new one if it is new.
-fn text_key(texts: &mut FxMap<Arc<str>, u64>, s: &Arc<str>) -> u64 {
+fn text_key(texts: &mut FxMap<Arc<str>, u64>, s: &Arc<str>, mem: &crate::meter::Meter<'_>) -> u64 {
     if let Some(key) = texts.get(s.as_ref()) {
         return *key;
     }
@@ -856,10 +863,11 @@ mod tests {
 
     fn run_distinct(batches: &[(Column, Vec<u32>)]) -> Vec<(usize, usize, u32)> {
         let mut d = Distinct::default();
+        let mem = crate::meter::Meter::new(&rizzdb_core::ctx::Unmetered { micros: 0 });
         let mut out = Vec::new();
         for (bi, (col, groups)) in batches.iter().enumerate() {
             let rows: Vec<usize> = (0..col.len()).collect();
-            let (kept_r, kept_g) = d.first_rows(col, &rows, groups);
+            let (kept_r, kept_g) = d.first_rows(col, &rows, groups, &mem);
             for (r, g) in kept_r.into_iter().zip(kept_g) {
                 out.push((bi, r, g));
             }

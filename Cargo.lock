@@ -586,8 +586,12 @@ dependencies = [
 name = "rizzdb-exec"
 version = "0.1.0"
 dependencies = [
+ "proptest",
+ "rand 0.10.3",
+ "rand_chacha 0.10.0",
  "rizzdb-core",
  "rizzdb-log",
+ "rizzdb-seed",
  "rizzdb-sql",
  "rizzdb-txn",
 ]

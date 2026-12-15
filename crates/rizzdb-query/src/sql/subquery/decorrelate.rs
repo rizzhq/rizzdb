@@ -19,7 +19,7 @@ use crate::ResultSet;
 use crate::reader::Reader;
 
 use super::super::expr_eval::{
-    ExprAggState, apply_post_ops_with_keys, eval_typed_expr, expect_bool_condition, orders,
+    Budget, ExprAggState, apply_post_ops_with_keys, eval_typed_expr, expect_bool_condition, orders,
     rows_to_result_set,
 };
 use super::virtual_reader::VirtualReader;
@@ -450,7 +450,7 @@ fn build_scalar_agg_map<R: Reader>(
         if sa.arg.is_none() && sa.func == AggFunc::Count {
             state.push_star();
         } else {
-            state.push(arg_val)?;
+            state.push(arg_val, &mut Budget)?;
         }
         if metered && (is_new || val_bytes > 64) {
             budget.reserve(key_bytes.saturating_add(val_bytes))?;

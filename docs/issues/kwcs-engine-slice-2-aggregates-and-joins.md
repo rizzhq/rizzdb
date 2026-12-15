@@ -1,11 +1,12 @@
 ---
 id: ISS-kwcs
 title: "Engine slice 2: aggregates and joins"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-d0dh]
 created: 2026-12-15
+adrs: [ADR-0041]
 ---
 
 # ISS-kwcs — Engine slice 2: aggregates and joins

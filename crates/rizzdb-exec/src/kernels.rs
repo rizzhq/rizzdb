@@ -6,9 +6,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rizzdb_core::ast::InList;
-use rizzdb_core::ast::{BoundExpr, CmpOp};
+use rizzdb_core::ast::{BoundExpr, CmpOp, Order};
 use rizzdb_core::{
-    Batch, Column, ColumnId, ColumnVec, DataType, F64, Physical, PhysicalType, Value,
+    Batch, Column, ColumnId, ColumnVec, DataType, F64, Physical, PhysicalType, ResultBatch, Value,
 };
 
 /// Three-valued truth: `None` is SQL NULL.
@@ -63,10 +63,15 @@ pub fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
     }
 }
 
-/// Compares slots `i` and `j` of `col` under [`crate::Order`] (`ASC`/`DESC` and
+/// Compares slots `i` and `j` of `col` under [`rizzdb_core::ast::Order`] (`ASC`/`DESC` and
 /// `NULLS FIRST`/`NULLS LAST`).
 #[inline]
-pub fn cmp_slots_order(col: &Column, i: usize, j: usize, order: crate::Order) -> Ordering {
+pub fn cmp_slots_order(
+    col: &Column,
+    i: usize,
+    j: usize,
+    order: rizzdb_core::ast::Order,
+) -> Ordering {
     match (col.validity()[i], col.validity()[j]) {
         (false, false) => Ordering::Equal,
         (false, true) => {
@@ -379,7 +384,6 @@ pub fn select(
             .filter_map(|(i, t)| (t == Some(true)).then_some(i))
             .collect(),
     };
-    mem.check_cancel()?;
     Ok(out)
 }
 
@@ -1146,7 +1150,7 @@ impl Extremes {
 pub use rizzdb_core::hash::{FxHasher, FxMap};
 
 /// Group keys (one `Vec<Value>` per group, in first-seen order) and the group of each
-/// selected row. Each key column is grouped typed ([`assign`]: `Dict` codes, `Int64`, `Text`)
+/// selected row. Each key column is grouped typed (`assign`: `Dict` codes, `Int64`, `Text`)
 /// and several columns' groups are combined pairwise, so a key is built once per group, not per
 /// row.
 /// How the output columns were built: `moved + gathered` is the number of output columns for
@@ -1286,7 +1290,7 @@ pub fn emit(
 }
 
 #[cfg(test)]
-pub fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
+fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
     if columns.is_empty() {
         return group_values(columns, rows);
     }
@@ -1295,12 +1299,11 @@ pub fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>)
         .iter()
         .map(|r| columns.iter().map(|c| c.get(*r)).collect())
         .collect();
-    mem.charge(keys.len().saturating_mul(crate::meter::GROUP_BYTES));
     count_group_keys(keys.len());
     (keys, group_of)
 }
 
-/// [`group`] without the keys: the first selected row of each group (first-seen order) and
+/// `group` without the keys: the first selected row of each group (first-seen order) and
 /// the group of each selected row, for at least one key column.
 pub fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
     let (first, rest) = columns.split_first().expect("a key column");
@@ -1392,7 +1395,7 @@ fn hash_physical(h: &mut FxHasher, p: Physical<'_>) {
     h.write_u64(value_hash(p));
 }
 
-/// [`value_hash`] of a text.
+/// `value_hash` of a text.
 pub fn text_hash(s: &str) -> u64 {
     value_hash(Physical::Text(s))
 }
@@ -1439,11 +1442,7 @@ pub fn single_null_key_hash() -> u64 {
 /// [`slots_hash`] of each of `rows`, a key column at a time: integers from their slice, a
 /// column of dictionary codes from `of_code[k]` where the caller has its codes' hashes
 /// ([`text_hash`], for every code of a valid row).
-pub fn rows_hash(
-    columns: &[&Column],
-    rows: &[usize],
-    of_code: &[Option<&[u64]>],
-) -> Vec<u64> {
+pub fn rows_hash(columns: &[&Column], rows: &[usize], of_code: &[Option<&[u64]>]) -> Vec<u64> {
     let mut hashes = vec![FxHasher::default(); rows.len()];
     for (col, of_code) in columns.iter().zip(of_code) {
         let valid = col.validity();
@@ -1745,7 +1744,6 @@ fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u3
                 let g = u32::try_from(keys.len()).expect("groups fit in u32");
                 index.insert(key.clone(), g);
                 keys.push(key);
-                mem.charge(crate::meter::GROUP_BYTES);
                 g
             }
         };
@@ -2386,7 +2384,7 @@ pub const MAX_SPAN: usize = 65_536;
 /// The per-batch typed aggregation kernel's state. It serves `COUNT`, `SUM` and `AVG` over `I64`
 /// inputs with no `GROUP BY` or with one `I64` key, for batches without NULLs in the key and the
 /// aggregated columns whose every row is selected; every other batch takes the per-row fold, and
-/// [`Kernel::merge`] adds this state to the groups at the end.
+/// `Kernel::merge` adds this state to the groups at the end.
 ///
 /// - **Typed slots.** A key's slot is `key − base` in arrays grown to cover the keys seen (at
 ///   most [`MAX_SPAN`] values; a key that would widen it further stops the kernel for the rest

@@ -1,18 +1,15 @@
 //! Execution: scan to a `Batch` in `RowId` order, filter to a selection vector, aggregate or
 //! project, then sort a permutation, limit it and move or gather the output columns (ADR-0021).
 
-use std::cmp::Ordering;
-
 pub(crate) use crate::aggregate::Aggregator;
 use crate::{AccessPath, BoundQuery, Order, Query, ResultSet};
 use rizzdb_core::profile::{self, Counter, Phase};
-use rizzdb_core::{
-    Batch, Column, ColumnVec, DataType, Error, Result, ResultBatch, Row, RowId, Value,
-};
+use rizzdb_core::{Batch, Column, Error, Result, ResultBatch, Row, RowId, Value};
 
 use crate::budget::{ExecCtx, VecAllocExt as _};
 use crate::coop::{CooperativeInput, CooperativeOp};
 use crate::kernels::{Layout, select};
+pub(crate) use crate::kernels::{Moves, emit, order_rows, top_rows_by};
 use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
 use crate::plan::{ExtremeSource, Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
@@ -33,14 +30,6 @@ pub struct Trace {
     /// Rows an ordered-index read materialized (the kept entries' rows; 0 for
     /// other paths).
     pub rows_fetched: usize,
-}
-
-/// How the output columns were built: `moved + gathered` is the number of output columns for
-/// a non-empty result and 0 for an empty one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Moves {
-    pub moved: u32,
-    pub gathered: u32,
 }
 
 fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
@@ -387,132 +376,6 @@ fn scan<'r, R: Reader>(
     }))))
 }
 
-/// `sel` stably sorted by the sort keys (output position → `outputs[position]`) with the typed
-/// slot comparator; unchanged without keys. Ties keep their order in `sel` (`RowId` order, or
-/// group-key order for aggregates).
-pub(crate) fn order_rows(
-    outputs: &[&Column],
-    order_by: &[(usize, Order)],
-    mut sel: Vec<usize>,
-) -> Vec<usize> {
-    if order_by.is_empty() {
-        return sel;
-    }
-    let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
-    sel.sort_by(|&a, &b| {
-        for (col, order) in &keys {
-            let o = crate::kernels::cmp_slots_order(col, a, b, *order);
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        Ordering::Equal
-    });
-    sel
-}
-
-/// The first `limit` of `rows` (`limit < rows.len()`) in the order of the sort keys, ties
-/// by `tie` (a total order of the rows), found by selection instead of a sort of every row.
-pub(crate) fn top_rows_by(
-    outputs: &[&Column],
-    order_by: &[(usize, Order)],
-    mut rows: Vec<usize>,
-    limit: usize,
-    tie: impl Fn(&usize, &usize) -> Ordering,
-) -> Vec<usize> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let keys: Vec<(&Column, Order)> = order_by.iter().map(|(p, o)| (outputs[*p], *o)).collect();
-    // Many rows for few: with a first key of integers without a NULL, the rows whose key is
-    // at least as good as the `limit`-th best are found on the integers alone; the full
-    // order is then taken among those.
-    if let Some((col, order)) = keys.first()
-        && let ColumnVec::Int64(v) = col.data()
-        && rows.len() >= 1024
-        && rows.len() / 8 >= limit
-        && crate::kernels::all_valid(col.validity())
-    {
-        let desc = order.is_desc();
-        let mut firsts: Vec<i64> = rows.iter().map(|r| v[*r]).collect();
-        let (_, bound, _) = if desc {
-            firsts.select_nth_unstable_by(limit - 1, |a, b| b.cmp(a))
-        } else {
-            firsts.select_nth_unstable(limit - 1)
-        };
-        let bound = *bound;
-        rows.retain(|r| if desc { v[*r] >= bound } else { v[*r] <= bound });
-    }
-    let cmp = |x: &usize, y: &usize| {
-        for (col, order) in &keys {
-            let o = crate::kernels::cmp_slots_order(col, *x, *y, *order);
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        tie(x, y)
-    };
-    if rows.len() > limit {
-        rows.select_nth_unstable_by(limit - 1, cmp);
-        rows.truncate(limit);
-    }
-    rows.sort_unstable_by(cmp);
-    rows
-}
-
-/// The output batch: `columns[positions[k]]` for every output position `k`, at the rows of
-/// `order`. When `order` is the identity over all `len` rows the columns are moved (no copy),
-/// otherwise each is gathered once; no batch if `order` is empty.
-pub(crate) fn emit(
-    mut columns: Vec<Column>,
-    len: usize,
-    positions: &[usize],
-    order: &[usize],
-) -> (Option<ResultBatch>, Moves) {
-    if order.is_empty() {
-        return (None, Moves::default());
-    }
-    let n = u32::try_from(positions.len()).expect("output columns fit in u32");
-    let identity = order.len() == len && order.iter().enumerate().all(|(i, &r)| i == r);
-    if identity {
-        // SQL queries may project the same input column more than once (`SELECT a, a`).
-        // Move each column on its last use and clone on earlier uses so `ResultBatch::new`
-        // never receives a drained placeholder column.
-        let mut remaining = vec![0usize; columns.len()];
-        for &p in positions {
-            remaining[p] += 1;
-        }
-        let mut moved = 0u32;
-        let mut gathered = 0u32;
-        let out = positions
-            .iter()
-            .map(|&p| {
-                remaining[p] -= 1;
-                if remaining[p] == 0 {
-                    moved += 1;
-                    std::mem::replace(&mut columns[p], Column::empty(DataType::Bool))
-                } else {
-                    gathered += 1;
-                    columns[p].clone()
-                }
-            })
-            .collect();
-        (Some(ResultBatch::new(out)), Moves { moved, gathered })
-    } else {
-        let out = positions
-            .iter()
-            .map(|&p| columns[p].gather(order))
-            .collect();
-        (
-            Some(ResultBatch::new(out)),
-            Moves {
-                moved: 0,
-                gathered: n,
-            },
-        )
-    }
-}
-
 /// A non-aggregate query's output: the selected rows `sel` of the scan batch, ordered, limited,
 /// then moved or gathered per output column. No `Value` and no `Vec` per output row.
 pub(crate) fn project(
@@ -541,7 +404,8 @@ fn aggregate(
     rows: &[usize],
     ctx: &ExecCtx,
 ) -> Result<(Option<ResultBatch>, Moves)> {
-    let mut a = Aggregator::new_with_ctx(q, ctx.clone());
+    let mem_a = rizzdb_exec::meter::Meter::new(ctx);
+    let mut a = Aggregator::new(q, &mem_a);
     a.fold(layout, batch, rows);
     a.finish()
 }
@@ -701,7 +565,8 @@ fn run_counted(
                         let sel = select(plan.residual.as_ref(), &batch, &layout)?;
                         aggregate(q, &layout, &batch, &sel, ctx)?
                     } else {
-                        let mut a = Aggregator::new_with_ctx(q, ctx.clone());
+                        let mem_a = rizzdb_exec::meter::Meter::new(ctx);
+                        let mut a = Aggregator::new(q, &mem_a);
                         a.fold_all(&layout, &batch);
                         a.finish()?
                     };
@@ -710,7 +575,8 @@ fn run_counted(
                 None => (Vec::new(), Moves::default(), 1),
             }
         } else {
-            let mut a = Aggregator::new_with_ctx(q, ctx.clone());
+            let mem_a = rizzdb_exec::meter::Meter::new(ctx);
+            let mut a = Aggregator::new(q, &mem_a);
             let mut batches = 0;
             while let Some(batch) = input.next_batch()? {
                 batches += 1;
@@ -947,6 +813,7 @@ mod tests {
     use super::*;
     use crate::{avg, count_star, max, sum};
     use rizzdb_core::{ColumnDef, ColumnId, Dict, TableDef, TableId, Value};
+    use rizzdb_core::{ColumnVec, DataType};
     use std::sync::Arc;
 
     fn table() -> TableDef {
@@ -1076,10 +943,14 @@ mod tests {
                     columns,
                 }
             };
-            let mut plain = Aggregator::new(&b);
+            let ctx_plain = crate::budget::ExecCtx::current();
+            let mem_plain = rizzdb_exec::meter::Meter::new(&ctx_plain);
+            let mut plain = Aggregator::new(&b, &mem_plain);
             plain.fold_all(&layout, &batch(0..n, None));
             let want = plain.finish().unwrap().0;
-            let mut coded = Aggregator::new(&b);
+            let ctx_coded = crate::budget::ExecCtx::current();
+            let mem_coded = rizzdb_exec::meter::Meter::new(&ctx_coded);
+            let mut coded = Aggregator::new(&b, &mem_coded);
             let mut from = 0;
             while from < n {
                 let to = (from + rng.random_range(1..20)).min(n);

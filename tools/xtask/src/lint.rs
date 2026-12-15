@@ -834,7 +834,7 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
     (
         "rizzdb-exec",
         &["rizzdb-core", "rizzdb-sql", "rizzdb-txn"],
-        &["rizzdb-log"],
+        &["rizzdb-log", "rizzdb-seed"],
     ),
     (
         "rizzdb-query",

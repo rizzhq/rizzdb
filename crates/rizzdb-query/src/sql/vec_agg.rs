@@ -9,7 +9,7 @@ use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, Result, ResultBatch,
 use rizzdb_sql::{AggregatePlan, BoundOrderTarget, BoundSelect, PlanAgg, TypedExpr};
 
 use super::expr_eval::{
-    ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
+    Budget, ExprAggState, SqlSetValue, apply_post_ops_with_keys, eval_typed_expr, invalid,
     rows_to_result_set,
 };
 use super::vec_expr::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
@@ -374,7 +374,9 @@ impl Fold<'_> {
         };
         let needed: Vec<ColumnId> = (0..exprs.len()).map(id).collect();
         let layout = Layout(&needed);
-        let mut agg = Aggregator::new(&bound);
+        let ctx_agg = crate::budget::ExecCtx::current();
+        let mem_agg = rizzdb_exec::meter::Meter::new(&ctx_agg);
+        let mut agg = Aggregator::new(&bound, &mem_agg);
         scan.stream(reader, |batch| {
             let Some(batch) = ({
                 let _t = profile::timer(Phase::FilterProject);
@@ -489,8 +491,10 @@ impl Fold<'_> {
                 for (state, (a, d)) in groups[gid].1.iter_mut().zip(&args) {
                     match (a, d) {
                         (None, _) => state.push_star(),
-                        (Some(a), None) => state.push(a.get(i))?,
-                        (Some(a), Some(d)) => state.push_string_agg(a.get(i), d.get(i))?,
+                        (Some(a), None) => state.push(a.get(i), &mut Budget)?,
+                        (Some(a), Some(d)) => {
+                            state.push_string_agg(a.get(i), d.get(i), &mut Budget)?
+                        }
                     }
                 }
             }

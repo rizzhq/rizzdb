@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6, ISS-0brb, ISS-d0dh]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6, ISS-0brb, ISS-d0dh, ISS-kwcs]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -279,3 +279,9 @@ until the switch.
 
 `rizzdb-exec` now depends on `rizzdb-txn` as well: its `Storage` trait (ADR-0079) is
 implemented for `Txn` in `rizzdb-exec`, the crate that defines it.
+
+### 2026-12-15, ISS-kwcs
+
+`rizzdb-exec` takes `rizzdb-seed` as a dev-dependency: the column kernels of the aggregates
+(`kernels`, `aggregator`, `distinct`) moved into it with their seeded property tests, so both
+engines fold with one implementation until the switch.

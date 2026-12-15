@@ -143,7 +143,6 @@ fn uncovered_shapes_prepare_to_none() {
     let bind =
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
     assert!(prepare(&bind("SELECT 1 UNION SELECT 2")).unwrap().is_none());
-    assert!(prepare(&bind("SELECT count(*) FROM t")).unwrap().is_none());
     assert!(
         prepare(&bind("SELECT a.k FROM t a JOIN t b ON a.k = b.k"))
             .unwrap()
@@ -271,6 +270,14 @@ impl Storage for Spy<'_> {
     ) -> Result<rizzdb_core::Batch> {
         self.reads.borrow_mut().push(format!("rows {}", ids.len()));
         Storage::rows_by_id(self.txn, t, ids, columns)
+    }
+    fn index_range_count(
+        &self,
+        i: rizzdb_core::IndexId,
+        range: &rizzdb_core::KeyRange,
+    ) -> Result<u64> {
+        self.reads.borrow_mut().push(format!("count index {i:?}"));
+        Storage::index_range_count(self.txn, i, range)
     }
     fn json_bitmap(
         &self,
@@ -618,4 +625,67 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     );
     assert_eq!(ints(&rows), [7]);
     assert_eq!(reads, ["scan 1 ranges"]);
+}
+
+#[test]
+fn grouped_and_ungrouped_aggregates() {
+    let e = engine();
+    let rows = run(
+        &e,
+        "SELECT v, COUNT(*), COUNT(n), SUM(n), MIN(k), MAX(k) FROM t GROUP BY v ORDER BY v",
+        &[],
+    )
+    .unwrap();
+    let int = Value::Int64;
+    assert_eq!(
+        rows,
+        [
+            vec![Value::text("v0"), int(4), int(2), int(12), int(0), int(9)],
+            vec![Value::text("v1"), int(3), int(2), int(8), int(1), int(7)],
+            vec![Value::text("v2"), int(3), int(1), int(5), int(2), int(8)],
+        ]
+    );
+    // HAVING, an expression over the aggregate row and a sort on an aggregate.
+    let rows = run(
+        &e,
+        "SELECT v, SUM(k) * 2 AS s FROM t GROUP BY v HAVING COUNT(*) = 3 ORDER BY s DESC",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            vec![Value::text("v2"), int(30)],
+            vec![Value::text("v1"), int(24)]
+        ]
+    );
+    // STRING_AGG folds row by row; no input row still makes the one row of an ungrouped
+    // aggregation.
+    let rows = run(&e, "SELECT STRING_AGG(v, ',') FROM t WHERE k = 4", &[]).unwrap();
+    assert_eq!(rows, [vec![Value::text("v1")]]);
+    let rows = run(&e, "SELECT COUNT(*), SUM(n) FROM t WHERE k > 100", &[]).unwrap();
+    assert_eq!(rows, [vec![int(0), Value::Null]]);
+}
+
+#[test]
+fn a_count_an_index_range_answers_counts_index_entries() {
+    let e = indexed(false);
+    let (rows, reads) = spy(&e, "SELECT COUNT(*) FROM t WHERE n >= 3 AND n < 9", &[]);
+    assert_eq!(rows, [vec![Value::Int64(3)]]);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].starts_with("count index"), "{reads:?}");
+    // An upper bound alone: the NULL entries of the index are not in its range.
+    let (rows, reads) = spy(&e, "SELECT COUNT(*) FROM t WHERE n < 5", &[]);
+    assert_eq!(rows, [vec![Value::Int64(2)]]);
+    assert!(reads[0].starts_with("count index"), "{reads:?}");
+    let (rows, _) = spy(&e, "SELECT COUNT(*) FROM t WHERE n IN (1, 3, 4)", &[]);
+    assert_eq!(rows, [vec![Value::Int64(2)]]);
+    // A residual condition reads the rows.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT COUNT(*) FROM t WHERE n >= 3 AND n < 9 AND v = 'v1'",
+        &[],
+    );
+    assert_eq!(rows, [vec![Value::Int64(1)]]);
+    assert_eq!(reads, ["index 1 All"]);
 }
