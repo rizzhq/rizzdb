@@ -21,6 +21,28 @@ pub static COMPARED: AtomicU64 = AtomicU64::new(0);
 /// `SELECT`s the new engine does not cover yet.
 pub static UNCOVERED: AtomicU64 = AtomicU64::new(0);
 
+/// Appends a byte per compared statement to `$RIZZDB_ENGINE_DIFF_TALLY/<pid>`, so a run of
+/// many test processes can count them (`scripts/check-closeout.py` reports the sum).
+fn tally() {
+    static FILE: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let dir = std::env::var_os("RIZZDB_ENGINE_DIFF_TALLY")?;
+        let path = std::path::Path::new(&dir).join(std::process::id().to_string());
+        #[allow(clippy::disallowed_methods)] // a test report file, outside the engine's storage
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        // lock: leaf (the tally file, held for one write)
+        file.ok().map(std::sync::Mutex::new)
+    });
+    if let Some(f) = file {
+        let mut f = f.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A count is a report, not a check: a failed write loses one.
+        let _ = std::io::Write::write_all(&mut *f, b".");
+    }
+}
+
 /// A result past this many value bytes is not compared, so an oracle that bounds a statement's
 /// memory (the resource oracle) does not measure a second copy of a large result.
 const MAX_COMPARED_BYTES: usize = 1 << 20;
@@ -179,6 +201,7 @@ impl Shadow {
             )),
         };
         COMPARED.fetch_add(1, Ordering::Relaxed);
+        tally();
         if let Some(d) = difference {
             match sql {
                 Some(sql) => panic!("old-versus-new engine: {d}\nSQL: {sql}"),
