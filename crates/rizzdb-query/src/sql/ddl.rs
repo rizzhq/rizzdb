@@ -83,15 +83,21 @@ pub(super) fn exec_stmt_in_txn(
             returning,
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            with_stmt_savepoint(txn, |txn| {
-                exec_delete(
-                    txn,
-                    table,
-                    bound_filter.as_ref(),
-                    returning.as_deref(),
-                    params,
-                )
-            })
+            let old = |txn: &mut Txn<'_>| {
+                with_stmt_savepoint(txn, |txn| {
+                    exec_delete(
+                        txn,
+                        table,
+                        bound_filter.as_ref(),
+                        returning.as_deref(),
+                        params,
+                    )
+                })
+            };
+            #[cfg(feature = "testing")]
+            return super::engine_diff::write(txn, stmt, params, old);
+            #[cfg(not(feature = "testing"))]
+            old(txn)
         }
         Statement::Truncate { table } => {
             let table_id = txn.table(table)?;
@@ -479,13 +485,19 @@ pub(super) fn exec_stmt_on_engine(
         } => {
             let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
             let mut tx = engine.begin();
-            let res = exec_delete(
-                &mut tx,
-                table,
-                bound_filter.as_ref(),
-                returning.as_deref(),
-                params,
-            )?;
+            let old = |tx: &mut Txn<'_>| {
+                exec_delete(
+                    tx,
+                    table,
+                    bound_filter.as_ref(),
+                    returning.as_deref(),
+                    params,
+                )
+            };
+            #[cfg(feature = "testing")]
+            let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
+            #[cfg(not(feature = "testing"))]
+            let res = old(&mut tx)?;
             tx.commit()?;
             Ok(res)
         }

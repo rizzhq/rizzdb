@@ -123,8 +123,26 @@ impl Parsed {
 pub enum BoundStatement {
     /// A `SELECT`.
     Query(Box<BoundQuery>),
+    /// A `DELETE`.
+    Delete(Box<BoundDelete>),
     /// A statement without a bound form yet; the engine runs it from its kind.
     Other(StatementKind),
+}
+
+/// A bound `DELETE`: the rows it removes are the rows of [`Self::target`], a `SELECT` of every
+/// live column of the table through the statement's `WHERE`.
+#[derive(Clone, Debug)]
+pub struct BoundDelete {
+    /// The table.
+    pub table: rizzdb_core::TableId,
+    /// Its definition in the catalog the statement was bound against.
+    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    /// `SELECT * FROM table WHERE ...`, coerced like a query.
+    pub target: BoundSelect,
+    /// The `RETURNING` list over each removed row.
+    pub returning: Option<crate::row_bind::BoundReturning>,
+    /// The type of each parameter `$1..=$n`.
+    pub params: Vec<DataType>,
 }
 
 /// A bound `SELECT`.
@@ -145,8 +163,23 @@ pub fn bind(
     catalog: &impl CatalogLookup,
     param_hints: &[Option<DataType>],
 ) -> Result<BoundStatement> {
-    let Statement::Select(select) = &parsed.stmt else {
-        return Ok(BoundStatement::Other(parsed.kind()));
+    let select = match &parsed.stmt {
+        Statement::Select(select) => select,
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => {
+            return bind_delete(
+                parsed,
+                catalog,
+                param_hints,
+                table,
+                filter.as_ref(),
+                returning.as_deref(),
+            );
+        }
+        _ => return Ok(BoundStatement::Other(parsed.kind())),
     };
     let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
     params[..param_hints.len()].copy_from_slice(param_hints);
@@ -169,6 +202,85 @@ pub fn bind(
         columns: bound.output_schema.clone(),
         params,
         select: bound,
+    })))
+}
+
+/// `SELECT * FROM table [WHERE filter]`: the rows a `DELETE` or `UPDATE` of `table` targets.
+fn target_select(
+    table: &str,
+    filter: Option<&crate::parser::SqlExpr>,
+) -> crate::parser::SelectStmt {
+    crate::parser::SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        items: vec![crate::parser::SelectItem::Wildcard],
+        from: Some(crate::parser::TableRef {
+            name: table.to_owned(),
+            alias: None,
+            subquery: None,
+            table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
+        }),
+        joins: Vec::new(),
+        filter: filter.cloned(),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_expr: None,
+        offset_expr: None,
+        unions: Vec::new(),
+    }
+}
+
+fn bind_delete(
+    parsed: &Parsed,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+    table: &str,
+    filter: Option<&crate::parser::SqlExpr>,
+    returning: Option<&[crate::parser::SelectItem]>,
+) -> Result<BoundStatement> {
+    let select = target_select(table, filter);
+    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
+    params[..param_hints.len()].copy_from_slice(param_hints);
+    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
+        let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let Some(BoundFrom::Table { table_id, def, .. }) = &target.from else {
+            return Ok(None);
+        };
+        let (table_id, def) = (*table_id, def.clone());
+        let returning = returning
+            .map(|items| crate::row_bind::bind_returning(&def, items, params))
+            .transpose()?;
+        Ok(Some((target, table_id, def, returning)))
+    };
+    let Some(mut bound) = bind_all(&mut params)? else {
+        return Ok(BoundStatement::Other(parsed.kind()));
+    };
+    if !params.is_empty() {
+        for p in &mut params {
+            p.get_or_insert(DataType::Text);
+        }
+        let Some(again) = bind_all(&mut params)? else {
+            return Ok(BoundStatement::Other(parsed.kind()));
+        };
+        bound = again;
+    }
+    let (mut target, table, def, returning) = bound;
+    finalize_select(&mut target);
+    check_final_types(&target)?;
+    Ok(BoundStatement::Delete(Box::new(BoundDelete {
+        table,
+        def,
+        target,
+        returning,
+        params: params
+            .into_iter()
+            .map(|p| p.unwrap_or(DataType::Text))
+            .collect(),
     })))
 }
 
@@ -449,7 +561,7 @@ mod tests {
     fn query(sql: &str, hints: &[Option<DataType>]) -> Result<BoundQuery> {
         match bind(&parse(sql)?, &OneTable::new(), hints)? {
             BoundStatement::Query(q) => Ok(*q),
-            BoundStatement::Other(k) => panic!("{sql}: bound as {k:?}"),
+            other => panic!("{sql}: bound as {other:?}"),
         }
     }
 

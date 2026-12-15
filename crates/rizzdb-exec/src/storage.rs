@@ -449,3 +449,43 @@ impl Iterator for KeyOrder<'_> {
         Some(Ok(Batch { row_ids, columns }))
     }
 }
+
+/// What the engine writes through: the reads of [`Storage`] and one transaction's writes
+/// (ADR-0079). Uniqueness is the transaction's: a write that would duplicate a key fails.
+pub trait Writer: Storage {
+    /// The id of the row of `t` whose primary key is `key`, in the transaction's view.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>>;
+
+    /// Whether a table's foreign key references `t`.
+    fn referenced(&self, t: TableId) -> bool;
+
+    /// Deletes the rows `ids` of `t`; how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// The write's error.
+    fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
+}
+
+impl Writer for Txn<'_> {
+    fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>> {
+        Txn::row_id_by_pk(self, t, key)
+    }
+
+    fn referenced(&self, t: TableId) -> bool {
+        self.live_tables().iter().any(|d| {
+            d.constraints
+                .foreign_keys
+                .iter()
+                .any(|fk| fk.parent_table == t)
+        })
+    }
+
+    fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize> {
+        Txn::delete_batch(self, t, ids)
+    }
+}
