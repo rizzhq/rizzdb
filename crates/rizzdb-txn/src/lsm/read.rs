@@ -344,6 +344,69 @@ impl LsmAuthority {
             .map(Some)
     }
 
+    /// The rows of `seqs` (key order) as `columns`: those the row cache gave (`cached`, per
+    /// seq) from it, the rest fetched as columns.
+    fn columns_mixed(
+        &self,
+        root: &LsmRoot,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        seqs: &[u64],
+        cached: &[Option<(RowId, Row)>],
+    ) -> Result<rizzdb_core::Batch> {
+        let mut misses: Vec<u64> = seqs
+            .iter()
+            .zip(cached)
+            .filter(|(_, c)| c.is_none())
+            .map(|(s, _)| *s)
+            .collect();
+        misses.sort_unstable();
+        misses.dedup();
+        let ids: Vec<RowId> = misses.iter().map(|s| row_id(*s)).collect();
+        let fetched = if ids.is_empty() {
+            None
+        } else {
+            let Fetched::Columns(b) = Self::columns_in(root, &ids, ts, def, columns)? else {
+                unreachable!("columns_in gives columns")
+            };
+            Some(b)
+        };
+        let mut out: Vec<rizzdb_core::Column> = columns
+            .iter()
+            .map(|c| {
+                rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, seqs.len())
+            })
+            .collect();
+        let mut row_ids = Vec::with_capacity(seqs.len());
+        for (seq, hit) in seqs.iter().zip(cached) {
+            if let Some((id, row)) = hit {
+                row_ids.push(*id);
+                for (col, c) in out.iter_mut().zip(columns) {
+                    col.push(row.slot(def, *c));
+                }
+                continue;
+            }
+            let found = fetched.as_ref().and_then(|b| {
+                Some((
+                    b,
+                    b.row_ids.binary_search_by_key(seq, |id| id.sequence).ok()?,
+                ))
+            });
+            let Some((b, j)) = found else {
+                return Err(self.missing_row_seq(ts, *seq));
+            };
+            row_ids.push(b.row_ids[j]);
+            for (col, src) in out.iter_mut().zip(&b.columns) {
+                col.push_from(src, j);
+            }
+        }
+        Ok(rizzdb_core::Batch {
+            row_ids,
+            columns: out,
+        })
+    }
+
     /// The visible rows at `ts` among `ids` (`RowId` order) in `root`, by one batched point
     /// read of the row tree; with `slots`, run values are decoded projected.
     fn rows_in(
@@ -1591,12 +1654,35 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         crate::chunked::check_chunk_max(max)?;
         let root = self.load();
         let mut seqs: Vec<u64> = Vec::new();
-        let last_key = Self::walk_owners(&root, ts, range, after, max, |_, seq| seqs.push(seq))?;
+        // The keys, for the row cache (as `key_chunk` reads it), when it holds rows.
+        let use_cache = !columns.is_empty() && !self.row_cache.is_empty();
+        let mut keys_arena: Vec<u8> = Vec::new();
+        let mut key_specs: Vec<(usize, usize, u64)> = Vec::new();
+        let last_key = Self::walk_owners(&root, ts, range, after, max, |key, seq| {
+            if use_cache {
+                key_specs.push((keys_arena.len(), key.len(), seq));
+                keys_arena.extend_from_slice(key);
+            }
+            seqs.push(seq);
+        })?;
         if columns.is_empty() {
             let batch = rizzdb_core::Batch {
                 row_ids: seqs.into_iter().map(row_id).collect(),
                 columns: Vec::new(),
             };
+            return Ok(Some((batch, self.resume_key(last_key)?)));
+        }
+        let mut cached: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
+        // Mostly hits: cached rows skip the row tree. Mostly misses: one columnar fetch of all
+        // is cheaper than pushing the misses value by value among the hits.
+        if use_cache
+            && self
+                .row_cache
+                .get_batch(&keys_arena, &key_specs, ts, &mut cached)
+                .saturating_mul(2)
+                >= seqs.len()
+        {
+            let batch = self.columns_mixed(&root, ts, def, columns, &seqs, &cached)?;
             return Ok(Some((batch, self.resume_key(last_key)?)));
         }
         // The fetch is by ascending row id; the keys' owners need not ascend.

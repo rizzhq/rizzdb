@@ -27,13 +27,14 @@ fn cache() -> &'static PlanCache {
 
 /// The parameter types values imply (text and NULL untyped, as a client leaves them).
 pub(super) fn param_hints(params: &[Value]) -> Vec<Option<DataType>> {
-    params
-        .iter()
-        .map(|v| match v {
-            Value::Null | Value::Text(_) => None,
-            v => DataType::of_literal(v),
-        })
-        .collect()
+    params.iter().map(hint).collect()
+}
+
+fn hint(v: &Value) -> Option<DataType> {
+    match v {
+        Value::Null | Value::Text(_) => None,
+        v => DataType::of_literal(v),
+    }
 }
 
 /// Runs `stmt` (of text `text`) with `params` on the new engine; `None` when routing is off
@@ -49,15 +50,18 @@ pub(super) fn query(
     }
     let txn = reader.as_txn()?;
     let version = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
-    let hints = param_hints(params);
     let key = PlanKey {
         text: text.clone(),
-        params: hints.iter().map(|h| h.unwrap_or(DataType::Text)).collect(),
+        params: params
+            .iter()
+            .map(|v| hint(v).unwrap_or(DataType::Text))
+            .collect(),
         version,
     };
     let plan = match cache().get(&key) {
         Some(plan) => plan?,
         None => {
+            let hints = param_hints(params);
             let cat = pg_catalog::CatalogReader::new(reader);
             let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
             let prepared = match rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints) {

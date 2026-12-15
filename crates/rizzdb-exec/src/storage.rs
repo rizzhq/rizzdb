@@ -143,7 +143,27 @@ impl Storage for Txn<'_> {
     }
 
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch> {
-        Txn::get_many_by_pk_batch(self, t, keys, columns)
+        let [key] = keys else {
+            return Txn::get_many_by_pk_batch(self, t, keys, columns);
+        };
+        // One key: a point read, without the batched read's sorting and merging.
+        let def = Txn::table_def(self, t)?;
+        let row = Txn::get_by_pk_projected(self, t, std::slice::from_ref(key), columns)?;
+        let mut out: Vec<rizzdb_core::Column> = columns
+            .iter()
+            .map(|c| rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, 1))
+            .collect();
+        let mut row_ids = Vec::new();
+        if let Some((id, values)) = row {
+            row_ids.push(id);
+            for (col, v) in out.iter_mut().zip(&values) {
+                col.push(v);
+            }
+        }
+        Ok(Batch {
+            row_ids,
+            columns: out,
+        })
     }
 
     fn pk_range<'a>(
@@ -154,12 +174,27 @@ impl Storage for Txn<'_> {
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
         if matches!(keep, IndexKeep::All) {
+            let def = Txn::table_def(self, t)?;
+            let mut read = columns.to_vec();
+            let mut key_at = Vec::with_capacity(def.primary_key.len());
+            for k in &def.primary_key {
+                key_at.push(match read.iter().position(|c| c == k) {
+                    Some(p) => p,
+                    None => {
+                        read.push(*k);
+                        read.len() - 1
+                    }
+                });
+            }
             return Ok(Box::new(KeyOrder {
                 txn: self,
-                def: Txn::table_def(self, t)?,
+                def,
                 range: Some(range.clone()),
-                ask: 64,
+                ask: 256,
                 columns,
+                read,
+                key_at,
+                projected: true,
             }));
         }
         Ok(Box::new(Txn::scan_range_cursor(
@@ -190,6 +225,13 @@ struct KeyOrder<'a> {
     /// Rows asked of the next chunk, doubling up to the storage's chunk cap.
     ask: usize,
     columns: &'a [ColumnId],
+    /// `columns`, then the key columns not among them.
+    read: Vec<ColumnId>,
+    /// The position in `read` of each key column.
+    key_at: Vec<usize>,
+    /// Whether chunks are still read as projected columns (the transaction has not written
+    /// the table), not as whole rows with its writes merged.
+    projected: bool,
 }
 
 impl Iterator for KeyOrder<'_> {
@@ -197,6 +239,40 @@ impl Iterator for KeyOrder<'_> {
 
     fn next(&mut self) -> Option<Result<Batch>> {
         let range = self.range.take()?;
+        if self.projected {
+            match self
+                .txn
+                .key_range_columns(self.def.id, &range, &self.read, self.ask)
+            {
+                Err(e) => return Some(Err(e)),
+                Ok(Some((mut batch, more))) => {
+                    self.ask = self.ask.saturating_mul(2).min(1024);
+                    let n = batch.row_ids.len();
+                    if more && n > 0 {
+                        let key: Vec<Value> = self
+                            .key_at
+                            .iter()
+                            .map(|p| batch.columns[*p].get(n - 1))
+                            .collect();
+                        match rizzdb_core::Key::encode(&self.def, &key) {
+                            Ok(key) => {
+                                self.range = Some(KeyRange {
+                                    lower: std::ops::Bound::Excluded(key),
+                                    upper: range.upper,
+                                });
+                            }
+                            Err(e) => return Some(Err(e)),
+                        }
+                    } else if more {
+                        // A chunk ended before its first row: read on from the same place.
+                        self.range = Some(range);
+                    }
+                    batch.columns.truncate(self.columns.len());
+                    return Some(Ok(batch));
+                }
+                Ok(None) => self.projected = false,
+            }
+        }
         let mut rows = Vec::new();
         let read = self
             .txn

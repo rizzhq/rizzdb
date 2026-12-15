@@ -458,3 +458,41 @@ fn wide_row_streams_hand_over_byte_bounded_batches() {
         );
     }
 }
+
+/// A projected primary-key range read over a warm row cache gives the rows the cache holds
+/// from it and fetches the rest as columns, in key order either way.
+#[test]
+fn key_range_columns_merge_row_cache_hits_with_fetched_rows() {
+    let (e, t, _) = engine("cached", RowStorage::Lsm, false);
+    e.checkpoint_flushing().unwrap();
+    let ro = e.begin_read_only();
+    // Two of every three rows: enough hits that a chunk reads them from the cache.
+    for id in (1..=ROWS).filter(|id| id % 3 != 0) {
+        ro.get_by_pk(t, &[Value::Int64(id)]).unwrap();
+    }
+    let cols = [ColumnId::new(2), ColumnId::new(0)];
+    let mut got = Vec::new();
+    let mut range = KeyRange::all();
+    loop {
+        let (batch, more) = ro
+            .key_range_columns(t, &range, &cols, 100)
+            .unwrap()
+            .unwrap();
+        let n = batch.row_ids.len();
+        for i in 0..n {
+            got.push(batch.columns[1].get(i));
+            assert_eq!(batch.columns[0].get(i), Value::text(&"p".repeat(100)));
+        }
+        if !more {
+            break;
+        }
+        let key =
+            rizzdb_core::Key::encode(&ro.table_def(t).unwrap(), &[got[got.len() - 1].clone()]);
+        range = KeyRange {
+            lower: std::ops::Bound::Excluded(key.unwrap()),
+            upper: std::ops::Bound::Unbounded,
+        };
+    }
+    let want: Vec<Value> = (1..=ROWS).map(Value::Int64).collect();
+    assert_eq!(got, want);
+}
