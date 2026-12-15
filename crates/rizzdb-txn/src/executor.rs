@@ -12,10 +12,14 @@ use crate::clock::MonoTime;
 mod pool;
 #[cfg(feature = "testing")]
 mod seeded;
+#[cfg(all(shuttle, not(loom), feature = "testing"))]
+mod sim;
 
 pub use pool::{DEFAULT_TICK, PoolStats, WorkerPool};
 #[cfg(feature = "testing")]
 pub use seeded::SeededExecutor;
+#[cfg(all(shuttle, not(loom), feature = "testing"))]
+pub use sim::{SimConfig, SimExecutor, SimReport, SimTime};
 
 /// Result of one task step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +174,104 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "task panicked".to_owned())
 }
 
+/// The state of a [`one_shot`] slot.
+enum Slot<T> {
+    Empty,
+    Full(T),
+    /// The sender left without sending.
+    Closed,
+}
+
+/// The shared slot of a [`one_shot`] pair: engine locks (std normally, shuttle's under
+/// `--cfg shuttle`), so a simulated receiver yields to the schedule instead of parking an OS
+/// thread (ADR-0011).
+struct OneShot<T> {
+    // lock: leaf (one-shot result slot)
+    slot: rizzdb_sync::sync::EngineMutex<Slot<T>>,
+    filled: rizzdb_sync::sync::EngineCondvar,
+}
+
+/// The sending half of a [`one_shot`]; dropped without [`OneShotSender::send`], it closes the
+/// slot.
+pub(crate) struct OneShotSender<T>(std::sync::Arc<OneShot<T>>);
+
+/// The receiving half of a [`one_shot`].
+pub(crate) struct OneShotReceiver<T>(std::sync::Arc<OneShot<T>>);
+
+/// Why [`OneShotReceiver::try_recv`] has no value.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TryRecv {
+    /// Not sent yet.
+    Empty,
+    /// The sender left without sending.
+    Closed,
+}
+
+/// A slot for one value from a spawned task to its waiter.
+pub(crate) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
+    let shared = std::sync::Arc::new(OneShot {
+        slot: rizzdb_sync::sync::EngineMutex::new(Slot::Empty),
+        filled: rizzdb_sync::sync::EngineCondvar::new(),
+    });
+    (
+        OneShotSender(std::sync::Arc::clone(&shared)),
+        OneShotReceiver(shared),
+    )
+}
+
+impl<T> OneShotSender<T> {
+    /// Fills the slot and wakes the receiver.
+    pub(crate) fn send(&self, value: T) {
+        *rizzdb_sync::sync::engine_lock(&self.0.slot) = Slot::Full(value);
+        self.0.filled.notify_all();
+    }
+}
+
+impl<T> Drop for OneShotSender<T> {
+    fn drop(&mut self) {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        if matches!(*slot, Slot::Empty) {
+            *slot = Slot::Closed;
+            drop(slot);
+            self.0.filled.notify_all();
+        }
+    }
+}
+
+impl<T> OneShotReceiver<T> {
+    /// The value once sent; `None` if the sender left without sending.
+    pub(crate) fn recv(&self) -> Option<T> {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        loop {
+            match std::mem::replace(&mut *slot, Slot::Closed) {
+                Slot::Full(value) => return Some(value),
+                Slot::Closed => return None,
+                Slot::Empty => {
+                    *slot = Slot::Empty;
+                    slot = self
+                        .0
+                        .filled
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// The value if already sent.
+    pub(crate) fn try_recv(&self) -> Result<T, TryRecv> {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        match std::mem::replace(&mut *slot, Slot::Closed) {
+            Slot::Full(value) => Ok(value),
+            Slot::Closed => Err(TryRecv::Closed),
+            Slot::Empty => {
+                *slot = Slot::Empty;
+                Err(TryRecv::Empty)
+            }
+        }
+    }
+}
+
 /// Runs `tasks` concurrently across the calling thread and `executor`'s background workers
 /// (ADR-0011), returning results in the exact input order.
 ///
@@ -195,7 +297,7 @@ where
     let first = iter.next().expect("tasks.len() > 1");
     let mut pending = Vec::with_capacity(iter.len());
     for f in iter {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = one_shot();
         // lock: leaf (one-shot task closure slot)
         let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
         let worker_slot = std::sync::Arc::clone(&slot);
@@ -207,7 +309,7 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(work) = task {
-                    let _ = tx.send(work());
+                    tx.send(work());
                 }
                 Step::Done
             }),
@@ -230,10 +332,7 @@ where
             .take();
         let res = match stolen {
             Some(work) => work(),
-            None => match rx.recv() {
-                Ok(r) => r,
-                Err(_) => Err(rizzdb_core::Error::Poisoned),
-            },
+            None => rx.recv().unwrap_or(Err(rizzdb_core::Error::Poisoned)),
         };
         match res {
             Ok(val) if first_err.is_none() => out.push(val),

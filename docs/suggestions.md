@@ -28,3 +28,6 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-15 (ISS-z1aa): rizzdb_seed::for_seeds prints a 'cargo nextest run' reproduce hint that omits --cfg shuttle / CARGO_TARGET_DIR=target/shuttle, so it is wrong for shuttle-only tests; the helper could take the reproduce command from the caller.
+- 2026-12-15 (ISS-z1aa): xtask check-disallowed (the '// lock:' marker for raw std locks) only ran at pre-push, after the shuttle suite already passed; a per-crate quick lint command in docs/testing.md would catch it during iteration.

@@ -133,9 +133,13 @@ pub struct RepControl {
     pub rebuilds: AtomicU32,
     /// Clock-seam time before which the task does not start the next attempt (backoff).
     pub retry_at: AtomicU64,
-    /// Notified on every lifecycle store (forced-query waits). A std pair: no loom model
-    /// waits on it, and it is held only for a check or a notify.
-    changed: (std::sync::Mutex<()>, std::sync::Condvar),
+    /// Notified on every lifecycle store (forced-query waits). An engine pair (std normally,
+    /// shuttle's under `--cfg shuttle`, so a simulated wait yields to the schedule): no loom
+    /// model waits on it, and it is held only for a check or a notify.
+    changed: (
+        rizzdb_sync::sync::EngineMutex<()>,
+        rizzdb_sync::sync::EngineCondvar,
+    ),
     /// The representation's entry in the current manifest: written under the manifest mutex,
     /// read by checkpoint captures. Lives as long as the representation (rebuilds keep it; the
     /// epoch tells incarnations apart).
@@ -151,7 +155,10 @@ impl RepControl {
             rebuilds: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             // lock: leaf (representation lifecycle condvar)
-            changed: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+            changed: (
+                rizzdb_sync::sync::EngineMutex::new(()),
+                rizzdb_sync::sync::EngineCondvar::new(),
+            ),
             persist: std::sync::Arc::default(),
         }
     }

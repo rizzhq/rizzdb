@@ -13,17 +13,17 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-Nothing is active; the next milestone starts in a fresh session.
+- [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
+  the gates that replace the audit loop: type/value agreement oracle (`ISS-jazp`),
+  resource-bound fuzzing under memory and time caps (`ISS-vtqh`), the seeded deterministic
+  executor (`ISS-z1aa`), repeatable `scripts/bench-smoke.py` (`ISS-steg`), and push-CI checks of
+  the cfg-gated builds and a pg-compat/orm-compat smoke (`ISS-wvtt`).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
 
-- [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
-  the gates that replace the audit loop: type/value agreement oracle (`ISS-jazp`),
-  resource-bound fuzzing under memory and time caps (`ISS-vtqh`), the seeded deterministic
-  executor (`ISS-z1aa`), repeatable `scripts/bench-smoke.py` (`ISS-steg`).
 - [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
   final types after bind and a private AST (`ISS-zrk8`), an old-versus-new differential
   (`ISS-0brb`), the new engine in vertical slices (`ISS-d0dh`, `ISS-kwcs`, `ISS-rsr8`,

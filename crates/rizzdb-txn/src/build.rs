@@ -203,7 +203,9 @@ impl EngineInner {
     /// Registers the build of index `def` (created at `t0` over `table`) and spawns its task.
     pub(crate) fn register_build(&self, def: &IndexDef, table: &TableDef, t0: Timestamp) {
         // lock: rank::MAINTENANCE (per-index online build job)
-        let job = Arc::new(std::sync::Mutex::new(BuildJob::new(def, table, t0)));
+        let job = Arc::new(rizzdb_sync::sync::EngineMutex::new(BuildJob::new(
+            def, table, t0,
+        )));
         self.builds
             .builds
             .lock()
@@ -223,7 +225,7 @@ impl EngineInner {
             .collect()
     }
 
-    fn build_job(&self, i: IndexId) -> Option<Arc<std::sync::Mutex<BuildJob>>> {
+    fn build_job(&self, i: IndexId) -> Option<Arc<rizzdb_sync::sync::EngineMutex<BuildJob>>> {
         self.builds
             .builds
             .lock()

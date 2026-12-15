@@ -843,7 +843,7 @@ impl LsmAuthority {
 
             type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
             struct PendingGroup {
-                rx: std::sync::mpsc::Receiver<EncodedGroup>,
+                rx: crate::executor::OneShotReceiver<EncodedGroup>,
                 fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,
                 data_bytes: u64,
             }
@@ -886,8 +886,8 @@ impl LsmAuthority {
                 let encoded = match stolen {
                     Some(mut b) => b.finish(false),
                     None => match p.rx.recv() {
-                        Ok(res) => res,
-                        Err(_) => return Err(Error::Poisoned),
+                        Some(res) => res,
+                        None => return Err(Error::Poisoned),
                     },
                 };
                 Ok((encoded, p.data_bytes))
@@ -935,8 +935,8 @@ impl LsmAuthority {
                                     files,
                                 )?;
                             }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            Err(crate::executor::TryRecv::Empty) => break,
+                            Err(crate::executor::TryRecv::Closed) => {
                                 let p = in_flight.pop_front().expect("non-empty");
                                 let ((bytes, meta), d_bytes) = recv_pending(p)?;
                                 push_encoded(
@@ -975,7 +975,7 @@ impl LsmAuthority {
                             files,
                         )?;
                     } else {
-                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let (tx, rx) = crate::executor::one_shot();
                         // lock: leaf (bulk_load work-stealing fallback slot)
                         let fallback = std::sync::Arc::new(std::sync::Mutex::new(Some(full_gb)));
                         let worker_slot = std::sync::Arc::clone(&fallback);
@@ -987,7 +987,7 @@ impl LsmAuthority {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .take();
                                 if let Some(mut builder) = b {
-                                    let _ = tx.send(builder.finish(false));
+                                    tx.send(builder.finish(false));
                                 }
                                 crate::Step::Done
                             }),

@@ -51,6 +51,8 @@ mod settle;
 #[cfg(all(test, shuttle, not(loom)))]
 mod shuttle_tests;
 mod sidecar;
+#[cfg(all(test, shuttle, not(loom)))]
+mod sim_history_tests;
 mod stats;
 mod storage;
 mod table;
@@ -81,6 +83,8 @@ pub use events::{BackgroundError, Event, EventSink, StderrSink};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
+#[cfg(all(shuttle, not(loom), feature = "testing"))]
+pub use executor::{SimConfig, SimExecutor, SimReport, SimTime};
 pub use fts::{FtsHits, FtsStats};
 pub use index::IndexStats;
 pub use json_bitmap::{JsonBitmapPred, JsonFacetResult};
@@ -625,8 +629,9 @@ struct Representations {
     /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
     /// `maintain()` never maintain the same representation at once; the only structural
     /// setter of index bits holds it.
-    maintenance:
-        std::sync::Mutex<std::collections::BTreeMap<RepId, std::sync::Arc<std::sync::Mutex<()>>>>,
+    maintenance: std::sync::Mutex<
+        std::collections::BTreeMap<RepId, std::sync::Arc<rizzdb_sync::sync::EngineMutex<()>>>,
+    >,
     /// Bitmap indexes (map lock is a leaf).
     pub(crate) indexes: index::Indexes,
     /// Run-wide index counters (shared with the index writers).
@@ -713,7 +718,7 @@ struct IndexBuilds {
     builds: std::sync::Mutex<
         std::collections::BTreeMap<
             rizzdb_core::IndexId,
-            std::sync::Arc<std::sync::Mutex<build::BuildJob>>,
+            std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>,
         >,
     >,
     /// Builds that failed, with the reason `wait_index_ready` returns.
