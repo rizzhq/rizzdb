@@ -1,0 +1,547 @@
+//! Full-text search as an access path. The `fts_match` / `MATCH ... AGAINST` conjuncts of
+//! `WHERE` read the rows they match; `ORDER BY bm25(...) DESC LIMIT n` with no other
+//! condition reads only the top-ranked page; and each full-text call (`fts_match`,
+//! `MATCH ... AGAINST`, `bm25`) is a column computed for the rows read. The index a call
+//! names is resolved at each run, against the indexes the snapshot has.
+
+use std::collections::HashMap;
+
+use rizzdb_core::ctx::Reservation;
+use rizzdb_core::{Batch, Column, ColumnId, DataType, Error, IndexDef, Result, RowId, TableDef};
+use rizzdb_core::{TableId, Value};
+use rizzdb_sql::{ColumnBinding, ScopeId, SlotId, TypedExpr};
+use rizzdb_txn::Candidates;
+
+use crate::expr::{Env, eval_row};
+use crate::storage::{Batches, Storage};
+
+/// The most rows a top-ranked page reads (`OFFSET` + `LIMIT`); a deeper page reads every
+/// match.
+const TOP_K_MAX_ASK: usize = 4_096;
+
+/// Rows fetched per batch of a read of matching rows.
+const FETCH_ROWS: usize = 1_024;
+
+/// Whether `name` is a full-text function.
+pub(crate) fn is_fts(name: &str) -> bool {
+    matches!(name, "FTS_MATCH" | "FTS_MATCH_COLS" | "BM25")
+}
+
+/// A full-text call: whether a row matches, or its BM25 score.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Call {
+    kind: Kind,
+    index: Index,
+    /// The query text (a literal or a parameter); `None` for `bm25()`, which takes the
+    /// query of the statement's one `WHERE` match.
+    query: Option<TypedExpr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Match,
+    Bm25,
+}
+
+/// How a call names its index.
+#[derive(Clone, Debug, PartialEq)]
+enum Index {
+    /// The table's one full-text index.
+    Single,
+    /// By name (a literal or a parameter).
+    Named(TypedExpr),
+    /// By the columns it covers (`MATCH (cols) AGAINST (...)`).
+    Cols(Vec<ColumnId>),
+}
+
+impl Call {
+    /// The call `e` is, `None` when it is no full-text call or one outside this path (wrong
+    /// arity, computed arguments): the old engine reports those.
+    fn of(e: &TypedExpr, slots: &[ColumnId]) -> Option<Self> {
+        let TypedExpr::Func { name, args, .. } = e else {
+            return None;
+        };
+        let value = |e: &TypedExpr| -> Option<TypedExpr> {
+            matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. }).then(|| e.clone())
+        };
+        let (kind, index, query) = match (name.as_str(), args.as_slice()) {
+            ("FTS_MATCH", [q]) => (Kind::Match, Index::Single, Some(value(q)?)),
+            ("FTS_MATCH", [i, q]) => (Kind::Match, Index::Named(value(i)?), Some(value(q)?)),
+            ("BM25", []) => (Kind::Bm25, Index::Single, None),
+            ("BM25", [q]) => (Kind::Bm25, Index::Single, Some(value(q)?)),
+            ("BM25", [i, q]) => (Kind::Bm25, Index::Named(value(i)?), Some(value(q)?)),
+            ("FTS_MATCH_COLS", [cols @ .., q]) if !cols.is_empty() => {
+                let cols = cols
+                    .iter()
+                    .map(|c| match c {
+                        TypedExpr::Column(b) if b.depth == 0 => slots.get(b.slot.0).copied(),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                (Kind::Match, Index::Cols(cols), Some(value(q)?))
+            }
+            _ => return None,
+        };
+        Some(Self { kind, index, query })
+    }
+
+    /// Whether the call tests a match (else it scores).
+    pub(crate) fn is_match(&self) -> bool {
+        self.kind == Kind::Match
+    }
+
+    fn data_type(&self) -> DataType {
+        match self.kind {
+            Kind::Match => DataType::Bool,
+            Kind::Bm25 => DataType::Float64,
+        }
+    }
+
+    /// The name used in errors about the call's arguments.
+    fn context(&self) -> &'static str {
+        match (self.kind, &self.index, &self.query) {
+            (Kind::Match, Index::Single, _) => "fts_match(query)",
+            (Kind::Match, Index::Named(_), _) => "fts_match(index_name, query)",
+            (Kind::Match, Index::Cols(_), _) => "AGAINST(query)",
+            (Kind::Bm25, Index::Named(_), _) => "bm25(index_name, query)",
+            (Kind::Bm25, _, _) => "bm25(query)",
+        }
+    }
+}
+
+/// Replaces each full-text call in `e` by a column at slot `base + k`, `k` the call's
+/// position in `calls` (added when new); `false` when a call is outside this path.
+pub(crate) fn extract(
+    e: &mut TypedExpr,
+    base: usize,
+    slots: &[ColumnId],
+    calls: &mut Vec<Call>,
+) -> bool {
+    if let TypedExpr::Func { name, .. } = e
+        && is_fts(name)
+    {
+        let Some(call) = Call::of(e, slots) else {
+            return false;
+        };
+        let k = match calls.iter().position(|c| *c == call) {
+            Some(k) => k,
+            None => {
+                calls.push(call);
+                calls.len() - 1
+            }
+        };
+        *e = TypedExpr::Column(ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(base + k),
+            depth: 0,
+            data_type: calls[k].data_type(),
+        });
+        return true;
+    }
+    let mut ok = true;
+    e.for_each_child_mut(|c| ok = ok && extract(c, base, slots, calls));
+    ok
+}
+
+/// The full-text calls of a statement and how its read uses them.
+#[derive(Clone, Debug)]
+pub(crate) struct Fts {
+    /// Each call, computed as the column after the read's table columns, in order.
+    pub(crate) calls: Vec<Call>,
+    /// The calls that are conjuncts of `WHERE`: the read takes the rows all of them match.
+    pub(crate) wheres: Vec<usize>,
+    /// The top-ranked page that answers the statement, when it has that shape.
+    pub(crate) top_k: Option<TopK>,
+}
+
+/// `ORDER BY bm25(...) DESC [, keys] LIMIT n [OFFSET m]` over the rows of one `WHERE` match
+/// and no other condition.
+#[derive(Clone, Debug)]
+pub(crate) struct TopK {
+    /// The `bm25` call the order starts with.
+    pub(crate) order: usize,
+    /// Whether later sort keys break ties of the score, so every row tied with the last one
+    /// of the page is read.
+    pub(crate) ties: bool,
+    /// `OFFSET` + `LIMIT`.
+    pub(crate) ask: usize,
+}
+
+impl TopK {
+    /// The page when it holds at most [`TOP_K_MAX_ASK`] rows.
+    pub(crate) fn of(order: usize, ties: bool, ask: usize) -> Option<Self> {
+        (ask <= TOP_K_MAX_ASK).then_some(Self { order, ties, ask })
+    }
+}
+
+/// An index and query a call resolves to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Spec {
+    index: String,
+    query: String,
+}
+
+/// What `bm25()` takes: the one `WHERE` match, a `NULL` query, or nothing (an error).
+#[derive(Clone, Copy)]
+enum Default<'s> {
+    None,
+    Null,
+    Spec(&'s Spec),
+}
+
+/// A computed column's values.
+enum Computed {
+    /// Whether the row is in the set; `None` matches no row.
+    Match(Option<Candidates>),
+    /// The row's score, `0.0` when it has none.
+    Score(Option<HashMap<RowId, f32>>),
+}
+
+/// The table read by the full-text path: the rows of `t` that it selects (`fallback`, the
+/// statement's other access path, when no `WHERE` match does), each batch with the computed
+/// columns after `columns`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open<'a>(
+    fts: &'a Fts,
+    t: TableId,
+    def: &'a TableDef,
+    columns: &'a [ColumnId],
+    env: &Env<'a>,
+    storage: &'a dyn Storage,
+    fallback: impl FnOnce() -> Result<Batches<'a>>,
+) -> Result<Batches<'a>> {
+    let indexes = storage.indexes_of(t);
+    let mut wheres: Vec<Spec> = Vec::new();
+    let mut null_where = false;
+    for k in &fts.wheres {
+        match resolve(&fts.calls[*k], def, &indexes, Default::None, env)? {
+            Some(s) if !wheres.contains(&s) => wheres.push(s),
+            Some(_) => {}
+            None => null_where = true,
+        }
+    }
+    let default = match wheres.as_slice() {
+        [one] if !null_where => Default::Spec(one),
+        [] if null_where => Default::Null,
+        _ => Default::None,
+    };
+    let specs = fts
+        .calls
+        .iter()
+        .map(|c| resolve(c, def, &indexes, default, env))
+        .collect::<Result<Vec<_>>>()?;
+    if null_where {
+        return Ok(Box::new(std::iter::empty()));
+    }
+    let mut held = Reservation::new(env.rc);
+    let top = fts
+        .top_k
+        .as_ref()
+        .filter(|tk| wheres.len() == 1 && specs[tk.order].as_ref() == Some(&wheres[0]));
+    if let Some(tk) = top {
+        let spec = &wheres[0];
+        let page = if tk.ask == 0 {
+            Vec::new()
+        } else {
+            storage.fts_ranked(&spec.index, &spec.query, None, tk.ask, tk.ties)?
+        };
+        held.grow(page.len().saturating_mul(32))?;
+        let mut set = Candidates::new();
+        for (id, _) in &page {
+            set.insert(id.sequence);
+        }
+        let mut computed = Vec::with_capacity(specs.len());
+        for (call, s) in fts.calls.iter().zip(&specs) {
+            computed.push(match (call.kind, s) {
+                (_, None) => empty(call.kind),
+                (Kind::Match, Some(s)) if s == spec => Computed::Match(Some(set.clone())),
+                (Kind::Match, Some(s)) => {
+                    Computed::Match(Some(storage.fts_matched(&s.index, &s.query, Some(&set))?))
+                }
+                (Kind::Bm25, Some(s)) if s == spec => {
+                    Computed::Score(Some(page.iter().copied().collect()))
+                }
+                (Kind::Bm25, Some(s)) => Computed::Score(Some(
+                    storage
+                        .fts_ranked(&s.index, &s.query, Some(&set), page.len(), false)?
+                        .into_iter()
+                        .collect(),
+                )),
+            });
+        }
+        // The page's rows, in its rank order: the sort keeps that order among equal keys.
+        let mut order: Vec<RowId> = Vec::with_capacity(page.len());
+        for (id, _) in &page {
+            if !order.contains(id) {
+                order.push(*id);
+            }
+        }
+        let batch = if order.is_empty() {
+            None
+        } else {
+            let mut ids = order.clone();
+            ids.sort_unstable();
+            let batch = storage.rows_by_id(t, &ids, columns)?;
+            Some(in_order(batch, &order))
+        };
+        let batches: Batches<'a> = Box::new(batch.into_iter().map(Ok));
+        return Ok(decorated(batches, computed, held));
+    }
+    let mut sets: HashMap<&Spec, Candidates> = HashMap::new();
+    for (call, s) in fts.calls.iter().zip(&specs) {
+        if let (Kind::Match, Some(s)) = (call.kind, s)
+            && !sets.contains_key(s)
+        {
+            sets.insert(s, storage.fts_matched(&s.index, &s.query, None)?);
+        }
+    }
+    let mut matched: Option<Candidates> = None;
+    for s in &wheres {
+        let set = sets.get(s).cloned().unwrap_or_default();
+        matched = Some(match matched {
+            Some(m) => m.and(&set),
+            None => set,
+        });
+    }
+    let mut scores: HashMap<&Spec, HashMap<RowId, f32>> = HashMap::new();
+    for (call, s) in fts.calls.iter().zip(&specs) {
+        if let (Kind::Bm25, Some(s)) = (call.kind, s)
+            && !scores.contains_key(s)
+        {
+            env.rc.check_cancel()?;
+            let limit = matched.as_ref().map_or(usize::MAX, |m| {
+                usize::try_from(m.len()).unwrap_or(usize::MAX)
+            });
+            let ranked = if limit == 0 {
+                Vec::new()
+            } else {
+                storage.fts_ranked(&s.index, &s.query, matched.as_ref(), limit, false)?
+            };
+            held.grow(ranked.len().saturating_mul(32))?;
+            scores.insert(s, ranked.into_iter().collect());
+        }
+    }
+    let computed = fts
+        .calls
+        .iter()
+        .zip(&specs)
+        .map(|(call, s)| match (call.kind, s) {
+            (kind, None) => empty(kind),
+            (Kind::Match, Some(s)) => Computed::Match(sets.get(s).cloned()),
+            (Kind::Bm25, Some(s)) => Computed::Score(scores.get(s).cloned()),
+        })
+        .collect();
+    let batches: Batches<'a> = match matched {
+        Some(m) => {
+            let ids: Vec<RowId> = m.iter().map(RowId::new).collect();
+            Box::new(Fetch {
+                storage,
+                table: t,
+                columns,
+                ids,
+                at: 0,
+            })
+        }
+        None => fallback()?,
+    };
+    Ok(decorated(batches, computed, held))
+}
+
+/// The value of a call with a `NULL` query.
+fn empty(kind: Kind) -> Computed {
+    match kind {
+        Kind::Match => Computed::Match(None),
+        Kind::Bm25 => Computed::Score(Some(HashMap::new())),
+    }
+}
+
+/// The index and query `call` resolves to; `None` for a `NULL` query.
+fn resolve(
+    call: &Call,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    default: Default<'_>,
+    env: &Env<'_>,
+) -> Result<Option<Spec>> {
+    let index = match &call.index {
+        Index::Single if call.query.is_none() => {
+            return match default {
+                Default::Spec(s) => Ok(Some(s.clone())),
+                Default::Null => Ok(None),
+                Default::None => Err(invalid(
+                    "bm25() with no arguments requires a single fts_match / MATCH ... AGAINST \
+                     predicate in WHERE",
+                )),
+            };
+        }
+        Index::Single => single_index(def, indexes)?,
+        Index::Named(e) => {
+            let Some(name) = text(e, call.context(), env)? else {
+                let f = match call.kind {
+                    Kind::Match => "fts_match",
+                    Kind::Bm25 => "bm25",
+                };
+                return Err(invalid(format!("{f} index name must not be NULL")));
+            };
+            named_index(def, indexes, &name)?
+        }
+        Index::Cols(cols) => cols_index(def, indexes, cols)?,
+    };
+    let Some(q) = &call.query else {
+        return Ok(None);
+    };
+    Ok(text(q, call.context(), env)?.map(|query| Spec {
+        index: index.name.clone(),
+        query,
+    }))
+}
+
+/// The text a literal or parameter holds, `None` for `NULL`.
+fn text(e: &TypedExpr, context: &str, env: &Env<'_>) -> Result<Option<String>> {
+    match eval_row(e, &[], &[], env)? {
+        Value::Text(s) => Ok(Some(s.to_string())),
+        Value::Null => Ok(None),
+        _ => Err(invalid(format!(
+            "{context} expects a TEXT literal or parameter"
+        ))),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: message.into(),
+    }
+}
+
+fn single_index<'i>(def: &TableDef, indexes: &'i [IndexDef]) -> Result<&'i IndexDef> {
+    let mut fts = indexes.iter().filter(|i| i.is_fulltext());
+    match (fts.next(), fts.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => Err(invalid(format!(
+            "table {:?} has no FULLTEXT index",
+            def.name
+        ))),
+        (Some(_), Some(_)) => Err(invalid(format!(
+            "table {:?} has multiple FULLTEXT indexes; specify the index name explicitly",
+            def.name
+        ))),
+    }
+}
+
+fn named_index<'i>(def: &TableDef, indexes: &'i [IndexDef], name: &str) -> Result<&'i IndexDef> {
+    let idx = indexes.iter().find(|i| i.name == name).ok_or_else(|| {
+        invalid(format!(
+            "unknown FULLTEXT index {name:?} on table {:?}",
+            def.name
+        ))
+    })?;
+    if !idx.is_fulltext() {
+        return Err(invalid(format!(
+            "index {:?} on table {:?} is not a FULLTEXT index",
+            idx.name, def.name
+        )));
+    }
+    Ok(idx)
+}
+
+/// The full-text index over exactly `cols` (in order, else as a set).
+fn cols_index<'i>(
+    def: &TableDef,
+    indexes: &'i [IndexDef],
+    cols: &[ColumnId],
+) -> Result<&'i IndexDef> {
+    let set = |c: &[ColumnId]| {
+        let mut c = c.to_vec();
+        c.sort_unstable();
+        c.dedup();
+        c
+    };
+    let want = set(cols);
+    indexes
+        .iter()
+        .find(|i| i.is_fulltext() && i.columns() == cols)
+        .or_else(|| {
+            indexes
+                .iter()
+                .find(|i| i.is_fulltext() && set(&i.columns()) == want)
+        })
+        .ok_or_else(|| {
+            invalid(format!(
+                "no FULLTEXT index on table {:?} matches the specified columns",
+                def.name
+            ))
+        })
+}
+
+/// The rows of `batch` (in `RowId` order) in `order`, those it lacks left out.
+fn in_order(batch: Batch, order: &[RowId]) -> Batch {
+    let at: HashMap<RowId, usize> = batch
+        .row_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    let rows: Vec<usize> = order.iter().filter_map(|id| at.get(id).copied()).collect();
+    Batch {
+        row_ids: rows.iter().map(|r| batch.row_ids[*r]).collect(),
+        columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
+    }
+}
+
+/// The rows of `ids` (ascending), fetched a batch at a time.
+struct Fetch<'a> {
+    storage: &'a dyn Storage,
+    table: TableId,
+    columns: &'a [ColumnId],
+    ids: Vec<RowId>,
+    at: usize,
+}
+
+impl Iterator for Fetch<'_> {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= self.ids.len() {
+            return None;
+        }
+        let end = self.ids.len().min(self.at + FETCH_ROWS);
+        let ids = &self.ids[self.at..end];
+        self.at = end;
+        Some(self.storage.rows_by_id(self.table, ids, self.columns))
+    }
+}
+
+/// `batches` with the computed columns appended to each.
+fn decorated<'a>(
+    batches: Batches<'a>,
+    computed: Vec<Computed>,
+    held: Reservation<'a>,
+) -> Batches<'a> {
+    Box::new(batches.map(move |b| {
+        let _held = &held;
+        let mut b = b?;
+        let n = b.row_ids.len();
+        for c in &computed {
+            let col = match c {
+                Computed::Match(set) => {
+                    let mut col = Column::with_capacity(DataType::Bool, n);
+                    for id in &b.row_ids {
+                        let hit = set.as_ref().is_some_and(|s| s.contains(id.sequence));
+                        col.push(&Value::Bool(hit));
+                    }
+                    col
+                }
+                Computed::Score(scores) => {
+                    let mut col = Column::with_capacity(DataType::Float64, n);
+                    for id in &b.row_ids {
+                        let s = scores.as_ref().and_then(|m| m.get(id)).copied();
+                        col.push(&Value::float(f64::from(s.unwrap_or(0.0))));
+                    }
+                    col
+                }
+            };
+            b.columns.push(col);
+        }
+        Ok(b)
+    }))
+}

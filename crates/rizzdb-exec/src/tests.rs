@@ -259,6 +259,37 @@ impl Storage for Spy<'_> {
             .push(format!("index {} {keep:?}", ranges.len()));
         Storage::index_ranges(self.txn, i, ranges, keep, columns)
     }
+    fn rows_by_id(
+        &self,
+        t: TableId,
+        ids: &[rizzdb_core::RowId],
+        columns: &[ColumnId],
+    ) -> Result<rizzdb_core::Batch> {
+        self.reads.borrow_mut().push(format!("rows {}", ids.len()));
+        Storage::rows_by_id(self.txn, t, ids, columns)
+    }
+    fn fts_matched(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::Candidates>,
+    ) -> Result<rizzdb_txn::Candidates> {
+        self.reads.borrow_mut().push(format!("matched {query:?}"));
+        Storage::fts_matched(self.txn, index, query, within)
+    }
+    fn fts_ranked(
+        &self,
+        index: &str,
+        query: &str,
+        within: Option<&rizzdb_txn::Candidates>,
+        limit: usize,
+        ties: bool,
+    ) -> Result<Vec<(rizzdb_core::RowId, f32)>> {
+        self.reads
+            .borrow_mut()
+            .push(format!("ranked {query:?} {limit} ties={ties}"));
+        Storage::fts_ranked(self.txn, index, query, within, limit, ties)
+    }
 }
 
 /// `engine()` with 5000 more rows (`k` from 10, `n` `NULL`), so an index read pays, and an
@@ -462,4 +493,54 @@ fn point_gets_answer_a_filter_that_only_pins_the_key() {
     assert_eq!(ints(&rows), [5]);
     let (rows, _) = spy(&e, "SELECT k FROM t WHERE k = 4 LIMIT 0", &[]);
     assert!(rows.is_empty());
+}
+
+#[test]
+fn full_text_matches_read_their_rows_and_top_ranked_pages_their_page() {
+    let e = engine();
+    let t = e.begin_read_only().table("t").unwrap();
+    e.create_fulltext_index("t_fts", t, vec![ColumnId::new(1)])
+        .unwrap();
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE fts_match('v1') ORDER BY k", &[]);
+    assert_eq!(ints(&rows), [1, 4, 7]);
+    assert_eq!(reads, ["matched \"v1\"", "rows 3"]);
+    // Equal texts score equal: every row tied with the page's last is read, `k` breaks ties.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k, bm25() > 0 FROM t WHERE fts_match($1) ORDER BY bm25() DESC, k LIMIT 2",
+        &[Value::text("v2")],
+    );
+    assert_eq!(ints(&rows), [2, 5]);
+    assert!(rows.iter().all(|r| r[1] == Value::Bool(true)));
+    assert_eq!(reads, ["ranked \"v2\" 2 ties=true", "rows 3"]);
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE fts_match($1)", &[Value::Null]);
+    assert!(rows.is_empty());
+    assert!(reads.is_empty(), "{reads:?}");
+    // Without a match in `WHERE`, the other access path reads and each row is scored.
+    let (rows, _) = spy(
+        &e,
+        "SELECT k, bm25('v0') > 0, fts_match('v0') FROM t WHERE k < 4 ORDER BY k",
+        &[],
+    );
+    let flags: Vec<(Value, Value)> = rows
+        .into_iter()
+        .map(|r| (r[1].clone(), r[2].clone()))
+        .collect();
+    let b = Value::Bool;
+    assert_eq!(
+        flags,
+        [
+            (b(true), b(true)),
+            (b(false), b(false)),
+            (b(false), b(false)),
+            (b(true), b(true))
+        ]
+    );
+    let err = run(&e, "SELECT k FROM t WHERE fts_match('nope', 'v0')", &[]).unwrap_err();
+    assert!(err.to_string().contains("unknown FULLTEXT index"), "{err}");
+    let err = run(&e, "SELECT bm25() FROM t", &[]).unwrap_err();
+    assert!(
+        err.to_string().contains("bm25() with no arguments"),
+        "{err}"
+    );
 }
