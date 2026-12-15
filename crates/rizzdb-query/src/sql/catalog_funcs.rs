@@ -126,12 +126,12 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
 }
 
 /// The thread-local budget of the old engine seen as [`rizzdb_core::ctx::Resources`], so it
-/// calls the shared scalar functions.
-pub(crate) struct BudgetResources(std::cell::RefCell<crate::budget::BudgetGuard>);
+/// calls the shared evaluator and functions. The guard is taken at the first reservation.
+pub(crate) struct BudgetResources(std::cell::RefCell<Option<crate::budget::BudgetGuard>>);
 
 impl BudgetResources {
     pub(crate) fn current() -> Self {
-        Self(std::cell::RefCell::new(crate::budget::BudgetGuard::new()))
+        Self(std::cell::RefCell::new(None))
     }
 }
 
@@ -140,13 +140,18 @@ impl rizzdb_core::ctx::Resources for BudgetResources {
         crate::budget::check_cancel()
     }
     fn reserve(&self, bytes: usize) -> Result<()> {
-        self.0.borrow_mut().reserve(bytes)
+        self.0
+            .borrow_mut()
+            .get_or_insert_with(crate::budget::BudgetGuard::new)
+            .reserve(bytes)
     }
     fn release(&self, bytes: usize) {
-        self.0.borrow_mut().release(bytes);
+        if let Some(g) = self.0.borrow_mut().as_mut() {
+            g.release(bytes);
+        }
     }
     fn metered(&self) -> bool {
-        self.0.borrow().metered()
+        crate::budget::metered()
     }
     fn statement_micros(&self) -> i64 {
         super::expr_eval::current_stmt_utc_micros()

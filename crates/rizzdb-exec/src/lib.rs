@@ -6,6 +6,7 @@
 //! feature every covered statement runs through both engines and their results are compared
 //! (the old-versus-new differential).
 
+pub mod expr;
 pub mod funcs;
 mod regex;
 
