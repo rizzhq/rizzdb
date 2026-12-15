@@ -38,6 +38,12 @@ path = "junit.xml"
 filter = "binary_id(rizzdb-demo-shop::suite)"
 threads-required = 2
 
+# The resource oracle (ADR-0085) checks statement deadlines on the wall clock: it runs alone, so
+# that other tests do not slow its statements past their bound.
+[[profile.default.overrides]]
+filter = "binary_id(rizzdb-bench::resource)"
+threads-required = "num-test-threads"
+
 # Release-mode differential & oracle suite: runs under `--release` (with `debug_assertions`
 # compiled out) so only the end-to-end model, reference, and scan oracles validate results.
 # `scripts/check-closeout.py --differentials` scopes compilation to the exact packages and targets
