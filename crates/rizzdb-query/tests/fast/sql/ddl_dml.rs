@@ -4412,9 +4412,9 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
                 &engine,
                 "INSERT INTO rt VALUES (1), (2) RETURNING CASE WHEN id = 1 THEN 1 ELSE 'abc' END"
             ),
-            Err(Error::InvalidQuery { .. })
+            Err(Error::InvalidQuery { .. } | Error::InvalidValue { .. })
         ),
-        "incompatible RETURNING column types must return InvalidQuery instead of panicking"
+        "a string literal that is not an integer must fail like a cast instead of panicking"
     );
     let widened = execute_sql(
         &engine,
@@ -4788,14 +4788,17 @@ fn dropping_a_table_written_after_the_snapshot_conflicts() {
         (" WITH (storage = column)", "TRUNCATE tl"),
         ("", "DROP TABLE tl"),
     ] {
-        let engine =
-            Engine::create(Arc::new(SimVfs::new(9301)), EngineConfig::default()).unwrap();
+        let engine = Engine::create(Arc::new(SimVfs::new(9301)), EngineConfig::default()).unwrap();
         execute_sql(
             &engine,
             &format!("CREATE TABLE tl (id INT PRIMARY KEY, v TEXT){storage}"),
         )
         .unwrap();
-        execute_sql(&engine, "CREATE TABLE tl_archive (id INT PRIMARY KEY, v TEXT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE tl_archive (id INT PRIMARY KEY, v TEXT)",
+        )
+        .unwrap();
         execute_sql(&engine, "INSERT INTO tl VALUES (1, 'old')").unwrap();
 
         let mut t = engine.begin();

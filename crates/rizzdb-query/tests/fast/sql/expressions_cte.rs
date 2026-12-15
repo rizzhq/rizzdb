@@ -1716,14 +1716,14 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
         ]
     );
 
-    // 4. Incompatible branch types (Decimal vs Text) return InvalidQuery cleanly.
+    // 4. A string literal beside a Decimal branch takes its type and fails like a cast.
     let bad = execute_sql(
         &engine,
         "SELECT CASE WHEN id = 1 THEN d1 ELSE 'oops' END FROM decs",
     );
     assert!(
-        matches!(bad, Err(rizzdb_core::Error::InvalidQuery { .. })),
-        "expected InvalidQuery for mixed Decimal/Text CASE, got {bad:?}"
+        matches!(bad, Err(rizzdb_core::Error::InvalidValue { .. })),
+        "expected a cast error for 'oops' as Decimal, got {bad:?}"
     );
 
     // 5. 18-digit decimal rescaling now succeeds via 128-bit DECIMAL(38, 2), while > 38-digit
@@ -1810,7 +1810,7 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
             &engine,
             "SELECT MIN(CASE WHEN id = 1 THEN 1 ELSE 'a' END) FROM mixed_t"
         ),
-        Err(rizzdb_core::Error::InvalidQuery { .. })
+        Err(rizzdb_core::Error::InvalidQuery { .. } | rizzdb_core::Error::InvalidValue { .. })
     ));
 
     // 3. Large IN (SELECT ...) compiles to hashed set (no stack overflow at 20,000 rows),
@@ -6130,10 +6130,12 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
         let rizzdb_query::SqlResult::Query(rs) = param_res else {
             panic!("expected query result");
         };
+        // A text parameter value is an untyped literal (PostgreSQL's unspecified parameter
+        // type), so it takes the float8 branch's type.
         assert_eq!(
             rs.to_rows(),
-            vec![vec![Value::text("42")]],
-            "{storage:?}: CASE with $1 text parameter must not coerce Text to Float64"
+            vec![vec![Value::float(42.0)]],
+            "{storage:?}: CASE with an untyped $1 takes the float8 branch's type"
         );
         // Valid numeric + NULL CASE still unifies to Float64.
         assert_eq!(
@@ -6773,4 +6775,47 @@ fn flattening_nested_derived_tables_stays_within_the_tree_limits() {
     }
     let rows = query_rows(&engine, &format!("SELECT x FROM {doubling} z"));
     assert_eq!(rows, vec![vec![Value::Int64(1 << 30)]]);
+}
+
+/// A string literal among typed `COALESCE` / `CASE` branches takes their type (PostgreSQL's
+/// `unknown` resolution), so the described type and every value agree; a literal that does not
+/// parse as that type fails like a cast, and `regclass` of a missing name fails.
+#[test]
+fn string_literal_branches_take_the_type_of_their_siblings() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7710)), EngineConfig::default()).unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, a INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO t VALUES (1, NULL), (2, 5)").unwrap();
+    for (sql, want) in [
+        ("SELECT coalesce('2', 1)", Value::Int64(2)),
+        (
+            "SELECT coalesce(NULL, '2.5', 1.5)",
+            Value::decimal(25, 1).unwrap(),
+        ),
+        ("SELECT coalesce('x', 'y')", Value::text("x")),
+        (
+            "SELECT CASE WHEN 1 = 1 THEN '7' ELSE 1 END",
+            Value::Int64(7),
+        ),
+        (
+            "SELECT coalesce(a, '9') FROM t WHERE id = 1",
+            Value::Int64(9),
+        ),
+    ] {
+        assert_eq!(query_rows(&engine, sql), vec![vec![want.clone()]], "{sql}");
+        let prep = rizzdb_query::prepare_sql(sql).unwrap();
+        let cols = prep
+            .describe(&engine.begin_read_only())
+            .unwrap()
+            .columns
+            .unwrap();
+        assert!(cols[0].1.admits(&want), "{sql}: described {:?}", cols[0].1);
+    }
+    for sql in [
+        "SELECT coalesce('abc', 1)",
+        "SELECT coalesce('abc', a) FROM t",
+        "SELECT CASE WHEN id > 0 THEN 'abc' ELSE a END FROM t",
+        "SELECT 'no_such_table'::regclass",
+    ] {
+        assert!(execute_sql(&engine, sql).is_err(), "{sql}");
+    }
 }

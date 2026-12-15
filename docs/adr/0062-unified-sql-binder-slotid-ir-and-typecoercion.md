@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np, ISS-eacx, ISS-xyhn]
+issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -92,3 +92,16 @@ sitting below storage and transaction crates per `ADR-0041`):
   expression which columns it reads.
 - **`SqlBinder::bind_expr_lent`** binds against a scope lent for the call, so a statement's
   row scope is built once and never copied per expression.
+
+### 2026-12-15, ISS-a7xc
+
+A string literal among the result branches of `CASE`, `COALESCE`, `GREATEST` and `LEAST` has no
+type of its own (PostgreSQL's `unknown`): `TypeCoercer` takes the common type of the typed
+branches and casts the literal to it, so `coalesce('2', 1)` is `2::int8` and `coalesce('abc', 1)`
+fails as the cast does (SQLSTATE 22P02); with only literal branches the type is text. Before,
+the literal kept text while the expression was described as the typed branches' type, so binary
+clients misread the value and the vectorized path reached an unreachable arm. A text parameter
+value is substituted as a literal, so it resolves the same way (PostgreSQL's unspecified parameter
+type). `'name'::regclass` for a name that is no relation fails with SQLSTATE 42P01 instead of
+returning the text under an `int8` description.
+
