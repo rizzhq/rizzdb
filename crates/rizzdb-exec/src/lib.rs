@@ -6,6 +6,9 @@
 //! feature every covered statement runs through both engines and their results are compared
 //! (the old-versus-new differential).
 
+pub mod funcs;
+mod regex;
+
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::semantics::CastRegistry;
 use rizzdb_core::{DataType, Error, Result, Value};

@@ -4,6 +4,7 @@ pub mod ast;
 pub mod bands;
 pub mod batch;
 pub mod chunk;
+pub mod ctx;
 pub mod error;
 pub mod ids;
 pub mod json;

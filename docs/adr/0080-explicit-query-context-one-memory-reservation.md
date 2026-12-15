@@ -3,7 +3,7 @@ id: ADR-0080
 title: "Explicit query context, one memory-reservation interface and byte-capped batches"
 status: accepted
 created: 2026-12-15
-issues: [ISS-cm08]
+issues: [ISS-cm08, ISS-d0dh]
 ---
 
 # ADR-0080 — Explicit query context, one memory-reservation interface and byte-capped batches
@@ -80,3 +80,14 @@ that overflows the stack, whatever the frontend admitted.
 - MS-0041 implements spill behind `try_grow` without touching operators' callers.
 - A byte-capped batch makes per-batch overhead visible for wide rows; the 256 KiB cap is a
   constant to revisit with the MS-0037 baseline.
+
+## Amendments
+
+### 2026-12-15, ISS-d0dh
+
+The trait below the engine is `rizzdb_core::ctx::Resources` (`check_cancel`, `reserve`,
+`release`, `metered`, `statement_micros`), with `Reservation` (`new`, `capped`, `grow`,
+`shrink`; returns its bytes on drop) and `Unmetered` for constant folding and tests. The scalar
+functions and the regex engine (`rizzdb_exec::funcs`) take `&dyn Resources`; the old engine
+passes an adapter over its thread-local budget until the switch deletes it. The statement time
+is part of the trait, so `now()` reads no thread-local in the new engine.

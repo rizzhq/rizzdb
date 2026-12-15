@@ -5,7 +5,7 @@
 //!   nesting (`MAX_REGEX_NESTING`) and instruction (`MAX_REGEX_STATES`) caps.
 //! - **No catastrophic backtracking:** sparse-set Thompson NFA simulation visits each NFA state at
 //!   most once per input character ($O(n \cdot m)$ worst-case time, zero allocations per step).
-//! - **Cooperative cancellation:** checks `crate::budget::check_cancel()` during compilation and
+//! - **Cooperative cancellation:** checks `rc.check_cancel()` during compilation and
 //!   every 256 input characters so huge inputs promptly honour `statement_timeout` and
 //!   `CancelRequest`.
 //! - **Fast ordinary queries:** thread-local compiled-pattern cache (64 entries), ASCII fast path,
@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use rizzdb_core::ctx::Resources;
 use rizzdb_core::{Error, Result};
 
 const MAX_REGEX_PATTERN_BYTES: usize = 64 * 1024;
@@ -31,10 +32,15 @@ fn regex_err(message: impl Into<String>) -> Error {
 }
 
 /// Evaluates PostgreSQL `~` / `~*` regex matching using the cached Thompson NFA engine.
-pub(crate) fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> Result<bool> {
-    crate::budget::check_cancel()?;
-    let compiled = get_or_compile(pattern, case_insensitive)?;
-    compiled.is_match(text)
+pub(crate) fn pg_regex_match(
+    rc: &dyn Resources,
+    text: &str,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<bool> {
+    rc.check_cancel()?;
+    let compiled = get_or_compile(rc, pattern, case_insensitive)?;
+    compiled.is_match(rc, text)
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +107,7 @@ struct CompiledRegex {
 }
 
 impl CompiledRegex {
-    fn is_match(&self, text: &str) -> Result<bool> {
+    fn is_match(&self, rc: &dyn Resources, text: &str) -> Result<bool> {
         // Fast path: if a case-sensitive pattern requires a non-empty literal prefix, check it
         // immediately before running the NFA.
         if let Some(ref prefix) = self.literal_prefix {
@@ -116,11 +122,11 @@ impl CompiledRegex {
 
         SIM_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.run_nfa(text, &mut scratch)
+            self.run_nfa(rc, text, &mut scratch)
         })
     }
 
-    fn run_nfa(&self, text: &str, scratch: &mut SimScratch) -> Result<bool> {
+    fn run_nfa(&self, rc: &dyn Resources, text: &str, scratch: &mut SimScratch) -> Result<bool> {
         let n_states = self.insts.len();
         scratch.reset(n_states);
 
@@ -129,13 +135,14 @@ impl CompiledRegex {
         // text is already materialized in memory; check cancel first).
         if self.case_insensitive && !text.is_ascii() {
             let lowered = text.to_lowercase();
-            return self.run_nfa_chars(&lowered, true, scratch);
+            return self.run_nfa_chars(rc, &lowered, true, scratch);
         }
-        self.run_nfa_chars(text, false, scratch)
+        self.run_nfa_chars(rc, text, false, scratch)
     }
 
     fn run_nfa_chars(
         &self,
+        rc: &dyn Resources,
         text: &str,
         already_lowered: bool,
         scratch: &mut SimScratch,
@@ -154,7 +161,7 @@ impl CompiledRegex {
         let mut char_idx = 0usize;
         while let Some(raw_ch) = chars.next() {
             if char_idx & 0xff == 0 {
-                crate::budget::check_cancel()?;
+                rc.check_cancel()?;
             }
             char_idx += 1;
             let at_end = chars.peek().is_none();
@@ -330,11 +337,15 @@ thread_local! {
     static COMPILE_CACHE: RefCell<CompileCache> = RefCell::new(CompileCache::new());
 }
 
-fn get_or_compile(pattern: &str, case_insensitive: bool) -> Result<Arc<CompiledRegex>> {
+fn get_or_compile(
+    rc: &dyn Resources,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<Arc<CompiledRegex>> {
     if let Some(hit) = COMPILE_CACHE.with(|c| c.borrow_mut().get(pattern, case_insensitive)) {
         return Ok(hit);
     }
-    let compiled = Arc::new(compile_regex(pattern, case_insensitive)?);
+    let compiled = Arc::new(compile_regex(rc, pattern, case_insensitive)?);
     if pattern.len() <= 1024 {
         COMPILE_CACHE.with(|c| {
             c.borrow_mut()
@@ -440,11 +451,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse(&mut self) -> Result<u32> {
+    fn parse(&mut self, rc: &dyn Resources) -> Result<u32> {
         let mut stack = vec![GroupFrame::new()];
         while self.pos < self.pat.len() {
             if self.pos & 0xff == 0 {
-                crate::budget::check_cancel()?;
+                rc.check_cancel()?;
             }
             let c = self.pat[self.pos];
             match c {
@@ -840,7 +851,11 @@ enum CompileTask {
     PatchAltSplit,
 }
 
-fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex> {
+fn compile_regex(
+    rc: &dyn Resources,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<CompiledRegex> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(regex_err(format!(
             "regular expression exceeds maximum length ({MAX_REGEX_PATTERN_BYTES} bytes)"
@@ -854,7 +869,7 @@ fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex>
         nodes: Vec::new(),
         classes: Vec::new(),
     };
-    let root = parser.parse()?;
+    let root = parser.parse(rc)?;
 
     // Extract start-anchoring and optional literal prefix before compiling.
     let (anchored_start, literal_prefix) = extract_prefix(&parser.nodes, root, case_insensitive);
@@ -886,7 +901,7 @@ fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<CompiledRegex>
             )));
         }
         if (compile_steps & 255) == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         match task {
             CompileTask::Emit(node_id) => match &parser.nodes[node_id as usize] {
@@ -1069,19 +1084,21 @@ fn extract_prefix(nodes: &[AstNode], root: u32, case_insensitive: bool) -> (bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use rizzdb_core::ctx::Unmetered;
+
+    const RC: &Unmetered = &Unmetered { micros: 0 };
     use std::time::{Duration, Instant};
 
     #[test]
     fn deeply_nested_pattern_returns_2201b_without_stack_overflow() {
         let pat = "(".repeat(200_000);
-        let err = pg_regex_match("a", &pat, false).unwrap_err();
+        let err = pg_regex_match(RC, "a", &pat, false).unwrap_err();
         assert!(
             matches!(err, Error::InvalidRegularExpression { .. }),
             "expected InvalidRegularExpression, got {err:?}"
         );
         let balanced = format!("{}{}", "(".repeat(200), ")".repeat(200));
-        let err = pg_regex_match("a", &balanced, false).unwrap_err();
+        let err = pg_regex_match(RC, "a", &balanced, false).unwrap_err();
         assert!(matches!(err, Error::InvalidRegularExpression { .. }));
     }
 
@@ -1090,12 +1107,12 @@ mod tests {
     fn catastrophic_backtracking_patterns_finish_in_linear_time() {
         let text = "a".repeat(30_000);
         let start = Instant::now();
-        assert!(!pg_regex_match(&text, "(a*)*b", false).unwrap());
-        assert!(!pg_regex_match(&text, "(a+)+b", false).unwrap());
-        assert!(!pg_regex_match(&text, "((a*)*)*b", false).unwrap());
-        assert!(!pg_regex_match("a".repeat(500).as_str(), "(a|aa)+b", false).unwrap());
-        assert!(pg_regex_match(&text, "(a*)*a", false).unwrap());
-        assert!(pg_regex_match("aa", "(a|b)+", false).unwrap());
+        assert!(!pg_regex_match(RC, &text, "(a*)*b", false).unwrap());
+        assert!(!pg_regex_match(RC, &text, "(a+)+b", false).unwrap());
+        assert!(!pg_regex_match(RC, &text, "((a*)*)*b", false).unwrap());
+        assert!(!pg_regex_match(RC, "a".repeat(500).as_str(), "(a|aa)+b", false).unwrap());
+        assert!(pg_regex_match(RC, &text, "(a*)*a", false).unwrap());
+        assert!(pg_regex_match(RC, "aa", "(a|b)+", false).unwrap());
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(2),
@@ -1104,36 +1121,41 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // tests statement deadline cancellation
-    fn regex_respects_cooperative_cancellation_and_deadline() {
-        let flag = Arc::new(AtomicBool::new(true));
-        let res = crate::budget::with_query_control(None, Some(flag), || {
-            pg_regex_match(&"a".repeat(10_000), "a*b", false)
-        });
-        assert!(matches!(res, Err(Error::QueryCancelled { .. })));
-
-        let expired = Instant::now().checked_sub(Duration::from_secs(1));
-        let res = crate::budget::with_query_control(expired, None, || {
-            pg_regex_match(&"a".repeat(10_000), "a*b", false)
-        });
+    fn regex_respects_cooperative_cancellation() {
+        struct Cancelled;
+        impl Resources for Cancelled {
+            fn check_cancel(&self) -> Result<()> {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".into(),
+                })
+            }
+            fn reserve(&self, _bytes: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _bytes: usize) {}
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+        let res = pg_regex_match(&Cancelled, &"a".repeat(10_000), "a*b", false);
         assert!(matches!(res, Err(Error::QueryCancelled { .. })));
     }
 
     #[test]
     fn posix_constructs_bounds_and_validation() {
         // Basic, anchors, alternation, classes, case-insensitive, bounded quantifiers.
-        assert!(pg_regex_match("hello world", "^hello", false).unwrap());
-        assert!(!pg_regex_match("say hello", "^hello", false).unwrap());
-        assert!(pg_regex_match("say hello", "hello$", false).unwrap());
-        assert!(pg_regex_match("HELLO", "^hello$", true).unwrap());
-        assert!(pg_regex_match("a", "[]a]", false).unwrap());
-        assert!(pg_regex_match("b", "[^]a]", false).unwrap());
-        assert!(pg_regex_match("xyz", "a|", false).unwrap());
-        assert!(pg_regex_match("abc123", r"^[a-z]{3}\d{2,4}$", false).unwrap());
-        assert!(!pg_regex_match("abc1", r"^[a-z]{3}\d{2,4}$", false).unwrap());
-        assert!(pg_regex_match("aéb", "^AÉB$", true).unwrap());
-        assert!(pg_regex_match("foo", "(?:foo|bar)", false).unwrap());
-        assert!(pg_regex_match("aaab", "a+?b", false).unwrap());
+        assert!(pg_regex_match(RC, "hello world", "^hello", false).unwrap());
+        assert!(!pg_regex_match(RC, "say hello", "^hello", false).unwrap());
+        assert!(pg_regex_match(RC, "say hello", "hello$", false).unwrap());
+        assert!(pg_regex_match(RC, "HELLO", "^hello$", true).unwrap());
+        assert!(pg_regex_match(RC, "a", "[]a]", false).unwrap());
+        assert!(pg_regex_match(RC, "b", "[^]a]", false).unwrap());
+        assert!(pg_regex_match(RC, "xyz", "a|", false).unwrap());
+        assert!(pg_regex_match(RC, "abc123", r"^[a-z]{3}\d{2,4}$", false).unwrap());
+        assert!(!pg_regex_match(RC, "abc1", r"^[a-z]{3}\d{2,4}$", false).unwrap());
+        assert!(pg_regex_match(RC, "aéb", "^AÉB$", true).unwrap());
+        assert!(pg_regex_match(RC, "foo", "(?:foo|bar)", false).unwrap());
+        assert!(pg_regex_match(RC, "aaab", "a+?b", false).unwrap());
 
         // Malformed patterns and oversized state explosions return 2201B.
         for bad in [
@@ -1150,7 +1172,7 @@ mod tests {
             "a{100000}",
             r"(a)\1",
         ] {
-            let err = pg_regex_match("abc", bad, false).unwrap_err();
+            let err = pg_regex_match(RC, "abc", bad, false).unwrap_err();
             assert!(
                 matches!(err, Error::InvalidRegularExpression { .. }),
                 "expected InvalidRegularExpression for {bad:?}, got {err:?}"
