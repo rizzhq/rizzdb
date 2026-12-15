@@ -5,9 +5,10 @@
 //! multiset, or errors of the same kind. A difference panics, naming the statement.
 //!
 //!
-//! A write (`UPDATE`, `DELETE`) the new engine covers runs there first, inside a savepoint that is then
-//! rolled back; the old engine then runs it for real. Their results (the affected count or the
-//! `RETURNING` rows, or the error's kind) and the written table's rows afterwards must agree.
+//! A write (`INSERT`, `UPDATE`, `DELETE`) the new engine covers runs there first, inside a
+//! savepoint that is then rolled back; the old engine then runs it for real. Their results (the
+//! affected count or the `RETURNING` rows, or the error's kind) and the rows the new engine
+//! wrote, read back by primary key after each run, must agree.
 //!
 //! `RIZZDB_ENGINE_DIFF=off` turns the differential off; `RIZZDB_ENGINE_DIFF=strict` also fails
 //! a statement the new engine does not cover (the switch's gate).
@@ -145,18 +146,18 @@ pub(super) fn write(
     let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
         .with_cancel_check(crate::budget::check_cancel);
     let sp = txn.savepoint();
-    let new = rizzdb_core::profile::unrecorded(|| {
-        let res = p.execute(params, &ctx, txn);
-        let rows = res.as_ref().ok().and_then(|_| table_rows(txn, table));
-        (res, rows)
+    let (new, keys, new_rows) = rizzdb_core::profile::unrecorded(|| {
+        let res = p.execute_capturing(params, &ctx, txn);
+        let keys = res.as_ref().ok().and_then(|r| r.written_keys.clone());
+        let rows = keys.as_ref().and_then(|k| rows_at(txn, table, k));
+        (res, keys, rows)
     });
     txn.rollback_to(sp);
     let res = old(txn);
-    let old_rows = res
-        .as_ref()
-        .ok()
-        .and_then(|_| rizzdb_core::profile::unrecorded(|| table_rows(txn, table)));
-    let (new, new_rows) = new;
+    let old_rows = match (&res, &keys) {
+        (Ok(_), Some(k)) => rizzdb_core::profile::unrecorded(|| rows_at(txn, table, k)),
+        _ => None,
+    };
     let rows = old_rows.zip(new_rows);
     compare_write(
         stmt,
@@ -174,7 +175,12 @@ fn prepare_write(
     stmt: &Statement,
     params: &[Value],
 ) -> Option<Result<rizzdb_exec::PreparedWrite, Error>> {
-    if mode() == Mode::Off || !matches!(stmt, Statement::Delete { .. } | Statement::Update { .. }) {
+    if mode() == Mode::Off
+        || !matches!(
+            stmt,
+            Statement::Delete { .. } | Statement::Update { .. } | Statement::Insert { .. }
+        )
+    {
         return None;
     }
     let cat = pg_catalog::CatalogReader::new(txn);
@@ -194,24 +200,23 @@ fn prepare_write(
     }
 }
 
-/// The rows of `table` as sorted debug strings, or `None` past [`MAX_COMPARED_BYTES`].
-fn table_rows(txn: &rizzdb_txn::Txn<'_>, table: rizzdb_core::TableId) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut bytes = 0;
-    for (_, row) in txn.scan(table).ok()? {
-        let s = format!("{:?}", row.values());
-        bytes += s.len();
-        if bytes > MAX_COMPARED_BYTES {
-            return None;
-        }
-        out.push(s);
-    }
-    out.sort_unstable();
-    Some(out)
+/// The rows of `table` with the primary keys `keys`, as debug strings (`None` for an absent
+/// key).
+fn rows_at(
+    txn: &rizzdb_txn::Txn<'_>,
+    table: rizzdb_core::TableId,
+    keys: &[Vec<Value>],
+) -> Option<Vec<String>> {
+    keys.iter()
+        .map(|k| {
+            let row = txn.get_by_pk(table, k).ok()?;
+            Some(format!("{:?}", row.map(|(_, r)| r.values().to_vec())))
+        })
+        .collect()
 }
 
 /// Panics unless the old engine's write result `old` agrees with the new engine's `new`, and
-/// the written table's rows after each (`rows`: old, new) agree.
+/// the rows the new engine wrote, read back after each run (`rows`: old, new), agree.
 fn compare_write(
     stmt: &Statement,
     old: Result<&SqlResult, &Error>,
@@ -245,11 +250,7 @@ fn compare_write(
     .or_else(|| {
         let (a, b) = rows?;
         (a != b).then(|| {
-            format!(
-                "the table differs after the write: old {} rows, new {} rows",
-                a.len(),
-                b.len()
-            )
+            format!("the rows the new engine wrote differ after the write: old {a:?}, new {b:?}")
         })
     });
     COMPARED.fetch_add(1, Ordering::Relaxed);

@@ -30,8 +30,8 @@ use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use bound::{
-    BoundAssign, BoundDelete, BoundQuery, BoundStatement, BoundUpdate, Parsed, StatementKind, bind,
-    check_final_types, parse, parse_with_token_limit,
+    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundQuery, BoundStatement,
+    BoundUpdate, Parsed, StatementKind, bind, check_final_types, parse, parse_with_token_limit,
 };
 pub use coercion::{TypeCoercer, bind_and_coerce_select};
 pub use decorrelate::{

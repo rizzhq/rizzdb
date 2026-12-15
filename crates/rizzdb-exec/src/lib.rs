@@ -106,6 +106,16 @@ pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Optio
                 plan,
             })
         }
+        BoundStatement::Insert(i) => {
+            let mut i = (**i).clone();
+            if let rizzdb_sql::BoundInsertSource::Select(sel) = &mut i.source {
+                decorrelate::decorrelate(sel);
+            }
+            dml::plan_insert(&i).map(|plan| PreparedWrite {
+                params: i.params.clone(),
+                plan,
+            })
+        }
         _ => None,
     })
 }
@@ -145,13 +155,39 @@ impl PreparedWrite {
         ctx: &QueryCtx,
         writer: &mut dyn Writer,
     ) -> Result<WriteResult> {
+        self.run(params, ctx, writer, false)
+    }
+
+    /// [`Self::execute`], recording the written rows' keys in
+    /// [`WriteResult::written_keys`] (the old-versus-new differential).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute`].
+    #[doc(hidden)]
+    pub fn execute_capturing(
+        &self,
+        params: &[Value],
+        ctx: &QueryCtx,
+        writer: &mut dyn Writer,
+    ) -> Result<WriteResult> {
+        self.run(params, ctx, writer, true)
+    }
+
+    fn run(
+        &self,
+        params: &[Value],
+        ctx: &QueryCtx,
+        writer: &mut dyn Writer,
+        capture: bool,
+    ) -> Result<WriteResult> {
         let params = bind_param_values(&self.params, params)?;
         let env = Env {
             params: &params,
             rc: ctx,
             catalog_funcs: None,
         };
-        self.plan.run(env, writer)
+        self.plan.run(env, writer, capture)
     }
 }
 

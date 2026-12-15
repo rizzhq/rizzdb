@@ -952,3 +952,35 @@ fn update_by_filter_with_expressions_defaults_and_returning() {
     );
     assert!(prepare_write(&bound.unwrap(), &txn).unwrap().is_none());
 }
+
+#[test]
+fn insert_values_and_select_with_defaults_and_returning() {
+    let e = engine();
+    let (n, ret) = write(
+        &e,
+        "INSERT INTO t (k, v) VALUES (10, 'a'), ($1, $2) RETURNING k, n",
+        &[Value::Int64(11), Value::text("b")],
+    )
+    .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(
+        ret.unwrap(),
+        vec![
+            vec![Value::Int64(10), Value::Null],
+            vec![Value::Int64(11), Value::Null]
+        ]
+    );
+    assert_eq!(
+        write(
+            &e,
+            "INSERT INTO t SELECT k + 100, v, n FROM t WHERE k < 3",
+            &[]
+        )
+        .unwrap(),
+        (3, None)
+    );
+    let rows = run(&e, "SELECT k FROM t WHERE k >= 10 ORDER BY k", &[]).unwrap();
+    assert_eq!(ints(&rows), vec![10, 11, 100, 101, 102]);
+    // A duplicate key fails the statement.
+    assert!(write(&e, "INSERT INTO t VALUES (1, 'x', NULL)", &[]).is_err());
+}

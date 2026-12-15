@@ -471,6 +471,13 @@ pub trait Writer: Storage {
     /// The write's error.
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
 
+    /// Inserts `row` (every column, dropped ones `NULL`) into `t`.
+    ///
+    /// # Errors
+    ///
+    /// The write's error (a duplicate key, a violated column invariant).
+    fn insert_row(&mut self, t: TableId, row: rizzdb_core::Row) -> Result<RowId>;
+
     /// Updates the columns `changed` of the rows `ids` of `t`: `compute` fills their new
     /// values (in `changed` order) from each stored row; how many it updated.
     ///
@@ -502,6 +509,10 @@ impl Writer for Txn<'_> {
 
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize> {
         Txn::delete_batch(self, t, ids)
+    }
+
+    fn insert_row(&mut self, t: TableId, row: rizzdb_core::Row) -> Result<RowId> {
+        Txn::insert(self, t, row)
     }
 
     fn update_rows(

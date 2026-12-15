@@ -48,17 +48,25 @@ pub(super) fn exec_stmt_in_txn(
             source,
             on_conflict,
             returning,
-        } => with_stmt_savepoint(txn, |txn| {
-            exec_insert(
-                txn,
-                table,
-                columns.as_deref(),
-                source,
-                on_conflict.as_ref(),
-                returning.as_deref(),
-                params,
-            )
-        }),
+        } => {
+            let old = |txn: &mut Txn<'_>| {
+                with_stmt_savepoint(txn, |txn| {
+                    exec_insert(
+                        txn,
+                        table,
+                        columns.as_deref(),
+                        source,
+                        on_conflict.as_ref(),
+                        returning.as_deref(),
+                        params,
+                    )
+                })
+            };
+            #[cfg(feature = "testing")]
+            return super::engine_diff::write(txn, stmt, params, old);
+            #[cfg(not(feature = "testing"))]
+            old(txn)
+        }
         Statement::Update {
             table,
             assignments,
@@ -453,15 +461,21 @@ pub(super) fn exec_stmt_on_engine(
             returning,
         } => {
             let mut tx = engine.begin();
-            let res = exec_insert(
-                &mut tx,
-                table,
-                columns.as_deref(),
-                source,
-                on_conflict.as_ref(),
-                returning.as_deref(),
-                params,
-            )?;
+            let old = |tx: &mut Txn<'_>| {
+                exec_insert(
+                    tx,
+                    table,
+                    columns.as_deref(),
+                    source,
+                    on_conflict.as_ref(),
+                    returning.as_deref(),
+                    params,
+                )
+            };
+            #[cfg(feature = "testing")]
+            let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
+            #[cfg(not(feature = "testing"))]
+            let res = old(&mut tx)?;
             tx.commit()?;
             Ok(res)
         }
