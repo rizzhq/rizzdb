@@ -14,6 +14,7 @@ pub mod aggregator;
 pub mod cache;
 pub mod cost;
 pub mod ctx;
+mod decorrelate;
 #[doc(hidden)]
 pub mod distinct;
 pub mod expr;
@@ -59,9 +60,10 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     let BoundStatement::Query(q) = stmt else {
         return Ok(None);
     };
-    let Some(select) = subquery::inline_ctes(&q.select) else {
+    let Some(mut select) = subquery::inline_ctes(&q.select) else {
         return Ok(None);
     };
+    decorrelate::decorrelate(&mut select);
     Ok(subquery::plan(&select, &q.columns).map(|plan| Prepared {
         params: q.params.clone(),
         columns: q.columns.clone(),

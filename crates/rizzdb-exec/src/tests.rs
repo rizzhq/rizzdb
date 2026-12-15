@@ -144,7 +144,7 @@ fn uncovered_shapes_prepare_to_none() {
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
     assert!(
         prepare(&bind(
-            "SELECT k FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.k = a.n)"
+            "SELECT (SELECT count(*) FROM t b WHERE b.k = a.n) FROM t a"
         ))
         .unwrap()
         .is_none()
@@ -744,6 +744,20 @@ fn semi_anti_and_derived_joins() {
     let rows = run(&e, sql, &[]).unwrap();
     let v: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
     assert_eq!(v, vec![Value::Null, Value::text("v2"), Value::text("v0")]);
+}
+
+#[test]
+fn correlated_exists_and_in_run_as_semi_and_anti_joins() {
+    let e = engine();
+    let sql = "SELECT k FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.k = a.n) ORDER BY k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![1, 3, 5, 7, 9]);
+    let sql = "SELECT k FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.k = a.n AND b.k > 4) \
+               AND a.k < 8 ORDER BY k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![0, 1, 2, 3, 4, 6]);
+    let sql = "SELECT k FROM t a WHERE a.k IN (SELECT b.n FROM t b WHERE b.k = a.k) ORDER BY k";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![1, 3, 5, 7, 9]);
+    let sql = "SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.k > a.k)";
+    assert_eq!(ints(&run(&e, sql, &[]).unwrap()), vec![9]);
 }
 
 #[test]
