@@ -69,33 +69,7 @@ pub(super) fn current_stmt_utc_micros() -> i64 {
 /// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL
 /// boolean (`Bool` or `NULL`), rejecting integers/strings/other non-boolean values instead of
 /// silently treating them as `false`.
-pub(super) fn expect_bool_condition(val: Value, clause: &str) -> Result<bool> {
-    match val {
-        Value::Bool(b) => Ok(b),
-        Value::Null => Ok(false),
-        other => Err(invalid(format!(
-            "{clause} condition must be boolean, found {:?}",
-            value_data_type(&other)
-        ))),
-    }
-}
-
-#[inline(never)]
-fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value> {
-    let mut guard = crate::budget::BudgetGuard::new();
-    let metered = guard.metered();
-    let mut cancel = || crate::budget::check_cancel();
-    let mut reserve = |bytes: usize| {
-        if metered {
-            guard.reserve(bytes)
-        } else {
-            Ok(())
-        }
-    };
-    let mut ctx =
-        rizzdb_core::CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
-    rizzdb_core::CastRegistry::cast(v, target, &mut ctx)
-}
+pub(super) use rizzdb_exec::expr::expect_bool_condition;
 
 pub(super) use super::agg_state::ExprAggState;
 pub(super) use super::select_exec::{
@@ -112,19 +86,6 @@ pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
     )
 }
 
-/// Evaluates a scalar function: the catalog-reading ones here, every other one in
-/// `rizzdb_exec::funcs`.
-pub(super) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
-    if let Some(out) = super::catalog_funcs::eval_catalog_func(name, args) {
-        return out;
-    }
-    rizzdb_exec::funcs::eval_scalar(
-        name,
-        args,
-        &super::catalog_funcs::BudgetResources::current(),
-    )
-}
-
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
 /// column lookups; `ADR-0062`).
@@ -133,206 +94,13 @@ pub(super) fn eval_typed_expr(
     row: &[Value],
     outer_rows: &[&[Value]],
 ) -> Result<Value> {
-    use rizzdb_sql::TypedExpr;
-    crate::budget::check_cancel()?;
-    match expr {
-        TypedExpr::Column(b) => {
-            let src = if b.depth == 0 {
-                row
-            } else {
-                outer_rows
-                    .get(usize::from(b.depth - 1))
-                    .copied()
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "correlated outer scope depth {} out of bounds",
-                            b.depth
-                        ))
-                    })?
-            };
-            src.get(b.slot.0).cloned().ok_or_else(|| {
-                invalid(format!(
-                    "bound column slot {} out of bounds (row len {})",
-                    b.slot.0,
-                    src.len()
-                ))
-            })
-        }
-        TypedExpr::UnresolvedColumn(c) => Err(Error::UnknownColumnName {
-            name: c.column.clone(),
-        }),
-        TypedExpr::Literal(v, _) => Ok(v.clone()),
-        TypedExpr::Param { index, .. } => Err(invalid(format!(
-            "unbound parameter ${index}; execute via PreparedSql with params"
-        ))),
-        TypedExpr::Cast { expr, target } => {
-            let v = eval_typed_expr(expr, row, outer_rows)?;
-            eval_cast_target(v, target)
-        }
-        TypedExpr::Neg { expr, .. } => match eval_typed_expr(expr, row, outer_rows)? {
-            Value::Null => Ok(Value::Null),
-            Value::Int64(x) => x
-                .checked_neg()
-                .map(Value::Int64)
-                .ok_or(Error::NumericOverflow),
-            Value::Float64(f) => Ok(Value::float(-f.get())),
-            other => {
-                if let Some(res) = other.try_neg_decimal() {
-                    return res;
-                }
-                Err(invalid(format!(
-                    "unary '-' requires numeric operand, found {:?}",
-                    value_data_type(&other)
-                )))
-            }
-        },
-        TypedExpr::BinOp { op, lhs, rhs, ty } => {
-            let lv = eval_typed_expr(lhs, row, outer_rows)?;
-            let rv = eval_typed_expr(rhs, row, outer_rows)?;
-            Value::eval_numeric_arith_to(op.numeric_op(), lv, rv, ty.as_data_type())
-        }
-        TypedExpr::Cmp { op, lhs, rhs } => {
-            let lv = eval_typed_expr(lhs, row, outer_rows)?;
-            let rv = eval_typed_expr(rhs, row, outer_rows)?;
-            if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
-                && !matches!(op, crate::CmpOp::Eq | crate::CmpOp::Ne)
-            {
-                return Err(invalid("Json supports only = and <>"));
-            }
-            Ok(match safe_sql_cmp(&lv, &rv)? {
-                None => Value::Null,
-                Some(ord) => Value::Bool(op.holds(ord)),
-            })
-        }
-        TypedExpr::And(a, b) => {
-            let lv = eval_typed_expr(a, row, outer_rows)?;
-            if lv == Value::Bool(false) {
-                return Ok(Value::Bool(false));
-            }
-            if !matches!(lv, Value::Bool(true) | Value::Null) {
-                return Err(invalid("AND needs boolean operands"));
-            }
-            let rv = eval_typed_expr(b, row, outer_rows)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("AND needs boolean operands")),
-            })
-        }
-        TypedExpr::Or(a, b) => {
-            let lv = eval_typed_expr(a, row, outer_rows)?;
-            if lv == Value::Bool(true) {
-                return Ok(Value::Bool(true));
-            }
-            if !matches!(lv, Value::Bool(false) | Value::Null) {
-                return Err(invalid("OR needs boolean operands"));
-            }
-            let rv = eval_typed_expr(b, row, outer_rows)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("OR needs boolean operands")),
-            })
-        }
-        TypedExpr::Not(a) => match eval_typed_expr(a, row, outer_rows)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            _ => Err(invalid("NOT needs a boolean operand")),
-        },
-        TypedExpr::IsNull(a) => Ok(Value::Bool(
-            eval_typed_expr(a, row, outer_rows)? == Value::Null,
-        )),
-        TypedExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => {
-            let s = eval_typed_expr(expr, row, outer_rows)?;
-            let p = eval_typed_expr(pattern, row, outer_rows)?;
-            for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
-                if let Some(dt) = value_data_type(val)
-                    && dt != DataType::Text
-                {
-                    return Err(invalid(format!("{side} requires Text, found {dt:?}")));
-                }
-            }
-            match (&s, &p) {
-                (Value::Text(s), Value::Text(p)) => {
-                    let pat = rizzdb_core::LikePattern::new(p);
-                    let m = pat.matches_with_cancel(s, &mut crate::budget::check_cancel)?;
-                    Ok(Value::Bool(m ^ *negated))
-                }
-                _ => Ok(Value::Null),
-            }
-        }
-        TypedExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => {
-            let lv = eval_typed_expr(expr, row, outer_rows)?;
-            values.eval(&lv, *negated)
-        }
-        TypedExpr::Case {
-            operand,
-            branches,
-            else_expr,
-            ..
-        } => {
-            if let Some(op_expr) = operand {
-                let ov = eval_typed_expr(op_expr, row, outer_rows)?;
-                if ov != Value::Null {
-                    for (when_expr, then_expr) in branches {
-                        let wv = eval_typed_expr(when_expr, row, outer_rows)?;
-                        if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
-                            return eval_typed_expr(then_expr, row, outer_rows);
-                        }
-                    }
-                }
-            } else {
-                for (when_expr, then_expr) in branches {
-                    let cond = eval_typed_expr(when_expr, row, outer_rows)?;
-                    if expect_bool_condition(cond, "CASE WHEN")? {
-                        return eval_typed_expr(then_expr, row, outer_rows);
-                    }
-                }
-            }
-            match else_expr {
-                Some(el) => eval_typed_expr(el, row, outer_rows),
-                None => Ok(Value::Null),
-            }
-        }
-        TypedExpr::Func { name, args, .. } => {
-            if name == "COALESCE" {
-                if args.is_empty() {
-                    return Err(invalid("COALESCE requires at least 1 argument"));
-                }
-                for a in args {
-                    let v = eval_typed_expr(a, row, outer_rows)?;
-                    if v != Value::Null {
-                        return Ok(v);
-                    }
-                }
-                return Ok(Value::Null);
-            }
-            let mut vals = Vec::with_capacity(args.len());
-            for a in args {
-                vals.push(eval_typed_expr(a, row, outer_rows)?);
-            }
-            eval_strict_scalar_func(name, &vals)
-        }
-        TypedExpr::Agg { .. } => Err(invalid(
-            "unexpected unlowered aggregate in typed expression",
-        )),
-        TypedExpr::Exists { .. }
-        | TypedExpr::InSubquery { .. }
-        | TypedExpr::ScalarSubquery { .. }
-        | TypedExpr::ArraySubquery { .. } => Err(invalid(
-            "unmaterialized subquery in typed expression evaluation",
-        )),
-    }
+    let rc = super::catalog_funcs::BudgetResources::current();
+    let env = rizzdb_exec::expr::Env {
+        params: &[],
+        rc: &rc,
+        catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
+    };
+    rizzdb_exec::expr::eval_row(expr, row, outer_rows, &env)
 }
 
 #[cfg(test)]
