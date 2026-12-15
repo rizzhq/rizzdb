@@ -1,8 +1,9 @@
 ---
 id: MS-0032
 title: "Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits"
-status: in-review
+status: done
 created: 2026-12-14
+closed: 2026-12-15
 ---
 
 # MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits
@@ -157,6 +158,8 @@ Closing commit: `c810dc97` (code); measured against the activation baseline `046
    (`docs/reviews/2026-12-15-claude.md`, on `cd689c32`) 12 in 7 root causes. All are fixed, each
    with a regression test that fails without its fix, but no audit has run on the fixed closing
    commit, so no audit has shown zero P0s.
+   **User waiver (2026-12-15):** the user closed the milestone with this criterion unmet, without
+   a re-audit of the closing commit.
 
 ## Retrospective
 

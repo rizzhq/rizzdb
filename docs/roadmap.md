@@ -13,9 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
-  in review; all issues done, awaiting the nightly run and the user's sign-off. Its zero-P0
-  audit criterion is closed by the user's decision without a further audit round (ADR-0077).
+Nothing is active; the next milestone starts in a fresh session.
 
 ## Next
 
@@ -236,10 +234,9 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
-
-
-
-
-
-
-
+- [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
+  closed on 2026-12-15; five of six criteria met (32 issues; one binder with the `ast-names`
+  lint, `Txn` cursors with the `whole-read` lint, one operator pipeline, `QueryLimits`;
+  production code −13.3%; benchmarks within 10% of `046e439`; green `nightly.yml`
+  `49512475104`). The zero-P0 audit criterion was not met: 20 audit P0s were fixed, and the
+  user closed the milestone without a re-audit of the closing commit.
