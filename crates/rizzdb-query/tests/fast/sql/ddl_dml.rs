@@ -4662,6 +4662,78 @@ fn dml_expressions_bind_and_coerce_like_select() {
     }
 }
 
+/// Every DML clause names columns by the binder's rule: a qualified target column, the
+/// `EXCLUDED` row, a key equality written `table.key`, and the clause restrictions.
+#[test]
+fn dml_clauses_name_columns_as_the_binder_does() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x51d3)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE rb (id INT PRIMARY KEY, v INT CHECK (rb.v > 0))",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "INSERT INTO rb VALUES (1, 2) RETURNING rb.id, v * 2"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(4)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "UPDATE rb SET v = rb.v + 1 WHERE rb.id = 1 RETURNING rb.*"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(3)]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "INSERT INTO rb VALUES (1, 10) ON CONFLICT (id) DO UPDATE \
+             SET v = excluded.v + rb.v WHERE rb.v < 100 RETURNING v"
+        ),
+        vec![vec![Value::Int64(13)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "DELETE FROM rb WHERE rb.id = 1 RETURNING id"),
+        vec![vec![Value::Int64(1)]]
+    );
+    // A CHECK that reads a column keeps it from being dropped.
+    let err = execute_sql(&engine, "ALTER TABLE rb DROP COLUMN v")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("CHECK constraint depends on it"), "{err}");
+    for (sql, needle) in [
+        (
+            "UPDATE rb SET v = (SELECT 1)",
+            "subqueries are not allowed in UPDATE SET expression",
+        ),
+        (
+            "INSERT INTO rb VALUES (2, 1) RETURNING other.id",
+            "does not match target table \"rb\" in RETURNING",
+        ),
+        (
+            "INSERT INTO rb VALUES (2, 1) RETURNING other.*",
+            "does not match target table \"rb\" in RETURNING",
+        ),
+        (
+            "INSERT INTO rb VALUES (2, 1) RETURNING count(*)",
+            "aggregate functions are not allowed in RETURNING",
+        ),
+        (
+            "CREATE TABLE rb2 (a INT DEFAULT (a + 1))",
+            "is not allowed in DEFAULT expression",
+        ),
+        (
+            "CREATE TABLE rb2 (a INT CHECK (other.a > 0))",
+            "does not match target table \"rb2\" in CHECK constraint",
+        ),
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err().to_string();
+        assert!(err.contains(needle), "{sql}: {err}");
+    }
+}
+
 /// A `$n` takes the common type of the values beside it in `COALESCE`/`CASE`/`NULLIF`/`GREATEST`,
 /// and a `$n` nothing types is `text` in the description, as the server then sends it.
 #[test]

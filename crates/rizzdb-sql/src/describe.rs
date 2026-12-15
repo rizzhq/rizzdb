@@ -118,63 +118,7 @@ pub fn describe_returning_items(
     items: &[SelectItem],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
-    let mut scope = BindScope::new(crate::ScopeId(0));
-    scope.push_item(Some(def.name.clone()), table_cols(def))?;
-    let mut out = Vec::new();
-    // Each wildcard adds the whole table: check the width before expanding it.
-    let check_width = |len: usize, add: usize| -> Result<()> {
-        crate::Limit::Columns.check(len.saturating_add(add), || "RETURNING projection".into())?;
-        Ok(())
-    };
-    for (i, item) in items.iter().enumerate() {
-        let add = match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => scope.entries.len(),
-            _ => 1,
-        };
-        check_width(out.len(), add)?;
-        match item {
-            SelectItem::Wildcard => {
-                for e in &scope.entries {
-                    out.push((e.name.clone(), e.binding.data_type));
-                }
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                if qual != &def.name {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "table qualifier {qual:?} does not match target table {:?} in RETURNING",
-                            def.name
-                        ),
-                    });
-                }
-                for e in &scope.entries {
-                    out.push((e.name.clone(), e.binding.data_type));
-                }
-            }
-            SelectItem::Column { col, alias } => {
-                let dt = scope
-                    .resolve_local(col)?
-                    .ok_or_else(|| Error::UnknownColumnName {
-                        name: col.column.clone(),
-                    })?
-                    .data_type;
-                let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                out.push((name, dt));
-            }
-            SelectItem::Agg { .. } => {
-                return Err(Error::InvalidQuery {
-                    message: "aggregate functions are not allowed in RETURNING".to_owned(),
-                });
-            }
-            SelectItem::Expr { expr, alias } => {
-                let dt = bind_expr_type(None::<&crate::ir::EmptyCatalog>, expr, &scope, params)
-                    .unwrap_or(DataType::Int64);
-                let name = alias.clone().unwrap_or_else(|| format!("expr_{i}"));
-                out.push((name, dt));
-            }
-        }
-    }
-    Ok(out)
+    Ok(crate::row_bind::bind_returning(def, items, params)?.columns)
 }
 
 /// Describes parameter types and output column metadata for a parsed SQL [`Statement`].

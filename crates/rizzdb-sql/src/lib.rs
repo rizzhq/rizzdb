@@ -15,6 +15,7 @@ pub mod limits;
 pub mod logical;
 pub mod lower;
 pub mod parser;
+pub mod row_bind;
 
 use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
