@@ -26,6 +26,33 @@ pub struct FacetAnswer {
     pub counts: Vec<Vec<(i64, u64)>>,
 }
 
+/// What a facet query needs from an index.
+pub trait Index {
+    /// The current rows with one of `codes` at `pos`.
+    fn rows_with(&self, pos: usize, codes: &[i64]) -> Bm;
+    /// Rows per value of `pos` among `context` (`None`: all rows), in code order, no zeros.
+    fn count_position(&self, pos: usize, context: Option<&Bm>) -> Vec<(i64, u64)>;
+    /// Every current row.
+    fn rows(&self) -> Bm;
+}
+
+impl<S: Store> Index for S {
+    fn rows_with(&self, pos: usize, codes: &[i64]) -> Bm {
+        rows_with(self, pos, codes)
+    }
+    fn count_position(&self, pos: usize, context: Option<&Bm>) -> Vec<(i64, u64)> {
+        count_position(self, pos, context)
+    }
+    fn rows(&self) -> Bm {
+        // Each row is in its newest piece's touched set.
+        let mut all = Bm::new();
+        for piece in 0..self.pieces() {
+            all |= &*self.touched(piece);
+        }
+        all
+    }
+}
+
 /// The current rows with one of `codes` at `pos`.
 fn rows_with(store: &impl Store, pos: usize, codes: &[i64]) -> Bm {
     let mut out = Bm::new();
@@ -55,27 +82,21 @@ fn and_all(mut sets: Vec<Bm>) -> Option<Bm> {
 
 /// The rows under `filters` and `selections`: the candidates of a filtered scan.
 pub fn candidates(
-    store: &impl Store,
+    store: &impl Index,
     filters: &[(usize, i64)],
     selections: &[(usize, Vec<i64>)],
 ) -> Bm {
     let mut sets: Vec<Bm> = filters
         .iter()
-        .map(|(pos, code)| rows_with(store, *pos, &[*code]))
+        .map(|(pos, code)| store.rows_with(*pos, &[*code]))
         .collect();
     sets.extend(
         selections
             .iter()
-            .map(|(pos, codes)| rows_with(store, *pos, codes)),
+            .map(|(pos, codes)| store.rows_with(*pos, codes)),
     );
-    and_all(sets).unwrap_or_else(|| {
-        // No condition: every row. Each row is in its newest piece's touched set.
-        let mut all = Bm::new();
-        for piece in 0..store.pieces() {
-            all |= &*store.touched(piece);
-        }
-        all
-    })
+    // No condition: every row.
+    and_all(sets).unwrap_or_else(|| store.rows())
 }
 
 /// Rows per value of `pos` among `context` (`None`: all rows).
@@ -107,17 +128,17 @@ fn count_position(store: &impl Store, pos: usize, context: Option<&Bm>) -> Vec<(
 }
 
 /// Answers a facet query.
-pub fn facets(store: &impl Store, q: &FacetQuery) -> FacetAnswer {
+pub fn facets(store: &impl Index, q: &FacetQuery) -> FacetAnswer {
     let filters: Vec<Bm> = q
         .filters
         .iter()
-        .map(|(pos, code)| rows_with(store, *pos, &[*code]))
+        .map(|(pos, code)| store.rows_with(*pos, &[*code]))
         .collect();
     let base = and_all(filters);
     let selections: Vec<(usize, Bm)> = q
         .selections
         .iter()
-        .map(|(pos, codes)| (*pos, rows_with(store, *pos, codes)))
+        .map(|(pos, codes)| (*pos, store.rows_with(*pos, codes)))
         .collect();
     let under = |skip: Option<usize>| -> Option<Bm> {
         let mut sets: Vec<Bm> = base.iter().cloned().collect();
@@ -132,21 +153,16 @@ pub fn facets(store: &impl Store, q: &FacetQuery) -> FacetAnswer {
     let all = under(None);
     let matched = match &all {
         Some(rows) => rows.len(),
-        None => (0..store.pieces())
-            .map(|p| {
-                let touched = store.touched(p);
-                touched.len() - store.mask(p).map_or(0, |m| touched.intersection_len(m))
-            })
-            .sum(),
+        None => store.rows().len(),
     };
     let counts = q
         .counts
         .iter()
         .map(|pos| {
             if selections.iter().any(|(p, _)| p == pos) {
-                count_position(store, *pos, under(Some(*pos)).as_ref())
+                store.count_position(*pos, under(Some(*pos)).as_ref())
             } else {
-                count_position(store, *pos, all.as_ref())
+                store.count_position(*pos, all.as_ref())
             }
         })
         .collect();

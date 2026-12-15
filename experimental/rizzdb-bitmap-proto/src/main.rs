@@ -10,8 +10,9 @@
 //! - `probe`: the `fts-probe` benchmark's products and its `pure_bitmap_facets` query.
 //!
 //! The pieces after the first rewrite `--rewritten` percent of the rows between them.
-//! Variants: `engine`; `mem-N` (N pieces in memory); `file-N` (N piece files, decoded bitmaps
-//! cached); `cold-N` (the cache emptied before every query). One JSON line per workload and
+//! Variants: `engine`; `mem-N` (N pieces in memory); `signed-N` (a base piece and N-1 deltas
+//! that name the rows they remove); `file-N` (N piece files, decoded bitmaps cached); `cold-N`
+//! (the cache emptied before every query). One JSON line per workload and
 //! variant with the µs per query of each round, then the maintenance costs. A variant whose
 //! answer differs from the engine's fails the run.
 
@@ -26,8 +27,8 @@ use rand::SeedableRng as _;
 use rand_chacha::ChaCha8Rng;
 use rizzdb_bench::eshop::{self, position};
 use rizzdb_bitmap_proto::{
-    FacetAnswer, FacetQuery, FileStore, MemStore, Piece, build_pieces, candidates, facets, merge,
-    piece_of_rows,
+    FacetAnswer, FacetQuery, FileStore, MemStore, Piece, Signed, build_pieces, candidates, facets,
+    merge, piece_of_rows,
 };
 use rizzdb_core::{ColumnId, Value};
 use rizzdb_txn::FacetSelect;
@@ -126,6 +127,18 @@ fn proto_variants<'a>(
         out.push(Variant {
             name: format!("mem-{n}"),
             answer: Box::new(move |i| answer(&|q| facets(&*store, q), i)),
+            before: Box::new(|| {}),
+        });
+    }
+    for n in [2, 4, 8, 16] {
+        let store = Signed::new(&pieces_of(rows, positions, n, mutable));
+        println!(
+            "{{\"signed\": {n}, \"delta_rows\": {}}}",
+            store.delta_rows()
+        );
+        out.push(Variant {
+            name: format!("signed-{n}"),
+            answer: Box::new(move |i| answer(&|q| facets(&store, q), i)),
             before: Box::new(|| {}),
         });
     }
@@ -277,6 +290,14 @@ fn eshop_workload(dir: &Path, products: usize, queries: usize, rounds: usize) {
         let store = MemStore::new(pieces_of(&rows, 7, n, &mutable));
         variants.push(Variant {
             name: format!("mem-{n}"),
+            answer: Box::new(move |i| as_answer(candidates(&store, &filters[i], &[]).len())),
+            before: Box::new(|| {}),
+        });
+    }
+    for n in [2, 4, 16] {
+        let store = Signed::new(&pieces_of(&rows, 7, n, &mutable));
+        variants.push(Variant {
+            name: format!("signed-{n}"),
             answer: Box::new(move |i| as_answer(candidates(&store, &filters[i], &[]).len())),
             before: Box::new(|| {}),
         });

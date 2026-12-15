@@ -10,14 +10,19 @@
 //! - **in data runs**: a piece is the index section of one run file of the table's row tree, so
 //!   there are as many pieces as run files and a piece is rebuilt whenever its run is compacted.
 //!
+//! [`Signed`] is a third reading of the same pieces, possible for segments only: every piece
+//! after the first names the rows that lost each value, so the first is read unmasked.
+//!
 //! [`MemStore`] keeps the pieces in memory; [`FileStore`] reads them from one file per piece
 //! through a cache of decoded bitmaps. Not production code: integer codes only, no deletes, no
 //! snapshot visibility.
 
 pub mod eval;
 pub mod piece;
+pub mod signed;
 pub mod store;
 
-pub use eval::{FacetAnswer, FacetQuery, candidates, facets};
+pub use eval::{FacetAnswer, FacetQuery, Index, candidates, facets};
 pub use piece::{Bm, Piece, build_pieces, merge, piece_of_rows};
+pub use signed::Signed;
 pub use store::{FileStore, MemStore, Store};

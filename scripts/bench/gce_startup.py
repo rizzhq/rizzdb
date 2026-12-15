@@ -362,9 +362,9 @@ MS36_PIPELINE = (
                                "--rounds", "7")),
 )
 
-# The bitmap-index prototype (ADR-0080, experimental/rizzdb-bitmap-proto): the e-shop's facet
+# The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
 # queries and fts-probe's facet query on the resident index and on 1 to 64 immutable pieces,
-# with a quarter and a twentieth of the rows rewritten by the newer pieces.
+# with a quarter, a twentieth and a hundredth of the rows rewritten by the newer pieces.
 BITMAP_PROTO = "experimental/target/release/rizzdb-bitmap-proto"
 MS36_BITMAP = (
     Cmd("bitmap-proto-build", ("cargo", "build", "--release", "-q", "--manifest-path",
@@ -373,6 +373,8 @@ MS36_BITMAP = (
                             "--rewritten", "25")),
     Cmd("bitmap-proto-5", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-5", "--rounds", "15",
                            "--rewritten", "5")),
+    Cmd("bitmap-proto-1", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-1", "--rounds", "15",
+                           "--rewritten", "1")),
 )
 
 # Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,

@@ -1,7 +1,7 @@
 //! Any number of pieces, in memory or in files, answers as the table does.
 
 use rizzdb_bitmap_proto::{
-    FacetQuery, FileStore, MemStore, build_pieces, candidates, facets, merge,
+    FacetQuery, FileStore, MemStore, Signed, build_pieces, candidates, facets, merge,
 };
 
 /// 2,000 rows with three positions of 5, 7 and 2 values.
@@ -61,11 +61,18 @@ fn every_piece_count_answers_as_one_piece() {
         );
         assert_eq!(merge(&pieces), build_pieces(&rows, 3, 1, 0.0, &mutable)[0]);
         let files = FileStore::create(&dir.path().join(n.to_string()), &pieces).expect("files");
+        let signed = Signed::new(&pieces);
+        assert!(signed.delta_rows() > 0, "deltas hold changes");
         let mem = MemStore::new(pieces);
         for q in queries() {
             let want = facets(&one, &q);
             assert_eq!(facets(&mem, &q), want, "{n} pieces in memory: {q:?}");
             assert_eq!(facets(&files, &q), want, "{n} piece files: {q:?}");
+            assert_eq!(facets(&signed, &q), want, "{n} signed pieces: {q:?}");
+            assert_eq!(
+                candidates(&signed, &q.filters, &q.selections),
+                candidates(&one, &q.filters, &q.selections)
+            );
             files.clear_cache();
             assert_eq!(facets(&files, &q), want, "{n} piece files, cold: {q:?}");
             assert_eq!(
