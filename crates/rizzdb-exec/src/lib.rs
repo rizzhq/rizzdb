@@ -26,6 +26,7 @@ pub mod meter;
 mod regex;
 mod select;
 pub mod storage;
+mod subquery;
 pub mod vector;
 
 use rizzdb_core::result::ResultSet;
@@ -43,7 +44,7 @@ use crate::storage::Storage;
 pub struct Prepared {
     params: Vec<DataType>,
     columns: Vec<(String, DataType)>,
-    plan: select::SelectPlan,
+    plan: subquery::Statement,
 }
 
 /// The output batches of an execution, pulled one at a time; dropping it stops the reads.
@@ -58,7 +59,10 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     let BoundStatement::Query(q) = stmt else {
         return Ok(None);
     };
-    Ok(select::plan(&q.select, &q.columns).map(|plan| Prepared {
+    let Some(select) = subquery::inline_ctes(&q.select) else {
+        return Ok(None);
+    };
+    Ok(subquery::plan(&select, &q.columns).map(|plan| Prepared {
         params: q.params.clone(),
         columns: q.columns.clone(),
         plan,

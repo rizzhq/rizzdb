@@ -142,7 +142,13 @@ fn uncovered_shapes_prepare_to_none() {
     let txn = e.begin_read_only();
     let bind =
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
-    assert!(prepare(&bind("SELECT 1 UNION SELECT 2")).unwrap().is_none());
+    assert!(
+        prepare(&bind(
+            "SELECT k FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.k = a.n)"
+        ))
+        .unwrap()
+        .is_none()
+    );
     assert!(
         prepare(&bind("SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.k = b.k"))
             .unwrap()
@@ -737,4 +743,40 @@ fn a_small_side_reads_the_keyed_side_by_its_keys() {
     let (rows, reads) = spy(&e, sql, &[]);
     assert_eq!(ints(&rows), vec![1]);
     assert_eq!(reads[..2], ["points 1", "points 1"]);
+}
+
+#[test]
+fn unions_derived_tables_with_items_and_uncorrelated_subqueries() {
+    let e = engine();
+    let q = |sql: &str| ints(&run(&e, sql, &[]).unwrap());
+    assert_eq!(
+        q("SELECT k FROM t WHERE k < 2 UNION SELECT k FROM t WHERE k < 3 ORDER BY 1"),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        q("SELECT count(*) FROM (SELECT k FROM t UNION ALL SELECT k FROM t) d"),
+        vec![20]
+    );
+    assert_eq!(
+        q("WITH x AS (SELECT k FROM t WHERE n IS NULL) SELECT count(*) FROM x"),
+        vec![5]
+    );
+    assert_eq!(
+        q("SELECT k FROM t WHERE k = (SELECT max(k) FROM t)"),
+        vec![9]
+    );
+    assert_eq!(
+        q("SELECT k FROM t WHERE k IN (SELECT n FROM t) ORDER BY k"),
+        vec![1, 3, 5, 7, 9]
+    );
+    assert!(q("SELECT k FROM t WHERE k NOT IN (SELECT n FROM t)").is_empty());
+    assert_eq!(
+        q("SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM t WHERE k > 100)"),
+        vec![0]
+    );
+    let err = run(&e, "SELECT (SELECT k FROM t)", &[]).unwrap_err();
+    assert!(
+        matches!(err, rizzdb_core::Error::CardinalityViolation { .. }),
+        "{err:?}"
+    );
 }
