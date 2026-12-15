@@ -13,6 +13,7 @@
   "columns",
   "commit",
   "compare-write",
+  "engine-ab",
   "facets",
   "facets-multi",
   "indexes",
@@ -2729,6 +2730,160 @@
    }
   },
   {
+   "suite": "engine-ab",
+   "env": {},
+   "dry": [
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=new",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "engine-ab.time": null,
+     "engine-ab.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=new",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "engine-ab.time": null,
+     "engine-ab.txt": null,
+     "failures.txt": "engine-ab exit 3\n"
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "engine-ab",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "dry": [
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=new",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "engine-ab.time": null,
+     "engine-ab.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=new",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "engine-ab.time": null,
+     "engine-ab.txt": null,
+     "failures.txt": "engine-ab exit 3\n"
+    },
+    "stdout": []
+   }
+  },
+  {
    "suite": "facets",
    "env": {},
    "dry": [
@@ -3681,6 +3836,7 @@
     "columns",
     "commit",
     "compare-write",
+    "engine-ab",
     "facets",
     "facets-multi",
     "indexes",
@@ -3714,6 +3870,7 @@
     "columns",
     "commit",
     "compare-write",
+    "engine-ab",
     "facets",
     "facets-multi",
     "indexes",

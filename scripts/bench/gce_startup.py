@@ -362,6 +362,14 @@ MS36_PIPELINE = (
                                "--rounds", "7")),
 )
 
+# The two query engines on one build (ADR-0079): scripts/bench-smoke.py's four suites at full
+# scale, the old engine against `RIZZDB_ENGINE=new`, five interleaved rounds each.
+ENGINE_AB = (
+    Cmd("engine-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
+                      "--baseline-bin-dir", "{bin}", "--env", "RIZZDB_ENGINE=new",
+                      "--rounds", "5", "--work", "{nvme}/bench-smoke")),
+)
+
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
 # queries and fts-probe's facet query on the resident index and on 1 to 64 immutable pieces,
 # with a quarter, a twentieth and a hundredth of the rows rewritten by the newer pieces.
@@ -416,6 +424,7 @@ SUITES = {
     "compare-write": COMPARE_WRITE,
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
+    "engine-ab": ENGINE_AB,
     "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
