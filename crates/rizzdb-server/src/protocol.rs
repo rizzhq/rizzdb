@@ -2514,7 +2514,14 @@ fn check_described_shape(
     cols: &[(String, DataType)],
 ) -> Result<()> {
     match described {
-        Some(want) if !want.iter().copied().eq(cols.iter().map(|(_, t)| *t)) => {
+        // By wire type: a client decodes each value by its type OID; a numeric's precision and
+        // scale travel with the value.
+        Some(want)
+            if !want
+                .iter()
+                .map(|t| t.pg_oid())
+                .eq(cols.iter().map(|(_, t)| t.pg_oid())) =>
+        {
             Err(Error::Unsupported {
                 message: "cached plan must not change result type".to_owned(),
             })
