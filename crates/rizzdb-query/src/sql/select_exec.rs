@@ -1,11 +1,13 @@
-//! Computed scan, join, JSON pushdown, sort, distinct, and post-op execution (`ADR-0062`).
+//! Execution of a bound `SELECT` outside the plain plan: no `FROM`, computed items, and the
+//! post-ops (sort, distinct, limit) and result typing shared by the executors (`ADR-0062`).
 
-use super::agg::exec_agg_with_exprs;
-use super::*;
+use super::agg_state::exec_agg_with_exprs;
+use super::expr_eval::*;
 use crate::reader::Reader;
 use crate::{Order, ResultSet};
 use rizzdb_core::{Column, DataType, Result, ResultBatch, Value};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// Executes a `SELECT` statement that uses computed expression features (`SELECT` without `FROM`,
 /// `SelectItem::Expr`, or computed `WHERE`/`HAVING` expressions).
@@ -30,7 +32,7 @@ pub(crate) fn exec_select_with_exprs(
 pub(crate) fn try_stream_select_with_exprs(
     reader: &impl Reader,
     bound: &rizzdb_sql::BoundSelect,
-    sink: &mut impl FnMut(super::super::StreamItem<'_>) -> Result<()>,
+    sink: &mut impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<Option<usize>> {
     if bound.from.is_none() || !bound.joins.is_empty() || bound.distinct {
         return Ok(None);
@@ -38,10 +40,10 @@ pub(crate) fn try_stream_select_with_exprs(
     if bound.is_aggregate() || !bound.order_by.is_empty() {
         return Ok(None);
     }
-    if super::super::fts_pushdown::bound_has_fts(bound) {
+    if super::fts_pushdown::bound_has_fts(bound) {
         return Ok(None);
     }
-    if super::super::json_pushdown::bound_has_json_extract(bound)
+    if super::json_pushdown::bound_has_json_extract(bound)
         && matches!(
             crate::plan::optimizer::optimize_sql_physical(
                 reader,
@@ -55,7 +57,7 @@ pub(crate) fn try_stream_select_with_exprs(
         return Ok(None);
     }
 
-    super::super::vec_expr::try_stream_scan_vectorized(reader, bound, sink)
+    super::vec_expr::try_stream_scan_vectorized(reader, bound, sink)
 }
 
 fn exec_select_no_from(bound: &rizzdb_sql::BoundSelect) -> Result<ResultSet> {
@@ -65,14 +67,14 @@ fn exec_select_no_from(bound: &rizzdb_sql::BoundSelect) -> Result<ResultSet> {
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     if let Some(f) = &bound.filter
-        && !expect_bool_condition(super::eval_typed_expr(f, &[], &[])?, "WHERE")?
+        && !expect_bool_condition(eval_typed_expr(f, &[], &[])?, "WHERE")?
     {
         return Ok(ResultSet::new(meta, Vec::new()));
     }
     let mut row_guard = crate::budget::BudgetGuard::new();
     let mut row = Vec::with_capacity(bound.projections.len());
     for p in &bound.projections {
-        let val = super::eval_typed_expr(&p.expr, &[], &[])?;
+        let val = eval_typed_expr(&p.expr, &[], &[])?;
         if crate::budget::metered() {
             row_guard.reserve(crate::budget::value_bytes(&val))?;
         }
@@ -83,7 +85,7 @@ fn exec_select_no_from(bound: &rizzdb_sql::BoundSelect) -> Result<ResultSet> {
         .iter()
         .map(|o| match &o.target {
             rizzdb_sql::BoundOrderTarget::OutputSlot(s) => Ok(row[s.0].clone()),
-            rizzdb_sql::BoundOrderTarget::Expr(e) => super::eval_typed_expr(e, &[], &[]),
+            rizzdb_sql::BoundOrderTarget::Expr(e) => eval_typed_expr(e, &[], &[]),
         })
         .collect::<Result<Vec<_>>>()?;
     let mut rows = vec![row];
@@ -103,10 +105,10 @@ fn exec_scan_with_exprs(
     reader: &impl Reader,
     bound: &rizzdb_sql::BoundSelect,
 ) -> Result<ResultSet> {
-    if let Some(rs) = super::super::vec_expr::try_exec_scan_vectorized(reader, bound)? {
+    if let Some(rs) = super::vec_expr::try_exec_scan_vectorized(reader, bound)? {
         return Ok(rs);
     }
-    super::super::subquery::bound_exec::exec_bound_with(reader, bound)
+    super::subquery::bound_exec::exec_bound_with(reader, bound)
 }
 
 pub(crate) fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {

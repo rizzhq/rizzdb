@@ -1,9 +1,8 @@
 //! SQL expression evaluator: arithmetic (`+`, `-`, `*`, `/`, unary `-`),
 //! `CASE [operand] WHEN ... THEN ... [ELSE ...] END`, scalar functions (`COALESCE`, `NULLIF`,
-//! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`), and `SELECT` without `FROM`.
+//! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`).
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use rizzdb_core::{DataType, Error, Result, Value};
 
@@ -24,7 +23,7 @@ pub(super) use rizzdb_core::SqlSetKey as SqlSetValue;
 /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, incompatible types return
 /// `Error::InvalidQuery` instead of panicking in `Value::sql_cmp`, and mixed-scale `Decimal`s
 /// compare exactly via 128-bit rescaling; ADR-0026).
-fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
+pub(super) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     a.sql_cmp_mixed(b)
 }
 
@@ -107,17 +106,14 @@ fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value>
     rizzdb_core::CastRegistry::cast(v, target, &mut ctx)
 }
 
-pub(super) mod agg;
 mod funcs;
-mod scan;
 
-pub(super) use agg::ExprAggState;
-pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
-pub(super) use scan::{
+pub(super) use super::agg_state::ExprAggState;
+pub(super) use super::select_exec::{
     apply_post_ops_with_keys, cmp_order_val, orders, reconcile_result_columns, reconcile_sort_keys,
     rows_to_result_set,
 };
-pub(crate) use scan::{exec_select_with_exprs, try_stream_select_with_exprs};
+pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string

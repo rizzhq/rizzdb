@@ -2,6 +2,7 @@
 //! `SELECT`, `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
+mod agg_state;
 mod ddl;
 mod dml;
 mod expr_eval;
@@ -19,6 +20,7 @@ mod pg_catalog;
 mod pushdown;
 mod regex;
 mod row_expr;
+mod select_exec;
 mod subquery;
 mod vec_agg;
 mod vec_expr;
@@ -579,7 +581,7 @@ pub(super) fn exec_bound_unpushed(
     }
     match rizzdb_sql::lower_select(bound) {
         Ok(logical) => exec_logical_select(reader, bound, logical),
-        Err(_) => expr_eval::exec_select_with_exprs(reader, bound),
+        Err(_) => select_exec::exec_select_with_exprs(reader, bound),
     }
 }
 
@@ -677,7 +679,7 @@ fn exec_select_stream(
                 return Ok(total);
             }
         } else if let Some(total) =
-            expr_eval::try_stream_select_with_exprs(reader, &bound, &mut sink)?
+            select_exec::try_stream_select_with_exprs(reader, &bound, &mut sink)?
         {
             return Ok(total);
         }
