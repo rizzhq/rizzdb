@@ -1655,7 +1655,8 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         let root = self.load();
         let mut seqs: Vec<u64> = Vec::new();
         // The keys, for the row cache (as `key_chunk` reads it), when it holds rows.
-        let use_cache = !columns.is_empty() && !self.row_cache.is_empty();
+        let cached_rows = self.row_cache.len();
+        let use_cache = !columns.is_empty() && cached_rows > 0;
         let mut keys_arena: Vec<u8> = Vec::new();
         let mut key_specs: Vec<(usize, usize, u64)> = Vec::new();
         let last_key = Self::walk_owners(&root, ts, range, after, max, |key, seq| {
@@ -1674,8 +1675,10 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         }
         let mut cached: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
         // Mostly hits: cached rows skip the row tree. Mostly misses: one columnar fetch of all
-        // is cheaper than pushing the misses value by value among the hits.
+        // is cheaper than pushing the misses value by value among the hits. A cache holding
+        // fewer rows than half the keys cannot make the hits, so it is not asked.
         if use_cache
+            && cached_rows.saturating_mul(2) >= seqs.len()
             && self
                 .row_cache
                 .get_batch(&keys_arena, &key_specs, ts, &mut cached)

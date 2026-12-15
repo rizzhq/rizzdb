@@ -461,6 +461,12 @@ impl TableRowCache {
         self.entries.load(Ordering::Relaxed) == 0
     }
 
+    /// The table's live and in-flight entries: at most this many keys of a lookup hit.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.load(Ordering::Relaxed)
+    }
+
     /// Writer-side check paired with `write_gen.fetch_add(1, SeqCst)` and `insert_if_clean`'s
     /// `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` -> `write_gen.load(Acquire)` Dekker
     /// handshake: guarantees that a concurrent reader populating an initially empty table cache
