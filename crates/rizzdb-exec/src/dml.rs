@@ -34,7 +34,31 @@ pub(crate) struct Insert {
     /// The default expression of each column that has one.
     defaults: std::collections::HashMap<ColumnId, (String, TypedExpr)>,
     checks: Vec<(Option<String>, RowSlots)>,
+    conflict: Option<Conflict>,
     returning: Option<Returning>,
+}
+
+/// `ON CONFLICT`: the arbiter that finds a row the new one conflicts with, and the update of
+/// that row (`None`: `DO NOTHING`).
+#[derive(Clone, Debug)]
+struct Conflict {
+    arbiter: Arbiter,
+    update: Option<ConflictUpdate>,
+}
+
+#[derive(Clone, Debug)]
+enum Arbiter {
+    PrimaryKey,
+    UniqueIndex(rizzdb_core::IndexId),
+    /// The primary key, then each unique index.
+    Any(Vec<rizzdb_core::IndexId>),
+}
+
+#[derive(Clone, Debug)]
+struct ConflictUpdate {
+    changed: Vec<ColumnId>,
+    assigns: Vec<Assign>,
+    filter: Option<RowSlots>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,35 +91,39 @@ enum Assign {
     Expr(RowSlots),
 }
 
-/// An expression over a stored row; its slot `i` reads column `inputs[i]`.
+/// An expression over a stored row (and, in `ON CONFLICT`, the `EXCLUDED` row); its slot `i`
+/// reads column `inputs[i].1` of the `EXCLUDED` row when `inputs[i].0`.
 #[derive(Clone, Debug)]
 struct RowSlots {
     expr: TypedExpr,
-    inputs: Vec<ColumnId>,
+    inputs: Vec<(bool, ColumnId)>,
 }
 
 impl RowSlots {
     fn of(e: &BoundRowExpr) -> Option<Self> {
-        if !crate::select::covered(&e.expr) {
-            return None;
-        }
-        let inputs = e
-            .inputs
-            .iter()
-            .map(|&(excluded, id)| (!excluded).then_some(id))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self {
+        crate::select::covered(&e.expr).then(|| Self {
             expr: e.expr.clone(),
-            inputs,
+            inputs: e.inputs.clone(),
         })
     }
 
-    /// The value over `values`, indexed by column id.
+    /// The value over `values` (and the `EXCLUDED` row `excluded`), indexed by column id.
     fn eval(&self, values: &[Value], env: &Env<'_>) -> Result<Value> {
+        self.eval_with(values, &[], env)
+    }
+
+    fn eval_with(&self, values: &[Value], excluded: &[Value], env: &Env<'_>) -> Result<Value> {
         let input: Vec<Value> = self
             .inputs
             .iter()
-            .map(|id| values[id.index()].clone())
+            .map(|&(ex, id)| {
+                if ex {
+                    &excluded[id.index()]
+                } else {
+                    &values[id.index()]
+                }
+                .clone()
+            })
             .collect();
         crate::expr::eval_row(&self.expr, &input, &[], env)
     }
@@ -238,12 +266,81 @@ pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write>
     })))
 }
 
-/// Plans `i`, or `None` when its shape is not covered: a table with a foreign key.
-pub(crate) fn plan_insert(i: &BoundInsert) -> Option<Write> {
+/// Plans `i`, or `None` when its shape is not covered: a table with a foreign key, or an
+/// `ON CONFLICT` on a table a foreign key references.
+///
+/// # Errors
+///
+/// `InvalidQuery` for `ON CONFLICT` columns no unique constraint matches.
+pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option<Write>> {
     let def = &i.def;
-    if !def.constraints.foreign_keys.is_empty() {
-        return None;
+    if !def.constraints.foreign_keys.is_empty()
+        || (i.on_conflict.is_some() && writer.referenced(i.table, None))
+    {
+        return Ok(None);
     }
+    let conflict = match &i.on_conflict {
+        None => None,
+        Some(oc) => {
+            let arbiter = arbiter(def, oc.target.as_deref(), &writer.unique_indexes(i.table))?;
+            let update = match &oc.update {
+                None => None,
+                Some((assigns, filter)) => {
+                    let Some(conv) = assigns.iter().map(|(_, a)| assign_of(a)).collect() else {
+                        return Ok(None);
+                    };
+                    let filter = match filter {
+                        None => None,
+                        Some(f) => match RowSlots::of(f) {
+                            Some(f) => Some(f),
+                            None => return Ok(None),
+                        },
+                    };
+                    Some(ConflictUpdate {
+                        changed: assigns.iter().map(|(id, _)| *id).collect(),
+                        assigns: conv,
+                        filter,
+                    })
+                }
+            };
+            Some(Conflict { arbiter, update })
+        }
+    };
+    Ok(plan_insert_rows(i, conflict))
+}
+
+/// The arbiter of `ON CONFLICT (target)`: the primary key or the unique index on exactly the
+/// `target` columns (sorted), or with no target any of them.
+fn arbiter(
+    def: &TableDef,
+    target: Option<&[ColumnId]>,
+    unique: &[(rizzdb_core::IndexId, Vec<ColumnId>)],
+) -> Result<Arbiter> {
+    let Some(target) = target else {
+        return Ok(Arbiter::Any(unique.iter().map(|(id, _)| *id).collect()));
+    };
+    let mut pk = def.primary_key.clone();
+    pk.sort();
+    if !pk.is_empty() && target == pk.as_slice() {
+        return Ok(Arbiter::PrimaryKey);
+    }
+    unique
+        .iter()
+        .find(|(_, cols)| {
+            let mut cols = cols.clone();
+            cols.sort();
+            cols == target
+        })
+        .map(|(id, _)| Arbiter::UniqueIndex(*id))
+        .ok_or_else(|| Error::InvalidQuery {
+            message:
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                    .to_owned(),
+        })
+}
+
+fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write> {
+    let def = &i.def;
     let source = match &i.source {
         BoundInsertSource::Values(rows) => InsertSource::Values(
             rows.iter()
@@ -278,6 +375,7 @@ pub(crate) fn plan_insert(i: &BoundInsert) -> Option<Write> {
         source,
         defaults,
         checks,
+        conflict,
         returning,
     })))
 }
@@ -394,6 +492,21 @@ impl Write {
             Self::Insert(i) => {
                 i.returning.as_ref().is_some_and(Returning::reads_clock)
                     || checks_read_clock(&i.checks)
+                    || i.conflict
+                        .as_ref()
+                        .and_then(|c| c.update.as_ref())
+                        .is_some_and(|u| {
+                            u.filter
+                                .as_ref()
+                                .is_some_and(|f| crate::select::reads_clock_expr(&f.expr))
+                                || u.assigns.iter().any(|a| match a {
+                                    Assign::Default(d) => d
+                                        .as_ref()
+                                        .is_some_and(|(_, e)| crate::select::reads_clock_expr(e)),
+                                    Assign::Literal(_) => false,
+                                    Assign::Expr(e) => crate::select::reads_clock_expr(&e.expr),
+                                })
+                        })
                     || i.defaults
                         .values()
                         .any(|(_, e)| crate::select::reads_clock_expr(e))
@@ -547,8 +660,10 @@ impl Insert {
         let mut returned = Vec::new();
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut affected = 0;
-        let mut write = |values: Vec<Value>, writer: &mut dyn Writer| -> Result<()> {
-            let row = self.finish_row(values, &env)?;
+        // The rows this statement inserted or updated: `DO UPDATE` may not touch one twice.
+        let mut targets: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+        let track = self.conflict.as_ref().is_some_and(|c| c.update.is_some());
+        let mut record = |row: &Row| -> Result<()> {
             cap.key(|| {
                 (!def.primary_key.is_empty()).then(|| {
                     def.primary_key
@@ -569,7 +684,67 @@ impl Insert {
                 )?;
                 returned.push(live);
             }
-            writer.insert_row(self.table, row)?;
+            Ok(())
+        };
+        let mut write = |values: Vec<Value>, writer: &mut dyn Writer| -> Result<()> {
+            // Every proposed row is complete and checked before its conflict is probed, as in
+            // PostgreSQL, even when it is then skipped or rewritten.
+            let row = self.finish_row(values, &env)?;
+            if let Some(c) = &self.conflict
+                && let Some(rid) = self.probe(c, &row, &*writer)?
+            {
+                let Some(u) = &c.update else {
+                    return Ok(());
+                };
+                if targets.contains(&rid) {
+                    return Err(Error::CardinalityViolation {
+                        message: "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                            .to_owned(),
+                    });
+                }
+                let existing = writer
+                    .row(self.table, rid)?
+                    .ok_or_else(|| Error::InvalidQuery {
+                        message: "conflicting row disappeared during ON CONFLICT DO UPDATE"
+                            .to_owned(),
+                    })?;
+                let old: Vec<Value> = (0..def.columns.len())
+                    .map(|i| {
+                        existing
+                            .slot(def, ColumnId::new(u16::try_from(i).expect("fits")))
+                            .clone()
+                    })
+                    .collect();
+                if let Some(f) = &u.filter
+                    && !crate::expr::expect_bool_condition(
+                        f.eval_with(&old, row.values(), &env)?,
+                        "ON CONFLICT WHERE",
+                    )?
+                {
+                    return Ok(());
+                }
+                let mut values = old.clone();
+                for (id, assign) in u.changed.iter().zip(&u.assigns) {
+                    let v = match assign {
+                        Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
+                        Assign::Literal(v) => v.clone(),
+                        Assign::Expr(e) => e.eval_with(&old, row.values(), &env)?,
+                    };
+                    values[id.index()] =
+                        v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
+                }
+                let updated = self.finish_row(values, &env)?;
+                record(&updated)?;
+                writer.update_row(self.table, rid, updated)?;
+                targets.insert(rid);
+                affected += 1;
+                return Ok(());
+            }
+            record(&row)?;
+            let rid = writer.insert_row(self.table, row)?;
+            if track {
+                targets.insert(rid);
+            }
             affected += 1;
             Ok(())
         };
@@ -627,6 +802,39 @@ impl Insert {
             returning,
             written_keys: None,
         })
+    }
+
+    /// The existing row `row` conflicts with under `c`'s arbiter.
+    fn probe(&self, c: &Conflict, row: &Row, writer: &dyn Writer) -> Result<Option<RowId>> {
+        let def = &*self.def;
+        let pk = || -> Result<Option<RowId>> {
+            if def.primary_key.is_empty() {
+                return Ok(None);
+            }
+            let mut key = Vec::with_capacity(def.primary_key.len());
+            for id in &def.primary_key {
+                match &row.values()[id.index()] {
+                    Value::Null => return Ok(None),
+                    v => key.push(v.clone()),
+                }
+            }
+            writer.row_id_by_pk(self.table, &key)
+        };
+        match &c.arbiter {
+            Arbiter::PrimaryKey => pk(),
+            Arbiter::UniqueIndex(ix) => writer.row_id_by_unique_index(self.table, *ix, row),
+            Arbiter::Any(ixs) => {
+                if let Some(rid) = pk()? {
+                    return Ok(Some(rid));
+                }
+                for ix in ixs {
+                    if let Some(rid) = writer.row_id_by_unique_index(self.table, *ix, row)? {
+                        return Ok(Some(rid));
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// A new row: the default of every live column outside `specified`, `NULL` elsewhere.

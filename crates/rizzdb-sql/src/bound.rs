@@ -127,7 +127,7 @@ pub enum BoundStatement {
     Delete(Box<BoundDelete>),
     /// An `UPDATE`.
     Update(Box<BoundUpdate>),
-    /// An `INSERT` (without `ON CONFLICT`).
+    /// An `INSERT`.
     Insert(Box<BoundInsert>),
     /// A statement without a bound form yet; the engine runs it from its kind.
     Other(StatementKind),
@@ -184,11 +184,29 @@ pub struct BoundInsert {
     pub defaults: Vec<(rizzdb_core::ColumnId, String, crate::row_bind::BoundRowExpr)>,
     /// The table's `CHECK` constraints (name, expression over the new row).
     pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
+    /// `ON CONFLICT`: what a row that conflicts with an existing one does instead.
+    pub on_conflict: Option<BoundOnConflict>,
     /// The `RETURNING` list over each new row.
     pub returning: Option<crate::row_bind::BoundReturning>,
     /// The type of each parameter `$1..=$n`.
     pub params: Vec<DataType>,
 }
+
+/// A bound `ON CONFLICT` clause.
+#[derive(Clone, Debug)]
+pub struct BoundOnConflict {
+    /// The arbiter columns, sorted (`None`: any unique constraint).
+    pub target: Option<Vec<rizzdb_core::ColumnId>>,
+    /// `DO UPDATE`: the assignments over the existing and the `EXCLUDED` row, and the
+    /// condition that must hold for the update; `None` is `DO NOTHING`.
+    pub update: Option<ConflictUpdate>,
+}
+
+/// The assignments of `ON CONFLICT DO UPDATE` and its `WHERE` condition.
+pub type ConflictUpdate = (
+    Vec<(rizzdb_core::ColumnId, BoundAssign)>,
+    Option<crate::row_bind::BoundRowExpr>,
+);
 
 /// The rows an `INSERT` writes.
 #[derive(Clone, Debug)]
@@ -266,7 +284,7 @@ pub fn bind(
             table,
             columns,
             source,
-            on_conflict: None,
+            on_conflict,
             returning,
         } => {
             return bind_insert(
@@ -276,6 +294,7 @@ pub fn bind(
                 table,
                 columns.as_deref(),
                 source,
+                on_conflict.as_ref(),
                 returning.as_deref(),
             );
         }
@@ -567,6 +586,7 @@ fn bind_insert(
     table: &str,
     columns: Option<&[String]>,
     source: &crate::parser::InsertSource,
+    on_conflict: Option<&crate::parser::OnConflictClause>,
     returning: Option<&[crate::parser::SelectItem]>,
 ) -> Result<BoundStatement> {
     use crate::parser::{InsertSource, InsertValue, SqlExpr};
@@ -647,10 +667,13 @@ fn bind_insert(
                 BoundInsertSource::Select(Box::new(bound))
             }
         };
+        let conflict = on_conflict
+            .map(|oc| bind_on_conflict(&def, oc, params))
+            .transpose()?;
         let returning = returning
             .map(|items| crate::row_bind::bind_returning(&def, items, params))
             .transpose()?;
-        Ok(Some((source, returning)))
+        Ok(Some((source, conflict, returning)))
     };
     let Some(mut bound) = bind_all(&mut params)? else {
         return Ok(BoundStatement::Other(parsed.kind()));
@@ -664,7 +687,7 @@ fn bind_insert(
         };
         bound = again;
     }
-    let (source, returning) = bound;
+    let (source, on_conflict, returning) = bound;
     if let BoundInsertSource::Select(sel) = &source {
         check_final_types(sel)?;
     }
@@ -682,12 +705,117 @@ fn bind_insert(
         slots,
         source,
         defaults,
+        on_conflict,
         returning,
         params: params
             .into_iter()
             .map(|p| p.unwrap_or(DataType::Text))
             .collect(),
     })))
+}
+
+fn bind_on_conflict(
+    def: &rizzdb_core::TableDef,
+    oc: &crate::parser::OnConflictClause,
+    params: &mut [Option<DataType>],
+) -> Result<BoundOnConflict> {
+    use crate::parser::{ConflictAction, SqlExpr, SqlUpdateExpr};
+    use crate::row_bind::{RowBinder, RowClause, RowScope};
+    let target = match &oc.target_columns {
+        None => None,
+        Some(cols) => {
+            if cols.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: "ON CONFLICT column list cannot be empty".to_owned(),
+                });
+            }
+            let mut ids = Vec::with_capacity(cols.len());
+            for name in cols {
+                let id = def
+                    .live_column_named(name)
+                    .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                if ids.contains(&id) {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "column {name:?} specified more than once in ON CONFLICT target"
+                        ),
+                    });
+                }
+                ids.push(id);
+            }
+            ids.sort();
+            Some(ids)
+        }
+    };
+    let ConflictAction::DoUpdate {
+        assignments,
+        filter,
+    } = &oc.action
+    else {
+        return Ok(BoundOnConflict {
+            target,
+            update: None,
+        });
+    };
+    let binder = RowBinder::new(RowScope::Conflict(def))?;
+    let set = RowClause {
+        place: "in ON CONFLICT DO UPDATE SET",
+        params: true,
+    };
+    let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
+    for (name, expr) in assignments {
+        let id = def
+            .live_column_named(name)
+            .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+        if out.iter().any(|(prev, _)| *prev == id) {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "column {name:?} assigned more than once in ON CONFLICT DO UPDATE"
+                ),
+            });
+        }
+        let ty = def.columns[id.index()].data_type;
+        let assign = match expr {
+            SqlUpdateExpr::Default => {
+                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
+                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
+                    None => None,
+                })
+            }
+            SqlUpdateExpr::DecimalLiteral(text) => {
+                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                    Some(v) => v,
+                    None => finite_float(text)?,
+                })
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
+                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
+            SqlUpdateExpr::Expr(e) => {
+                hint_param(e, ty, params);
+                BoundAssign::Expr(binder.bind_inferring(e, set, params)?)
+            }
+        };
+        out.push((id, assign));
+    }
+    let filter = filter
+        .as_ref()
+        .map(|f| {
+            binder.bind_inferring(
+                f,
+                RowClause {
+                    place: "in ON CONFLICT WHERE",
+                    params: true,
+                },
+                params,
+            )
+        })
+        .transpose()?;
+    Ok(BoundOnConflict {
+        target,
+        update: Some((out, filter)),
+    })
 }
 
 /// The float of the decimal literal `text`, which must be finite.

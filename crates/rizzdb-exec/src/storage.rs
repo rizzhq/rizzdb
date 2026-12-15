@@ -471,6 +471,35 @@ pub trait Writer: Storage {
     /// The write's error.
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
 
+    /// The unique indexes of `t` ready for use: each one's id and columns.
+    fn unique_indexes(&self, t: TableId) -> Vec<(rizzdb_core::IndexId, Vec<ColumnId>)>;
+
+    /// The id of the row of `t` whose key in the unique index `ix` equals `row`'s.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn row_id_by_unique_index(
+        &self,
+        t: TableId,
+        ix: rizzdb_core::IndexId,
+        row: &rizzdb_core::Row,
+    ) -> Result<Option<RowId>>;
+
+    /// The row `id` of `t`, in the transaction's view.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn row(&self, t: TableId, id: RowId) -> Result<Option<rizzdb_core::Row>>;
+
+    /// Replaces the row `id` of `t` with `row`.
+    ///
+    /// # Errors
+    ///
+    /// The write's error (a duplicate key, a violated column invariant).
+    fn update_row(&mut self, t: TableId, id: RowId, row: rizzdb_core::Row) -> Result<()>;
+
     /// Inserts `row` (every column, dropped ones `NULL`) into `t`.
     ///
     /// # Errors
@@ -513,6 +542,30 @@ impl Writer for Txn<'_> {
 
     fn insert_row(&mut self, t: TableId, row: rizzdb_core::Row) -> Result<RowId> {
         Txn::insert(self, t, row)
+    }
+
+    fn unique_indexes(&self, t: TableId) -> Vec<(rizzdb_core::IndexId, Vec<ColumnId>)> {
+        self.active_unique_indexes_of(t)
+            .into_iter()
+            .map(|ix| (ix.id, ix.columns().to_vec()))
+            .collect()
+    }
+
+    fn row_id_by_unique_index(
+        &self,
+        t: TableId,
+        ix: rizzdb_core::IndexId,
+        row: &rizzdb_core::Row,
+    ) -> Result<Option<RowId>> {
+        Txn::row_id_by_unique_index(self, t, ix, row)
+    }
+
+    fn row(&self, t: TableId, id: RowId) -> Result<Option<rizzdb_core::Row>> {
+        Txn::get(self, t, id)
+    }
+
+    fn update_row(&mut self, t: TableId, id: RowId, row: rizzdb_core::Row) -> Result<()> {
+        Txn::update(self, t, id, row).map(|_| ())
     }
 
     fn update_rows(

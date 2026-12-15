@@ -87,7 +87,7 @@ pub struct PreparedWrite {
 ///
 /// # Errors
 ///
-/// None yet; planning errors of later stages.
+/// `InvalidQuery` for `ON CONFLICT` columns no unique constraint matches.
 pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
     Ok(match stmt {
         BoundStatement::Delete(d) => {
@@ -111,7 +111,7 @@ pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Optio
             if let rizzdb_sql::BoundInsertSource::Select(sel) = &mut i.source {
                 decorrelate::decorrelate(sel);
             }
-            dml::plan_insert(&i).map(|plan| PreparedWrite {
+            dml::plan_insert(&i, writer)?.map(|plan| PreparedWrite {
                 params: i.params.clone(),
                 plan,
             })

@@ -984,3 +984,50 @@ fn insert_values_and_select_with_defaults_and_returning() {
     // A duplicate key fails the statement.
     assert!(write(&e, "INSERT INTO t VALUES (1, 'x', NULL)", &[]).is_err());
 }
+
+#[test]
+fn insert_on_conflict_do_nothing_and_do_update() {
+    let e = engine();
+    assert_eq!(
+        write(
+            &e,
+            "INSERT INTO t VALUES (1, 'x', 5), (20, 'y', 6) ON CONFLICT DO NOTHING",
+            &[]
+        )
+        .unwrap(),
+        (1, None)
+    );
+    let (n, ret) = write(
+        &e,
+        "INSERT INTO t VALUES (2, 'z', 7), (21, 'w', 8) ON CONFLICT (k) \
+         DO UPDATE SET v = t.v || excluded.v, n = excluded.n WHERE t.k < 10 RETURNING k, v, n",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(
+        ret.unwrap(),
+        vec![
+            vec![Value::Int64(2), Value::text("v2z"), Value::Int64(7)],
+            vec![Value::Int64(21), Value::text("w"), Value::Int64(8)]
+        ]
+    );
+    // A row updated twice in one statement fails it.
+    assert!(
+        write(
+            &e,
+            "INSERT INTO t VALUES (3, 'a', 1), (3, 'b', 2) ON CONFLICT (k) DO UPDATE SET n = 0",
+            &[]
+        )
+        .is_err()
+    );
+    // No unique constraint on `v`.
+    let txn = e.begin();
+    let bound = rizzdb_sql::bind(
+        &rizzdb_sql::parse("INSERT INTO t VALUES (1, 'a', 1) ON CONFLICT (v) DO NOTHING").unwrap(),
+        &Cat(&txn),
+        &[],
+    )
+    .unwrap();
+    assert!(prepare_write(&bound, &txn).is_err());
+}
