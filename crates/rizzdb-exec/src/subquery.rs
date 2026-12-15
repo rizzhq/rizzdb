@@ -94,7 +94,7 @@ fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
 }
 
 /// Calls `f` on each clause expression of `s` (not its `FROM` items' or arms' statements).
-fn for_each_expr_mut(s: &mut BoundSelect, f: &mut dyn FnMut(&mut TypedExpr)) {
+pub(crate) fn for_each_expr_mut(s: &mut BoundSelect, f: &mut dyn FnMut(&mut TypedExpr)) {
     for j in &mut s.joins {
         if let Some(on) = &mut j.on {
             f(on);
