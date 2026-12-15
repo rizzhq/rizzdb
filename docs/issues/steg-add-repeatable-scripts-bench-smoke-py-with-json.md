@@ -3,7 +3,7 @@ id: ISS-steg
 title: "Add repeatable scripts/bench-smoke.py with JSON baseline diff"
 status: planned
 priority: P2
-milestone: MS-0031
+milestone: MS-0037
 depends: []
 created: 2026-12-14
 ---

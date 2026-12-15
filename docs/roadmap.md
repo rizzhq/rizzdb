@@ -14,31 +14,38 @@ scripts/records.py issue next                       # what to work on
 ## Now
 
 - [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
-  open P0s `ISS-0wfc` and `ISS-4dv9` first, then central `QueryLimits` & iterative `Drop`
-  (`ISS-w8pv`), streaming `Txn` cursors (`ISS-4gts`) with a deny lint on monolithic read APIs
-  (`ISS-v17h`), one `SqlBinder` namespace (`ISS-1mda`) feeding describe (`ISS-vjtv`) and typed
-  subquery/`UNION` handling (`ISS-g9mk`), bound correlated subqueries (`ISS-4k7w`), and one
-  `Operator` pipeline replacing the `expr_eval` fallback interpreter (`ISS-gkw3`); then the rest
-  of exit criterion 2: routing from the bound plan (`ISS-kff7`), executors on the bound statement
-  (`ISS-ft80`), bound derived tables and CTEs (`ISS-xdq4`) and their flattening (`ISS-zkp7`), DML and primary-key fast-path name resolution through the binder (`ISS-xyhn`, `ISS-29pn`), and a lint on AST name/type resolution (`ISS-hdw2`), before a second closeout
-  audit; precedes `MS-0023`.
+  in review; all issues done, awaiting the nightly run and the user's sign-off. Its zero-P0
+  audit criterion is closed by the user's decision without a further audit round (ADR-0077).
 
 ## Next
-- [MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md):
-  catalogue every behavioural difference from PostgreSQL in supported features against the
-  reference PostgreSQL (`ISS-mqxj`), decide keep (with reason/ADR) or close for each and pin it
-  with a test (`ISS-208r`), starting with integer width typing (`ISS-hn93`); precedes `MS-0023`.
-- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
-  scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
-  `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`
-  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), and repeatable
-  `scripts/bench-smoke.py` (`ISS-steg`).
-- [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
-  `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
-  (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
-  parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto standalone
-  `rizzdb-server` over `pgwire` (`ISS-gax7`), production GCP deployment (`ISS-c30j`), and
-  operational `docs/server.md`.
+
+The engine is restructured towards the [target architecture](target-architecture.md)
+(ADR-0077) before new features; the milestones below run in this order.
+
+- [MS-0036 — Target architecture decisions and prototypes](milestones/0036-target-architecture-decisions-and-prototypes.md):
+  the open design decisions as ADRs backed by prototypes: plan algebra (`ISS-7zqe`), push or
+  pull pipeline (`ISS-pygb`), explicit query context (`ISS-cm08`), bitmap segment or in-run
+  index (`ISS-jcnp`), multi-record transactions (`ISS-nand`), row locks (`ISS-zmk2`).
+- [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
+  the gates that replace the audit loop: type/value agreement oracle (`ISS-jazp`),
+  resource-bound fuzzing under memory and time caps (`ISS-vtqh`), the seeded deterministic
+  executor (`ISS-z1aa`), repeatable `scripts/bench-smoke.py` (`ISS-steg`).
+- [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
+  final types after bind and a private AST (`ISS-zrk8`), an old-versus-new differential
+  (`ISS-0brb`), the new engine in vertical slices (`ISS-d0dh`, `ISS-kwcs`, `ISS-rsr8`,
+  `ISS-b98m`, `ISS-k3xb`), then the switch and deletion of the old routes (`ISS-zsh6`).
+- [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
+  index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record
+  transactions with spill (`ISS-d87v`), write-set bounds (`ISS-rphf`), row locks (`ISS-609p`).
+- [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md):
+  an index-versus-scan oracle (`ISS-11ja`), bitmap (`ISS-kjhz`), JSON (`ISS-kbja`) and FTS
+  (`ISS-wwe3`) segments, then deletion of the resident writer and sidecar rebuild (`ISS-hxy9`).
+- [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md):
+  one memory manager (`ISS-gb38`), evictable run metadata (`ISS-eb22`), out-of-row large
+  values (`ISS-ysfa`), catalog and format follow-ups (`ISS-49xd`, `ISS-bxvb`, `ISS-25bb`).
+
+After the restructuring, in this order:
+
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
   whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
@@ -48,12 +55,22 @@ scripts/records.py issue next                       # what to work on
   `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
   `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
   (`ISS-tqcm`).
+- [MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md):
+  catalogue every behavioural difference from PostgreSQL in supported features against the
+  reference PostgreSQL (`ISS-mqxj`), decide keep (with reason/ADR) or close for each and pin it
+  with a test (`ISS-208r`), starting with integer width typing (`ISS-hn93`).
+- [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
+  `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
+  (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
+  parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto standalone
+  `rizzdb-server` over `pgwire` (`ISS-gax7`), production GCP deployment (`ISS-c30j`), and
+  operational `docs/server.md`.
 - [MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):
   schemas and query shapes of open-source apps that run PostgreSQL + ClickHouse / OpenSearch
   today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured on RizzDB against the
   reference databases; after `MS-0023`, `UUID` / `TIMESTAMPTZ` (`ISS-6bgk`) and ideally `MS-0010`.
 - [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
-  seeded deterministic executor (`ISS-z1aa`) and whole-engine simulator (`ISS-5twg`), stateful &
+  whole-engine simulator (`ISS-5twg`) on the `MS-0037` executor, stateful &
   configuration-metamorphic tests (`ISS-fv1n`), Hegel pilot (`ISS-hktr`), continuous fuzzing
   (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), mutation/coverage (`ISS-stkb`),
   Miri/sanitizers/Kani (`ISS-pgq2`), hostile-environment faults (`ISS-cc21`), and online
@@ -62,6 +79,10 @@ scripts/records.py issue next                       # what to work on
   primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
   cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
   stability / versioning contract & cross-version upgrade transitions (`ISS-t5ag`).
+- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
+  scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
+  `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`
+  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`).
 
 ## Later
 

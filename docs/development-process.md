@@ -43,6 +43,7 @@ fresh session so it begins with clean context.
 | --- | --- | --- |
 | Architecture | `docs/architecture.md` | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
 | Positioning | `docs/positioning.md` | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
+| Target architecture | `docs/target-architecture.md` | The design the engine is being restructured towards (ADR-0077): product envelope, principles, query engine, commit path, index segments, exit gates |
 | Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
@@ -86,7 +87,7 @@ The next issue is the one in progress, else a P0 issue of any milestone or none,
 highest priority (then oldest created, then lowest id) planned issue of the active milestone;
 only one whose dependencies are done (`scripts/records.py issue next`). P0 is for urgent work
 outside the milestone order: a data-safety, liveness or resource-bound defect, a public API defect,
-a blocker of the work ([issues](issues/README.md)).
+a blocker of the work; [issues](issues/README.md) defines each class.
 
 1. **When picking an issue:** `scripts/records.py issue start ISS-XXXX` (sets `status:
    in-progress`), committed with the first work, measurements and probes included: the status
@@ -146,13 +147,18 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   grepping all sibling paths in the same subsystem and fix the entire class in one commit,
   accompanied by a fast (< 1 s) permanent regression test covering both `Lsm` and `Column`
   storage where applicable.
-- **Scoped blind Red-Team before milestone close:** on milestones that change storage,
-  transactions, SQL semantics, or server/pgwire, run fresh read-only agents split across the
-  affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics, Server/pgwire)
-  with no access to `docs/reviews/`, `docs/issues/`, `docs/milestones/`, or `git log`, asked to
-  report only verifiable P0/P1 defects with a concrete trigger path. If a follow-up round is
-  needed, **re-audit only domains that changed or had P0s** — skip domains that already passed
-  cleanly and were untouched.
+- **Oracles are the gate, audits feed them:** a milestone's correctness gate is a set of
+  permanent automatic oracles (differentials, type/value agreement, resource-bound fuzzing,
+  index-versus-scan agreement, crash recovery) that run in CI, not a count of audit findings
+  ([target architecture](target-architecture.md#7-verification-and-exit-gates), ADR-0077).
+- **Scoped blind Red-Team as a source of oracle cases:** on milestones that change storage,
+  transactions, SQL semantics, or server/pgwire, one round of fresh read-only agents split
+  across the affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics,
+  Server/pgwire) with no access to `docs/reviews/`, `docs/issues/`, `docs/milestones/`, or
+  `git log`, asked to report only verifiable P0/P1 defects with a concrete trigger path. Each
+  confirmed finding is fixed as a class and turned into an oracle case or generator rule; a
+  milestone does not use "an audit round with zero findings" as an exit criterion, and rounds
+  are not repeated until one comes back empty.
 - **Rule of 3 (refactor instead of patching):** when P0 defects return to the same module or
   invariant three or more times across 1–2 milestones, stop point-patching and schedule a
   structural consolidation issue that enforces the invariant by construction (typed IR, shared
