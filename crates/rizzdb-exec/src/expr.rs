@@ -112,7 +112,7 @@ pub fn eval_row(
         TypedExpr::Literal(v, _) => Ok(v.clone()),
         TypedExpr::Param { index, .. } => env
             .params
-            .get(usize::from(*index).wrapping_sub(1))
+            .get(index.wrapping_sub(1))
             .cloned()
             .ok_or_else(|| invalid(format!("no value for parameter ${index}"))),
         TypedExpr::Cast { expr, target } => {
