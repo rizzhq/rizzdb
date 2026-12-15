@@ -71,8 +71,8 @@ pub trait Storage {
     /// The read's error.
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch>;
 
-    /// The rows of `t` whose primary key falls in `range` that `keep` keeps, in `RowId`
-    /// order.
+    /// The rows of `t` whose primary key falls in `range` that `keep` keeps: in key order when
+    /// it keeps all, else in `RowId` order.
     ///
     /// # Errors
     ///
@@ -153,6 +153,15 @@ impl Storage for Txn<'_> {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
+        if matches!(keep, IndexKeep::All) {
+            return Ok(Box::new(KeyOrder {
+                txn: self,
+                def: Txn::table_def(self, t)?,
+                range: Some(range.clone()),
+                ask: 64,
+                columns,
+            }));
+        }
         Ok(Box::new(Txn::scan_range_cursor(
             self, t, range, keep, columns,
         )?))
@@ -168,5 +177,64 @@ impl Storage for Txn<'_> {
         Ok(Box::new(Txn::index_ranges_cursor(
             self, i, ranges, keep, false, columns,
         )?))
+    }
+}
+
+/// A primary-key range read in key order, the transaction's own writes merged: one chunk
+/// per pull, the next resuming after the last key read.
+struct KeyOrder<'a> {
+    txn: &'a Txn<'a>,
+    def: Arc<TableDef>,
+    /// What is left to read; `None` once done.
+    range: Option<KeyRange>,
+    /// Rows asked of the next chunk, doubling up to the storage's chunk cap.
+    ask: usize,
+    columns: &'a [ColumnId],
+}
+
+impl Iterator for KeyOrder<'_> {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Result<Batch>> {
+        let range = self.range.take()?;
+        let mut rows = Vec::new();
+        let read = self
+            .txn
+            .scan_range_chunks(self.def.id, &range, Some(self.ask), |chunk| {
+                rows = chunk;
+                Ok(false)
+            });
+        if let Err(e) = read {
+            return Some(Err(e));
+        }
+        let last = rows.last()?;
+        let Some(key) = self.def.key_of(&last.1) else {
+            return Some(Err(rizzdb_core::Error::InvalidQuery {
+                message: "a row of a primary-key range has no key".to_owned(),
+            }));
+        };
+        self.range = Some(KeyRange {
+            lower: std::ops::Bound::Excluded(key),
+            upper: range.upper,
+        });
+        self.ask = self.ask.saturating_mul(2).min(1024);
+        let mut columns: Vec<rizzdb_core::Column> = self
+            .columns
+            .iter()
+            .map(|c| {
+                rizzdb_core::Column::with_capacity(
+                    self.def.columns[c.index()].data_type,
+                    rows.len(),
+                )
+            })
+            .collect();
+        let mut row_ids = Vec::with_capacity(rows.len());
+        for (id, row) in &rows {
+            row_ids.push(*id);
+            for (col, c) in columns.iter_mut().zip(self.columns) {
+                col.push(&row.values()[c.index()]);
+            }
+        }
+        Some(Ok(Batch { row_ids, columns }))
     }
 }

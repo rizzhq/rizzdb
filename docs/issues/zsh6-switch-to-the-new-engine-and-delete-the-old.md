@@ -21,7 +21,5 @@ Also deleted with the old routes: `reconcile_result_columns` and `reconcile_sort
 Behavior the old engine shows and tests rely on, to keep or to change deliberately at the
 switch (seen running the push suite with `RIZZDB_ENGINE=new`):
 
-- `LIMIT` / `OFFSET` without `ORDER BY` over a primary-key range returns the first rows in key
-  order (own uncommitted writes merged in key order); the new engine reads in `RowId` order.
 - `SqlQueryStats` (`rows_fetched`, the physical plan line) and `EXPLAIN ANALYZE` counters are the
   old engine's; tests reading them need the new engine's equivalents.
