@@ -1,12 +1,13 @@
 ---
 id: ISS-d0dh
 title: "Engine slice 1: single-table plans with every access path, plan cache and streaming"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0038
 depends: [ISS-zrk8, ISS-0brb]
 created: 2026-12-15
 adrs: [ADR-0041, ADR-0080]
+closed: 2026-12-15
 ---
 
 # ISS-d0dh — Engine slice 1: single-table plans with every access path, plan cache and streaming
@@ -57,3 +58,36 @@ First slice of the new engine: scan, filter, projection, sort, limit and distinc
   the statements this slice covers, with the `COMPARED` count reported by the closeout.
 - Benchmarks: the four suites of MS-0032 on the bench host, old engine versus
   `RIZZDB_ENGINE=new`, builds alternated, median per benchmark, none more than 10% slower.
+
+## Outcome
+
+- **Coverage and shape (deviation).** `rizzdb-exec` runs a covered single-table `SELECT` as one
+  `SelectPlan` (`select.rs`): a source (table read, no table, later the aggregate row), the
+  filter, outputs, sort, distinct, offset and limit, with point reads of the whole key answered
+  straight from the stored row. The spec's `logical` / `optimizer` / `ops` modules became
+  `select.rs` (plan and pipeline), `access.rs` (facts of the filter, the access paths and their
+  price), `fts.rs` (full-text matches and top-K pages), `storage.rs` (the `Storage` trait for
+  `Txn`) and `cache.rs` (the plan cache); the staged optimizer of ADR-0079 lands as the slices
+  bring joins.
+- **Access paths.** Table scan with pushed value ranges; primary-key point, point set and range
+  (key order kept, keys only when no column is read); ordered-index ranges and `IN` sets with
+  keep rules for `ORDER BY … LIMIT`; bitmap intersections; JSON-path bitmap candidates; full-text
+  matches and ranked top-K pages; index extremes. A choice that depends on a parameter is
+  resolved at execution. Not ported: the old JSON ordered top-N and `LIKE` prefix pushdown (the
+  filter answers them on a scan).
+- **Plan cache and routing.** `cache::PlanCache` keyed by text, parameter types and catalog
+  version; a prepared statement memoizes its plan. `RIZZDB_ENGINE=new` routes covered `SELECT`s
+  through it; the statement time is read only when a statement reads it.
+- **Differential: MET.** Zero differences; the closeout compared 2,429 statements in the pre-push
+  suite and 8,760 in the release differentials.
+- **Benchmarks: NOT MET for one metric.** Bench host, `engine-ab-4` (commit `0697494`, five
+  interleaved rounds; its A/A half had no metric over 10%): every routed metric within 10% or
+  faster (`sql_pk_point` −56%, `sql_pk_in_50` −41%, `sql_fts_topk_bm25` −27%, `sql_pk_range_100`
+  −18%, `oltp/3b` −15%, `sql_pk_range_5000_rows` +0.3% after the row-cache fix below), except
+  `oltp/2d. Point read (prepared SQL)` at +15% (+12% to +16% over four runs), which a devbox does
+  not reproduce. Unrouted DML metrics moved by up to +68% (`fts_update_docs`) against ±14% in the
+  A/A half. Both are ISS-f7e6, which the switch (ISS-zsh6) now depends on.
+- **Fixes found by the gate.** One-key point reads go from the stored row to the output columns;
+  key-ordered range reads skip a row cache too small to serve half a chunk (it cost the range
+  read 240 instructions a key once point reads had filled it); the statement clock is read
+  lazily; `engine-ab` runs an A/A comparison before the A/B one.
