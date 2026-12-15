@@ -13,6 +13,11 @@ use rizzdb_txn::Txn;
 
 /// A snapshot to query: a read-write or read-only transaction (one type, ADR-0017).
 pub trait Reader {
+    /// The transaction this reader reads, when it reads one directly (the new engine's
+    /// storage under the old-versus-new differential).
+    fn as_txn(&self) -> Option<&Txn<'_>> {
+        None
+    }
     /// Resolves a table name.
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// The table's definition.
@@ -942,6 +947,9 @@ pub(crate) fn rows_batch(def: &TableDef, rows: &[(RowId, Row)], columns: &[Colum
 }
 
 impl Reader for Txn<'_> {
+    fn as_txn(&self) -> Option<&Txn<'_>> {
+        Some(self)
+    }
     fn table_id(&self, name: &str) -> Result<TableId> {
         self.table(name)
     }

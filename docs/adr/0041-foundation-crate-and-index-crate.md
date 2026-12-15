@@ -276,3 +276,6 @@ the old-versus-new differential; production builds of the old engine do not link
 `rizzdb-query` depends on `rizzdb-exec` unconditionally: the scalar functions and the regex
 engine moved there, and the old engine calls them, so each function has one implementation
 until the switch.
+
+`rizzdb-exec` now depends on `rizzdb-txn` as well: its `Storage` trait (ADR-0079) is
+implemented for `Txn` in `rizzdb-exec`, the crate that defines it.

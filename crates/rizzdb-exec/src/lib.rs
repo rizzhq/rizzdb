@@ -6,75 +6,48 @@
 //! feature every covered statement runs through both engines and their results are compared
 //! (the old-versus-new differential).
 
+pub mod ctx;
 pub mod expr;
 pub mod funcs;
 mod regex;
+mod select;
+pub mod storage;
 
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::semantics::CastRegistry;
-use rizzdb_core::{DataType, Error, Result, Value};
-use rizzdb_sql::{BoundQuery, BoundSelect, BoundStatement, TypedExpr};
+use rizzdb_core::{DataType, Error, Result, ResultBatch, Value};
+use rizzdb_sql::BoundStatement;
+
+use crate::ctx::QueryCtx;
+use crate::expr::Env;
+use crate::storage::Storage;
 
 /// A statement prepared for execution: its plan, reusable with any parameter values of its
 /// parameter types.
 #[derive(Clone, Debug)]
 pub struct Prepared {
     params: Vec<DataType>,
-    plan: Plan,
+    columns: Vec<(String, DataType)>,
+    plan: select::SelectPlan,
 }
 
-#[derive(Clone, Debug)]
-enum Plan {
-    /// One row of constant expressions (`SELECT` without `FROM`).
-    Row {
-        columns: Vec<(String, DataType)>,
-        exprs: Vec<TypedExpr>,
-    },
-}
+/// The output batches of an execution, pulled one at a time; dropping it stops the reads.
+pub type Output<'a> = Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>;
 
 /// Prepares `stmt`, or `None` when its shape is not covered yet.
+///
+/// # Errors
+///
+/// None yet; planning errors of later stages.
 pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     let BoundStatement::Query(q) = stmt else {
         return Ok(None);
     };
-    Ok(plan_query(q).map(|plan| Prepared {
+    Ok(select::plan(&q.select, &q.columns).map(|plan| Prepared {
         params: q.params.clone(),
+        columns: q.columns.clone(),
         plan,
     }))
-}
-
-fn plan_query(q: &BoundQuery) -> Option<Plan> {
-    let s = &q.select;
-    if !is_single_row(s) {
-        return None;
-    }
-    let exprs: Vec<TypedExpr> = s.projections.iter().map(|p| p.expr.clone()).collect();
-    exprs.iter().all(is_constant).then(|| Plan::Row {
-        columns: q.columns.clone(),
-        exprs,
-    })
-}
-
-/// A `SELECT` of one row: no relation, filter, grouping, ordering, limit or set operation.
-fn is_single_row(s: &BoundSelect) -> bool {
-    s.from.is_none()
-        && s.joins.is_empty()
-        && s.ctes.is_empty()
-        && s.filter.is_none()
-        && s.group_by.is_empty()
-        && s.having.is_none()
-        && s.order_by.is_empty()
-        && s.limit.is_none()
-        && s.offset.is_none()
-        && s.limit_expr.is_none()
-        && s.offset_expr.is_none()
-        && s.unions.is_empty()
-        && !s.distinct
-}
-
-/// The expressions the evaluator covers so far: constants and parameters.
-fn is_constant(e: &TypedExpr) -> bool {
-    matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. })
 }
 
 impl Prepared {
@@ -84,8 +57,37 @@ impl Prepared {
         &self.params
     }
 
-    /// Runs the statement with `params`, one value per parameter.
-    pub fn execute(&self, params: &[Value]) -> Result<ResultSet> {
+    /// The output columns.
+    #[must_use]
+    pub fn columns(&self) -> &[(String, DataType)] {
+        &self.columns
+    }
+
+    /// Whether the statement reads the statement time (`now()`, `CURRENT_TIMESTAMP`,
+    /// `CURRENT_DATE`).
+    #[must_use]
+    pub fn reads_clock(&self) -> bool {
+        self.plan.reads_clock()
+    }
+
+    /// Whether a `LIMIT` or `OFFSET` applies without `ORDER BY`, so which rows it returns is
+    /// left open.
+    #[must_use]
+    pub fn limit_without_order(&self) -> bool {
+        self.plan.limit_without_order()
+    }
+
+    /// The base tables the statement reads.
+    pub fn tables(&self) -> impl Iterator<Item = rizzdb_core::TableId> + '_ {
+        self.plan.tables()
+    }
+
+    /// The parameter values as values of the parameter types.
+    ///
+    /// # Errors
+    ///
+    /// Too few values, or a value that does not cast to its parameter's type.
+    pub fn bind_params(&self, params: &[Value]) -> Result<Vec<Value>> {
         if params.len() < self.params.len() {
             return Err(Error::InvalidQuery {
                 message: format!(
@@ -95,78 +97,56 @@ impl Prepared {
                 ),
             });
         }
-        match &self.plan {
-            Plan::Row { columns, exprs } => {
-                let row = exprs
-                    .iter()
-                    .zip(columns)
-                    .map(|(e, (_, dt))| eval_constant(e, *dt, params))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(ResultSet::from_rows(columns.clone(), vec![row]))
-            }
-        }
+        params
+            .iter()
+            .zip(self.params.iter().map(Some).chain(std::iter::repeat(None)))
+            .map(|(v, dt)| match dt {
+                Some(dt) if *v != Value::Null && !dt.admits(v) => {
+                    CastRegistry::cast_scalar(v.clone(), *dt)
+                }
+                _ => Ok(v.clone()),
+            })
+            .collect()
     }
-}
 
-/// A constant or a parameter, as a value of `dt`, the type the binder gave it.
-fn eval_constant(e: &TypedExpr, dt: DataType, params: &[Value]) -> Result<Value> {
-    let v = match e {
-        TypedExpr::Literal(v, _) => v.clone(),
-        TypedExpr::Param { index, .. } => params[index - 1].clone(),
-        other => {
-            return Err(Error::InvalidQuery {
-                message: format!("not a constant: {other:?}"),
-            });
-        }
-    };
-    if v == Value::Null || dt.admits(&v) {
-        Ok(v)
-    } else {
-        CastRegistry::cast_scalar(v, dt)
+    /// Runs the statement with `params` (as [`Prepared::bind_params`] returns them) over
+    /// `storage`, streaming its output.
+    ///
+    /// # Errors
+    ///
+    /// The statement's error before its first batch; later errors come as items.
+    pub fn execute<'a>(
+        &'a self,
+        params: &'a [Value],
+        ctx: &'a QueryCtx,
+        storage: &'a dyn Storage,
+    ) -> Result<Output<'a>> {
+        let env = Env {
+            params,
+            rc: ctx,
+            catalog_funcs: None,
+        };
+        self.plan.run(env, storage)
+    }
+
+    /// Runs the statement and collects its output.
+    ///
+    /// # Errors
+    ///
+    /// The statement's error.
+    pub fn execute_all(
+        &self,
+        params: &[Value],
+        ctx: &QueryCtx,
+        storage: &dyn Storage,
+    ) -> Result<ResultSet> {
+        let params = self.bind_params(params)?;
+        let batches = self
+            .execute(&params, ctx, storage)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ResultSet::new(self.columns.clone(), batches))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rizzdb_sql::ir::EmptyCatalog;
-
-    fn prepared(sql: &str, hints: &[Option<DataType>]) -> Option<Prepared> {
-        let bound =
-            rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &EmptyCatalog, hints).unwrap();
-        prepare(&bound).unwrap()
-    }
-
-    #[test]
-    fn a_row_of_constants_and_parameters() {
-        let p = prepared("SELECT 1, 'a', NULL, $1, $2", &[Some(DataType::Int64)]).unwrap();
-        assert_eq!(p.param_types(), &[DataType::Int64, DataType::Text]);
-        let rs = p
-            .execute(&[Value::Int64(7), Value::Text("x".into())])
-            .unwrap();
-        assert_eq!(
-            rs.to_rows(),
-            vec![vec![
-                Value::Int64(1),
-                Value::Text("a".into()),
-                Value::Null,
-                Value::Int64(7),
-                Value::Text("x".into()),
-            ]]
-        );
-        // A parameter's text is read as its type, as a client's text-format value is.
-        let rs = p.execute(&[Value::Text("8".into()), Value::Null]).unwrap();
-        assert_eq!(rs.to_rows()[0][3], Value::Int64(8));
-        assert!(p.execute(&[Value::Text("x".into()), Value::Null]).is_err());
-        assert!(p.execute(&[]).is_err());
-    }
-
-    #[test]
-    fn uncovered_shapes_prepare_to_none() {
-        assert!(prepared("SELECT 1 + 2", &[]).is_none());
-        assert!(prepared("SELECT 1 UNION SELECT 2", &[]).is_none());
-        assert!(prepared("SELECT 1 LIMIT 1", &[]).is_none());
-        let begin = rizzdb_sql::bind(&rizzdb_sql::parse("BEGIN").unwrap(), &EmptyCatalog, &[]);
-        assert!(prepare(&begin.unwrap()).unwrap().is_none());
-    }
-}
+mod tests;

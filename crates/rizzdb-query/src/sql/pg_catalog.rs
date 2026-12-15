@@ -82,7 +82,7 @@ fn fk_action_rule(action: ForeignKeyAction) -> &'static str {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-enum CatalogView {
+pub(super) enum CatalogView {
     PgNamespace = 0,
     PgClass = 1,
     PgAttribute = 2,
@@ -181,6 +181,11 @@ impl CatalogView {
 
     fn table_id(self) -> TableId {
         TableId::new(CATALOG_TABLE_ID_BASE + self as u32)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(super) fn is_view(id: TableId) -> bool {
+        Self::from_table_id(id).is_some()
     }
 
     fn from_table_id(id: TableId) -> Option<Self> {
@@ -1930,6 +1935,9 @@ fn pg_type_rows() -> Vec<Vec<Value>> {
 }
 
 impl<R: Reader> Reader for CatalogReader<'_, R> {
+    fn as_txn(&self) -> Option<&rizzdb_txn::Txn<'_>> {
+        self.inner.as_txn()
+    }
     fn table_id(&self, name: &str) -> Result<TableId> {
         // Real user tables always win for unqualified names unless no user table exists;
         // schema-qualified `pg_catalog.*` and `information_schema.*` always resolve to views.

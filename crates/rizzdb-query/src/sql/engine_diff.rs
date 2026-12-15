@@ -44,6 +44,9 @@ fn mode() -> Mode {
 /// The new engine's run of a statement, made before the old engine runs it.
 pub(super) struct Shadow {
     new: Result<ResultSet, Error>,
+    /// A `LIMIT` or `OFFSET` over an order the statement leaves open: any rows of the right
+    /// count are a correct answer.
+    rows_open: bool,
 }
 
 /// Runs `stmt` with `params` through the new engine on `reader`; `None` when it is not a
@@ -52,6 +55,7 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
     if mode() == Mode::Off || !matches!(stmt, Statement::Select(_)) {
         return None;
     }
+    let txn = reader.as_txn()?;
     let cat = pg_catalog::CatalogReader::new(reader);
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
     let hints = super::agreement::value_hints(params);
@@ -59,17 +63,68 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
         Err(e) => Err(e),
         Ok(bound) => match rizzdb_exec::prepare(&bound) {
             Err(e) => Err(e),
-            Ok(Some(p)) => p.execute(params),
-            Ok(None) => {
-                UNCOVERED.fetch_add(1, Ordering::Relaxed);
-                if mode() == Mode::Strict {
-                    panic!("old-versus-new engine: the new engine does not cover\n{stmt:?}");
-                }
-                return None;
+            // The statement time differs between the two runs; system tables are not the
+            // new engine's scan sources yet.
+            Ok(Some(p)) if p.reads_clock() || p.tables().any(pg_catalog::CatalogView::is_view) => {
+                return uncovered(stmt);
             }
+            Ok(Some(p)) => {
+                let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
+                    .with_cancel_check(crate::budget::check_cancel);
+                let new = run_bounded(&p, params, &ctx, txn)?;
+                return Some(Shadow {
+                    new,
+                    rows_open: p.limit_without_order(),
+                });
+            }
+            Ok(None) => return uncovered(stmt),
         },
     };
-    Some(Shadow { new })
+    Some(Shadow {
+        new,
+        rows_open: false,
+    })
+}
+
+/// The new engine's result of `p`, or `None` once it passes [`MAX_COMPARED_BYTES`] (not
+/// compared, so not computed further).
+fn run_bounded(
+    p: &rizzdb_exec::Prepared,
+    params: &[Value],
+    ctx: &rizzdb_exec::ctx::QueryCtx,
+    txn: &rizzdb_txn::Txn<'_>,
+) -> Option<Result<ResultSet, Error>> {
+    let params = match p.bind_params(params) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let out = match p.execute(&params, ctx, txn) {
+        Ok(out) => out,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut batches = Vec::new();
+    let mut bytes = 0;
+    for b in out {
+        match b {
+            Ok(b) => {
+                bytes += approx_bytes(std::slice::from_ref(&b));
+                if bytes > MAX_COMPARED_BYTES {
+                    return None;
+                }
+                batches.push(b);
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(ResultSet::new(p.columns().to_vec(), batches)))
+}
+
+fn uncovered(stmt: &Statement) -> Option<Shadow> {
+    UNCOVERED.fetch_add(1, Ordering::Relaxed);
+    if mode() == Mode::Strict {
+        panic!("old-versus-new engine: the new engine does not cover\n{stmt:?}");
+    }
+    None
 }
 
 impl Shadow {
@@ -85,7 +140,31 @@ impl Shadow {
         {
             return;
         }
+        // How much memory a statement may use is the resource oracle's question, not this one.
+        let refused = |e: &Error| {
+            matches!(
+                e,
+                Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. }
+            )
+        };
+        // A prepared statement whose result shape changed under it fails before it runs; the
+        // shadow binds afresh, so there is nothing to compare.
+        let reshaped = |e: &Error| matches!(e, Error::Unsupported { message } if message.contains("must not change result type"));
+        if old.is_err_and(|e| refused(e) || reshaped(e)) || self.new.as_ref().is_err_and(refused) {
+            return;
+        }
         let difference = match (old, &self.new) {
+            (Ok(a), Ok(b)) if self.rows_open => {
+                (a.columns() != b.columns() || a.row_count() != b.row_count()).then(|| {
+                    format!(
+                        "old {} rows of {:?}, new {} rows of {:?}",
+                        a.row_count(),
+                        a.columns(),
+                        b.row_count(),
+                        b.columns()
+                    )
+                })
+            }
             (Ok(a), Ok(b)) => compare_results(a, b),
             (Err(a), Err(b)) if std::mem::discriminant(a) == std::mem::discriminant(b) => None,
             (Err(a), Err(b)) => Some(format!("old error {a}, new error {b}")),
@@ -226,14 +305,22 @@ mod tests {
     fn equal_results_agree_in_any_row_order() {
         let a = rs(DataType::Int64, vec![Value::Int64(1), Value::Int64(2)]);
         let b = rs(DataType::Int64, vec![Value::Int64(2), Value::Int64(1)]);
-        Shadow { new: Ok(b) }.compare(&select(), None, Ok(&a));
+        Shadow {
+            new: Ok(b),
+            rows_open: false,
+        }
+        .compare(&select(), None, Ok(&a));
         let e = Error::InvalidQuery {
             message: "x".into(),
         };
         let e2 = Error::InvalidQuery {
             message: "y".into(),
         };
-        Shadow { new: Err(e2) }.compare(&select(), None, Err(&e));
+        Shadow {
+            new: Err(e2),
+            rows_open: false,
+        }
+        .compare(&select(), None, Err(&e));
     }
 
     #[test]
@@ -241,7 +328,11 @@ mod tests {
     fn a_wrong_row_is_a_difference() {
         let a = rs(DataType::Int64, vec![Value::Int64(1)]);
         let b = rs(DataType::Int64, vec![Value::Int64(2)]);
-        Shadow { new: Ok(b) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+        Shadow {
+            new: Ok(b),
+            rows_open: false,
+        }
+        .compare(&select(), Some("SELECT 1"), Ok(&a));
     }
 
     #[test]
@@ -249,7 +340,11 @@ mod tests {
     fn a_wrong_type_is_a_difference() {
         let a = rs(DataType::Int64, vec![Value::Int64(1)]);
         let b = rs(DataType::Float64, vec![Value::float(1.0)]);
-        Shadow { new: Ok(b) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+        Shadow {
+            new: Ok(b),
+            rows_open: false,
+        }
+        .compare(&select(), Some("SELECT 1"), Ok(&a));
     }
 
     #[test]
@@ -259,7 +354,11 @@ mod tests {
             message: "x".into(),
         };
         let new = Error::NumericOverflow;
-        Shadow { new: Err(new) }.compare(&select(), Some("SELECT 1"), Err(&e));
+        Shadow {
+            new: Err(new),
+            rows_open: false,
+        }
+        .compare(&select(), Some("SELECT 1"), Err(&e));
     }
 
     #[test]
@@ -269,6 +368,10 @@ mod tests {
         let e = Error::InvalidQuery {
             message: "x".into(),
         };
-        Shadow { new: Err(e) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+        Shadow {
+            new: Err(e),
+            rows_open: false,
+        }
+        .compare(&select(), Some("SELECT 1"), Ok(&a));
     }
 }

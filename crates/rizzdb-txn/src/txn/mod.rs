@@ -319,6 +319,15 @@ impl<'e> Txn<'e> {
         }
     }
 
+    /// The catalog version a plan prepared in this transaction may be cached under: the
+    /// snapshot's, or `None` while the transaction holds uncommitted DDL.
+    #[must_use]
+    pub fn plan_catalog_version(&self) -> Option<CatalogVersion> {
+        self.staged_ddl
+            .is_none()
+            .then_some(self.snapshot.catalog_version)
+    }
+
     /// Sets when `commit()` returns (ADR-0023 decision 4): [`Durability::Sync`] (the default)
     /// once the commit is durable and visible, [`Durability::Async`] once it is visible.
     pub fn set_durability(&mut self, durability: Durability) {
