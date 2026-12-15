@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -126,3 +126,25 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
   table's columns with a constant `LIMIT`, every join keyed by a primary key, reads the first
   table in order a window at a time.
 - Semi and anti joins stay on the old engine until the `Apply` decorrelation slice.
+
+### 2026-12-15, ISS-rsr8
+
+- Subqueries are not a separate executor. A `WITH` reference becomes the derived table of its
+  item, planned where it is read; a derived table, a table function and a `UNION` (its arms one
+  source, deduplicated up to the last arm without `ALL`) are plan sources like a table.
+- A subquery that reads no outer row runs once per execution, before its statement: its value
+  (a scalar, a truth value, an `IN` set, an array) replaces it and the statement is planned
+  with those values, so access paths see them as constants.
+- A correlated `[NOT] EXISTS` or `IN` that is a `WHERE` conjunct becomes a semi- or anti-join
+  with a derived table of the subquery's `FROM` columns (through its conjuncts that read no
+  outer row); its correlated conjuncts are the join's `ON`. A subquery that groups,
+  aggregates or limits is not rewritten.
+- Every other correlated subquery is applied: the statement's `FROM` rows (through its other
+  conjuncts) become a derived table followed by a column per subquery, computed once per
+  distinct value of the outer columns it reads, which are parameters after the statement's
+  own; the statement's clauses read those columns. In an aggregating statement the
+  subqueries apply to the aggregation's rows and read its grouped columns.
+- Not applied, so still on the old engine: a subquery under `CASE`, `AND` or `OR` (evaluated
+  only where the branch is taken), an aggregate of outer columns in a subquery (an aggregate of
+  the outer statement), a correlated subquery inside an aggregate's argument, and a correlated
+  `IN` outside a `WHERE` conjunct.

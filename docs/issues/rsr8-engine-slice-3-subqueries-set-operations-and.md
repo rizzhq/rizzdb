@@ -6,6 +6,7 @@ priority: P1
 milestone: MS-0038
 depends: [ISS-kwcs]
 created: 2026-12-15
+adrs: [ADR-0079]
 ---
 
 # ISS-rsr8 — Engine slice 3: subqueries, set operations and CTEs
