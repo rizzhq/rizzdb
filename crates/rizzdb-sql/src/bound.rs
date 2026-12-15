@@ -127,6 +127,8 @@ pub enum BoundStatement {
     Delete(Box<BoundDelete>),
     /// An `UPDATE`.
     Update(Box<BoundUpdate>),
+    /// An `INSERT` (without `ON CONFLICT`).
+    Insert(Box<BoundInsert>),
     /// A statement without a bound form yet; the engine runs it from its kind.
     Other(StatementKind),
 }
@@ -167,6 +169,37 @@ pub struct BoundUpdate {
     pub params: Vec<DataType>,
 }
 
+/// A bound `INSERT`.
+#[derive(Clone, Debug)]
+pub struct BoundInsert {
+    /// The table.
+    pub table: rizzdb_core::TableId,
+    /// Its definition in the catalog the statement was bound against.
+    pub def: std::sync::Arc<rizzdb_core::TableDef>,
+    /// The columns the source fills, in order.
+    pub slots: Vec<rizzdb_core::ColumnId>,
+    /// The rows to insert.
+    pub source: BoundInsertSource,
+    /// The default expression of each column that has one (SQL text, bound constant).
+    pub defaults: Vec<(rizzdb_core::ColumnId, String, crate::row_bind::BoundRowExpr)>,
+    /// The table's `CHECK` constraints (name, expression over the new row).
+    pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
+    /// The `RETURNING` list over each new row.
+    pub returning: Option<crate::row_bind::BoundReturning>,
+    /// The type of each parameter `$1..=$n`.
+    pub params: Vec<DataType>,
+}
+
+/// The rows an `INSERT` writes.
+#[derive(Clone, Debug)]
+pub enum BoundInsertSource {
+    /// `VALUES`: each row's values for the leading slots (a short row leaves the rest to
+    /// their defaults).
+    Values(Vec<Vec<BoundAssign>>),
+    /// A query whose columns fill the slots.
+    Select(Box<BoundSelect>),
+}
+
 /// The new value of an assigned column.
 #[derive(Clone, Debug)]
 pub enum BoundAssign {
@@ -175,7 +208,7 @@ pub enum BoundAssign {
     Default(Option<(String, crate::row_bind::BoundRowExpr)>),
     /// A value fixed at binding: a decimal or text literal parsed for the column's type.
     Literal(Value),
-    /// An expression over the old row.
+    /// An expression over the old row (a constant in `VALUES`).
     Expr(crate::row_bind::BoundRowExpr),
 }
 
@@ -226,6 +259,23 @@ pub fn bind(
                 table,
                 assignments,
                 filter.as_ref(),
+                returning.as_deref(),
+            );
+        }
+        Statement::Insert {
+            table,
+            columns,
+            source,
+            on_conflict: None,
+            returning,
+        } => {
+            return bind_insert(
+                parsed,
+                catalog,
+                param_hints,
+                table,
+                columns.as_deref(),
+                source,
                 returning.as_deref(),
             );
         }
@@ -418,7 +468,7 @@ fn update_clauses(
     params: &mut [Option<DataType>],
 ) -> Result<UpdateClauses> {
     use crate::parser::{SqlExpr, SqlUpdateExpr};
-    use crate::row_bind::{BoundRowExpr, RowBinder, RowClause, RowScope};
+    use crate::row_bind::{RowBinder, RowClause, RowScope};
     let binder = RowBinder::new(RowScope::Table(def))?;
     let set = RowClause {
         place: "in UPDATE SET expression",
@@ -438,17 +488,7 @@ fn update_clauses(
         let assign = match expr {
             SqlUpdateExpr::Default => {
                 BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((
-                        sql.clone(),
-                        BoundRowExpr::bind(
-                            &crate::parser::parse_sql_expr(sql)?,
-                            RowScope::Constant,
-                            RowClause {
-                                place: "in DEFAULT expression",
-                                params: false,
-                            },
-                        )?,
-                    )),
+                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
                     None => None,
                 })
             }
@@ -462,16 +502,52 @@ fn update_clauses(
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
-            SqlUpdateExpr::Expr(e) => BoundAssign::Expr(binder.bind_inferring(e, set, params)?),
+            SqlUpdateExpr::Expr(e) => {
+                hint_param(e, ty, params);
+                BoundAssign::Expr(binder.bind_inferring(e, set, params)?)
+            }
         };
         out.push((id, assign));
     }
-    let check = RowClause {
+    let checks = bind_checks(def)?;
+    let returning = returning
+        .map(|items| crate::row_bind::bind_returning(def, items, params))
+        .transpose()?;
+    Ok((out, checks, returning))
+}
+
+/// A bare parameter assigned to a column of type `ty` takes that type when nothing else
+/// typed it, as PostgreSQL infers it.
+fn hint_param(e: &crate::parser::SqlExpr, ty: DataType, params: &mut [Option<DataType>]) {
+    if let crate::parser::SqlExpr::Param(n) = e
+        && let Some(p) = n.checked_sub(1).and_then(|i| params.get_mut(i))
+    {
+        p.get_or_insert(ty);
+    }
+}
+
+/// The column default `sql`, bound as a constant.
+fn bind_default(sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
+    crate::row_bind::BoundRowExpr::bind(
+        &crate::parser::parse_sql_expr(sql)?,
+        crate::row_bind::RowScope::Constant,
+        crate::row_bind::RowClause {
+            place: "in DEFAULT expression",
+            params: false,
+        },
+    )
+}
+
+/// The table's `CHECK` constraints, bound over its row.
+fn bind_checks(
+    def: &rizzdb_core::TableDef,
+) -> Result<Vec<(Option<String>, crate::row_bind::BoundRowExpr)>> {
+    let binder = crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Table(def))?;
+    let check = crate::row_bind::RowClause {
         place: "in CHECK constraint",
         params: false,
     };
-    let checks = def
-        .constraints
+    def.constraints
         .checks
         .iter()
         .map(|c| {
@@ -480,11 +556,138 @@ fn update_clauses(
                 binder.bind(&crate::parser::parse_sql_expr(&c.expr)?, check)?,
             ))
         })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_insert(
+    parsed: &Parsed,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+    table: &str,
+    columns: Option<&[String]>,
+    source: &crate::parser::InsertSource,
+    returning: Option<&[crate::parser::SelectItem]>,
+) -> Result<BoundStatement> {
+    use crate::parser::{InsertSource, InsertValue, SqlExpr};
+    let table_id = catalog.table_id(table)?;
+    let def = catalog.table_def(table_id)?;
+    let slots: Vec<rizzdb_core::ColumnId> = match columns {
+        None => def.live_columns().map(|(id, _)| id).collect(),
+        Some(names) => {
+            let mut ids = Vec::with_capacity(names.len());
+            for name in names {
+                let id = def
+                    .live_column_named(name)
+                    .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                if ids.contains(&id) {
+                    return Err(Error::InvalidQuery {
+                        message: format!("column {name:?} specified more than once in INSERT"),
+                    });
+                }
+                ids.push(id);
+            }
+            ids
+        }
+    };
+    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
+    params[..param_hints.len()].copy_from_slice(param_hints);
+    let values_clause = crate::row_bind::RowClause {
+        place: "in VALUES expression",
+        params: true,
+    };
+    let constant = crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Constant)?;
+    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
+        let source = match source {
+            InsertSource::Values(rows) => {
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if row.len() > slots.len() || (columns.is_some() && row.len() != slots.len()) {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "INSERT expected {} values, got {}",
+                                slots.len(),
+                                row.len()
+                            ),
+                        });
+                    }
+                    let mut vals = Vec::with_capacity(row.len());
+                    for (v, id) in row.iter().zip(&slots) {
+                        let ty = def.columns[id.index()].data_type;
+                        vals.push(match v {
+                            InsertValue::Default => BoundAssign::Default(None),
+                            InsertValue::DecimalText(text) => {
+                                BoundAssign::Literal(match ty.parse_decimal_literal(text)? {
+                                    Some(v) => v,
+                                    None => finite_float(text)?.coerce_numeric_literal(ty)?,
+                                })
+                            }
+                            InsertValue::Expr(SqlExpr::Literal(Value::Text(text)))
+                                if ty != DataType::Text =>
+                            {
+                                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+                            }
+                            InsertValue::Expr(e) => {
+                                hint_param(e, ty, params);
+                                BoundAssign::Expr(constant.bind_inferring(
+                                    e,
+                                    values_clause,
+                                    params,
+                                )?)
+                            }
+                        });
+                    }
+                    out.push(vals);
+                }
+                BoundInsertSource::Values(out)
+            }
+            InsertSource::Select(sel) => {
+                let mut bound = bind_and_coerce_select(catalog, sel, BindMode::Strict, params)?;
+                finalize_select(&mut bound);
+                BoundInsertSource::Select(Box::new(bound))
+            }
+        };
+        let returning = returning
+            .map(|items| crate::row_bind::bind_returning(&def, items, params))
+            .transpose()?;
+        Ok(Some((source, returning)))
+    };
+    let Some(mut bound) = bind_all(&mut params)? else {
+        return Ok(BoundStatement::Other(parsed.kind()));
+    };
+    if !params.is_empty() {
+        for p in &mut params {
+            p.get_or_insert(DataType::Text);
+        }
+        let Some(again) = bind_all(&mut params)? else {
+            return Ok(BoundStatement::Other(parsed.kind()));
+        };
+        bound = again;
+    }
+    let (source, returning) = bound;
+    if let BoundInsertSource::Select(sel) = &source {
+        check_final_types(sel)?;
+    }
+    let defaults = def
+        .constraints
+        .default_exprs
+        .iter()
+        .filter(|(id, _)| !def.is_dropped(**id))
+        .map(|(id, sql)| Ok((*id, sql.clone(), bind_default(sql)?)))
         .collect::<Result<_>>()?;
-    let returning = returning
-        .map(|items| crate::row_bind::bind_returning(def, items, params))
-        .transpose()?;
-    Ok((out, checks, returning))
+    Ok(BoundStatement::Insert(Box::new(BoundInsert {
+        table: table_id,
+        checks: bind_checks(&def)?,
+        def,
+        slots,
+        source,
+        defaults,
+        returning,
+        params: params
+            .into_iter()
+            .map(|p| p.unwrap_or(DataType::Text))
+            .collect(),
+    })))
 }
 
 /// The float of the decimal literal `text`, which must be finite.
