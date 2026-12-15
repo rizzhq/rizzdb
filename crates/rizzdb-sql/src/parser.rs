@@ -899,11 +899,28 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
 /// Parses a single SQL statement (trailing `;` optional), capping tokenization at
 /// `max_tokens` (at most [`Limit::Tokens`]) to bound transient lexer memory before AST construction.
 pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statement> {
+    parse_sql_counting_params(sql, max_tokens).map(|(stmt, _)| stmt)
+}
+
+/// [`parse_sql_with_token_limit`], also returning the highest positional parameter `$n` the
+/// statement references (0 for none).
+pub(crate) fn parse_sql_counting_params(
+    sql: &str,
+    max_tokens: usize,
+) -> Result<(Statement, usize)> {
     let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Plan);
     let spanned =
         crate::lexer::tokenize_spanned_with_limit(sql, max_tokens.min(Limit::Tokens.max()))?;
     let (tokens, spans): (Vec<_>, Vec<_>) =
         spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
+    let param_count = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Param(i) => Some(*i),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     let mut p = Parser {
         sql,
         tokens,
@@ -920,7 +937,7 @@ pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statem
     if !p.is_eof() {
         return Err(p.err(format!("unexpected trailing token {:?}", p.peek())));
     }
-    Ok(stmt)
+    Ok((stmt, param_count))
 }
 
 /// Parses a standalone SQL expression (used for persisted column `DEFAULT` and table `CHECK`

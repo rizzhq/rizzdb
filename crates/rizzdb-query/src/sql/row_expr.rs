@@ -2,7 +2,7 @@
 //! [`rizzdb_sql::row_bind`] (ADR-0062).
 
 use rizzdb_core::{Error, Result, Row, TableDef, Value};
-use rizzdb_sql::SqlExpr;
+use rizzdb_sql::ast::SqlExpr;
 use rizzdb_sql::row_bind::RowBinder;
 pub(super) use rizzdb_sql::row_bind::{BoundRowExpr as RowExpr, RowClause, RowScope};
 

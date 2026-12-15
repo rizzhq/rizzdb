@@ -1,0 +1,541 @@
+//! Parse once, bind once: the bound statement the execution layer consumes (ADR-0079).
+//!
+//! [`parse`] turns SQL text into an opaque [`Parsed`]; [`bind`] turns it into a
+//! [`BoundStatement`] against a catalog and the parameter types a client declared. A bound
+//! query keeps its parameters as [`TypedExpr::Param`] nodes, so a prepared statement is bound
+//! once and executed with any values of its parameter types, and every node carries a concrete
+//! type ([`check_final_types`]): execution never repairs a type from the values it meets
+//! (target architecture principles 1 and 2).
+
+use rizzdb_core::{DataType, Error, Result, Value};
+
+use crate::coercion::bind_and_coerce_select;
+use crate::ir::{BindMode, BoundFrom, BoundOrderTarget, BoundSelect, ExprType, TypedExpr};
+use crate::parser::Statement;
+use crate::{CatalogLookup, Limit};
+
+/// A parsed SQL statement. Its syntax tree is private to `rizzdb-sql`; [`bind`] is the only way
+/// to an executable form.
+#[derive(Clone, Debug)]
+pub struct Parsed {
+    stmt: Statement,
+    param_count: usize,
+}
+
+/// What a statement does, without its syntax tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatementKind {
+    /// `SELECT` (with `WITH`, `UNION` and `VALUES` forms).
+    Query,
+    /// `EXPLAIN [ANALYZE | LOGICAL] ...`.
+    Explain,
+    /// `INSERT`.
+    Insert,
+    /// `UPDATE`.
+    Update,
+    /// `DELETE`.
+    Delete,
+    /// `BEGIN` / `START TRANSACTION`.
+    Begin,
+    /// `COMMIT` / `END`.
+    Commit,
+    /// `ROLLBACK` / `ABORT`.
+    Rollback,
+    /// `SAVEPOINT name`.
+    Savepoint(String),
+    /// `RELEASE [SAVEPOINT] name`.
+    ReleaseSavepoint(String),
+    /// `ROLLBACK TO [SAVEPOINT] name`.
+    RollbackToSavepoint(String),
+    /// DDL and maintenance statements (`CREATE`, `DROP`, `ALTER`, `TRUNCATE`, `CHECKPOINT`, ...).
+    Utility,
+}
+
+/// Parses one SQL statement (a trailing `;` is optional).
+pub fn parse(sql: &str) -> Result<Parsed> {
+    parse_with_token_limit(sql, Limit::Tokens.max())
+}
+
+/// [`parse`] with tokenization capped at `max_tokens` (at most [`Limit::Tokens`]).
+pub fn parse_with_token_limit(sql: &str, max_tokens: usize) -> Result<Parsed> {
+    let (stmt, param_count) = crate::parser::parse_sql_counting_params(sql, max_tokens)?;
+    Ok(Parsed { stmt, param_count })
+}
+
+impl Parsed {
+    /// The highest positional parameter `$n` the statement references (0 for none).
+    #[must_use]
+    pub fn param_count(&self) -> usize {
+        self.param_count
+    }
+
+    /// What the statement does.
+    #[must_use]
+    pub fn kind(&self) -> StatementKind {
+        match &self.stmt {
+            Statement::Select(_) => StatementKind::Query,
+            Statement::Explain { .. } => StatementKind::Explain,
+            Statement::Insert { .. } => StatementKind::Insert,
+            Statement::Update { .. } => StatementKind::Update,
+            Statement::Delete { .. } => StatementKind::Delete,
+            Statement::Begin => StatementKind::Begin,
+            Statement::Commit => StatementKind::Commit,
+            Statement::Rollback => StatementKind::Rollback,
+            Statement::Savepoint { name } => StatementKind::Savepoint(name.clone()),
+            Statement::ReleaseSavepoint { name } => StatementKind::ReleaseSavepoint(name.clone()),
+            Statement::RollbackToSavepoint { name } => {
+                StatementKind::RollbackToSavepoint(name.clone())
+            }
+            Statement::CreateTable { .. }
+            | Statement::CreateIndex { .. }
+            | Statement::DropIndex { .. }
+            | Statement::DropTable { .. }
+            | Statement::AlterTable { .. }
+            | Statement::Truncate { .. }
+            | Statement::Checkpoint
+            | Statement::CompactTable { .. } => StatementKind::Utility,
+        }
+    }
+
+    /// Whether executing the statement returns rows (`SELECT`, `EXPLAIN`, DML with `RETURNING`).
+    #[must_use]
+    pub fn returns_rows(&self) -> bool {
+        match &self.stmt {
+            Statement::Select(_) | Statement::Explain { .. } => true,
+            Statement::Insert { returning, .. }
+            | Statement::Update { returning, .. }
+            | Statement::Delete { returning, .. } => returning.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Wraps a syntax tree the old engine parsed (`rizzdb-query`, until the switch to
+    /// `rizzdb-exec`), whose highest parameter is `param_count`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_ast(stmt: Statement, param_count: usize) -> Self {
+        Self { stmt, param_count }
+    }
+}
+
+/// A statement bound against a catalog: names resolved to slots, every type final.
+#[derive(Clone, Debug)]
+pub enum BoundStatement {
+    /// A `SELECT`.
+    Query(Box<BoundQuery>),
+    /// A statement without a bound form yet; the engine runs it from its kind.
+    Other(StatementKind),
+}
+
+/// A bound `SELECT`.
+#[derive(Clone, Debug)]
+pub struct BoundQuery {
+    /// The coerced query; parameters are [`TypedExpr::Param`] nodes.
+    pub select: BoundSelect,
+    /// The type of each parameter `$1..=$n`.
+    pub params: Vec<DataType>,
+    /// The output columns: the statement's description.
+    pub columns: Vec<(String, DataType)>,
+}
+
+/// Binds `parsed` against `catalog`. `param_hints[i]` is the declared type of `$i+1` (`None`
+/// when the client left it to the server); a parameter no hint and no context types is `Text`.
+pub fn bind(
+    parsed: &Parsed,
+    catalog: &impl CatalogLookup,
+    param_hints: &[Option<DataType>],
+) -> Result<BoundStatement> {
+    let Statement::Select(select) = &parsed.stmt else {
+        return Ok(BoundStatement::Other(parsed.kind()));
+    };
+    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
+    params[..param_hints.len()].copy_from_slice(param_hints);
+    let mut bound = bind_and_coerce_select(catalog, select, BindMode::Strict, &mut params)?;
+    if !params.is_empty() {
+        // A parameter typed by a later occurrence was bound untyped at its earlier ones, and so
+        // were the nodes above them: bind again with every parameter's type known.
+        for p in &mut params {
+            p.get_or_insert(DataType::Text);
+        }
+        bound = bind_and_coerce_select(catalog, select, BindMode::Strict, &mut params)?;
+    }
+    finalize_select(&mut bound);
+    check_final_types(&bound)?;
+    let params = params
+        .into_iter()
+        .map(|p| p.unwrap_or(DataType::Text))
+        .collect();
+    Ok(BoundStatement::Query(Box::new(BoundQuery {
+        columns: bound.output_schema.clone(),
+        params,
+        select: bound,
+    })))
+}
+
+/// Gives each untyped `NULL` the type its context expects (`Text` where nothing does), as
+/// PostgreSQL resolves an `unknown` constant, and the node above it the type that follows.
+fn finalize_select(bs: &mut BoundSelect) {
+    for (_, cte) in &mut bs.ctes {
+        finalize_select(cte);
+    }
+    if let Some(from) = &mut bs.from {
+        finalize_from(from);
+    }
+    for j in &mut bs.joins {
+        finalize_from(&mut j.right);
+        if let Some(on) = &mut j.on {
+            finalize_expr(on, Some(DataType::Bool));
+        }
+    }
+    for e in bs.filter.iter_mut().chain(bs.having.iter_mut()) {
+        finalize_expr(e, Some(DataType::Bool));
+    }
+    for e in &mut bs.group_by {
+        finalize_expr(e, None);
+    }
+    for p in &mut bs.projections {
+        finalize_expr(&mut p.expr, Some(p.data_type));
+        // A `UNION` arm's decimal of the column's scale but a lower precision is uncast (its
+        // values are the column's): the cast makes the node's type the column's.
+        if let Some(dt) = p.expr.data_type()
+            && dt != p.data_type
+            && dt.is_decimal()
+            && p.data_type.is_decimal()
+            && dt.decimal_scale_ge(p.data_type)
+            && p.data_type.decimal_scale_ge(dt)
+        {
+            let expr =
+                std::mem::replace(&mut p.expr, TypedExpr::Literal(Value::Null, ExprType::Null));
+            p.expr = TypedExpr::Cast {
+                expr: Box::new(expr),
+                target: rizzdb_core::CastTarget::scalar(p.data_type),
+            };
+        }
+    }
+    for o in &mut bs.order_by {
+        if let BoundOrderTarget::Expr(e) = &mut o.target {
+            finalize_expr(e, None);
+        }
+    }
+    for e in bs.limit_expr.iter_mut().chain(bs.offset_expr.iter_mut()) {
+        finalize_expr(e, Some(DataType::Int64));
+    }
+    for u in &mut bs.unions {
+        finalize_select(&mut u.select);
+    }
+}
+
+fn finalize_from(from: &mut BoundFrom) {
+    match from {
+        BoundFrom::Subquery { query, .. } => finalize_select(query),
+        BoundFrom::TableFunc { args, .. } => {
+            for a in args {
+                finalize_expr(a, None);
+            }
+        }
+        BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => {}
+    }
+}
+
+/// The type a node's context gives an untyped operand: the other side of a comparison or an
+/// arithmetic operator, the result of a `CASE` branch or a `COALESCE`-like argument.
+fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
+    match e {
+        TypedExpr::Literal(Value::Null, ty) if ty.as_data_type().is_none() => {
+            *ty = ExprType::Known(expected.unwrap_or(DataType::Text));
+        }
+        TypedExpr::Cmp { lhs, rhs, .. } | TypedExpr::BinOp { lhs, rhs, .. } => {
+            finalize_expr(lhs, rhs.data_type());
+            finalize_expr(rhs, lhs.data_type());
+        }
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ty,
+        } => {
+            let result = ty.as_data_type().or(expected);
+            let when = match operand {
+                Some(o) => {
+                    finalize_expr(o, None);
+                    o.data_type()
+                }
+                None => Some(DataType::Bool),
+            };
+            for (w, t) in branches.iter_mut() {
+                finalize_expr(w, when);
+                finalize_expr(t, result);
+            }
+            if let Some(el) = else_expr {
+                finalize_expr(el, result);
+            }
+            if ty.as_data_type().is_none()
+                && let Some(dt) = result
+            {
+                *ty = ExprType::Known(dt);
+            }
+        }
+        TypedExpr::Func { name, args, ty }
+            if matches!(name.as_str(), "COALESCE" | "NULLIF" | "GREATEST" | "LEAST") =>
+        {
+            let result = ty.as_data_type().or(expected);
+            for a in args.iter_mut() {
+                finalize_expr(a, result);
+            }
+            if ty.as_data_type().is_none()
+                && let Some(dt) = result
+            {
+                *ty = ExprType::Known(dt);
+            }
+        }
+        TypedExpr::Neg { expr, ty } => {
+            finalize_expr(expr, expected);
+            if ty.as_data_type().is_none() {
+                *ty = expr.expr_type();
+            }
+        }
+        TypedExpr::Exists { subquery, .. } | TypedExpr::ArraySubquery { subquery } => {
+            finalize_select(subquery);
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            finalize_select(subquery);
+            let col = subquery.output_schema.first().map(|(_, dt)| *dt);
+            finalize_expr(expr, col);
+        }
+        TypedExpr::ScalarSubquery { subquery, ty } => {
+            finalize_select(subquery);
+            if ty.as_data_type().is_none() {
+                let col = subquery.output_schema.first().map(|(_, dt)| *dt);
+                *ty = ExprType::Known(col.or(expected).unwrap_or(DataType::Text));
+            }
+        }
+        _ => e.for_each_child_mut(|c| finalize_expr(c, None)),
+    }
+}
+
+/// Checks that every expression of `bs` has a concrete type and every output column the type
+/// of the expression that produces it.
+pub fn check_final_types(bs: &BoundSelect) -> Result<()> {
+    for (_, cte) in &bs.ctes {
+        check_final_types(cte)?;
+    }
+    for from in bs.from.iter().chain(bs.joins.iter().map(|j| &j.right)) {
+        match from {
+            BoundFrom::Subquery { query, .. } => check_final_types(query)?,
+            BoundFrom::TableFunc { args, .. } => args.iter().try_for_each(check_expr)?,
+            BoundFrom::Table { .. } | BoundFrom::CteRef { .. } | BoundFrom::Virtual { .. } => {}
+        }
+    }
+    let exprs = bs
+        .joins
+        .iter()
+        .filter_map(|j| j.on.as_ref())
+        .chain(&bs.filter)
+        .chain(&bs.group_by)
+        .chain(&bs.having)
+        .chain(bs.projections.iter().map(|p| &p.expr))
+        .chain(bs.order_by.iter().filter_map(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
+        .chain(&bs.limit_expr)
+        .chain(&bs.offset_expr);
+    for e in exprs {
+        check_expr(e)?;
+    }
+    for p in &bs.projections {
+        let produced = p.expr.data_type();
+        if produced != Some(p.data_type) {
+            return Err(untyped(format!(
+                "output column {:?}: described as {:?}, its expression produces {produced:?}",
+                p.name, p.data_type
+            )));
+        }
+    }
+    for u in &bs.unions {
+        check_final_types(&u.select)?;
+    }
+    Ok(())
+}
+
+fn check_expr(e: &TypedExpr) -> Result<()> {
+    match e {
+        TypedExpr::Exists { subquery, .. }
+        | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery } => check_final_types(subquery)?,
+        _ => {}
+    }
+    if e.data_type().is_none() {
+        return Err(untyped(format!(
+            "could not determine the type of {}",
+            describe_node(e)
+        )));
+    }
+    let mut res = Ok(());
+    e.for_each_child(|c| {
+        if res.is_ok() {
+            res = check_expr(c);
+        }
+    });
+    res
+}
+
+fn describe_node(e: &TypedExpr) -> String {
+    match e {
+        TypedExpr::UnresolvedColumn(c) => format!("column {:?}", c.column),
+        TypedExpr::Literal(v, _) => format!("constant {v:?}"),
+        TypedExpr::Param { index, .. } => format!("parameter ${index}"),
+        TypedExpr::Func { name, .. } => format!("function {name}"),
+        TypedExpr::Case { .. } => "CASE".to_owned(),
+        TypedExpr::BinOp { op, .. } => format!("operator {op:?}"),
+        TypedExpr::Neg { .. } => "negation".to_owned(),
+        TypedExpr::ScalarSubquery { .. } => "scalar subquery".to_owned(),
+        other => format!("{other:?}").chars().take(80).collect(),
+    }
+}
+
+fn untyped(message: String) -> Error {
+    Error::InvalidQuery { message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::{ColumnDef, ColumnId, TableDef, TableId, TableStorage};
+    use std::sync::Arc;
+
+    /// One table `t(id Int64, price Decimal(10, 2), tag Text)`.
+    struct OneTable(Arc<TableDef>);
+
+    impl OneTable {
+        fn new() -> Self {
+            let col = |name: &str, data_type| ColumnDef {
+                name: name.to_owned(),
+                data_type,
+                nullable: true,
+            };
+            Self(Arc::new(TableDef {
+                id: TableId::new(1),
+                name: "t".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64),
+                    col("price", DataType::decimal(10, 2).unwrap()),
+                    col("tag", DataType::Text),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+                storage: TableStorage::Lsm,
+                evolution: Default::default(),
+                constraints: Default::default(),
+            }))
+        }
+    }
+
+    impl CatalogLookup for OneTable {
+        fn table_id(&self, name: &str) -> Result<TableId> {
+            if name == "t" {
+                Ok(TableId::new(1))
+            } else {
+                Err(Error::UnknownTableName {
+                    name: name.to_owned(),
+                })
+            }
+        }
+        fn table_def(&self, _: TableId) -> Result<Arc<TableDef>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn query(sql: &str, hints: &[Option<DataType>]) -> Result<BoundQuery> {
+        match bind(&parse(sql)?, &OneTable::new(), hints)? {
+            BoundStatement::Query(q) => Ok(*q),
+            BoundStatement::Other(k) => panic!("{sql}: bound as {k:?}"),
+        }
+    }
+
+    fn types(q: &BoundQuery) -> Vec<DataType> {
+        q.columns.iter().map(|(_, dt)| *dt).collect()
+    }
+
+    fn params_of(e: &TypedExpr, out: &mut Vec<(usize, ExprType)>) {
+        if let TypedExpr::Param { index, ty } = e {
+            out.push((*index, *ty));
+        }
+        e.for_each_child(|c| params_of(c, out));
+    }
+
+    #[test]
+    fn parameters_stay_param_nodes_typed_by_their_context() {
+        let q = query("SELECT id + $2, $1 FROM t WHERE tag = $1 AND id > $2", &[]).unwrap();
+        assert_eq!(q.params, vec![DataType::Text, DataType::Int64]);
+        assert_eq!(types(&q), vec![DataType::Int64, DataType::Text]);
+        let mut seen = Vec::new();
+        for p in &q.select.projections {
+            params_of(&p.expr, &mut seen);
+        }
+        params_of(q.select.filter.as_ref().unwrap(), &mut seen);
+        // Every occurrence, the first one in the select list too, carries its final type.
+        assert_eq!(seen.len(), 4);
+        for (index, ty) in seen {
+            assert_eq!(ty, ExprType::Known(q.params[index - 1]), "${index}");
+        }
+    }
+
+    #[test]
+    fn declared_parameter_types_win_and_untyped_ones_are_text() {
+        let q = query("SELECT $1, $2", &[Some(DataType::Float64)]).unwrap();
+        assert_eq!(q.params, vec![DataType::Float64, DataType::Text]);
+        assert_eq!(types(&q), vec![DataType::Float64, DataType::Text]);
+        let q = query("SELECT * FROM t WHERE id IN ($1, $2)", &[]).unwrap();
+        assert_eq!(q.params, vec![DataType::Int64, DataType::Int64]);
+    }
+
+    #[test]
+    fn untyped_nulls_take_their_context_type() {
+        let q = query(
+            "SELECT CASE WHEN id > 0 THEN price ELSE NULL END, COALESCE(NULL, id), NULL = tag FROM t",
+            &[],
+        )
+        .unwrap();
+        let ten_two = DataType::decimal(10, 2).unwrap();
+        assert_eq!(types(&q), vec![ten_two, DataType::Int64, DataType::Bool]);
+        check_final_types(&q.select).unwrap();
+    }
+
+    #[test]
+    fn union_arms_have_the_column_type() {
+        let q = query("SELECT 1 UNION SELECT 1.0", &[]).unwrap();
+        for arm in std::iter::once(&q.select).chain(q.select.unions.iter().map(|u| &u.select)) {
+            assert_eq!(arm.projections[0].expr.data_type(), Some(q.columns[0].1));
+        }
+    }
+
+    #[test]
+    fn a_node_left_untyped_is_a_bind_error() {
+        let mut q = query("SELECT id FROM t", &[]).unwrap();
+        q.select.projections[0].expr = TypedExpr::Param {
+            index: 1,
+            ty: ExprType::Unknown,
+        };
+        let e = check_final_types(&q.select).unwrap_err().to_string();
+        assert!(
+            e.contains("could not determine the type of parameter $1"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn kinds_and_param_counts() {
+        let p = parse("UPDATE t SET tag = $3 WHERE id = $1 RETURNING id").unwrap();
+        assert_eq!(
+            (p.kind(), p.param_count(), p.returns_rows()),
+            (StatementKind::Update, 3, true)
+        );
+        let p = parse("ROLLBACK TO SAVEPOINT a").unwrap();
+        assert_eq!(p.kind(), StatementKind::RollbackToSavepoint("a".to_owned()));
+        assert!(matches!(
+            bind(&parse("BEGIN").unwrap(), &OneTable::new(), &[]).unwrap(),
+            BoundStatement::Other(StatementKind::Begin)
+        ));
+    }
+}

@@ -21,6 +21,7 @@ pub(super) fn described(
     params: &[Value],
 ) -> Result<Option<Vec<(String, DataType)>>, String> {
     let cat = pg_catalog::CatalogReader::new(reader);
+    let original = (stmt, value_hints(params));
     let substituted;
     let (stmt, params) = match stmt {
         Statement::Select(sel) if !params.is_empty() => {
@@ -30,16 +31,48 @@ pub(super) fn described(
         }
         _ => (stmt, params),
     };
-    let hints: Vec<Option<DataType>> = params
+    let hints = value_hints(params);
+    let described =
+        describe::describe_stmt_with_hints(&ReaderCatalog(&cat), stmt, params.len(), &hints)
+            .map(|d| d.columns)
+            .map_err(|e| e.to_string())?;
+    if let (Statement::Select(_), Some(cols)) = (stmt, &described) {
+        bound_once(&ReaderCatalog(&cat), original.0, &original.1, cols)?;
+    }
+    Ok(described)
+}
+
+/// The parameter types values imply (text and NULL untyped, as a client leaves them).
+fn value_hints(params: &[Value]) -> Vec<Option<DataType>> {
+    params
         .iter()
         .map(|v| match v {
             Value::Null | Value::Text(_) => None,
             v => DataType::of_literal(v),
         })
-        .collect();
-    describe::describe_stmt_with_hints(&ReaderCatalog(&cat), stmt, params.len(), &hints)
-        .map(|d| d.columns)
-        .map_err(|e| e.to_string())
+        .collect()
+}
+
+/// The bind-once agreement (ADR-0079): the statement bound once, its parameters kept as
+/// `Param` nodes typed by `hints`, has final types and the described columns.
+fn bound_once(
+    cat: &impl rizzdb_sql::CatalogLookup,
+    stmt: &Statement,
+    hints: &[Option<DataType>],
+    described: &[(String, DataType)],
+) -> Result<(), String> {
+    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), hints.len());
+    match rizzdb_sql::bind(&parsed, cat, hints) {
+        Ok(rizzdb_sql::BoundStatement::Query(q)) if q.columns == described => Ok(()),
+        Ok(rizzdb_sql::BoundStatement::Query(q)) => Err(format!(
+            "bound once as {:?}, described as {described:?}",
+            q.columns
+        )),
+        Ok(rizzdb_sql::BoundStatement::Other(kind)) => {
+            Err(format!("bound once as a {kind:?}, not a query"))
+        }
+        Err(e) => Err(format!("binding once failed: {e}")),
+    }
 }
 
 /// [`described`] for a statement that returns rows (`Ok(None)` otherwise, without describing).

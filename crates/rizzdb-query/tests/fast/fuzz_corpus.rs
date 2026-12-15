@@ -142,7 +142,7 @@ fn sql_frontend_fuzz_corpus_replay_and_mutations() {
     for (name, bytes) in &expected {
         let sql = std::str::from_utf8(bytes).unwrap();
         assert!(
-            rizzdb_sql::parse_sql(sql).is_ok(),
+            rizzdb_sql::ast::parse_sql(sql).is_ok(),
             "baseline SQL seed `{name}` failed parse_sql"
         );
     }
@@ -173,7 +173,7 @@ fn sql_frontend_fuzz_corpus_replay_and_mutations() {
                 rizzdb_sql::fuzz_sql_bytes(&scratch);
                 if pool.len() < 96
                     && let Ok(s) = std::str::from_utf8(&scratch)
-                    && rizzdb_sql::parse_sql(s).is_ok()
+                    && rizzdb_sql::ast::parse_sql(s).is_ok()
                 {
                     pool.push(scratch.clone());
                 }

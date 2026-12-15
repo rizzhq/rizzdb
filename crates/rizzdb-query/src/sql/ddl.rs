@@ -317,7 +317,7 @@ fn prepare_create_table_ddl(
     default_exprs: &[(String, String)],
     checks: &[CheckConstraint],
     unique_constraints: &[(Option<String>, Vec<String>)],
-    foreign_keys: &[rizzdb_sql::ParsedForeignKey],
+    foreign_keys: &[rizzdb_sql::ast::ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
     rizzdb_sql::Limit::Columns.check(columns.len(), || format!("table {name:?}"))?;

@@ -437,6 +437,37 @@ pub(crate) fn scope_rules(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
+/// ADR-0079 (the AST stays in the frontend): a path through `rizzdb_sql::ast`, the parser's
+/// syntax tree, outside `rizzdb-sql` and the old engine `rizzdb-query`, test code included.
+pub(crate) fn ast_module_uses(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut out = BTreeSet::new();
+    for i in 0..t.len() {
+        if !t[i].is_ident("rizzdb_sql") || !path_sep(t, i + 1) {
+            continue;
+        }
+        let Some(next) = t.get(i + 3) else {
+            continue;
+        };
+        if next.is_ident("ast") {
+            out.insert(t[i].line);
+        } else if let Some(close) = next.opens('{') {
+            // A group: `rizzdb_sql::{ast::X, ...}` at its top level.
+            let mut depth = 0usize;
+            for k in i + 4..close {
+                if t[k].opens('{').is_some() {
+                    depth += 1;
+                } else if t[k].is_punct('}') {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && t[k].is_ident("ast") && path_sep(t, k + 1) {
+                    out.insert(t[k].line);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// ADR-0076 (names are the binder's): outside `rizzdb-sql`, production code reads no column
 /// name out of the parsed AST. A pattern or construction of `SqlExpr::Column`,
 /// `SelectItem::{Column, QualifiedWildcard, Agg}` or `OrderTarget::{Col, Agg}` whose payload is
@@ -1810,6 +1841,44 @@ impl Lint<'_> {
     }
 
     /// ADR-0076: column names of the parsed AST are resolved only in `rizzdb-sql`.
+    /// ADR-0079: the syntax tree does not leave `rizzdb-sql`; the old engine `rizzdb-query`
+    /// reads it until the switch to `rizzdb-exec` deletes it.
+    fn ast_module(&self) -> Res<()> {
+        let fixture = self.fixture("ast-module", &["ast/module.rs"], &ast_module_uses)?;
+        let crates = self.root.join("crates");
+        let mut dirs = vec![self.root.join("fuzz"), self.root.join("tests")];
+        for entry in std::fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
+            let dir = entry.map_err(|e| e.to_string())?.path();
+            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+            if dir.is_dir() && !matches!(name.as_deref(), Some("rizzdb-sql" | "rizzdb-query")) {
+                dirs.push(dir);
+            }
+        }
+        if !crates.join("rizzdb-sql/src/bound.rs").is_file() {
+            return Err(
+                "the ast-module check's frontend entry crates/rizzdb-sql/src/bound.rs does not exist (moved? update its scope)"
+                    .to_owned(),
+            );
+        }
+        dirs.retain(|d| d.is_dir());
+        dirs.sort();
+        let fixtures = self.root.join("tests/fixtures");
+        let paths = self.non_empty(
+            "ast-module",
+            files(&dirs, &|p| is_rust(p) && !p.starts_with(&fixtures))?,
+        )?;
+        self.scan(
+            &paths,
+            "the parser's syntax tree (rizzdb_sql::ast) used outside rizzdb-sql and the old engine (parse and bind with rizzdb_sql::{parse, bind}; ADR-0079)",
+            &ast_module_uses,
+        )?;
+        println!(
+            "check-disallowed: AST module ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     fn ast_names(&self) -> Res<()> {
         let fixture = self.fixture("ast-names", &["ast/names.rs"], &ast_names)?;
         let crates = self.root.join("crates");
@@ -1967,6 +2036,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.whole_range_reads()?;
     lint.scope_rules()?;
     lint.ast_names()?;
+    lint.ast_module()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1989,7 +2059,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 17] = [
+        let cases: [(&str, &[&str], Rule<'_>); 18] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -2010,6 +2080,7 @@ mod tests {
             ("whole-reads", &["reads/whole.rs"], &whole_reads),
             ("scope-rules", &["scope/rules.rs"], &scope_rules),
             ("ast-names", &["ast/names.rs"], &ast_names),
+            ("ast-module", &["ast/module.rs"], &ast_module_uses),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

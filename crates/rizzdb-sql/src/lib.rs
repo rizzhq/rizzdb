@@ -4,6 +4,14 @@
 //! ADR-0041) so SQL parsing, binding, and logical lowering stay decoupled from physical storage
 //! and execution.
 
+/// The syntax tree. It does not leave this crate's frontend: the execution layer receives a
+/// [`BoundStatement`] (ADR-0079). The old engine (`rizzdb-query`) still reads it until the
+/// switch; `cargo xtask check-disallowed` rejects any other user.
+#[doc(hidden)]
+pub mod ast {
+    pub use crate::parser::*;
+}
+pub mod bound;
 pub mod coercion;
 pub mod decorrelate;
 pub mod describe;
@@ -14,12 +22,17 @@ pub(crate) mod lexer;
 pub mod limits;
 pub mod logical;
 pub mod lower;
-pub mod parser;
+mod parser;
 pub mod row_bind;
 
+use parser::{Statement, parse_sql};
 use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
+pub use bound::{
+    BoundQuery, BoundStatement, Parsed, StatementKind, bind, check_final_types, parse,
+    parse_with_token_limit,
+};
 pub use coercion::{TypeCoercer, bind_and_coerce_select};
 pub use decorrelate::{
     CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg, expr_has_outer_refs,
@@ -39,12 +52,6 @@ pub use ir::{
 pub use limits::Limit;
 pub use logical::{JoinKind, LogicalPlan, Schema, eval_table_row_expr, logical_plan};
 pub use lower::{lower_aggregate_input, lower_select, lower_table_predicate, plan_select};
-pub use parser::{
-    AlterTableOp, ColRef, ConflictAction, CteDef, InValueSet, InsertSource, InsertValue,
-    JoinClause, OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey, SelectItem, SelectStmt,
-    SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
-    parse_sql_with_token_limit,
-};
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
 ///

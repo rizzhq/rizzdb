@@ -11,7 +11,8 @@ use rizzdb_core::ast::AggFunc;
 use rizzdb_core::{DataType, Result, SqlSetKey, Value};
 use rizzdb_sql::{
     BoundOrderTarget, BoundSelect, CorrEquiKey, DecorrelatedFilter, DecorrelatedScalarAgg,
-    InValueSet, TypedExpr, expr_has_outer_refs, try_decorrelate_filter, try_decorrelate_scalar_agg,
+    TypedExpr, ast::InValueSet, expr_has_outer_refs, try_decorrelate_filter,
+    try_decorrelate_scalar_agg,
 };
 
 use crate::ResultSet;

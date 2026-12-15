@@ -15,8 +15,8 @@ use std::sync::Arc;
 use rizzdb_core::ast::BoundExpr;
 use rizzdb_core::{DataType, Error, Result, Value};
 use rizzdb_sql::{
-    AggregatePlan, BoundFrom, BoundOrderTarget, BoundSelect, ExprType, InValueSet, PlanAgg,
-    ScopeId, TypedExpr,
+    AggregatePlan, BoundFrom, BoundOrderTarget, BoundSelect, ExprType, PlanAgg, ScopeId, TypedExpr,
+    ast::InValueSet,
 };
 
 use super::super::expr_eval::{

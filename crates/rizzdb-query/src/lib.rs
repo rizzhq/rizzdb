@@ -98,9 +98,10 @@ pub use rizzdb_core::ast::{
 };
 pub use rizzdb_sql::{JoinKind, LogicalPlan, Schema};
 pub use sql::{
-    CompiledTableConstraints, InsertFkValidator, PreparedDescription, PreparedSql, SqlArg,
-    SqlQueryStats, SqlResult, StreamItem, check_row_foreign_keys, execute_sql, execute_sql_in_txn,
-    execute_sql_query, execute_sql_query_with_stats, parse_sql, prepare_sql, with_statement_clock,
+    CompiledTableConstraints, InsertFkValidator, Parsed, PreparedDescription, PreparedSql,
+    SqlQueryStats, SqlResult, StatementKind, StreamItem, check_row_foreign_keys, execute_sql,
+    execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse, prepare_sql,
+    with_statement_clock,
 };
 
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).
