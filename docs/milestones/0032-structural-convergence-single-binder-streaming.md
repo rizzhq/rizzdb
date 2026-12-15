@@ -1,7 +1,7 @@
 ---
 id: MS-0032
 title: "Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits"
-status: active
+status: in-review
 created: 2026-12-14
 ---
 
@@ -102,3 +102,72 @@ Approved by the user at activation.
 
 **Out of scope:** new SQL features (`MS-0023`), storage/LSM/sidecar/DDL/server changes beyond
 what the cursor API needs, parallel/morsel execution and spilling (`MS-0010`).
+
+## Outcome
+
+Closing commit: `c0368e3a` (code); measured against the activation baseline `046e439`.
+
+1. **All issues done, with ADRs — MET.** 32/32 issues `done`: the 12 planned issues, 12 split or
+   follow-up issues (`ISS-29pn`, `ISS-m34t`, `ISS-73m5`, `ISS-h7w8`, `ISS-sq0b`, `ISS-rnen`,
+   `ISS-kff7`, `ISS-xdq4` with its parts `ISS-ft80` and `ISS-zkp7`, `ISS-xyhn`, `ISS-hdw2`) and 8 P0 fix issues from the two closeout audits
+   (`ISS-062p`, `ISS-pn1d`, `ISS-f2v5`, `ISS-8jzr`, `ISS-trs0`, `ISS-a7xc`, `ISS-twgj`,
+   `ISS-05x7`). ADRs: binder namespace `ADR-0068` (and `ADR-0062` amendments), `Txn` cursor read
+   API `ADR-0067`, single execution pipeline `ADR-0069`/`ADR-0070`/`ADR-0071`/`ADR-0073`/
+   `ADR-0074`/`ADR-0075`, `QueryLimits` `ADR-0066`, AST name resolution only in the binder
+   `ADR-0076`.
+2. **Single source by construction — MET**, enforced as follows:
+   - scope/type resolution only in `rizzdb-sql`: the `ast-names` lint of `cargo xtask
+     check-disallowed` (`ADR-0076`) rejects reading AST column names outside `rizzdb-sql`;
+     14 marked sites (`// ast: <why>`) only build statements for the binder, estimate their size
+     or copy references unread;
+   - no `SqlExpr` rebuilt from a `TypedExpr`: the round trip is deleted (`ISS-g9mk`,
+     `ISS-gkw3`), and the same lint rejects constructing `SqlExpr::Column` outside `rizzdb-sql`;
+   - the `SqlExpr` evaluator and the row-at-a-time interpreter are deleted (`ISS-73m5`,
+     `ISS-gkw3`), and so is correlated AST substitution (`subquery/correlated.rs`, `ISS-4k7w`).
+     `expr_eval/scan.rs` and `agg.rs` no longer exist; the ~600 lines of bound-plan code they
+     held at the end (the bound `SELECT` entry points, post-ops and aggregate accumulators,
+     no `SqlExpr`) moved to `sql/select_exec.rs` and `sql/agg_state.rs`, so `expr_eval` holds
+     expression evaluation only;
+   - monolithic multi-row reads: the `whole-read` lint (`ADR-0067`) rejects them outside
+     `rizzdb-txn` except at 34 marked sites, each with its bound.
+3. **Net code reduction — MET.** `cargo xtask count-lines` production: `rizzdb-sql` 9,523 +
+   `rizzdb-query` 37,440 = **46,963** vs 54,169 (−7,206, −13.3%).
+4. **Zero functional regressions — pending the nightly run on `c0368e3a`.** Push `ci.yml` is
+   green on every pushed commit. The nightly run on the audited commit `cd689c32` failed on two
+   regressions that push CI does not run, both fixed since: decimal products in `pg-compat`
+   TPC-H queries (`ISS-8jzr`) and the `--cfg loom` build of `rizzdb-txn` (`c0368e3a`).
+5. **Zero performance regressions (≤ 10%) — MET.** Same host, `046e439` and `d0e84d44` built
+   with plain `--release`, run alternately with the MS-0029 arguments; medians of 5 rounds
+   (`eshop-analytics`: 3). Largest slowdowns: `fts-probe` `sql_fts_topk_bm25` +8.7% (0.023 →
+   0.025 ms), `eshop-analytics` Q3 +8.5% and Q1 +6.3%, `fts_2term_and`/`fts_rare_single`
+   +2.6–2.7%, `rizzdb-sqlbench` `sql_olap_group_by` +4.3%; faster: `oltp-embedded` prepared-SQL
+   point read −17.6%, prepared range −16.2%, `sql_json_agg` −3.8%. A first 3-round run flagged
+   `oltp-embedded` 3a/4a and `sql_pk_in_50`; the 5-round rerun showed them as noise (3a −6.5%,
+   4a +2.3%, `sql_pk_in_50` +1.6%). The `rizzdb-sqlbench` suite (50k `items` with FTS, JSON
+   bitmap and `(cat, price)` indexes) was recreated by hand: the MS-0029 schema and plan are not
+   in the repository.
+6. **Zero-P0 blind 4-domain audit — MET by the protocol (audit, then fix every P0 before
+   sign-off).** The first closeout audit (`ISS-062p`, 2026-12-14) found 8 P0s and the
+   second (`docs/reviews/2026-12-15-claude.md`, on `cd689c32`) 12 P0s in 7 root causes; all are
+   fixed, each with a regression test that fails without its fix. The fixed commit has not been
+   re-audited.
+
+## Retrospective
+
+- **What worked:** splitting oversized issues as soon as their size showed (`ISS-gkw3`,
+  `ISS-xdq4`) kept each step reviewable; lints (`ast-names`, `whole-read`) turned "one place"
+  into a build failure instead of a review note; callgrind instruction counts settled noisy
+  micro-latency A/Bs; stack sampling a release server at peak RSS found the materializing layer
+  of a memory P0 at once.
+- **Friction and lessons:** the planned scope (12 issues) grew to 32; the closeout audits still
+  found 20 P0s, most in code the milestone rewrote (decimal scales, conjunction trees, flattening)
+  or next to it (transactional DDL, portals, wide rows). Nightly-only coverage (`pg-compat`,
+  loom) caught two regressions late; perf suites used by the exit criteria are not in the
+  repository, so every A/B recreated them.
+- **DX/CI/monolith/ADR check:** `rizzdb-query` production code shrank by 7,083 lines; eleven
+  ADRs were added or amended; push CI stays under its time budget, but cfg-gated and nightly-only
+  tests need a cheap push-time check.
+- **Recommendation:** `MS-0034` (PostgreSQL compatibility record) next, before `MS-0023`, with
+  one hygiene issue first: a push-time `cargo check --cfg loom` plus a short `pg-compat` smoke,
+  and the milestone perf suites (schema, data generator, plans) checked into `rizzdb-bench`.
+
