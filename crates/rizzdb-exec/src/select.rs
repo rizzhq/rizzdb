@@ -350,11 +350,14 @@ impl SelectPlan {
             && let Some(keys) = p.points.values(p.dt, &env)?
         {
             env.rc.check_cancel()?;
-            let out = if keys.is_empty() {
-                None
-            } else {
-                let batch = storage.pk_points(t.table, &keys, &t.columns)?;
-                p.emit(batch, &self.types[..self.visible])?
+            let types = &self.types[..self.visible];
+            let out = match keys.as_slice() {
+                [] => None,
+                [key] => match storage.pk_point(t.table, key, &t.columns)? {
+                    Some(row) => Some(p.emit_row(&row, types)?),
+                    None => None,
+                },
+                _ => p.emit(storage.pk_points(t.table, &keys, &t.columns)?, types)?,
             };
             return Ok(Box::new(out.map(Ok).into_iter()));
         }
@@ -535,6 +538,18 @@ impl PointGet {
     }
 
     /// The output batch of the rows read, `None` when there is none.
+    /// The output row of the read columns' values `row`.
+    fn emit_row(&self, row: &[Value], types: &[DataType]) -> Result<ResultBatch> {
+        let mut cols = Vec::with_capacity(self.outputs.len());
+        for (pos, t) in self.outputs.iter().zip(types) {
+            let mut c = Column::with_capacity(*t, 1);
+            c.try_push(&row[*pos])
+                .map_err(|message| Error::InvalidQuery { message })?;
+            cols.push(c);
+        }
+        Ok(ResultBatch::new(cols))
+    }
+
     fn emit(&self, batch: Batch, types: &[DataType]) -> Result<Option<ResultBatch>> {
         if batch.row_ids.is_empty() {
             return Ok(None);

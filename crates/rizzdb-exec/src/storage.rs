@@ -72,6 +72,21 @@ pub trait Storage {
     /// The read's error.
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch>;
 
+    /// The values of `columns` of the row of `t` whose primary key is `key`, if it is visible.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn pk_point(
+        &self,
+        t: TableId,
+        key: &Value,
+        columns: &[ColumnId],
+    ) -> Result<Option<Vec<Value>>> {
+        let batch = self.pk_points(t, std::slice::from_ref(key), columns)?;
+        Ok((!batch.row_ids.is_empty()).then(|| batch.columns.iter().map(|c| c.get(0)).collect()))
+    }
+
     /// The rows of `t` whose primary key falls in `range` that `keep` keeps: in key order when
     /// it keeps all, else in `RowId` order.
     ///
@@ -206,6 +221,15 @@ impl Storage for Txn<'_> {
             row_ids,
             columns: out,
         })
+    }
+
+    fn pk_point(
+        &self,
+        t: TableId,
+        key: &Value,
+        columns: &[ColumnId],
+    ) -> Result<Option<Vec<Value>>> {
+        Ok(Txn::get_by_pk_projected(self, t, std::slice::from_ref(key), columns)?.map(|(_, v)| v))
     }
 
     fn pk_range<'a>(
