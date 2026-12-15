@@ -105,7 +105,7 @@ what the cursor API needs, parallel/morsel execution and spilling (`MS-0010`).
 
 ## Outcome
 
-Closing commit: `c0368e3a` (code); measured against the activation baseline `046e439`.
+Closing commit: `c810dc97` (code); measured against the activation baseline `046e439`.
 
 1. **All issues done, with ADRs — MET.** 32/32 issues `done`: the 12 planned issues, 12 split or
    follow-up issues (`ISS-29pn`, `ISS-m34t`, `ISS-73m5`, `ISS-h7w8`, `ISS-sq0b`, `ISS-rnen`,
@@ -132,10 +132,14 @@ Closing commit: `c0368e3a` (code); measured against the activation baseline `046
      `rizzdb-txn` except at 34 marked sites, each with its bound.
 3. **Net code reduction — MET.** `cargo xtask count-lines` production: `rizzdb-sql` 9,523 +
    `rizzdb-query` 37,440 = **46,963** vs 54,169 (−7,206, −13.3%).
-4. **Zero functional regressions — pending the nightly run on `c0368e3a`.** Push `ci.yml` is
-   green on every pushed commit. The nightly run on the audited commit `cd689c32` failed on two
-   regressions that push CI does not run, both fixed since: decimal products in `pg-compat`
-   TPC-H queries (`ISS-8jzr`) and the `--cfg loom` build of `rizzdb-txn` (`c0368e3a`).
+4. **Zero functional regressions — pending the nightly run on `c810dc97`.** Push `ci.yml` is
+   green on every pushed commit. Nightly runs during closeout found regressions that push CI
+   does not run, all fixed since: decimal products in `pg-compat` TPC-H queries (`ISS-8jzr`),
+   the `--cfg loom` build of `rizzdb-txn` (`c0368e3a`), and a false "cached plan must not change
+   result type" error on described numeric portals in `orm-compat` (`394895b9`, the shape
+   check now compares wire types). Three `pg_regress` statements whose PostgreSQL quotient has
+   20 digits now compare after `round(..., 16)`, tagged `non-goal:fixed-division-scale` (the
+   division-scale choice made in `ISS-8jzr`).
 5. **Zero performance regressions (≤ 10%) — MET.** Same host, `046e439` and `d0e84d44` built
    with plain `--release`, run alternately with the MS-0029 arguments; medians of 5 rounds
    (`eshop-analytics`: 3). Largest slowdowns: `fts-probe` `sql_fts_topk_bm25` +8.7% (0.023 →
@@ -162,7 +166,7 @@ Closing commit: `c0368e3a` (code); measured against the activation baseline `046
 - **Friction and lessons:** the planned scope (12 issues) grew to 32; the closeout audits still
   found 20 P0s, most in code the milestone rewrote (decimal scales, conjunction trees, flattening)
   or next to it (transactional DDL, portals, wide rows). Nightly-only coverage (`pg-compat`,
-  loom) caught two regressions late; perf suites used by the exit criteria are not in the
+  `orm-compat`, loom) caught three regressions late; perf suites used by the exit criteria are not in the
   repository, so every A/B recreated them.
 - **DX/CI/monolith/ADR check:** `rizzdb-query` production code shrank by 7,083 lines; eleven
   ADRs were added or amended; push CI stays under its time budget, but cfg-gated and nightly-only
