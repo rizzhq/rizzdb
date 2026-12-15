@@ -6,9 +6,7 @@ use std::cmp::Ordering;
 
 use rizzdb_core::{DataType, Error, Result, Value};
 
-use super::parser::SqlArithOp;
-
-pub(super) fn invalid(msg: impl Into<String>) -> Error {
+pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
         message: msg.into(),
     }
@@ -62,17 +60,10 @@ fn system_utc_micros() -> i64 {
     i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
 }
 
-fn current_stmt_utc_micros() -> i64 {
+pub(super) fn current_stmt_utc_micros() -> i64 {
     STMT_NOW_MICROS
         .with(|c| c.get())
         .unwrap_or_else(system_utc_micros)
-}
-
-/// Evaluates a `SqlArithOp` on two runtime values with `Decimal`, `Int64`, and `Float64` support,
-/// numeric promotion (`Int64 -> Decimal -> Float64`), checked overflow/divide-by-zero, and SQL
-/// `NULL` propagation (`ADR-0026`).
-pub(crate) fn eval_arith(op: SqlArithOp, lhs: Value, rhs: Value) -> Result<Value> {
-    Value::eval_numeric_arith(op.numeric_op(), lhs, rhs)
 }
 
 /// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL
@@ -106,14 +97,33 @@ fn eval_cast_target(v: Value, target: &rizzdb_core::CastTarget) -> Result<Value>
     rizzdb_core::CastRegistry::cast(v, target, &mut ctx)
 }
 
-mod funcs;
-
 pub(super) use super::agg_state::ExprAggState;
 pub(super) use super::select_exec::{
     apply_post_ops_with_keys, cmp_order_val, orders, reconcile_result_columns, reconcile_sort_keys,
     rows_to_result_set,
 };
-pub(super) use funcs::{MAX_SCALAR_STRING_BYTES, eval_strict_scalar_func, format_pg_array_values};
+pub(super) use rizzdb_exec::funcs::MAX_SCALAR_STRING_BYTES;
+
+/// Formats values as a PostgreSQL text array, under the thread-local budget.
+pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
+    rizzdb_exec::funcs::format_pg_array_values(
+        &super::catalog_funcs::BudgetResources::current(),
+        values,
+    )
+}
+
+/// Evaluates a scalar function: the catalog-reading ones here, every other one in
+/// `rizzdb_exec::funcs`.
+pub(super) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
+    if let Some(out) = super::catalog_funcs::eval_catalog_func(name, args) {
+        return out;
+    }
+    rizzdb_exec::funcs::eval_scalar(
+        name,
+        args,
+        &super::catalog_funcs::BudgetResources::current(),
+    )
+}
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string

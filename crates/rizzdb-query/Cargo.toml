@@ -12,13 +12,14 @@ repository.workspace = true
 rizzdb-core.workspace = true
 rizzdb-sql.workspace = true
 rizzdb-txn.workspace = true
-# The new engine, compared against this one under `testing` (the old-versus-new differential).
-rizzdb-exec = { workspace = true, optional = true }
+# The new engine: its scalar functions serve this one too, and under `testing` it is
+# compared against this one (the old-versus-new differential).
+rizzdb-exec = { workspace = true }
 
 # Phase 29a (criterion 4): the kernel counters (`GROUP_KEY_VALUES`, `KERNEL_ROWS`) are compiled
 # only with this feature; this crate's tests get it through the dev-dependency on itself.
 [features]
-testing = ["rizzdb-txn/testing", "rizzdb-core/type-oracle", "dep:rizzdb-exec"]
+testing = ["rizzdb-txn/testing", "rizzdb-core/type-oracle"]
 
 [dev-dependencies]
 rizzdb-query = { path = ".", features = ["testing"] }

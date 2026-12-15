@@ -1,17 +1,52 @@
 //! Scalar SQL functions, string/math/JSON/array helpers, and pattern matching (`ADR-0062`).
 
-use super::*;
+use std::cmp::Ordering;
+
 use rizzdb_core::ast::CmpOp;
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{
     DataType, Error, Result, Value, json_extract_bool, json_extract_f64, json_extract_i64,
     json_extract_index_bool, json_extract_index_f64, json_extract_index_i64,
     json_extract_index_raw, json_extract_index_text, json_extract_raw, json_extract_text,
     json_field_raw, json_field_text,
 };
-use std::cmp::Ordering;
 
 #[inline(never)]
-pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Value> {
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidQuery {
+        message: msg.into(),
+    }
+}
+
+fn value_data_type(v: &Value) -> Option<DataType> {
+    rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type()
+}
+
+/// Type-checked SQL comparison: `NULL` is `Ok(None)`, incompatible types are an error, and
+/// decimals of different scales compare exactly (ADR-0026).
+fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
+    a.sql_cmp_mixed(b)
+}
+
+/// The functions that read the system catalog: the old engine evaluates them itself, and the
+/// new engine leaves a statement calling one uncovered until system tables are its scan
+/// sources.
+pub const CATALOG_FUNCTIONS: [&str; 6] = [
+    "PG_GET_CONSTRAINTDEF",
+    "PG_GET_INDEXDEF",
+    "PG_REGCLASS",
+    "TO_REGCLASS",
+    "TO_REGNAMESPACE",
+    "PG_PARTITION_ANCESTORS",
+];
+
+/// Evaluates the scalar function `name` on argument values: one implementation per function
+/// for both engines. Memory, cancellation and the statement time come from `rc` (ADR-0080).
+///
+/// # Errors
+///
+/// The function's SQL error, `MemoryBudgetExceeded` or the cancel reason.
+pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Value> {
     let eval = |v: &Value| -> Result<Value> { Ok(v.clone()) };
     match name {
         "NULLIF" => {
@@ -55,7 +90,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => {
-                    let _guard = reserve_scalar_bytes(s.len())?;
+                    let _guard = reserve_scalar_bytes(rc, s.len())?;
                     let out = match name {
                         "LOWER" => s.to_lowercase(),
                         _ => s.to_uppercase(),
@@ -99,16 +134,16 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             };
             let mut ascii_mask = 0u128;
             let mut non_ascii: std::collections::HashSet<char> = std::collections::HashSet::new();
-            let mut set_guard = crate::budget::BudgetGuard::new();
+            let mut set_guard = Reservation::new(rc);
             for (idx, ch) in set_str.chars().enumerate() {
                 if (idx & 0x3ff) == 0 {
-                    crate::budget::check_cancel()?;
+                    rc.check_cancel()?;
                 }
                 let code = ch as u32;
                 if code < 128 {
                     ascii_mask |= 1u128 << code;
-                } else if non_ascii.insert(ch) && crate::budget::metered() {
-                    set_guard.reserve(std::mem::size_of::<char>() + 24)?;
+                } else if non_ascii.insert(ch) && rc.metered() {
+                    set_guard.grow(std::mem::size_of::<char>() + 24)?;
                 }
             }
             let in_set = |ch: char| -> bool {
@@ -125,7 +160,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 start = s.len();
                 for (step, (byte_idx, ch)) in s.char_indices().enumerate() {
                     if (step & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
+                        rc.check_cancel()?;
                     }
                     if !in_set(ch) {
                         start = byte_idx;
@@ -138,7 +173,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 let mut rel_end = 0usize;
                 for (step, (byte_idx, ch)) in tail.char_indices().rev().enumerate() {
                     if (step & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
+                        rc.check_cancel()?;
                     }
                     if !in_set(ch) {
                         rel_end = byte_idx + ch.len_utf8();
@@ -384,7 +419,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if out_len > MAX_REPEAT_BYTES {
                 return Err(invalid("REPEAT result exceeds maximum allowed length"));
             }
-            let _guard = reserve_scalar_bytes(out_len)?;
+            let _guard = reserve_scalar_bytes(rc, out_len)?;
             Ok(Value::text(&s.repeat(count)))
         }
         "LEFT" | "RIGHT" => {
@@ -399,7 +434,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             let (Value::Text(s), Value::Int64(n)) = (s, n) else {
                 return Err(invalid(format!("{name} requires (Text, Int) arguments")));
             };
-            let _guard = reserve_scalar_bytes(s.len())?;
+            let _guard = reserve_scalar_bytes(rc, s.len())?;
             let chars: Vec<char> = s.chars().collect();
             let total = chars.len();
             let slice: &[char] = if name == "LEFT" {
@@ -431,7 +466,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => {
-                    let _guard = reserve_scalar_bytes(s.len())?;
+                    let _guard = reserve_scalar_bytes(rc, s.len())?;
                     let rev: String = s.chars().rev().collect();
                     Ok(Value::text(&rev))
                 }
@@ -457,7 +492,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if from.is_empty() {
                 return Ok(Value::Text(s));
             }
-            let out = bounded_replace(s.as_ref(), from.as_ref(), to.as_ref())?;
+            let out = bounded_replace(rc, s.as_ref(), from.as_ref(), to.as_ref())?;
             Ok(Value::text(&out))
         }
         "CONCAT_WS" => {
@@ -470,10 +505,10 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             }
             let sep_str = format_pg_concat_arg(&sep)?;
             let mut out = String::new();
-            let mut guard = crate::budget::BudgetGuard::new();
+            let mut guard = Reservation::new(rc);
             let mut has_any = false;
             for arg in &args[1..] {
-                crate::budget::check_cancel()?;
+                rc.check_cancel()?;
                 let v = eval(arg)?;
                 if v != Value::Null {
                     let piece = format_pg_concat_arg(&v)?;
@@ -488,7 +523,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                             "CONCAT_WS result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
                         )));
                     }
-                    guard.reserve(added)?;
+                    guard.grow(added)?;
                     if has_any {
                         out.push_str(&sep_str);
                     }
@@ -588,7 +623,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if begin_char > 0 || end_char_opt.is_some() {
                 for (idx, (b_idx, _)) in text.char_indices().enumerate() {
                     if (idx & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
+                        rc.check_cancel()?;
                     }
                     if idx == begin_char {
                         start_byte = Some(b_idx);
@@ -678,7 +713,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 ))
             })?;
             let out_len = sa.len().saturating_add(sb.len());
-            let _guard = reserve_scalar_bytes(out_len)?;
+            let _guard = reserve_scalar_bytes(rc, out_len)?;
             let mut out = String::with_capacity(out_len);
             out.push_str(&sa);
             out.push_str(&sb);
@@ -688,7 +723,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if args.is_empty() {
                 return Err(invalid("CONCAT requires at least 1 argument"));
             }
-            let mut guard = crate::budget::BudgetGuard::new();
+            let mut guard = Reservation::new(rc);
             let mut out = String::new();
             for a in args {
                 let v = eval(a)?;
@@ -697,7 +732,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 }
                 let piece = format_pg_concat_arg(&v)?;
                 let next_len = out.len().saturating_add(piece.len());
-                guard.reserve(piece.len())?;
+                guard.grow(piece.len())?;
                 if next_len > MAX_SCALAR_STRING_BYTES {
                     return Err(Error::MemoryBudgetExceeded {
                         used: next_len,
@@ -714,7 +749,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             }
             let a = eval(&args[0])?;
             let b = eval(&args[1])?;
-            eval_arith(SqlArithOp::Mod, a, b)
+            Value::eval_numeric_arith(rizzdb_core::NumericOp::Rem, a, b)
         }
         "ROUND" => {
             if args.len() != 1 && args.len() != 2 {
@@ -822,7 +857,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if args.len() > 1 {
                 return Err(invalid("CURRENT_TIMESTAMP accepts at most 1 argument"));
             }
-            let mut micros = current_stmt_utc_micros();
+            let mut micros = rc.statement_micros();
             if let Some(arg) = args.first() {
                 let prec = match eval(arg)? {
                     Value::Int64(p) if (0..=6).contains(&p) => p as u32,
@@ -843,13 +878,13 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if !args.is_empty() {
                 return Err(invalid("NOW takes no arguments"));
             }
-            Value::from_utc_micros(current_stmt_utc_micros())
+            Value::from_utc_micros(rc.statement_micros())
         }
         "CURRENT_DATE" => {
             if !args.is_empty() {
                 return Err(invalid("CURRENT_DATE takes no arguments"));
             }
-            Value::date_from_utc_micros(current_stmt_utc_micros())
+            Value::date_from_utc_micros(rc.statement_micros())
         }
         "DATE_TRUNC" => {
             if args.len() != 2 {
@@ -998,38 +1033,6 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 other => Ok(Value::text(&other.format_text().unwrap_or_default())),
             }
         }
-        "PG_GET_CONSTRAINTDEF" => {
-            if !(1..=2).contains(&args.len()) {
-                return Err(invalid("PG_GET_CONSTRAINTDEF requires 1 or 2 arguments"));
-            }
-            let oid = match eval(&args[0])? {
-                Value::Null => return Ok(Value::Null),
-                Value::Int64(n) => n,
-                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
-                _ => return Ok(Value::Null),
-            };
-            if let Some(a1) = args.get(1) {
-                let _ = eval(a1)?;
-            }
-            Ok(super::super::pg_catalog::lookup_constraintdef(oid)
-                .map_or(Value::Null, |s| Value::text(&s)))
-        }
-        "PG_GET_INDEXDEF" => {
-            if !(1..=3).contains(&args.len()) {
-                return Err(invalid("PG_GET_INDEXDEF requires 1 to 3 arguments"));
-            }
-            let oid = match eval(&args[0])? {
-                Value::Null => return Ok(Value::Null),
-                Value::Int64(n) => n,
-                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
-                _ => return Ok(Value::Null),
-            };
-            for a in &args[1..] {
-                let _ = eval(a)?;
-            }
-            Ok(super::super::pg_catalog::lookup_indexdef(oid)
-                .map_or(Value::Null, |s| Value::text(&s)))
-        }
         "OBJ_DESCRIPTION" | "COL_DESCRIPTION" | "PG_GET_SERIAL_SEQUENCE" => {
             for a in args {
                 let _ = eval(a)?;
@@ -1061,7 +1064,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                     } else {
                         let quotes = s.bytes().filter(|&b| b == b'"').count();
                         let out_len = s.len().saturating_add(quotes).saturating_add(2);
-                        let _guard = reserve_scalar_bytes(out_len)?;
+                        let _guard = reserve_scalar_bytes(rc, out_len)?;
                         let mut out = String::with_capacity(out_len);
                         out.push('"');
                         for ch in s.chars() {
@@ -1121,10 +1124,10 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
         }
         "PG_ARRAY" => {
             let mut out = String::from("{");
-            let mut guard = crate::budget::BudgetGuard::new();
+            let mut guard = Reservation::new(rc);
             let mut first = true;
             for a in args {
-                crate::budget::check_cancel()?;
+                rc.check_cancel()?;
                 let piece = match eval(a)? {
                     Value::Null => "NULL".to_owned(),
                     Value::Text(s) => format_pg_array_element(Some(&s)),
@@ -1139,7 +1142,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                         "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
                     )));
                 }
-                guard.reserve(added)?;
+                guard.grow(added)?;
                 if !first {
                     out.push(',');
                 }
@@ -1157,13 +1160,13 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 Value::Null => Ok(Value::text("{}")),
                 Value::Text(s) => {
                     let elem = format_pg_array_element(Some(&s));
-                    let _guard = reserve_scalar_bytes(elem.len().saturating_add(2))?;
+                    let _guard = reserve_scalar_bytes(rc, elem.len().saturating_add(2))?;
                     Ok(Value::text(&format!("{{{elem}}}")))
                 }
                 other => {
                     let elem =
                         format_pg_array_element(Some(&other.format_text().unwrap_or_default()));
-                    let _guard = reserve_scalar_bytes(elem.len().saturating_add(2))?;
+                    let _guard = reserve_scalar_bytes(rc, elem.len().saturating_add(2))?;
                     Ok(Value::text(&format!("{{{elem}}}")))
                 }
             }
@@ -1206,11 +1209,11 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                     return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             };
-            let (parsed, _parse_guard) = parse_pg_array(raw)?;
+            let (parsed, _parse_guard) = parse_pg_array(rc, raw)?;
             let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.len());
             for (idx, elem) in parsed.iter().enumerate() {
                 if (idx & 0x3ff) == 0 {
-                    crate::budget::check_cancel()?;
+                    rc.check_cancel()?;
                 }
                 match elem {
                     Some(s) => out_elems.push(s.as_str()),
@@ -1231,7 +1234,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                         .saturating_sub(1)
                         .saturating_mul(delim_str.len()),
                 );
-            let _guard = reserve_scalar_bytes(total_bytes)?;
+            let _guard = reserve_scalar_bytes(rc, total_bytes)?;
             Ok(Value::text(&out_elems.join(delim_str)))
         }
         "PG_ANY_EQ" => {
@@ -1240,7 +1243,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             }
             let lhs = eval(&args[0])?;
             let rhs = eval(&args[1])?;
-            eval_pg_array_cmp(CmpOp::Eq, false, lhs, rhs)
+            eval_pg_array_cmp(rc, CmpOp::Eq, false, lhs, rhs)
         }
         "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY" => {
             if args.len() != 3 {
@@ -1261,7 +1264,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             };
             let lhs = eval(&args[1])?;
             let rhs = eval(&args[2])?;
-            eval_pg_array_cmp(op, name == "PG_CMP_ALL_ARRAY", lhs, rhs)
+            eval_pg_array_cmp(rc, op, name == "PG_CMP_ALL_ARRAY", lhs, rhs)
         }
         "PG_REGEX_MATCH" | "PG_REGEX_IMATCH" => {
             if args.len() != 2 {
@@ -1276,7 +1279,8 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 return Err(invalid("regex match requires Text operands"));
             };
             let case_insensitive = name == "PG_REGEX_IMATCH";
-            Ok(Value::Bool(super::super::regex::pg_regex_match(
+            Ok(Value::Bool(crate::regex::pg_regex_match(
+                rc,
                 &text,
                 &pat,
                 case_insensitive,
@@ -1303,13 +1307,13 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                 ));
             }
             let ci = name == "PG_ILIKE_ESCAPE";
-            let mut work_guard = crate::budget::BudgetGuard::new();
+            let mut work_guard = Reservation::new(rc);
             let est_bytes = text
                 .len()
                 .saturating_add(pat.len())
                 .saturating_mul(std::mem::size_of::<char>() + usize::from(ci) * 2)
                 .saturating_add(pat.len().saturating_mul(std::mem::size_of::<LikeToken>()));
-            work_guard.reserve(est_bytes)?;
+            work_guard.grow(est_bytes)?;
             let (t, p, esc_ch): (Vec<char>, Vec<char>, Option<char>) = if ci {
                 let folded_esc = raw_esc.and_then(|c| c.to_lowercase().next());
                 (
@@ -1320,37 +1324,9 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             } else {
                 (text.chars().collect(), pat.chars().collect(), raw_esc)
             };
-            let matched = like_match_escape(&t, &p, esc_ch)?;
+            let matched = like_match_escape(rc, &t, &p, esc_ch)?;
             drop(work_guard);
             Ok(Value::Bool(matched))
-        }
-        "PG_REGCLASS" => {
-            if args.len() != 1 {
-                return Err(invalid("PG_REGCLASS requires 1 argument"));
-            }
-            match eval(&args[0])? {
-                Value::Null => Ok(Value::Null),
-                // `oid::regclass` formats as relation name (regclassout).
-                Value::Int64(oid) => Ok(Value::text(
-                    &super::super::pg_catalog::lookup_regclass(oid)
-                        .unwrap_or_else(|| oid.to_string()),
-                )),
-                // `'100001'::regclass` or `'users'::regclass` resolves to OID (regclassin).
-                Value::Text(s) => {
-                    let trimmed = s.trim();
-                    if let Ok(oid) = trimmed.parse::<i64>() {
-                        return Ok(Value::Int64(oid));
-                    }
-                    // regclassin: a name that names no relation fails (SQLSTATE 42P01),
-                    // so the value always has the type the cast states.
-                    super::super::pg_catalog::lookup_regclass_oid(trimmed)
-                        .map(Value::Int64)
-                        .ok_or_else(|| rizzdb_core::Error::UnknownTableName {
-                            name: trimmed.to_owned(),
-                        })
-                }
-                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
-            }
         }
         "TO_REGTYPE" => {
             if args.len() != 1 {
@@ -1390,54 +1366,6 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             };
             Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
         }
-        "TO_REGCLASS" => {
-            if args.len() != 1 {
-                return Err(invalid("TO_REGCLASS requires 1 argument"));
-            }
-            let Value::Text(s) = eval(&args[0])? else {
-                return Ok(Value::Null);
-            };
-            Ok(
-                super::super::pg_catalog::lookup_regclass_oid(s.trim().trim_matches('"'))
-                    .map(Value::Int64)
-                    .unwrap_or(Value::Null),
-            )
-        }
-        "TO_REGNAMESPACE" => {
-            if args.len() != 1 {
-                return Err(invalid("TO_REGNAMESPACE requires 1 argument"));
-            }
-            let Value::Text(s) = eval(&args[0])? else {
-                return Ok(Value::Null);
-            };
-            let oid = match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
-                "pg_catalog" => Some(super::super::pg_catalog::OID_NS_PG_CATALOG),
-                "public" => Some(super::super::pg_catalog::OID_NS_PUBLIC),
-                "information_schema" => Some(super::super::pg_catalog::OID_NS_INFO_SCHEMA),
-                _ => None,
-            };
-            Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
-        }
-        "PG_PARTITION_ANCESTORS" => {
-            if args.len() != 1 {
-                return Err(invalid("PG_PARTITION_ANCESTORS requires 1 argument"));
-            }
-            match eval(&args[0])? {
-                Value::Null => Ok(Value::Null),
-                Value::Int64(oid) => Ok(Value::Int64(oid)),
-                Value::Text(s) => {
-                    let trimmed = s.trim();
-                    if let Ok(oid) = trimmed.parse::<i64>() {
-                        Ok(Value::Int64(oid))
-                    } else {
-                        Ok(super::super::pg_catalog::lookup_regclass_oid(trimmed)
-                            .map(Value::Int64)
-                            .unwrap_or(Value::Null))
-                    }
-                }
-                _ => Ok(Value::Null),
-            }
-        }
         "PG_GET_TRIGGERDEF" => {
             if !(1..=2).contains(&args.len()) {
                 return Err(invalid("PG_GET_TRIGGERDEF requires 1 or 2 arguments"));
@@ -1461,7 +1389,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                     "JSON_BUILD_OBJECT requires an even number of arguments",
                 ));
             }
-            let mut guard = crate::budget::BudgetGuard::new();
+            let mut guard = Reservation::new(rc);
             let mut out = String::from("{");
             for pair in pairs {
                 if out.len() > 1 {
@@ -1478,7 +1406,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                         &k_owned
                     }
                 };
-                push_json_quoted_checked(&mut out, k_str, &mut guard)?;
+                push_json_quoted_checked(rc, &mut out, k_str, &mut guard)?;
                 out.push(':');
                 match v {
                     Value::Null => push_scalar_str_checked(&mut out, "null", &mut guard)?,
@@ -1488,13 +1416,13 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                         &mut guard,
                     )?,
                     Value::Json(j) => push_scalar_str_checked(&mut out, j.as_str(), &mut guard)?,
-                    Value::Text(s) => push_json_quoted_checked(&mut out, &s, &mut guard)?,
+                    Value::Text(s) => push_json_quoted_checked(rc, &mut out, &s, &mut guard)?,
                     other => {
                         if let Some(num) = other.format_json_number() {
                             push_scalar_str_checked(&mut out, &num, &mut guard)?;
                         } else {
                             let s = other.format_text().unwrap_or_default();
-                            push_json_quoted_checked(&mut out, &s, &mut guard)?;
+                            push_json_quoted_checked(rc, &mut out, &s, &mut guard)?;
                         }
                     }
                 }
@@ -1532,7 +1460,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if d != 1 {
                 return Ok(Value::Null);
             }
-            let (elems, _parse_guard) = parse_pg_array(&raw)?;
+            let (elems, _parse_guard) = parse_pg_array(rc, &raw)?;
             if elems.is_empty() {
                 Ok(Value::Null)
             } else {
@@ -1551,7 +1479,7 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
             if i < 1 {
                 return Ok(Value::Null);
             }
-            let (elems, _parse_guard) = parse_pg_array(&raw)?;
+            let (elems, _parse_guard) = parse_pg_array(rc, &raw)?;
             Ok(match elems.get((i - 1) as usize) {
                 Some(Some(s)) => Value::text(s),
                 _ => Value::Null,
@@ -1565,15 +1493,15 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
 }
 
 /// Hard ceiling on a single dynamically constructed scalar string/array/JSON result.
-pub(crate) const MAX_SCALAR_STRING_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SCALAR_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Checks cancellation, enforces both the active [`QueryMemoryPool`] and the per-value
 /// hard ceiling before allocating a dynamically constructed scalar string/buffer, and returns
 /// a guard that refunds transient bytes once the intermediate buffer is dropped.
-fn reserve_scalar_bytes(bytes: usize) -> Result<crate::budget::BudgetGuard> {
-    crate::budget::check_cancel()?;
-    let mut guard = crate::budget::BudgetGuard::new();
-    guard.reserve(bytes)?;
+fn reserve_scalar_bytes(rc: &dyn Resources, bytes: usize) -> Result<Reservation<'_>> {
+    rc.check_cancel()?;
+    let mut guard = Reservation::new(rc);
+    guard.grow(bytes)?;
     if bytes > MAX_SCALAR_STRING_BYTES {
         return Err(Error::MemoryBudgetExceeded {
             used: bytes,
@@ -1585,12 +1513,12 @@ fn reserve_scalar_bytes(bytes: usize) -> Result<crate::budget::BudgetGuard> {
 
 /// Formats a sequence of SQL values into PostgreSQL text-array literal syntax (`{1,2,NULL}`)
 /// with cooperative cancellation and `QueryMemoryPool` + `MAX_SCALAR_STRING_BYTES` enforcement.
-pub(crate) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
+pub fn format_pg_array_values(rc: &dyn Resources, values: &[Value]) -> Result<Value> {
     let mut out = String::from("{");
-    let mut guard = crate::budget::BudgetGuard::new();
+    let mut guard = Reservation::new(rc);
     for (idx, val) in values.iter().enumerate() {
         if (idx & 255) == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         let piece = match val {
             Value::Null => "NULL".to_owned(),
@@ -1604,7 +1532,7 @@ pub(crate) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
                 "ARRAY result exceeds maximum allowed string size ({MAX_SCALAR_STRING_BYTES} bytes)"
             )));
         }
-        guard.reserve(added)?;
+        guard.grow(added)?;
         if idx > 0 {
             out.push(',');
         }
@@ -1616,7 +1544,7 @@ pub(crate) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
 
 /// Performs `REPLACE(s, from, to)` while computing and charging the exact output size before
 /// allocating the result buffer, with cooperative cancellation across long inputs.
-fn bounded_replace(s: &str, from: &str, to: &str) -> Result<String> {
+fn bounded_replace(rc: &dyn Resources, s: &str, from: &str, to: &str) -> Result<String> {
     if from.is_empty() {
         return Ok(s.to_owned());
     }
@@ -1625,13 +1553,13 @@ fn bounded_replace(s: &str, from: &str, to: &str) -> Result<String> {
     for (i, _) in s.match_indices(from).enumerate() {
         matches += 1;
         if i & 0x3ff == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
             if growth_per_match > 0 {
                 let est = s
                     .len()
                     .saturating_add(matches.saturating_mul(growth_per_match));
                 if est > MAX_SCALAR_STRING_BYTES {
-                    let _ = reserve_scalar_bytes(est)?;
+                    let _ = reserve_scalar_bytes(rc, est)?;
                 }
             }
         }
@@ -1642,12 +1570,12 @@ fn bounded_replace(s: &str, from: &str, to: &str) -> Result<String> {
     let removed = matches.saturating_mul(from.len());
     let added = matches.saturating_mul(to.len());
     let out_len = s.len().saturating_sub(removed).saturating_add(added);
-    let _guard = reserve_scalar_bytes(out_len)?;
+    let _guard = reserve_scalar_bytes(rc, out_len)?;
     let mut out = String::with_capacity(out_len);
     let mut last = 0usize;
     for (i, (pos, _)) in s.match_indices(from).enumerate() {
         if i & 0x3ff == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         out.push_str(&s[last..pos]);
         out.push_str(to);
@@ -1657,11 +1585,7 @@ fn bounded_replace(s: &str, from: &str, to: &str) -> Result<String> {
     Ok(out)
 }
 
-fn push_scalar_str_checked(
-    out: &mut String,
-    s: &str,
-    guard: &mut crate::budget::BudgetGuard,
-) -> Result<()> {
+fn push_scalar_str_checked(out: &mut String, s: &str, guard: &mut Reservation<'_>) -> Result<()> {
     let next_len = out.len().saturating_add(s.len());
     if next_len > MAX_SCALAR_STRING_BYTES {
         return Err(Error::MemoryBudgetExceeded {
@@ -1669,22 +1593,23 @@ fn push_scalar_str_checked(
             budget: MAX_SCALAR_STRING_BYTES,
         });
     }
-    guard.reserve(s.len())?;
+    guard.grow(s.len())?;
     out.push_str(s);
     Ok(())
 }
 
 fn push_json_quoted_checked(
+    rc: &dyn Resources,
     out: &mut String,
     s: &str,
-    guard: &mut crate::budget::BudgetGuard,
+    guard: &mut Reservation<'_>,
 ) -> Result<()> {
     push_scalar_str_checked(out, "\"", guard)?;
     let mut pending = 0usize;
     let mut chunk_start = out.len();
     for (idx, ch) in s.chars().enumerate() {
         if (idx & 0x3ff) == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         let added = match ch {
             '"' | '\\' | '\n' | '\r' | '\t' => 2,
@@ -1700,7 +1625,7 @@ fn push_json_quoted_checked(
         }
         pending = pending.saturating_add(added);
         if pending >= 4096 {
-            guard.reserve(pending)?;
+            guard.grow(pending)?;
             pending = 0;
             chunk_start = out.len();
         }
@@ -1719,7 +1644,7 @@ fn push_json_quoted_checked(
     }
     let _ = chunk_start;
     if pending > 0 {
-        guard.reserve(pending)?;
+        guard.grow(pending)?;
     }
     push_scalar_str_checked(out, "\"", guard)?;
     Ok(())
@@ -1732,12 +1657,17 @@ enum LikeToken {
     Literal(char),
 }
 
-fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<bool> {
+fn like_match_escape(
+    rc: &dyn Resources,
+    text: &[char],
+    pat: &[char],
+    esc: Option<char>,
+) -> Result<bool> {
     let mut tokens = Vec::with_capacity(pat.len());
     let mut i = 0usize;
     while i < pat.len() {
         if (i & 0x3ff) == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         if esc == Some(pat[i]) {
             if i + 1 >= pat.len() {
@@ -1766,7 +1696,7 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
     while ti < text.len() {
         steps = steps.wrapping_add(1);
         if steps & 0x3ff == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         if pi < tokens.len() {
             match tokens[pi] {
@@ -1803,29 +1733,39 @@ fn like_match_escape(text: &[char], pat: &[char], esc: Option<char>) -> Result<b
     Ok(pi == tokens.len())
 }
 
-pub(crate) fn format_pg_array_element(val: Option<&str>) -> String {
+/// Quotes one element of a PostgreSQL text array (`NULL` for `None`).
+pub fn format_pg_array_element(val: Option<&str>) -> String {
     rizzdb_core::format_pg_array_element(val)
 }
 
 /// Parses a PostgreSQL array literal (`{...}`) via [`rizzdb_core::parse_pg_array_elements`],
 /// metering element memory against the active query budget.
-fn parse_pg_array(raw: &str) -> Result<(Vec<Option<String>>, crate::budget::BudgetGuard)> {
-    let mut guard = crate::budget::BudgetGuard::new();
-    let metered = crate::budget::metered();
+fn parse_pg_array<'a>(
+    rc: &'a dyn Resources,
+    raw: &str,
+) -> Result<(Vec<Option<String>>, Reservation<'a>)> {
+    let mut guard = Reservation::new(rc);
+    let metered = rc.metered();
     let mut reserve = |bytes: usize| -> Result<()> {
         if metered {
-            guard.reserve(bytes)?;
+            guard.grow(bytes)?;
         }
         Ok(())
     };
-    let mut cancel = crate::budget::check_cancel;
+    let mut cancel = || rc.check_cancel();
     let mut ctx =
         rizzdb_core::CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
     let elems = rizzdb_core::parse_pg_array_elements(raw, false, &mut ctx)?;
     Ok((elems, guard))
 }
 
-fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<Value> {
+fn eval_pg_array_cmp(
+    rc: &dyn Resources,
+    op: CmpOp,
+    is_all: bool,
+    lhs: Value,
+    rhs: Value,
+) -> Result<Value> {
     if rhs == Value::Null {
         return Ok(Value::Null);
     }
@@ -1841,7 +1781,7 @@ fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<
             });
         }
     };
-    let (elems, _parse_guard) = parse_pg_array(rhs_str)?;
+    let (elems, _parse_guard) = parse_pg_array(rc, rhs_str)?;
     if elems.is_empty() {
         return Ok(Value::Bool(is_all));
     }
@@ -1852,7 +1792,7 @@ fn eval_pg_array_cmp(op: CmpOp, is_all: bool, lhs: Value, rhs: Value) -> Result<
     let mut saw_null = false;
     for (idx, elem) in elems.into_iter().enumerate() {
         if (idx & 0xff) == 0 {
-            crate::budget::check_cancel()?;
+            rc.check_cancel()?;
         }
         let Some(elem_str) = elem else {
             saw_null = true;
