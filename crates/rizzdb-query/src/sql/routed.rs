@@ -107,8 +107,9 @@ pub(super) fn query(
         }
     }?;
     let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
-    let ctx = rizzdb_exec::ctx::QueryCtx::new(limit, super::expr_eval::current_stmt_utc_micros())
-        .with_cancel_check(crate::budget::check_cancel);
+    let ctx =
+        rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
+            .with_cancel_check(crate::budget::check_cancel);
     Some(plan.execute_all(params, &ctx, txn))
 }
 
