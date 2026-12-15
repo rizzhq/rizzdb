@@ -43,7 +43,7 @@ pub(super) fn described(
 }
 
 /// The parameter types values imply (text and NULL untyped, as a client leaves them).
-fn value_hints(params: &[Value]) -> Vec<Option<DataType>> {
+pub(super) fn value_hints(params: &[Value]) -> Vec<Option<DataType>> {
     params
         .iter()
         .map(|v| match v {

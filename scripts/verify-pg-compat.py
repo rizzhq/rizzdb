@@ -1454,6 +1454,35 @@ def check_expected_pg_major(server_version_num: int, expect_major: int | None) -
     return actual
 
 
+ENGINE_DIFF_TARGET = ROOT / "target" / "engine-diff"
+
+
+def engine_diff_build_cmd() -> list[str]:
+    """The build of a server with the oracles on, in its own target directory."""
+    return [
+        "cargo",
+        "build",
+        "--release",
+        "-p",
+        "rizzdb-server",
+        "--bin",
+        "rizzdb-server",
+        "--features",
+        "engine-diff",
+        "--target-dir",
+        str(ENGINE_DIFF_TARGET),
+    ]
+
+
+def build_engine_diff_server() -> Path | None:
+    cmd = engine_diff_build_cmd()
+    print("verify-pg-compat: " + " ".join(cmd), file=sys.stderr, flush=True)
+    if subprocess.run(cmd, cwd=ROOT, check=False).returncode != 0:
+        print("verify-pg-compat: the engine-diff server build failed", file=sys.stderr)
+        return None
+    return ENGINE_DIFF_TARGET / "release" / "rizzdb-server"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -1506,6 +1535,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional filter for tests/pg_regress/*.sql filenames or stems (repeatable)",
     )
     ap.add_argument(
+        "--engine-diff",
+        action="store_true",
+        help=(
+            "Build rizzdb-server with the engine-diff feature (the type oracle and the "
+            "old-versus-new engine differential) and run the suites against it; "
+            "RIZZDB_ENGINE_DIFF=strict also fails statements the new engine does not cover"
+        ),
+    )
+    ap.add_argument(
         "--json",
         type=Path,
         default=None,
@@ -1523,6 +1561,11 @@ def summarize(results: list[SuiteResult]) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     suites = tuple(args.suite) if args.suite else ALL_SUITES
+    if args.engine_diff:
+        built = build_engine_diff_server()
+        if built is None:
+            return 2
+        args.server_bin = built
 
     if not args.server_bin.is_file():
         print(

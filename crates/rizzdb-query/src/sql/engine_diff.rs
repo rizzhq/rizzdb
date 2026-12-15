@@ -1,0 +1,274 @@
+//! The old-versus-new engine differential (feature `testing`): every `SELECT` this engine runs
+//! through its SQL entry points is also bound once (`rizzdb_sql::bind`) and, when the new
+//! engine (`rizzdb-exec`, ADR-0079) covers its shape, run there on the same snapshot with the
+//! same parameter values. The two results must agree: the same columns and the same rows as a
+//! multiset, or errors of the same kind. A difference panics, naming the statement.
+//!
+//! `RIZZDB_ENGINE_DIFF=off` turns the differential off; `RIZZDB_ENGINE_DIFF=strict` also fails
+//! a statement the new engine does not cover (the switch's gate).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rizzdb_core::result::ResultSet;
+use rizzdb_core::{Error, ResultBatch, Value};
+
+use super::{Statement, StreamItem, pg_catalog};
+use crate::reader::{Reader, ReaderCatalog};
+
+/// Statements both engines ran and compared.
+pub static COMPARED: AtomicU64 = AtomicU64::new(0);
+/// `SELECT`s the new engine does not cover yet.
+pub static UNCOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// A result past this many value bytes is not compared, so an oracle that bounds a statement's
+/// memory (the resource oracle) does not measure a second copy of a large result.
+const MAX_COMPARED_BYTES: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    On,
+    Strict,
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("RIZZDB_ENGINE_DIFF").as_deref() {
+        Ok("off") => Mode::Off,
+        Ok("strict") => Mode::Strict,
+        _ => Mode::On,
+    })
+}
+
+/// The new engine's run of a statement, made before the old engine runs it.
+pub(super) struct Shadow {
+    new: Result<ResultSet, Error>,
+}
+
+/// Runs `stmt` with `params` through the new engine on `reader`; `None` when it is not a
+/// `SELECT`, the differential is off, or the new engine does not cover the statement.
+pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -> Option<Shadow> {
+    if mode() == Mode::Off || !matches!(stmt, Statement::Select(_)) {
+        return None;
+    }
+    let cat = pg_catalog::CatalogReader::new(reader);
+    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
+    let hints = super::agreement::value_hints(params);
+    let new = match rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints) {
+        Err(e) => Err(e),
+        Ok(bound) => match rizzdb_exec::prepare(&bound) {
+            Err(e) => Err(e),
+            Ok(Some(p)) => p.execute(params),
+            Ok(None) => {
+                UNCOVERED.fetch_add(1, Ordering::Relaxed);
+                if mode() == Mode::Strict {
+                    panic!("old-versus-new engine: the new engine does not cover\n{stmt:?}");
+                }
+                return None;
+            }
+        },
+    };
+    Some(Shadow { new })
+}
+
+impl Shadow {
+    /// Panics unless the old engine's `old` agrees with the new engine's result.
+    pub(super) fn compare(
+        &self,
+        stmt: &Statement,
+        sql: Option<&str>,
+        old: Result<&ResultSet, &Error>,
+    ) {
+        if let Ok(rs) = old
+            && approx_bytes(rs.batches()) > MAX_COMPARED_BYTES
+        {
+            return;
+        }
+        let difference = match (old, &self.new) {
+            (Ok(a), Ok(b)) => compare_results(a, b),
+            (Err(a), Err(b)) if std::mem::discriminant(a) == std::mem::discriminant(b) => None,
+            (Err(a), Err(b)) => Some(format!("old error {a}, new error {b}")),
+            (Ok(a), Err(b)) => Some(format!(
+                "old returned {} rows, new failed: {b}",
+                a.row_count()
+            )),
+            (Err(a), Ok(b)) => Some(format!(
+                "old failed ({a}), new returned {} rows",
+                b.row_count()
+            )),
+        };
+        COMPARED.fetch_add(1, Ordering::Relaxed);
+        if let Some(d) = difference {
+            match sql {
+                Some(sql) => panic!("old-versus-new engine: {d}\nSQL: {sql}"),
+                None => panic!("old-versus-new engine: {d}\nstatement: {stmt:?}"),
+            }
+        }
+    }
+}
+
+/// The difference between two results: columns, then rows as multisets.
+fn compare_results(old: &ResultSet, new: &ResultSet) -> Option<String> {
+    if old.columns() != new.columns() {
+        return Some(format!(
+            "columns differ: old {:?}, new {:?}",
+            old.columns(),
+            new.columns()
+        ));
+    }
+    let (mut a, mut b) = (keyed(old), keyed(new));
+    a.sort();
+    b.sort();
+    if a == b {
+        return None;
+    }
+    let only_old: Vec<&String> = a.iter().filter(|r| !b.contains(r)).take(3).collect();
+    let only_new: Vec<&String> = b.iter().filter(|r| !a.contains(r)).take(3).collect();
+    Some(format!(
+        "rows differ: old {} rows, new {}; only in old {only_old:?}, only in new {only_new:?}",
+        a.len(),
+        b.len()
+    ))
+}
+
+/// Each row as a comparable key (its values' debug form, so values of different variants differ).
+fn keyed(rs: &ResultSet) -> Vec<String> {
+    rs.rows().map(|r| format!("{:?}", r.to_vec())).collect()
+}
+
+fn approx_bytes(batches: &[ResultBatch]) -> usize {
+    batches
+        .iter()
+        .flat_map(|b| b.rows())
+        .map(|r| {
+            r.to_vec()
+                .iter()
+                .map(|v| match v {
+                    Value::Text(s) => s.len() + 16,
+                    Value::Bytes(b) => b.len() + 16,
+                    _ => 16,
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
+/// Collects a streamed result for [`Shadow::compare`], up to [`MAX_COMPARED_BYTES`].
+pub(super) struct Collector {
+    columns: Vec<(String, rizzdb_core::DataType)>,
+    batches: Vec<ResultBatch>,
+    bytes: usize,
+}
+
+impl Collector {
+    pub(super) fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            batches: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn item(&mut self, item: &StreamItem<'_>) {
+        match item {
+            StreamItem::Columns(cols) => self.columns = cols.to_vec(),
+            StreamItem::Batch(b) if self.bytes <= MAX_COMPARED_BYTES => {
+                self.bytes += approx_bytes(std::slice::from_ref(b));
+                self.batches.push(b.clone());
+            }
+            StreamItem::Batch(_) => {}
+        }
+    }
+
+    /// The collected result, or `None` past the byte cap.
+    pub(super) fn finish(self) -> Option<ResultSet> {
+        (self.bytes <= MAX_COMPARED_BYTES).then(|| ResultSet::new(self.columns, self.batches))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::DataType;
+    use rizzdb_txn::{Engine, EngineConfig};
+
+    fn rs(dt: DataType, rows: Vec<Value>) -> ResultSet {
+        ResultSet::from_rows(
+            vec![("a".to_owned(), dt)],
+            rows.into_iter().map(|v| vec![v]).collect(),
+        )
+    }
+
+    fn select() -> Statement {
+        super::super::parse_sql("SELECT 1").unwrap()
+    }
+
+    #[test]
+    fn statements_run_through_both_engines() {
+        let vfs = std::sync::Arc::new(rizzdb_log::SimVfs::new(1));
+        let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+        let before = COMPARED.load(Ordering::Relaxed);
+        let rs = super::super::execute_sql_query(&engine.begin_read_only(), "SELECT 1, 'a', NULL")
+            .unwrap();
+        assert_eq!(rs.row_count(), 1);
+        let p = super::super::prepare_sql("SELECT $1, $2").unwrap();
+        p.query(
+            &engine.begin_read_only(),
+            &[Value::Int64(3), Value::Text("t".into())],
+        )
+        .unwrap();
+        // Counted by every test of this binary at once, so only a lower bound holds.
+        assert!(COMPARED.load(Ordering::Relaxed) >= before + 2);
+    }
+
+    #[test]
+    fn equal_results_agree_in_any_row_order() {
+        let a = rs(DataType::Int64, vec![Value::Int64(1), Value::Int64(2)]);
+        let b = rs(DataType::Int64, vec![Value::Int64(2), Value::Int64(1)]);
+        Shadow { new: Ok(b) }.compare(&select(), None, Ok(&a));
+        let e = Error::InvalidQuery {
+            message: "x".into(),
+        };
+        let e2 = Error::InvalidQuery {
+            message: "y".into(),
+        };
+        Shadow { new: Err(e2) }.compare(&select(), None, Err(&e));
+    }
+
+    #[test]
+    #[should_panic(expected = "rows differ")]
+    fn a_wrong_row_is_a_difference() {
+        let a = rs(DataType::Int64, vec![Value::Int64(1)]);
+        let b = rs(DataType::Int64, vec![Value::Int64(2)]);
+        Shadow { new: Ok(b) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+    }
+
+    #[test]
+    #[should_panic(expected = "columns differ")]
+    fn a_wrong_type_is_a_difference() {
+        let a = rs(DataType::Int64, vec![Value::Int64(1)]);
+        let b = rs(DataType::Float64, vec![Value::float(1.0)]);
+        Shadow { new: Ok(b) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+    }
+
+    #[test]
+    #[should_panic(expected = "old error")]
+    fn a_wrong_error_kind_is_a_difference() {
+        let e = Error::InvalidQuery {
+            message: "x".into(),
+        };
+        let new = Error::NumericOverflow;
+        Shadow { new: Err(new) }.compare(&select(), Some("SELECT 1"), Err(&e));
+    }
+
+    #[test]
+    #[should_panic(expected = "new failed")]
+    fn one_engine_failing_is_a_difference() {
+        let a = rs(DataType::Int64, vec![Value::Int64(1)]);
+        let e = Error::InvalidQuery {
+            message: "x".into(),
+        };
+        Shadow { new: Err(e) }.compare(&select(), Some("SELECT 1"), Ok(&a));
+    }
+}

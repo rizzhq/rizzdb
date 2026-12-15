@@ -44,6 +44,21 @@ class VerifyPgCompatTest(unittest.TestCase):
         self.assertEqual(custom.seed, 7)
         self.assertEqual(custom.tlp_queries, 12)
 
+    def test_engine_diff_builds_server_with_the_feature(self) -> None:
+        mod = _MOD
+        self.assertFalse(mod.parse_args([]).engine_diff)
+        self.assertTrue(mod.parse_args(["--engine-diff"]).engine_diff)
+        cmd = mod.engine_diff_build_cmd()
+        self.assertEqual(cmd[cmd.index("--features") + 1], "engine-diff")
+        self.assertEqual(cmd[cmd.index("-p") + 1], "rizzdb-server")
+        # The oracle build keeps its own target directory, so it never replaces the
+        # production binary the default --server-bin points at.
+        target = Path(cmd[cmd.index("--target-dir") + 1])
+        self.assertNotEqual(target / "release" / "rizzdb-server", mod.default_server_bin())
+        with mock.patch.object(mod, "build_engine_diff_server", return_value=None) as build:
+            self.assertEqual(mod.main(["--engine-diff"]), 2)
+            build.assert_called_once()
+
     def test_norm_val_and_norm_rows(self) -> None:
         mod = _MOD
         self.assertEqual(mod.norm_val(None), ("NULL",))

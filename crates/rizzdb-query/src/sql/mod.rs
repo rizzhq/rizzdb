@@ -7,6 +7,8 @@ mod agg_state;
 mod agreement;
 mod ddl;
 mod dml;
+#[cfg(feature = "testing")]
+pub mod engine_diff;
 mod expr_eval;
 mod pk_fast;
 
@@ -142,7 +144,14 @@ impl PreparedSql {
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         #[cfg(feature = "testing")]
         let declared = agreement::described(reader, &self.stmt, params);
-        let rs = self.query_unchecked(reader, params)?;
+        #[cfg(feature = "testing")]
+        let shadow = engine_diff::shadow(reader, &self.stmt, params);
+        let res = self.query_unchecked(reader, params);
+        #[cfg(feature = "testing")]
+        if let Some(shadow) = &shadow {
+            shadow.compare(&self.stmt, None, res.as_ref());
+        }
+        let rs = res?;
         #[cfg(feature = "testing")]
         agreement::check(&declared, &self.stmt, None, &rs);
         Ok(rs)
@@ -168,7 +177,14 @@ impl PreparedSql {
     pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&*txn, &self.stmt, params);
-        let res = self.execute_in_txn_unchecked(txn, params)?;
+        #[cfg(feature = "testing")]
+        let shadow = engine_diff::shadow(&*txn, &self.stmt, params);
+        let res = self.execute_in_txn_unchecked(txn, params);
+        #[cfg(feature = "testing")]
+        if let Some(shadow) = &shadow {
+            shadow.compare(&self.stmt, None, query_result(&res));
+        }
+        let res = res?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
@@ -190,7 +206,14 @@ impl PreparedSql {
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
-        let res = self.execute_unchecked(engine, params)?;
+        #[cfg(feature = "testing")]
+        let shadow = engine_diff::shadow(&engine.begin_read_only(), &self.stmt, params);
+        let res = self.execute_unchecked(engine, params);
+        #[cfg(feature = "testing")]
+        if let Some(shadow) = &shadow {
+            shadow.compare(&self.stmt, None, query_result(&res));
+        }
+        let res = res?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
@@ -250,12 +273,23 @@ impl PreparedSql {
         #[cfg(feature = "testing")]
         {
             let declared = agreement::described(reader, &self.stmt, params);
+            let shadow = engine_diff::shadow(reader, &self.stmt, params);
             let mut stream = agreement::Stream::new(&declared, &self.stmt);
+            let mut collected = engine_diff::Collector::new();
             let mut sink = sink;
-            self.stream_query_unchecked(reader, params, |item| {
+            let res = self.stream_query_unchecked(reader, params, |item| {
                 stream.item(&item);
+                collected.item(&item);
                 sink(item)
-            })
+            });
+            if let Some(shadow) = &shadow {
+                match (&res, collected.finish()) {
+                    (Ok(_), Some(rs)) => shadow.compare(&self.stmt, None, Ok(&rs)),
+                    (Err(e), _) => shadow.compare(&self.stmt, None, Err(e)),
+                    (Ok(_), None) => {}
+                }
+            }
+            res
         }
         #[cfg(not(feature = "testing"))]
         self.stream_query_unchecked(reader, params, sink)
@@ -491,6 +525,17 @@ pub(super) fn record_analyze_plan(plan: String) {
     });
 }
 
+/// The rows of a statement's result, for the old-versus-new differential (a shadowed
+/// statement is a `SELECT`, whose success is [`SqlResult::Query`]).
+#[cfg(feature = "testing")]
+fn query_result(res: &Result<SqlResult>) -> Result<&ResultSet, &Error> {
+    match res {
+        Ok(SqlResult::Query(rs)) => Ok(rs),
+        Ok(other) => panic!("a SELECT returned {other:?}"),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `stmt` returns rows (`SELECT`, `EXPLAIN`, DML with `RETURNING`).
 fn returns_rows(stmt: &Statement) -> bool {
     match stmt {
@@ -512,7 +557,14 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     };
     #[cfg(feature = "testing")]
     let declared = agreement::described(reader, &stmt, &[]);
-    let rs = exec_select(reader, select)?;
+    #[cfg(feature = "testing")]
+    let shadow = engine_diff::shadow(reader, &stmt, &[]);
+    let res = exec_select(reader, select);
+    #[cfg(feature = "testing")]
+    if let Some(shadow) = &shadow {
+        shadow.compare(&stmt, Some(sql), res.as_ref());
+    }
+    let rs = res?;
     #[cfg(feature = "testing")]
     agreement::check(&declared, &stmt, Some(sql), &rs);
     Ok(rs)
@@ -550,7 +602,14 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&*txn, &stmt, &[]);
-    let res = exec_stmt_in_txn(txn, &stmt, &[])?;
+    #[cfg(feature = "testing")]
+    let shadow = engine_diff::shadow(&*txn, &stmt, &[]);
+    let res = exec_stmt_in_txn(txn, &stmt, &[]);
+    #[cfg(feature = "testing")]
+    if let Some(shadow) = &shadow {
+        shadow.compare(&stmt, Some(sql), query_result(&res));
+    }
+    let res = res?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);
@@ -565,7 +624,14 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
-    let res = exec_stmt_on_engine(engine, &stmt, &[])?;
+    #[cfg(feature = "testing")]
+    let shadow = engine_diff::shadow(&engine.begin_read_only(), &stmt, &[]);
+    let res = exec_stmt_on_engine(engine, &stmt, &[]);
+    #[cfg(feature = "testing")]
+    if let Some(shadow) = &shadow {
+        shadow.compare(&stmt, Some(sql), query_result(&res));
+    }
+    let res = res?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);

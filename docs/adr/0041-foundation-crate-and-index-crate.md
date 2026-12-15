@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6, ISS-0brb]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -264,3 +264,9 @@ Updated `WORKSPACE_DAG`, lock re-export checks, and fixtures in `tools/xtask/src
 `tests/fixtures/`, plus living documentation (`README.md`, `docs/architecture.md`, `docs/testing.md`).
 All dependency-direction and hidden-call invariants of ADR-0041 remain unchanged.
 
+### 2026-12-15, ISS-0brb
+
+`crates/rizzdb-exec`, the new query engine (ADR-0079), sits directly above `rizzdb-core` and
+`rizzdb-sql`; the storage crate it reads through joins its edges with the first slice that
+reads tables. `rizzdb-query` depends on it optionally, under its `testing` feature only, to run
+the old-versus-new differential; production builds of the old engine do not link it.

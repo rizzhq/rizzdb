@@ -798,7 +798,7 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// workspace and forbidden from production core crates (`rizzdb`, `rizzdb-server`, engine layers).
 const EXPERIMENTAL_CRATES: [&str; 3] = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"];
 
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
@@ -831,9 +831,10 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 15] = [
         ],
         &["rizzdb-model", "rizzdb-seed"],
     ),
+    ("rizzdb-exec", &["rizzdb-core", "rizzdb-sql"], &[]),
     (
         "rizzdb-query",
-        &["rizzdb-core", "rizzdb-sql", "rizzdb-txn"],
+        &["rizzdb-core", "rizzdb-exec", "rizzdb-sql", "rizzdb-txn"],
         &["rizzdb-log", "rizzdb-model", "rizzdb-seed"],
     ),
     (

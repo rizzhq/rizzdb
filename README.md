@@ -112,7 +112,7 @@ See [docs/testing.md](docs/testing.md) for test tiers, commands, and verificatio
 | --- | --- |
 | `crates/rizzdb-server` | Standalone PostgreSQL v3.0 wire-protocol server (`SCRAM-SHA-256`, optional TLS, `/metrics`). |
 | `crates/rizzdb` | Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`). |
-| `crates/rizzdb-{core,log,sync,lsm,index,txn,sql,query}` | Core engine: types, durability, concurrency/sync, LSM storage, indexes, MVCC, SQL frontend, and vectorized execution. |
+| `crates/rizzdb-{core,log,sync,lsm,index,txn,sql,query,exec}` | Core engine: types, durability, concurrency/sync, LSM storage, indexes, MVCC, SQL frontend, vectorized execution, and the new query engine that replaces `rizzdb-query`'s planner and executor statement by statement. |
 | `crates/rizzdb-demo-shop`, `crates/rizzdb-bench`, `web/` | 1M-product demo e-shop (Preact UI) and benchmark harness. |
 | `experimental/rizzdb-{events,otel,http}` | Exploratory cohort-events, OpenTelemetry, and HTTP crates isolated from production builds ([experimental/README.md](experimental/README.md)). |
 | `tests/`, `fuzz/`, `tools/xtask` | Reference model, fuzz targets, and workspace lints. |
