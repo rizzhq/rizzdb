@@ -13,9 +13,11 @@ use rizzdb_core::{
 use rizzdb_sql::TypedExpr;
 use rizzdb_txn::IndexKeep;
 
-use crate::cost::{OrderedCostInput, estimate_ordered_vs_scan};
+use crate::cost::{
+    BitmapCostInput, OrderedCostInput, estimate_bitmap_vs_scan, estimate_ordered_vs_scan,
+};
 use crate::expr::{Env, eval_row};
-use crate::storage::Storage;
+use crate::storage::{BitmapScan, FacetSelect, Storage};
 
 /// The rows a table without an estimate is assumed to hold.
 const ASSUMED_ROWS: u64 = 1 << 20;
@@ -145,6 +147,7 @@ pub(crate) enum Read {
     Points(Vec<Value>),
     Pk(KeyRange, IndexKeep),
     Index(IndexId, Vec<KeyRange>, IndexKeep),
+    Bitmap(BitmapScan),
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -420,7 +423,7 @@ pub(crate) fn choose(
                         all / 100
                     }
                 }
-                Read::Full | Read::Index(..) => unreachable!("a key read"),
+                Read::Full | Read::Index(..) | Read::Bitmap(_) => unreachable!("a key read"),
             };
             // A key read walks the table in key order: a share of the scan's cost.
             #[allow(clippy::cast_precision_loss)]
@@ -431,8 +434,17 @@ pub(crate) fn choose(
         }
     }
 
+    let indexes = storage.indexes_of(def.id);
+    match bitmap_read(facts, t, &indexes, env, storage)? {
+        Some(Err(read)) => return Ok(read),
+        Some(Ok((scan, cost))) if cost < best.0 => {
+            best = (cost, Read::Bitmap(scan));
+        }
+        _ => {}
+    }
+
     // Ordered indexes.
-    for idx in storage.indexes_of(def.id) {
+    for idx in indexes {
         let IndexKind::Ordered { columns, .. } = &idx.kind else {
             continue;
         };
@@ -477,6 +489,102 @@ pub(crate) fn choose(
         }
     }
     Ok(best.1)
+}
+
+/// The bitmap scan of every equality and `IN` set on a column a bitmap index holds unbanded
+/// (their intersection) and its cost on the full scan's scale; `Err(Nothing)` when one of
+/// them matches nothing, `None` when there is none or no index of them covers the snapshot.
+fn bitmap_read(
+    facts: &Facts,
+    t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<std::result::Result<(BitmapScan, f64), Read>>> {
+    let def = t.def;
+    let position = |slot: usize| {
+        let col = *t.slots.get(slot)?;
+        if def.columns[col.index()].data_type == DataType::Float64 {
+            return None;
+        }
+        indexes
+            .iter()
+            .filter_map(|i| {
+                let p = i
+                    .bitmap_positions()
+                    .iter()
+                    .position(|b| b.column == col && b.bands.is_none())?;
+                Some((i.id, u8::try_from(p).ok()?))
+            })
+            .min()
+    };
+    let mut conds = Vec::new();
+    let mut estimate: Option<(u64, u64)> = None;
+    let eqs = facts
+        .cmps
+        .iter()
+        .filter(|(_, op, _)| *op == CmpOp::Eq)
+        .map(|(slot, _, v)| (*slot, Members::One(v)));
+    let sets = facts.ins.iter().map(|(slot, m)| (*slot, Members::Set(m)));
+    for (slot, members) in eqs.chain(sets) {
+        let Some((index, pos)) = position(slot) else {
+            continue;
+        };
+        let dt = def.columns[t.slots[slot].index()].data_type;
+        let values = match members {
+            Members::One(e) => match key_value(e, dt, env)? {
+                KeyValue::Value(v) => vec![v],
+                KeyValue::Null => return Ok(Some(Err(Read::Nothing))),
+                KeyValue::Foreign => continue,
+            },
+            Members::Set(m) => match member_values(m, dt, env)? {
+                Some(v) if v.is_empty() => return Ok(Some(Err(Read::Nothing))),
+                Some(v) => v,
+                None => continue,
+            },
+        };
+        let cond = FacetSelect::new(index, pos, values);
+        let one = BitmapScan {
+            table: def.id,
+            conds: vec![cond.clone()],
+        };
+        if let Some(e) = storage.bitmap_estimate(&one) {
+            estimate = Some(match estimate {
+                None => (e.candidates, e.rows),
+                Some((c, r)) => (c.min(e.candidates), r.min(e.rows)),
+            });
+            conds.push(cond);
+        }
+    }
+    let Some((candidates, rows)) = estimate else {
+        return Ok(None);
+    };
+    let c = estimate_bitmap_vs_scan(BitmapCostInput {
+        storage: def.storage,
+        rows,
+        candidates,
+        scan_cols: t.read_cols,
+        fetch_cols: t.read_cols,
+        filter_conjuncts: facts.conjuncts,
+        residual_conjuncts: facts.conjuncts.saturating_sub(conds.len()),
+        is_facet_fetch: false,
+    });
+    if c.bitmap > c.scan {
+        return Ok(None);
+    }
+    Ok(Some(Ok((
+        BitmapScan {
+            table: def.id,
+            conds,
+        },
+        c.bitmap,
+    ))))
+}
+
+/// The values of one bitmap condition, before they are resolved.
+enum Members<'f> {
+    One(&'f TypedExpr),
+    Set(&'f [Member]),
 }
 
 /// The keep rule of an ordered read: `(n, reverse, tie columns)` when the read's order is

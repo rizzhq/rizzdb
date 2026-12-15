@@ -204,6 +204,19 @@ impl Storage for Spy<'_> {
     fn plan_catalog_version(&self) -> Option<rizzdb_core::CatalogVersion> {
         Storage::plan_catalog_version(self.txn)
     }
+    fn bitmap_estimate(&self, s: &storage::BitmapScan) -> Option<storage::Estimate> {
+        Storage::bitmap_estimate(self.txn, s)
+    }
+    fn bitmap_scan(
+        &self,
+        s: &storage::BitmapScan,
+        columns: &[ColumnId],
+    ) -> Result<rizzdb_core::Batch> {
+        self.reads
+            .borrow_mut()
+            .push(format!("bitmap {}", s.conds.len()));
+        Storage::bitmap_scan(self.txn, s, columns)
+    }
     fn scan<'b>(
         &'b self,
         t: TableId,
@@ -343,4 +356,30 @@ fn index_extremes_keep_the_first_rows_of_the_order() {
     let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k IN (2, 4, 40)", &[]);
     assert_eq!(ints(&rows), [2, 4]);
     assert_eq!(reads, ["points 3"]);
+}
+
+#[test]
+fn bitmap_conditions_intersect() {
+    let e = indexed(false);
+    let t = e.begin_read_only().table("t").unwrap();
+    let (i, ts) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
+    assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE v = 'v1' ORDER BY k", &[]);
+    assert_eq!(ints(&rows), [1, 4, 7]);
+    assert_eq!(reads, ["bitmap 1"]);
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM t WHERE v IN ('v0', 'v2') AND k < 4 ORDER BY k",
+        &[],
+    );
+    assert_eq!(ints(&rows), [0, 2, 3]);
+    assert_eq!(reads.len(), 1);
+    assert_ne!(reads[0], "scan");
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE v = $1", &[Value::Null]);
+    assert!(rows.is_empty());
+    assert!(reads.is_empty(), "{reads:?}");
+    // Most rows hold `w`: another read is cheaper than the bitmap's.
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE v = 'w' AND k < 12", &[]);
+    assert_eq!(ints(&rows).len(), 2);
+    assert_ne!(reads, ["bitmap 1"]);
 }

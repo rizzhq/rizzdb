@@ -295,6 +295,12 @@ impl SelectPlan {
             }
             Read::Pk(range, keep) => storage.pk_range(t.table, &range, &keep, columns)?,
             Read::Index(i, ranges, keep) => storage.index_ranges(i, &ranges, &keep, columns)?,
+            // An index that stopped covering the snapshot since the choice: the scan reads
+            // the same rows.
+            Read::Bitmap(scan) => match storage.bitmap_scan(&scan, columns) {
+                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &[])?,
+                other => Box::new(std::iter::once(other)),
+            },
         };
         Ok(Input::Table {
             batches,
