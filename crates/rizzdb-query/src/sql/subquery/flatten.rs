@@ -7,7 +7,8 @@
 //! table is materialized.
 
 use rizzdb_sql::{
-    BoundFrom, BoundOrderItem, BoundOrderTarget, BoundProjection, BoundSelect, ScopeId, TypedExpr,
+    BoundFrom, BoundOrderItem, BoundOrderTarget, BoundProjection, BoundSelect, Limit, ScopeId,
+    TypedExpr,
 };
 
 /// `b` with its one derived table or `WITH` item merged into it, when that keeps its meaning:
@@ -56,6 +57,9 @@ pub(super) fn flatten_derived(b: &BoundSelect) -> Option<BoundSelect> {
     }
     let scope = b.input_scope.scope_id;
     let items = inner.projections.as_slice();
+    if !substitution_is_bounded(b, scope, items) {
+        return None;
+    }
     let sub = |e: &TypedExpr| {
         let mut e = e.clone();
         substitute(&mut e, scope, items);
@@ -105,6 +109,68 @@ pub(super) fn flatten_derived(b: &BoundSelect) -> Option<BoundSelect> {
         wildcard: b.wildcard,
         original: None,
     })
+}
+
+/// Extra expression nodes one flattening may add by repeating an inner item in several outer
+/// references. Bounding the growth per step keeps a chain of nested derived tables linear in
+/// its text instead of doubling per level (`SELECT x + x AS x FROM (SELECT x + x AS x ...)`).
+const MAX_ADDED_NODES: usize = 64;
+
+/// Nodes and height of an expression tree.
+#[derive(Clone, Copy)]
+struct Size {
+    nodes: usize,
+    height: usize,
+}
+
+/// The size of `e` once each column of `scope` (at depth 0) is replaced by its item, whose
+/// sizes are `items`; `items` empty measures `e` as it is.
+fn measure(e: &TypedExpr, scope: ScopeId, items: &[Size]) -> Size {
+    if let TypedExpr::Column(c) = e
+        && c.depth == 0
+        && c.scope == scope
+        && let Some(s) = items.get(c.slot.0)
+    {
+        return *s;
+    }
+    let mut size = Size {
+        nodes: 1,
+        height: 1,
+    };
+    e.for_each_child(|c| {
+        let s = measure(c, scope, items);
+        size.nodes = size.nodes.saturating_add(s.nodes);
+        size.height = size.height.max(s.height + 1);
+    });
+    size
+}
+
+/// Whether substituting `items` into `b`'s clauses keeps every expression within
+/// [`Limit::TreeDepth`] and adds at most [`MAX_ADDED_NODES`] nodes over the outer clauses and
+/// the items taken together (ADR-0066 bounds hold after the rewrite as before it).
+fn substitution_is_bounded(b: &BoundSelect, scope: ScopeId, items: &[BoundProjection]) -> bool {
+    let item_sizes: Vec<Size> = items.iter().map(|p| measure(&p.expr, scope, &[])).collect();
+    let mut before = item_sizes
+        .iter()
+        .fold(0usize, |n, s| n.saturating_add(s.nodes));
+    let mut after = 0usize;
+    let mut fits = true;
+    let mut visit = |e: &TypedExpr| {
+        before = before.saturating_add(measure(e, scope, &[]).nodes);
+        let s = measure(e, scope, &item_sizes);
+        after = after.saturating_add(s.nodes);
+        fits &= s.height <= Limit::TreeDepth.max();
+    };
+    b.filter.iter().for_each(&mut visit);
+    b.group_by.iter().for_each(&mut visit);
+    b.having.iter().for_each(&mut visit);
+    b.projections.iter().for_each(|p| visit(&p.expr));
+    b.order_by.iter().for_each(|o| {
+        if let BoundOrderTarget::Expr(e) = &o.target {
+            visit(e);
+        }
+    });
+    fits && after <= before.saturating_add(MAX_ADDED_NODES)
 }
 
 /// Replaces each column of `scope` (at depth 0) in `e` by the expression of its item.

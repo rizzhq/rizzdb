@@ -6749,3 +6749,28 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
         );
     }
 }
+
+/// Flattening nested derived tables keeps each composed expression within the tree height limit
+/// and does not repeat an inner item into every outer reference level after level (ADR-0074):
+/// a tall chain and a doubling chain both run, by materializing where flattening would not fit.
+#[test]
+fn flattening_nested_derived_tables_stays_within_the_tree_limits() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0)), EngineConfig::default()).unwrap();
+    // Four levels of 100 additions: each level fits, composed they would be ~400 high.
+    let mut tall = String::from("(SELECT 1 AS x)");
+    for _ in 0..4 {
+        tall = format!("(SELECT x{} AS x FROM {tall} d)", " + 1".repeat(100));
+    }
+    let rows = query_rows(&engine, &format!("SELECT * FROM {tall} z"));
+    assert_eq!(rows, vec![vec![Value::Int64(401)]]);
+
+    // Thirty levels of `x + x`: flattened in full this is 2^30 nodes.
+    execute_sql(&engine, "CREATE TABLE k (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "INSERT INTO k VALUES (1, 1)").unwrap();
+    let mut doubling = String::from("(SELECT x FROM k WHERE id = 1)");
+    for _ in 0..30 {
+        doubling = format!("(SELECT x + x AS x FROM {doubling} d)");
+    }
+    let rows = query_rows(&engine, &format!("SELECT x FROM {doubling} z"));
+    assert_eq!(rows, vec![vec![Value::Int64(1 << 30)]]);
+}
