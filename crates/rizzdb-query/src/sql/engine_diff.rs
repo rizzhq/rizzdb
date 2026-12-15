@@ -71,7 +71,8 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
             Ok(Some(p)) => {
                 let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
                     .with_cancel_check(crate::budget::check_cancel);
-                let new = run_bounded(&p, params, &ctx, txn)?;
+                // Its reads are not the measured statement's.
+                let new = rizzdb_core::profile::unrecorded(|| run_bounded(&p, params, &ctx, txn))?;
                 return Some(Shadow {
                     new,
                     rows_open: p.limit_without_order(),
