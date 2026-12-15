@@ -42,16 +42,7 @@ pub(super) fn described(
     Ok(described)
 }
 
-/// The parameter types values imply (text and NULL untyped, as a client leaves them).
-pub(super) fn value_hints(params: &[Value]) -> Vec<Option<DataType>> {
-    params
-        .iter()
-        .map(|v| match v {
-            Value::Null | Value::Text(_) => None,
-            v => DataType::of_literal(v),
-        })
-        .collect()
-}
+pub(super) use super::routed::param_hints as value_hints;
 
 /// The bind-once agreement (ADR-0079): the statement bound once, its parameters kept as
 /// `Param` nodes typed by `hints`, has final types and the described columns.

@@ -11,6 +11,7 @@ mod dml;
 pub mod engine_diff;
 mod expr_eval;
 mod pk_fast;
+mod routed;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
 pub use dml::{CompiledTableConstraints, InsertFkValidator};
@@ -69,6 +70,8 @@ pub fn with_statement_clock<T>(f: impl FnOnce() -> T) -> T {
 /// direct storage fast paths.
 #[derive(Clone, Debug)]
 pub struct PreparedSql {
+    /// The statement's text, the new engine's plan-cache key.
+    text: std::sync::Arc<str>,
     stmt: Statement,
     param_count: usize,
     fast_path: Option<SelectFastPath>,
@@ -109,6 +112,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         _ => None,
     };
     let prepared = PreparedSql {
+        text: std::sync::Arc::from(sql),
         stmt,
         param_count,
         fast_path,
@@ -159,6 +163,9 @@ impl PreparedSql {
 
     fn query_unchecked(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;
+        if let Some(res) = routed::query(reader, &self.text, &self.stmt, params) {
+            return res;
+        }
         if let Some(fp) = &self.fast_path
             && let Some(rs) = try_exec_fast_path(reader, fp, params)?
         {
@@ -565,7 +572,10 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     let declared = agreement::described(reader, &stmt, &[]);
     #[cfg(feature = "testing")]
     let shadow = engine_diff::shadow(reader, &stmt, &[]);
-    let res = exec_select(reader, select);
+    let res = match routed::query(reader, &std::sync::Arc::from(sql), &stmt, &[]) {
+        Some(res) => res,
+        None => exec_select(reader, select),
+    };
     #[cfg(feature = "testing")]
     if let Some(shadow) = &shadow {
         shadow.compare(&stmt, Some(sql), res.as_ref());

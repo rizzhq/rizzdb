@@ -183,7 +183,6 @@ impl CatalogView {
         TableId::new(CATALOG_TABLE_ID_BASE + self as u32)
     }
 
-    #[cfg(feature = "testing")]
     pub(super) fn is_view(id: TableId) -> bool {
         Self::from_table_id(id).is_some()
     }
