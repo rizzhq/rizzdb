@@ -1,7 +1,7 @@
 ---
 id: ISS-b98m
 title: "Engine slice 4: INSERT, UPDATE and DELETE as plan nodes"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-d0dh]
