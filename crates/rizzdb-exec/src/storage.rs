@@ -8,8 +8,8 @@ use rizzdb_core::{
     Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, TableDef, TableId, Value,
     ValueRange,
 };
-pub use rizzdb_txn::IndexKeep;
 use rizzdb_txn::Txn;
+pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
 
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
 pub type Batches<'a> = Box<dyn Iterator<Item = Result<Batch>> + 'a>;
@@ -34,6 +34,17 @@ pub trait Storage {
 
     /// About how many entries of ordered index `i` fall in `range`.
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64>;
+
+    /// About how many rows bitmap scan `s` returns and the table holds; `None` when an index
+    /// of it does not cover the snapshot now.
+    fn bitmap_estimate(&self, s: &BitmapScan) -> Option<Estimate>;
+
+    /// The rows bitmap scan `s` selects, without waiting for an index to cover the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// `NotCovered` when an index of it does not cover the snapshot; the read's error.
+    fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch>;
 
     /// The catalog version plans of this snapshot may be cached under; `None` while the
     /// snapshot holds uncommitted DDL.
@@ -108,6 +119,14 @@ impl Storage for Txn<'_> {
 
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
         Txn::ordered_range_estimate(self, i, range)
+    }
+
+    fn bitmap_estimate(&self, s: &BitmapScan) -> Option<Estimate> {
+        Txn::bitmap_estimate(self, s)
+    }
+
+    fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::try_bitmap_scan(self, s, columns)
     }
 
     fn plan_catalog_version(&self) -> Option<CatalogVersion> {
