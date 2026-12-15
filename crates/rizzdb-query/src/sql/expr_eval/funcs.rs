@@ -1341,10 +1341,13 @@ pub(crate) fn eval_strict_scalar_func(name: &str, args: &[Value]) -> Result<Valu
                     if let Ok(oid) = trimmed.parse::<i64>() {
                         return Ok(Value::Int64(oid));
                     }
-                    if let Some(oid) = super::super::pg_catalog::lookup_regclass_oid(trimmed) {
-                        return Ok(Value::Int64(oid));
-                    }
-                    Ok(Value::Text(s))
+                    // regclassin: a name that names no relation fails (SQLSTATE 42P01),
+                    // so the value always has the type the cast states.
+                    super::super::pg_catalog::lookup_regclass_oid(trimmed)
+                        .map(Value::Int64)
+                        .ok_or_else(|| rizzdb_core::Error::UnknownTableName {
+                            name: trimmed.to_owned(),
+                        })
                 }
                 other => Ok(Value::text(&other.format_text().unwrap_or_default())),
             }

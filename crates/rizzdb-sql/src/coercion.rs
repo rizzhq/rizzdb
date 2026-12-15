@@ -264,15 +264,11 @@ impl TypeCoercer {
             .map(|(w, t)| (Self::coerce_expr(w), Self::coerce_expr(t)))
             .collect();
         let mut else_expr = else_expr.map(|e| Box::new(Self::coerce_expr(*e)));
-        let common = ExprType::fold_common(
-            branches
-                .iter()
-                .map(|(_, t)| t.expr_type())
-                .chain(else_expr.as_deref().map(TypedExpr::expr_type)),
-        );
+        let common =
+            branches_common_type(branches.iter().map(|(_, t)| t).chain(else_expr.as_deref()));
         if let ExprType::Known(common_dt) = common {
             for (_, then_expr) in &mut branches {
-                if needs_branch_cast(then_expr.expr_type(), common_dt) {
+                if branch_needs_cast(then_expr, common_dt) {
                     let inner = std::mem::replace(
                         then_expr,
                         TypedExpr::Literal(Value::Null, ExprType::Null),
@@ -281,7 +277,7 @@ impl TypeCoercer {
                 }
             }
             if let Some(el) = else_expr.as_deref_mut()
-                && needs_branch_cast(el.expr_type(), common_dt)
+                && branch_needs_cast(el, common_dt)
             {
                 let inner = std::mem::replace(el, TypedExpr::Literal(Value::Null, ExprType::Null));
                 *el = wrap_with_cast(inner, common_dt);
@@ -299,10 +295,10 @@ impl TypeCoercer {
     fn coerce_func(name: String, args: Vec<TypedExpr>) -> TypedExpr {
         let mut args: Vec<TypedExpr> = args.into_iter().map(Self::coerce_expr).collect();
         if matches!(name.as_str(), "COALESCE" | "GREATEST" | "LEAST") {
-            let common = ExprType::fold_common(args.iter().map(TypedExpr::expr_type));
+            let common = branches_common_type(args.iter());
             if let ExprType::Known(common_dt) = common {
                 for arg in &mut args {
-                    if needs_branch_cast(arg.expr_type(), common_dt) {
+                    if branch_needs_cast(arg, common_dt) {
                         let inner =
                             std::mem::replace(arg, TypedExpr::Literal(Value::Null, ExprType::Null));
                         *arg = wrap_with_cast(inner, common_dt);
@@ -357,6 +353,38 @@ impl TypeCoercer {
             subquery: Box::new(Self::coerce_select(*subquery)),
         }
     }
+}
+
+/// Whether `e` is a string literal, which has no type of its own until its context gives one
+/// (PostgreSQL's `unknown`): a `CASE` / `COALESCE` / `GREATEST` / `LEAST` branch beside typed
+/// branches takes their type, and a literal that does not parse as it fails like a cast.
+fn is_untyped_literal(e: &TypedExpr) -> bool {
+    matches!(e, TypedExpr::Literal(Value::Text(_), _))
+}
+
+/// The common type of result branches: of the typed branches when there are any, else text when
+/// a branch is a string literal (PostgreSQL resolves all-`unknown` branches to text).
+fn branches_common_type<'a>(branches: impl Iterator<Item = &'a TypedExpr> + Clone) -> ExprType {
+    let typed = ExprType::fold_common(
+        branches
+            .clone()
+            .filter(|e| !is_untyped_literal(e))
+            .map(TypedExpr::expr_type),
+    );
+    match typed {
+        ExprType::Null if branches.into_iter().any(is_untyped_literal) => {
+            ExprType::Known(DataType::Text)
+        }
+        t => t,
+    }
+}
+
+/// Whether branch `e` needs a cast to reach `common_dt`.
+fn branch_needs_cast(e: &TypedExpr, common_dt: DataType) -> bool {
+    if is_untyped_literal(e) {
+        return common_dt != DataType::Text;
+    }
+    needs_branch_cast(e.expr_type(), common_dt)
 }
 
 /// Returns `true` when a branch of type `branch_ty` must be wrapped in an explicit cast to reach

@@ -1,11 +1,12 @@
 ---
 id: ISS-a7xc
 title: "Result types of COALESCE/CASE with untyped literals and of regclass casts match their values"
-status: planned
+status: in-progress
 priority: P0
 milestone: MS-0032
 depends: []
 created: 2026-12-15
+adrs: [ADR-0062]
 ---
 
 # ISS-a7xc — Result types of COALESCE/CASE with untyped literals and of regclass casts match their values
