@@ -437,6 +437,55 @@ pub(crate) fn scope_rules(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
+/// ADR-0076 (names are the binder's): outside `rizzdb-sql`, production code reads no column
+/// name out of the parsed AST. A pattern or construction of `SqlExpr::Column`,
+/// `SelectItem::{Column, QualifiedWildcard, Agg}` or `OrderTarget::{Col, Agg}` whose payload is
+/// more than `_` / `..`, and any `.column_aliases` read, is reported unless marked
+/// `// ast: <why>` (a statement built for the binder, a byte estimate, a substitution that
+/// copies the reference unread).
+pub(crate) fn ast_names(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut uses = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if t[i].is_punct('.') && t.get(i + 1).is_some_and(|x| x.is_ident("column_aliases")) {
+                uses.insert(t[i + 1].line);
+                continue;
+            }
+            let Some(ty) = t[i].ident() else {
+                continue;
+            };
+            if !matches!(ty, "SqlExpr" | "SelectItem" | "OrderTarget") || !path_sep(t, i + 1) {
+                continue;
+            }
+            let Some(variant) = t.get(i + 3).and_then(Tok::ident) else {
+                continue;
+            };
+            let named = match ty {
+                "SqlExpr" => variant == "Column",
+                "SelectItem" => matches!(variant, "Column" | "QualifiedWildcard" | "Agg"),
+                _ => matches!(variant, "Col" | "Agg"),
+            };
+            let Some(close) = t.get(i + 4).and_then(Tok::close) else {
+                continue;
+            };
+            let unread = (i + 5..close)
+                .all(|k| t[k].is_ident("_") || t[k].is_punct('_') || t[k].is_punct('.'));
+            if named && !unread {
+                uses.insert(t[i + 3].line);
+            }
+        }
+        Some(())
+    });
+    uses.iter()
+        .copied()
+        .filter(|&l| !marked(src, l, "// ast:", &uses))
+        .collect()
+}
+
 const RETIRED_CAST_SHIMS: [&str; 3] = [
     "\"PG_CAST_ARRAY\"",
     "\"PG_CAST_ARRAY_NUMERIC\"",
@@ -1760,6 +1809,37 @@ impl Lint<'_> {
         Ok(())
     }
 
+    /// ADR-0076: column names of the parsed AST are resolved only in `rizzdb-sql`.
+    fn ast_names(&self) -> Res<()> {
+        let fixture = self.fixture("ast-names", &["ast/names.rs"], &ast_names)?;
+        let crates = self.root.join("crates");
+        let mut dirs = Vec::new();
+        for entry in std::fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
+            let dir = entry.map_err(|e| e.to_string())?.path().join("src");
+            if dir.is_dir() && !dir.starts_with(crates.join("rizzdb-sql")) {
+                dirs.push(dir);
+            }
+        }
+        if !crates.join("rizzdb-sql/src/ir.rs").is_file() {
+            return Err(
+                "the ast-names check's binder crates/rizzdb-sql/src/ir.rs does not exist (moved? update its scope)"
+                    .to_owned(),
+            );
+        }
+        dirs.sort();
+        let paths = self.non_empty("ast-names", files(&dirs, &is_production_name)?)?;
+        self.scan(
+            &paths,
+            "a column name read out of the parsed AST outside rizzdb-sql (bind the statement and read the bound plan, or mark '// ast: <why>'; ADR-0076)",
+            &ast_names,
+        )?;
+        println!(
+            "check-disallowed: AST names ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     /// ADR-0068: a join's scoping rules are `BindScope`'s alone.
     fn scope_rules(&self) -> Res<()> {
         let fixture = self.fixture("scope-rules", &["scope/rules.rs"], &scope_rules)?;
@@ -1886,6 +1966,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.query_limits()?;
     lint.whole_range_reads()?;
     lint.scope_rules()?;
+    lint.ast_names()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -1908,7 +1989,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 16] = [
+        let cases: [(&str, &[&str], Rule<'_>); 17] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1928,6 +2009,7 @@ mod tests {
             ("query-limits", &["limits/uses.rs"], &limit_uses),
             ("whole-reads", &["reads/whole.rs"], &whole_reads),
             ("scope-rules", &["scope/rules.rs"], &scope_rules),
+            ("ast-names", &["ast/names.rs"], &ast_names),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

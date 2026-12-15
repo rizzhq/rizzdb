@@ -27,7 +27,7 @@ pub use decorrelate::{
 };
 pub use describe::{
     PreparedDescription, agg_output_type, describe_returning_items, describe_stmt,
-    infer_expr_type_in_meta, rewrite_json_dot_paths,
+    infer_expr_type_in_meta,
 };
 pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
@@ -341,16 +341,10 @@ fn fuzz_sql_str(sql: &str) {
             Statement::Explain { query, .. } => Some(query),
             _ => None,
         };
-        if let Some(sel) = select_opt {
-            if let Ok(plan) = plan_select(cat, sel) {
-                let _ = plan.to_string();
-            }
-            if let Some(rewritten) = rewrite_json_dot_paths(cat, sel) {
-                let _ = describe_stmt(cat, &Statement::Select(rewritten.clone()), 8);
-                if let Ok(plan) = plan_select(cat, &rewritten) {
-                    let _ = plan.to_string();
-                }
-            }
+        if let Some(sel) = select_opt
+            && let Ok(plan) = plan_select(cat, sel)
+        {
+            let _ = plan.to_string();
         }
     }
 }

@@ -312,6 +312,46 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
     }
 }
 
+/// The binder reads `json_col.key` (and `json_col.a.b`) as the key's text wherever a column may
+/// appear, `ORDER BY` included; a table or alias of that name keeps its meaning.
+#[test]
+fn json_dot_paths_bind_in_every_clause() {
+    let e = Engine::create(Arc::new(SimVfs::new(4613)), EngineConfig::default()).unwrap();
+    execute_sql(&e, "CREATE TABLE jd (id INT PRIMARY KEY, doc JSON)").unwrap();
+    execute_sql(
+        &e,
+        r#"INSERT INTO jd VALUES (1, '{"k": "b", "n": {"m": "y"}}'), (2, '{"k": "a", "n": {"m": "z"}}')"#,
+    )
+    .unwrap();
+    let ids = |sql: &str| -> Vec<Value> {
+        query_rows(&e, sql)
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+    assert_eq!(
+        ids("SELECT id FROM jd ORDER BY doc.k"),
+        [Value::Int64(2), Value::Int64(1)]
+    );
+    assert_eq!(
+        ids("SELECT id FROM jd ORDER BY doc.n.m DESC"),
+        [Value::Int64(2), Value::Int64(1)]
+    );
+    assert_eq!(
+        ids("SELECT id FROM jd WHERE doc.n.m = 'y'"),
+        [Value::Int64(1)]
+    );
+    assert_eq!(
+        query_rows(&e, "SELECT doc.k, jd.doc.k FROM jd WHERE id = 2"),
+        vec![vec![Value::text("a"), Value::text("a")]]
+    );
+    // An alias named like the column is the alias.
+    assert_eq!(
+        ids("SELECT doc.id FROM jd AS doc ORDER BY doc.id"),
+        [Value::Int64(1), Value::Int64(2)]
+    );
+}
+
 #[test]
 fn json_shredded_subcolumn_pushdown_zone_pruning_and_overlay() {
     for storage in ["row", "column"] {

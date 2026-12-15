@@ -2685,6 +2685,7 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
             let mut na = coerce_oid_expr(a);
             let mut nb = coerce_oid_expr(b);
             match (&na, &nb) {
+                // ast: the catalog OID literal-type shim.
                 (SqlExpr::Column(c), SqlExpr::Literal(Value::Text(s)))
                     if is_catalog_oid_col(&c.column) =>
                 {
@@ -2692,6 +2693,7 @@ fn coerce_oid_expr(expr: &SqlExpr) -> SqlExpr {
                         nb = SqlExpr::Literal(Value::Int64(n));
                     }
                 }
+                // ast: the catalog OID literal-type shim.
                 (SqlExpr::Literal(Value::Text(s)), SqlExpr::Column(c))
                     if is_catalog_oid_col(&c.column) =>
                 {

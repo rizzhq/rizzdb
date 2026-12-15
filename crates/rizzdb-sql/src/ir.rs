@@ -1136,6 +1136,57 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }))
     }
 
+    /// A column reference; `json_col.key` where no item is named `json_col` is the key's text.
+    #[inline(never)]
+    fn bind_column(&mut self, col: &ColRef, params: &mut [Option<DataType>]) -> Result<TypedExpr> {
+        match self.resolve_col(col) {
+            Ok(Some(b)) => Ok(TypedExpr::Column(b)),
+            Ok(None) | Err(Error::UnknownColumnName { .. }) => match self.json_dot_path(col)? {
+                Some(call) => self.bind_expr_inner(&call, params),
+                None => Ok(match self.resolve_col(col)? {
+                    Some(b) => TypedExpr::Column(b),
+                    None => TypedExpr::UnresolvedColumn(col.clone()),
+                }),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A function call, or a multi-key JSON dot path (see [`Self::json_dot_path_call`]).
+    #[inline(never)]
+    fn bind_func_or_dot_path(
+        &mut self,
+        name: &str,
+        args: &[SqlExpr],
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        match self.json_dot_path_call(name, args)? {
+            Some(call) => self.bind_expr_inner(&call, params),
+            None => self.bind_func_expr(name, args, params),
+        }
+    }
+
+    /// `json_col.key1.key2...`, which the parser reads as `JSON_TEXT(alias.json_col, 'key2...')`:
+    /// when no item is named `json_col`, the text at path `key1.key2...` of the column.
+    fn json_dot_path_call(&mut self, name: &str, args: &[SqlExpr]) -> Result<Option<SqlExpr>> {
+        let [SqlExpr::Column(c), SqlExpr::Literal(Value::Text(rest))] = args else {
+            return Ok(None);
+        };
+        if name != "JSON_TEXT" || c.table.is_none() || matches!(self.resolve_col(c), Ok(Some(_))) {
+            return Ok(None);
+        }
+        Ok(self.json_dot_path(c)?.map(|_| SqlExpr::Func {
+            name: name.to_owned(),
+            args: vec![
+                SqlExpr::Column(ColRef {
+                    table: None,
+                    column: c.table.clone().unwrap_or_default(),
+                }),
+                SqlExpr::Literal(Value::text(&format!("{}.{rest}", c.column))),
+            ],
+        }))
+    }
+
     /// Resolves `r` across the lexical scope stack (`depth == 0` is active scope, `depth > 0`
     /// walks outer scopes and records correlated references in `outer_ref_stack`).
     fn resolve_col(&mut self, r: &ColRef) -> Result<Option<ColumnBinding>> {
@@ -1410,6 +1461,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         }
                         match self.resolve_col(col) {
                             Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
+                            Ok(None) | Err(Error::UnknownColumnName { .. })
+                                if let Some(call) = self.json_dot_path(col)? =>
+                            {
+                                BoundOrderTarget::Expr(self.bind_expr_inner(&call, params)?)
+                            }
                             Ok(None) | Err(Error::UnknownColumnName { .. }) => {
                                 if self.mode == BindMode::Permissive {
                                     BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
@@ -1731,13 +1787,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         Ok(match expr {
-            SqlExpr::Column(col) => match self.resolve_col(col)? {
-                Some(b) => TypedExpr::Column(b),
-                None => match self.json_dot_path(col)? {
-                    Some(call) => self.bind_expr_inner(&call, params)?,
-                    None => TypedExpr::UnresolvedColumn(col.clone()),
-                },
-            },
+            SqlExpr::Column(col) => self.bind_column(col, params)?,
             SqlExpr::Literal(v) => TypedExpr::Literal(v.clone(), ExprType::of_value(v)),
             SqlExpr::Param(idx) => {
                 let ty = idx
@@ -1809,7 +1859,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 branches,
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
-            SqlExpr::Func { name, args } => self.bind_func_expr(name, args, params)?,
+            SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
             SqlExpr::Agg { func, arg } => self.bind_agg_expr(*func, arg.as_deref(), params)?,
             SqlExpr::Exists { subquery, negated } => {
                 self.bind_exists_expr(subquery, *negated, params)?

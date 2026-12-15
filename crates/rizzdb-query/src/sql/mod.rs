@@ -528,8 +528,6 @@ fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
 }
 
 pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let rewritten = rewrite_json_dot_paths(reader, select);
-    let select = rewritten.as_ref().unwrap_or(select);
     exec_select_typed(reader, select)
 }
 
@@ -655,8 +653,7 @@ fn exec_select_stream(
         && !pg_catalog::select_references_catalog(select)
         && !subquery::select_has_subqueries(select)
     {
-        let rewritten = rewrite_json_dot_paths(reader, select);
-        let eff = rewritten.as_ref().unwrap_or(select);
+        let eff = select;
         let bound = bind_select(reader, eff)?;
         if let Ok(logical) = rizzdb_sql::lower_select(&bound) {
             let plain = PlainPlan::from_logical(
@@ -996,6 +993,7 @@ fn estimate_str_bytes(s: &str) -> usize {
 fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
     let base = std::mem::size_of::<SqlExpr>();
     let extra = match expr {
+        // ast: a byte estimate of the statement, not a name lookup.
         SqlExpr::Column(c) => c
             .table
             .as_deref()
@@ -1055,13 +1053,16 @@ fn estimate_select_item_bytes(item: &SelectItem) -> usize {
     let base = std::mem::size_of::<SelectItem>();
     let extra = match item {
         SelectItem::Wildcard => 0,
+        // ast: a byte estimate of the statement, not a name lookup.
         SelectItem::QualifiedWildcard(t) => estimate_str_bytes(t),
+        // ast: a byte estimate of the statement, not a name lookup.
         SelectItem::Column { col, alias } => col
             .table
             .as_deref()
             .map_or(0, estimate_str_bytes)
             .saturating_add(estimate_str_bytes(&col.column))
             .saturating_add(alias.as_deref().map_or(0, estimate_str_bytes)),
+        // ast: a byte estimate of the statement, not a name lookup.
         SelectItem::Agg { col, alias, .. } => col
             .as_ref()
             .map_or(0, |c| {
@@ -1091,6 +1092,7 @@ fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
             b = b.saturating_add(estimate_expr_bytes(a));
         }
     }
+    // ast: a byte estimate of the statement, not a name lookup.
     for col_alias in &tr.column_aliases {
         b = b
             .saturating_add(std::mem::size_of::<String>())
@@ -1138,11 +1140,13 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     for o in &select.order_by {
         b = b.saturating_add(std::mem::size_of::<OrderItem>());
         match &o.target {
+            // ast: a byte estimate of the statement, not a name lookup.
             OrderTarget::Col(c) => {
                 b = b
                     .saturating_add(c.table.as_deref().map_or(0, estimate_str_bytes))
                     .saturating_add(estimate_str_bytes(&c.column));
             }
+            // ast: a byte estimate of the statement, not a name lookup.
             OrderTarget::Agg { col, .. } => {
                 if let Some(c) = col {
                     b = b
@@ -1560,6 +1564,7 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
 
 fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
     Ok(match expr {
+        // ast: parameter substitution copies the reference unread.
         SqlExpr::Column(c) => SqlExpr::Column(c.clone()),
         SqlExpr::Agg { func, arg } => SqlExpr::Agg {
             func: *func,
@@ -1689,6 +1694,7 @@ fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
             })
             .transpose()?,
         with_ordinality: tr.with_ordinality,
+        // ast: parameter substitution copies the alias list unread.
         column_aliases: tr.column_aliases.clone(),
     })
 }
@@ -1940,13 +1946,4 @@ fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
         offset_expr,
         unions,
     })
-}
-
-/// Rewrites 2-part JSON dot-path references `json_col.key` to `JSON_TEXT(json_col, 'key')` via
-/// `rizzdb-sql` (ADR-0049). Returns `None` if no rewrite is needed.
-pub(super) fn rewrite_json_dot_paths(
-    reader: &impl Reader,
-    select: &SelectStmt,
-) -> Option<SelectStmt> {
-    rizzdb_sql::rewrite_json_dot_paths(&ReaderCatalog(reader), select)
 }
