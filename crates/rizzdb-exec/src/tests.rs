@@ -1095,3 +1095,26 @@ fn foreign_keys_check_children_and_act_on_deleted_parents() {
         Err(Error::RestrictViolation { .. })
     ));
 }
+
+#[test]
+fn keyless_tables_match_their_rows_whole() {
+    let e = engine();
+    e.create_table(TableDefInput {
+        name: "bag".to_owned(),
+        columns: vec![ColumnDef {
+            name: "x".to_owned(),
+            data_type: DataType::Int64,
+            nullable: true,
+        }],
+        primary_key: Vec::new(),
+    })
+    .unwrap();
+    write(&e, "INSERT INTO bag VALUES (1), (1), (2), (NULL)", &[]).unwrap();
+    assert_eq!(
+        write(&e, "UPDATE bag SET x = 3 WHERE x = 1", &[]).unwrap(),
+        (2, None)
+    );
+    let (n, ret) = write(&e, "DELETE FROM bag WHERE x > 2 RETURNING x", &[]).unwrap();
+    assert_eq!((n, ret.map(|r| r.len())), (2, Some(2)));
+    assert_eq!(write(&e, "DELETE FROM bag", &[]).unwrap(), (2, None));
+}

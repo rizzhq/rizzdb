@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::{
-    Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, RowId, TableDef, TableId,
-    Value, ValueRange,
+    Batch, CatalogVersion, ColumnId, Error, IndexDef, IndexId, KeyRange, Result, RowId, TableDef,
+    TableId, Value, ValueRange,
 };
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
 use rizzdb_txn::{Candidates, JsonBitmapPred, Txn};
@@ -460,6 +460,19 @@ pub trait Writer: Storage {
     /// The read's error.
     fn row_id_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<RowId>>;
 
+    /// The ids of rows of the keyless table `def` equal (in its live columns) to `rows`: one
+    /// distinct row per entry, equal rows being interchangeable.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` when a row is no longer in the table; the scan's error.
+    fn row_ids_of(
+        &self,
+        def: &TableDef,
+        rows: &[Vec<Value>],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Vec<RowId>>;
+
     /// Whether a table's foreign key references `t`: any of its columns, or with `cols` one of
     /// those.
     fn referenced(&self, t: TableId, cols: Option<&[ColumnId]>) -> bool;
@@ -579,6 +592,40 @@ impl Writer for Txn<'_> {
 
     fn check_foreign_keys(&mut self, def: &TableDef, row: &rizzdb_core::Row) -> Result<()> {
         crate::fk::check_row(self, def, row)
+    }
+
+    fn row_ids_of(
+        &self,
+        def: &TableDef,
+        rows: &[Vec<Value>],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Vec<RowId>> {
+        let mut wanted: std::collections::HashMap<&[Value], usize> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            *wanted.entry(r.as_slice()).or_default() += 1;
+        }
+        let live: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        let mut ids = Vec::with_capacity(rows.len());
+        self.scan_chunks(def.id, |chunk| {
+            for (id, row) in chunk {
+                rc.check_cancel()?;
+                let vals: Vec<Value> = live.iter().map(|c| row.slot(def, *c).clone()).collect();
+                if let Some(n) = wanted.get_mut(vals.as_slice())
+                    && *n > 0
+                {
+                    *n -= 1;
+                    ids.push(id);
+                }
+            }
+            Ok(ids.len() < rows.len())
+        })?;
+        if ids.len() < rows.len() {
+            return Err(Error::InvalidQuery {
+                message: "a row the statement read is no longer in the table".into(),
+            });
+        }
+        Ok(ids)
     }
 
     fn parent_deleted(
