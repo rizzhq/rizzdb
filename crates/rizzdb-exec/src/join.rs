@@ -119,13 +119,15 @@ fn column_eq(e: &TypedExpr) -> Option<(usize, usize)> {
     None
 }
 
-/// One table of the `FROM` clause.
+/// One input of the `FROM` clause: a table or a derived table.
 #[derive(Clone, Debug)]
 struct Leaf {
-    table: TableId,
-    def: std::sync::Arc<TableDef>,
-    /// The table column of each slot (its live columns).
+    from: BoundFrom,
+    /// The table, when the input is one.
+    table: Option<(TableId, std::sync::Arc<TableDef>)>,
+    /// The table column of each slot (its live columns), when the input is a table.
     cols: Vec<ColumnId>,
+    names: Vec<String>,
     types: Vec<DataType>,
     /// Conjuncts over the table's slots that run in its plan.
     pushed: Vec<TypedExpr>,
@@ -138,37 +140,76 @@ struct Leaf {
 }
 
 impl Leaf {
-    fn new(table: TableId, def: &std::sync::Arc<TableDef>) -> Self {
-        let (cols, types) = def.live_columns().map(|(c, d)| (c, d.data_type)).unzip();
-        Self {
+    /// The input `from` and its qualifier, or `None` when it is not a table or derived table.
+    fn new(from: &BoundFrom) -> Option<(Self, String)> {
+        let (table, cols, names, types, qualifier) = match from {
+            BoundFrom::Table {
+                table_id,
+                def,
+                qualifier,
+            } => {
+                let mut cols = Vec::new();
+                let mut names = Vec::new();
+                let mut types = Vec::new();
+                for (c, d) in def.live_columns() {
+                    cols.push(c);
+                    names.push(d.name.clone());
+                    types.push(d.data_type);
+                }
+                (
+                    Some((*table_id, def.clone())),
+                    cols,
+                    names,
+                    types,
+                    qualifier,
+                )
+            }
+            BoundFrom::Subquery {
+                columns, qualifier, ..
+            } => {
+                let (names, types) = columns.iter().cloned().unzip();
+                (None, Vec::new(), names, types, qualifier)
+            }
+            _ => return None,
+        };
+        let leaf = Self {
+            from: from.clone(),
             table,
-            def: def.clone(),
             cols,
+            names,
             types,
             pushed: Vec::new(),
             carried: Vec::new(),
             plan: None,
             ordered: None,
-        }
+        };
+        Some((leaf, qualifier.clone()))
+    }
+
+    fn width(&self) -> usize {
+        self.types.len()
     }
 
     fn schema(&self) -> Vec<(String, DataType)> {
-        self.cols
+        self.names
             .iter()
-            .zip(&self.types)
-            .map(|(c, t)| (self.def.columns[c.index()].name.clone(), *t))
+            .cloned()
+            .zip(self.types.iter().copied())
             .collect()
+    }
+
+    /// Whether `slot` is the input table's one-column primary key.
+    fn primary_key(&self, slot: usize) -> bool {
+        self.table
+            .as_ref()
+            .is_some_and(|(_, def)| def.primary_key == [self.cols[slot]])
     }
 
     /// The single-table plan of the carried slots through the pushed conjuncts, in `order`
     /// (slots); `s` lends the statement's other fields.
     fn plan_of(&self, s: &BoundSelect, order: &[(usize, Order)]) -> Option<SelectPlan> {
         let mut q = s.clone();
-        q.from = Some(BoundFrom::Table {
-            table_id: self.table,
-            def: self.def.clone(),
-            qualifier: self.def.name.clone(),
-        });
+        q.from = Some(self.from.clone());
         q.joins.clear();
         q.filter = rizzdb_sql::combine_typed_conjuncts(self.pushed.clone());
         q.group_by.clear();
@@ -210,18 +251,18 @@ impl Leaf {
     /// Whether reads by values of `slot` are key reads: it is the one-column primary key or
     /// leads an index.
     fn keyed(&self, storage: &dyn Storage, slot: usize) -> bool {
+        let Some((table, def)) = &self.table else {
+            return false;
+        };
         let col = self.cols[slot];
-        self.def.primary_key == [col]
-            || storage
-                .indexes_of(self.table)
-                .iter()
-                .any(|ix| match &ix.kind {
-                    IndexKind::Ordered { columns, .. } => columns.first() == Some(&col),
-                    IndexKind::Bitmap { columns } => {
-                        matches!(columns.as_slice(), [c] if c.column == col && c.bands.is_none())
-                    }
-                    _ => false,
-                })
+        def.primary_key == [col]
+            || storage.indexes_of(*table).iter().any(|ix| match &ix.kind {
+                IndexKind::Ordered { columns, .. } => columns.first() == Some(&col),
+                IndexKind::Bitmap { columns } => {
+                    matches!(columns.as_slice(), [c] if c.column == col && c.bands.is_none())
+                }
+                _ => false,
+            })
     }
 
     fn carried_pos(&self, slot: usize) -> usize {
@@ -236,7 +277,10 @@ impl Leaf {
 
     /// The estimated rows of the table and of its plan.
     fn rows(&self, storage: &dyn Storage) -> (Option<u64>, f64) {
-        let rows = storage.table_rows_estimate(self.table);
+        let rows = self
+            .table
+            .as_ref()
+            .and_then(|(t, _)| storage.table_rows_estimate(*t));
         let all = rows.map_or(ASSUMED_ROWS, |r| r as f64);
         let kept = all * CONJUNCT_SELECTIVITY.powi(self.pushed.len().min(4) as i32);
         (rows, kept.max(1.0))
@@ -688,6 +732,23 @@ fn probe(
             }
             pi = lo;
             bi = ro;
+        } else if matches!(step.kind, JoinKind::Semi | JoinKind::Anti) {
+            // Each probe row once, by whether it kept a pair; the hashed side adds no column.
+            let keep = step.kind == JoinKind::Semi;
+            let mut lo = Vec::new();
+            let mut p = 0;
+            for row in start..=i {
+                let mut hit = false;
+                while p < pi.len() && pi[p] == row {
+                    hit = true;
+                    p += 1;
+                }
+                if hit == keep {
+                    lo.push(row);
+                }
+            }
+            bi = vec![NONE; lo.len()];
+            pi = lo;
         }
         if !pi.is_empty() {
             let b = ResultBatch::new(pair_columns(h, batch, &pi, &bi));
@@ -738,52 +799,43 @@ impl JoinPlan {
         read: &[usize],
         window: Option<(Vec<(usize, Order)>, usize)>,
     ) -> Option<Self> {
-        let Some(BoundFrom::Table {
-            table_id,
-            def,
-            qualifier,
-        }) = &s.from
-        else {
-            return None;
-        };
-        let mut leaves = vec![Leaf::new(*table_id, def)];
+        let (first, qualifier) = Leaf::new(s.from.as_ref()?)?;
         let mut ns = BindScope::new(ScopeId(0));
-        ns.push_item(Some(qualifier.clone()), leaves[0].schema())
-            .ok()?;
-        let mut owner: Vec<(usize, usize)> = (0..leaves[0].cols.len()).map(|s| (0, s)).collect();
+        ns.push_item(Some(qualifier), first.schema()).ok()?;
+        // Plan slots: each input's slots in a range of their own, semi-joined ones included.
+        let mut owner: Vec<(usize, usize)> = (0..first.width()).map(|s| (0, s)).collect();
+        // The plan slot of each statement slot.
+        let mut stmt: Vec<usize> = (0..first.width()).collect();
+        let mut leaves = vec![first];
         let mut joins = Vec::with_capacity(s.joins.len());
         for bj in &s.joins {
-            let BoundFrom::Table {
-                table_id,
-                def,
-                qualifier,
-            } = &bj.right
-            else {
-                return None;
-            };
-            if !matches!(bj.kind, JoinKind::Inner | JoinKind::Left) {
-                return None;
-            }
-            let leaf = Leaf::new(*table_id, def);
-            let width = owner.len();
+            let (leaf, qualifier) = Leaf::new(&bj.right)?;
+            let width = stmt.len();
+            let base = owner.len();
             let joined = ns
-                .push_join(Some(qualifier.clone()), leaf.schema(), bj.natural)
+                .push_join(Some(qualifier), leaf.schema(), bj.natural)
                 .ok()?;
+            let at = |x: usize| if x < width { stmt[x] } else { base + x - width };
             let mut on = Vec::new();
             for &(l, r) in &joined.natural_pairs {
-                let (ll, ls) = owner[l];
+                let (ll, ls) = owner[stmt[l]];
                 on.push(TypeCoercer::coerce_expr(TypedExpr::Cmp {
                     op: CmpOp::Eq,
-                    lhs: Box::new(column(l, leaves[ll].types[ls])),
-                    rhs: Box::new(column(r, leaf.types[r - width])),
+                    lhs: Box::new(column(stmt[l], leaves[ll].types[ls])),
+                    rhs: Box::new(column(at(r), leaf.types[r - width])),
                 }));
             }
             ns.close_join(bj.kind, &joined);
             if let Some(e) = &bj.on {
-                conjuncts(e.clone(), &mut on);
+                let mut parts = Vec::new();
+                conjuncts(e.clone(), &mut parts);
+                on.extend(parts.iter().map(|c| map_slots(c, &at)));
             }
             let k = leaves.len();
-            owner.extend((0..leaf.cols.len()).map(|s| (k, s)));
+            owner.extend((0..leaf.width()).map(|s| (k, s)));
+            if !matches!(bj.kind, JoinKind::Semi | JoinKind::Anti) {
+                stmt.extend(base..base + leaf.width());
+            }
             joins.push(Join {
                 kind: bj.kind,
                 on,
@@ -794,6 +846,19 @@ impl JoinPlan {
         if joins.is_empty() {
             return None;
         }
+        let mut bases = Vec::with_capacity(leaves.len());
+        let mut at = 0;
+        for leaf in &leaves {
+            bases.push(at);
+            at += leaf.width();
+        }
+        let read: Vec<usize> = read.iter().map(|&x| stmt[x]).collect();
+        let window = window.map(|(order, want)| {
+            (
+                order.iter().map(|&(x, o)| (stmt[x], o)).collect::<Vec<_>>(),
+                want,
+            )
+        });
         let leaf_set = |e: &TypedExpr| {
             let mut s = Vec::new();
             slots(e, &mut s);
@@ -802,16 +867,14 @@ impl JoinPlan {
             ls.dedup();
             ls
         };
-        let local = |l: usize, e: &TypedExpr| {
-            let first = owner.iter().position(|&(o, _)| o == l).unwrap_or(0);
-            map_slots(e, &|x| x - first)
-        };
+        let local = |l: usize, e: &TypedExpr| map_slots(e, &|x| x - bases[l]);
         // `WHERE`: each conjunct where its columns first exist.
         let mut parts = Vec::new();
         if let Some(f) = &s.filter {
             conjuncts(f.clone(), &mut parts);
         }
         for c in parts {
+            let c = map_slots(&c, &|x| stmt[x]);
             match leaf_set(&c).as_slice() {
                 [] => leaves[0].pushed.push(c),
                 [l] if *l == 0 || joins[l - 1].kind == JoinKind::Inner => {
@@ -842,7 +905,7 @@ impl JoinPlan {
             join.on = kept;
         }
         // The carried slots: what the output and every conjunct between tables read.
-        let mut carried: Vec<usize> = read.to_vec();
+        let mut carried: Vec<usize> = read.clone();
         for join in &joins {
             for e in join.on.iter().chain(&join.after) {
                 slots(e, &mut carried);
@@ -887,13 +950,13 @@ impl JoinPlan {
             owner,
             joins,
             free,
-            read: read.to_vec(),
+            read,
             window,
         })
     }
 
     pub(crate) fn tables(&self) -> impl Iterator<Item = TableId> + '_ {
-        self.leaves.iter().map(|l| l.table)
+        self.leaves.iter().flat_map(|l| l.plan().tables())
     }
 
     pub(crate) fn reads_clock(&self) -> bool {
@@ -1073,7 +1136,9 @@ impl JoinPlan {
         let leaves: Vec<&Leaf> = joined.order.iter().map(|&l| &self.leaves[l]).collect();
         let (source, build0, swapped) =
             first_join(env, storage, &leaves, &mut steps[0], &mut held)?;
-        let empty = |kind: JoinKind, b: &Build| b.len == 0 && matches!(kind, JoinKind::Inner);
+        let empty = |kind: JoinKind, b: &Build| {
+            b.len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi)
+        };
         let mut source = if empty(steps[0].kind, &build0) {
             SourceRows::Empty
         } else {
@@ -1106,7 +1171,7 @@ impl JoinPlan {
         steps.iter().enumerate().all(|(j, st)| {
             let leaf = &self.leaves[j + 1];
             match st.build_keys.as_slice() {
-                [r] => leaf.def.primary_key == [leaf.cols[*r]],
+                [r] => leaf.primary_key(*r),
                 _ => false,
             }
         })
