@@ -2525,3 +2525,65 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
 
     handle2.shutdown().expect("shutdown2");
 }
+
+/// A portal executed after DDL on its own connection changed the shape it described fails with
+/// SQLSTATE 0A000 instead of sending rows its RowDescription does not describe, on the streaming
+/// (`max_rows = 0`) and the materialized (`max_rows > 0`) paths; an undescribed portal runs.
+#[test]
+fn a_described_portal_fails_when_ddl_changed_its_shape() {
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("ok");
+    for max_rows in [0, 1] {
+        for sql in [
+            "DROP TABLE IF EXISTS sc4",
+            "CREATE TABLE sc4 (id INT PRIMARY KEY, v TEXT, w TEXT)",
+            "INSERT INTO sc4 VALUES (1, 'a', 'b')",
+            "BEGIN",
+        ] {
+            c.simple_query(sql);
+        }
+        c.send_parse("s", "SELECT * FROM sc4", &[]);
+        c.send_bind("p", "s", &[], &[], &[1]);
+        c.send_describe(b'P', "p");
+        c.send_bind("q", "s", &[], &[], &[1]);
+        c.send_sync();
+        let (msgs, _) = c.read_until_ready();
+        assert!(msgs.iter().any(|m| m.tag == b'T'), "RowDescription");
+        c.simple_query("ALTER TABLE sc4 DROP COLUMN v");
+        c.simple_query("ALTER TABLE sc4 ADD COLUMN v INT");
+        c.send_execute("p", max_rows);
+        c.send_sync();
+        let (msgs, _) = c.read_until_ready();
+        assert!(
+            !msgs.iter().any(|m| m.tag == b'D'),
+            "max_rows={max_rows}: no DataRow"
+        );
+        let err = msgs.iter().find(|m| m.tag == b'E').expect("ErrorResponse");
+        assert!(
+            err.body.windows(6).any(|w| w == b"C0A000"),
+            "max_rows={max_rows}: {:?}",
+            String::from_utf8_lossy(&err.body)
+        );
+        c.simple_query("ROLLBACK");
+    }
+    // Without a Describe the client takes no shape from the portal, so it runs.
+    c.simple_query("BEGIN");
+    c.send_parse("s2", "SELECT * FROM sc4", &[]);
+    c.send_bind("r", "s2", &[], &[], &[]);
+    c.send_sync();
+    c.read_until_ready();
+    c.simple_query("ALTER TABLE sc4 ADD COLUMN z INT");
+    c.send_execute("r", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+    c.simple_query("COMMIT");
+}
