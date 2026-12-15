@@ -560,6 +560,8 @@ struct StoredPortal {
     result_formats: Vec<i16>,
     /// Populated lazily on first `Execute` (or resumed across `PortalSuspended` batches).
     executed: Option<PortalResult>,
+    /// The column types a `Describe` of the portal sent; its rows must have them.
+    described: Option<Vec<DataType>>,
     /// Memory reservation held against `QueryMemoryPool` for decoded `params` from `Bind` until drop.
     _param_mem: Option<MemoryReservation>,
 }
@@ -2446,7 +2448,7 @@ fn execute_simple_statement(
         _ => None,
     };
     if prepared.is_select() {
-        return stream_prepared_select(stream, state, &prepared, &[], &[], true);
+        return stream_prepared_select(stream, state, &prepared, &[], &[], true, None);
     }
     #[allow(clippy::disallowed_methods)]
     let deadline = state.statement_timeout.map(|d| Instant::now() + d);
@@ -2505,6 +2507,23 @@ fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> 
 /// `DataRow` frames incrementally through `ClientStream`'s bounded write buffer instead of
 /// materializing the full result set in RAM.
 #[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
+/// Fails when a portal's rows no longer have the column types its `Describe` sent, as after DDL
+/// on the same connection between `Describe` and `Execute` (PostgreSQL: "cached plan must not
+/// change result type", SQLSTATE 0A000): the client decodes each value by the described type.
+fn check_described_shape(
+    described: Option<&[DataType]>,
+    cols: &[(String, DataType)],
+) -> Result<()> {
+    match described {
+        Some(want) if !want.iter().copied().eq(cols.iter().map(|(_, t)| *t)) => {
+            Err(Error::Unsupported {
+                message: "cached plan must not change result type".to_owned(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 fn stream_prepared_select(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -2512,6 +2531,7 @@ fn stream_prepared_select(
     params: &[Value],
     result_formats: &[i16],
     send_row_description: bool,
+    described: Option<&[DataType]>,
 ) -> Result<()> {
     check_not_aborted(state, false)?;
     let pool = state.query_pool.clone();
@@ -2535,6 +2555,7 @@ fn stream_prepared_select(
                 let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
                     match item {
                         rizzdb_query::StreamItem::Columns(cols) => {
+                            check_described_shape(described, cols)?;
                             formats = resolve_result_formats(cols, result_formats);
                             if send_row_description {
                                 write_row_description(stream, cols, &formats)
@@ -3337,6 +3358,7 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
             result_bytes: 0,
             result_formats,
             executed: None,
+            described: None,
             _param_mem: param_mem,
         },
     );
@@ -3391,6 +3413,11 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
                 check_not_aborted(state, bound_stmt.is_txn_end())?;
             }
             let columns = describe_bound_statement(state, &bound_stmt)?;
+            if let Some(p) = state.portals.get_mut(&name) {
+                p.described = columns
+                    .as_ref()
+                    .map(|cols| cols.iter().map(|(_, t)| *t).collect());
+            }
             match columns {
                 Some(cols) => {
                     let fmts = resolve_result_formats(&cols, &result_formats);
@@ -3465,6 +3492,7 @@ fn handle_execute(
                 &portal.params,
                 &portal.result_formats,
                 false,
+                portal.described.as_deref(),
             );
         }
         if let BoundStatement::Control(ControlCommand::Copy(spec)) = &portal.bound_stmt {
@@ -3494,6 +3522,9 @@ fn handle_execute(
                 )
             }
         };
+        if let (Ok(PortalResult::Rows { rs, .. }), described) = (&exec_res, &portal.described) {
+            check_described_shape(described.as_deref(), rs.columns())?;
+        }
         match exec_res {
             Ok(res) => portal.executed = Some(res),
             Err(err) => {

@@ -1,7 +1,7 @@
 ---
 id: ISS-twgj
 title: "A portal executed after DDL on its connection sends rows matching its RowDescription"
-status: planned
+status: in-progress
 priority: P0
 milestone: MS-0032
 depends: []
