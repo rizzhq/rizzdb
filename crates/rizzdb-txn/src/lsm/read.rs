@@ -1168,6 +1168,7 @@ fn walk_rows(
     max: usize,
 ) -> Result<crate::chunked::RowsChunk> {
     let mut chunk = crate::chunked::RowsChunk::default();
+    let mut bytes = crate::chunked::ChunkBytes::default();
     let mut visited = 0;
     loop {
         let kv = match pending.take() {
@@ -1189,7 +1190,12 @@ fn walk_rows(
         visited += 1;
         chunk.last = Some(row_id(seq));
         if let Some((t, Some(RunValue::Row(row)))) = kv.version {
+            let full = bytes.add(&row)?;
             chunk.rows.push((row_id(seq), t, row));
+            if full {
+                chunk.more = true;
+                return Ok(chunk);
+            }
         }
     }
 }
@@ -1268,6 +1274,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
             });
         }
         let mut rows = Vec::new();
+        let mut bytes = crate::chunked::ChunkBytes::default();
         let mut last = None;
         let mut visited = 0;
         let slots = &self.slots;
@@ -1311,7 +1318,11 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
             visited += 1;
             last = Some(row_id(seq));
             if let Some((t, row)) = matched {
+                let full = bytes.add(&row)?;
                 rows.push((row_id(seq), t, row));
+                if full {
+                    break;
+                }
             }
         }
         Ok(crate::table::ReadChunk {
