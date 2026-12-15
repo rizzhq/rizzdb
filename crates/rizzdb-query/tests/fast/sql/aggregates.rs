@@ -1346,3 +1346,69 @@ fn integer_sums_are_int8_or_overflow() {
         "{rows:?}"
     );
 }
+
+/// Decimal `*` and `/` values carry the scale their type states, so aggregates, group keys and
+/// derived-table columns read them as PostgreSQL computes them (ADR-0026): `*` at `s1 + s2`,
+/// `/` at 16 fractional digits.
+#[test]
+fn decimal_products_and_quotients_aggregate_at_their_stated_scale() {
+    for storage in ["", " WITH (storage = column)"] {
+        let e = Engine::create(Arc::new(SimVfs::new(8102)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &e,
+            &format!("CREATE TABLE dm (id INT PRIMARY KEY, d NUMERIC(10,2), g INT){storage}"),
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "INSERT INTO dm VALUES (1, 99.52, 1), (2, 10.00, 1), (3, 1.25, 2)",
+        )
+        .unwrap();
+        execute_sql(
+            &e,
+            "CREATE TABLE pr (id INT PRIMARY KEY, price NUMERIC, qty NUMERIC)",
+        )
+        .unwrap();
+        execute_sql(&e, "INSERT INTO pr VALUES (1, 19.99, 3), (2, 5.50, 2)").unwrap();
+        let text = |sql: &str| -> Vec<String> {
+            query_rows(&e, sql)
+                .into_iter()
+                .flatten()
+                .map(|v| v.format_text().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(
+            text("SELECT d * d FROM dm ORDER BY id"),
+            ["9904.2304", "100.0000", "1.5625"]
+        );
+        assert_eq!(
+            text("SELECT max(d * d), sum(d * d), max(1.5 * d) FROM dm"),
+            ["9904.2304", "10005.7929", "149.280"]
+        );
+        assert_eq!(text("SELECT max(d / 3) FROM dm"), ["33.1733333333333333"]);
+        assert_eq!(text("SELECT min(d / 7) FROM dm"), ["0.1785714285714286"]);
+        assert_eq!(text("SELECT sum(1.5 * 1.5) FROM dm"), ["6.75"]);
+        assert_eq!(text("SELECT max(round(d * d, 3)) FROM dm"), ["9904.230"]);
+        assert_eq!(
+            text("WITH c AS (SELECT d * d AS x FROM dm) SELECT max(x) FROM c"),
+            ["9904.2304"]
+        );
+        assert_eq!(
+            text("SELECT d * d, count(*) FROM dm GROUP BY d * d ORDER BY 1"),
+            ["1.5625", "1", "100.0000", "1", "9904.2304", "1"]
+        );
+        assert_eq!(
+            text("SELECT d / 4, count(*) FROM dm GROUP BY 1 ORDER BY 1"),
+            [
+                "0.3125000000000000",
+                "1",
+                "2.5000000000000000",
+                "1",
+                "24.8800000000000000",
+                "1"
+            ]
+        );
+        let sum = text("SELECT sum(price * qty) FROM pr");
+        assert_eq!(sum[0].trim_end_matches('0'), "70.97");
+    }
+}

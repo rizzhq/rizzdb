@@ -2498,7 +2498,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     let desc = prep.describe(&engine.begin_read_only()).unwrap();
     let cols = desc.columns.expect("SELECT columns");
     assert_eq!(cols[0].1, rizzdb_core::DataType::Text);
-    assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(38, 2).unwrap());
+    assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(38, 16).unwrap());
     assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamp);
     assert_eq!(cols[3].1, rizzdb_core::DataType::Date);
     assert_eq!(cols[4].1, rizzdb_core::DataType::Float64);
@@ -2978,10 +2978,10 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
             &engine,
             "SELECT 1.00 / 3, 10.00 / 3, 100000.00 / 3, 0.00 / 3",
         );
-        assert_eq!(fmt(&divs[0][0]), "0.33333333333333333333");
+        assert_eq!(fmt(&divs[0][0]), "0.3333333333333333");
         assert_eq!(fmt(&divs[0][1]), "3.3333333333333333");
-        assert_eq!(fmt(&divs[0][2]), "33333.333333333333");
-        assert_eq!(fmt(&divs[0][3]), "0.00000000000000000000");
+        assert_eq!(fmt(&divs[0][2]), "33333.3333333333333333");
+        assert_eq!(fmt(&divs[0][3]), "0.0000000000000000");
 
         // 2. Half-away-from-zero scale rounding on INSERT, UPDATE, DEFAULT, and CAST;
         //    integer-digit overflow still returns NumericOverflow (SQLSTATE 22003).

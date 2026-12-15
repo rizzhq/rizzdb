@@ -253,6 +253,10 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
+/// Fewest fractional digits of a decimal quotient (PostgreSQL's `NUMERIC_MIN_SIG_DIGITS`),
+/// fixed per expression so every quotient of one expression has one scale (ADR-0026).
+pub const MIN_DIV_SCALE: u8 = 16;
+
 /// Binary arithmetic operator for [`Value::eval_numeric_arith`] (ADR-0026 type dispatch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericOp {
@@ -476,13 +480,16 @@ fn div_u256_decimal(
     b_abs: u128,
     b_scale: u8,
     neg: bool,
+    fixed_scale: Option<u8>,
 ) -> Result<Decimal> {
     if b_abs == 0 {
         return Err(Error::DivisionByZero);
     }
-    let (w1, fd1) = pg_div_weight_and_first_digit(a_hi, a_lo, a_scale);
-    let (w2, fd2) = pg_div_weight_and_first_digit(0, b_abs, b_scale);
-    let desired_scale = pg_select_div_scale(w1, fd1, a_scale, w2, fd2, b_scale);
+    let desired_scale = fixed_scale.unwrap_or_else(|| {
+        let (w1, fd1) = pg_div_weight_and_first_digit(a_hi, a_lo, a_scale);
+        let (w2, fd2) = pg_div_weight_and_first_digit(0, b_abs, b_scale);
+        pg_select_div_scale(w1, fd1, a_scale, w2, fd2, b_scale)
+    });
     if a_hi == 0 && a_lo == 0 {
         return Decimal::new(0, desired_scale);
     }
@@ -1016,6 +1023,28 @@ impl Decimal {
             b_u.unsigned_abs(),
             other.scale,
             neg,
+            None,
+        )
+    }
+
+    /// SQL `/` on decimals: the quotient at `max(s1, s2, MIN_DIV_SCALE)` fractional digits
+    /// (half away from zero), fewer only when its integer digits need the room, so every quotient
+    /// of one expression has the scale [`DataType::arith_result`] states for it (ADR-0026).
+    ///
+    /// # Errors
+    ///
+    /// As [`Decimal::checked_div_mixed`].
+    pub fn checked_div_fixed(self, other: Decimal) -> Result<Decimal> {
+        let a_u = self.units();
+        let b_u = other.units();
+        div_u256_decimal(
+            0,
+            a_u.unsigned_abs(),
+            self.scale,
+            b_u.unsigned_abs(),
+            other.scale,
+            (a_u < 0) ^ (b_u < 0),
+            Some(self.scale.max(other.scale).max(MIN_DIV_SCALE)),
         )
     }
 
@@ -1031,7 +1060,7 @@ impl Decimal {
         } else {
             (false, hi as u128, lo)
         };
-        div_u256_decimal(abs_hi, abs_lo, scale, u128::from(count), 0, neg)
+        div_u256_decimal(abs_hi, abs_lo, scale, u128::from(count), 0, neg, None)
     }
 
     /// Exact remainder of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)`.
@@ -2041,16 +2070,47 @@ impl DataType {
         }
     }
 
-    /// Output [`DataType`] of a binary arithmetic operation on `self` and `other` (`ADR-0026`).
-    pub fn arith_result(self, other: DataType, is_div: bool) -> Option<DataType> {
+    /// Output [`DataType`] of `self op other` (`ADR-0026`). A decimal result states the scale
+    /// every value of the operation is given ([`Value::eval_numeric_arith_as`]): the common
+    /// scale for `+ - %`, `s1 + s2` for `*` (PostgreSQL's exact product), and for `/` at least
+    /// [`MIN_DIV_SCALE`] fractional digits, fewer only where the quotient's integer digits need
+    /// the room.
+    pub fn arith_result(self, other: DataType, op: NumericOp) -> Option<DataType> {
         let common = self.common_type(other)?;
-        match common {
-            DataType::Decimal { scale, .. } if is_div => Some(DataType::Decimal {
-                precision: MAX_DECIMAL_PRECISION,
-                scale,
-            }),
-            DataType::Int64 | DataType::Float64 | DataType::Decimal { .. } => Some(common),
-            _ => None,
+        let DataType::Decimal { .. } = common else {
+            return matches!(common, DataType::Int64 | DataType::Float64).then_some(common);
+        };
+        let ps = |t: DataType| match t {
+            DataType::Decimal { precision, scale } => (precision, scale),
+            _ => (19, 0),
+        };
+        let ((p1, s1), (p2, s2)) = (ps(self), ps(other));
+        match op {
+            NumericOp::Add | NumericOp::Sub | NumericOp::Rem => Some(common),
+            NumericOp::Mul => {
+                let scale = s1.saturating_add(s2).min(MAX_DECIMAL_PRECISION);
+                let precision = p1
+                    .saturating_add(p2)
+                    .clamp(scale.max(1), MAX_DECIMAL_PRECISION);
+                Some(DataType::Decimal {
+                    precision: widened_decimal_precision(precision),
+                    scale,
+                })
+            }
+            NumericOp::Div => {
+                let int_digits = p1
+                    .saturating_sub(s1)
+                    .saturating_add(s2)
+                    .min(MAX_DECIMAL_PRECISION);
+                let scale = s1
+                    .max(s2)
+                    .max(MIN_DIV_SCALE)
+                    .min(MAX_DECIMAL_PRECISION - int_digits);
+                Some(DataType::Decimal {
+                    precision: MAX_DECIMAL_PRECISION,
+                    scale,
+                })
+            }
         }
     }
 
@@ -4296,7 +4356,7 @@ fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
         NumericOp::Add => a.checked_add_mixed(b),
         NumericOp::Sub => a.checked_sub_mixed(b),
         NumericOp::Mul => a.checked_mul_mixed(b),
-        NumericOp::Div => a.checked_div_mixed(b),
+        NumericOp::Div => a.checked_div_fixed(b),
         NumericOp::Rem => a.checked_rem_mixed(b),
     }
     .map(Value::Decimal)

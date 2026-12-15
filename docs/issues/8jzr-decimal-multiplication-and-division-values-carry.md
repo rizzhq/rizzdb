@@ -1,11 +1,12 @@
 ---
 id: ISS-8jzr
 title: "Decimal multiplication and division values carry the scale their static type declares"
-status: planned
+status: in-progress
 priority: P0
 milestone: MS-0032
 depends: []
 created: 2026-12-15
+adrs: [ADR-0026]
 ---
 
 # ISS-8jzr — Decimal multiplication and division values carry the scale their static type declares
