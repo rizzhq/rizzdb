@@ -2071,7 +2071,7 @@ impl DataType {
     }
 
     /// Output [`DataType`] of `self op other` (`ADR-0026`). A decimal result states the scale
-    /// every value of the operation is given ([`Value::eval_numeric_arith_as`]): the common
+    /// every value of the operation has ([`Value::eval_numeric_arith`]): the common
     /// scale for `+ - %`, `s1 + s2` for `*` (PostgreSQL's exact product), and for `/` at least
     /// [`MIN_DIV_SCALE`] fractional digits, fewer only where the quotient's integer digits need
     /// the room.
