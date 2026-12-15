@@ -443,9 +443,9 @@ fn build_scalar_agg_map<R: Reader>(
         } else {
             0
         };
-        let state = states
-            .entry(kt)
-            .or_insert_with(|| ExprAggState::new(sa.func));
+        let state = states.entry(kt).or_insert_with(|| {
+            ExprAggState::new(sa.func).with_input(sa.arg.as_ref().and_then(|a| a.data_type()))
+        });
         if sa.arg.is_none() && sa.func == AggFunc::Count {
             state.push_star();
         } else {

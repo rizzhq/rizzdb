@@ -1593,7 +1593,8 @@ fn pgwire_decimal_avg_and_copy_rounding() {
     assert_eq!(status, b'I');
     assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 0);
 
-    // AVG(numeric) above 2^53 reports NUMERICOID (1700) and round-trips losslessly in text & binary.
+    // AVG(numeric) above 2^53 reports NUMERICOID (1700) and round-trips losslessly in text & binary
+    // (`NUMERIC(38, 2)` leaves its average 2 places, ADR-0026).
     c.send_parse("avg_wide", "SELECT AVG(amt) FROM ledger WHERE id = 1", &[]);
     c.send_describe(b'S', "avg_wide");
     c.send_sync();
@@ -1615,10 +1616,7 @@ fn pgwire_decimal_avg_and_copy_rounding() {
         .filter(|m| m.tag == b'D')
         .map(|m| parse_data_row(&m.body))
         .collect();
-    assert_eq!(
-        text_rows,
-        vec![vec![Some(b"9007199254740993.0100".to_vec())]]
-    );
+    assert_eq!(text_rows, vec![vec![Some(b"9007199254740993.01".to_vec())]]);
 
     // Binary format result: decode PG NUMERIC wire bytes back via DataType::decode_pg_binary_oid.
     c.send_bind("", "avg_wide", &[], &[], &[1]);
@@ -1637,7 +1635,7 @@ fn pgwire_decimal_avg_and_copy_rounding() {
         .expect("valid binary NUMERIC");
     assert_eq!(
         decoded.format_text().as_deref(),
-        Some("9007199254740993.0100")
+        Some("9007199254740993.01")
     );
 
     // COPY FROM STDIN rounds excess fractional digits half away from zero and rejects 22003 overflow.

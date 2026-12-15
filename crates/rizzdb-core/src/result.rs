@@ -112,6 +112,95 @@ impl ResultSet {
     }
 }
 
+/// Checks that a result agrees with its declared description (the type and value agreement
+/// oracle, target architecture section 7): when `declared` is given, the same number of output
+/// columns with the same names and types; and every value of every batch admitted by its
+/// column's type (`DataType::admits`: a decimal within its precision at its scale). Returns the
+/// first disagreement.
+///
+/// # Errors
+///
+/// A message naming the column (and row) that disagrees.
+pub fn check_type_agreement(
+    declared: Option<&[(String, DataType)]>,
+    result: &ResultSet,
+) -> Result<(), String> {
+    if let Some(declared) = declared {
+        check_declared_columns(declared, result.columns())?;
+    }
+    let mut row = 0usize;
+    for batch in result.batches() {
+        check_batch_agreement(result.columns(), batch, row)?;
+        row += batch.len();
+    }
+    Ok(())
+}
+
+/// The column half of [`check_type_agreement`]: `returned` has `declared`'s names and types.
+///
+/// # Errors
+///
+/// A message naming the first differing column.
+pub fn check_declared_columns(
+    declared: &[(String, DataType)],
+    returned: &[(String, DataType)],
+) -> Result<(), String> {
+    if declared.len() != returned.len() {
+        return Err(format!(
+            "described {} columns, returned {}: {declared:?} vs {returned:?}",
+            declared.len(),
+            returned.len(),
+        ));
+    }
+    for (i, ((dn, dt), (rn, rt))) in declared.iter().zip(returned).enumerate() {
+        if dt != rt || dn != rn {
+            return Err(format!(
+                "column {i} described as {dn:?} {dt:?}, returned as {rn:?} {rt:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The value half of [`check_type_agreement`] for one batch of a result with `columns`, whose
+/// first row is row `first_row` of the result: each vector has its column's type and every
+/// non-NULL value is admitted by it.
+///
+/// # Errors
+///
+/// A message naming the first disagreeing column and row.
+pub fn check_batch_agreement(
+    columns: &[(String, DataType)],
+    batch: &ResultBatch,
+    first_row: usize,
+) -> Result<(), String> {
+    if batch.columns().len() != columns.len() {
+        return Err(format!(
+            "a batch of {} vectors for {} columns",
+            batch.columns().len(),
+            columns.len()
+        ));
+    }
+    for (i, (column, (name, t))) in batch.columns().iter().zip(columns).enumerate() {
+        if column.data_type() != *t {
+            return Err(format!(
+                "column {i} ({name:?}) typed {t:?} holds a {:?} vector",
+                column.data_type()
+            ));
+        }
+        for r in 0..column.len() {
+            let v = column.get(r);
+            if v != Value::Null && !t.admits(&v) {
+                return Err(format!(
+                    "row {} column {i} ({name:?}) typed {t:?} holds {v:?}",
+                    first_row + r
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Logical equality: same output columns, same number of rows, and equal values row by row in
 /// order ([`Column`] equality per cell: `Dict` equals `Text` with the same strings, NULL slots
 /// compare by validity only, floats as [`crate::value::F64`]), regardless of batch boundaries.
@@ -464,5 +553,49 @@ mod result_tests {
             short.ends_with("rows: [[Int64(0)], [Int64(1000)]] }"),
             "{short}"
         );
+    }
+}
+
+#[cfg(test)]
+mod agreement_tests {
+    use super::*;
+
+    fn decimal(units: i128, scale: u8) -> Value {
+        Value::decimal(units, scale).unwrap()
+    }
+
+    #[test]
+    fn check_type_agreement_reports_types_scales_and_values() {
+        let d2 = DataType::decimal(4, 2).unwrap();
+        let ok = ResultSet::from_rows(
+            vec![("d".to_owned(), d2), ("n".to_owned(), DataType::Int64)],
+            vec![
+                vec![decimal(1234, 2), Value::Int64(1)],
+                vec![Value::Null, Value::Null],
+            ],
+        );
+        let declared = ok.columns().to_vec();
+        assert_eq!(check_type_agreement(Some(&declared), &ok), Ok(()));
+        assert_eq!(check_type_agreement(None, &ok), Ok(()));
+        // A differing scale or type in the description.
+        let d3 = vec![
+            ("d".to_owned(), DataType::decimal(5, 3).unwrap()),
+            ("n".to_owned(), DataType::Int64),
+        ];
+        let e = check_type_agreement(Some(&d3), &ok).unwrap_err();
+        assert!(e.contains("column 0"), "{e}");
+        let text = vec![("d".to_owned(), d2), ("n".to_owned(), DataType::Text)];
+        let e = check_type_agreement(Some(&text), &ok).unwrap_err();
+        assert!(e.contains("column 1"), "{e}");
+        assert!(check_type_agreement(Some(&declared[..1]), &ok).is_err());
+        // A value past its column's precision (units pushed at another scale).
+        let mut wide = Column::with_capacity(d2, 1);
+        wide.push_i64(123_400);
+        let bad = ResultSet::new(
+            vec![("d".to_owned(), d2)],
+            vec![ResultBatch::new(vec![wide])],
+        );
+        let e = check_type_agreement(None, &bad).unwrap_err();
+        assert!(e.contains("row 0 column 0"), "{e}");
     }
 }

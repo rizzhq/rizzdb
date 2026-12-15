@@ -8,6 +8,11 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# `Column::push` checks that each value is admitted by its column's type in release builds too
+# (the type and value agreement oracle; enabled by `rizzdb-query`'s `testing`).
+type-oracle = []
+
 [dependencies]
 serde_json.workspace = true
 

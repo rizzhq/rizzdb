@@ -3,6 +3,8 @@
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
 mod agg_state;
+#[cfg(feature = "testing")]
+mod agreement;
 mod ddl;
 mod dml;
 mod expr_eval;
@@ -124,13 +126,7 @@ impl PreparedSql {
     /// Returns `true` if executing this statement yields a [`SqlResult::Query`] row set
     /// (`SELECT`, `EXPLAIN`, or DML with a `RETURNING` clause).
     pub fn returns_rows(&self) -> bool {
-        match &self.stmt {
-            Statement::Select(_) | Statement::Explain { .. } => true,
-            Statement::Insert { returning, .. }
-            | Statement::Update { returning, .. }
-            | Statement::Delete { returning, .. } => returning.is_some(),
-            _ => false,
-        }
+        returns_rows(&self.stmt)
     }
 
     /// Conservative lower-bound estimate of heap bytes retained by this parsed statement's AST
@@ -144,6 +140,15 @@ impl PreparedSql {
 
     /// Executes a prepared `SELECT` against `reader` with `params`.
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
+        #[cfg(feature = "testing")]
+        let declared = agreement::described(reader, &self.stmt, params);
+        let rs = self.query_unchecked(reader, params)?;
+        #[cfg(feature = "testing")]
+        agreement::check(&declared, &self.stmt, None, &rs);
+        Ok(rs)
+    }
+
+    fn query_unchecked(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;
         if let Some(fp) = &self.fast_path
             && let Some(rs) = try_exec_fast_path(reader, fp, params)?
@@ -161,6 +166,17 @@ impl PreparedSql {
 
     /// Executes the prepared statement inside an existing transaction with `params`.
     pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
+        #[cfg(feature = "testing")]
+        let declared = agreement::described_if_rows(&*txn, &self.stmt, params);
+        let res = self.execute_in_txn_unchecked(txn, params)?;
+        #[cfg(feature = "testing")]
+        if let SqlResult::Query(rs) = &res {
+            agreement::check(&declared, &self.stmt, None, rs);
+        }
+        Ok(res)
+    }
+
+    fn execute_in_txn_unchecked(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
         self.check_params(params)?;
         if let Some(fp) = &self.fast_path
             && let Some(rs) = try_exec_fast_path(txn, fp, params)?
@@ -172,6 +188,17 @@ impl PreparedSql {
 
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
+        #[cfg(feature = "testing")]
+        let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
+        let res = self.execute_unchecked(engine, params)?;
+        #[cfg(feature = "testing")]
+        if let SqlResult::Query(rs) = &res {
+            agreement::check(&declared, &self.stmt, None, rs);
+        }
+        Ok(res)
+    }
+
+    fn execute_unchecked(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
         self.check_params(params)?;
         if let Some(fp) = &self.fast_path {
             let ro = engine.begin_read_only();
@@ -215,6 +242,26 @@ impl PreparedSql {
     ///
     /// Returns the total number of rows emitted across all batches.
     pub fn stream_query(
+        &self,
+        reader: &impl Reader,
+        params: &[Value],
+        sink: impl FnMut(StreamItem<'_>) -> Result<()>,
+    ) -> Result<usize> {
+        #[cfg(feature = "testing")]
+        {
+            let declared = agreement::described(reader, &self.stmt, params);
+            let mut stream = agreement::Stream::new(&declared, &self.stmt);
+            let mut sink = sink;
+            self.stream_query_unchecked(reader, params, |item| {
+                stream.item(&item);
+                sink(item)
+            })
+        }
+        #[cfg(not(feature = "testing"))]
+        self.stream_query_unchecked(reader, params, sink)
+    }
+
+    fn stream_query_unchecked(
         &self,
         reader: &impl Reader,
         params: &[Value],
@@ -444,14 +491,31 @@ pub(super) fn record_analyze_plan(plan: String) {
     });
 }
 
+/// Whether `stmt` returns rows (`SELECT`, `EXPLAIN`, DML with `RETURNING`).
+fn returns_rows(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(_) | Statement::Explain { .. } => true,
+        Statement::Insert { returning, .. }
+        | Statement::Update { returning, .. }
+        | Statement::Delete { returning, .. } => returning.is_some(),
+        _ => false,
+    }
+}
+
 /// Parses, binds, optimizes, and executes a read-only SQL `SELECT` against `reader`.
 pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
-    let Statement::Select(select) = parse_sql(sql)? else {
+    let stmt = parse_sql(sql)?;
+    let Statement::Select(select) = &stmt else {
         return Err(Error::InvalidQuery {
             message: "execute_sql_query accepts SELECT statements only".to_owned(),
         });
     };
-    exec_select(reader, &select)
+    #[cfg(feature = "testing")]
+    let declared = agreement::described(reader, &stmt, &[]);
+    let rs = exec_select(reader, select)?;
+    #[cfg(feature = "testing")]
+    agreement::check(&declared, &stmt, Some(sql), &rs);
+    Ok(rs)
 }
 
 /// Executes a read-only SQL `SELECT` query and returns both the [`ResultSet`] and
@@ -484,7 +548,14 @@ pub fn execute_sql_query_with_stats(
 /// Executes a `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, or `DELETE` inside an existing transaction.
 pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
-    exec_stmt_in_txn(txn, &stmt, &[])
+    #[cfg(feature = "testing")]
+    let declared = agreement::described_if_rows(&*txn, &stmt, &[]);
+    let res = exec_stmt_in_txn(txn, &stmt, &[])?;
+    #[cfg(feature = "testing")]
+    if let SqlResult::Query(rs) = &res {
+        agreement::check(&declared, &stmt, Some(sql), rs);
+    }
+    Ok(res)
 }
 
 /// Executes any supported SQL statement (`SELECT`, `EXPLAIN`, DML, or DDL) against `engine`.
@@ -492,7 +563,14 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
 /// DML statements run in their own transaction and commit automatically.
 pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
-    exec_stmt_on_engine(engine, &stmt, &[])
+    #[cfg(feature = "testing")]
+    let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
+    let res = exec_stmt_on_engine(engine, &stmt, &[])?;
+    #[cfg(feature = "testing")]
+    if let SqlResult::Query(rs) = &res {
+        agreement::check(&declared, &stmt, Some(sql), rs);
+    }
+    Ok(res)
 }
 
 /// Live column lookup shared across SQL DML/DDL and fast-path planners (exact post-folding
@@ -1846,7 +1924,7 @@ fn expr_is_limit_foldable(expr: &SqlExpr) -> bool {
     }
 }
 
-fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
+pub(super) fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
     if params.is_empty()
         && max_param_in_select(select) == 0
         && !select_has_limit_offset_expr(select)

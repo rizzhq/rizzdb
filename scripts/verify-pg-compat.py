@@ -1385,7 +1385,7 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
                         f"code={code!r}, committed={committed}, fresh_err={fresh_err!r}",
                     )
 
-        # Line-item DECIMAL division precision, scale rounding, and exact AVG(numeric) vs PG 16.
+        # Line-item DECIMAL division precision, scale rounding, and exact AVG(numeric) vs PG.
         def run_decimal_suite(
             dsn: str, table_opts: str, storage_tag: str = storage
         ) -> dict[str, Any]:
@@ -1417,7 +1417,9 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
                     "line_items": [(r[0], str(r[1])) for r in line_items],
                     "rounded": str(rounded),
                     "exact_pred": exact_pred,
-                    "avg": (type(avg_val).__name__, str(avg_val)),
+                    # By value: AVG(numeric) has one scale per type, not PostgreSQL's
+                    # per-value scale (ADR-0026).
+                    "avg": (type(avg_val).__name__, avg_val),
                 }
 
         pg_dec = run_decimal_suite(pg_dsn, "")

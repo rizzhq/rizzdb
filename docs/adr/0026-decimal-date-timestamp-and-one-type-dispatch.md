@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
-issues: [ISS-ts8q, ISS-0n52, ISS-4zqk, ISS-8jzr]
+issues: [ISS-ts8q, ISS-0n52, ISS-4zqk, ISS-8jzr, ISS-jazp]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -188,3 +188,31 @@ scale was read 10^k off (`sum(price * qty)` returned 70970000 for 70.97) or reac
   compatibility review.
 - `AVG(Decimal)` keeps `select_div_scale`; it is computed by its accumulator, not a `/` value.
 
+### 2026-12-15, ISS-jazp
+
+The type and value agreement oracle (ADR-0084) found decimal expressions whose values carried a
+scale other than the one their type states; they now follow one rule: every decimal value of an
+expression has the scale of the expression's static type.
+
+- **`AVG(Decimal(p, s))`** is typed `Decimal(38, avg_scale)` with `avg_scale = max(s, 16)` reduced
+  to `38 - (p - s)`, the scale `/` gives `SUM / COUNT`; every path (column kernels, grouped and
+  scalar accumulators) divides to it. It replaces `select_div_scale`, whose per-value scales no
+  column can hold (an average was harmonized to the largest scale of its batch, so the type
+  depended on the data). `AVG` over `NUMERIC(12, 2)` has 16 places; over `NUMERIC(38, 2)`, 2.
+  PostgreSQL's per-value scale differs (`tests/pg_regress/numeric.sql` compares after `round`).
+- **Bare `::numeric` / `CAST(x AS NUMERIC)`** keeps a decimal's type, gives an integer
+  `Decimal(38, 0)`, and gives text, floats, JSON and parameters `Decimal(38, 16)`, rounding half
+  away from zero (`'1.5'::numeric` is `1.5000000000000000`). It kept each value's natural scale
+  under a `Decimal(38, 0)` description, so `SUM(t::numeric)` read units at the wrong scale and
+  `GROUP BY t::numeric` panicked in debug builds. PostgreSQL keeps the natural scale; the
+  difference is for the compatibility review.
+- **Mixed-scale branches** of `CASE`, `COALESCE`, `GREATEST` and `LEAST` are cast to the common
+  decimal type, as integer branches already were.
+- **Quotients** have `max(s1, s2, 16)` places whatever the operands' precisions, and the
+  evaluator divides to the scale `arith_result` states: `arith_result` narrowed the scale where
+  the operands' integer digits might need the room, which for a quotient of `SUM`s (precision
+  38) left the input scale (TPC-H Q14 `24.21` instead of `24.2057488653555219`), while values
+  kept 16 places. A quotient whose integer part needs more than `38 - scale` digits (above
+  10^22 at scale 16) now fails with `NumericOverflow` instead of dropping places.
+- `AVG` keeps the narrowing, which is tight for it: an average has no more integer digits than
+  its input, so it never overflows.

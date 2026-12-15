@@ -1769,8 +1769,8 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
         "SELECT CASE WHEN id = 1 THEN a ELSE b END FROM max_decs",
     );
     assert!(
-        matches!(overflow, Err(rizzdb_core::Error::InvalidValue { .. })),
-        "expected InvalidValue on 38-digit decimal rescale overflow, got {overflow:?}"
+        matches!(overflow, Err(rizzdb_core::Error::NumericOverflow)),
+        "expected NumericOverflow on 38-digit decimal rescale overflow, got {overflow:?}"
     );
 }
 
@@ -1790,9 +1790,10 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
     assert!(rizzdb_query::prepare_sql("SELECT $32767").is_ok());
 
     // 2. Type-mismatched NULLIF, simple CASE, and fallback MIN/MAX return InvalidQuery (no panic).
+    // An untyped literal takes the other operand's type: 'a' is no integer (as in PostgreSQL).
     assert!(matches!(
         execute_sql(&engine, "SELECT NULLIF(1, 'a')"),
-        Err(rizzdb_core::Error::InvalidQuery { .. })
+        Err(rizzdb_core::Error::InvalidValue { .. })
     ));
     assert!(matches!(
         execute_sql(&engine, "SELECT CASE 1 WHEN 'a' THEN 10 ELSE 20 END"),
@@ -3066,18 +3067,25 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
             &engine,
             "SELECT AVG(v), AVG(v + 0), AVG(DISTINCT v) FROM big_avg WHERE grp = 1",
         );
-        assert_eq!(fmt(&plain_avg[0][0]), "9007199254740993.0100");
-        assert_eq!(fmt(&plain_avg[0][1]), "9007199254740993.0100");
-        assert_eq!(fmt(&plain_avg[0][2]), "9007199254740993.0100");
+        // `AVG(NUMERIC(38, 2))` has the scale `/` gives it: `max(2, 16)` places within the 36
+        // integer digits of the input, so 2 (ADR-0026).
+        assert_eq!(fmt(&plain_avg[0][0]), "9007199254740993.01");
+        assert_eq!(fmt(&plain_avg[0][1]), "9007199254740993.01");
+        assert_eq!(fmt(&plain_avg[0][2]), "9007199254740993.01");
 
-        // Grouped AVG across groups with different select_div_scale outputs + all-NULL group.
+        // Grouped AVG: one scale for every group, an all-NULL group.
         let grp_avg = query_rows(
             &engine,
             "SELECT grp, AVG(v) FROM big_avg GROUP BY grp ORDER BY grp",
         );
         assert_eq!(grp_avg.len(), 3);
-        assert_eq!(fmt(&grp_avg[0][1]), "9007199254740993.01000000000000000000");
-        assert_eq!(fmt(&grp_avg[1][1]), "0.01500000000000000000");
+        assert_eq!(fmt(&grp_avg[0][1]), "9007199254740993.01");
+        assert_eq!(fmt(&grp_avg[1][1]), "0.02");
+        let narrow = query_rows(
+            &engine,
+            "SELECT AVG(v::numeric(12, 2)) FROM big_avg WHERE grp = 2",
+        );
+        assert_eq!(fmt(&narrow[0][0]), "0.0150000000000000");
         assert_eq!(grp_avg[2][1], Value::Null);
     }
 }
@@ -3632,7 +3640,8 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
                 &engine,
                 r#"SELECT ('{"n": 1.50}'::jsonb ->> 'n')::numeric + 1"#
             ),
-            vec![vec![Value::decimal(250, 2).unwrap()]],
+            // A bare `::numeric` of text has 16 places (ADR-0026).
+            vec![vec![Value::decimal(25_000_000_000_000_000, 16).unwrap()]],
             "storage={storage}"
         );
 
@@ -4030,10 +4039,7 @@ fn sql_semantics_hardening_regression() {
     );
     assert_eq!(agg_distinct[0][0], Value::Int64(1));
     assert_eq!(agg_distinct[0][1].format_text().as_deref(), Some("1.00"));
-    assert_eq!(
-        agg_distinct[0][2].format_text().as_deref(),
-        Some("1.00000000000000000000")
-    );
+    assert_eq!(agg_distinct[0][2].format_text().as_deref(), Some("1.00"));
 
     assert_eq!(
         query_rows(
@@ -6092,29 +6098,19 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
             "{storage:?}: CASE mixing DATE and TIMESTAMP unifies to TIMESTAMP"
         );
 
-        // 4. `unify_float_branch_exprs` must NOT silently cast unknown/string branches (`UPPER`,
-        //    scalar subqueries, `$1` params) to Float64.
-        assert_eq!(
-            query_rows(
-                &engine,
-                "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE UPPER('42') END"
-            ),
-            vec![vec![Value::text("42")]],
-            "{storage:?}: CASE with UPPER('42') branch must not coerce Text to Float64"
-        );
-        assert_eq!(
-            query_rows(&engine, "SELECT COALESCE(NULL::float8, UPPER('42'))"),
-            vec![vec![Value::text("42")]],
-            "{storage:?}: COALESCE with UPPER('42') must not coerce Text to Float64"
-        );
-        assert_eq!(
-            query_rows(
-                &engine,
-                "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE (SELECT '42') END"
-            ),
-            vec![vec![Value::text("42")]],
-            "{storage:?}: CASE with scalar subquery returning Text must not coerce to Float64"
-        );
+        // 4. Typed Float64 and Text branches (`UPPER`, a scalar subquery) have no common type:
+        //    the statement fails when bound, as in PostgreSQL, whatever branch runs.
+        for sql in [
+            "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE UPPER('42') END",
+            "SELECT COALESCE(NULL::float8, UPPER('42'))",
+            "SELECT CASE WHEN 1 = 0 THEN 1.5::float8 ELSE (SELECT '42') END",
+        ] {
+            let err = execute_sql(&engine, sql).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot be matched"),
+                "{storage:?}: {sql}: {err:?}"
+            );
+        }
         let err = execute_sql(
             &engine,
             "SELECT CASE WHEN id = 1 THEN 1.5::float8 ELSE UPPER('42') END FROM mix_num",
@@ -6817,5 +6813,88 @@ fn string_literal_branches_take_the_type_of_their_siblings() {
         "SELECT 'no_such_table'::regclass",
     ] {
         assert!(execute_sql(&engine, sql).is_err(), "{sql}");
+    }
+}
+
+/// Each value of an expression has the type its description states (ADR-0026, ADR-0062); every
+/// statement here also runs under the type and value agreement oracle.
+#[test]
+fn typed_expressions_return_values_of_their_described_type() {
+    let engine = Engine::create(Arc::new(SimVfs::new(7720)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE d (id INT PRIMARY KEY, p NUMERIC(10, 2), q NUMERIC(12, 4), t TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO d VALUES (1, 1.50, 2.2500, '1.5'), (2, 2.25, 0.1250, '2.25'), (3, NULL, 3.0000, '3')",
+    )
+    .unwrap();
+    let dec = |units: i128, scale: u8| Value::decimal(units, scale).unwrap();
+    for (sql, want) in [
+        // AVG has one scale, `max(s, 16)` within the input's integer digits.
+        (
+            "SELECT AVG(p) FROM d",
+            vec![vec![dec(18_750_000_000_000_000, 16)]],
+        ),
+        // Bare `::numeric`: text has 16 places, a decimal keeps its type, an integer scale 0.
+        (
+            "SELECT SUM(t::numeric) FROM d",
+            vec![vec![dec(67_500_000_000_000_000, 16)]],
+        ),
+        (
+            "SELECT p::numeric FROM d WHERE id = 1",
+            vec![vec![dec(150, 2)]],
+        ),
+        (
+            "SELECT id::numeric FROM d WHERE id = 3",
+            vec![vec![dec(3, 0)]],
+        ),
+        // Decimal branches of different scales carry the common scale.
+        (
+            "SELECT CASE WHEN id = 1 THEN p ELSE q END FROM d ORDER BY id",
+            vec![
+                vec![dec(15_000, 4)],
+                vec![dec(1_250, 4)],
+                vec![dec(30_000, 4)],
+            ],
+        ),
+        (
+            "SELECT SUM(COALESCE(p, q)) FROM d",
+            vec![vec![dec(67_500, 4)]],
+        ),
+        // `NULLIF` with an untyped literal compares as the typed operand.
+        (
+            "SELECT NULLIF(p, '1.50') FROM d ORDER BY id",
+            vec![vec![Value::Null], vec![dec(225, 2)], vec![Value::Null]],
+        ),
+    ] {
+        assert_eq!(query_rows(&engine, sql), want, "{sql}");
+        let prep = rizzdb_query::prepare_sql(sql).unwrap();
+        let cols = prep
+            .describe(&engine.begin_read_only())
+            .unwrap()
+            .columns
+            .unwrap();
+        for v in want.iter().flatten().filter(|v| **v != Value::Null) {
+            assert!(
+                cols[0].1.admits(v),
+                "{sql}: described {:?}, value {v:?}",
+                cols[0].1
+            );
+        }
+    }
+    // Typed branches with no common type fail when bound, as in PostgreSQL.
+    for sql in [
+        "SELECT CASE WHEN id = 1 THEN p ELSE t END FROM d",
+        "SELECT COALESCE(id, true) FROM d",
+        "SELECT GREATEST(1.5::float8, t) FROM d",
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be matched"),
+            "{sql}: {err:?}"
+        );
     }
 }

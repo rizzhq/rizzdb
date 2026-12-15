@@ -1048,10 +1048,9 @@ impl Decimal {
         )
     }
 
-    /// Exact quotient of a signed 192-bit sum (`(hi * 2^128 + lo) * 10^-scale`) divided by
-    /// `count > 0`, selecting scale via PostgreSQL's `select_div_scale` rule clamped to 38 digits
-    /// (`ADR-0026`).
-    fn div_i192_by_u64(lo: u128, hi: i64, scale: u8, count: u64) -> Result<Decimal> {
+    /// The quotient of a signed 192-bit sum (`(hi * 2^128 + lo) * 10^-scale`) divided by
+    /// `count > 0`, at `out_scale` fractional digits (half away from zero; `ADR-0026`).
+    fn div_i192_by_u64(lo: u128, hi: i64, scale: u8, count: u64, out_scale: u8) -> Result<Decimal> {
         debug_assert!(count > 0);
         let (neg, abs_hi, abs_lo) = if hi < 0 {
             let (neg_lo, borrow) = 0u128.overflowing_sub(lo);
@@ -1060,7 +1059,21 @@ impl Decimal {
         } else {
             (false, hi as u128, lo)
         };
-        div_u256_decimal(abs_hi, abs_lo, scale, u128::from(count), 0, neg, None)
+        let q = div_u256_decimal(
+            abs_hi,
+            abs_lo,
+            scale,
+            u128::from(count),
+            0,
+            neg,
+            Some(out_scale),
+        )?;
+        // The quotient keeps fewer places only when its integer digits need the room.
+        if q.scale() == out_scale {
+            Ok(q)
+        } else {
+            Err(Error::NumericOverflow)
+        }
     }
 
     /// Exact remainder of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)`.
@@ -1424,13 +1437,6 @@ impl Decimal {
         } else {
             self.round(i64::from(target_scale))
         }
-    }
-
-    /// Number of integer digits of `|self|` (`0` when `|self| < 1`).
-    fn int_digits(self) -> u8 {
-        let abs = self.units().unsigned_abs();
-        let int_part = abs / (POW10[usize::from(self.scale)] as u128);
-        count_decimal_digits(int_part)
     }
 
     /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=38`)
@@ -2072,9 +2078,9 @@ impl DataType {
 
     /// Output [`DataType`] of `self op other` (`ADR-0026`). A decimal result states the scale
     /// every value of the operation has ([`Value::eval_numeric_arith`]): the common
-    /// scale for `+ - %`, `s1 + s2` for `*` (PostgreSQL's exact product), and for `/` at least
-    /// [`MIN_DIV_SCALE`] fractional digits, fewer only where the quotient's integer digits need
-    /// the room.
+    /// scale for `+ - %`, `s1 + s2` for `*` (PostgreSQL's exact product), and `max(s1, s2,`
+    /// [`MIN_DIV_SCALE`]`)` for `/`, whatever the precisions (a quotient needing more integer
+    /// digits than remain overflows).
     pub fn arith_result(self, other: DataType, op: NumericOp) -> Option<DataType> {
         let common = self.common_type(other)?;
         let DataType::Decimal { .. } = common else {
@@ -2097,15 +2103,10 @@ impl DataType {
                     scale,
                 })
             }
+            // `max(s1, s2, 16)` places whatever the precisions: a quotient whose integer part
+            // needs more than the remaining digits overflows (ADR-0026).
             NumericOp::Div => {
-                let int_digits = p1
-                    .saturating_sub(s1)
-                    .saturating_add(s2)
-                    .min(MAX_DECIMAL_PRECISION);
-                let scale = s1
-                    .max(s2)
-                    .max(MIN_DIV_SCALE)
-                    .min(MAX_DECIMAL_PRECISION - int_digits);
+                let scale = s1.max(s2).clamp(MIN_DIV_SCALE, MAX_DECIMAL_PRECISION);
                 Some(DataType::Decimal {
                     precision: MAX_DECIMAL_PRECISION,
                     scale,
@@ -2175,14 +2176,15 @@ impl DataType {
         }
     }
 
-    /// The result type of `AVG` over the type: `Decimal(38, scale)` for `Decimal`, `Float64`
-    /// for `Int64` and `Float64`; `None` where `AVG` is rejected (`ADR-0026`).
+    /// The result type of `AVG` over the type: `Decimal(38, avg_scale(p, s))` for
+    /// `Decimal(p, s)`, `Float64` for `Int64` and `Float64`; `None` where `AVG` is rejected
+    /// (`ADR-0026`).
     pub fn avg_type(self) -> Option<DataType> {
         match self {
             DataType::Int64 | DataType::Float64 => Some(DataType::Float64),
-            DataType::Decimal { scale, .. } => Some(DataType::Decimal {
+            DataType::Decimal { precision, scale } => Some(DataType::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
-                scale,
+                scale: avg_scale(precision, scale),
             }),
             _ => None,
         }
@@ -2274,18 +2276,21 @@ impl DataType {
         items: impl IntoIterator<Item = (i128, u64)>,
     ) -> Result<crate::batch::Column> {
         match self {
-            DataType::Decimal { scale, .. } => {
-                let mut vals = Vec::new();
+            DataType::Decimal { precision, scale } => {
+                let out = avg_scale(precision, scale);
+                let mut col = crate::batch::Column::with_capacity(
+                    DataType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: out,
+                    },
+                    0,
+                );
                 for (sum, count) in items {
                     let hi = if sum < 0 { -1 } else { 0 };
-                    vals.push(Some(Decimal::div_i192_by_u64(
-                        sum.cast_unsigned(),
-                        hi,
-                        scale,
-                        count,
-                    )?));
+                    let d = Decimal::div_i192_by_u64(sum.cast_unsigned(), hi, scale, count, out)?;
+                    col.push(&Value::Decimal(d));
                 }
-                harmonize_decimal_column(&vals, scale)
+                Ok(col)
             }
             _ => {
                 let vals: Vec<F64> = items
@@ -2310,16 +2315,24 @@ impl DataType {
         items: impl IntoIterator<Item = (u128, i64, u64, bool)>,
     ) -> Result<crate::batch::Column> {
         match self {
-            DataType::Decimal { scale, .. } => {
-                let mut vals = Vec::new();
+            DataType::Decimal { precision, scale } => {
+                let out = avg_scale(precision, scale);
+                let mut col = crate::batch::Column::with_capacity(
+                    DataType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: out,
+                    },
+                    0,
+                );
                 for (lo, hi, count, valid) in items {
-                    if !valid {
-                        vals.push(None);
+                    if valid {
+                        let d = Decimal::div_i192_by_u64(lo, hi, scale, count, out)?;
+                        col.push(&Value::Decimal(d));
                     } else {
-                        vals.push(Some(Decimal::div_i192_by_u64(lo, hi, scale, count)?));
+                        col.push_null();
                     }
                 }
-                harmonize_decimal_column(&vals, scale)
+                Ok(col)
             }
             _ => {
                 let mut vals = Vec::new();
@@ -3578,6 +3591,28 @@ impl Value {
     /// for non-finite floats.
     #[allow(clippy::cast_precision_loss)]
     pub fn eval_numeric_arith(op: NumericOp, lhs: Value, rhs: Value) -> Result<Value> {
+        Self::eval_numeric_arith_to(op, lhs, rhs, None)
+    }
+
+    /// [`Self::eval_numeric_arith`] for an operation whose static type is `result`
+    /// ([`DataType::arith_result`]): a decimal value has that type's scale (a quotient is
+    /// divided to it, other results are rescaled exactly), as every value of one expression has
+    /// one scale (ADR-0026).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eval_numeric_arith`].
+    #[allow(clippy::cast_precision_loss)]
+    pub fn eval_numeric_arith_to(
+        op: NumericOp,
+        lhs: Value,
+        rhs: Value,
+        result: Option<DataType>,
+    ) -> Result<Value> {
+        let scale = match result {
+            Some(DataType::Decimal { scale, .. }) => Some(scale),
+            _ => None,
+        };
         if lhs == Value::Null || rhs == Value::Null {
             return Ok(Value::Null);
         }
@@ -3608,14 +3643,14 @@ impl Value {
                 .ok_or(Error::NumericOverflow)?;
                 Ok(Value::Int64(res))
             }
-            (Value::Decimal(a), Value::Decimal(b)) => eval_decimal_op(op, a, b),
+            (Value::Decimal(a), Value::Decimal(b)) => eval_decimal_op(op, a, b, scale),
             (Value::Decimal(a), Value::Int64(b)) => {
                 let bd = Decimal::new(i128::from(b), 0).map_err(|_| Error::NumericOverflow)?;
-                eval_decimal_op(op, a, bd)
+                eval_decimal_op(op, a, bd, scale)
             }
             (Value::Int64(a), Value::Decimal(b)) => {
                 let ad = Decimal::new(i128::from(a), 0).map_err(|_| Error::NumericOverflow)?;
-                eval_decimal_op(op, ad, b)
+                eval_decimal_op(op, ad, b, scale)
             }
             (l, r) if l.as_numeric_f64().is_some() && r.as_numeric_f64().is_some() => {
                 let a = l.as_numeric_f64().expect("numeric");
@@ -4039,56 +4074,14 @@ impl Value {
     }
 }
 
-/// Harmonizes per-row `Decimal` values (possibly with differing scales from `select_div_scale`)
-/// into a single `Decimal(38, col_scale)` [`crate::batch::Column`] without losing precision on
-/// any row (`ADR-0026`).
-fn harmonize_decimal_column(
-    values: &[Option<Decimal>],
-    fallback_scale: u8,
-) -> Result<crate::batch::Column> {
-    let mut max_scale: Option<u8> = None;
-    let mut max_int_digits: u8 = 0;
-    for d in values.iter().flatten() {
-        max_scale = Some(max_scale.map_or(d.scale(), |s| s.max(d.scale())));
-        max_int_digits = max_int_digits.max(d.int_digits());
-    }
-    let Some(mut col_scale) = max_scale else {
-        let dt = DataType::Decimal {
-            precision: MAX_DECIMAL_PRECISION,
-            scale: fallback_scale.min(MAX_DECIMAL_PRECISION),
-        };
-        let mut col = crate::batch::Column::with_capacity(dt, values.len());
-        for _ in values {
-            col.push_null();
-        }
-        return Ok(col);
-    };
-    col_scale = col_scale.min(MAX_DECIMAL_PRECISION.saturating_sub(max_int_digits));
-    loop {
-        let dt = DataType::Decimal {
-            precision: MAX_DECIMAL_PRECISION,
-            scale: col_scale,
-        };
-        let mut col = crate::batch::Column::with_capacity(dt, values.len());
-        let mut overflowed = false;
-        for opt in values {
-            match opt {
-                None => col.push_null(),
-                Some(d) => match d.round_to_scale(col_scale) {
-                    Ok(adj) => col.push(&Value::Decimal(adj)),
-                    Err(Error::NumericOverflow) if col_scale > 0 => {
-                        overflowed = true;
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                },
-            }
-        }
-        if !overflowed {
-            return Ok(col);
-        }
-        col_scale -= 1;
-    }
+/// The scale of `AVG` over `Decimal(p, s)`: `max(s, 16)` places as SQL `/` gives
+/// ([`DataType::arith_result`]), fewer when the input's integer digits (which bound the
+/// average's) need the room, so an average never overflows (`ADR-0026`).
+fn avg_scale(precision: u8, scale: u8) -> u8 {
+    let int_digits = precision.saturating_sub(scale);
+    scale
+        .max(MIN_DIV_SCALE)
+        .min(MAX_DECIMAL_PRECISION.saturating_sub(int_digits))
 }
 
 fn signed_u256_to_i192(neg: bool, mag_hi: u128, mag_lo: u128) -> Result<(u128, i64)> {
@@ -4334,9 +4327,11 @@ impl AvgAcc {
         }
     }
 
-    /// Finalizes the accumulated `AVG` into a [`Value`] (`Value::Null` if empty).
+    /// Finalizes the accumulated `AVG` into a [`Value`] (`Value::Null` if empty), a decimal
+    /// average at the scale `AVG` of `input` states ([`DataType::avg_type`]); without the input
+    /// type, as for a `Decimal(38, s)` input.
     #[allow(clippy::cast_precision_loss)]
-    pub fn finish(self) -> Result<Value> {
+    pub fn finish(self, input: Option<DataType>) -> Result<Value> {
         match self {
             Self::Empty => Ok(Value::Null),
             Self::Int { sum, count } => Ok(Value::float(sum as f64 / count as f64)),
@@ -4345,21 +4340,50 @@ impl AvgAcc {
                 hi,
                 scale,
                 count,
-            } => Decimal::div_i192_by_u64(lo, hi, scale, count).map(Value::Decimal),
+            } => {
+                let precision = match input {
+                    Some(DataType::Decimal { precision, .. }) => precision,
+                    _ => MAX_DECIMAL_PRECISION,
+                };
+                let out = avg_scale(precision, scale);
+                Decimal::div_i192_by_u64(lo, hi, scale, count, out).map(Value::Decimal)
+            }
             Self::Float { sum, count } => Ok(Value::float(sum / count as f64)),
         }
     }
 }
 
-fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal) -> Result<Value> {
-    match op {
+/// A decimal operation, at `scale` fractional digits when the operation's static type states one.
+fn eval_decimal_op(op: NumericOp, a: Decimal, b: Decimal, scale: Option<u8>) -> Result<Value> {
+    let d = match op {
         NumericOp::Add => a.checked_add_mixed(b),
         NumericOp::Sub => a.checked_sub_mixed(b),
         NumericOp::Mul => a.checked_mul_mixed(b),
-        NumericOp::Div => a.checked_div_fixed(b),
+        NumericOp::Div => match scale {
+            Some(s) => {
+                let q = div_u256_decimal(
+                    0,
+                    a.units().unsigned_abs(),
+                    a.scale,
+                    b.units().unsigned_abs(),
+                    b.scale,
+                    (a.units() < 0) ^ (b.units() < 0),
+                    Some(s),
+                )?;
+                // Fewer places only when the integer digits need more room than the type has.
+                if q.scale != s {
+                    return Err(Error::NumericOverflow);
+                }
+                Ok(q)
+            }
+            None => a.checked_div_fixed(b),
+        },
         NumericOp::Rem => a.checked_rem_mixed(b),
+    }?;
+    match scale {
+        Some(s) if d.scale != s => d.round_to_scale(s).map(Value::Decimal),
+        _ => Ok(Value::Decimal(d)),
     }
-    .map(Value::Decimal)
 }
 
 fn canonical_dec_to_f64(d: Decimal) -> f64 {
@@ -4892,8 +4916,10 @@ mod tests {
     fn aggregate_types_and_finishers() {
         assert_eq!(dec(4, 2).sum_type(), Some(dec(18, 2)));
         assert_eq!(dec(25, 5).sum_type(), Some(dec(38, 5)));
-        assert_eq!(dec(4, 2).avg_type(), Some(dec(38, 2)));
-        assert_eq!(dec(25, 5).avg_type(), Some(dec(38, 5)));
+        assert_eq!(dec(4, 2).avg_type(), Some(dec(38, 16)));
+        assert_eq!(dec(30, 2).avg_type(), Some(dec(38, 10)));
+        assert_eq!(dec(38, 20).avg_type(), Some(dec(38, 20)));
+        assert_eq!(dec(25, 5).avg_type(), Some(dec(38, 16)));
         assert_eq!(DataType::Date.sum_type(), None);
         assert_eq!(DataType::Timestamp.avg_type(), None);
         assert_eq!(DataType::Int64.sum_type(), Some(DataType::Int64));
@@ -4927,7 +4953,20 @@ mod tests {
             .unwrap();
         assert_eq!(
             avg_col.get(0).format_text().as_deref(),
-            Some("9007199254740993.0100")
+            Some("9007199254740993.01")
+        );
+        // A narrower input: `max(s, 16)` places, whatever the values.
+        let avg_col = dec(18, 2)
+            .avg_finish_column_i128([(1_000, 3), (900, 1)])
+            .unwrap();
+        assert_eq!(avg_col.data_type(), dec(38, 16));
+        assert_eq!(
+            avg_col.get(0).format_text().as_deref(),
+            Some("3.3333333333333333")
+        );
+        assert_eq!(
+            avg_col.get(1).format_text().as_deref(),
+            Some("9.0000000000000000")
         );
         let mut avg_acc = AvgAcc::default();
         avg_acc
@@ -4936,8 +4975,12 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            avg_acc.finish().unwrap().format_text().as_deref(),
-            Some("9007199254740993.0100")
+            avg_acc
+                .finish(Some(dec(18, 2)))
+                .unwrap()
+                .format_text()
+                .as_deref(),
+            Some("9007199254740993.0100000000000000")
         );
         let a = Decimal::new(5, 2).unwrap();
         assert_eq!(a.checked_add(a), Decimal::new(10, 2).ok());
