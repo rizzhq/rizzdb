@@ -780,6 +780,11 @@ def working_paths(root: Path = ROOT) -> list[str]:
     return sorted(paths)
 
 
+# ADRs whose amendments change PostgreSQL-visible semantics (types and dispatch, the dialect,
+# the binder's coercion): closing an issue linked to one reminds to update the compatibility record.
+COMPAT_ADRS = {"ADR-0026", "ADR-0058", "ADR-0062"}
+
+
 def close_reminders(record: Record, open_suggestions: int,
                     paths: list[str] | None = None,
                     records: list[Record] | None = None) -> list[str]:
@@ -799,6 +804,12 @@ def close_reminders(record: Record, open_suggestions: int,
                 f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
                 f"contract, or stack decision, add or amend an ADR"
             )
+    compat = sorted(COMPAT_ADRS & set(record.refs("adrs")))
+    if compat:
+        notes.append(
+            f"linked {', '.join(compat)} — if the issue changed PostgreSQL-visible behavior, "
+            "update docs/postgresql-compatibility.md"
+        )
     notes.append(
         f"suggestions box has {open_suggestions} open (triage at milestone close); include "
         "'Friction / suggestions:' in the close report"

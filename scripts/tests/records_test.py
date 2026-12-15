@@ -345,6 +345,11 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("5 open", notes2[0])
         self.assertIn("triage at milestone close", notes2[0])
         self.assertNotIn("triage due", notes2[0])
+        self.write(self.issues, "0003-c.md", issue(3, "done", priority="", extra="adrs: [ADR-0026]\n"))
+        rec3 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0003")
+        notes3 = records.close_reminders(rec3, 0, [])
+        self.assertEqual(len(notes3), 2)
+        self.assertIn("docs/postgresql-compatibility.md", notes3[0])
 
     def test_unpushed_commits_handles_shallow_clones(self) -> None:
         base = Path(self.tmp.name)

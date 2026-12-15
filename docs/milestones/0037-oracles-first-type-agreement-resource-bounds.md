@@ -1,8 +1,9 @@
 ---
 id: MS-0037
 title: "Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor"
-status: in-review
+status: done
 created: 2026-12-15
+closed: 2026-12-15
 ---
 
 # MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor

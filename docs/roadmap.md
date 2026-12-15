@@ -13,11 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
-  the gates that replace the audit loop: type/value agreement oracle (`ISS-jazp`),
-  resource-bound fuzzing under memory and time caps (`ISS-vtqh`), the seeded deterministic
-  executor (`ISS-z1aa`), repeatable `scripts/bench-smoke.py` (`ISS-steg`), and push-CI checks of
-  the cfg-gated builds and a pg-compat/orm-compat smoke (`ISS-wvtt`).
+No milestone is active; `MS-0038` is next and starts in a fresh session.
 
 ## Next
 
@@ -25,9 +21,11 @@ The engine is restructured towards the [target architecture](target-architecture
 (ADR-0077) before new features; the milestones below run in this order.
 
 - [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
-  final types after bind and a private AST (`ISS-zrk8`), an old-versus-new differential
-  (`ISS-0brb`), the new engine in vertical slices (`ISS-d0dh`, `ISS-kwcs`, `ISS-rsr8`,
-  `ISS-b98m`, `ISS-k3xb`), then the switch and deletion of the old routes (`ISS-zsh6`).
+  starts with a script that runs an oracle on any given commit (`ISS-6vzw`), then final types
+  after bind and a private AST (`ISS-zrk8`), an old-versus-new differential (`ISS-0brb`), the
+  new engine in vertical slices (`ISS-d0dh`, `ISS-kwcs`, `ISS-rsr8`, `ISS-b98m`, `ISS-k3xb`),
+  then the switch and deletion of the old routes (`ISS-zsh6`); its gates are the MS-0037
+  oracles and `scripts/bench-smoke.py`.
 - [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
   index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record
   transactions with spill (`ISS-d87v`), write-set bounds (`ISS-rphf`), row locks (`ISS-609p`).
@@ -230,6 +228,13 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+- [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
+  closed on 2026-12-15; all 4 criteria met (5 issues: the type and value agreement oracle
+  ADR-0084, the resource oracle under an allocator cap and a deadline ADR-0085, the seeded
+  deterministic executor, push-CI loom/shuttle checks and a PostgreSQL 19/ORM compat smoke,
+  `scripts/bench-smoke.py` with the `items` suite in `rizzdb-bench`; each oracle finds its
+  MS-0032 audit defects on their parent commits; 8 findings on the engine fixed; green
+  `nightly.yml` `49574621886`; 16 suggestions triaged).
 - [MS-0032 — Structural convergence: single binder, streaming Txn cursors, one execution pipeline, and central query limits](milestones/0032-structural-convergence-single-binder-streaming.md):
   closed on 2026-12-15; five of six criteria met (32 issues; one binder with the `ast-names`
   lint, `Txn` cursors with the `whole-read` lint, one operator pipeline, `QueryLimits`;

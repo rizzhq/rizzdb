@@ -115,6 +115,7 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 # 1. Fast iteration on a single crate while developing (clippy too: pre-push runs it)
 cargo nextest run -p rizzdb-txn --profile ci
 cargo clippy -p rizzdb-txn --all-targets
+cargo xtask check-disallowed                         # source lints (e.g. `// lock:` on raw std locks); seconds
 
 # 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64; the
 #    compat smoke skips with a message without PostgreSQL 19, psycopg/sqlalchemy/pytest or as root)
@@ -134,6 +135,9 @@ For targeted non-Rust checks:
 - Live PG / driver / ORM / fuzz suites locally: `scripts/verify-pg-compat.py`, `scripts/test-pg-drivers.py`, `scripts/verify-orm-compat.py`, `scripts/fuzz-smoke.py`, `scripts/crash-campaign.py`.
 - pgwire protocol or result-type changes: push CI runs `scripts/compat-smoke.py` (pg-regress, pgwire, SQLAlchemy, psycopg); run the full `scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server --require-all` (about a minute; needs `pip install "psycopg[binary]" sqlalchemy pytest`) and `scripts/verify-pg-compat.py` before pushing too: their other suites (TLP/4-way, isolation, SQLsmith, Drizzle, sqlx, psql) run only nightly.
 - One `pg_regress` file against a local PostgreSQL: `scripts/verify-pg-compat.py --pg-regress-file <file> --pg-bin <dir> --expect-pg-major <n>` after `pip install "psycopg[binary]"`; `initdb` refuses root, so run it as an unprivileged user (`useradd`, `su`).
+- Live PostgreSQL suites in a root shell (cloud sessions): create a throwaway user once (`useradd -m pgcheck`), install the Python clients for it, and run the script through `runuser -u pgcheck --`; give it the PostgreSQL 19 binaries (`--pg-bin /usr/lib/postgresql/19/bin`, from the PGDG apt repository). Against an older local server, `--expect-pg-major` must name it, and the version-specific `pg_regress` checks (FK `RESTRICT` SQLSTATE, `LEFT`/`RIGHT` with `INT_MIN` on 16) fail on the parent commit too: compare with the parent before reading them as regressions.
+- Column-scan, row-cursor or SQL execution changes: run `scripts/check-closeout.py --differentials` before pushing. Pre-push runs only the `ci` profile, which excludes the release `mod diff` suites that pin the column scan's slice structure and fast paths.
+- Per-statement memory measurements (the resource oracle, `rizzdb-memory`): set small block and row cache budgets and warm them first. The caches fill to their default budgets on first touch and otherwise dominate the heap a statement appears to add.
 - SQL plan text (`EXPLAIN`, `EXPLAIN ANALYZE`) is also covered by the `rizzdb` facade crate: include `-p rizzdb` in targeted runs of `rizzdb-query`/`rizzdb-sql` changes.
 
 ---

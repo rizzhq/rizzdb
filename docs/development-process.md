@@ -193,6 +193,9 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   sets. A deployment's own settings (cache size, memory budget) belong to its configuration,
   not to the engine's defaults. A target only reachable otherwise is reported as missed.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
+- **Evidence on older commits names both commits.** A finding reproduced on the commit before a
+  fix cites the parent and the fix ("on `a1b2c3d`, the parent of the fix `e4f5a6b`"), never a bare
+  hash beside an issue id, which reads as the fix.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
 - **Release A/B (`scripts/bench-smoke.py`):** a milestone or hot-path issue that sets "no
   performance regression" measures it with this script on one host: `--baseline-bin-dir B
