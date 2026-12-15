@@ -419,6 +419,15 @@ impl PointGet {
             return Ok(None);
         }
         let mut input = batch.columns;
+        if self.outputs.iter().copied().eq(0..input.len()) {
+            // Each column read, once and in order: the batch is the output.
+            return input
+                .into_iter()
+                .zip(types)
+                .map(|(c, t)| declared(c, *t))
+                .collect::<Result<_>>()
+                .map(|cols| Some(ResultBatch::new(cols)));
+        }
         let mut cols = Vec::with_capacity(self.outputs.len());
         for (i, (pos, t)) in self.outputs.iter().zip(types).enumerate() {
             // Moved out at its last use, else copied.

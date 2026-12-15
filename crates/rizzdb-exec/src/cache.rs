@@ -2,9 +2,10 @@
 //! catalog version they were planned at. A DDL commit changes the catalog version, so a plan
 //! of an older catalog is never found again; it ages out with the oldest entries.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rizzdb_core::hash::FxMap;
 use rizzdb_core::{CatalogVersion, DataType};
 
 use crate::Prepared;
@@ -31,7 +32,7 @@ pub struct PlanCache {
 
 #[derive(Default)]
 struct Inner {
-    plans: HashMap<PlanKey, Cached>,
+    plans: FxMap<PlanKey, Cached>,
     order: VecDeque<PlanKey>,
 }
 

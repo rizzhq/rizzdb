@@ -75,6 +75,8 @@ pub struct PreparedSql {
     stmt: Statement,
     param_count: usize,
     fast_path: Option<SelectFastPath>,
+    /// The new engine's plan of this statement, when routed to it.
+    routed: routed::Memo,
 }
 
 /// Parses and validates a SQL statement for repeated parameterized execution.
@@ -116,6 +118,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         stmt,
         param_count,
         fast_path,
+        routed: routed::Memo::default(),
     };
     if crate::budget::metered() {
         crate::budget::charge_checked(prepared.estimated_ast_bytes())?;
@@ -163,7 +166,8 @@ impl PreparedSql {
 
     fn query_unchecked(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;
-        if let Some(res) = routed::query(reader, &self.text, &self.stmt, params) {
+        if let Some(res) = routed::query(reader, Some(&self.routed), &self.text, &self.stmt, params)
+        {
             return res;
         }
         if let Some(fp) = &self.fast_path
@@ -572,7 +576,7 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     let declared = agreement::described(reader, &stmt, &[]);
     #[cfg(feature = "testing")]
     let shadow = engine_diff::shadow(reader, &stmt, &[]);
-    let res = match routed::query(reader, &std::sync::Arc::from(sql), &stmt, &[]) {
+    let res = match routed::query(reader, None, &std::sync::Arc::from(sql), &stmt, &[]) {
         Some(res) => res,
         None => exec_select(reader, select),
     };

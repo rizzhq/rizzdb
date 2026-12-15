@@ -6,6 +6,7 @@ pub mod batch;
 pub mod chunk;
 pub mod ctx;
 pub mod error;
+pub mod hash;
 pub mod ids;
 pub mod json;
 pub mod key;
