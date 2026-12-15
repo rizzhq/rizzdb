@@ -50,6 +50,19 @@ enum Member {
     Value(Value),
 }
 
+/// The keys of a point read that answers the whole filter: its only conjunct pins one
+/// column (`col = v`, `col IN (...)`).
+#[derive(Clone, Debug)]
+pub(crate) struct Points(Vec<Member>);
+
+impl Points {
+    /// The keys for a key column of type `dt`, sorted and distinct, `NULL`s dropped; `None`
+    /// when one is of another type (the filter decides).
+    pub(crate) fn values(&self, dt: DataType, env: &Env<'_>) -> Result<Option<Vec<Value>>> {
+        member_values(&self.0, dt, env)
+    }
+}
+
 /// `col = a OR col = b OR ...` over one column: its slot and the values.
 fn or_of_equalities(e: &TypedExpr) -> Option<(usize, Vec<Member>)> {
     let mut slot = None;
@@ -102,6 +115,24 @@ pub(crate) fn conjuncts(filter: &TypedExpr) -> Vec<&TypedExpr> {
 }
 
 impl Facts {
+    /// The points the filter pins `slot` to, when that is all it says.
+    pub(crate) fn only_points(&self, slot: usize) -> Option<Points> {
+        if self.conjuncts != 1 {
+            return None;
+        }
+        if let [(s, CmpOp::Eq, v)] = self.cmps.as_slice()
+            && *s == slot
+        {
+            return Some(Points(vec![Member::Expr(v.clone())]));
+        }
+        if let [(s, members)] = self.ins.as_slice()
+            && *s == slot
+        {
+            return Some(Points(members.clone()));
+        }
+        None
+    }
+
     /// The facts of `filter` and the sort keys (`None` when one is not a plain column).
     pub(crate) fn new(
         filter: Option<&TypedExpr>,
@@ -152,7 +183,8 @@ pub(crate) enum Read {
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
-/// conjuncts bind it: equalities on a prefix, then an `IN` set or bounds on the next column.
+/// conjuncts bind it: equalities on a prefix, then an `IN` set or bounds on the next column
+/// (after an `IN` set, bounds on the column after it).
 struct KeyUse<'f> {
     eq: Vec<&'f TypedExpr>,
     lead_in: Option<&'f [Member]>,
@@ -160,8 +192,9 @@ struct KeyUse<'f> {
     upper: Option<(&'f TypedExpr, bool)>,
     /// How many conjuncts the key answers.
     answered: usize,
-    /// Whether the read in key order gives the sort's order: `Some(reverse)`, with the number
-    /// of key columns after the equalities the sort names.
+    /// Whether the read in key order gives the order of the sort's leading keys:
+    /// `Some(reverse)`, with the number of key columns after the fixed ones (the equalities
+    /// and an `IN` set, one value per range) those keys name.
     order: Option<(bool, usize)>,
 }
 
@@ -202,12 +235,13 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
         next = Some(pos);
         break;
     }
-    if let Some(pos) = next {
-        let slot = key[pos];
-        if let Some((_, values)) = facts.ins.iter().find(|(s, _)| *s == slot) {
+    if let Some(mut pos) = next {
+        if let Some((_, values)) = facts.ins.iter().find(|(s, _)| *s == key[pos]) {
             u.lead_in = Some(values);
             u.answered += 1;
-        } else {
+            pos += 1;
+        }
+        if let Some(&slot) = key.get(pos) {
             for (s, op, v) in &facts.cmps {
                 if *s != slot {
                     continue;
@@ -226,16 +260,21 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
             }
         }
     }
-    if u.lead_in.is_none() {
-        let bounded = u.lower.is_some() || u.upper.is_some();
-        u.order = key_order(facts, key, icols, u.eq.len(), bounded);
-    }
+    let bounded = u.lower.is_some() || u.upper.is_some();
+    u.order = key_order(facts, key, icols, u.fixed(), bounded);
     u
 }
 
-/// Whether reading the key from position `m` on gives the sort's order, and in which
-/// direction; sort keys on columns the equalities pin are skipped. `bounded`: a range bounds
-/// the column at `m`.
+impl KeyUse<'_> {
+    /// The key columns each range of the read pins: the equalities, and an `IN` set's.
+    fn fixed(&self) -> usize {
+        self.eq.len() + usize::from(self.lead_in.is_some())
+    }
+}
+
+/// Whether reading the key from position `m` on gives the order of the sort's leading keys
+/// (at least one), and in which direction; sort keys on columns the equalities pin are
+/// skipped. `bounded`: a range bounds the column at `m`.
 fn key_order(
     facts: &Facts,
     key: &[usize],
@@ -251,7 +290,8 @@ fn key_order(
             continue;
         }
         if key.get(next) != Some(slot) {
-            return None;
+            // The keys after are left to the sort, which reads ties on these.
+            break;
         }
         let col = &icols[next];
         // Read forward, an ascending column gives `ASC NULLS FIRST` and a descending one
@@ -267,7 +307,7 @@ fn key_order(
         }
         next += 1;
     }
-    Some((reverse.unwrap_or(false), next - m))
+    (next > m).then(|| (reverse.unwrap_or(false), next - m))
 }
 
 /// What a key expression gives for a key column of type `dt`.
@@ -510,7 +550,8 @@ pub(crate) fn choose(
         }
         let keep_rule = match keep_rows {
             Some((n, reverse, tie)) => {
-                entries = entries.min(n as u64);
+                // Each range keeps `n`.
+                entries = entries.min((n as u64).saturating_mul(ranges.len() as u64));
                 if reverse {
                     IndexKeep::Last { n, tie }
                 } else {
@@ -633,7 +674,7 @@ fn keep_of(
     let (reverse, k) = u.order?;
     let n = keep?;
     (facts.limited && u.answered == facts.conjuncts && k > 0)
-        .then(|| (n, reverse, u.eq.len()..u.eq.len() + k))
+        .then(|| (n, reverse, u.fixed()..u.fixed() + k))
 }
 
 /// The primary-key read of `u`, `None` when the key is not usable.
@@ -675,6 +716,12 @@ fn pk_read(
         if m == 0 {
             return Ok(None);
         }
+        // The equalities' prefix; the set and what follows it are left to the filter.
+        return Ok(Some(range_read(KeyRange::from_values(
+            def,
+            Bound::Included(&eq),
+            Bound::Included(&eq),
+        )?)));
     }
     let lower = match bound_value(u.lower, dts[m], env)? {
         Ok(b) => b,
@@ -757,13 +804,45 @@ fn index_ranges(
         if values.is_empty() {
             return Ok(Some((None, None)));
         }
+        // Bounds on the column after the set's, and a cut of each range.
+        let (lower, upper) = match dts.get(m + 1) {
+            Some(dt) => {
+                let lower = match bound_value(u.lower, *dt, env)? {
+                    Ok(b) => b,
+                    Err(Some(_)) => return Ok(Some((None, None))),
+                    Err(None) => return Ok(None),
+                };
+                let upper = match bound_value(u.upper, *dt, env)? {
+                    Ok(b) => b,
+                    Err(Some(_)) => return Ok(Some((None, None))),
+                    Err(None) => return Ok(None),
+                };
+                (lower, upper)
+            }
+            None => (None, None),
+        };
         let mut ranges = Vec::with_capacity(values.len());
         for v in values {
             let mut p = eq.clone();
             p.push(v);
-            ranges.push(KeyRange::index_prefix(icols, &p)?);
+            let range = if lower.is_some() || upper.is_some() {
+                KeyRange::index(
+                    icols,
+                    &p,
+                    bound_of(lower.as_ref()),
+                    bound_of(upper.as_ref()),
+                )?
+            } else {
+                KeyRange::index_prefix(icols, &p)?
+            };
+            if !range.is_empty() {
+                ranges.push(range);
+            }
         }
-        return Ok(Some((Some(ranges), None)));
+        if ranges.is_empty() {
+            return Ok(Some((None, None)));
+        }
+        return Ok(Some((Some(ranges), keep_of(u, facts, keep))));
     }
     let keep_rule = keep_of(u, facts, keep);
     let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());

@@ -383,3 +383,83 @@ fn bitmap_conditions_intersect() {
     assert_eq!(ints(&rows).len(), 2);
     assert_ne!(reads, ["bitmap 1"]);
 }
+
+#[test]
+fn in_sets_with_a_bound_cut_each_range_at_the_limit() {
+    let e = Engine::create(
+        Arc::new(rizzdb_log::SimVfs::new(7)),
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("price")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let row = |id: i64| [id, id % 7, (id * 37) % 1000];
+    let mut txn = e.begin();
+    for id in 0..3000 {
+        txn.insert(t, Row::new(row(id).map(Value::Int64).to_vec()))
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    let cols = vec![ColumnId::new(1), ColumnId::new(2)];
+    let (i, _) = e
+        .create_ordered_index_with_desc("t_cat_price", t, cols, vec![false, false], false)
+        .unwrap();
+    e.wait_index_ready(i, std::time::Duration::from_secs(10))
+        .unwrap();
+    let mut want: Vec<[i64; 3]> = (0..3000)
+        .map(row)
+        .filter(|r| [1, 3, 5].contains(&r[1]) && r[2] < 500)
+        .collect();
+    want.sort_by_key(|r| (r[2], r[0]));
+    want.truncate(20);
+    let (rows, reads) = spy(
+        &e,
+        "SELECT id, price FROM t WHERE cat IN (1, 3, 5) AND price < 500 \
+         ORDER BY price, id LIMIT 20",
+        &[],
+    );
+    let want: Vec<Vec<Value>> = want
+        .iter()
+        .map(|r| vec![Value::Int64(r[0]), Value::Int64(r[2])])
+        .collect();
+    assert_eq!(rows, want);
+    // Three ranges, one per member, each cut at the limit with its ties on `price`.
+    assert_eq!(reads, ["index 3 First { n: 20, tie: 1..2 }"]);
+}
+
+#[test]
+fn point_gets_answer_a_filter_that_only_pins_the_key() {
+    let e = engine();
+    let (rows, reads) = spy(&e, "SELECT v, k, v FROM t WHERE k = $1", &[Value::Int64(4)]);
+    assert_eq!(
+        rows,
+        [vec![Value::text("v1"), Value::Int64(4), Value::text("v1")]]
+    );
+    assert_eq!(reads, ["points 1"]);
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k IN (7, 2, 7, NULL, 40)", &[]);
+    assert_eq!(ints(&rows), [2, 7]);
+    // Distinct, without NULL; an absent key reads nothing.
+    assert_eq!(reads, ["points 3"]);
+    // No key equals NULL; a value of another type is left to the filter.
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k = $1", &[Value::Null]);
+    assert!(rows.is_empty() && reads.is_empty());
+    assert_eq!(
+        ints(&run(&e, "SELECT k FROM t WHERE k = 3.0", &[]).unwrap()),
+        [3]
+    );
+    // Another conjunct, an expression or a limit take the general plan.
+    let (rows, _) = spy(&e, "SELECT k + 1 FROM t WHERE k = 4 AND v = 'v1'", &[]);
+    assert_eq!(ints(&rows), [5]);
+    let (rows, _) = spy(&e, "SELECT k FROM t WHERE k = 4 LIMIT 0", &[]);
+    assert!(rows.is_empty());
+}
