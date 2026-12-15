@@ -15,6 +15,7 @@ pub mod funcs;
 mod regex;
 mod select;
 pub mod storage;
+pub mod vector;
 
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::semantics::CastRegistry;

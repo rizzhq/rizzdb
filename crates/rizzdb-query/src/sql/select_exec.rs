@@ -136,67 +136,7 @@ pub(crate) fn cmp_order_val(a: &Value, b: &Value, order: Order) -> Ordering {
     }
 }
 
-/// Reconciles per-column value types across all output rows (`ADR-0026`):
-/// - Mixed-scale `Decimal` values in the same column are losslessly widened via
-///   [`DataType::common_type`] + [`Value::coerce_to_type`] (or rejected if rescaling overflows 18
-///   digits).
-/// - Incompatible types in the same column return `InvalidQuery` instead of panicking or silently
-///   reinterpreting physical storage in `Column::push`.
-pub(crate) fn reconcile_result_columns(
-    meta: &mut [(String, DataType)],
-    rows: &mut [Vec<Value>],
-) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    for (ci, (col_name, col_dt)) in meta.iter_mut().enumerate() {
-        let mut common: Option<DataType> = None;
-        for row in rows.iter() {
-            if let Some(dt) = value_data_type(&row[ci]) {
-                common = Some(match common {
-                    None => dt,
-                    Some(prev) => prev.common_type(dt).ok_or_else(|| {
-                        invalid(format!(
-                            "incompatible types {prev:?} and {dt:?} in column {col_name:?}"
-                        ))
-                    })?,
-                });
-            }
-        }
-        let Some(target) = common else {
-            continue;
-        };
-        // Preserve a table column's exact declared `DataType` (e.g. `Decimal(10, 2)`) when it
-        // already admits every non-NULL value in the column; otherwise adopt the reconciled type.
-        let keep_declared = rows
-            .iter()
-            .all(|r| r[ci] == Value::Null || col_dt.admits(&r[ci]));
-        if !keep_declared {
-            let can_coerce_to_declared = col_dt.decimal_scale_ge(target)
-                && rows
-                    .iter()
-                    .all(|r| r[ci] == Value::Null || r[ci].clone().coerce_to_type(*col_dt).is_ok());
-            if can_coerce_to_declared {
-                for row in rows.iter_mut() {
-                    if row[ci] != Value::Null && !col_dt.admits(&row[ci]) {
-                        let val = std::mem::replace(&mut row[ci], Value::Null);
-                        row[ci] = val.coerce_to_type(*col_dt)?;
-                    }
-                }
-            } else {
-                let target = col_dt.common_type(target).unwrap_or(target);
-                *col_dt = target;
-                for row in rows.iter_mut() {
-                    if row[ci] != Value::Null && !target.admits(&row[ci]) {
-                        let val = std::mem::replace(&mut row[ci], Value::Null);
-                        row[ci] = val.coerce_to_type(target)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
+pub(crate) use rizzdb_exec::vector::reconcile_result_columns;
 
 /// Reconciles pre-evaluated `ORDER BY` sort keys so mixed-scale `Decimal`s compare at a common
 /// scale and incompatible types fail with `InvalidQuery` instead of panicking in `sql_cmp`.
