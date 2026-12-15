@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0023, ADR-0025, ADR-0029, ADR-0037]
 note: "(table part, Phase 8; horizons and pin policy, Phase 10)"
-issues: [ISS-0051, ISS-7yc5]
+issues: [ISS-0051, ISS-7yc5, ISS-trs0]
 ---
 
 # ADR-0017 — Recent-change table for conflicts, and two horizons
@@ -137,3 +137,14 @@ Extends `ConflictTable` with symmetric cross-table key-existence conflict spaces
 - **`KeySpace` additions:** `PrimaryFreed` (recorded for `WriteOp::Delete` primary keys), `PrimaryRef` (recorded for `Txn::assert_pk_exists` dependencies), `IndexFreed(IndexId)` (recorded for `WriteIndexes::freed` unique-index tuples), and `IndexRef(IndexId)` (recorded for `Txn::assert_unique_index_exists` dependencies). All share the existing `keys` map, `by_ts` pruning queue, `2 × recorded` prune budget, and `O(1)` `heap_bytes()` accounting.
 - **Validation symmetry:** At commit (`validate_and_assign`), a transaction holding a key reference aborts with `WriteConflict` if the referenced key space was freed (or table bulk-loaded) after `read_ts` (and checks parent table/index liveness if `catalog_version` advanced); symmetrically, a transaction deleting a primary key or freeing a unique-index tuple aborts with `WriteConflict` if the corresponding `PrimaryRef` or `IndexRef` was recorded after `read_ts`. Non-key parent updates and writes on disjoint keys remain concurrent.
 - **Savepoint & abort hygiene:** `Txn::key_refs` is captured and restored by `TxnSavepoint::savepoint` / `rollback_to`, and aborted transactions never write to `ConflictTable`.
+
+### 2026-12-15, ISS-trs0
+
+A transaction whose staged catalog change drops a table that existed at its snapshot (`DROP
+TABLE`, or the old table a `TRUNCATE` replaces) fails with `WriteConflict` (SQLSTATE 40001) when
+that table's last mutation or direct-run bulk load is after the transaction's `read_ts`. The
+check runs in the commit section next to the `CREATE UNIQUE INDEX` rule and uses the same
+per-table `last_mutation`. Before it, the drop discarded rows another session had committed (and
+been acknowledged for) after the snapshot; PostgreSQL blocks such a writer on the table lock, and
+first-committer-wins aborts the later committer instead.
+

@@ -4777,3 +4777,55 @@ fn untyped_parameters_are_described_as_they_run() {
         assert_eq!(got, cols, "{sql}");
     }
 }
+
+/// A transaction that drops a table (`TRUNCATE` replaces it, `DROP TABLE` removes it) fails to
+/// commit when another transaction committed rows to that table after its snapshot, instead of
+/// discarding them (first committer wins); with no such commit it succeeds.
+#[test]
+fn dropping_a_table_written_after_the_snapshot_conflicts() {
+    for (storage, ddl) in [
+        ("", "TRUNCATE tl"),
+        (" WITH (storage = column)", "TRUNCATE tl"),
+        ("", "DROP TABLE tl"),
+    ] {
+        let engine =
+            Engine::create(Arc::new(SimVfs::new(9301)), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE tl (id INT PRIMARY KEY, v TEXT){storage}"),
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE TABLE tl_archive (id INT PRIMARY KEY, v TEXT)").unwrap();
+        execute_sql(&engine, "INSERT INTO tl VALUES (1, 'old')").unwrap();
+
+        let mut t = engine.begin();
+        execute_sql_in_txn(&mut t, "INSERT INTO tl_archive SELECT * FROM tl").unwrap();
+        execute_sql_in_txn(&mut t, ddl).unwrap();
+        // Committed and acknowledged after `t`'s snapshot.
+        execute_sql(&engine, "INSERT INTO tl VALUES (2, 'new')").unwrap();
+        let err = t.commit().unwrap_err();
+        assert!(
+            matches!(err, Error::WriteConflict { .. }),
+            "{ddl}{storage}: {err}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM tl ORDER BY id"),
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+            "{ddl}{storage}"
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT count(*) FROM tl_archive"),
+            vec![vec![Value::Int64(0)]]
+        );
+
+        // Without a concurrent commit the same transaction commits.
+        let mut t = engine.begin();
+        execute_sql_in_txn(&mut t, "INSERT INTO tl_archive SELECT * FROM tl").unwrap();
+        execute_sql_in_txn(&mut t, ddl).unwrap();
+        t.commit().unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT count(*) FROM tl_archive"),
+            vec![vec![Value::Int64(2)]]
+        );
+    }
+}
