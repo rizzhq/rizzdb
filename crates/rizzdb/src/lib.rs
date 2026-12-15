@@ -1112,28 +1112,28 @@ impl Connection {
             || first_word.eq_ignore_ascii_case("SAVEPOINT")
             || first_word.eq_ignore_ascii_case("RELEASE")
         {
-            match rizzdb_query::parse_sql(sql)? {
-                rizzdb_query::sql::Statement::Begin => {
+            match rizzdb_query::parse(sql)?.kind() {
+                rizzdb_query::StatementKind::Begin => {
                     self.begin()?;
                     return Ok(SqlResult::Ddl);
                 }
-                rizzdb_query::sql::Statement::Commit => {
+                rizzdb_query::StatementKind::Commit => {
                     self.commit()?;
                     return Ok(SqlResult::Ddl);
                 }
-                rizzdb_query::sql::Statement::Rollback => {
+                rizzdb_query::StatementKind::Rollback => {
                     self.rollback()?;
                     return Ok(SqlResult::Ddl);
                 }
-                rizzdb_query::sql::Statement::Savepoint { name } => {
+                rizzdb_query::StatementKind::Savepoint(name) => {
                     self.savepoint(&name)?;
                     return Ok(SqlResult::Ddl);
                 }
-                rizzdb_query::sql::Statement::ReleaseSavepoint { name } => {
+                rizzdb_query::StatementKind::ReleaseSavepoint(name) => {
                     self.release_savepoint(&name)?;
                     return Ok(SqlResult::Ddl);
                 }
-                rizzdb_query::sql::Statement::RollbackToSavepoint { name } => {
+                rizzdb_query::StatementKind::RollbackToSavepoint(name) => {
                     self.rollback_to_savepoint(&name)?;
                     return Ok(SqlResult::Ddl);
                 }

@@ -329,8 +329,8 @@ pub(super) fn eval_typed_expr(
 mod typed_ir_tests {
     use super::*;
     use rizzdb_sql::{
-        BindMode, ColumnBinding, ExprType, ScopeId, SlotId, Statement, TypedExpr,
-        bind_and_coerce_select, describe_stmt, parse_sql,
+        BindMode, ColumnBinding, ExprType, ScopeId, SlotId, TypedExpr, ast::Statement,
+        ast::parse_sql, bind_and_coerce_select, describe_stmt,
     };
     use std::sync::Arc;
 

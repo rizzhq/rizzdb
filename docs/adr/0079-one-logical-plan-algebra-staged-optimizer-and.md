@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe]
+issues: [ISS-7zqe, ISS-zrk8]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -89,3 +89,25 @@ tables implement the scan part. It replaces `Reader`.
   deleted at the switch.
 - The explicit query context every stage and operator takes is ADR-0080's subject.
 - To revisit: distinct-value statistics for stage 4, and whether stage 4 needs a search.
+
+## Amendments
+
+### 2026-12-15, ISS-zrk8
+
+The input contract is in place in `rizzdb-sql` (`bound.rs`):
+
+- `parse(sql) -> Parsed` is opaque (`param_count`, `returns_rows`, `kind() -> StatementKind`);
+  `bind(&Parsed, catalog, param_hints) -> BoundStatement`. A `SELECT` binds to
+  `BoundStatement::Query(BoundQuery { select, params, columns })`; other statements bind to
+  `Other(kind)` until their slices give them a bound form.
+- Parameters stay `Param` nodes. A parameter that neither a hint nor its context types is
+  `Text`, an untyped `NULL` takes its context's type (`Text` where there is none), as
+  PostgreSQL resolves `unknown`. `bind` binds twice when there are parameters, so a parameter
+  typed by a later occurrence is typed at every occurrence and in the nodes above it.
+- `check_final_types` rejects a node without a concrete type, and an output column whose
+  expression's type differs from the column's. A `UNION` arm's same-scale decimal of lower
+  precision gets an explicit cast to the column's type.
+- The parser's types are reachable only as `rizzdb_sql::ast` (hidden). `cargo xtask
+  check-disallowed` (`ast-module`) rejects that path outside `rizzdb-sql` and `rizzdb-query`,
+  test code included. The old engine leaves the allowlist when it is deleted. The facade
+  recognizes transaction control by `StatementKind`.

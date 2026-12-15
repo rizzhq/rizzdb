@@ -34,7 +34,7 @@ use rizzdb_core::{
     CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Key, KeyRange,
     Result, Row, TableConstraints, TableDef, TableDefInput, Value,
 };
-pub(crate) use rizzdb_sql::{describe, parser};
+pub(crate) use rizzdb_sql::{ast as parser, describe};
 use rizzdb_txn::{Engine, Txn};
 
 use crate::ResultSet;
@@ -45,12 +45,12 @@ use crate::reader::{Reader, ReaderCatalog};
 use crate::rewrite::optimize;
 
 pub use fk::check_row_foreign_keys;
-pub use rizzdb_sql::{
+pub(crate) use rizzdb_sql::ast::{
     AlterTableOp, ColRef, ConflictAction, CteDef, InsertSource, InsertValue, JoinClause,
-    OnConflictClause, OrderItem, OrderTarget, ParsedForeignKey, PreparedDescription, SelectItem,
-    SelectStmt, SqlArg, SqlArithOp, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
-    parse_sql_expr,
+    OnConflictClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlExpr,
+    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
 };
+pub use rizzdb_sql::{Parsed, PreparedDescription, StatementKind, parse};
 
 /// Runs `f` with a consistent statement-scoped UTC timestamp for SQL `CURRENT_TIMESTAMP` /
 /// `NOW()` / `CURRENT_DATE` evaluation.
@@ -80,7 +80,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         (rem / 64).clamp(1_024, rizzdb_sql::Limit::Tokens.max())
     });
     let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::Limit::Tokens.max());
-    let stmt = match rizzdb_sql::parse_sql_with_token_limit(sql, max_tokens) {
+    let stmt = match rizzdb_sql::ast::parse_sql_with_token_limit(sql, max_tokens) {
         Ok(s) => s,
         Err(Error::InvalidQuery { ref message })
             if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::Limit::Tokens.max())
@@ -1185,7 +1185,7 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     let mut b = std::mem::size_of::<SelectStmt>();
     for cte in &select.ctes {
         b = b
-            .saturating_add(std::mem::size_of::<rizzdb_sql::CteDef>())
+            .saturating_add(std::mem::size_of::<rizzdb_sql::ast::CteDef>())
             .saturating_add(estimate_str_bytes(&cte.name))
             .saturating_add(estimate_select_bytes(&cte.query));
         if let Some(cols) = &cte.columns {
@@ -1204,7 +1204,7 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     }
     for jc in &select.joins {
         b = b
-            .saturating_add(std::mem::size_of::<rizzdb_sql::JoinClause>())
+            .saturating_add(std::mem::size_of::<rizzdb_sql::ast::JoinClause>())
             .saturating_add(estimate_table_ref_bytes(&jc.table))
             .saturating_add(jc.on.as_ref().map_or(0, estimate_expr_bytes));
     }
@@ -1283,30 +1283,33 @@ fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                 }
             }
             match source {
-                rizzdb_sql::InsertSource::Values(rows) => {
+                rizzdb_sql::ast::InsertSource::Values(rows) => {
                     bytes = bytes.saturating_add(
-                        rows.len()
-                            .saturating_mul(std::mem::size_of::<Vec<rizzdb_sql::InsertValue>>()),
+                        rows.len().saturating_mul(std::mem::size_of::<
+                            Vec<rizzdb_sql::ast::InsertValue>,
+                        >()),
                     );
                     for row in rows {
-                        bytes = bytes.saturating_add(
-                            row.len()
-                                .saturating_mul(std::mem::size_of::<rizzdb_sql::InsertValue>()),
-                        );
+                        bytes =
+                            bytes.saturating_add(
+                                row.len().saturating_mul(std::mem::size_of::<
+                                    rizzdb_sql::ast::InsertValue,
+                                >()),
+                            );
                         for v in row {
                             match v {
-                                rizzdb_sql::InsertValue::DecimalText(s) => {
+                                rizzdb_sql::ast::InsertValue::DecimalText(s) => {
                                     bytes = bytes.saturating_add(estimate_str_bytes(s));
                                 }
-                                rizzdb_sql::InsertValue::Expr(e) => {
+                                rizzdb_sql::ast::InsertValue::Expr(e) => {
                                     bytes = bytes.saturating_add(estimate_expr_bytes(e));
                                 }
-                                rizzdb_sql::InsertValue::Default => {}
+                                rizzdb_sql::ast::InsertValue::Default => {}
                             }
                         }
                     }
                 }
-                rizzdb_sql::InsertSource::Select(s) => {
+                rizzdb_sql::ast::InsertSource::Select(s) => {
                     bytes = bytes.saturating_add(estimate_select_bytes(s));
                 }
             }
@@ -1321,7 +1324,7 @@ fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                             .fold(0usize, usize::saturating_add),
                     );
                 }
-                if let rizzdb_sql::ConflictAction::DoUpdate {
+                if let rizzdb_sql::ast::ConflictAction::DoUpdate {
                     assignments,
                     filter,
                 } = &oc.action

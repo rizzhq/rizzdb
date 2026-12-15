@@ -219,7 +219,7 @@ mod tests {
     use super::*;
     use crate::sql::{SqlResult, execute_sql, prepare_sql};
     use rizzdb_core::Error;
-    use rizzdb_sql::{Statement, parse_sql};
+    use rizzdb_sql::{ast::Statement, ast::parse_sql};
     use rizzdb_txn::{Engine, EngineConfig};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

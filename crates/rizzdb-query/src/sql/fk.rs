@@ -5,7 +5,7 @@ use rizzdb_core::{
     ColumnDef, ColumnId, Error, ForeignKeyAction, ForeignKeyConstraint, IndexId, Result, Row,
     RowId, TableDef, TableId, Value,
 };
-use rizzdb_sql::ParsedForeignKey;
+use rizzdb_sql::ast::ParsedForeignKey;
 use rizzdb_txn::Txn;
 
 use super::{CompiledTableConstraints, live_col_ci};

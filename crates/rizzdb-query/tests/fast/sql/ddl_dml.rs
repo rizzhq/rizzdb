@@ -4,7 +4,7 @@ use rizzdb_core::{Error, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
     Order, Query, SqlResult, col, count_star, execute_sql, execute_sql_in_txn, execute_sql_query,
-    lit, parse_sql, prepare_sql, sum,
+    lit, parse, prepare_sql, sum,
 };
 use rizzdb_txn::{Engine, EngineConfig};
 
@@ -196,7 +196,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
         "(".repeat(80),
         ")".repeat(80)
     );
-    let err = parse_sql(&deep).unwrap_err();
+    let err = parse(&deep).unwrap_err();
     assert!(
         matches!(err, Error::InvalidQuery { ref message } if message.contains("maximum depth")),
         "unexpected error: {err:?}"

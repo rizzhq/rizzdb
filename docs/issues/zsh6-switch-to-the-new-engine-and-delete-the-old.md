@@ -13,3 +13,5 @@ created: 2026-12-15
 ## Goal
 
 Make the new engine the only one: delete the old execution routes, the thread-local budget and cancel plumbing, and the marker lints that module visibility replaced. Gate: all PostgreSQL, driver and ORM suites green, the four benchmark suites within 10%, and less production code in the SQL and execution crates than before the milestone.
+
+Also deleted with the old routes: `reconcile_result_columns` and `reconcile_sort_keys` (types are final after bind, ADR-0079), and `rizzdb-query`'s place on the `ast-module` lint's allowlist. After that, `rizzdb_sql::ast` stops being `pub`.

@@ -4,7 +4,7 @@
 
 use rizzdb_core::{Error, Result, Value};
 
-use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, InValueSet, TypedExpr};
+use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, TypedExpr, ast::InValueSet};
 
 use crate::ResultSet;
 use crate::reader::Reader;
