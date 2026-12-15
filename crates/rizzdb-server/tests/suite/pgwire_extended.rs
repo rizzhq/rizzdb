@@ -2574,6 +2574,26 @@ fn a_described_portal_fails_when_ddl_changed_its_shape() {
         );
         c.simple_query("ROLLBACK");
     }
+    // A numeric's precision and scale travel with its values: a described portal whose rows
+    // carry another numeric typmod than the description still runs.
+    c.send_parse("n", "SELECT $1::numeric", &[1700]);
+    c.send_bind("np", "n", &[0], &[Some(b"15.7563".as_slice())], &[1]);
+    c.send_describe(b'P', "np");
+    c.send_execute("np", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert!(
+        !msgs.iter().any(|m| m.tag == b'E'),
+        "numeric portal: {:?}",
+        msgs.iter()
+            .filter(|m| m.tag == b'E')
+            .map(|m| String::from_utf8_lossy(&m.body).into_owned())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        msgs.iter().any(|m| m.tag == b'D'),
+        "numeric portal: DataRow"
+    );
     // Without a Describe the client takes no shape from the portal, so it runs.
     c.simple_query("BEGIN");
     c.send_parse("s2", "SELECT * FROM sc4", &[]);
