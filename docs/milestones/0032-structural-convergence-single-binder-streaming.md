@@ -152,11 +152,11 @@ Closing commit: `c810dc97` (code); measured against the activation baseline `046
    4a +2.3%, `sql_pk_in_50` +1.6%). The `rizzdb-sqlbench` suite (50k `items` with FTS, JSON
    bitmap and `(cat, price)` indexes) was recreated by hand: the MS-0029 schema and plan are not
    in the repository.
-6. **Zero-P0 blind 4-domain audit — MET by the protocol (audit, then fix every P0 before
-   sign-off).** The first closeout audit (`ISS-062p`, 2026-12-14) found 8 P0s and the
-   second (`docs/reviews/2026-12-15-claude.md`, on `cd689c32`) 12 P0s in 7 root causes; all are
-   fixed, each with a regression test that fails without its fix. The fixed commit has not been
-   re-audited.
+6. **Zero-P0 blind 4-domain audit on the closing commit — NOT MET.** Both closeout audits
+   found P0s: the first (`ISS-062p`, 2026-12-14) 8, the second
+   (`docs/reviews/2026-12-15-claude.md`, on `cd689c32`) 12 in 7 root causes. All are fixed, each
+   with a regression test that fails without its fix, but no audit has run on the fixed closing
+   commit, so no audit has shown zero P0s.
 
 ## Retrospective
 
