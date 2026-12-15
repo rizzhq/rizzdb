@@ -1719,6 +1719,27 @@ impl<'e> Txn<'e> {
             }
         }
 
+        // FCW 2b: a dropped table — `DROP TABLE`, or the old table of a `TRUNCATE` — must have
+        // had no commit after `read_ts`: dropping it would discard rows another transaction
+        // committed after this snapshot (first committer wins, ADR-0017).
+        for op in &staged.ops {
+            if let CatalogChange::DropTable { table: t } = op
+                && t.get() < staged.base_table_count
+                && (section.catalog.last_mutation(*t) > self.snapshot.read_ts
+                    || section
+                        .conflicts
+                        .table_bulk_loaded_after(*t, self.snapshot.read_ts))
+            {
+                return (
+                    Err(Error::WriteConflict {
+                        table: *t,
+                        target: ConflictTarget::Row(RowId::new(0)),
+                    }),
+                    Some(trace),
+                );
+            }
+        }
+
         // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
         // (ADR-0030 decision 4), and `key_refs` against `section.conflicts`.
         if !section.staged_unique_building.is_empty() {

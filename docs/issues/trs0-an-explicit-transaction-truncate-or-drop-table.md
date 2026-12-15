@@ -1,11 +1,12 @@
 ---
 id: ISS-trs0
 title: "An explicit-transaction TRUNCATE or DROP TABLE fails when the table got commits after its snapshot"
-status: planned
+status: in-progress
 priority: P0
 milestone: MS-0032
 depends: []
 created: 2026-12-15
+adrs: [ADR-0017]
 ---
 
 # ISS-trs0 — An explicit-transaction TRUNCATE or DROP TABLE fails when the table got commits after its snapshot
