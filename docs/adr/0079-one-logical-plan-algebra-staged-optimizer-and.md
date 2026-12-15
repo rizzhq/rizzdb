@@ -87,5 +87,5 @@ tables implement the scan part. It replaces `Reader`.
 - MS-0038's slices add nodes and operators to one tree; no slice adds a route.
 - `LogicalPlan`, `Plan`, `BoundExpr`, the name-matched function dispatch and `Reader` are
   deleted at the switch.
-- The explicit query context every stage and operator takes is ADR-0081's subject.
+- The explicit query context every stage and operator takes is decided with ISS-cm08.
 - To revisit: distinct-value statistics for stage 4, and whether stage 4 needs a search.
