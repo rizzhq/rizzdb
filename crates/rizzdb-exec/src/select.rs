@@ -14,7 +14,7 @@ use rizzdb_core::{
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
-use crate::access::{Facts, PkKey, Read, Target, choose};
+use crate::access::{Facts, PkKey, Points, Read, Target, choose};
 use crate::expr::{Env, eval_row};
 use crate::storage::{Batches, Storage};
 use crate::vector::{CompiledExpr, compile_typed_expr, eval_column, filter_batch};
@@ -41,6 +41,8 @@ pub(crate) struct SelectPlan {
     /// Whether a parameter is in the filter, then in each output: those are compiled again
     /// with the values at each run.
     with_params: Vec<bool>,
+    /// The point read that answers the whole statement, when it has that shape.
+    point: Option<PointGet>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +143,12 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         (Some(n), None) => Some(Count::Const(n)),
         (None, None) => None,
     };
+    let point = match &source {
+        Source::Table(t) => PointGet::of(t, &outputs, s.distinct || !sort.is_empty()),
+        Source::OneRow => None,
+    }
+    .filter(|_| matches!(s.offset, None | Some(0)) && s.offset_expr.is_none())
+    .filter(|_| s.limit.is_none() && s.limit_expr.is_none());
     // A failed compile refuses the plan.
     let compiled = Compiled::new(filter.as_ref(), &outputs).ok()??;
     let mut with_params = vec![filter.as_ref().is_some_and(has_params)];
@@ -149,6 +157,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         source,
         compiled: Arc::new(compiled),
         with_params,
+        point,
         filter,
         outputs,
         types,
@@ -238,6 +247,18 @@ impl SelectPlan {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        if let (Some(p), Source::Table(t)) = (&self.point, &self.source)
+            && let Some(keys) = p.points.values(p.dt, &env)?
+        {
+            env.rc.check_cancel()?;
+            let out = if keys.is_empty() {
+                None
+            } else {
+                let batch = storage.pk_points(t.table, &keys, &t.columns)?;
+                p.emit(batch, &self.types[..self.visible])?
+            };
+            return Ok(Box::new(out.map(Ok).into_iter()));
+        }
         let offset = self.count(&self.offset, &env, "OFFSET")?.unwrap_or(0);
         let limit = match &self.limit {
             Some(c) => self.count(c, &env, "LIMIT")?,
@@ -354,6 +375,61 @@ impl SelectPlan {
             },
         };
         Ok((Input::Table(batches), exact))
+    }
+}
+
+/// A read of primary-key points that is the whole statement: the filter only pins the
+/// single-column key, and the outputs are read columns.
+#[derive(Clone, Debug)]
+struct PointGet {
+    points: Points,
+    /// The key's type.
+    dt: DataType,
+    /// The position among the read columns of each output.
+    outputs: Vec<usize>,
+}
+
+impl PointGet {
+    /// The point read of `t` for `outputs` (columns remapped to read positions), unless a
+    /// sort or `DISTINCT` (`ordered`) applies.
+    fn of(t: &TableSource, outputs: &[TypedExpr], ordered: bool) -> Option<Self> {
+        let def = &t.def;
+        if ordered || t.pk.is_none() || def.primary_key.len() != 1 {
+            return None;
+        }
+        let slot = t.slots.iter().position(|c| *c == def.primary_key[0])?;
+        let points = t.facts.only_points(slot)?;
+        let outputs = outputs
+            .iter()
+            .map(|e| match e {
+                TypedExpr::Column(b) if b.depth == 0 => Some(b.slot.0),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            points,
+            dt: def.columns[def.primary_key[0].index()].data_type,
+            outputs,
+        })
+    }
+
+    /// The output batch of the rows read, `None` when there is none.
+    fn emit(&self, batch: Batch, types: &[DataType]) -> Result<Option<ResultBatch>> {
+        if batch.row_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut input = batch.columns;
+        let mut cols = Vec::with_capacity(self.outputs.len());
+        for (i, (pos, t)) in self.outputs.iter().zip(types).enumerate() {
+            // Moved out at its last use, else copied.
+            let c = if self.outputs[i + 1..].contains(pos) {
+                input[*pos].clone()
+            } else {
+                std::mem::replace(&mut input[*pos], Column::empty(DataType::Bool))
+            };
+            cols.push(declared(c, *t)?);
+        }
+        Ok(Some(ResultBatch::new(cols)))
     }
 }
 
