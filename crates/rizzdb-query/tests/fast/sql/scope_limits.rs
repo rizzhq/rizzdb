@@ -1,6 +1,7 @@
 //! Statement limits and scoping rules shared by execution and statement description: the
 //! per-`SELECT` join count, `RETURNING` wildcard width, `NATURAL JOIN` right-hand column
-//! visibility, and the static type of a scalar subquery that yields no row or NULL.
+//! visibility, the static type of a scalar subquery that yields no row or NULL, and long
+//! conjunctions, which every pass keeps balanced.
 
 use std::sync::Arc;
 
@@ -185,4 +186,31 @@ fn an_empty_or_null_scalar_subquery_keeps_its_static_type() {
         .describe(&ro)
         .expect("ok");
     assert_eq!(d.columns.expect("ok")[0].1, DataType::Float64);
+}
+
+/// A `WHERE` of thousands of conjuncts runs on every path that splits and recombines them
+/// (table scan, key lookup, join, aggregate) without a tree as deep as the list is long.
+#[test]
+fn long_conjunctions_stay_balanced_on_every_path() {
+    let e = engine();
+    execute_sql(&e, "CREATE TABLE t (id INT PRIMARY KEY, a INT)").expect("ok");
+    execute_sql(&e, "CREATE TABLE u (id INT PRIMARY KEY)").expect("ok");
+    execute_sql(&e, "INSERT INTO t VALUES (1, 1), (2, 2)").expect("ok");
+    execute_sql(&e, "INSERT INTO u VALUES (1), (2)").expect("ok");
+    let chain = |col: &str| {
+        (10..6010)
+            .map(|i| format!("{col} <> {i}"))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    for sql in [
+        format!("SELECT 1 FROM t WHERE {}", chain("id")),
+        format!("SELECT id FROM t WHERE {}", chain("a")),
+        format!("SELECT id FROM t WHERE id = 1 AND {}", chain("a")),
+        format!("SELECT count(*), sum(a) FROM t WHERE {}", chain("a")),
+        format!("SELECT t.id FROM t JOIN u ON u.id = t.id WHERE {}", chain("t.a")),
+        format!("SELECT id FROM (SELECT id, a FROM t) d WHERE {}", chain("a")),
+    ] {
+        assert!(!query_rows(&e, &sql).is_empty(), "{}", &sql[..60]);
+    }
 }

@@ -631,9 +631,7 @@ pub(crate) fn try_plan_json_subcol_scan(
             }
         }
     }
-    let post_filter = leftover
-        .into_iter()
-        .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)));
+    let post_filter = rizzdb_sql::combine_typed_conjuncts(leftover.into_iter().collect());
 
     let mut needed_cols: Vec<ColumnId> = Vec::new();
     let mut json_projs: Vec<JsonPathProj> = Vec::new();

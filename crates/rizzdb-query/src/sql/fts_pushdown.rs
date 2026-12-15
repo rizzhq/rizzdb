@@ -542,9 +542,7 @@ pub(crate) fn plan_fts_select(
             }
         }
     }
-    let post_filter = rest_conjuncts
-        .into_iter()
-        .reduce(|a, c| TypedExpr::And(Box::new(a), Box::new(c)));
+    let post_filter = rizzdb_sql::combine_typed_conjuncts(rest_conjuncts.into_iter().collect());
     let default_spec = if where_fts.len() == 1 && !null_where_fts {
         Some(where_fts[0].clone())
     } else {

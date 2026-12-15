@@ -71,6 +71,23 @@ pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
     }
 }
 
+/// [`combine_conjuncts`] for bound expressions: a balanced `AND` of `exprs`, so a long list
+/// of conjuncts stays within [`Limit::TreeDepth`] for every recursive walk (ADR-0066).
+pub fn combine_typed_conjuncts(mut exprs: Vec<TypedExpr>) -> Option<TypedExpr> {
+    match exprs.len() {
+        0 => None,
+        1 => exprs.pop(),
+        n => {
+            let right = exprs.split_off(n.div_ceil(2));
+            let (left, right) = (
+                combine_typed_conjuncts(exprs)?,
+                combine_typed_conjuncts(right)?,
+            );
+            Some(TypedExpr::And(Box::new(left), Box::new(right)))
+        }
+    }
+}
+
 /// Formats a literal [`Value`] for `EXPLAIN` output.
 pub fn literal_text(v: &Value) -> String {
     v.literal_text()

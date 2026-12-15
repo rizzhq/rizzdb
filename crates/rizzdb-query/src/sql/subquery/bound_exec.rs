@@ -843,10 +843,7 @@ impl<S: Relations> BoundExec<'_, S> {
                 filters: Vec::new(),
                 force: None,
             };
-            if let Some(predicate) = pushed
-                .into_iter()
-                .reduce(|a, c| BoundExpr::And(Box::new(a), Box::new(c)))
-            {
+            if let Some(predicate) = rizzdb_sql::combine_conjuncts(pushed.into_iter().collect()) {
                 logical = rizzdb_sql::LogicalPlan::Filter {
                     predicate,
                     input: Box::new(logical),

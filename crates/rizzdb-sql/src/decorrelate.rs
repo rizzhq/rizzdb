@@ -336,18 +336,6 @@ fn split_typed_and<'a>(expr: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
     }
 }
 
-fn combine_typed_and(mut exprs: Vec<TypedExpr>) -> Option<TypedExpr> {
-    if exprs.is_empty() {
-        return None;
-    }
-    let first = exprs.remove(0);
-    Some(
-        exprs
-            .into_iter()
-            .fold(first, |acc, e| TypedExpr::And(Box::new(acc), Box::new(e))),
-    )
-}
-
 fn from_has_outer_refs(from: &BoundFrom) -> bool {
     match from {
         BoundFrom::Subquery { query, .. } => !query.outer_refs.is_empty(),
@@ -480,7 +468,7 @@ fn extract_decorrelatable_filter(
     if keys.is_empty() {
         return None;
     }
-    Some((keys, combine_typed_and(residuals)))
+    Some((keys, crate::combine_typed_conjuncts(residuals)))
 }
 
 /// Attempts to algebraically decorrelate one correlated `WHERE` conjunct (`EXISTS`, `NOT EXISTS`,
