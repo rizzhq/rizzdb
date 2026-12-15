@@ -3,18 +3,18 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::ops::Bound;
 use std::sync::Arc;
 
-use rizzdb_core::ast::{CmpOp, Order};
+use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{
-    Batch, Column, ColumnId, DataType, Error, KeyRange, Result, ResultBatch, SqlSetKey, TableDef,
-    TableId, Value,
+    Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, SqlSetKey, TableDef, TableId,
+    Value,
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, TypedExpr};
 
+use crate::access::{Facts, Read, Target, choose};
 use crate::expr::{Env, eval_row, expect_bool_condition};
 use crate::storage::{Batches, Storage};
 
@@ -60,21 +60,7 @@ struct TableSource {
     read: Vec<usize>,
     /// Their columns.
     columns: Vec<ColumnId>,
-    path: Path,
-}
-
-/// How the scan reaches its rows; the filter is applied to every row it hands out.
-#[derive(Clone, Debug)]
-enum Path {
-    Full,
-    /// Primary-key points: the single key column equals each expression.
-    PkPoints(Vec<TypedExpr>),
-    /// A primary-key range on a key prefix of equalities and one bounded column after it.
-    PkRange {
-        eq: Vec<TypedExpr>,
-        lower: Option<(TypedExpr, bool)>,
-        upper: Option<(TypedExpr, bool)>,
-    },
+    facts: Facts,
 }
 
 /// Plans `s`, or `None` when its shape is outside this slice.
@@ -117,7 +103,15 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
             }
             read.sort_unstable();
             read.dedup();
-            let path = choose_path(def, &slots, s.filter.as_ref());
+            let order = sort
+                .iter()
+                .map(|(pos, o)| match &outputs[*pos] {
+                    TypedExpr::Column(b) if b.depth == 0 => Some((b.slot.0, *o)),
+                    _ => None,
+                })
+                .collect();
+            let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
+            let facts = Facts::new(s.filter.as_ref(), order, limited);
             let columns = read.iter().map(|s| slots[*s]).collect();
             Source::Table(Box::new(TableSource {
                 table: *table_id,
@@ -125,7 +119,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
                 slots,
                 read,
                 columns,
-                path,
+                facts,
             }))
         }
         Some(_) => return None,
@@ -195,95 +189,6 @@ fn collect_slots(e: &TypedExpr, out: &mut Vec<usize>) {
     });
 }
 
-/// The conjuncts of `filter`.
-fn conjuncts(filter: &TypedExpr) -> Vec<&TypedExpr> {
-    let mut out = Vec::new();
-    let mut stack = vec![filter];
-    while let Some(e) = stack.pop() {
-        match e {
-            TypedExpr::And(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// A comparison of a table column with a constant or parameter: `(slot, op, value)`, with
-/// the operator as seen from the column.
-fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
-    let TypedExpr::Cmp { op, lhs, rhs } = e else {
-        return None;
-    };
-    let is_value = |e: &TypedExpr| matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. });
-    match (&**lhs, &**rhs) {
-        (TypedExpr::Column(b), v) if b.depth == 0 && is_value(v) => Some((b.slot.0, *op, v)),
-        (v, TypedExpr::Column(b)) if b.depth == 0 && is_value(v) => {
-            Some((b.slot.0, op.flipped(), v))
-        }
-        _ => None,
-    }
-}
-
-/// The access path for `filter` over the table: primary-key points or a key range where
-/// the conjuncts bound the key, else a full scan.
-fn choose_path(def: &TableDef, slots: &[ColumnId], filter: Option<&TypedExpr>) -> Path {
-    let Some(filter) = filter else {
-        return Path::Full;
-    };
-    if def.primary_key.is_empty() {
-        return Path::Full;
-    }
-    let cmps: Vec<(usize, CmpOp, &TypedExpr)> = conjuncts(filter)
-        .into_iter()
-        .filter_map(column_cmp)
-        .collect();
-    let slot_of = |c: ColumnId| slots.iter().position(|s| *s == c);
-    let mut eq = Vec::new();
-    let mut bound_col = None;
-    for key_col in &def.primary_key {
-        let Some(slot) = slot_of(*key_col) else {
-            return Path::Full;
-        };
-        match cmps
-            .iter()
-            .find(|(s, op, _)| *s == slot && *op == CmpOp::Eq)
-        {
-            Some((_, _, v)) => eq.push((*v).clone()),
-            None => {
-                bound_col = Some(slot);
-                break;
-            }
-        }
-    }
-    if eq.len() == def.primary_key.len() && eq.len() == 1 {
-        return Path::PkPoints(eq);
-    }
-    let mut lower = None;
-    let mut upper = None;
-    if let Some(slot) = bound_col {
-        for (s, op, v) in &cmps {
-            if *s != slot {
-                continue;
-            }
-            let v = (*v).clone();
-            match op {
-                CmpOp::Gt => lower = Some((v, false)),
-                CmpOp::Ge => lower = Some((v, true)),
-                CmpOp::Lt => upper = Some((v, false)),
-                CmpOp::Le => upper = Some((v, true)),
-                _ => {}
-            }
-        }
-    }
-    if eq.is_empty() && lower.is_none() && upper.is_none() {
-        return Path::Full;
-    }
-    Path::PkRange { eq, lower, upper }
-}
-
 impl SelectPlan {
     pub(crate) fn reads_clock(&self) -> bool {
         let mut clock = false;
@@ -322,7 +227,8 @@ impl SelectPlan {
             Some(c) => self.count(c, &env, "LIMIT")?,
             None => None,
         };
-        let input = self.open(&env, storage)?;
+        let keep = limit.map(|n| n.saturating_add(offset));
+        let input = self.open(&env, storage, keep)?;
         let rows = Rows {
             plan: self,
             env,
@@ -365,115 +271,36 @@ impl SelectPlan {
         }
     }
 
-    /// The source's batches of input rows.
-    fn open<'a>(&'a self, env: &Env<'a>, storage: &'a dyn Storage) -> Result<Input<'a>> {
+    /// The source's batches of input rows; `keep` is how many rows the limit and offset take.
+    fn open<'a>(
+        &'a self,
+        env: &Env<'a>,
+        storage: &'a dyn Storage,
+        keep: Option<usize>,
+    ) -> Result<Input<'a>> {
         let Source::Table(t) = &self.source else {
             return Ok(Input::OneRow(true));
         };
         let columns: &'a [ColumnId] = &t.columns;
-        let batches: Batches<'a> = match key_read(t, env)? {
-            None => storage.scan(t.table, columns, &[])?,
-            Some(KeyRead::Nothing) => Box::new(std::iter::empty()),
-            Some(KeyRead::Points(keys)) => {
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: columns.len(),
+        };
+        let batches: Batches<'a> = match choose(&t.facts, &target, keep, env, storage)? {
+            Read::Full => storage.scan(t.table, columns, &[])?,
+            Read::Nothing => Box::new(std::iter::empty()),
+            Read::Points(keys) => {
                 Box::new(std::iter::once(storage.pk_points(t.table, &keys, columns)))
             }
-            Some(KeyRead::Range(range)) => storage.pk_range(t.table, &range, columns)?,
+            Read::Pk(range, keep) => storage.pk_range(t.table, &range, &keep, columns)?,
+            Read::Index(i, ranges, keep) => storage.index_ranges(i, &ranges, &keep, columns)?,
         };
         Ok(Input::Table {
             batches,
             width: t.slots.len(),
             read: &t.read,
         })
-    }
-}
-
-/// What a key expression gives for key column `pos` of `def`.
-enum KeyValue {
-    Value(Value),
-    /// `NULL`: no key equals it.
-    Null,
-    /// A value the column's type does not hold: the comparison decides, so the path falls
-    /// back to a full scan.
-    Foreign,
-}
-
-fn key_value(e: &TypedExpr, def: &TableDef, pos: usize, env: &Env<'_>) -> Result<KeyValue> {
-    let col = &def.columns[def.primary_key[pos].index()];
-    let v = eval_row(e, &[], &[], env)?;
-    if v == Value::Null {
-        return Ok(KeyValue::Null);
-    }
-    if col.data_type.admits(&v) {
-        return Ok(KeyValue::Value(v));
-    }
-    Ok(KeyValue::Foreign)
-}
-
-/// The rows a key path reads, `None` for a full scan.
-enum KeyRead {
-    Points(Vec<Value>),
-    Range(KeyRange),
-    Nothing,
-}
-
-fn key_read(t: &TableSource, env: &Env<'_>) -> Result<Option<KeyRead>> {
-    let (eq, lower, upper) = match &t.path {
-        Path::Full => return Ok(None),
-        Path::PkPoints(keys) => {
-            let mut out = Vec::with_capacity(keys.len());
-            for k in keys {
-                match key_value(k, &t.def, 0, env)? {
-                    KeyValue::Value(v) => out.push(v),
-                    KeyValue::Null => {}
-                    KeyValue::Foreign => return Ok(None),
-                }
-            }
-            return Ok(Some(KeyRead::Points(out)));
-        }
-        Path::PkRange { eq, lower, upper } => (eq, lower, upper),
-    };
-    let mut prefix = Vec::with_capacity(eq.len() + 1);
-    for (pos, e) in eq.iter().enumerate() {
-        match key_value(e, &t.def, pos, env)? {
-            KeyValue::Value(v) => prefix.push(v),
-            KeyValue::Null => return Ok(Some(KeyRead::Nothing)),
-            KeyValue::Foreign => return Ok(None),
-        }
-    }
-    let mut bounds = [Bound::Unbounded, Bound::Unbounded];
-    for (i, b) in [lower, upper].into_iter().enumerate() {
-        let Some((e, incl)) = b else {
-            if !prefix.is_empty() {
-                bounds[i] = Bound::Included(prefix.clone());
-            }
-            continue;
-        };
-        let v = match key_value(e, &t.def, eq.len(), env)? {
-            KeyValue::Value(v) => v,
-            KeyValue::Null => return Ok(Some(KeyRead::Nothing)),
-            KeyValue::Foreign => return Ok(None),
-        };
-        let mut p = prefix.clone();
-        p.push(v);
-        bounds[i] = if *incl {
-            Bound::Included(p)
-        } else {
-            Bound::Excluded(p)
-        };
-    }
-    let range = KeyRange::from_values(&t.def, as_slices(&bounds[0]), as_slices(&bounds[1]))?;
-    Ok(Some(if range.is_empty() {
-        KeyRead::Nothing
-    } else {
-        KeyRead::Range(range)
-    }))
-}
-
-fn as_slices(b: &Bound<Vec<Value>>) -> Bound<&[Value]> {
-    match b {
-        Bound::Included(v) => Bound::Included(v.as_slice()),
-        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
     }
 }
 

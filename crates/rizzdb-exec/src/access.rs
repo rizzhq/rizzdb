@@ -1,0 +1,653 @@
+//! The access paths of one table scan (ADR-0079): primary-key points and ranges, ordered-index
+//! ranges and `IN` sets, and index extremes for `ORDER BY key LIMIT n`. The plan keeps what the
+//! filter says about each column; the paths and their prices are resolved at execution, from
+//! the parameter values, the snapshot's indexes and its estimates, so a cached plan follows
+//! both. A path only narrows the rows read: the filter still runs on every row it hands out.
+
+use std::ops::{Bound, Range};
+
+use rizzdb_core::ast::{CmpOp, Order};
+use rizzdb_core::{
+    ColumnId, DataType, IndexColumn, IndexId, IndexKind, KeyRange, Result, TableDef, Value,
+};
+use rizzdb_sql::TypedExpr;
+use rizzdb_txn::IndexKeep;
+
+use crate::cost::{OrderedCostInput, estimate_ordered_vs_scan};
+use crate::expr::{Env, eval_row};
+use crate::storage::Storage;
+
+/// The rows a table without an estimate is assumed to hold.
+const ASSUMED_ROWS: u64 = 1 << 20;
+
+/// The fewest entries an ordered-range estimate must count to be told from a small range.
+const RANGE_ESTIMATE_MIN_ENTRIES: u64 = 4096;
+
+/// What the filter and the sort say about the table's columns.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Facts {
+    /// Conjuncts comparing a column with a constant or parameter: `(slot, op, value)`, the
+    /// operator as seen from the column.
+    cmps: Vec<(usize, CmpOp, TypedExpr)>,
+    /// Conjuncts `column IN (...)`, or an `OR` of equalities of one column: `(slot, members)`.
+    ins: Vec<(usize, Vec<Member>)>,
+    /// How many conjuncts the filter has.
+    conjuncts: usize,
+    /// The sort keys as table slots, when every key is a plain column.
+    order: Option<Vec<(usize, Order)>>,
+    /// Whether a limit may stop the read at the first rows of a matching order (no
+    /// `DISTINCT`, and the plan has a limit).
+    limited: bool,
+}
+
+/// A member of an `IN` set: a constant or parameter of the query, or a value of a set.
+#[derive(Clone, Debug)]
+enum Member {
+    Expr(TypedExpr),
+    Value(Value),
+}
+
+/// `col = a OR col = b OR ...` over one column: its slot and the values.
+fn or_of_equalities(e: &TypedExpr) -> Option<(usize, Vec<Member>)> {
+    let mut slot = None;
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(n) = stack.pop() {
+        if let TypedExpr::Or(a, b) = n {
+            stack.push(b);
+            stack.push(a);
+            continue;
+        }
+        let (s, op, v) = column_cmp(n)?;
+        if op != CmpOp::Eq || *slot.get_or_insert(s) != s {
+            return None;
+        }
+        out.push(Member::Expr(v.clone()));
+    }
+    Some((slot?, out))
+}
+
+/// A comparison of a table column with a constant or parameter.
+fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
+    let TypedExpr::Cmp { op, lhs, rhs } = e else {
+        return None;
+    };
+    let is_value = |e: &TypedExpr| matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. });
+    match (&**lhs, &**rhs) {
+        (TypedExpr::Column(b), v) if b.depth == 0 && is_value(v) => Some((b.slot.0, *op, v)),
+        (v, TypedExpr::Column(b)) if b.depth == 0 && is_value(v) => {
+            Some((b.slot.0, op.flipped(), v))
+        }
+        _ => None,
+    }
+}
+
+/// The conjuncts of `filter`.
+pub(crate) fn conjuncts(filter: &TypedExpr) -> Vec<&TypedExpr> {
+    let mut out = Vec::new();
+    let mut stack = vec![filter];
+    while let Some(e) = stack.pop() {
+        match e {
+            TypedExpr::And(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+impl Facts {
+    /// The facts of `filter` and the sort keys (`None` when one is not a plain column).
+    pub(crate) fn new(
+        filter: Option<&TypedExpr>,
+        order: Option<Vec<(usize, Order)>>,
+        limited: bool,
+    ) -> Self {
+        let mut facts = Self {
+            order,
+            limited,
+            ..Self::default()
+        };
+        let Some(filter) = filter else {
+            return facts;
+        };
+        for c in conjuncts(filter) {
+            facts.conjuncts += 1;
+            if let Some((slot, op, v)) = column_cmp(c) {
+                facts.cmps.push((slot, op, v.clone()));
+            } else if let TypedExpr::InSet {
+                expr,
+                values,
+                negated: false,
+            } = c
+                && let TypedExpr::Column(b) = &**expr
+                && b.depth == 0
+                && !values.is_empty()
+            {
+                let members = values.values().iter().cloned().map(Member::Value);
+                facts.ins.push((b.slot.0, members.collect()));
+            } else if let TypedExpr::Or(..) = c
+                && let Some(set) = or_of_equalities(c)
+            {
+                facts.ins.push(set);
+            }
+        }
+        facts
+    }
+}
+
+/// The read a path resolved to.
+pub(crate) enum Read {
+    Full,
+    Nothing,
+    Points(Vec<Value>),
+    Pk(KeyRange, IndexKeep),
+    Index(IndexId, Vec<KeyRange>, IndexKeep),
+}
+
+/// One key over index columns `cols` (the primary key's or an ordered index's), as the
+/// conjuncts bind it: equalities on a prefix, then an `IN` set or bounds on the next column.
+struct KeyUse<'f> {
+    eq: Vec<&'f TypedExpr>,
+    lead_in: Option<&'f [Member]>,
+    lower: Option<(&'f TypedExpr, bool)>,
+    upper: Option<(&'f TypedExpr, bool)>,
+    /// How many conjuncts the key answers.
+    answered: usize,
+    /// Whether the read in key order gives the sort's order: `Some(reverse)`, with the number
+    /// of key columns after the equalities the sort names.
+    order: Option<(bool, usize)>,
+}
+
+/// The slots of key columns `cols`, or `None` when one is not a live column or the key holds
+/// a column whose order or equality the key's encoding does not follow (`Float64`).
+fn key_slots(def: &TableDef, slots: &[ColumnId], cols: &[ColumnId]) -> Option<Vec<usize>> {
+    cols.iter()
+        .map(|c| {
+            let dt = def.columns.get(c.index())?.data_type;
+            if dt == DataType::Float64 {
+                return None;
+            }
+            slots.iter().position(|s| s == c)
+        })
+        .collect()
+}
+
+fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse<'f> {
+    let mut u = KeyUse {
+        eq: Vec::new(),
+        lead_in: None,
+        lower: None,
+        upper: None,
+        answered: 0,
+        order: None,
+    };
+    let mut next = None;
+    for (pos, slot) in key.iter().enumerate() {
+        if let Some((_, _, v)) = facts
+            .cmps
+            .iter()
+            .find(|(s, op, _)| s == slot && *op == CmpOp::Eq)
+        {
+            u.eq.push(v);
+            u.answered += 1;
+            continue;
+        }
+        next = Some(pos);
+        break;
+    }
+    if let Some(pos) = next {
+        let slot = key[pos];
+        if let Some((_, values)) = facts.ins.iter().find(|(s, _)| *s == slot) {
+            u.lead_in = Some(values);
+            u.answered += 1;
+        } else {
+            for (s, op, v) in &facts.cmps {
+                if *s != slot {
+                    continue;
+                }
+                let (side, incl) = match op {
+                    CmpOp::Gt => (&mut u.lower, false),
+                    CmpOp::Ge => (&mut u.lower, true),
+                    CmpOp::Lt => (&mut u.upper, false),
+                    CmpOp::Le => (&mut u.upper, true),
+                    _ => continue,
+                };
+                if side.is_none() {
+                    *side = Some((v, incl));
+                    u.answered += 1;
+                }
+            }
+        }
+    }
+    if u.lead_in.is_none() {
+        let bounded = u.lower.is_some() || u.upper.is_some();
+        u.order = key_order(facts, key, icols, u.eq.len(), bounded);
+    }
+    u
+}
+
+/// Whether reading the key from position `m` on gives the sort's order, and in which
+/// direction; sort keys on columns the equalities pin are skipped. `bounded`: a range bounds
+/// the column at `m`.
+fn key_order(
+    facts: &Facts,
+    key: &[usize],
+    icols: &[IndexColumn],
+    m: usize,
+    bounded: bool,
+) -> Option<(bool, usize)> {
+    let order = facts.order.as_ref()?;
+    let mut next = m;
+    let mut reverse = None;
+    for (slot, o) in order {
+        if key[..m].contains(slot) {
+            continue;
+        }
+        if key.get(next) != Some(slot) {
+            return None;
+        }
+        let col = &icols[next];
+        // Read forward, an ascending column gives `ASC NULLS FIRST` and a descending one
+        // `DESC NULLS LAST`; read backward, the reverse of each.
+        // A bound on the column leaves its NULLs out, wherever the sort places them.
+        let exact = matches!(o, Order::Asc | Order::Desc) || (bounded && next == m);
+        if !exact && col.nullable {
+            return None;
+        }
+        let r = o.is_desc() != col.desc;
+        if *reverse.get_or_insert(r) != r {
+            return None;
+        }
+        next += 1;
+    }
+    Some((reverse.unwrap_or(false), next - m))
+}
+
+/// What a key expression gives for a key column of type `dt`.
+enum KeyValue {
+    Value(Value),
+    /// `NULL`: no key equals it.
+    Null,
+    /// A value the column's type does not hold: the comparison decides, so the path is not
+    /// taken.
+    Foreign,
+}
+
+fn key_value(e: &TypedExpr, dt: DataType, env: &Env<'_>) -> Result<KeyValue> {
+    let v = eval_row(e, &[], &[], env)?;
+    Ok(if v == Value::Null {
+        KeyValue::Null
+    } else if dt.admits(&v) {
+        KeyValue::Value(v)
+    } else {
+        KeyValue::Foreign
+    })
+}
+
+/// A resolved key part, or `Err(read)`: `Some(Nothing)` when no row matches, `None` when the
+/// path is not taken.
+type Resolved<T> = std::result::Result<T, Option<Read>>;
+
+/// The values of `exprs` for columns of types `dts`; `Err(read)` when the path reads nothing
+/// or is not taken.
+fn key_values(
+    exprs: &[&TypedExpr],
+    dts: impl Iterator<Item = DataType>,
+    env: &Env<'_>,
+) -> Result<Resolved<Vec<Value>>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for (e, dt) in exprs.iter().zip(dts) {
+        match key_value(e, dt, env)? {
+            KeyValue::Value(v) => out.push(v),
+            KeyValue::Null => return Ok(Err(Some(Read::Nothing))),
+            KeyValue::Foreign => return Ok(Err(None)),
+        }
+    }
+    Ok(Ok(out))
+}
+
+/// A bound of the key's next column: `Ok(None)` unbounded, `Err(..)` as [`key_values`].
+fn bound_value(
+    b: Option<(&TypedExpr, bool)>,
+    dt: DataType,
+    env: &Env<'_>,
+) -> Result<Resolved<Option<(Value, bool)>>> {
+    let Some((e, incl)) = b else {
+        return Ok(Ok(None));
+    };
+    Ok(match key_value(e, dt, env)? {
+        KeyValue::Value(v) => Ok(Some((v, incl))),
+        KeyValue::Null => Err(Some(Read::Nothing)),
+        KeyValue::Foreign => Err(None),
+    })
+}
+
+/// The values of an `IN` set for a key column of type `dt`, sorted and distinct, `NULL`s
+/// dropped; `None` when one is of another type (the filter decides).
+fn member_values(members: &[Member], dt: DataType, env: &Env<'_>) -> Result<Option<Vec<Value>>> {
+    let mut out = Vec::with_capacity(members.len());
+    for m in members {
+        let v = match m {
+            Member::Expr(e) => eval_row(e, &[], &[], env)?,
+            Member::Value(v) => v.clone(),
+        };
+        if v == Value::Null {
+            continue;
+        }
+        if !dt.admits(&v) {
+            return Ok(None);
+        }
+        out.push(v);
+    }
+    out.sort();
+    out.dedup();
+    Ok(Some(out))
+}
+
+fn bound_of(b: Option<&(Value, bool)>) -> Bound<&Value> {
+    match b {
+        None => Bound::Unbounded,
+        Some((v, true)) => Bound::Included(v),
+        Some((v, false)) => Bound::Excluded(v),
+    }
+}
+
+/// The table the scan reads, as the path chooser sees it.
+pub(crate) struct Target<'a> {
+    pub def: &'a TableDef,
+    pub slots: &'a [ColumnId],
+    /// Columns the scan reads.
+    pub read_cols: usize,
+}
+
+/// The cheapest read of the table for `facts`, at the snapshot of `storage` and the
+/// parameter values of `env`. `keep` is the number of rows the limit and offset take, when
+/// known.
+pub(crate) fn choose(
+    facts: &Facts,
+    t: &Target<'_>,
+    keep: Option<usize>,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Read> {
+    let def = t.def;
+    // Without an estimate, a table is assumed large enough that a key read pays.
+    let rows = storage.table_rows_estimate(def.id).unwrap_or(ASSUMED_ROWS);
+    let price = |entries: u64, answered: usize| {
+        let c = estimate_ordered_vs_scan(OrderedCostInput {
+            storage: def.storage,
+            rows,
+            candidates: entries.min(rows),
+            scan_cols: t.read_cols,
+            fetch_cols: t.read_cols,
+            filter_conjuncts: facts.conjuncts,
+            residual_conjuncts: facts.conjuncts - answered,
+            count_only: false,
+        });
+        (c.bitmap, c.scan)
+    };
+    let (_, full) = price(0, 0);
+    let mut best = (full, Read::Full);
+
+    // Primary key.
+    if !def.primary_key.is_empty()
+        && let Some(key) = key_slots(def, t.slots, &def.primary_key)
+    {
+        let icols: Vec<IndexColumn> = def
+            .primary_key
+            .iter()
+            .map(|c| IndexColumn::of(def, *c))
+            .collect();
+        let dts: Vec<DataType> = icols.iter().map(|c| c.data_type).collect();
+        let u = key_use(facts, &key, &icols);
+        if let Some(read) = pk_read(def, &u, &dts, facts, keep, env)? {
+            let entries = match &read {
+                Read::Nothing => 0,
+                Read::Points(p) => p.len() as u64,
+                Read::Pk(_, IndexKeep::First { n, .. } | IndexKeep::Last { n, .. }) => *n as u64,
+                // No estimate of a key range: a share of the table by how much of the key
+                // the conjuncts bind.
+                Read::Pk(..) if u.eq.len() == dts.len() => 1,
+                Read::Pk(..) => {
+                    let all = rows;
+                    let bounds = usize::from(u.lower.is_some()) + usize::from(u.upper.is_some());
+                    if u.eq.is_empty() {
+                        all / (2 * bounds as u64).max(1)
+                    } else {
+                        all / 100
+                    }
+                }
+                Read::Full | Read::Index(..) => unreachable!("a key read"),
+            };
+            // A key read walks the table in key order: a share of the scan's cost.
+            #[allow(clippy::cast_precision_loss)]
+            let cost = full * (entries as f64 / rows.max(1) as f64);
+            if cost <= best.0 {
+                best = (cost, read);
+            }
+        }
+    }
+
+    // Ordered indexes.
+    for idx in storage.indexes_of(def.id) {
+        let IndexKind::Ordered { columns, .. } = &idx.kind else {
+            continue;
+        };
+        if !storage.index_readable(idx.id) {
+            continue;
+        }
+        let Some(key) = key_slots(def, t.slots, columns) else {
+            continue;
+        };
+        let icols = idx.ordered_index_columns(def);
+        let u = key_use(facts, &key, &icols);
+        let Some((ranges, keep_rows)) = index_ranges(&icols, &u, facts, keep, env)? else {
+            continue;
+        };
+        let Some(ranges) = ranges else {
+            return Ok(Read::Nothing);
+        };
+        let mut entries = 0u64;
+        for r in &ranges {
+            // The estimate counts whole blocks of entries: below `RANGE_ESTIMATE_MIN_ENTRIES`
+            // it says nothing, and a range without one is taken as one entry.
+            let e = storage
+                .index_range_estimate(idx.id, r)
+                .filter(|e| *e >= RANGE_ESTIMATE_MIN_ENTRIES)
+                .unwrap_or(1);
+            entries = entries.saturating_add(e);
+        }
+        let keep_rule = match keep_rows {
+            Some((n, reverse, tie)) => {
+                entries = entries.min(n as u64);
+                if reverse {
+                    IndexKeep::Last { n, tie }
+                } else {
+                    IndexKeep::First { n, tie }
+                }
+            }
+            None => IndexKeep::All,
+        };
+        let (cost, _) = price(entries, u.answered);
+        if cost < best.0 {
+            best = (cost, Read::Index(idx.id, ranges, keep_rule));
+        }
+    }
+    Ok(best.1)
+}
+
+/// The keep rule of an ordered read: `(n, reverse, tie columns)` when the read's order is
+/// the sort's, every conjunct is answered and a limit is known.
+fn keep_of(
+    u: &KeyUse<'_>,
+    facts: &Facts,
+    keep: Option<usize>,
+) -> Option<(usize, bool, Range<usize>)> {
+    let (reverse, k) = u.order?;
+    let n = keep?;
+    (facts.limited && u.answered == facts.conjuncts && k > 0)
+        .then(|| (n, reverse, u.eq.len()..u.eq.len() + k))
+}
+
+/// The primary-key read of `u`, `None` when the key is not usable.
+fn pk_read(
+    def: &TableDef,
+    u: &KeyUse<'_>,
+    dts: &[DataType],
+    facts: &Facts,
+    keep: Option<usize>,
+    env: &Env<'_>,
+) -> Result<Option<Read>> {
+    let m = u.eq.len();
+    let eq = match key_values(&u.eq, dts.iter().copied(), env)? {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
+    if m == dts.len() {
+        return Ok(Some(if m == 1 {
+            Read::Points(eq)
+        } else {
+            range_read(KeyRange::from_values(
+                def,
+                Bound::Included(&eq),
+                Bound::Included(&eq),
+            )?)
+        }));
+    }
+    if let Some(members) = u.lead_in {
+        if m == 0 && dts.len() == 1 {
+            let Some(points) = member_values(members, dts[0], env)? else {
+                return Ok(None);
+            };
+            return Ok(Some(if points.is_empty() {
+                Read::Nothing
+            } else {
+                Read::Points(points)
+            }));
+        }
+        if m == 0 {
+            return Ok(None);
+        }
+    }
+    let lower = match bound_value(u.lower, dts[m], env)? {
+        Ok(b) => b,
+        Err(r) => return Ok(r),
+    };
+    let upper = match bound_value(u.upper, dts[m], env)? {
+        Ok(b) => b,
+        Err(r) => return Ok(r),
+    };
+    let keep_rule = keep_of(u, facts, keep);
+    if m == 0 && lower.is_none() && upper.is_none() && keep_rule.is_none() {
+        return Ok(None);
+    }
+    let with = |b: Option<(Value, bool)>| -> Bound<Vec<Value>> {
+        let mut p = eq.clone();
+        match b {
+            None if eq.is_empty() => Bound::Unbounded,
+            None => Bound::Included(p),
+            Some((v, incl)) => {
+                p.push(v);
+                if incl {
+                    Bound::Included(p)
+                } else {
+                    Bound::Excluded(p)
+                }
+            }
+        }
+    };
+    let (lo, hi) = (with(lower), with(upper));
+    let range = KeyRange::from_values(def, as_slices(&lo), as_slices(&hi))?;
+    if range.is_empty() {
+        return Ok(Some(Read::Nothing));
+    }
+    let keep_rule = match keep_rule {
+        Some((n, true, tie)) => IndexKeep::Last { n, tie },
+        Some((n, false, tie)) => IndexKeep::First { n, tie },
+        None => IndexKeep::All,
+    };
+    Ok(Some(Read::Pk(range, keep_rule)))
+}
+
+fn range_read(range: KeyRange) -> Read {
+    if range.is_empty() {
+        Read::Nothing
+    } else {
+        Read::Pk(range, IndexKeep::All)
+    }
+}
+
+fn as_slices(b: &Bound<Vec<Value>>) -> Bound<&[Value]> {
+    match b {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+type IndexRead = (Option<Vec<KeyRange>>, Option<(usize, bool, Range<usize>)>);
+
+/// The ranges of ordered index `idx` for `u` (`Some(None)`: nothing matches) and its keep
+/// rule; `None` when the index is not usable.
+fn index_ranges(
+    icols: &[IndexColumn],
+    u: &KeyUse<'_>,
+    facts: &Facts,
+    keep: Option<usize>,
+    env: &Env<'_>,
+) -> Result<Option<IndexRead>> {
+    let dts: Vec<DataType> = icols.iter().map(|c| c.data_type).collect();
+    let m = u.eq.len();
+    let eq = match key_values(&u.eq, dts.iter().copied(), env)? {
+        Ok(v) => v,
+        Err(Some(_)) => return Ok(Some((None, None))),
+        Err(None) => return Ok(None),
+    };
+    if let Some(members) = u.lead_in {
+        let Some(values) = member_values(members, dts[m], env)? else {
+            return Ok(None);
+        };
+        if values.is_empty() {
+            return Ok(Some((None, None)));
+        }
+        let mut ranges = Vec::with_capacity(values.len());
+        for v in values {
+            let mut p = eq.clone();
+            p.push(v);
+            ranges.push(KeyRange::index_prefix(icols, &p)?);
+        }
+        return Ok(Some((Some(ranges), None)));
+    }
+    let keep_rule = keep_of(u, facts, keep);
+    let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());
+    if m == 0 && !bounded && keep_rule.is_none() {
+        return Ok(None);
+    }
+    let range = if bounded {
+        let lower = match bound_value(u.lower, dts[m], env)? {
+            Ok(b) => b,
+            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(None) => return Ok(None),
+        };
+        let upper = match bound_value(u.upper, dts[m], env)? {
+            Ok(b) => b,
+            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(None) => return Ok(None),
+        };
+        KeyRange::index(
+            icols,
+            &eq,
+            bound_of(lower.as_ref()),
+            bound_of(upper.as_ref()),
+        )?
+    } else {
+        KeyRange::index_prefix(icols, &eq)?
+    };
+    if range.is_empty() {
+        return Ok(Some((None, None)));
+    }
+    Ok(Some((Some(vec![range]), keep_rule)))
+}

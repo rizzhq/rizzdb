@@ -8,7 +8,8 @@ use rizzdb_core::{
     Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, TableDef, TableId, Value,
     ValueRange,
 };
-use rizzdb_txn::{IndexKeep, Txn};
+pub use rizzdb_txn::IndexKeep;
+use rizzdb_txn::Txn;
 
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
 pub type Batches<'a> = Box<dyn Iterator<Item = Result<Batch>> + 'a>;
@@ -59,7 +60,8 @@ pub trait Storage {
     /// The read's error.
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch>;
 
-    /// The rows of `t` whose primary key falls in `range`, in key order.
+    /// The rows of `t` whose primary key falls in `range` that `keep` keeps, in `RowId`
+    /// order.
     ///
     /// # Errors
     ///
@@ -68,11 +70,12 @@ pub trait Storage {
         &'a self,
         t: TableId,
         range: &KeyRange,
+        keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>>;
 
-    /// The rows of the table of ordered index `i` whose entries fall in `ranges`, in index
-    /// order within each range, ranges in the given order.
+    /// The rows of the table of ordered index `i` whose entries fall in `ranges` that `keep`
+    /// keeps (counted per range), in `RowId` order.
     ///
     /// # Errors
     ///
@@ -81,6 +84,7 @@ pub trait Storage {
         &'a self,
         i: IndexId,
         ranges: &[KeyRange],
+        keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>>;
 }
@@ -127,14 +131,11 @@ impl Storage for Txn<'_> {
         &'a self,
         t: TableId,
         range: &KeyRange,
+        keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
         Ok(Box::new(Txn::scan_range_cursor(
-            self,
-            t,
-            range,
-            &IndexKeep::All,
-            columns,
+            self, t, range, keep, columns,
         )?))
     }
 
@@ -142,15 +143,11 @@ impl Storage for Txn<'_> {
         &'a self,
         i: IndexId,
         ranges: &[KeyRange],
+        keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
         Ok(Box::new(Txn::index_ranges_cursor(
-            self,
-            i,
-            ranges,
-            &IndexKeep::All,
-            false,
-            columns,
+            self, i, ranges, keep, false, columns,
         )?))
     }
 }

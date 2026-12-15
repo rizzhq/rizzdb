@@ -174,3 +174,173 @@ fn early_stop_and_memory_limit() {
     ctx.cancel();
     assert!(p.execute_all(&[], &ctx, &txn).is_err());
 }
+
+/// The read each statement took, by storage method.
+struct Spy<'a> {
+    txn: &'a Txn<'a>,
+    reads: std::cell::RefCell<Vec<String>>,
+}
+
+impl Storage for Spy<'_> {
+    fn table_def(&self, t: TableId) -> Result<Arc<rizzdb_core::TableDef>> {
+        Storage::table_def(self.txn, t)
+    }
+    fn indexes_of(&self, t: TableId) -> Vec<rizzdb_core::IndexDef> {
+        Storage::indexes_of(self.txn, t)
+    }
+    fn index_readable(&self, i: rizzdb_core::IndexId) -> bool {
+        Storage::index_readable(self.txn, i)
+    }
+    fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
+        Storage::table_rows_estimate(self.txn, t)
+    }
+    fn index_range_estimate(
+        &self,
+        i: rizzdb_core::IndexId,
+        r: &rizzdb_core::KeyRange,
+    ) -> Option<u64> {
+        Storage::index_range_estimate(self.txn, i, r)
+    }
+    fn plan_catalog_version(&self) -> Option<rizzdb_core::CatalogVersion> {
+        Storage::plan_catalog_version(self.txn)
+    }
+    fn scan<'b>(
+        &'b self,
+        t: TableId,
+        columns: &'b [ColumnId],
+        ranges: &'b [rizzdb_core::ValueRange],
+    ) -> Result<storage::Batches<'b>> {
+        self.reads.borrow_mut().push("scan".to_owned());
+        Storage::scan(self.txn, t, columns, ranges)
+    }
+    fn pk_points(
+        &self,
+        t: TableId,
+        keys: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<rizzdb_core::Batch> {
+        self.reads
+            .borrow_mut()
+            .push(format!("points {}", keys.len()));
+        Storage::pk_points(self.txn, t, keys, columns)
+    }
+    fn pk_range<'b>(
+        &'b self,
+        t: TableId,
+        range: &rizzdb_core::KeyRange,
+        keep: &storage::IndexKeep,
+        columns: &'b [ColumnId],
+    ) -> Result<storage::Batches<'b>> {
+        self.reads.borrow_mut().push(format!("pk {keep:?}"));
+        Storage::pk_range(self.txn, t, range, keep, columns)
+    }
+    fn index_ranges<'b>(
+        &'b self,
+        i: rizzdb_core::IndexId,
+        ranges: &[rizzdb_core::KeyRange],
+        keep: &storage::IndexKeep,
+        columns: &'b [ColumnId],
+    ) -> Result<storage::Batches<'b>> {
+        self.reads
+            .borrow_mut()
+            .push(format!("index {} {keep:?}", ranges.len()));
+        Storage::index_ranges(self.txn, i, ranges, keep, columns)
+    }
+}
+
+/// `engine()` with 5000 more rows (`k` from 10, `n` `NULL`), so an index read pays, and an
+/// ordered index on `n` (descending when `desc`).
+fn indexed(desc: bool) -> Engine {
+    let e = engine();
+    let t = e.begin_read_only().table("t").unwrap();
+    let mut txn = e.begin();
+    for k in 10..5010 {
+        txn.insert(
+            t,
+            Row::new(vec![Value::Int64(k), Value::text("w"), Value::Null]),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
+    let (i, _) = e
+        .create_ordered_index_with_desc("t_n", t, vec![ColumnId::new(2)], vec![desc], false)
+        .unwrap();
+    e.wait_index_ready(i, std::time::Duration::from_secs(10))
+        .unwrap();
+    e
+}
+
+fn spy(e: &Engine, sql: &str, params: &[Value]) -> (Vec<Vec<Value>>, Vec<String>) {
+    let txn = e.begin_read_only();
+    let hints: Vec<Option<DataType>> = params.iter().map(|_| None).collect();
+    let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &hints).unwrap();
+    let p = prepare(&bound).unwrap().expect("covered");
+    let ctx = QueryCtx::new(usize::MAX, 0);
+    let s = Spy {
+        txn: &txn,
+        reads: std::cell::RefCell::default(),
+    };
+    let rows = p.execute_all(params, &ctx, &s).unwrap().to_rows();
+    (rows, s.reads.into_inner())
+}
+
+#[test]
+fn ordered_index_ranges_and_sets() {
+    for desc in [false, true] {
+        let e = indexed(desc);
+        let (rows, reads) = spy(&e, "SELECT k FROM t WHERE n >= 5 AND n < 9 ORDER BY k", &[]);
+        assert_eq!(ints(&rows), [5, 7], "desc {desc}");
+        assert_eq!(reads, ["index 1 All"]);
+        let (rows, reads) = spy(&e, "SELECT k FROM t WHERE n = $1", &[Value::Int64(3)]);
+        assert_eq!(ints(&rows), [3]);
+        assert_eq!(reads, ["index 1 All"]);
+        let (rows, reads) = spy(&e, "SELECT k FROM t WHERE n IN (1, 9, 4) ORDER BY k", &[]);
+        assert_eq!(ints(&rows), [1, 9]);
+        assert_eq!(reads, ["index 3 All"]);
+        // A NULL bound matches nothing; a value of another type leaves the filter to decide.
+        let (rows, reads) = spy(&e, "SELECT k FROM t WHERE n > $1", &[Value::Null]);
+        assert!(rows.is_empty());
+        assert!(reads.is_empty(), "{reads:?}");
+    }
+}
+
+#[test]
+fn index_extremes_keep_the_first_rows_of_the_order() {
+    for desc in [false, true] {
+        let e = indexed(desc);
+        let (rows, reads) = spy(
+            &e,
+            "SELECT k FROM t ORDER BY n DESC NULLS LAST LIMIT 2",
+            &[],
+        );
+        assert_eq!(ints(&rows), [9, 7], "desc {desc}");
+        let rule = if desc { "First" } else { "Last" };
+        assert_eq!(reads, [format!("index 1 {rule} {{ n: 2, tie: 0..1 }}")]);
+        let (rows, reads) = spy(
+            &e,
+            "SELECT k FROM t WHERE n > 1 ORDER BY n LIMIT 1 OFFSET 1",
+            &[],
+        );
+        assert_eq!(ints(&rows), [5]);
+        let rule = if desc { "Last" } else { "First" };
+        assert_eq!(reads, [format!("index 1 {rule} {{ n: 2, tie: 0..1 }}")]);
+        // NULLS LAST on a nullable column is not the index's order; a residual conjunct may
+        // drop kept rows: both read without a keep rule.
+        let (rows, reads) = spy(&e, "SELECT k FROM t ORDER BY n ASC NULLS LAST LIMIT 1", &[]);
+        assert_eq!(ints(&rows), [1]);
+        assert_eq!(reads, ["scan"]);
+        let (rows, _) = spy(
+            &e,
+            "SELECT k FROM t WHERE n > 1 AND k <> 3 ORDER BY n LIMIT 1",
+            &[],
+        );
+        assert_eq!(ints(&rows), [5]);
+    }
+    let e = engine();
+    let (rows, reads) = spy(&e, "SELECT k FROM t ORDER BY k DESC LIMIT 3", &[]);
+    assert_eq!(ints(&rows), [9, 8, 7]);
+    assert_eq!(reads, ["pk Last { n: 3, tie: 0..1 }"]);
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k IN (2, 4, 40)", &[]);
+    assert_eq!(ints(&rows), [2, 4]);
+    assert_eq!(reads, ["points 3"]);
+}

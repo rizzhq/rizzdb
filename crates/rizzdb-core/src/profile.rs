@@ -349,9 +349,68 @@ pub fn capture<R>(f: impl FnOnce() -> R) -> (R, QueryProfile) {
     (r, profile)
 }
 
+/// Runs `f` without recording what it does in the calling thread's open captures (work done
+/// beside the measured statement, such as a check run). Their counts and times are as before
+/// `f`, whatever it records or captures itself.
+pub fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
+    /// The thread's state before `f`, put back even if `f` panics.
+    struct Saved {
+        depth: u32,
+        counters: [u64; COUNTERS],
+        nanos: [u64; PHASES],
+        calls: [u64; PHASES],
+        child_nanos: u64,
+    }
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            let _ = STATE.try_with(|s| {
+                s.depth.set(self.depth);
+                for (c, v) in s.counters.iter().zip(self.counters) {
+                    c.set(v);
+                }
+                for (c, v) in s.nanos.iter().zip(self.nanos) {
+                    c.set(v);
+                }
+                for (c, v) in s.calls.iter().zip(self.calls) {
+                    c.set(v);
+                }
+                s.child_nanos.set(self.child_nanos);
+            });
+        }
+    }
+    let saved = STATE.with(|s| {
+        let saved = Saved {
+            depth: s.depth.get(),
+            counters: std::array::from_fn(|i| s.counters[i].get()),
+            nanos: std::array::from_fn(|i| s.nanos[i].get()),
+            calls: std::array::from_fn(|i| s.calls[i].get()),
+            child_nanos: s.child_nanos.get(),
+        };
+        s.depth.set(0);
+        saved
+    });
+    let r = f();
+    drop(saved);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrecorded_work_leaves_the_open_capture_as_it_was() {
+        let ((), p) = capture(|| {
+            count(Counter::FileReads, 1);
+            unrecorded(|| {
+                count(Counter::FileReads, 5);
+                let ((), inner) = capture(|| count(Counter::FileReads, 2));
+                assert_eq!(inner.counter(Counter::FileReads), 2);
+            });
+            count(Counter::FileReads, 1);
+        });
+        assert_eq!(p.counter(Counter::FileReads), 2);
+    }
 
     fn spin(nanos: u64) {
         #[allow(clippy::disallowed_methods)] // the test measures real time

@@ -6,6 +6,8 @@
 //! feature every covered statement runs through both engines and their results are compared
 //! (the old-versus-new differential).
 
+mod access;
+pub mod cost;
 pub mod ctx;
 pub mod expr;
 pub mod funcs;

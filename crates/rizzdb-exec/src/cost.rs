@@ -56,8 +56,8 @@ pub struct BitmapCostInput {
     pub filter_conjuncts: usize,
     /// Number of residual filter conjuncts still evaluated after the bitmap fetch.
     pub residual_conjuncts: usize,
-    /// `true` for [`crate::FacetPath::Fetch`] (disjunctive selections + multi-column counts),
-    /// `false` for a query [`crate::Scan::Bitmap`].
+    /// `true` for a facet fetch (disjunctive selections + multi-column counts),
+    /// `false` for a query bitmap scan.
     pub is_facet_fetch: bool,
 }
 

@@ -57,7 +57,7 @@ mod aggregate;
 use rizzdb_core::ast;
 mod budget;
 pub mod coop;
-pub mod cost;
+pub use rizzdb_exec::cost;
 mod distinct;
 mod exec;
 mod facets;
