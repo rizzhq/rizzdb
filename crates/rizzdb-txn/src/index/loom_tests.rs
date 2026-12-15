@@ -220,7 +220,7 @@ pub(crate) fn setup_with(
         CatalogEntry {
             commit_ts: Timestamp::new(1),
             version: CatalogVersion::new(1),
-            def: table,
+            def: table.into(),
         },
         authority,
     );

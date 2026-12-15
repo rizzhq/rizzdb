@@ -686,7 +686,7 @@ mod loom_tests {
                 CatalogEntry {
                     commit_ts: Timestamp::new(1),
                     version: CatalogVersion::new(u64::from(t) + 1),
-                    def,
+                    def: def.into(),
                 },
                 table,
             );
@@ -705,7 +705,7 @@ mod loom_tests {
                 CatalogEntry {
                     commit_ts: Timestamp::ZERO,
                     version: CatalogVersion::new(u64::from(t) + 1),
-                    def,
+                    def: def.into(),
                 },
                 table,
             );
@@ -866,7 +866,7 @@ mod loom_tests {
                     CatalogEntry {
                         commit_ts: Timestamp::new(2),
                         version: CatalogVersion::new(2),
-                        def: def.clone(),
+                        def: def.clone().into(),
                     },
                     table(&def, 2),
                 );
