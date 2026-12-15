@@ -132,7 +132,9 @@ Closing commit: `c810dc97` (code); measured against the activation baseline `046
      `rizzdb-txn` except at 34 marked sites, each with its bound.
 3. **Net code reduction — MET.** `cargo xtask count-lines` production: `rizzdb-sql` 9,523 +
    `rizzdb-query` 37,440 = **46,963** vs 54,169 (−7,206, −13.3%).
-4. **Zero functional regressions — pending the nightly run on `c810dc97`.** Push `ci.yml` is
+4. **Zero functional regressions — MET.** Full `nightly.yml` is green on `c810dc97` (run
+   49512475104: `full` with loom/shuttle, `pg-compat`, `orm-compat`, `pg-drivers`,
+   differentials, fuzz-smoke, `storage-column`, `lsm-tiny`, macOS smoke); push `ci.yml` is
    green on every pushed commit. Nightly runs during closeout found regressions that push CI
    does not run, all fixed since: decimal products in `pg-compat` TPC-H queries (`ISS-8jzr`),
    the `--cfg loom` build of `rizzdb-txn` (`c0368e3a`), and a false "cached plan must not change
