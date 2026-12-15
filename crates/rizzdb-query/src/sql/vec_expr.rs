@@ -2016,10 +2016,7 @@ fn compile_vec_scan(
         filters: Vec::new(),
         force: None,
     };
-    if let Some(predicate) = pushed
-        .into_iter()
-        .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))
-    {
+    if let Some(predicate) = rizzdb_sql::combine_conjuncts(pushed.into_iter().collect()) {
         logical = rizzdb_sql::LogicalPlan::Filter {
             predicate,
             input: Box::new(logical),
@@ -2062,17 +2059,14 @@ fn compile_vec_scan(
         remap_input_slots(&mut e, &kept, &mut ok);
         if ok { compile_typed_expr(&e) } else { None }
     };
-    let compiled_filter = match post
-        .into_iter()
-        .cloned()
-        .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
-    {
-        Some(f) => match over_scan(&f) {
-            Some(c) if c.data_type() == DataType::Bool => Some(c),
-            _ => return None,
-        },
-        None => None,
-    };
+    let compiled_filter =
+        match rizzdb_sql::combine_typed_conjuncts(post.into_iter().cloned().collect()) {
+            Some(f) => match over_scan(&f) {
+                Some(c) if c.data_type() == DataType::Bool => Some(c),
+                _ => return None,
+            },
+            None => None,
+        };
     let mut compiled_items = Vec::with_capacity(bound.projections.len());
     let mut out_meta: Vec<(String, DataType)> = Vec::with_capacity(bound.projections.len());
     if rizzdb_sql::Limit::Columns.max() < bound.projections.len() {
@@ -2141,10 +2135,12 @@ pub(super) fn pushed_filter_scan(
     if let Some(f) = &bound.filter {
         typed_conjuncts(f, &mut conjuncts);
     }
-    let predicate = conjuncts
-        .into_iter()
-        .filter_map(|c| rizzdb_sql::lower_table_predicate(c, def).ok())
-        .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))?;
+    let predicate = rizzdb_sql::combine_conjuncts(
+        conjuncts
+            .into_iter()
+            .filter_map(|c| rizzdb_sql::lower_table_predicate(c, def).ok())
+            .collect(),
+    )?;
     Some(rizzdb_sql::LogicalPlan::Filter {
         predicate,
         input: Box::new(rizzdb_sql::LogicalPlan::TableScan {
@@ -2163,7 +2159,7 @@ impl BoundTableScan {
         bound: &rizzdb_sql::BoundSelect,
         reads: &[&rizzdb_sql::TypedExpr],
     ) -> Option<Self> {
-        use rizzdb_sql::{BoundFrom, TypedExpr};
+        use rizzdb_sql::BoundFrom;
         if !bound.joins.is_empty() || !bound.ctes.is_empty() || !bound.unions.is_empty() {
             return None;
         }
@@ -2205,10 +2201,7 @@ impl BoundTableScan {
             filters: Vec::new(),
             force: None,
         };
-        if let Some(predicate) = pushed
-            .into_iter()
-            .reduce(|a, b| crate::ast::BoundExpr::And(Box::new(a), Box::new(b)))
-        {
+        if let Some(predicate) = rizzdb_sql::combine_conjuncts(pushed.into_iter().collect()) {
             logical = rizzdb_sql::LogicalPlan::Filter {
                 predicate,
                 input: Box::new(logical),
@@ -2219,11 +2212,7 @@ impl BoundTableScan {
             schema,
             input: Box::new(logical),
         };
-        let post = match post
-            .into_iter()
-            .cloned()
-            .reduce(|a, b| TypedExpr::And(Box::new(a), Box::new(b)))
-        {
+        let post = match rizzdb_sql::combine_typed_conjuncts(post.into_iter().cloned().collect()) {
             Some(f) => {
                 let mut f = f;
                 let mut ok = true;

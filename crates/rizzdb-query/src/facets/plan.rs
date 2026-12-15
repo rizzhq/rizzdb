@@ -150,9 +150,7 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
             None => out,
         });
     }
-    let residual = rest
-        .into_iter()
-        .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)));
+    let residual = rizzdb_sql::combine_conjuncts(rest.into_iter().collect());
     let mut selections: Vec<(ColumnId, Vec<Value>)> = Vec::new();
     for (name, values, _) in &q.selections {
         let c = column(name)?;

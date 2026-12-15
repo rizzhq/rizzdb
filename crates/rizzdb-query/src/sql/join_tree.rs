@@ -61,14 +61,6 @@ fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
     }
 }
 
-fn and_all(mut parts: Vec<TypedExpr>) -> Option<TypedExpr> {
-    let mut acc = parts.pop()?;
-    while let Some(p) = parts.pop() {
-        acc = TypedExpr::And(Box::new(p), Box::new(acc));
-    }
-    Some(acc)
-}
-
 /// Adds the depth-0 slots `e` reads to `out`; `false` when a row alone cannot compute it (a
 /// subquery, outer reference, parameter, aggregate or unresolved name).
 pub(super) fn slots(e: &TypedExpr, out: &mut Vec<usize>) -> bool {
@@ -250,7 +242,9 @@ impl Leaf {
         scanned.sort_unstable();
         scanned.dedup();
         let pos = |s: usize| scanned.binary_search(&s).expect("scanned");
-        let filter = match and_all(rest.iter().map(|c| map_slots(c, &pos)).collect()) {
+        let filter = match rizzdb_sql::combine_typed_conjuncts(
+            rest.iter().map(|c| map_slots(c, &pos)).collect(),
+        ) {
             Some(e) => match compile_typed_expr(&e) {
                 Some(c) => Some(c),
                 None => return Ok(None),
@@ -1170,7 +1164,9 @@ impl Shape {
         let mut afters: Vec<Option<CompiledExpr>> = Vec::with_capacity(joins.len());
         let mut compiled_res: Vec<Option<CompiledExpr>> = Vec::with_capacity(joins.len());
         for (j, join) in joins.iter().enumerate() {
-            let after = match and_all(join.after.iter().map(|e| map_slots(e, &pos)).collect()) {
+            let after = match rizzdb_sql::combine_typed_conjuncts(
+                join.after.iter().map(|e| map_slots(e, &pos)).collect(),
+            ) {
                 Some(e) => match compile(e) {
                     Some(c) => Some(c),
                     None => return Ok(None),
@@ -1191,7 +1187,9 @@ impl Shape {
                     left_len + right.carried_pos(s - w)
                 }
             };
-            let res = match and_all(residuals[j].iter().map(|e| map_slots(e, &on_pos)).collect()) {
+            let res = match rizzdb_sql::combine_typed_conjuncts(
+                residuals[j].iter().map(|e| map_slots(e, &on_pos)).collect(),
+            ) {
                 Some(e) => match compile(e) {
                     Some(c) => Some(c),
                     None => return Ok(None),
