@@ -13,10 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0036 — Target architecture decisions and prototypes](milestones/0036-target-architecture-decisions-and-prototypes.md):
-  the open design decisions as ADRs backed by prototypes: plan algebra (`ISS-7zqe`), push or
-  pull pipeline (`ISS-pygb`), explicit query context (`ISS-cm08`), bitmap segment or in-run
-  index (`ISS-jcnp`), multi-record transactions (`ISS-nand`), row locks (`ISS-zmk2`).
+Nothing is active; the next milestone starts in a fresh session.
 
 ## Next
 
@@ -239,3 +236,9 @@ After the restructuring, in this order:
   production code −13.3%; benchmarks within 10% of `046e439`; green `nightly.yml`
   `49512475104`). The zero-P0 audit criterion was not met: 20 audit P0s were fixed, and the
   user closed the milestone without a re-audit of the closing commit.
+- [MS-0036 — Target architecture decisions and prototypes](milestones/0036-target-architecture-decisions-and-prototypes.md):
+  closed on 2026-12-15; two of three criteria met (6 issues; ADR-0078 push pipelines, ADR-0079
+  plan algebra and `rizzdb-exec`, ADR-0080 query context, ADR-0081 chunked transactions,
+  ADR-0082 row locks, ADR-0083 index segments with signed deltas; green `nightly.yml`
+  `49533969035`). The measurement criterion was not met as written and user-waived: each
+  prototype was measured on the workload it touches, not on all four suites.

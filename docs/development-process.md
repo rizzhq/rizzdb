@@ -124,7 +124,9 @@ existing design, bug fixes, and UI polish.
 The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
 (`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the
 same commit as the change (`amended-by` when another ADR amends it). An ADR never promises what
-the code does not do. `scripts/records.py check` refuses ADRs with unfilled template placeholders
+the code does not do. An ADR cites only ADRs that already exist: when several issues of one
+milestone each write an ADR, create them in citation order, or name the sibling's issue and
+add the ADR number when it exists. `scripts/records.py check` refuses ADRs with unfilled template placeholders
 and prints non-blocking notes when an active milestone has 0 open issues, an `in-review`
 milestone awaits sign-off (or gained open issues), or a planned milestone has all issues done.
 

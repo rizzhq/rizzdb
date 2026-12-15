@@ -28,10 +28,3 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
-
-- 2026-12-15 (ISS-pygb): A new bench suite in scripts/bench/gce_startup.py needs its cases added by hand to scripts/tests/fixtures/gce_startup_suites.json (also the 'list' cases); there is no recorder command, so each new suite costs a failing test and a scratch script.
-- 2026-12-15 (ISS-pygb): The milestone protocol names 'rizzdb-sqlbench' as a suite, but the repository holds no sqlbench query plan (only scripts/bench/compare/compare.py uses the binary); a prototype cannot be measured 'on rizzdb-sqlbench' without choosing queries itself.
-- 2026-12-15 (ISS-pygb): scripts/bench/manifest.py refuses to write while any bench VM is active, so with two runs queued back to back the first run's results commit cannot include its runs.tsv lines.
-- 2026-12-15 (ISS-7zqe): An ADR cannot cite a sibling ADR that a later issue of the same milestone will create: check-disallowed rejects the not-yet-existing ADR number, and the number is only known after 'adr new'. Pushed once with the dangling reference because the commit command did not stop on the failed pre-push check; fixed in a follow-up commit.
-- 2026-12-15 (ISS-jcnp): docs/postgresql-compatibility.md said locking reads are rejected with 0A000 while the parser returns 42601; no test ties the SQLSTATEs named in that document to the server's answers.
-- 2026-12-15 (ISS-jcnp): The milestone protocol lists four benchmark suites for every measurement; a prototype of one component runs through one of them at most (bitmap: fts-probe facets and the e-shop facet operation, which is in 'eshop', not 'eshop-analytics'), so the criterion 'by the protocol' cannot be met literally.

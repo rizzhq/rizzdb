@@ -29,7 +29,8 @@ the user; changing or dropping one is the user's decision.
 ## Protocol
 
 How each criterion is measured: host, data, repetitions, which figure counts. Fixed before the
-data.
+data. Name only the benchmark suites the milestone's change runs through; a prototype of one
+component names the workloads it is measured on, not every standing suite.
 
 ## Scope
 

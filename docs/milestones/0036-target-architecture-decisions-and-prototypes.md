@@ -1,8 +1,9 @@
 ---
 id: MS-0036
 title: "Target architecture decisions and prototypes"
-status: in-review
+status: done
 created: 2026-12-15
+closed: 2026-12-15
 ---
 
 # MS-0036 — Target architecture decisions and prototypes
@@ -63,8 +64,8 @@ Exit criteria:
      by `rizzdb-sqlbench` (the repository holds no other `rizzdb-sqlbench` plan);
    - bitmap index: `fts-probe`'s facet query and the facet operation of the `eshop` benchmark.
 
-   `oltp-embedded` and `eshop-analytics` do not run through either prototype. Needs the user's
-   waiver or a wider measurement.
+   `oltp-embedded` and `eshop-analytics` do not run through either prototype. Waived by the
+   user at review: measuring each prototype on the workload it touches is accepted.
 3. **MET.** `docs/target-architecture.md` sections 3 to 5 and 9 state the decisions, and the
    goals of `MS-0038` to `MS-0041` name their ADRs. No exit criterion of a later milestone
    changed. `MS-0037` needed no change.
@@ -95,4 +96,6 @@ Findings that later milestones must act on:
 - **Bench host:** three launches (`ms36-pipeline-1`, `ms36-bitmap-1`, `ms36-bitmap-2`) on
   `c3-standard-4-lssd`, each under 20 minutes.
 - **Not run:** shellcheck (`CHECK_SCRIPTS_SKIP_SHELLCHECK=1`).
-- **Suggestions:** six entries are open in `docs/suggestions.md` for triage.
+- **Suggestions:** six entries triaged at close: tooling fixes joined `ISS-0jjv`, the SQLSTATE
+  test is a new issue, the missing `rizzdb-sqlbench` plans were already in `ISS-steg`, and two
+  rules went into the process documents.
