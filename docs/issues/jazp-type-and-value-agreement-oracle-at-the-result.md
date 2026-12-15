@@ -68,10 +68,10 @@ Delivered as specified (ADR-0084).
   products and quotients, `ROUND`, casts, untyped literals beside typed branches).
 - **Found on the parent commits of the named fixes** (exit criterion 2), with the oracle ported
   onto each (`git apply` of this change's `rizzdb-core` / `rizzdb-query` oracle parts):
-  - `ISS-8jzr` (`9afae87`): `cargo nextest run -p rizzdb-query --profile ci` fails 9 tests, e.g.
+  - `ISS-8jzr` (parent `9afae87` of the fix `2be412a`): `cargo nextest run -p rizzdb-query --profile ci` fails 9 tests, e.g.
     `SELECT 0.1 + 0.2 = 0.3, 1.25 * 2.40` (described `Decimal(18, 2)`, returned scale 4) and
     `SELECT 1.00 / 3, …` (described scale 2, returned 20).
-  - `ISS-a7xc` (`57f4614`): each statement of its regression test (`coalesce('2', 1)`,
+  - `ISS-a7xc` (parent `57f4614` of the fix `b51d1f8`): each statement of its regression test (`coalesce('2', 1)`,
     `coalesce(NULL, '2.5', 1.5)`, `CASE WHEN 1 = 1 THEN '7' ELSE 1 END`, `coalesce(a, '9')`)
     disagrees (described `Int64`, returned `Text`).
 - **Found and fixed on the current engine** (exit criterion 3; ADR-0026 and ADR-0062 amended):
