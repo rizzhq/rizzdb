@@ -252,8 +252,8 @@ fn eshop(seed: u64) {
     );
 }
 
-/// `eshop-analytics --dir D --lines N [--csv F] [--results R] [--reuse [--only-query Q]]`:
-/// analytics comparison. `--results R` writes each query's full result to
+/// `eshop-analytics --dir D --lines N [--csv F] [--results R] [--reuse [--only-query Q]]
+/// [--json]`: analytics comparison (`--json`: one JSON line of the timings, nothing else). `--results R` writes each query's full result to
 /// `R/q{1,2,3}.rizzdb.csv`, and with `--csv` the DuckDB SQL writing DuckDB's to
 /// `R/q{1,2,3}.duckdb.csv` (`D/duckdb-results.sql`), for `scripts/bench/compare-results.py`.
 fn eshop_analytics(seed: u64) {
@@ -282,6 +282,10 @@ fn eshop_analytics(seed: u64) {
             seed,
         )
     };
+    if flag("--json") {
+        println!("{}", report.render_json());
+        return;
+    }
     println!("{report:#?}");
     if let Some(q) = only {
         println!(
@@ -567,7 +571,11 @@ fn main() {
                 updates: usize::try_from(arg("--updates", 100)).expect("updates"),
             };
             let report = rizzdb_bench::fts_probe::run_fts_probe(std::path::Path::new(&dir), &opts);
-            print!("{}", report.render());
+            if flag("--json") {
+                println!("{}", report.render_json());
+            } else {
+                print!("{}", report.render());
+            }
         }
         Some("otel-probe") => {
             let dir = str_arg("--dir").expect("--dir <directory for otel-probe>");

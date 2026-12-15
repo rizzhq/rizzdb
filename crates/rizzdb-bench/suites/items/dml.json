@@ -1,0 +1,100 @@
+{
+ "warmups": 3,
+ "repeats": 15,
+ "budget_ms": 3000,
+ "queries": [
+  {
+   "name": "dml_update_point",
+   "sql": [
+    "UPDATE items SET qty = qty + 1 WHERE id = 1",
+    "UPDATE items SET qty = qty + 1 WHERE id = 7920",
+    "UPDATE items SET qty = qty + 1 WHERE id = 15839",
+    "UPDATE items SET qty = qty + 1 WHERE id = 23758",
+    "UPDATE items SET qty = qty + 1 WHERE id = 31677",
+    "UPDATE items SET qty = qty + 1 WHERE id = 39596",
+    "UPDATE items SET qty = qty + 1 WHERE id = 47515",
+    "UPDATE items SET qty = qty + 1 WHERE id = 5434",
+    "UPDATE items SET qty = qty + 1 WHERE id = 13353",
+    "UPDATE items SET qty = qty + 1 WHERE id = 21272",
+    "UPDATE items SET qty = qty + 1 WHERE id = 29191",
+    "UPDATE items SET qty = qty + 1 WHERE id = 37110",
+    "UPDATE items SET qty = qty + 1 WHERE id = 45029",
+    "UPDATE items SET qty = qty + 1 WHERE id = 2948",
+    "UPDATE items SET qty = qty + 1 WHERE id = 10867",
+    "UPDATE items SET qty = qty + 1 WHERE id = 18786",
+    "UPDATE items SET qty = qty + 1 WHERE id = 26705",
+    "UPDATE items SET qty = qty + 1 WHERE id = 34624"
+   ]
+  },
+  {
+   "name": "dml_insert_row",
+   "sql": [
+    "INSERT INTO items VALUES (50001, 0, 1000, 1, 'fresh carbon item 0', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50002, 1, 1001, 1, 'fresh carbon item 1', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50003, 2, 1002, 1, 'fresh carbon item 2', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50004, 3, 1003, 1, 'fresh carbon item 3', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50005, 4, 1004, 1, 'fresh carbon item 4', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50006, 5, 1005, 1, 'fresh carbon item 5', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50007, 6, 1006, 1, 'fresh carbon item 6', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50008, 7, 1007, 1, 'fresh carbon item 7', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50009, 8, 1008, 1, 'fresh carbon item 8', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50010, 9, 1009, 1, 'fresh carbon item 9', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50011, 10, 1010, 1, 'fresh carbon item 10', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50012, 11, 1011, 1, 'fresh carbon item 11', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50013, 12, 1012, 1, 'fresh carbon item 12', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50014, 13, 1013, 1, 'fresh carbon item 13', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50015, 14, 1014, 1, 'fresh carbon item 14', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50016, 15, 1015, 1, 'fresh carbon item 15', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50017, 16, 1016, 1, 'fresh carbon item 16', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')",
+    "INSERT INTO items VALUES (50018, 17, 1017, 1, 'fresh carbon item 17', JSON '{\"brand\": \"nord\", \"color\": \"red\", \"size\": 3}')"
+   ]
+  },
+  {
+   "name": "dml_update_range_100",
+   "sql": [
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 1 AND 100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 1001 AND 1100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 2001 AND 2100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 3001 AND 3100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 4001 AND 4100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 5001 AND 5100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 6001 AND 6100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 7001 AND 7100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 8001 AND 8100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 9001 AND 9100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 10001 AND 10100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 11001 AND 11100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 12001 AND 12100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 13001 AND 13100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 14001 AND 14100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 15001 AND 15100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 16001 AND 16100",
+    "UPDATE items SET price = price + 1 WHERE id BETWEEN 17001 AND 17100"
+   ]
+  },
+  {
+   "name": "dml_delete_range_100",
+   "sql": [
+    "DELETE FROM items WHERE id BETWEEN 20001 AND 20100",
+    "DELETE FROM items WHERE id BETWEEN 20101 AND 20200",
+    "DELETE FROM items WHERE id BETWEEN 20201 AND 20300",
+    "DELETE FROM items WHERE id BETWEEN 20301 AND 20400",
+    "DELETE FROM items WHERE id BETWEEN 20401 AND 20500",
+    "DELETE FROM items WHERE id BETWEEN 20501 AND 20600",
+    "DELETE FROM items WHERE id BETWEEN 20601 AND 20700",
+    "DELETE FROM items WHERE id BETWEEN 20701 AND 20800",
+    "DELETE FROM items WHERE id BETWEEN 20801 AND 20900",
+    "DELETE FROM items WHERE id BETWEEN 20901 AND 21000",
+    "DELETE FROM items WHERE id BETWEEN 21001 AND 21100",
+    "DELETE FROM items WHERE id BETWEEN 21101 AND 21200",
+    "DELETE FROM items WHERE id BETWEEN 21201 AND 21300",
+    "DELETE FROM items WHERE id BETWEEN 21301 AND 21400",
+    "DELETE FROM items WHERE id BETWEEN 21401 AND 21500",
+    "DELETE FROM items WHERE id BETWEEN 21501 AND 21600",
+    "DELETE FROM items WHERE id BETWEEN 21601 AND 21700",
+    "DELETE FROM items WHERE id BETWEEN 21701 AND 21800"
+   ],
+   "check": "SELECT count(*) FROM items"
+  }
+ ]
+}

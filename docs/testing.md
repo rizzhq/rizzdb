@@ -106,6 +106,7 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 | **`scripts.yml`** | Push touching `scripts/` | Runs `scripts/check-scripts.py` (`ruff`, `py_compile`, `bash -n`, `shellcheck`, and all `scripts/tests/`). |
 | **`records.yml`** | Push touching `docs/` / records | Runs `scripts/records.py check`. |
 | **`deploy-demo.yml`** | After green `ci.yml` on `main` / manual | Builds, smoke-tests, and deploys `rizzdb-demo-shop` to Cloud Run (or runs `scripts/demo-measure.py`). |
+| **`scripts/bench-smoke.py`** | Manual, same host | Release A/B of `oltp-embedded`, `fts-probe`, `eshop-analytics` and the `rizzdb-sqlbench` `items` suite (`crates/rizzdb-bench/suites/items/`): both builds in interleaved rounds (`--baseline-bin-dir`) or `--save-baseline` / `--compare` JSON; a metric more than 10% slower, a changed `explain_*` plan or changed rows fail; `--scale quick` checks the script in seconds ([Measurements](development-process.md#measurements)). |
 | **`bench.yml` / `eshop-crossdb.yml`** | Manual (`workflow_dispatch`) | Dedicated GCP benchmarks and cross-DB e-shop comparison (never run on production demo). |
 
 ### Everyday Commands

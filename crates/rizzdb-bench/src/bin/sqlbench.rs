@@ -9,7 +9,7 @@
 //!
 //! `load` creates the database, runs the statements of `--schema` (separated by `;`), inserts
 //! the rows of each tab-separated file (TYPES: one letter per column, `i` integer, `f` float,
-//! `t` text, `b` boolean; an empty field is NULL), runs `--after` (indexes), then checkpoints,
+//! `t` text, `b` boolean, `j` JSON; an empty field is NULL), runs `--after` (indexes), then checkpoints,
 //! compacts the loaded tables and waits for their indexes and the maintenance.
 //!
 //! `run` opens the database and runs the plan, a JSON object `{"warmups": n, "repeats": n,
@@ -18,7 +18,8 @@
 //! that is slow against `budget_ms`; run `k` uses statement `k` modulo their number). It prints one JSON line per step: `{"open_ms": ...}`, then per query
 //! `{"name", "ms": [...], "rows": [[...]]}` (the rows of the first run) or `{"name", "error"}`,
 //! then `{"peak_rss_kb": ...}`. A time covers the statement from its text to its rows in memory.
-//! A statement that is not a `SELECT` is executed, and its row is the count of rows it changed.
+//! A statement that is not a `SELECT` is executed, and its row is the count of rows it changed;
+//! an `EXPLAIN` (or `EXPLAIN ANALYZE`) has one text row per line of its plan.
 //! A query may have `warmups` and `repeats` of its own, a `check` statement (run after its
 //! runs: the line's rows are then the check's, what the query's writes left) and `background`
 //! statements with `pace_ms` (a second thread runs each once, in turn, while the query's own
@@ -147,6 +148,7 @@ fn field(t: char, s: &str) -> Res<Value> {
         'i' => Value::Int64(s.parse().map_err(|e| bad(&e))?),
         'f' => Value::Float64(rizzdb_core::F64::new(s.parse().map_err(|e| bad(&e))?)),
         't' => Value::Text(s.into()),
+        'j' => Value::Json(rizzdb_core::Json::parse(s).map_err(|e| bad(&e))?),
         'b' => Value::Bool(match s {
             "true" | "1" => true,
             "false" | "0" => false,
@@ -261,8 +263,9 @@ fn to_json(v: &Value) -> Json {
     }
 }
 
-/// One statement: a `SELECT` (or `WITH`) for its rows, any other for the count of rows it
-/// changed (one row of one number; no row for a DDL statement).
+/// One statement: a `SELECT` (or `WITH`) for its rows, an `EXPLAIN` for its plan (one text
+/// row per line), any other for the count of rows it changed (one row of one number; no row
+/// for a DDL statement).
 fn statement(db: &Database, sql: &str) -> Res<Vec<Vec<Value>>> {
     let word = sql.split_whitespace().next().unwrap_or("");
     if word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH") {
@@ -270,6 +273,9 @@ fn statement(db: &Database, sql: &str) -> Res<Vec<Vec<Value>>> {
     }
     Ok(match db.execute(sql).map_err(err)? {
         rizzdb::SqlResult::Affected(n) => vec![vec![Value::Int64(n as i64)]],
+        rizzdb::SqlResult::Explain(plan) => {
+            plan.lines().map(|l| vec![Value::Text(l.into())]).collect()
+        }
         _ => Vec::new(),
     })
 }
@@ -603,11 +609,31 @@ mod tests {
     }
 
     #[test]
+    fn explain_returns_its_plan_lines_as_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::create_with(dir.path().join("db"), DatabaseConfig::embedded())
+            .expect("create");
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .expect("table");
+        let plan = json!({"repeats": 1, "queries": [
+            {"name": "plan", "sql": ["EXPLAIN SELECT v FROM t WHERE id = 1"]},
+            {"name": "analyze", "sql": ["EXPLAIN ANALYZE SELECT v FROM t WHERE id = 1"]},
+        ]});
+        for line in run(&db, &plan).expect("run") {
+            let rows = line["rows"].as_array().expect("rows");
+            assert!(!rows.is_empty(), "{line}");
+            assert!(rows.iter().all(|r| r[0].is_string()), "{line}");
+        }
+    }
+
+    #[test]
     fn fields_and_options() {
         assert_eq!(field('i', "").unwrap(), Value::Null);
         assert_eq!(field('t', "").unwrap(), Value::Text("".into()));
         assert!(field('i', "x").is_err());
         assert!(field('b', "maybe").is_err());
+        assert!(matches!(field('j', r#"{"a": 1}"#).unwrap(), Value::Json(_)));
+        assert!(field('j', "{").is_err());
         let o = options(&["--a".into(), "1".into(), "--a".into(), "2".into()]).unwrap();
         assert_eq!(o["a"], vec!["1".to_owned(), "2".to_owned()]);
         assert!(options(&["a".into()]).is_err());

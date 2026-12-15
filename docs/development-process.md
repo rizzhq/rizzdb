@@ -194,6 +194,14 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   not to the engine's defaults. A target only reachable otherwise is reported as missed.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
+- **Release A/B (`scripts/bench-smoke.py`):** a milestone or hot-path issue that sets "no
+  performance regression" measures it with this script on one host: `--baseline-bin-dir B
+  --bin-dir C` runs both release builds with their rounds interleaved (or `--save-baseline` with
+  one build and `--compare` with the other). It runs `oltp-embedded`, `fts-probe`,
+  `eshop-analytics` and the `items` suite of `rizzdb-sqlbench` (`crates/rizzdb-bench/suites/items/`;
+  DML on a fresh copy of the loaded database each round), takes the median per metric, and fails
+  on a metric more than 10% slower, a changed `explain_*` plan or changed query rows. A flagged
+  sub-millisecond query is confirmed with instruction counts (next rule) before it counts.
 - **Micro-latency A/B on a noisy host:** medians under ~50 µs on a 2-vCPU devbox swing by tens of
   percent between alternations; compare callgrind instruction counts instead (`valgrind
   --tool=callgrind`), taking the median of several interleaved runs per side (single runs vary

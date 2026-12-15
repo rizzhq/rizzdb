@@ -2335,6 +2335,22 @@ impl AnalyticsReport {
             .map(|b| b as f64 / u64::try_from(self.lines).unwrap_or(0).max(1) as f64)
     }
 
+    /// The timings, Q1–Q3's checks and the peak resident set as one JSON object (`--json`).
+    pub fn render_json(&self) -> String {
+        let ms = |d: &[Duration; 3]| d.map(|x| x.as_secs_f64() * 1e3);
+        serde_json::json!({
+            "lines": self.lines,
+            "load_ms": self.load.as_secs_f64() * 1e3,
+            "compact_ms": self.compact.as_secs_f64() * 1e3,
+            "cold_ms": ms(&self.cold),
+            "warm_best_ms": ms(&self.warm),
+            "warm_median_ms": ms(&self.warm_median),
+            "checks": self.checks.map(|c| c.to_string()),
+            "peak_rss_kib": self.peak_rss_kib,
+        })
+        .to_string()
+    }
+
     /// The report's counter lines, per query: the capture, values decoded per row, and Q3's
     /// selected fraction (rows emitted over rows examined).
     pub fn counter_lines(&self) -> String {
