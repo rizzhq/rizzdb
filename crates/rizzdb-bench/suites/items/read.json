@@ -1,0 +1,100 @@
+{
+ "warmups": 3,
+ "repeats": 15,
+ "budget_ms": 3000,
+ "queries": [
+  {
+   "name": "sql_pk_point",
+   "sql": [
+    "SELECT title, price FROM items WHERE id = 7920",
+    "SELECT title, price FROM items WHERE id = 15839",
+    "SELECT title, price FROM items WHERE id = 23758",
+    "SELECT title, price FROM items WHERE id = 31677",
+    "SELECT title, price FROM items WHERE id = 39596",
+    "SELECT title, price FROM items WHERE id = 47515",
+    "SELECT title, price FROM items WHERE id = 5434",
+    "SELECT title, price FROM items WHERE id = 13353"
+   ]
+  },
+  {
+   "name": "sql_pk_in_50",
+   "sql": [
+    "SELECT id, price FROM items WHERE id IN (1, 998, 1995, 2992, 3989, 4986, 5983, 6980, 7977, 8974, 9971, 10968, 11965, 12962, 13959, 14956, 15953, 16950, 17947, 18944, 19941, 20938, 21935, 22932, 23929, 24926, 25923, 26920, 27917, 28914, 29911, 30908, 31905, 32902, 33899, 34896, 35893, 36890, 37887, 38884, 39881, 40878, 41875, 42872, 43869, 44866, 45863, 46860, 47857, 48854)",
+    "SELECT id, price FROM items WHERE id IN (614, 1611, 2608, 3605, 4602, 5599, 6596, 7593, 8590, 9587, 10584, 11581, 12578, 13575, 14572, 15569, 16566, 17563, 18560, 19557, 20554, 21551, 22548, 23545, 24542, 25539, 26536, 27533, 28530, 29527, 30524, 31521, 32518, 33515, 34512, 35509, 36506, 37503, 38500, 39497, 40494, 41491, 42488, 43485, 44482, 45479, 46476, 47473, 48470, 49467)",
+    "SELECT id, price FROM items WHERE id IN (1227, 2224, 3221, 4218, 5215, 6212, 7209, 8206, 9203, 10200, 11197, 12194, 13191, 14188, 15185, 16182, 17179, 18176, 19173, 20170, 21167, 22164, 23161, 24158, 25155, 26152, 27149, 28146, 29143, 30140, 31137, 32134, 33131, 34128, 35125, 36122, 37119, 38116, 39113, 40110, 41107, 42104, 43101, 44098, 45095, 46092, 47089, 48086, 49083, 80)",
+    "SELECT id, price FROM items WHERE id IN (1840, 2837, 3834, 4831, 5828, 6825, 7822, 8819, 9816, 10813, 11810, 12807, 13804, 14801, 15798, 16795, 17792, 18789, 19786, 20783, 21780, 22777, 23774, 24771, 25768, 26765, 27762, 28759, 29756, 30753, 31750, 32747, 33744, 34741, 35738, 36735, 37732, 38729, 39726, 40723, 41720, 42717, 43714, 44711, 45708, 46705, 47702, 48699, 49696, 693)"
+   ]
+  },
+  {
+   "name": "sql_pk_range_100",
+   "sql": [
+    "SELECT id, price FROM items WHERE id BETWEEN 1001 AND 1100",
+    "SELECT id, price FROM items WHERE id BETWEEN 17001 AND 17100",
+    "SELECT id, price FROM items WHERE id BETWEEN 33001 AND 33100",
+    "SELECT id, price FROM items WHERE id BETWEEN 45001 AND 45100"
+   ]
+  },
+  {
+   "name": "sql_pk_range_5000_rows",
+   "sql": [
+    "SELECT id, price FROM items WHERE id BETWEEN 10001 AND 15000"
+   ]
+  },
+  {
+   "name": "sql_ix_in_rows",
+   "sql": [
+    "SELECT id, price FROM items WHERE cat IN (3, 17, 29) AND price < 20000 ORDER BY price, id LIMIT 200"
+   ]
+  },
+  {
+   "name": "sql_json_attr_filter",
+   "sql": [
+    "SELECT count(*) FROM items WHERE attrs->>'color' = 'red'",
+    "SELECT count(*) FROM items WHERE attrs->>'brand' = 'nord'"
+   ]
+  },
+  {
+   "name": "sql_json_agg",
+   "sql": [
+    "SELECT attrs->>'brand' AS brand, count(*) AS n, avg(price) AS price FROM items GROUP BY attrs->>'brand' ORDER BY brand"
+   ]
+  },
+  {
+   "name": "sql_fts_bm25_top20",
+   "sql": [
+    "SELECT id, bm25() AS score FROM items WHERE fts_match('carbon laptop') ORDER BY bm25() DESC LIMIT 20",
+    "SELECT id, bm25() AS score FROM items WHERE fts_match('steel kettle') ORDER BY bm25() DESC LIMIT 20"
+   ]
+  },
+  {
+   "name": "sql_olap_group_by",
+   "sql": [
+    "SELECT cat, count(*) AS n, sum(price) AS total, avg(qty) AS qty FROM items GROUP BY cat ORDER BY cat"
+   ]
+  },
+  {
+   "name": "explain_pk_point",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT title, price FROM items WHERE id = 7919"
+   ]
+  },
+  {
+   "name": "explain_ix_in_rows",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT id, price FROM items WHERE cat IN (3, 17, 29) AND price < 20000 ORDER BY price, id LIMIT 200"
+   ]
+  },
+  {
+   "name": "explain_json_attr_filter",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN ANALYZE SELECT count(*) FROM items WHERE attrs->>'color' = 'red'"
+   ]
+  }
+ ]
+}

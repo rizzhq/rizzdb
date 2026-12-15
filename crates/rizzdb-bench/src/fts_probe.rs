@@ -83,6 +83,27 @@ impl FtsProbeReport {
         );
         s
     }
+
+    /// Formats the report as one JSON object (`--json`): the timings and each query's p50.
+    pub fn render_json(&self) -> String {
+        let queries: Vec<serde_json::Value> = self
+            .queries
+            .iter()
+            .map(|&(name, p50_ms, hits)| serde_json::json!({"name": name, "p50_ms": p50_ms, "hits": hits}))
+            .collect();
+        serde_json::json!({
+            "rows": self.rows,
+            "vocab": self.vocab_size,
+            "fts_disk_bytes": self.fts_disk_bytes,
+            "fts_memory_bytes": self.fts_memory_bytes,
+            "load_ms": self.load_ms,
+            "index_ms": self.index_ms,
+            "open_ms": self.open_ms,
+            "queries": queries,
+            "update_per_doc_ms": self.update_per_doc_ms,
+        })
+        .to_string()
+    }
 }
 
 fn median_ms(mut samples_ns: Vec<u128>) -> f64 {
