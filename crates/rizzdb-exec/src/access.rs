@@ -1,5 +1,6 @@
 //! The access paths of one table scan (ADR-0079): primary-key points and ranges, ordered-index
-//! ranges and `IN` sets, and index extremes for `ORDER BY key LIMIT n`. The plan keeps what the
+//! ranges and `IN` sets, bitmap and JSON-path bitmap candidates, and index extremes for
+//! `ORDER BY key LIMIT n`. The plan keeps what the
 //! filter says about each column; the paths and their prices are resolved at execution, from
 //! the parameter values, the snapshot's indexes and its estimates, so a cached plan follows
 //! both. A path narrows the rows read; the filter still runs on every row it hands out unless
@@ -9,10 +10,11 @@ use std::ops::{Bound, Range};
 
 use rizzdb_core::ast::{CmpOp, Order};
 use rizzdb_core::{
-    ColumnId, DataType, IndexColumn, IndexId, IndexKind, KeyRange, Result, TableDef, Value,
+    ColumnId, DataType, IndexColumn, IndexId, IndexKind, KeyRange, Result, RowId, TableDef, Value,
+    ValueRange,
 };
 use rizzdb_sql::TypedExpr;
-use rizzdb_txn::IndexKeep;
+use rizzdb_txn::{Candidates, IndexKeep, JsonBitmapPred};
 
 use crate::cost::{
     BitmapCostInput, OrderedCostInput, estimate_bitmap_vs_scan, estimate_ordered_vs_scan,
@@ -34,6 +36,8 @@ pub(crate) struct Facts {
     cmps: Vec<(usize, CmpOp, TypedExpr)>,
     /// Conjuncts `column IN (...)`, or an `OR` of equalities of one column: `(slot, members)`.
     ins: Vec<(usize, Vec<Member>)>,
+    /// Conjuncts testing a scalar at a JSON path of a column.
+    json: Vec<JsonFact>,
     /// How many conjuncts the filter has.
     conjuncts: usize,
     /// The sort keys as table slots, when every key is a plain column.
@@ -41,6 +45,108 @@ pub(crate) struct Facts {
     /// Whether a limit may stop the read at the first rows of a matching order (no
     /// `DISTINCT`, and the plan has a limit).
     limited: bool,
+}
+
+/// A conjunct testing the scalar at `path` of the JSON column at `slot`, read as `target`
+/// (`JSON_TEXT(col, 'path') = v`, `JSON_INT(col, 'path') IN (...)`, ...).
+#[derive(Clone, Debug)]
+struct JsonFact {
+    slot: usize,
+    path: String,
+    target: DataType,
+    test: JsonTest,
+}
+
+#[derive(Clone, Debug)]
+enum JsonTest {
+    /// A comparison (not `<>`), the operator as seen from the path.
+    Cmp(CmpOp, TypedExpr),
+    In(Vec<Member>),
+}
+
+/// The JSON column slot, normalized path and scalar type of a scalar JSON-path read of a
+/// literal path.
+fn json_path(e: &TypedExpr) -> Option<(usize, String, DataType)> {
+    let TypedExpr::Func { name, args, .. } = e else {
+        return None;
+    };
+    let target = match name.as_str() {
+        "JSON_TEXT" => DataType::Text,
+        "JSON_INT" => DataType::Int64,
+        "JSON_FLOAT" => DataType::Float64,
+        "JSON_BOOL" => DataType::Bool,
+        _ => return None,
+    };
+    let [TypedExpr::Column(b), TypedExpr::Literal(Value::Text(p), _)] = args.as_slice() else {
+        return None;
+    };
+    let path = p.strip_prefix("$.").unwrap_or(p);
+    (b.depth == 0 && b.data_type == DataType::Json && !path.is_empty())
+        .then(|| (b.slot.0, path.to_owned(), target))
+}
+
+/// The JSON-path test conjunct `c` is.
+fn json_fact(c: &TypedExpr) -> Option<JsonFact> {
+    let is_value = |e: &TypedExpr| matches!(e, TypedExpr::Literal(..) | TypedExpr::Param { .. });
+    let ((slot, path, target), test) = match c {
+        TypedExpr::Cmp { op, lhs, rhs } if *op != CmpOp::Ne => {
+            if is_value(rhs) {
+                (json_path(lhs)?, JsonTest::Cmp(*op, (**rhs).clone()))
+            } else if is_value(lhs) {
+                (
+                    json_path(rhs)?,
+                    JsonTest::Cmp(op.flipped(), (**lhs).clone()),
+                )
+            } else {
+                return None;
+            }
+        }
+        TypedExpr::InSet {
+            expr,
+            values,
+            negated: false,
+        } if !values.is_empty() => {
+            let members = values.values().iter().cloned().map(Member::Value);
+            (json_path(expr)?, JsonTest::In(members.collect()))
+        }
+        TypedExpr::Func { name, args, .. } if name == "PG_IN_LIST" && args.len() > 1 => {
+            let members = args[1..]
+                .iter()
+                .map(|v| is_value(v).then(|| Member::Expr(v.clone())))
+                .collect::<Option<_>>()?;
+            (json_path(&args[0])?, JsonTest::In(members))
+        }
+        // `p = a OR p = b OR ...` over one path.
+        TypedExpr::Or(..) => {
+            let mut at = None;
+            let mut members = Vec::new();
+            let mut stack = vec![c];
+            while let Some(n) = stack.pop() {
+                if let TypedExpr::Or(a, b) = n {
+                    stack.push(b);
+                    stack.push(a);
+                    continue;
+                }
+                let f = json_fact(n)?;
+                let JsonTest::Cmp(CmpOp::Eq, v) = f.test else {
+                    return None;
+                };
+                let p = (f.slot, f.path, f.target);
+                if *at.get_or_insert_with(|| p.clone()) != p {
+                    return None;
+                }
+                members.push(Member::Expr(v));
+            }
+            (at?, JsonTest::In(members))
+        }
+        _ => return None,
+    };
+    Some(JsonFact {
+        slot,
+        path,
+        target,
+        test,
+    })
 }
 
 /// A member of an `IN` set: a constant or parameter of the query, or a value of a set.
@@ -166,6 +272,8 @@ impl Facts {
                 && let Some(set) = or_of_equalities(c)
             {
                 facts.ins.push(set);
+            } else if let Some(f) = json_fact(c) {
+                facts.json.push(f);
             }
         }
         facts
@@ -180,6 +288,8 @@ pub(crate) enum Read {
     Pk(KeyRange, IndexKeep),
     Index(IndexId, Vec<KeyRange>, IndexKeep),
     Bitmap(BitmapScan),
+    /// Rows by id, ascending.
+    Rows(Vec<RowId>),
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -518,6 +628,13 @@ pub(crate) fn choose(
         }
         _ => {}
     }
+    match json_read(facts, t, &indexes, rows, env, storage)? {
+        Some(Err(read)) => return Ok((read, false)),
+        Some(Ok((ids, cost))) if cost < best.0 => {
+            best = (cost, Read::Rows(ids), false);
+        }
+        _ => {}
+    }
 
     // Ordered indexes.
     for idx in indexes {
@@ -656,6 +773,111 @@ fn bitmap_read(
         },
         c.bitmap,
     ))))
+}
+
+/// A read with its cost on the full scan's scale.
+type Priced<T> = (T, f64);
+
+/// The rows the JSON-path bitmap indexes give for the JSON-path tests (the intersection over
+/// the indexes) and their cost on the full scan's scale; `Err(Nothing)` when a test matches
+/// nothing, `None` when no index answers a test or the scan is cheaper. A test whose value is
+/// of another type than the path's is left to the filter.
+fn json_read(
+    facts: &Facts,
+    t: &Target<'_>,
+    indexes: &[rizzdb_core::IndexDef],
+    rows: u64,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<std::result::Result<Priced<Vec<RowId>>, Read>>> {
+    if facts.json.is_empty() {
+        return Ok(None);
+    }
+    let mut set: Option<Candidates> = None;
+    let mut answered = 0;
+    for idx in indexes {
+        let Some(col) = idx.json_bitmap_column() else {
+            continue;
+        };
+        let mut ranges: Vec<(&str, DataType, ValueRange)> = Vec::new();
+        let mut sets: Vec<(&str, Vec<Value>)> = Vec::new();
+        for f in &facts.json {
+            if t.slots.get(f.slot) != Some(&col) {
+                continue;
+            }
+            match &f.test {
+                JsonTest::Cmp(op, e) => match key_value(e, f.target, env)? {
+                    KeyValue::Value(v) => {
+                        let (lower, upper) = match op {
+                            CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v)),
+                            CmpOp::Ge => (Bound::Included(v), Bound::Unbounded),
+                            CmpOp::Gt => (Bound::Excluded(v), Bound::Unbounded),
+                            CmpOp::Le => (Bound::Unbounded, Bound::Included(v)),
+                            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v)),
+                            CmpOp::Ne => continue,
+                        };
+                        let range = ValueRange {
+                            column: col,
+                            lower,
+                            upper,
+                        };
+                        ranges.push((&f.path, f.target, range));
+                    }
+                    KeyValue::Null => return Ok(Some(Err(Read::Nothing))),
+                    KeyValue::Foreign => {}
+                },
+                JsonTest::In(m) => match member_values(m, f.target, env)? {
+                    Some(v) if v.is_empty() => return Ok(Some(Err(Read::Nothing))),
+                    Some(v) => sets.push((&f.path, v)),
+                    None => {}
+                },
+            }
+        }
+        let preds: Vec<JsonBitmapPred<'_>> = ranges
+            .iter()
+            .map(|(path, target_type, range)| JsonBitmapPred::Range {
+                path,
+                target_type: *target_type,
+                range,
+            })
+            .chain(
+                sets.iter()
+                    .map(|(path, values)| JsonBitmapPred::Values { path, values }),
+            )
+            .collect();
+        if preds.is_empty() {
+            continue;
+        }
+        // An index that does not answer (not covering the snapshot) leaves the tests to
+        // another path.
+        if let Ok(s) = storage.json_bitmap(idx.id, &preds) {
+            answered += preds.len();
+            set = Some(match set {
+                Some(prev) => prev.and(&s),
+                None => s,
+            });
+        }
+    }
+    let Some(set) = set else {
+        return Ok(None);
+    };
+    if set.is_empty() {
+        return Ok(Some(Err(Read::Nothing)));
+    }
+    let c = estimate_bitmap_vs_scan(BitmapCostInput {
+        storage: t.def.storage,
+        rows,
+        candidates: set.len(),
+        scan_cols: t.read_cols,
+        fetch_cols: t.read_cols,
+        filter_conjuncts: facts.conjuncts,
+        residual_conjuncts: facts.conjuncts.saturating_sub(answered),
+        is_facet_fetch: false,
+    });
+    if c.bitmap > c.scan {
+        return Ok(None);
+    }
+    Ok(Some(Ok((set.iter().map(RowId::new).collect(), c.bitmap))))
 }
 
 /// The values of one bitmap condition, before they are resolved.

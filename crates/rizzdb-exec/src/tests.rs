@@ -268,6 +268,16 @@ impl Storage for Spy<'_> {
         self.reads.borrow_mut().push(format!("rows {}", ids.len()));
         Storage::rows_by_id(self.txn, t, ids, columns)
     }
+    fn json_bitmap(
+        &self,
+        i: rizzdb_core::IndexId,
+        preds: &[rizzdb_txn::JsonBitmapPred<'_>],
+    ) -> Result<rizzdb_txn::Candidates> {
+        self.reads
+            .borrow_mut()
+            .push(format!("json {}", preds.len()));
+        Storage::json_bitmap(self.txn, i, preds)
+    }
     fn fts_matched(
         &self,
         index: &str,
@@ -543,4 +553,56 @@ fn full_text_matches_read_their_rows_and_top_ranked_pages_their_page() {
         err.to_string().contains("bm25() with no arguments"),
         "{err}"
     );
+}
+
+#[test]
+fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
+    let e = engine();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "j".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "a".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut txn = e.begin();
+    for k in 0..2000_i64 {
+        let c = if k % 100 == 0 { "red" } else { "blue" };
+        let doc = format!(r#"{{"c":"{c}","n":{k}}}"#);
+        let a = Value::Json(rizzdb_core::Json::parse(&doc).unwrap());
+        txn.insert(t, Row::new(vec![Value::Int64(k), a])).unwrap();
+    }
+    txn.commit().unwrap();
+    // Flushed rows have an estimate to price the reads against.
+    e.checkpoint_flushing().unwrap();
+    e.create_json_bitmap_index("j_a", t, ColumnId::new(1))
+        .unwrap();
+    let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = 'red' ORDER BY k", &[]);
+    assert_eq!(ints(&rows), (0..2000).step_by(100).collect::<Vec<i64>>());
+    assert_eq!(reads, ["json 1", "rows 20"]);
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM j WHERE a->>'c' IN ('red', 'green') AND JSON_INT(a, 'n') < $1 ORDER BY k",
+        &[Value::Int64(300)],
+    );
+    assert_eq!(ints(&rows), [0, 100, 200]);
+    assert_eq!(reads, ["json 2", "rows 3"]);
+    let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = $1", &[Value::Null]);
+    assert!(rows.is_empty());
+    assert!(reads.is_empty(), "{reads:?}");
+    // Most rows match: the scan is cheaper than fetching them by id.
+    let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = 'blue'", &[]);
+    assert_eq!(rows.len(), 1980);
+    assert_eq!(reads, ["json 1", "scan"]);
 }

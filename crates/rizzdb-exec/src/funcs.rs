@@ -30,7 +30,7 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 89] = [
+pub const SCALAR_FUNCTIONS: [&str; 96] = [
     "ABS",
     "ARRAY_TO_STRING",
     "ARRAY_UPPER",
@@ -60,7 +60,14 @@ pub const SCALAR_FUNCTIONS: [&str; 89] = [
     "IS_DISTINCT_FROM",
     "IS_NOT_DISTINCT_FROM",
     "JSONB_BUILD_OBJECT",
+    "JSON_BOOL",
     "JSON_BUILD_OBJECT",
+    "JSON_EXTRACT",
+    "JSON_FIELD",
+    "JSON_FIELD_TEXT",
+    "JSON_FLOAT",
+    "JSON_INT",
+    "JSON_TEXT",
     "LEAST",
     "LEFT",
     "LENGTH",

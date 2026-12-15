@@ -4,12 +4,13 @@
 
 use std::sync::Arc;
 
+use rizzdb_core::ctx::Reservation;
 use rizzdb_core::{
     Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, RowId, TableDef, TableId,
     Value, ValueRange,
 };
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
-use rizzdb_txn::{Candidates, Txn};
+use rizzdb_txn::{Candidates, JsonBitmapPred, Txn};
 
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
 pub type Batches<'a> = Box<dyn Iterator<Item = Result<Batch>> + 'a>;
@@ -105,6 +106,13 @@ pub trait Storage {
     ///
     /// The read's error.
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
+
+    /// The rows (sequences) JSON-path bitmap index `i` holds for each of `preds`.
+    ///
+    /// # Errors
+    ///
+    /// `NotCovered` when the index does not cover the snapshot; the read's error.
+    fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates>;
 
     /// The rows (sequences) the full-text `query` matches in index `index`, among `within`.
     ///
@@ -252,6 +260,10 @@ impl Storage for Txn<'_> {
         Txn::fetch_rows_columns(self, t, ids, columns)
     }
 
+    fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
+        Txn::json_bitmap_eval(self, i, preds)
+    }
+
     fn fts_matched(
         &self,
         index: &str,
@@ -275,6 +287,31 @@ impl Storage for Txn<'_> {
             Txn::fts_rank_scored(self, index, query, within, limit)
         }
     }
+}
+
+/// Rows fetched per batch of a read by row id.
+const FETCH_ROWS: usize = 1_024;
+
+/// The rows of `t` among `ids` (ascending), fetched a batch at a time; `held` stays reserved
+/// while the read lasts.
+pub(crate) fn rows_by_ids<'a>(
+    storage: &'a dyn Storage,
+    t: TableId,
+    columns: &'a [ColumnId],
+    ids: Vec<RowId>,
+    held: Option<Reservation<'a>>,
+) -> Batches<'a> {
+    let mut at = 0;
+    Box::new(std::iter::from_fn(move || {
+        let _held = &held;
+        if at >= ids.len() {
+            return None;
+        }
+        let end = ids.len().min(at + FETCH_ROWS);
+        let chunk = &ids[at..end];
+        at = end;
+        Some(storage.rows_by_id(t, chunk, columns))
+    }))
 }
 
 /// A primary-key range read in key order, the transaction's own writes merged: one chunk

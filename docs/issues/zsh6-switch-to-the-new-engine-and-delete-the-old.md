@@ -23,3 +23,7 @@ switch (seen running the push suite with `RIZZDB_ENGINE=new`):
 
 - `SqlQueryStats` (`rows_fetched`, the physical plan line) and `EXPLAIN ANALYZE` counters are the
   old engine's; tests reading them need the new engine's equivalents.
+- The old engine walks an ordered index intersected with JSON-path bitmap candidates for
+  `ORDER BY key LIMIT n` under a JSON-path filter (`JsonOrderedTopNScan`); the new engine
+  reads the candidates or the index range and sorts. Same rows; decide at the switch
+  whether the walk is worth a path of its own.
