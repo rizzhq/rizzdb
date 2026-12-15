@@ -982,6 +982,7 @@ fn keys_matching(
     let items = def
         .primary_key
         .iter()
+        // ast: builds a statement for the binder.
         .map(|id| SelectItem::Column {
             col: ColRef {
                 table: None,
@@ -1081,6 +1082,7 @@ fn row_ids_matching_keyless(
     let select = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
+        // ast: builds a statement for the binder.
         items: vec![SelectItem::Column {
             col: ColRef {
                 table: None,
@@ -1198,6 +1200,7 @@ fn plan_dml_target(
     let select = SelectStmt {
         ctes: Vec::new(),
         distinct: false,
+        // ast: builds a statement for the binder.
         items: vec![SelectItem::Column {
             col: ColRef {
                 table: None,
