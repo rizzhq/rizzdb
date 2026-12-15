@@ -72,7 +72,7 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 | --- | --- | --- |
 | **Loom** | `loom_*` in `rizzdb-{log,txn,lsm,index}` (`--cfg loom --release`) | Exhaustively explores thread interleavings of small atomic/lock-free state machines (publication, handoffs, reader exclusion) where OS thread tests would miss rare reorderings. |
 | **Shuttle** | `shuttle_*` in `rizzdb-txn` (`--cfg shuttle --release`) | Runs deterministic probabilistic concurrency testing (PCT) schedules directly over production `EngineInner` + `SimVfs` (MVCC FCW/GC, `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, `Engine::close`). Prefer Shuttle over sleep-based OS-thread tests for engine-level concurrency. |
-| **Custom-allocator memory bounds** | Top-level `backfill_memory.rs`, `capture_bound.rs`, `block_charge.rs`, `sim_pages.rs`, `column_scan.rs` | Standalone binaries that install `stats_alloc` as `#[global_allocator]` to prove strict bounded-memory invariants (cannot share a binary with other tests because Rust allows only one global allocator per binary). |
+| **Custom-allocator memory bounds** | Top-level `backfill_memory.rs`, `capture_bound.rs`, `block_charge.rs`, `sim_pages.rs`, `column_scan.rs` | Standalone binaries that install `stats_alloc` as `#[global_allocator]` to prove strict bounded-memory invariants (cannot share a binary with other tests because Rust allows only one global allocator per binary). SQL memory-budget tests need distinct payloads well past `FREE_BYTES` (256 KiB): a query's first bytes are never charged and repeated `Text` values are dictionary-encoded, so small or identical rows pass without exercising the pool. |
 | **Exhaustive crash & stress tests** | `crates/*/tests/slow/`, `mod slow`, `slow_*`, `scripts/crash-campaign.py` (`crash-campaign.yml`) | Crash-at-every-operation loops, bit-flip sweeps, and 300-run multi-seed crash/restart campaigns (`rizzdb-experiment crash`) across `reference`/`lsm`/`column` with `Async` commits and backup streams enabled. |
 
 ### Layer 4 — Wire & On-Disk Decoders (Fuzz Corpus & Smoke)
@@ -109,8 +109,9 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 ### Everyday Commands
 
 ```bash
-# 1. Fast iteration on a single crate while developing
+# 1. Fast iteration on a single crate while developing (clippy too: pre-push runs it)
 cargo nextest run -p rizzdb-txn --profile ci
+cargo clippy -p rizzdb-txn --all-targets
 
 # 2. Local pre-push gate (1:1 parity with push ci.yml `fast`; auto-enables mold/lld on Linux x86_64)
 scripts/check-closeout.py --pre-push
@@ -127,6 +128,9 @@ For targeted non-Rust checks:
 - Python/tooling changes: `scripts/check-scripts.py`
 - Frontend changes: `(cd web && npm run check)`
 - Live PG / driver / ORM / fuzz suites locally: `scripts/verify-pg-compat.py`, `scripts/test-pg-drivers.py`, `scripts/verify-orm-compat.py`, `scripts/fuzz-smoke.py`, `scripts/crash-campaign.py`.
+- pgwire protocol or result-type changes: run `scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server` (about a minute; needs `pip install "psycopg[binary]" sqlalchemy pytest`) and `scripts/verify-pg-compat.py` before pushing: push CI does not run them.
+- One `pg_regress` file against a local PostgreSQL: `scripts/verify-pg-compat.py --pg-regress-file <file> --pg-bin <dir> --expect-pg-major <n>` after `pip install "psycopg[binary]"`; `initdb` refuses root, so run it as an unprivileged user (`useradd`, `su`).
+- SQL plan text (`EXPLAIN`, `EXPLAIN ANALYZE`) is also covered by the `rizzdb` facade crate: include `-p rizzdb` in targeted runs of `rizzdb-query`/`rizzdb-sql` changes.
 
 ---
 
@@ -138,6 +142,7 @@ For targeted non-Rust checks:
   ```
   `RIZZDB_SEED` always overrides `RIZZDB_SEED_CAP` and executes the exact failing seed/branch.
 - **Reproduce storage-mode failures:** prepend `RIZZDB_STORAGE=column` or `RIZZDB_LSM_TINY=1`, or add `--cargo-profile release-checked` / `--release`.
+- **Find where a statement holds memory:** run it against a release `rizzdb-server` and, once its RSS passes a threshold, take the connection thread's stack (`gdb -p <pid> -batch -ex "thread apply all bt"`); the frame that grows the buffer names the layer, faster than guessing from the code.
 - **Attach a debugger with DWARF symbols:** `[profile.dev]` defaults to `debug = 0` for compile speed; override on demand with `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `2`).
 - **Find slow tests in `[profile.ci]`:**
   ```bash
