@@ -19,8 +19,9 @@ use crate::txn::Txn;
 /// of the rows read so far (the first batch takes [`FIRST_BATCH_ROWS`]).
 const BATCH_BYTES: usize = 256 * 1024;
 
-/// The rows of a cursor's first batch, before any row's width is known.
-const FIRST_BATCH_ROWS: usize = 256;
+/// The rows of a cursor's first batch, before any row's width is known: few, so that a range of
+/// wide rows (megabytes each) is not read whole before its width is (ADR-0067).
+const FIRST_BATCH_ROWS: usize = 4;
 
 /// The rows of a range as bounded batches in `RowId` order ([`Txn::scan_range_cursor`],
 /// [`Txn::index_ranges_cursor`]). An iterator of batches; after an error it ends.

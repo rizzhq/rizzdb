@@ -3,7 +3,7 @@ id: ADR-0067
 title: "Pull-based row cursors for key and ordered-index ranges"
 status: accepted
 created: 2026-12-14
-issues: [ISS-4gts, ISS-v17h, ISS-05x7]
+issues: [ISS-4gts, ISS-v17h, ISS-05x7, ISS-vtqh]
 ---
 
 # ADR-0067 — Pull-based row cursors for key and ordered-index ranges
@@ -74,3 +74,17 @@ fetches of DML size each chunk from the rows already read (16 ids first). A row 
 dictionary, kept across chunks, is materialized past 1 MiB of strings. The 4 MiB figure keeps
 narrow-row chunks at their row bound (8 KiB rows still fill 512 rows) while holding a wide-row
 statement near one chunk.
+
+### 2026-12-15, ISS-vtqh
+
+Two reads still sized their first batch by rows before any row's width was known. A row cursor's
+first batch takes 4 rows instead of 256 (256 rows of 1 MiB were a 256 MB batch); its later
+batches keep their byte sizing. A column-primary group slice was sized by rows only and its rows
+were not counted toward the chunk's bytes, so one slice could decode a whole group of wide rows.
+A slice now takes at most the sequences whose output values fit in what is left of the chunk's 4
+MiB, estimated from the group's stored output chunks times 8 (an FSST code decodes to at most 8
+bytes) spread over its entries; a group whose estimate fits is sliced as before (nearly every
+group, so the slices the fast paths rely on are unchanged), and the rows a slice adds count
+toward the chunk's bytes. Found by the resource oracle (ADR-0085): a key-range read and a
+column-store full scan of 1 MiB rows each held about 105 MB under an 8 MiB pool; they now hold
+about 9 MB.

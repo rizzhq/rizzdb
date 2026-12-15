@@ -308,6 +308,29 @@ impl Out {
     }
 }
 
+/// About the bytes of the rows `from..` of `columns`: their variable-length payloads and 16 per
+/// row, as [`Out::count_values`] counts (dictionary codes: the dictionary is bounded apart).
+fn appended_bytes(columns: &[Column], from: usize) -> usize {
+    let mut bytes = 0usize;
+    let mut rows = 0;
+    for col in columns {
+        let heap: usize = match col.data() {
+            ColumnVec::Text(v) => v.get(from..).unwrap_or(&[]).iter().map(|s| s.len()).sum(),
+            ColumnVec::Json(v) => v
+                .get(from..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|j| j.as_str().len())
+                .sum(),
+            ColumnVec::Bytes(v) => v.get(from..).unwrap_or(&[]).iter().map(|b| b.len()).sum(),
+            _ => 0,
+        };
+        bytes = bytes.saturating_add(heap);
+        rows = rows.max(col.len().saturating_sub(from));
+    }
+    bytes.saturating_add(rows * 16)
+}
+
 /// About the heap bytes of `v` (its inline size not counted).
 fn value_heap_bytes(v: &Value) -> usize {
     match v {
@@ -1239,8 +1262,14 @@ impl ColumnChunks for LsmColumnScan {
                 }
                 self.load(i)?;
             }
-            // Step 4: the slice below `b`.
-            let (units, through) = self.slice(i, b, max - examined, &mut out)?;
+            // Step 4: the slice below `b`, of at most the sequences whose output values fit in
+            // the chunk (a group of wide rows is sliced, not decoded whole).
+            let room = self.slice_room(i, out.bytes).unwrap_or(usize::MAX);
+            let before = out.row_ids.len();
+            let (units, through) = self.slice(i, b, (max - examined).min(room), &mut out)?;
+            out.bytes = out
+                .bytes
+                .saturating_add(appended_bytes(&out.columns, before));
             examined += units;
             last = Some(through);
         }

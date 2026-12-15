@@ -442,5 +442,19 @@ fn wide_row_streams_hand_over_byte_bounded_batches() {
             assert_eq!(rows, usize::try_from(N).unwrap(), "{name} {read}");
             assert!(batches >= 6, "{name} {read}: {batches} batches");
         }
+        // A key range's cursor: its first batch, read before the rows' width is known, takes
+        // a few rows, not hundreds of megabyte-wide ones (later batches are sized by bytes).
+        let first = tx
+            .scan_range_cursor(t, &KeyRange::all(), &IndexKeep::All, &cols)
+            .unwrap()
+            .next()
+            .expect("a first batch")
+            .unwrap();
+        let bytes = rizzdb_core::query_memory::batch_bytes(&first);
+        assert!(
+            bytes <= 6 * WIDE,
+            "{name} scan_range_cursor: the first batch of {} rows holds {bytes} bytes",
+            first.len()
+        );
     }
 }

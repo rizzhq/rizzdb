@@ -195,6 +195,10 @@ fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
     }
 }
 
+/// How many bytes one stored byte of an output chunk may decode to (an FSST code expands to at
+/// most 8 bytes): the bound [`LsmColumnScan::slice_room`] sizes slices by.
+const DECODED_PER_STORED: usize = 8;
+
 impl LsmColumnScan {
     // ----- chunk access ---------------------------------------------------------------
 
@@ -458,6 +462,35 @@ impl LsmColumnScan {
             }
         }
         cs
+    }
+
+    /// The most sequences a slice of source `i`'s loaded group may take so that the output
+    /// values it adds to a chunk holding `used` bytes stay near [`super::CHUNK_BYTES`] (ADR-0067):
+    /// `None` when the group's output chunks fit whole, as nearly every group's do. The output
+    /// is estimated from the chunks' stored bytes times [`DECODED_PER_STORED`] (FSST text expands
+    /// at most that much), spread evenly over the group's entries.
+    pub(super) fn slice_room(&self, i: usize, used: usize) -> Option<usize> {
+        let Source::Groups(g) = &self.sources[i] else {
+            return None;
+        };
+        let l = g.loaded.as_ref()?;
+        let meta = &l.run.groups()[l.g];
+        let stored: usize = self.slots[..self.columns]
+            .iter()
+            .enumerate()
+            .filter(|(k, c)| !self.reads[*k].0 && **c < usize::from(meta.slots))
+            .map(|(_, &c)| {
+                let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
+                meta.chunk_lens[id.index()] as usize
+            })
+            .sum();
+        let decoded = stored.saturating_mul(DECODED_PER_STORED);
+        let room = super::CHUNK_BYTES.saturating_sub(used);
+        if decoded <= room {
+            return None;
+        }
+        let entries = meta.entries as usize;
+        Some((entries.saturating_mul(room) / decoded).max(1))
     }
 
     /// Hints the chunks of source `i`'s next [`HINT_AHEAD`] groups after its current one (across

@@ -4,6 +4,7 @@ title: "A counting allocator for `rizzdb-memory`"
 status: accepted
 created: 2026-11-16
 note: "(Phase 22)"
+issues: [ISS-vtqh]
 ---
 
 # ADR-0028 — A counting allocator for `rizzdb-memory`
@@ -90,3 +91,15 @@ comparable.
   `allow`.
 - `stats_alloc` stays for the allocation tests (`capture_bound.rs`, `block_charge.rs`,
   `sim_pages.rs`), which measure live bytes only.
+
+## Amendments
+
+### 2026-12-15, ISS-vtqh
+
+`CountingAlloc` also has an optional hard cap on the live bytes (`set_cap`): the first
+allocation that would take them past it fails (returns null, so the process aborts with Rust's
+allocation-failure message), and that failure removes the cap, so the abort's message and
+backtrace can still allocate. A failed `realloc` leaves its block allocated, as its contract
+requires. The resource oracle (ADR-0085) is its second user, as its test binary's global
+allocator; `rizzdb-memory` never sets a cap, so its figures are unchanged. Still the only
+`unsafe` code of the repository.
