@@ -28,3 +28,7 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-15 (ISS-pygb): A new bench suite in scripts/bench/gce_startup.py needs its cases added by hand to scripts/tests/fixtures/gce_startup_suites.json (also the 'list' cases); there is no recorder command, so each new suite costs a failing test and a scratch script.
+- 2026-12-15 (ISS-pygb): The milestone protocol names 'rizzdb-sqlbench' as a suite, but the repository holds no sqlbench query plan (only scripts/bench/compare/compare.py uses the binary); a prototype cannot be measured 'on rizzdb-sqlbench' without choosing queries itself.
+- 2026-12-15 (ISS-pygb): scripts/bench/manifest.py refuses to write while any bench VM is active, so with two runs queued back to back the first run's results commit cannot include its runs.tsv lines.
