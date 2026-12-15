@@ -577,6 +577,27 @@ pub enum TypedExpr {
 }
 
 impl TypedExpr {
+    /// `expr [NOT] IN (values)` over the values of a subquery's one column of type
+    /// `data_type` (its `NULL`s included).
+    #[must_use]
+    pub fn in_values(
+        expr: TypedExpr,
+        values: impl IntoIterator<Item = Value>,
+        data_type: DataType,
+        negated: bool,
+    ) -> Self {
+        let mut values = values.into_iter().peekable();
+        let mut set = crate::parser::InValueSet::new(values.peek().is_some().then_some(data_type));
+        for v in values {
+            set.insert(v);
+        }
+        Self::InSet {
+            expr: Box::new(expr),
+            values: Arc::new(set),
+            negated,
+        }
+    }
+
     /// Calls `f` on each direct child expression, subquery bodies aside.
     pub fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut TypedExpr)) {
         match self {

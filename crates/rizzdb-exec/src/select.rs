@@ -63,6 +63,18 @@ enum Source {
     Aggregate(Box<Aggregate>),
     /// The rows of joined tables, `WHERE` applied.
     Join(Box<JoinPlan>),
+    /// The output rows of a derived table.
+    Derived(Box<SelectPlan>),
+    /// The rows of `UNION` arms: those up to the last arm without `ALL` distinct among
+    /// themselves, the later ones appended.
+    Union(Box<Union>),
+}
+
+#[derive(Clone, Debug)]
+struct Union {
+    arms: Vec<SelectPlan>,
+    /// How many arms from the first are made distinct together.
+    distinct_arms: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +98,9 @@ struct TableSource {
 
 /// Plans `s`, or `None` when its shape is outside the engine's slices.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
+    if !s.unions.is_empty() && s.ctes.is_empty() && s.outer_refs.is_empty() {
+        return plan_union(s, columns);
+    }
     if !s.ctes.is_empty() || !s.unions.is_empty() || !s.outer_refs.is_empty() {
         return None;
     }
@@ -93,6 +108,62 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
         return plan_aggregate(s, columns);
     }
     plan_rows(s, columns)
+}
+
+/// Plans `s` with `UNION` arms: the first arm is `s` without them and its `ORDER BY`, `OFFSET`
+/// and `LIMIT`, which order and cut the union's rows (by output columns only).
+fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectPlan> {
+    let mut first = s.clone();
+    first.unions.clear();
+    first.order_by.clear();
+    (
+        first.limit,
+        first.offset,
+        first.limit_expr,
+        first.offset_expr,
+    ) = (None, None, None, None);
+    let mut arms = vec![plan(&first, columns)?];
+    for u in &s.unions {
+        arms.push(plan(&u.select, columns)?);
+    }
+    let distinct_arms = s.unions.iter().rposition(|u| !u.all).map_or(0, |i| i + 2);
+    let mut sort = Vec::new();
+    for o in &s.order_by {
+        match &o.target {
+            BoundOrderTarget::OutputSlot(slot) => sort.push((slot.0, o.order)),
+            BoundOrderTarget::Expr(_) => return None,
+        }
+    }
+    let outputs: Vec<TypedExpr> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, t))| {
+            TypedExpr::Column(rizzdb_sql::ColumnBinding {
+                scope: rizzdb_sql::ScopeId(0),
+                slot: SlotId(i),
+                depth: 0,
+                data_type: *t,
+            })
+        })
+        .collect();
+    let mut shape = s.clone();
+    shape.distinct = false;
+    let exprs: Vec<&TypedExpr> = s.limit_expr.iter().chain(s.offset_expr.iter()).collect();
+    if !exprs.iter().all(|e| covered(e)) {
+        return None;
+    }
+    finish(
+        Source::Union(Box::new(Union {
+            arms,
+            distinct_arms,
+        })),
+        &shape,
+        columns,
+        None,
+        outputs,
+        sort,
+        None,
+    )
 }
 
 /// Plans the aggregating `s`: its rows are the aggregation's.
@@ -224,6 +295,11 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 fts,
             }))
         }
+        Some(BoundFrom::Subquery {
+            query,
+            columns: cols,
+            ..
+        }) => Source::Derived(Box::new(plan(query, cols)?)),
         Some(_) => return None,
     };
     let point = match &source {
@@ -457,6 +533,8 @@ impl SelectPlan {
             || match &self.source {
                 Source::Aggregate(a) => a.reads_clock(),
                 Source::Join(j) => j.reads_clock(),
+                Source::Derived(d) => d.reads_clock(),
+                Source::Union(u) => u.arms.iter().any(SelectPlan::reads_clock),
                 _ => false,
             }
     }
@@ -471,6 +549,8 @@ impl SelectPlan {
             Source::OneRow => Box::new(std::iter::empty()),
             Source::Aggregate(a) => Box::new(a.tables()),
             Source::Join(j) => Box::new(j.tables()),
+            Source::Derived(d) => d.tables(),
+            Source::Union(u) => Box::new(u.arms.iter().flat_map(SelectPlan::tables)),
         }
     }
 
@@ -685,6 +765,20 @@ impl SelectPlan {
             Source::Table(t) => t,
             Source::OneRow => return Ok((Input::OneRow(true), false)),
             Source::Join(j) => return Ok((Input::Join(Box::new(j.open(*env, storage)?)), false)),
+            Source::Derived(d) => return Ok((Input::Derived(d.run(*env, storage)?), false)),
+            Source::Union(u) => {
+                let rows = UnionRows {
+                    arms: &u.arms,
+                    distinct_arms: u.distinct_arms,
+                    next: 0,
+                    current: None,
+                    env: *env,
+                    storage,
+                    seen: HashSet::new(),
+                    held: Reservation::new(env.rc),
+                };
+                return Ok((Input::Derived(Box::new(rows)), false));
+            }
             Source::Aggregate(a) => {
                 let (rows, held) = a.fold(*env, storage)?;
                 return Ok((
@@ -918,6 +1012,8 @@ enum Input<'a> {
     OneRow(bool),
     Table(Batches<'a>),
     Join(Box<crate::join::Joined<'a>>),
+    /// Batches of output rows of another plan.
+    Derived(Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>),
     /// Rows already made, and the memory they hold.
     Rows {
         rows: std::vec::IntoIter<ResultBatch>,
@@ -934,6 +1030,12 @@ impl Iterator for Input<'_> {
             Input::OneRow(left) => std::mem::take(left).then(|| Ok(nulls(1))),
             Input::Rows { rows, .. } => rows.next().map(Ok),
             Input::Join(j) => j.next(),
+            Input::Derived(d) => loop {
+                match d.next()? {
+                    Ok(b) if b.is_empty() => {}
+                    other => return Some(other),
+                }
+            },
             Input::Table(batches) => loop {
                 let batch: Batch = match batches.next()? {
                     Ok(b) => b,
@@ -949,6 +1051,75 @@ impl Iterator for Input<'_> {
                 return Some(Ok(ResultBatch::new(batch.columns)));
             },
         }
+    }
+}
+
+/// The rows of a union's arms, one arm after the other.
+struct UnionRows<'a> {
+    arms: &'a [SelectPlan],
+    distinct_arms: usize,
+    next: usize,
+    current: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    seen: HashSet<Vec<SqlSetKey>>,
+    held: Reservation<'a>,
+}
+
+impl Iterator for UnionRows<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.current.is_none() {
+                let arm = self.arms.get(self.next)?;
+                self.next += 1;
+                match arm.run(self.env, self.storage) {
+                    Ok(rows) => self.current = Some(rows),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            let batch = match self.current.as_mut().and_then(Iterator::next) {
+                Some(Ok(b)) => b,
+                Some(Err(e)) => return Some(Err(e)),
+                None => {
+                    self.current = None;
+                    continue;
+                }
+            };
+            if self.next > self.distinct_arms {
+                return Some(Ok(batch));
+            }
+            match self.distinct(batch) {
+                Ok(Some(b)) => return Some(Ok(b)),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+impl UnionRows<'_> {
+    /// The rows of `batch` not seen before.
+    fn distinct(&mut self, batch: ResultBatch) -> Result<Option<ResultBatch>> {
+        let mut new = Vec::new();
+        for i in 0..batch.len() {
+            let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+            let key: Vec<SqlSetKey> = row.iter().cloned().map(SqlSetKey).collect();
+            if self.seen.contains(&key) {
+                continue;
+            }
+            self.held.grow(row_bytes(&row))?;
+            self.seen.insert(key);
+            new.push(i);
+        }
+        Ok(match new.len() {
+            0 => None,
+            n if n == batch.len() => Some(batch),
+            _ => Some(ResultBatch::new(
+                batch.columns().iter().map(|c| c.gather(&new)).collect(),
+            )),
+        })
     }
 }
 
