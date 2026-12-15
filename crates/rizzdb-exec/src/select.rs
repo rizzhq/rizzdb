@@ -10,7 +10,7 @@ use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{
     Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, SqlSetKey, TableDef,
-    TableId, Value,
+    TableId, Value, ValueRange,
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
@@ -70,6 +70,8 @@ struct TableSource {
     /// The columns the plan reads, in slot order.
     columns: Vec<ColumnId>,
     facts: Facts,
+    /// The value ranges a table scan keeps rows inside of.
+    ranges: Vec<ValueRange>,
     /// The full-text calls, computed as the columns after `columns`.
     fts: Option<Fts>,
 }
@@ -144,6 +146,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
                 .filter(|s| **s < base)
                 .map(|s| slots[*s])
                 .collect();
+            let ranges = facts.literal_ranges(def, &slots);
             let fts = has_fts.then(|| fts_of(s, calls, filter.as_ref(), &outputs, &sort, base));
             for e in outputs.iter_mut().chain(filter.iter_mut()) {
                 remap(e, &read);
@@ -155,6 +158,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
                 slots,
                 columns,
                 facts,
+                ranges,
                 fts,
             }))
         }
@@ -473,7 +477,7 @@ impl SelectPlan {
     ) -> Result<Batches<'a>> {
         let columns: &'a [ColumnId] = &t.columns;
         Ok(match read {
-            Read::Full => storage.scan(t.table, columns, &[])?,
+            Read::Full => storage.scan(t.table, columns, &t.ranges)?,
             Read::Nothing => Box::new(std::iter::empty()),
             Read::Points(keys) => {
                 Box::new(std::iter::once(storage.pk_points(t.table, &keys, columns)))
@@ -483,7 +487,7 @@ impl SelectPlan {
             // An index that stopped covering the snapshot since the choice: the scan reads
             // the same rows.
             Read::Bitmap(scan) => match storage.bitmap_scan(&scan, columns) {
-                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &[])?,
+                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &t.ranges)?,
                 other => Box::new(std::iter::once(other)),
             },
             Read::Rows(ids) => {
