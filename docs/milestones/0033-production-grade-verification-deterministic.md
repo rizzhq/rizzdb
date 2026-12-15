@@ -15,7 +15,7 @@ S3 ShardStore model-based conformance, SQLite fault and coverage discipline, con
 and do it before `MS-0025` replication so new protocol code lands inside a simulator rather than
 being retrofitted. Gaps closed, by priority:
 
-- **Deterministic simulation (`ISS-z1aa`, `ISS-5twg`):** build the seeded executor ADR-0011
+- **Deterministic simulation (`ISS-5twg`; `ISS-z1aa` moved to `MS-0037`):** build the seeded executor ADR-0011
   promised but never shipped, then a whole-engine simulator with a workload generator, fault
   injection, `rizzdb-model` oracle, liveness checks, and one-line seed reproduction.
 - **Stateful and metamorphic testing (`ISS-fv1n`, `ISS-hktr`):** shrinking operation-sequence tests

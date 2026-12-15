@@ -1,0 +1,15 @@
+---
+id: ISS-zsh6
+title: "Switch to the new engine and delete the old routes and their lints"
+status: planned
+priority: P1
+milestone: MS-0038
+depends: [ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb]
+created: 2026-12-15
+---
+
+# ISS-zsh6 — Switch to the new engine and delete the old routes and their lints
+
+## Goal
+
+Make the new engine the only one: delete the old execution routes, the thread-local budget and cancel plumbing, and the marker lints that module visibility replaced. Gate: all PostgreSQL, driver and ORM suites green, the four benchmark suites within 10%, and less production code in the SQL and execution crates than before the milestone.
