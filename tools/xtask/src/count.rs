@@ -59,6 +59,7 @@ const TEST_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/lsm/tests.rs",
     "crates/rizzdb-txn/src/pipeline_loom.rs",
     "crates/rizzdb-txn/src/shuttle_tests.rs",
+    "crates/rizzdb-txn/src/sim_history_tests.rs",
     "crates/rizzdb-txn/src/sync_tests.rs",
 ];
 
