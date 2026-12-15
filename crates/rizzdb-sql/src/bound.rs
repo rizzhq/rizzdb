@@ -528,7 +528,7 @@ fn update_clauses(
         };
         out.push((id, assign));
     }
-    let checks = bind_checks(def)?;
+    let checks = crate::row_bind::bind_checks(def)?;
     let returning = returning
         .map(|items| crate::row_bind::bind_returning(def, items, params))
         .transpose()?;
@@ -555,27 +555,6 @@ fn bind_default(sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
             params: false,
         },
     )
-}
-
-/// The table's `CHECK` constraints, bound over its row.
-fn bind_checks(
-    def: &rizzdb_core::TableDef,
-) -> Result<Vec<(Option<String>, crate::row_bind::BoundRowExpr)>> {
-    let binder = crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Table(def))?;
-    let check = crate::row_bind::RowClause {
-        place: "in CHECK constraint",
-        params: false,
-    };
-    def.constraints
-        .checks
-        .iter()
-        .map(|c| {
-            Ok((
-                c.name.clone(),
-                binder.bind(&crate::parser::parse_sql_expr(&c.expr)?, check)?,
-            ))
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,7 +679,7 @@ fn bind_insert(
         .collect::<Result<_>>()?;
     Ok(BoundStatement::Insert(Box::new(BoundInsert {
         table: table_id,
-        checks: bind_checks(&def)?,
+        checks: crate::row_bind::bind_checks(&def)?,
         def,
         slots,
         source,

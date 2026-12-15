@@ -1,0 +1,384 @@
+//! Referential integrity of writes (ADR-0056): a written child row's foreign keys must find
+//! their parent keys (`MATCH SIMPLE`: a `NULL` column passes), and a deleted or re-keyed parent
+//! row applies each referencing key's action (`RESTRICT`, `NO ACTION`, `CASCADE`,
+//! `SET NULL`), recursively.
+
+use rizzdb_core::ctx::{Reservation, Resources};
+use rizzdb_core::{
+    ColumnId, Error, ForeignKeyAction, ForeignKeyConstraint, Result, Row, RowId, TableDef, TableId,
+    Value,
+};
+use rizzdb_txn::Txn;
+
+use crate::expr::Env;
+
+/// The deepest chain of cascades a statement may start: a cyclic graph fails rather than
+/// recurse without bound.
+const MAX_CASCADE_DEPTH: usize = 64;
+
+/// The constraint name a violation reports: its own, else PostgreSQL's
+/// `{table}_{col1}_{col2}_fkey`.
+fn display_name(def: &TableDef, fk: &ForeignKeyConstraint) -> String {
+    if let Some(name) = &fk.name {
+        return name.clone();
+    }
+    let cols: Vec<&str> = fk
+        .columns
+        .iter()
+        .map(|cid| def.columns[cid.index()].name.as_str())
+        .collect();
+    format!("{}_{}_fkey", def.name, cols.join("_"))
+}
+
+fn sorted(cols: &[ColumnId]) -> Vec<ColumnId> {
+    let mut out = cols.to_vec();
+    out.sort();
+    out
+}
+
+/// Every live table's foreign key that references `parent`.
+fn referencing(txn: &Txn<'_>, parent: TableId) -> Vec<(TableDef, ForeignKeyConstraint)> {
+    let mut out = Vec::new();
+    for t in txn.live_tables() {
+        for fk in &t.constraints.foreign_keys {
+            if fk.parent_table == parent {
+                out.push((t.clone(), fk.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the parent table holds the key `vals` in `columns`, registering the read for
+/// commit-time coordination (ADR-0017) through its primary key or a unique index.
+fn parent_key_exists(
+    txn: &mut Txn<'_>,
+    parent: TableId,
+    columns: &[ColumnId],
+    vals: &[Value],
+) -> Result<bool> {
+    let def = txn.table_def(parent)?;
+    if def.has_primary_key() && columns.len() == def.primary_key.len() {
+        let key: Option<Vec<Value>> = def
+            .primary_key
+            .iter()
+            .map(|k| columns.iter().position(|c| c == k).map(|p| vals[p].clone()))
+            .collect();
+        if let Some(key) = key {
+            return txn.assert_pk_exists(parent, &key);
+        }
+    }
+    let target = sorted(columns);
+    if let Some(ix) = txn
+        .active_unique_indexes_of(parent)
+        .into_iter()
+        .find(|ix| sorted(&ix.columns()) == target)
+    {
+        let mut probe = vec![Value::Null; def.columns.len()];
+        for (c, v) in columns.iter().zip(vals) {
+            probe[c.index()] = v.clone();
+        }
+        return txn.assert_unique_index_exists(parent, ix.id, &Row::new(probe));
+    }
+    // Every valid foreign key is backed by the parent's primary key or a unique index: an
+    // untracked scan would skip the commit-time coordination.
+    Err(Error::SchemaChanged { table: parent })
+}
+
+/// Checks the outgoing foreign keys of `row` of `def`.
+pub(crate) fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
+    for fk in &def.constraints.foreign_keys {
+        let Some(vals) = tuple(def, row, &fk.columns) else {
+            continue;
+        };
+        if !parent_key_exists(txn, fk.parent_table, &fk.parent_columns, &vals)? {
+            return Err(Error::ForeignKeyViolation {
+                table: def.name.clone(),
+                constraint: display_name(def, fk),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The values of `cols` in `row`, or `None` when one is `NULL`.
+fn tuple(def: &TableDef, row: &Row, cols: &[ColumnId]) -> Option<Vec<Value>> {
+    cols.iter()
+        .map(|&c| match row.slot(def, c) {
+            Value::Null => None,
+            v => Some(v.clone()),
+        })
+        .collect()
+}
+
+/// The child rows whose `fk` columns hold one of `keys`, with the index of that key.
+fn matching_children(
+    txn: &Txn<'_>,
+    child: &TableDef,
+    fk: &ForeignKeyConstraint,
+    keys: &[Vec<Value>],
+    first_only: bool,
+    held: &mut Reservation<'_>,
+    rc: &dyn Resources,
+) -> Result<Vec<(RowId, Row, usize)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lookup: std::collections::HashMap<&[Value], usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_slice(), i))
+        .collect();
+    let mut out = Vec::new();
+    txn.scan_chunks(child.id, |chunk| {
+        for (rid, row) in chunk {
+            rc.check_cancel()?;
+            let Some(vals) = tuple(child, &row, &fk.columns) else {
+                continue;
+            };
+            if let Some(&i) = lookup.get(vals.as_slice()) {
+                held.grow(
+                    row.values()
+                        .iter()
+                        .map(rizzdb_core::query_memory::value_bytes)
+                        .sum::<usize>()
+                        .saturating_add(std::mem::size_of::<(RowId, Row, usize)>()),
+                )?;
+                out.push((rid, row, i));
+                if first_only {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Every column of `row` of `def`, dropped ones included.
+fn all_values(def: &TableDef, row: &Row) -> Vec<Value> {
+    (0..def.columns.len())
+        .map(|i| {
+            row.slot(def, ColumnId::new(u16::try_from(i).expect("fits")))
+                .clone()
+        })
+        .collect()
+}
+
+/// `values` bounded to the child's column types and checked against its `CHECK`s.
+fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> Result<Row> {
+    def.apply_type_bounds(&mut values)?;
+    let env = Env {
+        params: &[],
+        rc,
+        catalog_funcs: None,
+    };
+    for (name, check) in rizzdb_sql::row_bind::bind_checks(def)? {
+        let input: Vec<Value> = check
+            .inputs
+            .iter()
+            .map(|&(_, id)| values[id.index()].clone())
+            .collect();
+        match crate::expr::eval_row(&check.expr, &input, &[], &env)? {
+            Value::Bool(true) | Value::Null => {}
+            Value::Bool(false) => {
+                return Err(Error::CheckViolation {
+                    table: def.name.clone(),
+                    constraint: name.unwrap_or_else(|| format!("{}_check", def.name)),
+                });
+            }
+            other => {
+                return Err(Error::InvalidQuery {
+                    message: format!("CHECK constraint must evaluate to boolean, found {other:?}"),
+                });
+            }
+        }
+    }
+    Ok(Row::new(values))
+}
+
+fn too_deep(depth: usize) -> Result<()> {
+    if depth > MAX_CASCADE_DEPTH {
+        return Err(Error::InvalidQuery {
+            message: format!("foreign key cascade depth exceeded limit ({MAX_CASCADE_DEPTH})"),
+        });
+    }
+    Ok(())
+}
+
+fn violation(fk: &ForeignKeyConstraint, child: &TableDef, action: ForeignKeyAction) -> Error {
+    let table = child.name.clone();
+    let constraint = display_name(child, fk);
+    if action == ForeignKeyAction::Restrict {
+        Error::RestrictViolation { table, constraint }
+    } else {
+        Error::ForeignKeyViolation { table, constraint }
+    }
+}
+
+/// Applies the `ON DELETE` actions of the keys referencing `parent`, whose rows `deleted` the
+/// statement deleted.
+pub(crate) fn parent_deleted(
+    txn: &mut Txn<'_>,
+    parent: &TableDef,
+    deleted: &[Row],
+    depth: usize,
+    rc: &dyn Resources,
+) -> Result<()> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    too_deep(depth)?;
+    let mut held = Reservation::new(rc);
+    let mut recheck: Vec<(TableDef, Vec<RowId>)> = Vec::new();
+    for (child, fk) in referencing(txn, parent.id) {
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for row in deleted {
+            rc.check_cancel()?;
+            if let Some(k) = tuple(parent, row, &fk.parent_columns)
+                && seen.insert(k.clone())
+            {
+                keys.push(k);
+            }
+        }
+        let first_only = matches!(
+            fk.on_delete,
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
+        );
+        let matching = matching_children(txn, &child, &fk, &keys, first_only, &mut held, rc)?;
+        if matching.is_empty() {
+            continue;
+        }
+        match fk.on_delete {
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
+                return Err(violation(&fk, &child, fk.on_delete));
+            }
+            ForeignKeyAction::Cascade => {
+                let ids: Vec<RowId> = matching.iter().map(|(rid, _, _)| *rid).collect();
+                let rows: Vec<Row> = matching.into_iter().map(|(_, row, _)| row).collect();
+                if ids.len() == 1 {
+                    txn.delete(child.id, ids[0])?;
+                } else {
+                    txn.delete_batch(child.id, &ids)?;
+                }
+                parent_deleted(txn, &child, &rows, depth + 1, rc)?;
+            }
+            ForeignKeyAction::SetNull => {
+                let mut changed = Vec::with_capacity(matching.len());
+                let mut ids = Vec::with_capacity(matching.len());
+                for (rid, old, _) in matching {
+                    rc.check_cancel()?;
+                    let mut values = all_values(&child, &old);
+                    for c in &fk.columns {
+                        values[c.index()] = Value::Null;
+                    }
+                    let new = checked_child(&child, values, rc)?;
+                    txn.update(child.id, rid, new.clone())?;
+                    ids.push(rid);
+                    changed.push((old, new));
+                }
+                parent_updated(txn, &child, &changed, depth + 1, rc)?;
+                recheck.push((child, ids));
+            }
+        }
+    }
+    recheck_children(txn, recheck, rc)
+}
+
+/// Applies the `ON UPDATE` actions of the keys referencing `parent`, whose rows the statement
+/// changed from `.0` to `.1`.
+pub(crate) fn parent_updated(
+    txn: &mut Txn<'_>,
+    parent: &TableDef,
+    changed: &[(Row, Row)],
+    depth: usize,
+    rc: &dyn Resources,
+) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    too_deep(depth)?;
+    let mut held = Reservation::new(rc);
+    let mut recheck: Vec<(TableDef, Vec<RowId>)> = Vec::new();
+    for (child, fk) in referencing(txn, parent.id) {
+        let mut changes: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (old, new) in changed {
+            rc.check_cancel()?;
+            let Some(old_key) = tuple(parent, old, &fk.parent_columns) else {
+                continue;
+            };
+            let new_key: Vec<Value> = fk
+                .parent_columns
+                .iter()
+                .map(|&c| new.slot(parent, c).clone())
+                .collect();
+            if old_key == new_key {
+                continue;
+            }
+            // `NO ACTION` is checked against the parent keys at the statement's end: a key
+            // another row took over is still there. The other actions apply to every changed key.
+            if fk.on_update == ForeignKeyAction::NoAction
+                && parent_key_exists(txn, parent.id, &fk.parent_columns, &old_key)?
+            {
+                continue;
+            }
+            changes.push((old_key, new_key));
+        }
+        let old_keys: Vec<Vec<Value>> = changes.iter().map(|(o, _)| o.clone()).collect();
+        let first_only = matches!(
+            fk.on_update,
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
+        );
+        let matching = matching_children(txn, &child, &fk, &old_keys, first_only, &mut held, rc)?;
+        if matching.is_empty() {
+            continue;
+        }
+        if matches!(
+            fk.on_update,
+            ForeignKeyAction::Restrict | ForeignKeyAction::NoAction
+        ) {
+            return Err(violation(&fk, &child, fk.on_update));
+        }
+        let mut child_changes = Vec::with_capacity(matching.len());
+        let mut ids = Vec::with_capacity(matching.len());
+        for (rid, old, i) in matching {
+            rc.check_cancel()?;
+            let mut values = all_values(&child, &old);
+            if fk.on_update == ForeignKeyAction::Cascade {
+                for (c, v) in fk.columns.iter().zip(&changes[i].1) {
+                    let dt = child.columns[c.index()].data_type;
+                    values[c.index()] = v.clone().coerce_numeric_literal(dt)?;
+                }
+            } else {
+                for c in &fk.columns {
+                    values[c.index()] = Value::Null;
+                }
+            }
+            let new = checked_child(&child, values, rc)?;
+            txn.update(child.id, rid, new.clone())?;
+            ids.push(rid);
+            child_changes.push((old, new));
+        }
+        parent_updated(txn, &child, &child_changes, depth + 1, rc)?;
+        recheck.push((child, ids));
+    }
+    recheck_children(txn, recheck, rc)
+}
+
+/// Checks the outgoing keys of the child rows an action rewrote, once all actions ran.
+fn recheck_children(
+    txn: &mut Txn<'_>,
+    recheck: Vec<(TableDef, Vec<RowId>)>,
+    rc: &dyn Resources,
+) -> Result<()> {
+    for (child, ids) in recheck {
+        for rid in ids {
+            rc.check_cancel()?;
+            if let Some(row) = txn.get(child.id, rid)? {
+                check_row(txn, &child, &row)?;
+            }
+        }
+    }
+    Ok(())
+}
