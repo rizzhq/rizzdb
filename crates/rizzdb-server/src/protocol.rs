@@ -2506,7 +2506,6 @@ fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> 
 /// Streams a prepared `SELECT` directly into `stream` one `ResultBatch` at a time, writing
 /// `DataRow` frames incrementally through `ClientStream`'s bounded write buffer instead of
 /// materializing the full result set in RAM.
-#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
 /// Fails when a portal's rows no longer have the column types its `Describe` sent, as after DDL
 /// on the same connection between `Describe` and `Execute` (PostgreSQL: "cached plan must not
 /// change result type", SQLSTATE 0A000): the client decodes each value by the described type.
@@ -2524,6 +2523,7 @@ fn check_described_shape(
     }
 }
 
+#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
 fn stream_prepared_select(
     stream: &mut ClientStream,
     state: &mut SessionState,
