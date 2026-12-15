@@ -363,8 +363,13 @@ MS36_PIPELINE = (
 )
 
 # The two query engines on one build (ADR-0079): scripts/bench-smoke.py's four suites at full
-# scale, the old engine against `RIZZDB_ENGINE=new`, five interleaved rounds each.
+# scale, the old engine against `RIZZDB_ENGINE=new`, five interleaved rounds each. The same
+# comparison of the old engine with itself comes first: what the host's order and directories
+# alone make of each metric.
 ENGINE_AB = (
+    Cmd("engine-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
+                      "--baseline-bin-dir", "{bin}", "--env", "RIZZDB_ENGINE=old",
+                      "--rounds", "5", "--work", "{nvme}/bench-smoke-aa")),
     Cmd("engine-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
                       "--baseline-bin-dir", "{bin}", "--env", "RIZZDB_ENGINE=new",
                       "--rounds", "5", "--work", "{nvme}/bench-smoke")),

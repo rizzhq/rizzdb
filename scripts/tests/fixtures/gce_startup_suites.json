@@ -2733,11 +2733,31 @@
    "suite": "engine-ab",
    "env": {},
    "dry": [
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=old --rounds 5 --work /mnt/nvme/bench-smoke-aa",
     "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
    ],
    "run": {
     "exit": 0,
     "events": [
+     [
+      "cmd",
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=old",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
+     ],
+     [
+      "upload"
+     ],
      [
       "cmd",
       "engine-ab",
@@ -2763,6 +2783,8 @@
      ]
     ],
     "files": {
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null
     },
@@ -2773,6 +2795,25 @@
     "events": [
      [
       "cmd",
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=old",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
       "engine-ab",
       "python3",
       "scripts/bench-smoke.py",
@@ -2796,9 +2837,11 @@
      ]
     ],
     "files": {
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null,
-     "failures.txt": "engine-ab exit 3\n"
+     "failures.txt": "engine-aa exit 3\nengine-ab exit 3\n"
     },
     "stdout": []
    }
@@ -2813,11 +2856,31 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=old --rounds 5 --work /mnt/nvme/bench-smoke-aa",
     "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
    ],
    "run": {
     "exit": 0,
     "events": [
+     [
+      "cmd",
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=old",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
+     ],
+     [
+      "upload"
+     ],
      [
       "cmd",
       "engine-ab",
@@ -2843,6 +2906,8 @@
      ]
     ],
     "files": {
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null
     },
@@ -2853,6 +2918,25 @@
     "events": [
      [
       "cmd",
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--env",
+      "RIZZDB_ENGINE=old",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
       "engine-ab",
       "python3",
       "scripts/bench-smoke.py",
@@ -2876,9 +2960,11 @@
      ]
     ],
     "files": {
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null,
-     "failures.txt": "engine-ab exit 3\n"
+     "failures.txt": "engine-aa exit 3\nengine-ab exit 3\n"
     },
     "stdout": []
    }

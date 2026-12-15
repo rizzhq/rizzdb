@@ -1,6 +1,7 @@
 //! The query context (ADR-0080): one per statement execution, passed to every stage,
 //! operator and storage call.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rizzdb_core::ctx::Resources;
@@ -11,7 +12,9 @@ pub struct QueryCtx {
     limit: usize,
     used: AtomicUsize,
     cancelled: AtomicBool,
-    micros: i64,
+    micros: OnceLock<i64>,
+    /// Where the statement time comes from when it is first read.
+    clock: Option<fn() -> i64>,
     /// A cancel check of the caller's, such as the old engine's statement deadline while both
     /// engines exist.
     outer_cancel: Option<fn() -> Result<()>>,
@@ -25,8 +28,20 @@ impl QueryCtx {
             limit,
             used: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
-            micros,
+            micros: OnceLock::from(micros),
+            clock: None,
             outer_cancel: None,
+        }
+    }
+
+    /// A context allowing `limit` bytes of operator state, whose statement time `clock` gives
+    /// when it is first read (reading a clock can be a system call).
+    #[must_use]
+    pub fn with_clock(limit: usize, clock: fn() -> i64) -> Self {
+        Self {
+            clock: Some(clock),
+            micros: OnceLock::new(),
+            ..Self::new(limit, 0)
         }
     }
 
@@ -81,6 +96,8 @@ impl Resources for QueryCtx {
     }
 
     fn statement_micros(&self) -> i64 {
-        self.micros
+        *self
+            .micros
+            .get_or_init(|| self.clock.map_or(0, |clock| clock()))
     }
 }
