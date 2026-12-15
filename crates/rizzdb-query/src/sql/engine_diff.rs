@@ -63,7 +63,14 @@ fn mode() -> Mode {
     })
 }
 
-/// The new engine's run of a statement, made before the old engine runs it.
+/// Whether statements the new engine covers also run on it: engine-wide counters (the block
+/// cache's) then count each such statement's reads twice.
+#[must_use]
+pub fn on() -> bool {
+    mode() != Mode::Off
+}
+
+/// The new engine's run of a statement, to compare with the old engine's.
 pub(super) struct Shadow {
     new: Result<ResultSet, Error>,
     /// A `LIMIT` or `OFFSET` over an order the statement leaves open: any rows of the right

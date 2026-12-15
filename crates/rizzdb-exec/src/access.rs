@@ -667,8 +667,8 @@ pub(crate) fn choose(
     }
     match json_read(facts, t, &indexes, rows, env, storage)? {
         Some(Err(read)) => return Ok((read, false)),
-        Some(Ok((ids, cost))) if cost < best.0 => {
-            best = (cost, Read::Rows(ids), false);
+        Some(Ok(((ids, exact), cost))) if cost < best.0 => {
+            best = (cost, Read::Rows(ids), exact);
         }
         _ => {}
     }
@@ -716,7 +716,16 @@ pub(crate) fn choose(
         };
         let (cost, _) = price(entries, u.answered);
         if cost < best.0 {
-            best = (cost, Read::Index(idx.id, ranges, keep_rule), false);
+            // The ranges hold keys of values the columns' types admit, so the entries in them
+            // satisfy every comparison that bounds them (no `Float64` key: its equality is
+            // not the encoding's); an index entry is never `NULL` where a comparison bound it.
+            let bounded = usize::from(u.lower.is_some() || u.upper.is_some());
+            let exact = u.answered == facts.conjuncts
+                && icols
+                    .iter()
+                    .take(u.fixed() + bounded)
+                    .all(|c| c.data_type.is_key_type() && c.data_type != DataType::Float64);
+            best = (cost, Read::Index(idx.id, ranges, keep_rule), exact);
         }
     }
     Ok((best.1, best.2))
@@ -815,6 +824,9 @@ fn bitmap_read(
 /// A read with its cost on the full scan's scale.
 type Priced<T> = (T, f64);
 
+/// The rows a JSON-path read gives, and whether they pass every conjunct.
+type JsonRows = (Vec<RowId>, bool);
+
 /// The rows the JSON-path bitmap indexes give for the JSON-path tests (the intersection over
 /// the indexes) and their cost on the full scan's scale; `Err(Nothing)` when a test matches
 /// nothing, `None` when no index answers a test or the scan is cheaper. A test whose value is
@@ -826,19 +838,21 @@ fn json_read(
     rows: u64,
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Option<std::result::Result<Priced<Vec<RowId>>, Read>>> {
+) -> Result<Option<std::result::Result<Priced<JsonRows>, Read>>> {
     if facts.json.is_empty() {
         return Ok(None);
     }
     let mut set: Option<Candidates> = None;
-    let mut answered = 0;
+    // The tests an index answered (two indexes may answer the same one).
+    let mut answered = vec![false; facts.json.len()];
     for idx in indexes {
         let Some(col) = idx.json_bitmap_column() else {
             continue;
         };
         let mut ranges: Vec<(&str, DataType, ValueRange)> = Vec::new();
         let mut sets: Vec<(&str, Vec<Value>)> = Vec::new();
-        for f in &facts.json {
+        let mut asked = Vec::new();
+        for (k, f) in facts.json.iter().enumerate() {
             if t.slots.get(f.slot) != Some(&col) {
                 continue;
             }
@@ -854,13 +868,17 @@ fn json_read(
                             upper,
                         };
                         ranges.push((&f.path, f.target, range));
+                        asked.push(k);
                     }
                     KeyValue::Null => return Ok(Some(Err(Read::Nothing))),
                     KeyValue::Foreign => {}
                 },
                 JsonTest::In(m) => match member_values(m, f.target, env)? {
                     Some(v) if v.is_empty() => return Ok(Some(Err(Read::Nothing))),
-                    Some(v) => sets.push((&f.path, v)),
+                    Some(v) => {
+                        sets.push((&f.path, v));
+                        asked.push(k);
+                    }
                     None => {}
                 },
             }
@@ -883,13 +901,16 @@ fn json_read(
         // An index that does not answer (not covering the snapshot) leaves the tests to
         // another path.
         if let Ok(s) = storage.json_bitmap(idx.id, &preds) {
-            answered += preds.len();
+            for k in &asked {
+                answered[*k] = true;
+            }
             set = Some(match set {
                 Some(prev) => prev.and(&s),
                 None => s,
             });
         }
     }
+    let answered = answered.iter().filter(|a| **a).count();
     let Some(set) = set else {
         return Ok(None);
     };
@@ -909,7 +930,12 @@ fn json_read(
     if c.bitmap > c.scan {
         return Ok(None);
     }
-    Ok(Some(Ok((set.iter().map(RowId::new).collect(), c.bitmap))))
+    // An index that answers a test holds exactly the rows that pass it.
+    let exact = answered == facts.conjuncts;
+    Ok(Some(Ok((
+        (set.iter().map(RowId::new).collect(), exact),
+        c.bitmap,
+    ))))
 }
 
 /// The values of one bitmap condition, before they are resolved.

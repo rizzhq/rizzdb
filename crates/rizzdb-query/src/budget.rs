@@ -366,6 +366,24 @@ impl Drop for ExecCtxGuard {
     }
 }
 
+impl rizzdb_core::ctx::Resources for ExecCtx {
+    fn check_cancel(&self) -> Result<()> {
+        ExecCtx::check_cancel(self)
+    }
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.charge_checked(bytes)
+    }
+    fn release(&self, bytes: usize) {
+        ExecCtx::release(self, bytes);
+    }
+    fn metered(&self) -> bool {
+        ExecCtx::metered(self)
+    }
+    fn statement_micros(&self) -> i64 {
+        crate::sql::stmt_utc_micros()
+    }
+}
+
 impl ExecCtx {
     /// Creates an unbounded, non-cancellable execution context.
     #[must_use]

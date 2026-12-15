@@ -122,6 +122,13 @@ pub trait Storage {
     /// The read's error.
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
 
+    /// How many visible entries of ordered index `i` fall in `range`, without reading rows.
+    ///
+    /// # Errors
+    ///
+    /// `NotCovered` when the index stopped covering the snapshot, or the read's error.
+    fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64>;
+
     /// The rows (sequences) JSON-path bitmap index `i` holds for each of `preds`.
     ///
     /// # Errors
@@ -239,7 +246,8 @@ impl Storage for Txn<'_> {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
-        if matches!(keep, IndexKeep::All) {
+        // Rows without columns (a count) have no order to keep: the cursor reads keys only.
+        if matches!(keep, IndexKeep::All) && !columns.is_empty() {
             let def = Txn::table_def(self, t)?;
             let mut read = columns.to_vec();
             let mut key_at = Vec::with_capacity(def.primary_key.len());
@@ -282,6 +290,10 @@ impl Storage for Txn<'_> {
 
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
         Txn::fetch_rows_columns(self, t, ids, columns)
+    }
+
+    fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
+        Txn::index_range_count(self, i, range)
     }
 
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {

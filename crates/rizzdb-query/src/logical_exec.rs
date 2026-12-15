@@ -255,7 +255,9 @@ fn eval_aggregate(
         .map(|i| ColumnId::new(u16::try_from(i).expect("fits in u16")))
         .collect();
     let layout = Layout(&needed);
-    let mut agg = Aggregator::new(&bound);
+    let ctx_agg = crate::budget::ExecCtx::current();
+    let mem_agg = rizzdb_exec::meter::Meter::new(&ctx_agg);
+    let mut agg = Aggregator::new(&bound, &mem_agg);
     let mut fold = |columns: Vec<Column>, len: usize| -> Result<()> {
         if len > 0 {
             let _t = profile::timer(Phase::Aggregate);
