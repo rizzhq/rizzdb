@@ -300,6 +300,9 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             columns: cols,
             ..
         }) => Source::Derived(Box::new(crate::subquery::plan(query, cols)?)),
+        Some(f @ BoundFrom::TableFunc { .. }) => {
+            Source::Derived(Box::new(crate::subquery::table_func(f)?))
+        }
         Some(_) => return None,
     };
     let point = match &source {
@@ -479,7 +482,7 @@ fn expr_type(e: &TypedExpr) -> DataType {
 /// Whether the evaluator runs `e` here: no aggregate, subquery, correlated or unresolved
 /// column, and only functions of `funcs` (not the full-text ones, which the full-text path
 /// computes, nor those reading the system catalog).
-fn covered(e: &TypedExpr) -> bool {
+pub(crate) fn covered(e: &TypedExpr) -> bool {
     let mut ok = true;
     walk(e, |n| match n {
         TypedExpr::Agg { .. }
@@ -517,19 +520,25 @@ fn collect_slots(e: &TypedExpr, out: &mut Vec<usize>) {
     });
 }
 
+/// Whether `e` reads the statement time.
+pub(crate) fn reads_clock_expr(e: &TypedExpr) -> bool {
+    let mut clock = false;
+    walk(e, |n| {
+        if let TypedExpr::Func { name, .. } = n
+            && matches!(name.as_str(), "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_DATE")
+        {
+            clock = true;
+        }
+    });
+    clock
+}
+
 impl SelectPlan {
     pub(crate) fn reads_clock(&self) -> bool {
-        let mut clock = false;
-        for e in self.outputs.iter().chain(self.filter.iter()) {
-            walk(e, |n| {
-                if let TypedExpr::Func { name, .. } = n
-                    && matches!(name.as_str(), "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_DATE")
-                {
-                    clock = true;
-                }
-            });
-        }
-        clock
+        self.outputs
+            .iter()
+            .chain(self.filter.iter())
+            .any(reads_clock_expr)
             || match &self.source {
                 Source::Aggregate(a) => a.reads_clock(),
                 Source::Join(j) => j.reads_clock(),
