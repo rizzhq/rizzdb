@@ -6,6 +6,7 @@ priority: P1
 milestone: MS-0038
 depends: [ISS-d0dh]
 created: 2026-12-15
+adrs: [ADR-0079]
 ---
 
 # ISS-b98m — Engine slice 4: INSERT, UPDATE and DELETE as plan nodes

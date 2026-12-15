@@ -78,6 +78,7 @@ pub struct PreparedSql {
     fast_path: Option<SelectFastPath>,
     /// The new engine's plan of this statement, when routed to it.
     routed: routed::Memo,
+    routed_write: routed::WriteMemo,
 }
 
 /// Parses and validates a SQL statement for repeated parameterized execution.
@@ -120,6 +121,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         param_count,
         fast_path,
         routed: routed::Memo::default(),
+        routed_write: routed::WriteMemo::default(),
     };
     if crate::budget::metered() {
         crate::budget::charge_checked(prepared.estimated_ast_bytes())?;
@@ -211,7 +213,8 @@ impl PreparedSql {
         {
             return Ok(SqlResult::Query(rs));
         }
-        exec_stmt_in_txn(txn, &self.stmt, params)
+        self.routed_write
+            .enter(|| exec_stmt_in_txn(txn, &self.stmt, params))
     }
 
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
@@ -246,7 +249,8 @@ impl PreparedSql {
                 return Ok(SqlResult::Query(rs));
             }
         }
-        exec_stmt_on_engine(engine, &self.stmt, params)
+        self.routed_write
+            .enter(|| exec_stmt_on_engine(engine, &self.stmt, params))
     }
 
     /// Describes this prepared statement's parameter types and output columns against `reader`

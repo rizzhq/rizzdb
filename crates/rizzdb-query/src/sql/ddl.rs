@@ -22,6 +22,21 @@ pub(super) fn with_stmt_savepoint<T>(
     }
 }
 
+/// [`with_stmt_savepoint`] for a statement `f` may decline (`None`): its writes are rolled
+/// back unless it ran and succeeded.
+fn with_stmt_savepoint_opt<T>(
+    txn: &mut Txn<'_>,
+    f: impl FnOnce(&mut Txn<'_>) -> Option<Result<T>>,
+) -> Option<Result<T>> {
+    let sp = txn.savepoint();
+    let res = f(txn);
+    match &res {
+        Some(Ok(_)) | None => txn.release_savepoint(sp),
+        Some(Err(_)) => txn.rollback_to(sp),
+    }
+    res
+}
+
 pub(super) fn exec_stmt_in_txn(
     txn: &mut Txn<'_>,
     stmt: &Statement,
@@ -62,6 +77,9 @@ pub(super) fn exec_stmt_in_txn(
                     )
                 })
             };
+            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
+                return res;
+            }
             #[cfg(feature = "testing")]
             return super::engine_diff::write(txn, stmt, params, old);
             #[cfg(not(feature = "testing"))]
@@ -86,6 +104,9 @@ pub(super) fn exec_stmt_in_txn(
                     )
                 })
             };
+            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
+                return res;
+            }
             #[cfg(feature = "testing")]
             return super::engine_diff::write(txn, stmt, params, old);
             #[cfg(not(feature = "testing"))]
@@ -108,6 +129,9 @@ pub(super) fn exec_stmt_in_txn(
                     )
                 })
             };
+            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
+                return res;
+            }
             #[cfg(feature = "testing")]
             return super::engine_diff::write(txn, stmt, params, old);
             #[cfg(not(feature = "testing"))]
@@ -472,6 +496,11 @@ pub(super) fn exec_stmt_on_engine(
                     params,
                 )
             };
+            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
+                let res = res?;
+                tx.commit()?;
+                return Ok(res);
+            }
             #[cfg(feature = "testing")]
             let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
             #[cfg(not(feature = "testing"))]
@@ -497,6 +526,11 @@ pub(super) fn exec_stmt_on_engine(
                     params,
                 )
             };
+            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
+                let res = res?;
+                tx.commit()?;
+                return Ok(res);
+            }
             #[cfg(feature = "testing")]
             let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
             #[cfg(not(feature = "testing"))]
@@ -520,6 +554,11 @@ pub(super) fn exec_stmt_on_engine(
                     params,
                 )
             };
+            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
+                let res = res?;
+                tx.commit()?;
+                return Ok(res);
+            }
             #[cfg(feature = "testing")]
             let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
             #[cfg(not(feature = "testing"))]
