@@ -47,6 +47,10 @@ struct LazyTable<'a, R: Reader> {
 /// Overlay [`Reader`] that exposes materialized CTEs, derived tables and lazy pushdown scans as
 /// virtual tables while delegating all real table/index reads to `inner`. A virtual table has
 /// no key and no index: it is read whole, by `rows` / `table_columns`.
+///
+/// Only the outermost statement wraps its reader: a generic entry point that is itself called
+/// with a `VirtualReader` and wraps it again recurses in monomorphization (E0275 on
+/// `VirtualReader<VirtualReader<...>>`, an error that names no call chain).
 pub(in crate::sql) struct VirtualReader<'a, R: Reader> {
     inner: &'a R,
     pub(super) by_name: BTreeMap<String, TableId>,

@@ -192,6 +192,10 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   not to the engine's defaults. A target only reachable otherwise is reported as missed.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
+- **Micro-latency A/B on a noisy host:** medians under ~50 µs on a 2-vCPU devbox swing by tens of
+  percent between alternations; compare callgrind instruction counts instead (`valgrind
+  --tool=callgrind`), taking the median of several interleaved runs per side (single runs vary
+  by a few percent).
 - **Compare with a reference first.** When a performance question is about a workload a
   reference database is built for (a column scan, an aggregate, a point read, a cold first
   query), run the same data and query on it (DuckDB, SQLite, ClickHouse, RocksDB: the released

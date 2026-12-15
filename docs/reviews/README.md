@@ -27,6 +27,8 @@ scope: "transactions, recovery, release"
 3. **What the reviewer produces:**
    - The report (`YYYY-MM-DD-<reviewer>.md`, using [template.md](template.md) with `status: open`)
      including a short `## Findings` table (one row per finding) so triage takes minutes.
+   - A reviewer run as a subagent writes its report straight to `docs/reviews/` (the working
+     tree), not to a scratch directory it may not be allowed to write.
    - **Reproduction & artifacts (`YYYY-MM-DD-<reviewer>/`):** Put any self-contained probe or
      reproducer script (`*.py` / `*.sql` — never `*.sh`, which `scripts/check-scripts.py` rejects),
      compact JSON/text outputs, and inputs in a companion directory matching the report name (e.g.
