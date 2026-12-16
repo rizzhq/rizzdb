@@ -42,59 +42,169 @@ pub(crate) fn plain(s: &BoundSelect) -> bool {
 
 pub(crate) fn inline_ctes(s: &BoundSelect) -> Option<BoundSelect> {
     let mut s = s.clone();
-    inline(&mut s, &mut Vec::new()).then_some(s)
+    inline(&mut s, &mut Vec::new(), 0).then_some(s)
 }
 
-fn inline(s: &mut BoundSelect, scope: &mut Vec<(String, BoundSelect)>) -> bool {
+/// A `WITH` item in scope: its name, statement and the nesting level of the statement that
+/// defines it.
+type CteScope = Vec<(String, BoundSelect, u16)>;
+
+/// Inlines the `WITH` items of `s`, which sits `level` statements below the top.
+fn inline(s: &mut BoundSelect, scope: &mut CteScope, level: u16) -> bool {
     let depth = scope.len();
     for (name, mut cte) in std::mem::take(&mut s.ctes) {
-        if !inline(&mut cte, scope) {
+        if !inline(&mut cte, scope, level + 1) {
             return false;
         }
-        scope.push((name, cte));
+        scope.push((name, cte, level));
     }
-    let mut ok = relation(s.from.as_mut(), scope);
+    let mut ok = relation(s.from.as_mut(), scope, level);
     for j in &mut s.joins {
-        ok &= relation(Some(&mut j.right), scope);
+        ok &= relation(Some(&mut j.right), scope, level);
     }
     for u in &mut s.unions {
-        ok &= inline(&mut u.select, scope);
+        ok &= inline(&mut u.select, scope, level);
     }
-    for_each_expr_mut(s, &mut |e| ok &= inline_expr(e, scope));
+    for_each_expr_mut(s, &mut |e| ok &= inline_expr(e, scope, level));
     scope.truncate(depth);
     ok
 }
 
-fn relation(f: Option<&mut BoundFrom>, scope: &mut Vec<(String, BoundSelect)>) -> bool {
+fn relation(f: Option<&mut BoundFrom>, scope: &mut CteScope, level: u16) -> bool {
     match f {
         Some(BoundFrom::CteRef {
             cte_name,
             qualifier,
             columns,
         }) => {
-            let Some((_, cte)) = scope.iter().rev().find(|(n, _)| n == cte_name) else {
+            let Some((_, cte, defined)) = scope.iter().rev().find(|(n, _, _)| n == cte_name) else {
                 return false;
             };
+            let mut query = cte.clone();
+            // Read from a statement nested below the one that defines it, the item's reads of
+            // outer rows are that many levels further out.
+            shift_outer(&mut query, level - *defined);
             let derived = BoundFrom::Subquery {
-                query: Box::new(cte.clone()),
+                query: Box::new(query),
                 qualifier: qualifier.clone(),
                 columns: columns.clone(),
             };
             *f.expect("matched") = derived;
             true
         }
-        Some(BoundFrom::Subquery { query, .. }) => inline(query, scope),
+        Some(BoundFrom::Subquery { query, .. }) => inline(query, scope, level + 1),
         _ => true,
     }
 }
 
-fn inline_expr(e: &mut TypedExpr, scope: &mut Vec<(String, BoundSelect)>) -> bool {
+fn inline_expr(e: &mut TypedExpr, scope: &mut CteScope, level: u16) -> bool {
     let mut ok = true;
     if let Some(sub) = subquery_mut(e) {
-        ok &= inline(sub, scope);
+        ok &= inline(sub, scope, level + 1);
     }
-    e.for_each_child_mut(|c| ok &= inline_expr(c, scope));
+    e.for_each_child_mut(|c| ok &= inline_expr(c, scope, level));
     ok
+}
+
+/// `s` with each `UNION` arm that reads a correlated subquery as a derived table (`SELECT *
+/// FROM (<arm>)`), which plans it like any statement; the arms keep their order and the
+/// union its `ORDER BY`, `OFFSET` and `LIMIT`.
+fn arms_derived(s: &BoundSelect) -> BoundSelect {
+    let mut out = s.clone();
+    if correlated_in(s) {
+        let mut first = s.clone();
+        first.unions.clear();
+        first.order_by.clear();
+        (
+            first.limit,
+            first.offset,
+            first.limit_expr,
+            first.offset_expr,
+        ) = (None, None, None, None);
+        let mut w = derived(first);
+        w.unions = std::mem::take(&mut out.unions);
+        w.order_by = std::mem::take(&mut out.order_by);
+        (w.limit, w.offset, w.limit_expr, w.offset_expr) = (
+            out.limit,
+            out.offset,
+            out.limit_expr.take(),
+            out.offset_expr.take(),
+        );
+        out = w;
+    }
+    for u in &mut out.unions {
+        if correlated_in(&u.select) {
+            u.select = derived(u.select.clone());
+        }
+    }
+    out
+}
+
+/// `SELECT <its columns> FROM (<arm>)`.
+fn derived(mut arm: BoundSelect) -> BoundSelect {
+    let columns: Vec<(String, DataType)> = arm
+        .projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    let mut w = arm.clone();
+    // The arm's reads of outer rows are one level further out from inside the derived table.
+    shift_outer(&mut arm, 1);
+    w.ctes.clear();
+    w.distinct = false;
+    w.joins.clear();
+    w.filter = None;
+    w.group_by.clear();
+    w.having = None;
+    w.projections = columns
+        .iter()
+        .enumerate()
+        .map(|(i, (name, data_type))| BoundProjection {
+            name: name.clone(),
+            expr: TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(i),
+                depth: 0,
+                data_type: *data_type,
+            }),
+            data_type: *data_type,
+        })
+        .collect();
+    w.order_by.clear();
+    (w.limit, w.offset, w.limit_expr, w.offset_expr) = (None, None, None, None);
+    w.unions.clear();
+    w.output_schema = columns.clone();
+    w.outer_refs.clear();
+    w.wildcard = false;
+    w.from = Some(BoundFrom::Subquery {
+        query: Box::new(arm),
+        qualifier: "\u{0}arm".into(),
+        columns,
+    });
+    w
+}
+
+/// Adds `k` to the depth of every read in `s` of a row outside `s`.
+fn shift_outer(s: &mut BoundSelect, k: u16) {
+    if k == 0 {
+        return;
+    }
+    fn shift(e: &mut TypedExpr, n: u16, k: u16) {
+        if let TypedExpr::Column(b) = e
+            && b.depth > n
+        {
+            b.depth += k;
+        }
+        e.for_each_child_mut(|c| shift(c, n, k));
+    }
+    visit_at(s, 0, &mut |q, n| {
+        for_each_expr_mut(q, &mut |e| shift(e, n, k));
+        for b in &mut q.outer_refs {
+            if b.depth > n {
+                b.depth += k;
+            }
+        }
+    });
 }
 
 /// The statement of an expression subquery.
@@ -388,12 +498,52 @@ struct Correlated {
     outer: Vec<usize>,
     /// The statement's own parameters before them.
     own_params: usize,
+    /// Run only for the rows where this holds (over the input's columns); `NULL` elsewhere.
+    guard: Option<TypedExpr>,
+    /// The left operand of `[NOT] IN`, over the input's columns.
+    lhs: Option<TypedExpr>,
+}
+
+/// The grouping errors of `s` and the statements nested in its clauses: a grouped statement
+/// whose select list or subqueries read a column it does not group by is an error, as it is
+/// when bound.
+///
+/// # Errors
+///
+/// The first grouping error found.
+pub(crate) fn check_grouping(s: &BoundSelect) -> Result<()> {
+    let mut nested = false;
+    for_each_expr(s, &mut |e| {
+        crate::select::walk(e, |n| nested |= subquery_of(n).is_some());
+    });
+    if !nested {
+        return Ok(());
+    }
+    if crate::aggregate::aggregates(s) {
+        rizzdb_sql::grouping::AggregatePlan::from_bound(s)?;
+    }
+    let mut out = Ok(());
+    for_each_expr(s, &mut |e| {
+        crate::select::walk(e, |n| {
+            if out.is_ok()
+                && let Some(q) = subquery_of(n)
+            {
+                out = check_grouping(q);
+            }
+        });
+    });
+    out
 }
 
 /// Plans `s` (its `WITH` items inlined), or `None` when a shape is not covered.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Statement> {
     if plain(s) && !correlated_in(s) {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
+    }
+    if !s.unions.is_empty()
+        && (correlated_in(s) || s.unions.iter().any(|u| correlated_in(&u.select)))
+    {
+        return plan(&arms_derived(s), columns);
     }
     if correlated_in(s) {
         if apply_shaped(s) {
@@ -694,6 +844,23 @@ fn has_correlated(e: &TypedExpr) -> bool {
     found
 }
 
+/// Whether `e` holds a correlated subquery outside every aggregate's argument.
+fn outside_aggregates(e: &TypedExpr) -> bool {
+    if is_correlated(e) {
+        return true;
+    }
+    let aggregate = match e {
+        TypedExpr::Agg { .. } => true,
+        TypedExpr::Func { name, .. } => rizzdb_sql::grouping::is_agg_func(name),
+        _ => false,
+    };
+    let mut found = false;
+    if !aggregate {
+        e.for_each_child(|c| found |= outside_aggregates(c));
+    }
+    found
+}
+
 fn is_correlated(e: &TypedExpr) -> bool {
     subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty())
 }
@@ -745,7 +912,16 @@ fn split_correlated(
             BoundOrderTarget::OutputSlot(_) => false,
         });
     let in_having = s.having.as_ref().is_some_and(has_correlated);
-    if (in_select || in_having) && aggregates {
+    // A correlated subquery inside an aggregate's argument reads the rows the statement
+    // aggregates: it is pulled below the aggregation like any row's subquery. One outside an
+    // aggregate reads the statement's groups.
+    let per_group = s1.projections.iter().any(|p| outside_aggregates(&p.expr))
+        || s1.having.as_ref().is_some_and(outside_aggregates)
+        || s1.order_by.iter().any(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => outside_aggregates(e),
+            BoundOrderTarget::OutputSlot(_) => false,
+        });
+    if (in_select || in_having) && aggregates && per_group {
         return if s.filter.as_ref().is_some_and(has_correlated) {
             None
         } else {
@@ -754,6 +930,9 @@ fn split_correlated(
     }
     for p in &mut s1.projections {
         pull(&mut p.expr, &mut ok);
+    }
+    if let Some(h) = &mut s1.having {
+        pull(h, &mut ok);
     }
     for o in &mut s1.order_by {
         if let BoundOrderTarget::Expr(e) = &mut o.target {
@@ -1005,18 +1184,25 @@ fn pull_correlated(
     pulled: &mut Vec<(TypedExpr, DataType)>,
     ok: &mut bool,
 ) {
-    if matches!(
-        e,
-        TypedExpr::Case { .. } | TypedExpr::And(..) | TypedExpr::Or(..)
-    ) && has_correlated(e)
-    {
-        // Evaluated only where a branch is taken, which a column computed for each row
-        // does not keep.
-        *ok = false;
+    pull_guarded(e, width, pulled, Some(&[]), ok);
+}
+
+/// `pull_correlated` under `guard`: the conditions, all true, under which `e` is evaluated
+/// (`None` when one of them holds a subquery itself and so cannot be a guard). A subquery under
+/// `CASE`, `AND` or `OR` runs only where its branch is taken, as the evaluator's short circuit
+/// runs it, so it is pulled as `CASE WHEN <guard> THEN <subquery> END`.
+fn pull_guarded(
+    e: &mut TypedExpr,
+    width: usize,
+    pulled: &mut Vec<(TypedExpr, DataType)>,
+    guard: Option<&[TypedExpr]>,
+    ok: &mut bool,
+) {
+    if !*ok || !has_correlated(e) {
         return;
     }
     if is_correlated(e) {
-        let Some(data_type) = correlated_type(e) else {
+        let (Some(data_type), Some(guard)) = (correlated_type(e), guard) else {
             *ok = false;
             return;
         };
@@ -1027,16 +1213,90 @@ fn pull_correlated(
             depth: 0,
             data_type,
         });
-        pulled.push((std::mem::replace(e, column), data_type));
+        let sub = std::mem::replace(e, column);
+        let value = match guard
+            .iter()
+            .cloned()
+            .reduce(|x, y| TypedExpr::And(Box::new(x), Box::new(y)))
+        {
+            None => sub,
+            Some(g) => TypedExpr::Case {
+                operand: None,
+                branches: vec![(g, sub)],
+                else_expr: None,
+                ty: ExprType::Known(data_type),
+            },
+        };
+        pulled.push((value, data_type));
         return;
     }
-    e.for_each_child_mut(|c| pull_correlated(c, width, pulled, ok));
+    match e {
+        TypedExpr::And(a, b) => {
+            pull_guarded(a, width, pulled, guard, ok);
+            let inner = extend(guard, taken_unless(a, false));
+            pull_guarded(b, width, pulled, inner.as_deref(), ok);
+        }
+        TypedExpr::Or(a, b) => {
+            pull_guarded(a, width, pulled, guard, ok);
+            let inner = extend(guard, taken_unless(a, true));
+            pull_guarded(b, width, pulled, inner.as_deref(), ok);
+        }
+        TypedExpr::Case {
+            operand: None,
+            branches,
+            else_expr,
+            ..
+        } => {
+            // The path to the next condition: every earlier condition not true.
+            let mut path = guard.map(<[TypedExpr]>::to_vec);
+            for (cond, result) in branches.iter_mut() {
+                pull_guarded(cond, width, pulled, path.as_deref(), ok);
+                let then = extend(path.as_deref(), guard_condition(cond));
+                pull_guarded(result, width, pulled, then.as_deref(), ok);
+                path = extend(path.as_deref(), taken_unless(cond, true));
+            }
+            if let Some(x) = else_expr {
+                pull_guarded(x, width, pulled, path.as_deref(), ok);
+            }
+        }
+        TypedExpr::Case { .. } => *ok = false,
+        _ => e.for_each_child_mut(|c| pull_guarded(c, width, pulled, guard, ok)),
+    }
+}
+
+/// `guard` and `cond`, or `None` when either is not a guard.
+fn extend(guard: Option<&[TypedExpr]>, cond: Option<TypedExpr>) -> Option<Vec<TypedExpr>> {
+    let mut g = guard?.to_vec();
+    g.push(cond?);
+    Some(g)
+}
+
+/// `cond` as a guard: `None` when it holds a subquery (its value is a column only later).
+fn guard_condition(cond: &TypedExpr) -> Option<TypedExpr> {
+    let mut sub = false;
+    crate::select::walk(cond, |n| sub |= subquery_of(n).is_some());
+    (!sub).then(|| cond.clone())
+}
+
+/// True where `a` is not `value` (true where it is `NULL`): the condition under which `AND`
+/// (`value` false) or `OR` (`value` true) evaluates its right operand.
+fn taken_unless(a: &TypedExpr, value: bool) -> Option<TypedExpr> {
+    let a = guard_condition(a)?;
+    let not_value = if value {
+        TypedExpr::Not(Box::new(a.clone()))
+    } else {
+        a.clone()
+    };
+    Some(TypedExpr::Or(
+        Box::new(not_value),
+        Box::new(TypedExpr::IsNull(Box::new(a))),
+    ))
 }
 
 /// The type of a correlated subquery's value; `None` for one the apply does not run.
 fn correlated_type(e: &TypedExpr) -> Option<DataType> {
     match e {
-        TypedExpr::Exists { .. } => Some(DataType::Bool),
+        TypedExpr::Exists { .. } | TypedExpr::InSubquery { .. } => Some(DataType::Bool),
         TypedExpr::ArraySubquery { .. } => Some(DataType::Text),
         TypedExpr::ScalarSubquery { subquery, ty } => match ty {
             ExprType::Known(dt) => Some(*dt),
@@ -1070,7 +1330,7 @@ fn apply_shaped(s: &BoundSelect) -> bool {
             .enumerate()
             .all(|(i, p)| match &p.expr {
                 TypedExpr::Column(b) => i < width && b.depth == 0 && b.slot.0 == i,
-                e => i >= width && is_correlated(e),
+                e => i >= width && guarded(e).is_some(),
             })
 }
 
@@ -1103,10 +1363,10 @@ fn apply_of(s: &BoundSelect) -> Option<Apply> {
     }
     let mut subs = Vec::new();
     for p in &s.projections[width..] {
-        if !is_correlated(&p.expr) {
-            return None;
-        }
-        subs.push(correlated_of(&p.expr)?);
+        let (guard, e) = guarded(&p.expr)?;
+        let mut c = correlated_of(e)?;
+        c.guard = guard.cloned();
+        subs.push(c);
     }
     let mut base = s.clone();
     base.projections.truncate(width);
@@ -1122,13 +1382,32 @@ fn apply_of(s: &BoundSelect) -> Option<Apply> {
     })
 }
 
+/// A pulled subquery: `e` itself, or `CASE WHEN <guard> THEN <subquery> END`.
+fn guarded(e: &TypedExpr) -> Option<(Option<&TypedExpr>, &TypedExpr)> {
+    match e {
+        TypedExpr::Case {
+            operand: None,
+            branches,
+            else_expr: None,
+            ..
+        } if branches.len() == 1
+            && is_correlated(&branches[0].1)
+            && !has_correlated(&branches[0].0) =>
+        {
+            Some((Some(&branches[0].0), &branches[0].1))
+        }
+        e if is_correlated(e) => Some((None, e)),
+        _ => None,
+    }
+}
+
 fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
     let column = correlated_type(e)?;
     let mut e = e.clone();
+    // An aggregate of outer columns only is refused at prepare (`check_outer_aggregates`); one
+    // that also reads the subquery's own rows aggregates them with the outer values as
+    // parameters.
     let body = subquery_mut(&mut e)?;
-    if outer_aggregate(body) {
-        return None;
-    }
     let own_params = max_param(body);
     let mut outer = Vec::new();
     let mut ok = true;
@@ -1140,7 +1419,22 @@ fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
         TypedExpr::ScalarSubquery { .. } => Kind::Scalar(ExprType::Known(column)),
         TypedExpr::Exists { negated, .. } => Kind::Exists(*negated),
         TypedExpr::ArraySubquery { .. } => Kind::Array,
+        TypedExpr::InSubquery { negated, .. } => Kind::In(*negated),
         _ => return None,
+    };
+    // `IN`'s left operand reads the input row: no subquery, no outer column.
+    let lhs = match &e {
+        TypedExpr::InSubquery { expr, .. } => {
+            let mut outer = false;
+            crate::select::walk(expr, |n| {
+                outer |= matches!(n, TypedExpr::Column(b) if b.depth > 0);
+            });
+            if outer {
+                return None;
+            }
+            Some(guard_condition(expr)?)
+        }
+        _ => None,
     };
     let body = subquery_of(&e)?;
     let body_columns: Vec<(String, DataType)> = body
@@ -1157,28 +1451,9 @@ fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
         },
         outer,
         own_params,
+        guard: None,
+        lhs,
     })
-}
-
-/// Whether an aggregate of `s` reads an outer column: it aggregates the outer statement's rows.
-fn outer_aggregate(s: &BoundSelect) -> bool {
-    let mut s = s.clone();
-    let mut found = false;
-    for_each_expr_mut(&mut s, &mut |e| {
-        crate::select::walk(e, |n| {
-            let agg = match n {
-                TypedExpr::Agg { .. } => true,
-                TypedExpr::Func { name, .. } => rizzdb_sql::grouping::is_agg_func(name),
-                _ => false,
-            };
-            if agg {
-                crate::select::walk(n, |c| {
-                    found |= matches!(c, TypedExpr::Column(b) if b.depth > 0);
-                });
-            }
-        });
-    });
-    found
 }
 
 /// The largest parameter index `s` reads, at any depth.
@@ -1233,9 +1508,15 @@ fn nested_selects(e: &mut TypedExpr, n: u16, f: &mut dyn FnMut(&mut BoundSelect,
 fn bind_outer(s: &mut BoundSelect, n: u16, own: usize, outer: &mut Vec<usize>, ok: &mut bool) {
     visit_at(s, n, &mut |q, n| {
         for_each_expr_mut(q, &mut |e| bind_expr(e, n, own, outer, ok));
-        if let Some(BoundFrom::TableFunc { args, .. }) = &mut q.from {
-            for a in args {
-                bind_expr(a, n, own, outer, ok);
+        let items = q
+            .from
+            .iter_mut()
+            .chain(q.joins.iter_mut().map(|j| &mut j.right));
+        for f in items {
+            if let BoundFrom::TableFunc { args, .. } = f {
+                for a in args {
+                    bind_expr(a, n, own, outer, ok);
+                }
             }
         }
         q.outer_refs.retain(|b| b.depth != n + 1);
@@ -1269,6 +1550,14 @@ fn bind_expr(e: &mut TypedExpr, n: u16, own: usize, outer: &mut Vec<usize>, ok: 
     e.for_each_child_mut(|c| bind_expr(c, n, own, outer, ok));
 }
 
+/// What a correlated subquery yields for one set of outer values: its value, or for `IN` the
+/// membership test of its rows.
+#[derive(Clone)]
+enum Memo {
+    Value(Value),
+    In(TypedExpr),
+}
+
 impl Apply {
     fn run<'a>(
         &'a self,
@@ -1276,7 +1565,7 @@ impl Apply {
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         let input = self.input.run(env, storage)?;
-        let mut memo: Vec<HashMap<Vec<Value>, Value>> = vec![HashMap::new(); self.subs.len()];
+        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         Ok(Box::new(input.map(move |b| {
             let b = b?;
@@ -1286,9 +1575,18 @@ impl Apply {
             for (c, memo) in self.subs.iter().zip(memo.iter_mut()) {
                 let mut out = Column::with_capacity(c.sub_type(), n);
                 for i in 0..n {
+                    let row = || -> Vec<Value> { cols.iter().map(|col| col.get(i)).collect() };
+                    if let Some(g) = &c.guard {
+                        let taken = crate::expr::eval_row(g, &row(), &[], &env)?;
+                        if !crate::expr::expect_bool_condition(taken, "CASE WHEN")? {
+                            out.try_push(&Value::Null)
+                                .map_err(|message| Error::InvalidQuery { message })?;
+                            continue;
+                        }
+                    }
                     let key: Vec<Value> = c.outer.iter().map(|&s| cols[s].get(i)).collect();
-                    let v = match memo.get(&key) {
-                        Some(v) => v.clone(),
+                    let m = match memo.get(&key) {
+                        Some(m) => m.clone(),
                         None => {
                             env.rc.check_cancel()?;
                             let mut params: Vec<Value> = env.params.to_vec();
@@ -1298,16 +1596,30 @@ impl Apply {
                                 params: &params,
                                 ..env
                             };
-                            let (v, _) = c.sub.value(inner, storage)?;
+                            let (v, set) = c.sub.value(inner, storage)?;
                             let bytes: usize = key
                                 .iter()
                                 .chain(std::iter::once(&v))
+                                .chain(set.iter())
                                 .map(rizzdb_core::query_memory::value_bytes)
                                 .sum();
-                            held.grow(bytes + 64)?;
-                            memo.insert(key, v.clone());
-                            v
+                            held.grow(bytes + 64 + 16 * set.len())?;
+                            let m = match (&c.lhs, &c.sub.kind) {
+                                (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values(
+                                    lhs.clone(),
+                                    set,
+                                    c.sub.column,
+                                    *negated,
+                                )),
+                                _ => Memo::Value(v),
+                            };
+                            memo.insert(key, m.clone());
+                            m
                         }
+                    };
+                    let v = match m {
+                        Memo::Value(v) => v,
+                        Memo::In(test) => crate::expr::eval_row(&test, &row(), &[], &env)?,
                     };
                     out.try_push(&v)
                         .map_err(|message| Error::InvalidQuery { message })?;
@@ -1323,7 +1635,7 @@ impl Apply {
 impl Correlated {
     fn sub_type(&self) -> DataType {
         match self.sub.kind {
-            Kind::Exists(_) => DataType::Bool,
+            Kind::Exists(_) | Kind::In(_) => DataType::Bool,
             Kind::Array => DataType::Text,
             Kind::Scalar(ExprType::Known(dt)) => dt,
             _ => self.sub.column,

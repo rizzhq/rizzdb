@@ -193,7 +193,7 @@ fn exec_resolved<R: Reader>(
     res?;
     fold_limit_offset(&mut b)?;
     if bound_exec::needs_row_executor(&b) {
-        bound_exec::check_outer_aggregates(&b)?;
+        rizzdb_exec::check_outer_aggregates(&b)?;
         if let Some(rs) = decorrelate::try_exec_decorrelated(vreader, &b)? {
             return Ok(rs);
         }

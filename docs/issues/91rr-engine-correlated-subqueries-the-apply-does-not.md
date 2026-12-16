@@ -1,11 +1,12 @@
 ---
 id: ISS-91rr
 title: "Engine: correlated subqueries the apply does not cover yet"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-rsr8]
 created: 2026-12-15
+adrs: [ADR-0079]
 ---
 
 # ISS-91rr — Engine: correlated subqueries the apply does not cover yet

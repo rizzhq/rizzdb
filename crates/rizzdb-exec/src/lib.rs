@@ -27,6 +27,7 @@ mod join;
 pub mod kernels;
 pub mod meter;
 mod regex;
+mod rules;
 mod select;
 pub mod storage;
 mod subquery;
@@ -65,6 +66,8 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     let Some(mut select) = subquery::inline_ctes(&q.select) else {
         return Ok(None);
     };
+    rules::check_outer_aggregates(&q.select)?;
+    subquery::check_grouping(&select)?;
     decorrelate::decorrelate(&mut select);
     Ok(subquery::plan(&select, &q.columns).map(|plan| Prepared {
         params: q.params.clone(),
@@ -74,6 +77,7 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
 }
 
 pub use dml::WriteResult;
+pub use rules::check_outer_aggregates;
 pub use storage::Writer;
 
 /// A write (`INSERT`, `UPDATE`, `DELETE`) prepared for execution.
