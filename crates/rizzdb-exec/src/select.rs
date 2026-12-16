@@ -654,9 +654,21 @@ impl SelectPlan {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Option<Result<(Vec<ResultBatch>, Vec<RowId>)>> {
-        match &self.source {
-            Source::Table(t) if t.fts.is_none() => {}
+        let t = match &self.source {
+            Source::Table(t) if t.fts.is_none() => t,
             _ => return None,
+        };
+        if let Some(p) = &self.point {
+            return Some((|| {
+                let Some(keys) = p.points.values(p.dt, &env)? else {
+                    return self.ids_of_table(env, storage);
+                };
+                env.rc.check_cancel()?;
+                let batch = storage.pk_points(t.table, &keys, &p.read)?;
+                let ids = batch.row_ids.clone();
+                let out = p.emit(batch, &self.types[..self.visible])?;
+                Ok((out.into_iter().collect(), ids))
+            })());
         }
         if self.distinct
             || !self.sort.is_empty()
@@ -665,7 +677,16 @@ impl SelectPlan {
         {
             return None;
         }
-        Some((|| {
+        Some(self.ids_of_table(env, storage))
+    }
+
+    /// The filtered, projected rows of a table source with the row id of each.
+    fn ids_of_table<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<(Vec<ResultBatch>, Vec<RowId>)> {
+        (|| {
             let (input, exact) = self.open(&env, storage, None, None)?;
             let Input::Table(batches) = input else {
                 unreachable!("a table source opens its stored rows");
@@ -701,7 +722,7 @@ impl SelectPlan {
                 ids.extend(kept);
             }
             Ok((out, ids))
-        })())
+        })()
     }
 
     /// Every row of a plan without sort, offset or limit, in the types its expressions give.
