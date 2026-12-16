@@ -18,6 +18,7 @@ mod decorrelate;
 #[doc(hidden)]
 pub mod distinct;
 mod dml;
+mod explain;
 pub mod expr;
 mod fk;
 mod fts;
@@ -305,6 +306,30 @@ impl Prepared {
     /// Too few values, or a value that does not cast to its parameter's type.
     pub fn bind_params(&self, params: &[Value]) -> Result<Vec<Value>> {
         bind_param_values(&self.params, params).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The `EXPLAIN` text of the statement run with `params` (ADR-0086), and its first table
+    /// read's line (what the statement's stats name). Subqueries the plan
+    /// runs once are run for it.
+    ///
+    /// # Errors
+    ///
+    /// A parameter of the wrong type; a subquery's error.
+    pub fn explain(
+        &self,
+        params: &[Value],
+        ctx: &QueryCtx,
+        storage: &dyn Storage,
+    ) -> Result<(String, String)> {
+        let env = Env {
+            params,
+            rc: ctx,
+            catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
+        };
+        let names: Vec<String> = self.columns.iter().map(|(n, _)| n.clone()).collect();
+        let mut out = explain::Lines::default();
+        self.plan.explain(&env, storage, Some(&names), &mut out)?;
+        Ok((out.text(), out.read_line()))
     }
 
     /// Runs the statement with `params` (as [`Prepared::bind_params`] returns them) over

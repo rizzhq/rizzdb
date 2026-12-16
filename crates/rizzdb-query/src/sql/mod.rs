@@ -547,6 +547,30 @@ pub(super) fn record_analyze_plan(plan: String) {
     });
 }
 
+/// Whether a caller collects the plans of the statements run on this thread (query stats or
+/// `EXPLAIN ANALYZE`).
+pub(super) fn capturing_plans() -> bool {
+    CAPTURE_SQL_PLAN.with(std::cell::Cell::get) || ANALYZE_PLANS.with(|p| p.borrow().is_some())
+}
+
+/// Records the plan of a statement the new engine ran: its read `line` for the query stats,
+/// its whole `text` for `EXPLAIN ANALYZE`.
+pub(super) fn record_routed_plan(line: String, text: String) {
+    record_last_plan(line);
+    ANALYZE_PLANS.with(|p| {
+        if let Some(plans) = p.borrow_mut().as_mut() {
+            plans.push(text);
+        }
+    });
+}
+
+/// Records the rows a statement read for the query stats.
+pub(super) fn record_rows_fetched(n: u64) {
+    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
+        LAST_SQL_ROWS_FETCHED.with(|f| f.set(usize::try_from(n).unwrap_or(usize::MAX)));
+    }
+}
+
 /// The rows of a statement's result, for the old-versus-new differential (a shadowed
 /// statement is a `SELECT`, whose success is [`SqlResult::Query`]).
 #[cfg(feature = "testing")]
@@ -1128,12 +1152,22 @@ fn exec_explain(
         // `EXPLAIN ANALYZE` runs the query and reports the plan of every plain select it ran
         // (one per CTE, subquery or expression layer, in execution order) and what the run did.
         ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-        let (rs, profile) = rizzdb_core::profile::capture(|| exec_select(reader, select));
+        let stmt = Statement::Select(select.clone());
+        let (rs, profile) = rizzdb_core::profile::capture(|| {
+            let text: std::sync::Arc<str> =
+                std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
+            routed::query(reader, None, &text, &stmt, &[])
+                .unwrap_or_else(|| exec_select(reader, select))
+        });
         let plans = ANALYZE_PLANS
             .with(|p| p.borrow_mut().take())
             .unwrap_or_default();
         let rows = rs?.row_count();
         return Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")));
+    }
+    if !logical_only && let Some(text) = routed::explain(reader, &Statement::Select(select.clone()))
+    {
+        return text;
     }
     if fts_pushdown::select_has_fts_expr(select)
         && let Some(plan) = fts_pushdown::explain_fts_select(reader, &bind_select(reader, select)?)?

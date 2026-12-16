@@ -2276,7 +2276,9 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     .unwrap();
     assert_eq!(rs.to_rows(), vec![vec![Value::Int64(2)]]);
     assert!(
-        stats.plan.contains("idx_ledger_rate") || stats.plan.contains("TableScan"),
+        stats.plan.contains("idx_ledger_rate")
+            || stats.plan.contains("TableScan")
+            || stats.plan.contains("TableColumnsScan"),
         "expected physical plan for rate > 0, got {}",
         stats.plan
     );

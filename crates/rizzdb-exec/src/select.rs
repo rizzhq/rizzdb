@@ -793,6 +793,153 @@ impl SelectPlan {
         Ok(Compiled { filter, outputs })
     }
 
+    /// Pushes the `EXPLAIN` lines of the plan run with `env`'s parameters to `out`
+    /// (ADR-0086); `names` names its visible outputs, when the statement gives them.
+    pub(crate) fn explain(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        names: Option<&[String]>,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        let slot_name = |i: usize| self.slot_name(i);
+        let output = |i: usize| match names.and_then(|n| n.get(i)) {
+            Some(n) => n.clone(),
+            None => crate::explain::expr(&self.outputs[i], &slot_name),
+        };
+        let offset = self.count(&self.offset, env, "OFFSET")?.unwrap_or(0);
+        let limit = match &self.limit {
+            Some(c) => self.count(c, env, "LIMIT")?,
+            None => None,
+        };
+        if let Some(n) = limit {
+            out.push(format!("Limit {n}"));
+        }
+        if offset > 0 {
+            out.push(format!("Offset {offset}"));
+        }
+        if !self.sort.is_empty() {
+            let keys: Vec<String> = self
+                .sort
+                .iter()
+                .map(|(i, o)| format!("{} {}", output(*i), o.label()))
+                .collect();
+            out.push(format!("Sort [{}]", keys.join(", ")));
+        }
+        if self.distinct {
+            out.push("Distinct");
+        }
+        if let Source::Aggregate(a) = &self.source
+            && self.filter.is_none()
+        {
+            return a.explain(env, storage, out);
+        }
+        let cols: Vec<String> = (0..self.visible).map(output).collect();
+        out.push(format!("Project [{}]", cols.join(", ")));
+        self.explain_input(env, storage, limit.map(|n| n.saturating_add(offset)), out)
+    }
+
+    /// How many outputs the plan computes.
+    pub(crate) fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Output `i` as `EXPLAIN` prints it.
+    pub(crate) fn output_text(&self, i: usize) -> String {
+        crate::explain::expr(&self.outputs[i], &|s| self.slot_name(s))
+    }
+
+    /// Pushes the `EXPLAIN` lines of the plan's filter and source to `out`; `keep` is how
+    /// many rows the limit and offset take.
+    pub(crate) fn explain_input(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        keep: Option<usize>,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        let slot_name = |i: usize| self.slot_name(i);
+        let filter = |out: &mut crate::explain::Lines| {
+            if let Some(f) = &self.filter {
+                out.push(format!("Filter {}", crate::explain::expr(f, &slot_name)));
+            }
+        };
+        let t = match &self.source {
+            Source::OneRow => return Ok(()),
+            Source::Table(t) => t,
+            Source::Aggregate(a) => {
+                filter(out);
+                return out.nest(|out| a.explain(env, storage, out));
+            }
+            Source::Join(j) => {
+                filter(out);
+                return out.nest(|out| j.explain(env, storage, out));
+            }
+            Source::Derived(d) => {
+                filter(out);
+                return out.nest(|out| d.explain(env, storage, None, out));
+            }
+            Source::Union(u) => {
+                filter(out);
+                let all = if u.distinct_arms == 0 { " all" } else { "" };
+                out.push(format!("Union{all} arms={}", u.arms.len()));
+                return out.nest(|out| {
+                    u.arms
+                        .iter()
+                        .try_for_each(|arm| arm.explain(env, storage, None, out))
+                });
+            }
+        };
+        let point = match &self.point {
+            Some(p) => p.points.values(p.dt, env)?,
+            None => None,
+        };
+        let (read, exact) = match point {
+            Some(keys) => (Read::Points(keys), true),
+            None => {
+                let target = Target {
+                    def: &t.def,
+                    slots: &t.slots,
+                    read_cols: t.columns.len(),
+                    pk: t.pk.as_ref(),
+                };
+                choose(&t.facts, &target, keep, env, storage)?
+            }
+        };
+        if !exact {
+            filter(out);
+        }
+        let line = crate::explain::read(&read, &t.def, &storage.indexes_of(t.table));
+        match &t.fts {
+            Some(f) => {
+                out.push(f.line(&t.def.name, self.sort.len().saturating_sub(1)));
+                if f.wheres.is_empty() {
+                    out.nest(|out| out.push(line));
+                }
+            }
+            None => out.push(line),
+        }
+        Ok(())
+    }
+
+    /// The name `EXPLAIN` gives slot `i` of the plan's input.
+    fn slot_name(&self, i: usize) -> String {
+        match &self.source {
+            // The plan's expressions read the columns it reads, in order, then its full-text
+            // calls.
+            Source::Table(t) => match t.columns.get(i) {
+                Some(c) => t.def.columns[c.index()].name.clone(),
+                None => t
+                    .fts
+                    .as_ref()
+                    .and_then(|f| f.calls.get(i - t.columns.len()))
+                    .map_or_else(|| format!("${i}"), crate::fts::Call::label),
+            },
+            Source::Join(j) => j.slot_name(i),
+            _ => format!("${i}"),
+        }
+    }
+
     fn count(&self, c: &Count, env: &Env<'_>, clause: &str) -> Result<Option<usize>> {
         match c {
             Count::Const(n) => Ok(Some(*n)),
@@ -836,7 +983,7 @@ impl SelectPlan {
         }
         let (i, ranges) = match read {
             Read::Index(i, ranges, rizzdb_txn::IndexKeep::All) => (i, ranges),
-            Read::Rows(ids) => return Ok(Some(ids.len() as u64)),
+            Read::Rows(ids, _) => return Ok(Some(ids.len() as u64)),
             Read::Nothing => return Ok(Some(0)),
             _ => return Ok(None),
         };
@@ -944,7 +1091,7 @@ impl SelectPlan {
                 Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &t.ranges)?,
                 other => Box::new(std::iter::once(other)),
             },
-            Read::Rows(ids) => {
+            Read::Rows(ids, _) => {
                 let mut held = Reservation::new(env.rc);
                 held.grow(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 crate::storage::rows_by_ids(storage, t.table, columns, ids, Some(held))

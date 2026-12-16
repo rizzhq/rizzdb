@@ -1,0 +1,299 @@
+//! `EXPLAIN` text of a plan (ADR-0086): one line per operator, a child two spaces deeper than
+//! its parent. A table's read is the one the plan would run with the statement's parameter
+//! values; a read the old engine also had keeps its line (`RowPointLookup`, `RowRangeScan`,
+//! `OrderedIndex`, `BitmapScan`, `JsonBitmapScan`), a whole-table read, which reads the columns the plan names, is `TableColumnsScan`.
+
+use std::ops::Bound;
+
+use rizzdb_core::{DataType, IndexDef, Key, TableDef, Value};
+use rizzdb_sql::TypedExpr;
+use rizzdb_txn::IndexKeep;
+
+use crate::access::Read;
+
+/// The lines of a plan being explained.
+#[derive(Default)]
+pub(crate) struct Lines {
+    out: Vec<String>,
+    depth: usize,
+}
+
+impl Lines {
+    pub(crate) fn push(&mut self, line: impl AsRef<str>) {
+        self.out
+            .push(format!("{}{}", "  ".repeat(self.depth), line.as_ref()));
+    }
+
+    /// Runs `f` with the lines it pushes one level deeper.
+    pub(crate) fn nest<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.out.join("\n")
+    }
+
+    /// The first line that names a table read, else the first line (the statement's
+    /// `SqlQueryStats::plan`).
+    pub(crate) fn read_line(&self) -> String {
+        const READS: [&str; 8] = [
+            "RowPointLookup",
+            "RowRangeScan",
+            "OrderedIndex",
+            "BitmapScan",
+            "JsonBitmapScan",
+            "TableColumnsScan",
+            "FtsIndexScan",
+            "Empty",
+        ];
+        self.out
+            .iter()
+            .map(|l| l.trim_start())
+            .find(|l| READS.iter().any(|r| l.starts_with(r)))
+            .or_else(|| self.out.first().map(String::as_str))
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+/// Values shown before a list is cut.
+const SHOWN: usize = 8;
+
+fn values_text(values: &[Value]) -> String {
+    let shown: Vec<String> = values.iter().take(SHOWN).map(Value::literal_text).collect();
+    match values.len().saturating_sub(SHOWN) {
+        0 => shown.join(", "),
+        n => format!("{}, ... {n} more", shown.join(", ")),
+    }
+}
+
+/// `e` as `EXPLAIN` prints it, a local column by `name` of its slot.
+pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
+    let x = |e: &TypedExpr| expr(e, name);
+    match e {
+        TypedExpr::Column(b) if b.depth == 0 => name(b.slot.0),
+        TypedExpr::Column(b) => format!("outer.${}", b.slot.0),
+        TypedExpr::UnresolvedColumn(c) => c.column.clone(),
+        TypedExpr::Literal(v, _) => v.literal_text(),
+        TypedExpr::Param { index, .. } => format!("${index}"),
+        TypedExpr::Cast { expr, target } => format!("CAST({} AS {target:?})", x(expr)),
+        TypedExpr::Neg { expr, .. } => format!("(-{})", x(expr)),
+        TypedExpr::BinOp { op, lhs, rhs, .. } => {
+            let op = match op {
+                rizzdb_sql::SqlArithOp::Add => "+",
+                rizzdb_sql::SqlArithOp::Sub => "-",
+                rizzdb_sql::SqlArithOp::Mul => "*",
+                rizzdb_sql::SqlArithOp::Div => "/",
+                rizzdb_sql::SqlArithOp::Mod => "%",
+            };
+            format!("({} {op} {})", x(lhs), x(rhs))
+        }
+        TypedExpr::Cmp { op, lhs, rhs } => format!("({} {} {})", x(lhs), op.symbol(), x(rhs)),
+        TypedExpr::And(a, b) => format!("({} AND {})", x(a), x(b)),
+        TypedExpr::Or(a, b) => format!("({} OR {})", x(a), x(b)),
+        TypedExpr::Not(a) => format!("(NOT {})", x(a)),
+        TypedExpr::IsNull(a) => format!("({} IS NULL)", x(a)),
+        TypedExpr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let op = if *negated { "NOT LIKE" } else { "LIKE" };
+            format!("({} {op} {})", x(expr), x(pattern))
+        }
+        TypedExpr::InSet {
+            expr,
+            values,
+            negated,
+        } => {
+            let mut v = values.values().to_vec();
+            v.sort();
+            let op = if *negated { "NOT IN" } else { "IN" };
+            let list = if v.len() > SHOWN {
+                let shown: Vec<String> = v.iter().take(SHOWN).map(Value::literal_text).collect();
+                format!("{}, ... {} values", shown.join(", "), v.len())
+            } else {
+                values_text(&v)
+            };
+            format!("({} {op} ({list}))", x(expr))
+        }
+        TypedExpr::Case {
+            operand,
+            branches,
+            else_expr,
+            ..
+        } => {
+            let mut s = String::from("CASE");
+            if let Some(o) = operand {
+                s.push_str(&format!(" {}", x(o)));
+            }
+            for (w, t) in branches {
+                s.push_str(&format!(" WHEN {} THEN {}", x(w), x(t)));
+            }
+            if let Some(e) = else_expr {
+                s.push_str(&format!(" ELSE {}", x(e)));
+            }
+            s.push_str(" END");
+            s
+        }
+        TypedExpr::Func { name: f, args, .. } => {
+            let args: Vec<String> = args.iter().map(x).collect();
+            format!("{f}({})", args.join(", "))
+        }
+        TypedExpr::Agg { func, arg, .. } => {
+            let f = format!("{func:?}").to_uppercase();
+            match arg {
+                Some(a) => format!("{f}({})", x(a)),
+                None => format!("{f}(*)"),
+            }
+        }
+        TypedExpr::Exists { negated, .. } => if *negated {
+            "NOT EXISTS (subquery)"
+        } else {
+            "EXISTS (subquery)"
+        }
+        .to_owned(),
+        TypedExpr::InSubquery { expr, negated, .. } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            format!("({} {op} (subquery))", x(expr))
+        }
+        TypedExpr::ScalarSubquery { .. } => "(subquery)".to_owned(),
+        TypedExpr::ArraySubquery { .. } => "ARRAY(subquery)".to_owned(),
+    }
+}
+
+fn keep_text(keep: &IndexKeep) -> Option<String> {
+    match keep {
+        IndexKeep::All => None,
+        IndexKeep::First { n, .. } => Some(format!("first({n})")),
+        IndexKeep::Last { n, .. } => Some(format!("last({n})")),
+    }
+}
+
+/// How a read's key bounds decode to values.
+enum Decode<'a> {
+    /// A primary key of these column types: the longest prefix the bytes decode to.
+    Pk(&'a [DataType]),
+    /// An ordered index of these columns.
+    Index(&'a [rizzdb_core::IndexColumn]),
+}
+
+impl Decode<'_> {
+    fn values(&self, k: &Key) -> Option<Vec<Value>> {
+        match self {
+            Self::Pk(types) => (1..=types.len())
+                .rev()
+                .find_map(|n| k.decode_typed(&types[..n])),
+            Self::Index(cols) => k.decode_index_prefix(cols),
+        }
+    }
+}
+
+/// A key bound as the values it encodes.
+fn bound_text(b: &Bound<Key>, decode: &Decode<'_>, lower: bool) -> String {
+    let key = |k: &Key| {
+        decode
+            .values(k)
+            .map_or_else(|| "…".to_owned(), |v| values_text(&v))
+    };
+    match (b, lower) {
+        (Bound::Unbounded, true) => "(-∞".to_owned(),
+        (Bound::Unbounded, false) => "+∞)".to_owned(),
+        (Bound::Included(k), true) => format!("[{}", key(k)),
+        (Bound::Excluded(k), true) => format!("({}", key(k)),
+        (Bound::Included(k), false) => format!("{}]", key(k)),
+        (Bound::Excluded(k), false) => format!("{})", key(k)),
+    }
+}
+
+fn range_text(r: &rizzdb_core::KeyRange, decode: &Decode<'_>) -> String {
+    // A prefix's range (`[p, succ(p))`) prints as the values it pins.
+    if let (Bound::Included(l), Bound::Excluded(u)) = (&r.lower, &r.upper)
+        && l.succ().as_ref() == Some(u)
+    {
+        let v = bound_text(&r.lower, decode, true);
+        return format!("{v}, {}]", &v[1..]);
+    }
+    format!(
+        "{}, {}",
+        bound_text(&r.lower, decode, true),
+        bound_text(&r.upper, decode, false)
+    )
+}
+
+/// The line of the read `read` of table `def`, among its indexes `indexes`.
+pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String {
+    let table = &def.name;
+    let index_name = |id| {
+        indexes
+            .iter()
+            .find(|i| i.id == id)
+            .map_or_else(|| format!("#{id:?}"), |i| i.name.clone())
+    };
+    match read {
+        Read::Full => format!("TableColumnsScan {table}"),
+        Read::Nothing => format!("Empty {table}"),
+        Read::Points(keys) if keys.len() == 1 => {
+            format!("RowPointLookup {table} key={}", keys[0].literal_text())
+        }
+        Read::Points(keys) => format!("RowPointLookup {table} keys=[{}]", values_text(keys)),
+        Read::Pk(range, keep) => {
+            let types: Vec<DataType> = def
+                .primary_key
+                .iter()
+                .map(|c| def.columns[c.index()].data_type)
+                .collect();
+            let keep = keep_text(keep).map_or_else(String::new, |k| format!(", keep={k}"));
+            let range = range_text(range, &Decode::Pk(&types));
+            format!("RowRangeScan {table} range={range}{keep}")
+        }
+        Read::Index(id, ranges, keep) => {
+            let cols = indexes
+                .iter()
+                .find(|i| i.id == *id)
+                .map(|i| i.ordered_index_columns(def))
+                .unwrap_or_default();
+            let kind = if ranges.len() > 1 {
+                "OrderedIndexIn"
+            } else {
+                "OrderedIndex"
+            };
+            let ranges: Vec<String> = ranges
+                .iter()
+                .map(|r| range_text(r, &Decode::Index(&cols)))
+                .collect();
+            let keep = keep_text(keep).unwrap_or_else(|| "all".to_owned());
+            format!(
+                "{kind} {} range={} keep={keep}",
+                index_name(*id),
+                ranges.join(" ∪ ")
+            )
+        }
+        Read::Bitmap(scan) => {
+            let conds: Vec<String> = scan
+                .conds
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}[{}] in ({})",
+                        index_name(c.index),
+                        c.position,
+                        values_text(&c.values)
+                    )
+                })
+                .collect();
+            format!("BitmapScan {table} {}", conds.join(" ∧ "))
+        }
+        Read::Rows(ids, used) => {
+            let names: Vec<String> = used.iter().map(|i| index_name(*i)).collect();
+            format!(
+                "JsonBitmapScan {} {table} candidates={}",
+                names.join(" ∧ "),
+                ids.len()
+            )
+        }
+    }
+}

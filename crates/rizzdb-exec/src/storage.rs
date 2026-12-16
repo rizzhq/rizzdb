@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use rizzdb_core::ctx::Reservation;
+use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::{
     Batch, CatalogVersion, ColumnId, Error, IndexDef, IndexId, KeyRange, Result, RowId, TableDef,
     TableId, Value, ValueRange,
@@ -224,7 +225,10 @@ impl Storage for Txn<'_> {
     }
 
     fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
-        Txn::try_bitmap_scan(self, s, columns)
+        let batch = profile::timed(Phase::Scan, || Txn::try_bitmap_scan(self, s, columns))?;
+        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        Ok(batch)
     }
 
     fn plan_catalog_version(&self) -> Option<CatalogVersion> {
@@ -237,12 +241,21 @@ impl Storage for Txn<'_> {
         columns: &'a [ColumnId],
         ranges: &'a [ValueRange],
     ) -> Result<Batches<'a>> {
-        Ok(Box::new(Txn::table_columns(self, t, columns, ranges)?))
+        let read = profile::timed(Phase::Scan, || Txn::table_columns(self, t, columns, ranges))?;
+        Ok(Box::new(Profiled {
+            inner: Box::new(read),
+            phase: Phase::Scan,
+            fetched: false,
+        }))
     }
 
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch> {
+        profile::count(Counter::PointReads, keys.len() as u64);
+        let _t = profile::timer(Phase::PointRead);
         let [key] = keys else {
-            return Txn::get_many_by_pk_batch(self, t, keys, columns);
+            let batch = Txn::get_many_by_pk_batch(self, t, keys, columns)?;
+            profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+            return Ok(batch);
         };
         // One key: a point read, without the batched read's sorting and merging.
         let def = Txn::table_def(self, t)?;
@@ -257,6 +270,7 @@ impl Storage for Txn<'_> {
             .collect();
         let mut row_ids = Vec::new();
         if let Some((id, values)) = row {
+            profile::count(Counter::RowsFetched, 1);
             row_ids.push(id);
             for (col, v) in out.iter_mut().zip(&values) {
                 col.push(v);
@@ -274,11 +288,17 @@ impl Storage for Txn<'_> {
         key: &Value,
         columns: &[ColumnId],
     ) -> Result<Option<Vec<Value>>> {
+        profile::count(Counter::PointReads, 1);
+        let _t = profile::timer(Phase::PointRead);
         let key = std::slice::from_ref(key);
-        if let Some(found) = key_only_point(self, t, key, columns)? {
-            return Ok(found.map(|(_, values)| values));
+        let found = match key_only_point(self, t, key, columns)? {
+            Some(found) => found,
+            None => Txn::get_by_pk_projected(self, t, key, columns)?,
+        };
+        if found.is_some() {
+            profile::count(Counter::RowsFetched, 1);
         }
-        Ok(Txn::get_by_pk_projected(self, t, key, columns)?.map(|(_, v)| v))
+        Ok(found.map(|(_, values)| values))
     }
 
     fn pk_range<'a>(
@@ -302,7 +322,7 @@ impl Storage for Txn<'_> {
                     }
                 });
             }
-            return Ok(Box::new(KeyOrder {
+            let rows = KeyOrder {
                 txn: self,
                 def,
                 range: Some(range.clone()),
@@ -311,11 +331,21 @@ impl Storage for Txn<'_> {
                 read,
                 key_at,
                 projected: true,
+            };
+            return Ok(Box::new(Profiled {
+                inner: Box::new(rows),
+                phase: Phase::Scan,
+                fetched: true,
             }));
         }
-        Ok(Box::new(Txn::scan_range_cursor(
-            self, t, range, keep, columns,
-        )?))
+        let read = profile::timed(Phase::Scan, || {
+            Txn::scan_range_cursor(self, t, range, keep, columns)
+        })?;
+        Ok(Box::new(Profiled {
+            inner: Box::new(read),
+            phase: Phase::Scan,
+            fetched: true,
+        }))
     }
 
     fn index_ranges<'a>(
@@ -325,17 +355,29 @@ impl Storage for Txn<'_> {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
-        Ok(Box::new(Txn::index_ranges_cursor(
-            self, i, ranges, keep, false, columns,
-        )?))
+        let read = profile::timed(Phase::OrderedRead, || {
+            Txn::index_ranges_cursor(self, i, ranges, keep, false, columns)
+        })?;
+        Ok(Box::new(Profiled {
+            inner: Box::new(read),
+            phase: Phase::OrderedRead,
+            fetched: true,
+        }))
     }
 
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch> {
-        Txn::fetch_rows_columns(self, t, ids, columns)
+        let batch = profile::timed(Phase::Scan, || {
+            Txn::fetch_rows_columns(self, t, ids, columns)
+        })?;
+        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        Ok(batch)
     }
 
     fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {
-        Txn::index_range_count(self, i, range)
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_count(self, i, range)
+        })
     }
 
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
@@ -364,6 +406,30 @@ impl Storage for Txn<'_> {
         } else {
             Txn::fts_rank_scored(self, index, query, within, limit)
         }
+    }
+}
+
+/// A read whose batches count in the profile: the time pulling each in `phase`, its rows as
+/// scanned, and as fetched too when `fetched` (a keyed read, not a whole-table scan).
+struct Profiled<'a> {
+    inner: Batches<'a>,
+    phase: Phase,
+    fetched: bool,
+}
+
+impl Iterator for Profiled<'_> {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Result<Batch>> {
+        let next = profile::timed(self.phase, || self.inner.next());
+        if let Some(Ok(b)) = &next {
+            let n = b.row_ids.len() as u64;
+            profile::count(Counter::ScanRows, n);
+            if self.fetched {
+                profile::count(Counter::RowsFetched, n);
+            }
+        }
+        next
     }
 }
 

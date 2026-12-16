@@ -335,8 +335,8 @@ pub(crate) enum Read {
     Pk(KeyRange, IndexKeep),
     Index(IndexId, Vec<KeyRange>, IndexKeep),
     Bitmap(BitmapScan),
-    /// Rows by id, ascending.
-    Rows(Vec<RowId>),
+    /// Rows by id, ascending, the candidates of the JSON-path indexes named.
+    Rows(Vec<RowId>, Vec<IndexId>),
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -686,8 +686,8 @@ pub(crate) fn choose(
     }
     match json_read(facts, t, &indexes, rows, env, storage)? {
         Some(Err(read)) => return Ok((read, false)),
-        Some(Ok(((ids, exact), cost))) if cost < best.0 => {
-            best = (cost, Read::Rows(ids), exact);
+        Some(Ok(((ids, used, exact), cost))) if cost < best.0 => {
+            best = (cost, Read::Rows(ids, used), exact);
         }
         _ => {}
     }
@@ -844,7 +844,7 @@ fn bitmap_read(
 type Priced<T> = (T, f64);
 
 /// The rows a JSON-path read gives, and whether they pass every conjunct.
-type JsonRows = (Vec<RowId>, bool);
+type JsonRows = (Vec<RowId>, Vec<IndexId>, bool);
 
 /// The rows the JSON-path bitmap indexes give for the JSON-path tests (the intersection over
 /// the indexes) and their cost on the full scan's scale; `Err(Nothing)` when a test matches
@@ -864,6 +864,7 @@ fn json_read(
     let mut set: Option<Candidates> = None;
     // The tests an index answered (two indexes may answer the same one).
     let mut answered = vec![false; facts.json.len()];
+    let mut used = Vec::new();
     for idx in indexes {
         let Some(col) = idx.json_bitmap_column() else {
             continue;
@@ -920,6 +921,7 @@ fn json_read(
         // An index that does not answer (not covering the snapshot) leaves the tests to
         // another path.
         if let Ok(s) = storage.json_bitmap(idx.id, &preds) {
+            used.push(idx.id);
             for k in &asked {
                 answered[*k] = true;
             }
@@ -952,7 +954,7 @@ fn json_read(
     // An index that answers a test holds exactly the rows that pass it.
     let exact = answered == facts.conjuncts;
     Ok(Some(Ok((
-        (set.iter().map(RowId::new).collect(), exact),
+        (set.iter().map(RowId::new).collect(), used, exact),
         c.bitmap,
     ))))
 }

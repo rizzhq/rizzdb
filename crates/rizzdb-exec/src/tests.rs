@@ -1147,3 +1147,73 @@ fn keyless_tables_match_their_rows_whole() {
     assert_eq!((n, ret.map(|r| r.len())), (2, Some(2)));
     assert_eq!(write(&e, "DELETE FROM bag", &[]).unwrap(), (2, None));
 }
+
+fn explain(e: &Engine, sql: &str, params: &[Value]) -> (String, String) {
+    let txn = e.begin_read_only();
+    let hints: Vec<Option<DataType>> = params.iter().map(|_| None).collect();
+    let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &hints).unwrap();
+    let p = prepare(&bound).unwrap().expect("covered");
+    p.explain(params, &QueryCtx::new(usize::MAX, 0), &txn)
+        .unwrap()
+}
+
+#[test]
+fn explain_names_each_read_and_what_the_filter_leaves() {
+    let e = indexed(false);
+    let t = e.begin_read_only().table("t").unwrap();
+    let (i, ts) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
+    assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
+    for (sql, params, want) in [
+        (
+            "SELECT v FROM t WHERE k = 3",
+            vec![],
+            "Project [v]\nRowPointLookup t key=3",
+        ),
+        (
+            "SELECT v FROM t WHERE k = $1",
+            vec![Value::Int64(4)],
+            "Project [v]\nRowPointLookup t key=4",
+        ),
+        (
+            "SELECT v FROM t WHERE k IN (4, 2) AND n > 1",
+            vec![],
+            "Project [v]\nFilter (((k = 4) OR (k = 2)) AND (n > 1))\nRowPointLookup t keys=[2, 4]",
+        ),
+        (
+            "SELECT k FROM t WHERE k >= 5 AND k < 9 ORDER BY k DESC LIMIT 2",
+            vec![],
+            "Limit 2\nSort [k desc nulls first]\nProject [k]\nRowRangeScan t range=[5, 9), keep=last(2)",
+        ),
+        (
+            "SELECT k FROM t WHERE n >= 5 AND n < 9",
+            vec![],
+            "Project [k]\nOrderedIndex t_n range=[5, 9) keep=all",
+        ),
+        (
+            "SELECT k FROM t WHERE n IN (1, 3)",
+            vec![],
+            "Project [k]\nOrderedIndexIn t_n range=[1, 1] ∪ [3, 3] keep=all",
+        ),
+        (
+            "SELECT k FROM t WHERE v = 'v1'",
+            vec![],
+            "Project [k]\nFilter (v = 'v1')\nBitmapScan t t_v[0] in ('v1')",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE v LIKE 'v%'",
+            vec![],
+            "HashAggregate group=[] aggs=[COUNT(*)]\nFilter (v LIKE 'v%')\nTableColumnsScan t",
+        ),
+        (
+            "SELECT a.k FROM t a JOIN t b ON a.n = b.k WHERE a.k < 6",
+            vec![],
+            "Project [k]\n  Join Inner on=[(n = k)]\n    Project [k, n]\n    \
+             RowRangeScan t range=(-∞, 6)\n    Project [k]\n    TableColumnsScan t",
+        ),
+    ] {
+        let (text, _) = explain(&e, sql, &params);
+        assert_eq!(text, want, "{sql}");
+    }
+    let (_, line) = explain(&e, "SELECT k FROM t WHERE n >= 5 AND n < 9 LIMIT 1", &[]);
+    assert_eq!(line, "OrderedIndex t_n range=[5, 9) keep=all");
+}
