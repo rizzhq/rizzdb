@@ -451,28 +451,6 @@ fn facet_emulation_matches_hand_computed_counts() {
     assert_eq!(got.rows_fetched, 5);
 }
 
-/// The plans of the analytics queries Q1–Q3 are unchanged by the bitmap planner (`order_lines` is
-/// column-primary with no bitmap index).
-#[test]
-fn analytics_plans_are_unchanged() {
-    let engine = engine();
-    let shop = eshop::setup(&engine, 200, 3);
-    drop(shop);
-    let tx = engine.begin_read_only();
-    let plans: Vec<String> = eshop::analytics_query_defs(20_000 - 6)
-        .iter()
-        .map(|q| rizzdb_query::explain(&tx, q).unwrap().to_string())
-        .collect();
-    assert_eq!(
-        plans,
-        [
-            "HashAggregate group=[] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
-            "HashAggregate group=[category] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
-            "HashAggregate group=[category] aggs=[sum(amount)]\n  TableColumnsScan order_lines pushdown=day in [date'2024-09-28', +∞)\n",
-        ]
-    );
-}
-
 #[test]
 fn analytics_queries_match_a_client_side_computation() {
     let dir = std::env::temp_dir().join(format!("rizzdb-eshop-analytics-{}", std::process::id()));
@@ -681,59 +659,6 @@ fn eshop_analytics_only_query_equals_the_full_run() {
     assert_eq!(captured.rows_emitted, passes * full.scan[2].rows_emitted);
     assert_eq!(captured.rows_examined, passes * full.scan[2].rows_examined);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `scan-costs`' Q3 step replicas at a small scale. The replica's chunks equal the real scan's
-/// rows (asserted inside), its counts are the table's (every line examined in slices of at most
-/// 1 024 sequences, the kept rows Q3's), and the steps are finite with a positive sum; the
-/// copies for the other work batches sit beside the table.
-#[test]
-fn scan_costs_q3_steps_at_small_scale() {
-    let dir = std::env::temp_dir().join(format!("rizzdb-scan-costs-{}", std::process::id()));
-    let copies =
-        ["wb65536", "wb64"].map(|w| std::path::PathBuf::from(format!("{}.{w}", dir.display())));
-    let clean = || {
-        let _ = std::fs::remove_dir_all(&dir);
-        for c in &copies {
-            let _ = std::fs::remove_dir_all(c);
-        }
-    };
-    clean();
-    std::fs::create_dir_all(&dir).expect("dir");
-    let lines = 30_000_i64;
-    let costs = rizzdb_bench::scan_costs::scan_costs(&dir, lines, 1, 5);
-    let q3 = &costs.q3;
-    let n = u64::try_from(lines).unwrap();
-    assert_eq!(q3.lines, n);
-    assert!(q3.groups >= 1 && q3.slices >= q3.groups);
-    assert!(
-        q3.calls >= n.div_ceil(1_024) && q3.slices >= q3.calls,
-        "calls {} slices {}",
-        q3.calls,
-        q3.slices
-    );
-    assert!(
-        q3.kept > 0 && q3.kept < n / 10,
-        "Q3 keeps about 7 of 365 days: {}",
-        q3.kept
-    );
-    assert!(q3.batches >= 1);
-    assert!(q3.steps_ms.iter().all(|s| s.is_finite()), "{q3:?}");
-    assert!(q3.sum_ms > 0.0 && q3.q3_ms > 0.0 && q3.scan_ms.iter().all(|s| *s > 0.0));
-    let total: f64 = q3.steps_ms.iter().sum();
-    assert!((total - q3.sum_ms).abs() < 1e-9);
-    // Cumulative passes: each step is the difference of two (the first is the first pass).
-    assert!((q3.steps_ms[0] - q3.passes_ms[0]).abs() < 1e-12);
-    let table = q3.table();
-    for name in rizzdb_bench::scan_costs::Q3_STEPS {
-        assert!(table.contains(name), "{table}");
-    }
-    assert!(table.contains("sum / measured = "), "{table}");
-    assert!(
-        copies.iter().all(|c| c.is_dir()),
-        "the other work batches' copies"
-    );
-    clean();
 }
 
 /// The `Date` value of an e-shop day number (the analytics table's `day`).

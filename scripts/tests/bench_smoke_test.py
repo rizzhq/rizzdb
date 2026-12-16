@@ -128,7 +128,7 @@ class BenchSmokeTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 base, cand = Path(tmp) / "baseline", Path(tmp) / "candidate"
-                env = {"RIZZDB_ENGINE": "new"}
+                env = {"RIZZDB_SETTING": "1"}
                 mod.measure([(base, base, {}), (cand, cand, env)], ["oltp"], "quick", 2)
         finally:
             mod.round_once = real

@@ -1,7 +1,6 @@
 //! The workload driver: writers, readers with cross-path checks and shadow-oracle observations,
 //! and a control thread for GC, compaction, rebuilds, checkpoints and a rolling history pin.
 
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -10,8 +9,7 @@ use crate::validation::Validator;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{Error, IndexId, Timestamp, Value};
-use rizzdb_query::{AccessPath, Query, col, count_star, lit, sum};
-use rizzdb_query::{Reader, execute, execute_traced};
+use rizzdb_query::Reader;
 use rizzdb_txn::Engine;
 
 use crate::data::{ITEMS, Zipf, gen_row};
@@ -98,19 +96,10 @@ pub struct Counters {
     pub historical: AtomicUsize,
     /// Historical reads refused as too old.
     pub too_old: AtomicUsize,
-    /// Forced table-columns executions answered.
+    /// Cross-checks of a query against its form that no index answers (a table scan).
     pub columns_answered: AtomicUsize,
-    /// Forced table-columns executions not covered (the table's store answers every snapshot:
-    /// expected 0).
-    pub columns_not_covered: AtomicUsize,
-    /// Forced index executions answered.
+    /// Facet queries answered (the category's bitmap index answers them).
     pub index_answered: AtomicUsize,
-    /// Forced index executions not covered.
-    pub index_not_covered: AtomicUsize,
-    /// Unforced (automatically planned) executions, checked against the row path.
-    pub auto_answered: AtomicUsize,
-    /// Unforced executions that fell back to the row store after `NotCovered`.
-    pub auto_fallbacks: AtomicUsize,
     /// Index rebuild requests.
     pub rebuilds_requested: AtomicUsize,
     /// Checkpoints written.
@@ -170,61 +159,35 @@ impl Drop for StopOnPanic<'_> {
 /// No operation in flight.
 const IDLE: u64 = u64::MAX;
 
-fn aggregate_query() -> Query {
-    Query::table("items")
-        .group_by(["category"])
-        .agg(count_star())
-        .agg(sum("value"))
-}
+/// The groups of `items`, in category order.
+const AGGREGATE_SQL: &str =
+    "SELECT category, COUNT(*), SUM(value) FROM items GROUP BY category ORDER BY category";
+/// The rows of one category (`$1`).
+const FACET_SQL: &str = "SELECT COUNT(*) FROM items WHERE category = $1";
+/// [`FACET_SQL`] in a form no index answers: `category || ''` is no indexed column.
+const FACET_SCAN_SQL: &str = "SELECT COUNT(*) FROM items WHERE category || '' = $1";
 
-fn facet_query(category: &Arc<str>) -> Query {
-    Query::table("items")
-        .filter(col("category").eq(lit(Value::Text(category.clone()))))
-        .agg(count_star())
-}
-
-/// Runs `q` on the row path and, with `cross_check`, on `paths` and unforced; the forced and
-/// automatically planned results must equal the row result.
+/// Runs `sql` with `params` and, with `cross_check` and a `scan` form, that form too: both
+/// must agree at the reader's snapshot.
 fn run_checked(
     reader: &impl Reader,
-    q: &Query,
-    paths: &[AccessPath],
+    sql: &str,
+    scan: Option<&str>,
+    params: &[Value],
     cross_check: bool,
     counters: &Counters,
 ) -> rizzdb_query::ResultSet {
-    let row = execute(reader, &q.clone().force_access_path(AccessPath::Row)).expect("row path");
-    if cross_check {
-        for path in paths {
-            match execute(reader, &q.clone().force_access_path(*path)) {
-                Ok(result) => {
-                    assert_eq!(result, row, "{path:?} diverges from the row path: {q:?}");
-                    match path {
-                        AccessPath::TableColumns => &counters.columns_answered,
-                        _ => &counters.index_answered,
-                    }
-                    .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(Error::NotCovered { .. }) => {
-                    match path {
-                        AccessPath::TableColumns => &counters.columns_not_covered,
-                        _ => &counters.index_not_covered,
-                    }
-                    .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => panic!("{path:?}: {e:?}"),
-            }
-        }
-        let (auto, trace) = execute_traced(reader, q).expect("automatic path");
-        assert_eq!(
-            auto, row,
-            "automatic path {trace:?} diverges from the row path: {q:?}"
-        );
-        counters.auto_answered.fetch_add(1, Ordering::Relaxed);
-        if trace.fallback {
-            counters.auto_fallbacks.fetch_add(1, Ordering::Relaxed);
-        }
+    let run = |sql: &str| {
+        rizzdb_query::prepare_sql(sql)
+            .and_then(|p| p.query(reader, params))
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    let result = run(sql);
+    if let (true, Some(scan)) = (cross_check, scan) {
+        assert_eq!(run(scan), result, "{scan} diverges from {sql} ({params:?})");
+        counters.columns_answered.fetch_add(1, Ordering::Relaxed);
     }
-    row
+    result
 }
 
 /// One reader step at the reader's snapshot `ts`.
@@ -250,13 +213,7 @@ fn observe(
             Observation::Point { ts, key, row }
         }
         6 => {
-            let result = run_checked(
-                reader,
-                &aggregate_query(),
-                &[AccessPath::TableColumns],
-                cfg.cross_check,
-                counters,
-            );
+            let result = run_checked(reader, AGGREGATE_SQL, None, &[], cfg.cross_check, counters);
             let groups = result
                 .rows()
                 .map(|r| {
@@ -279,11 +236,13 @@ fn observe(
             let category = zipf.name(zipf.sample(rng)).clone();
             let result = run_checked(
                 reader,
-                &facet_query(&category),
-                &[AccessPath::Index, AccessPath::TableColumns],
+                FACET_SQL,
+                Some(FACET_SCAN_SQL),
+                &[Value::Text(category.clone())],
                 cfg.cross_check,
                 counters,
             );
+            counters.index_answered.fetch_add(1, Ordering::Relaxed);
             let Some(Value::Int64(count)) = result.rows().next().map(|r| r.get(0)) else {
                 panic!("count")
             };

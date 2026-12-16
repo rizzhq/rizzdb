@@ -703,7 +703,7 @@ impl Iterator for KeyOrder<'_> {
             {
                 Err(e) => return Some(Err(e)),
                 Ok(Some((mut batch, more))) => {
-                    self.ask = self.ask.saturating_mul(2).min(1024);
+                    self.ask = next_ask(self.ask, &batch);
                     let n = batch.row_ids.len();
                     if more && n > 0 {
                         let key: Vec<Value> = self
@@ -750,7 +750,6 @@ impl Iterator for KeyOrder<'_> {
             lower: std::ops::Bound::Excluded(key),
             upper: range.upper,
         });
-        self.ask = self.ask.saturating_mul(2).min(1024);
         let mut columns: Vec<rizzdb_core::Column> = self
             .columns
             .iter()
@@ -768,8 +767,28 @@ impl Iterator for KeyOrder<'_> {
                 col.push(&row.values()[c.index()]);
             }
         }
-        Some(Ok(Batch { row_ids, columns }))
+        let batch = Batch { row_ids, columns };
+        self.ask = next_ask(self.ask, &batch);
+        Some(Ok(batch))
     }
+}
+
+/// About the bytes of one primary-key-order chunk: a range of wide rows streams in batches of
+/// this size, not of [`KEY_ORDER_MAX_ROWS`] rows each (ADR-0067).
+const KEY_ORDER_BATCH_BYTES: usize = 256 * 1024;
+
+/// The most rows of one primary-key-order chunk.
+const KEY_ORDER_MAX_ROWS: usize = 1024;
+
+/// The rows to ask of the chunk after `batch`: twice `ask`, at most as many as fit in
+/// [`KEY_ORDER_BATCH_BYTES`] at `batch`'s row width (at least 1).
+fn next_ask(ask: usize, batch: &Batch) -> usize {
+    let doubled = ask.saturating_mul(2).min(KEY_ORDER_MAX_ROWS);
+    if batch.row_ids.is_empty() {
+        return doubled;
+    }
+    let width = rizzdb_core::query_memory::batch_bytes(batch) / batch.row_ids.len();
+    doubled.min(KEY_ORDER_BATCH_BYTES / width.max(1)).max(1)
 }
 
 /// What the engine writes through: the reads of [`Storage`] and one transaction's writes

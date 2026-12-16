@@ -46,8 +46,6 @@ use rizzdb_core::{Error, Timestamp, Value};
 use rizzdb_log::checkpoint::manifest_name;
 use rizzdb_log::files::file_name;
 use rizzdb_log::{DurableState, SimVfs, Vfs};
-use rizzdb_query::execute;
-use rizzdb_query::{AccessPath, Query};
 use rizzdb_txn::testing::{ShadowValidator, manifest_contents};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
 
@@ -328,25 +326,23 @@ fn check_representations(engine: &Engine, expected: &Contents) {
         e.2.insert(*key);
     }
     let tx = engine.begin();
-    let q = Query::table("items")
-        .group_by(["category"])
-        .agg(rizzdb_query::count_star())
-        .agg(rizzdb_query::sum("value"))
-        .force_access_path(AccessPath::TableColumns);
-    let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = execute(&tx, &q)
-        .expect("column aggregate")
-        .rows()
-        .map(|r| {
-            let (Value::Text(c), Value::Int64(n)) = (r.get(0), r.get(1)) else {
-                panic!("shape")
-            };
-            let sum = match r.get(2) {
-                Value::Int64(s) => Some(s),
-                _ => None,
-            };
-            (c, (n, sum))
-        })
-        .collect();
+    let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = rizzdb_query::execute_sql_query(
+        &tx,
+        "SELECT category, COUNT(*), SUM(value) FROM items GROUP BY category",
+    )
+    .expect("aggregate")
+    .rows()
+    .map(|r| {
+        let (Value::Text(c), Value::Int64(n)) = (r.get(0), r.get(1)) else {
+            panic!("shape")
+        };
+        let sum = match r.get(2) {
+            Value::Int64(s) => Some(s),
+            _ => None,
+        };
+        (c, (n, sum))
+    })
+    .collect();
     let expected_aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = per_category
         .iter()
         .map(|(c, (n, s, _))| (c.clone(), (*n, *s)))

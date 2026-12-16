@@ -148,7 +148,8 @@ fn ddl_dml_transactions_and_typed_literals() {
     .unwrap() else {
         panic!("expected Explain");
     };
-    assert!(log.contains("filters=[(id >= 2)]"), "{log}");
+    // `EXPLAIN LOGICAL` prints the plan `EXPLAIN` does.
+    assert!(log.contains("Filter (NOT (id < 2))"), "{log}");
 }
 
 #[test]

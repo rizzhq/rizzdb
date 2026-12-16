@@ -14,8 +14,6 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-pub(super) use rizzdb_core::SqlSetKey as SqlSetValue;
-
 thread_local! {
     /// Statement-scoped UTC wall-clock timestamp in microseconds since Unix epoch so
     /// `CURRENT_TIMESTAMP` / `NOW()` / `CURRENT_DATE` are consistent across all rows of a
@@ -55,25 +53,6 @@ pub(crate) fn current_stmt_utc_micros() -> i64 {
     STMT_NOW_MICROS
         .with(|c| c.get())
         .unwrap_or_else(system_utc_micros)
-}
-
-/// Validates that a `WHERE`, `HAVING`, or searched `CASE WHEN` predicate evaluated to a SQL
-/// boolean (`Bool` or `NULL`), rejecting integers/strings/other non-boolean values instead of
-/// silently treating them as `false`.
-pub(super) use rizzdb_exec::expr::expect_bool_condition;
-
-pub(super) use super::agg_state::{Budget, ExprAggState};
-pub(super) use super::select_exec::{
-    apply_post_ops_with_keys, cmp_order_val, orders, reconcile_result_columns, reconcile_sort_keys,
-    rows_to_result_set,
-};
-
-/// Formats values as a PostgreSQL text array, under the thread-local budget.
-pub(super) fn format_pg_array_values(values: &[Value]) -> Result<Value> {
-    rizzdb_exec::funcs::format_pg_array_values(
-        &super::catalog_funcs::BudgetResources::current(),
-        values,
-    )
 }
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
@@ -149,11 +128,6 @@ mod typed_ir_tests {
             bound.output_schema[1],
             ("score".to_owned(), DataType::Int64)
         );
-
-        // Vectorized compiler consumes the exact coerced TypedExpr via SlotId without string lookup.
-        let compiled_score = super::super::vec_expr::compile_typed_expr(&bound.projections[1].expr)
-            .expect("score must compile cleanly in vec_expr");
-        assert_eq!(compiled_score.data_type(), DataType::Int64);
 
         // Row-level SlotId evaluator matches exact coerced types and values.
         let row0 = vec![Value::Int64(1), Value::float(2.5), Value::Int64(4)];

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rizzdb_core::Value;
 use rizzdb_log::SimVfs;
-use rizzdb_query::execute_sql;
+use rizzdb_query::{SqlResult, execute_sql};
 use rizzdb_txn::{Engine, EngineConfig};
 
 use super::query_rows;
@@ -176,10 +176,6 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
          (SELECT REPEAT(b.s, 2000) FROM cm b WHERE b.g <> a.g)",
         "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
          (SELECT 1 FROM cm b WHERE b.g <> a.g GROUP BY REPEAT(b.s, 2000) HAVING COUNT(*) > 5)",
-        "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
-         (SELECT DISTINCT REPEAT(b.s, 2000) FROM cm b WHERE b.g <> a.g)",
-        "SELECT a.id FROM cm a WHERE a.id = 1 AND EXISTS \
-         (SELECT 1 FROM cm b JOIN cm c ON c.id > b.id AND a.id > 0 WHERE REPEAT(c.s, 50) = '')",
     ] {
         let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
         let err = pool.run(|| execute_sql(&e, sql)).unwrap_err();
@@ -187,6 +183,28 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{sql}: {err:?}"
         );
+        assert_eq!(pool.used(), 0, "{sql}");
+    }
+    // `EXISTS` takes the first row, so its `DISTINCT` keeps none; and a join whose side the
+    // filter empties builds nothing: both run within the pool.
+    for (sql, rows) in [
+        (
+            "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
+             (SELECT DISTINCT REPEAT(b.s, 2000) FROM cm b WHERE b.g <> a.g)",
+            2,
+        ),
+        (
+            "SELECT a.id FROM cm a WHERE a.id = 1 AND EXISTS \
+             (SELECT 1 FROM cm b JOIN cm c ON c.id > b.id AND a.id > 0 \
+              WHERE REPEAT(c.s, 50) = '')",
+            0,
+        ),
+    ] {
+        let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
+        let SqlResult::Query(rs) = pool.run(|| execute_sql(&e, sql)).expect("ok") else {
+            panic!("expected rows");
+        };
+        assert_eq!(rs.row_count(), rows, "{sql}");
         assert_eq!(pool.used(), 0, "{sql}");
     }
 }

@@ -7,8 +7,8 @@ use rizzdb_core::{Batch, ColumnId, Error, Result, RowId, TableStorage, Value};
 use rizzdb_txn::{Candidates, FacetRequest, FacetSelect, IndexColumn};
 
 use crate::ResultSet;
+use crate::facets::support::bitmap_index_on;
 use crate::kernels::{Layout, select};
-use crate::plan::bitmap_index_on;
 use crate::reader::Reader;
 
 use super::bitmap_exec::{
@@ -1036,7 +1036,9 @@ fn walk_sorted(
         };
         let mut chosen = None;
         for &m in &candidates {
-            if let Some(reverse) = crate::plan::match_ordered_direction(&plan.def, &i, m, keys) {
+            if let Some(reverse) =
+                crate::facets::support::match_ordered_direction(&plan.def, &i, m, keys)
+            {
                 chosen = Some((m, reverse));
                 break;
             }

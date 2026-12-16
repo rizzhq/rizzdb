@@ -2,59 +2,40 @@
 //! `SELECT`, `EXPLAIN [LOGICAL]`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX`.
 
-mod agg_state;
 #[cfg(feature = "testing")]
 mod agreement;
 mod ddl;
 mod dml;
-#[cfg(feature = "testing")]
-pub mod engine_diff;
 mod expr_eval;
 pub(crate) use expr_eval::current_stmt_utc_micros as stmt_utc_micros;
-mod pk_fast;
 mod routed;
 mod write_template;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
 pub use dml::{CompiledTableConstraints, InsertFkValidator};
-use pk_fast::{SelectFastPath, try_exec_fast_path, try_stream_pk_in_list, try_stream_pk_range};
-use row_expr::eval_constant_expr;
 mod catalog_funcs;
 mod catalog_storage;
 mod fk;
-pub(crate) mod fts_pushdown;
-mod join_tree;
-pub(crate) mod json_pushdown;
 mod pg_catalog;
-mod pushdown;
 mod row_expr;
-mod select_exec;
-mod subquery;
-mod vec_agg;
-mod vec_expr;
 
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Bound;
 
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Key, KeyRange,
-    Result, Row, TableConstraints, TableDef, TableDefInput, Value,
+    CheckConstraint, ColumnDef, ColumnId, DataType, Error, ForeignKeyConstraint, Result, Row,
+    TableConstraints, TableDef, TableDefInput, Value,
 };
-pub(crate) use rizzdb_sql::{ast as parser, describe};
+pub(crate) use rizzdb_sql::describe;
 use rizzdb_txn::{Engine, Txn};
 
 use crate::ResultSet;
-use crate::logical::LogicalPlan;
-use crate::logical_exec::execute_logical;
-use crate::plan::plan_logical;
 use crate::reader::{Reader, ReaderCatalog};
-use crate::rewrite::optimize;
 
 pub use fk::check_row_foreign_keys;
 pub(crate) use rizzdb_sql::ast::{
-    AlterTableOp, ColRef, ConflictAction, CteDef, InsertSource, InsertValue, JoinClause,
-    OnConflictClause, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArg, SqlExpr,
-    SqlUpdateExpr, Statement, TableRef, parse_sql, parse_sql_expr,
+    AlterTableOp, ConflictAction, InsertSource, InsertValue, OnConflictClause, OrderItem,
+    OrderTarget, SelectItem, SelectStmt, SqlExpr, SqlUpdateExpr, Statement, TableRef, parse_sql,
+    parse_sql_expr,
 };
 pub use rizzdb_sql::{Parsed, PreparedDescription, StatementKind, parse};
 
@@ -68,17 +49,14 @@ pub fn with_statement_clock<T>(f: impl FnOnce() -> T) -> T {
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
 ///
 /// Created once via [`prepare_sql`] and executed repeatedly with different parameter slices
-/// without re-lexing or re-parsing. Single-table primary-key point lookups (`SELECT`, `UPDATE`,
-/// `DELETE`) and primary-key range scans (`SELECT ... WHERE pk >= $1 AND pk < $2`) also take
-/// direct storage fast paths.
+/// without re-lexing or re-parsing; it keeps its last plan.
 #[derive(Clone, Debug)]
 pub struct PreparedSql {
-    /// The statement's text, the new engine's plan-cache key.
+    /// The statement's text, the plan cache's key.
     text: std::sync::Arc<str>,
     stmt: Statement,
     param_count: usize,
-    fast_path: Option<SelectFastPath>,
-    /// The new engine's plan of this statement, when routed to it.
+    /// The plan of this statement, when a `SELECT`.
     routed: routed::Memo,
     routed_write: routed::WriteMemo,
 }
@@ -105,23 +83,10 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         Err(e) => return Err(e),
     };
     let param_count = max_param_in_stmt(&stmt);
-    let fast_path = match &stmt {
-        Statement::Select(s)
-            if s.unions.is_empty()
-                && s.limit_expr.is_none()
-                && s.offset_expr.is_none()
-                && s.from.as_ref().is_none_or(|t| t.table_func.is_none())
-                && !pg_catalog::select_references_catalog(s) =>
-        {
-            SelectFastPath::analyze(s)
-        }
-        _ => None,
-    };
     let prepared = PreparedSql {
         text: std::sync::Arc::from(sql),
         stmt,
         param_count,
-        fast_path,
         routed: routed::Memo::default(),
         routed_write: routed::WriteMemo::default(),
     };
@@ -156,103 +121,46 @@ impl PreparedSql {
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         #[cfg(feature = "testing")]
         let declared = agreement::described(reader, &self.stmt, params);
-        let res = self.query_unchecked(reader, params);
-        // The new engine runs after the measured run (a `SELECT` writes nothing), so it does
-        // not warm the caches that run reads.
-        #[cfg(feature = "testing")]
-        if let Some(shadow) = &engine_diff::shadow(reader, &self.stmt, params) {
-            shadow.compare(&self.stmt, None, res.as_ref());
-        }
-        let rs = res?;
-        #[cfg(feature = "testing")]
-        agreement::check(&declared, &self.stmt, None, &rs);
-        Ok(rs)
-    }
-
-    fn query_unchecked(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         self.check_params(params)?;
-        if let Some(res) = routed::query(reader, Some(&self.routed), &self.text, &self.stmt, params)
-        {
-            return res;
-        }
-        if let Some(fp) = &self.fast_path
-            && let Some(rs) = try_exec_fast_path(reader, fp, params)?
-        {
-            return Ok(rs);
-        }
-        let Statement::Select(select) = &self.stmt else {
+        if !matches!(self.stmt, Statement::Select(_)) {
             return Err(Error::InvalidQuery {
                 message: "PreparedSql::query accepts SELECT statements only".to_owned(),
             });
-        };
-        let bound = subst_select(select, params)?;
-        exec_select(reader, &bound)
+        }
+        let rs = routed::select(reader, Some(&self.routed), &self.text, &self.stmt, params)?;
+        #[cfg(feature = "testing")]
+        agreement::check(&declared, &self.stmt, None, &rs);
+        Ok(rs)
     }
 
     /// Executes the prepared statement inside an existing transaction with `params`.
     pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&*txn, &self.stmt, params);
-        #[cfg(feature = "testing")]
-        let shadow = engine_diff::shadow(&*txn, &self.stmt, params);
-        let res = self.execute_in_txn_unchecked(txn, params);
-        #[cfg(feature = "testing")]
-        if let Some(shadow) = &shadow {
-            shadow.compare(&self.stmt, None, query_result(&res));
-        }
-        let res = res?;
+        self.check_params(params)?;
+        let res = self
+            .routed_write
+            .enter(|| exec_stmt_in_txn(txn, &self.stmt, &self.text, Some(&self.routed), params))?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
         }
         Ok(res)
-    }
-
-    fn execute_in_txn_unchecked(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
-        self.check_params(params)?;
-        if let Some(fp) = &self.fast_path
-            && let Some(rs) = try_exec_fast_path(txn, fp, params)?
-        {
-            return Ok(SqlResult::Query(rs));
-        }
-        self.routed_write
-            .enter(|| exec_stmt_in_txn(txn, &self.stmt, params))
     }
 
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
-        #[cfg(feature = "testing")]
-        let ts = engine.visible_ts();
-        let res = self.execute_unchecked(engine, params);
-        // Each run reads its own snapshot: they compare only when no commit came between. The
-        // new engine runs second, so it does not warm the caches the measured run reads.
-        #[cfg(feature = "testing")]
-        if engine.visible_ts() == ts
-            && let Some(shadow) =
-                &engine_diff::shadow(&engine.begin_read_only(), &self.stmt, params)
-        {
-            shadow.compare(&self.stmt, None, query_result(&res));
-        }
-        let res = res?;
+        self.check_params(params)?;
+        let res = self.routed_write.enter(|| {
+            exec_stmt_on_engine(engine, &self.stmt, &self.text, Some(&self.routed), params)
+        })?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
         }
         Ok(res)
-    }
-
-    fn execute_unchecked(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
-        self.check_params(params)?;
-        if let Some(fp) = &self.fast_path {
-            let ro = engine.begin_read_only();
-            if let Some(rs) = try_exec_fast_path(&ro, fp, params)? {
-                return Ok(SqlResult::Query(rs));
-            }
-        }
-        self.routed_write
-            .enter(|| exec_stmt_on_engine(engine, &self.stmt, params))
     }
 
     /// Describes this prepared statement's parameter types and output columns against `reader`
@@ -283,8 +191,8 @@ impl PreparedSql {
     }
 
     /// Executes a prepared `SELECT` against `reader` with `params`, delivering output column
-    /// metadata via [`StreamItem::Columns`] followed by [`StreamItem::Batch`] chunks without
-    /// materializing the full result set in memory when the plan streams.
+    /// metadata via [`StreamItem::Columns`] followed by [`StreamItem::Batch`] chunks as the
+    /// plan produces them.
     ///
     /// Returns the total number of rows emitted across all batches.
     pub fn stream_query(
@@ -293,101 +201,38 @@ impl PreparedSql {
         params: &[Value],
         sink: impl FnMut(StreamItem<'_>) -> Result<()>,
     ) -> Result<usize> {
+        self.check_params(params)?;
+        if !matches!(self.stmt, Statement::Select(_)) {
+            return Err(Error::InvalidQuery {
+                message: "PreparedSql::stream_query accepts SELECT statements only".to_owned(),
+            });
+        }
         #[cfg(feature = "testing")]
         {
             let declared = agreement::described(reader, &self.stmt, params);
             let mut stream = agreement::Stream::new(&declared, &self.stmt);
-            let mut collected = engine_diff::Collector::new();
             let mut sink = sink;
-            let res = self.stream_query_unchecked(reader, params, |item| {
-                stream.item(&item);
-                collected.item(&item);
-                sink(item)
-            });
-            if let Some(shadow) = &engine_diff::shadow(reader, &self.stmt, params) {
-                match (&res, collected.finish()) {
-                    (Ok(_), Some(rs)) => shadow.compare(&self.stmt, None, Ok(&rs)),
-                    (Err(e), _) => shadow.compare(&self.stmt, None, Err(e)),
-                    (Ok(_), None) => {}
-                }
-            }
-            res
+            routed::stream(
+                reader,
+                Some(&self.routed),
+                &self.text,
+                &self.stmt,
+                params,
+                |item| {
+                    stream.item(&item);
+                    sink(item)
+                },
+            )
         }
         #[cfg(not(feature = "testing"))]
-        self.stream_query_unchecked(reader, params, sink)
-    }
-
-    fn stream_query_unchecked(
-        &self,
-        reader: &impl Reader,
-        params: &[Value],
-        mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
-    ) -> Result<usize> {
-        self.check_params(params)?;
-        if let Some(fp) = &self.fast_path {
-            match fp {
-                SelectFastPath::Range(range_fp) => {
-                    if let Some(total) =
-                        try_stream_pk_range(reader, range_fp, params, |item| match item {
-                            StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
-                            StreamItem::Batch(rb) => {
-                                crate::budget::check_cancel()?;
-                                let mut guard = crate::budget::BudgetGuard::new();
-                                if crate::budget::metered() {
-                                    guard.reserve(crate::budget::columns_bytes(
-                                        rb.columns(),
-                                        rb.len(),
-                                    ))?;
-                                }
-                                sink(StreamItem::Batch(rb))
-                            }
-                        })?
-                    {
-                        return Ok(total);
-                    }
-                }
-                SelectFastPath::InList(in_fp) => {
-                    if let Some(total) =
-                        try_stream_pk_in_list(reader, in_fp, params, |item| match item {
-                            StreamItem::Columns(cols) => sink(StreamItem::Columns(cols)),
-                            StreamItem::Batch(rb) => {
-                                crate::budget::check_cancel()?;
-                                let mut guard = crate::budget::BudgetGuard::new();
-                                if crate::budget::metered() {
-                                    guard.reserve(crate::budget::columns_bytes(
-                                        rb.columns(),
-                                        rb.len(),
-                                    ))?;
-                                }
-                                sink(StreamItem::Batch(rb))
-                            }
-                        })?
-                    {
-                        return Ok(total);
-                    }
-                }
-                SelectFastPath::Point(_) => {
-                    if let Some(rs) = try_exec_fast_path(reader, fp, params)? {
-                        sink(StreamItem::Columns(rs.columns()))?;
-                        let mut total = 0usize;
-                        for rb in rs.into_batches() {
-                            if !rb.is_empty() {
-                                total += rb.len();
-                                sink(StreamItem::Batch(rb))?;
-                            }
-                        }
-                        return Ok(total);
-                    }
-                }
-            }
-        }
-        let Statement::Select(select) = &self.stmt else {
-            return Err(Error::InvalidQuery {
-                message: "PreparedSql::stream_query accepts SELECT statements only".to_owned(),
-            });
-        };
-        let bound = subst_select(select, params)?;
-        exec_select_stream(reader, &bound, sink)
+        routed::stream(
+            reader,
+            Some(&self.routed),
+            &self.text,
+            &self.stmt,
+            params,
+            sink,
+        )
     }
 
     /// Whether this statement is an engine maintenance command (`CHECKPOINT` or `COMPACT`,
@@ -536,17 +381,6 @@ pub(super) fn record_last_plan(plan: String) {
     }
 }
 
-pub(super) fn record_analyze_plan(plan: String) {
-    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan.clone());
-    }
-    ANALYZE_PLANS.with(|p| {
-        if let Some(plans) = p.borrow_mut().as_mut() {
-            plans.push(plan);
-        }
-    });
-}
-
 /// Whether a caller collects the plans of the statements run on this thread (query stats or
 /// `EXPLAIN ANALYZE`).
 pub(super) fn capturing_plans() -> bool {
@@ -571,17 +405,6 @@ pub(super) fn record_rows_fetched(n: u64) {
     }
 }
 
-/// The rows of a statement's result, for the old-versus-new differential (a shadowed
-/// statement is a `SELECT`, whose success is [`SqlResult::Query`]).
-#[cfg(feature = "testing")]
-fn query_result(res: &Result<SqlResult>) -> Result<&ResultSet, &Error> {
-    match res {
-        Ok(SqlResult::Query(rs)) => Ok(rs),
-        Ok(other) => panic!("a SELECT returned {other:?}"),
-        Err(e) => Err(e),
-    }
-}
-
 /// Whether `stmt` returns rows (`SELECT`, `EXPLAIN`, DML with `RETURNING`).
 fn returns_rows(stmt: &Statement) -> bool {
     match stmt {
@@ -593,27 +416,17 @@ fn returns_rows(stmt: &Statement) -> bool {
     }
 }
 
-/// Parses, binds, optimizes, and executes a read-only SQL `SELECT` against `reader`.
+/// Parses, binds, plans and executes a read-only SQL `SELECT` against `reader`.
 pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     let stmt = parse_sql(sql)?;
-    let Statement::Select(select) = &stmt else {
+    if !matches!(stmt, Statement::Select(_)) {
         return Err(Error::InvalidQuery {
             message: "execute_sql_query accepts SELECT statements only".to_owned(),
         });
-    };
+    }
     #[cfg(feature = "testing")]
     let declared = agreement::described(reader, &stmt, &[]);
-    let res = match routed::query(reader, None, &std::sync::Arc::from(sql), &stmt, &[]) {
-        Some(res) => res,
-        None => exec_select(reader, select),
-    };
-    // The new engine runs after the measured run (a `SELECT` writes nothing), so it does not
-    // warm the caches that run reads.
-    #[cfg(feature = "testing")]
-    if let Some(shadow) = &engine_diff::shadow(reader, &stmt, &[]) {
-        shadow.compare(&stmt, Some(sql), res.as_ref());
-    }
-    let rs = res?;
+    let rs = routed::select(reader, None, &std::sync::Arc::from(sql), &stmt, &[])?;
     #[cfg(feature = "testing")]
     agreement::check(&declared, &stmt, Some(sql), &rs);
     Ok(rs)
@@ -651,14 +464,7 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&*txn, &stmt, &[]);
-    #[cfg(feature = "testing")]
-    let shadow = engine_diff::shadow(&*txn, &stmt, &[]);
-    let res = exec_stmt_in_txn(txn, &stmt, &[]);
-    #[cfg(feature = "testing")]
-    if let Some(shadow) = &shadow {
-        shadow.compare(&stmt, Some(sql), query_result(&res));
-    }
-    let res = res?;
+    let res = exec_stmt_in_txn(txn, &stmt, &std::sync::Arc::from(sql), None, &[])?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);
@@ -673,18 +479,7 @@ pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
     let stmt = parse_sql(sql)?;
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
-    #[cfg(feature = "testing")]
-    let ts = engine.visible_ts();
-    let res = exec_stmt_on_engine(engine, &stmt, &[]);
-    // Each run reads its own snapshot: they compare only when no commit came between. The new
-    // engine runs second, so it does not warm the caches the measured run reads.
-    #[cfg(feature = "testing")]
-    if engine.visible_ts() == ts
-        && let Some(shadow) = &engine_diff::shadow(&engine.begin_read_only(), &stmt, &[])
-    {
-        shadow.compare(&stmt, Some(sql), query_result(&res));
-    }
-    let res = res?;
+    let res = exec_stmt_on_engine(engine, &stmt, &std::sync::Arc::from(sql), None, &[])?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);
@@ -698,497 +493,28 @@ pub(super) fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<Col
     def.live_column_named(name)
 }
 
-fn exec_select_with_reader(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    if subquery::select_has_subqueries(select) {
-        return subquery::exec_select_with_subqueries(reader, select);
-    }
-    exec_select_core(reader, select)
-}
-
-pub(super) fn lower_limit_offset(select: &SelectStmt) -> Result<Option<SelectStmt>> {
-    if select_has_limit_offset_expr(select) {
-        Ok(Some(subst_select(select, &[])?))
-    } else {
-        Ok(None)
-    }
-}
-
-fn exec_select(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let lowered = lower_limit_offset(select)?;
-    let select = lowered.as_ref().unwrap_or(select);
-    let _cat_fn = pg_catalog::CatalogFnGuard::enter_if_needed(reader, select);
-    if pg_catalog::select_references_catalog(select) {
-        let coerced = pg_catalog::coerce_catalog_oid_literals(select);
-        let cat = pg_catalog::CatalogReader::new(reader);
-        exec_select_with_reader(&cat, &coerced)
-    } else {
-        exec_select_with_reader(reader, select)
-    }
-}
-
-pub(super) fn exec_select_core(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    exec_select_typed(reader, select)
-}
-
-/// Binds a single-table `select` (ADR-0062).
-pub(crate) fn bind_select(
-    reader: &impl Reader,
-    select: &SelectStmt,
-) -> Result<rizzdb_sql::BoundSelect> {
-    rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-        rizzdb_sql::bind_and_coerce_select(
-            &ReaderCatalog(reader),
-            select,
-            rizzdb_sql::BindMode::Strict,
-            &mut [],
-        )
-    })
-}
-
-/// Runs a single-table `select` (no FTS / JSON pushdown) from its one bound statement: on the
-/// plain plan when the statement lowers to it, else on the typed operators, which evaluate any
-/// bound statement.
-fn exec_select_typed(reader: &impl Reader, select: &SelectStmt) -> Result<ResultSet> {
-    let bound = bind_select(reader, select)?;
-    exec_bound_select(reader, &bound)
-}
-
-/// Runs the bound statement `bound` of a single table or a join: through its FTS pushdown when
-/// it calls a full-text function; a join on the join tree; one table on the plain plan when the
-/// statement lowers to it, else on the typed operators, which evaluate any bound statement.
-pub(super) fn exec_bound_select(
-    reader: &impl Reader,
-    bound: &rizzdb_sql::BoundSelect,
-) -> Result<ResultSet> {
-    if let Some(rs) = pushdown::exec_bound(reader, bound)? {
-        return Ok(rs);
-    }
-    exec_bound_unpushed(reader, bound)
-}
-
-/// [`exec_bound_select`] without the pushdowns: the entry for a reader that a pushdown or the
-/// row executor already wrapped in a `VirtualReader`, which must not wrap it again (each wrap is a
-/// new reader type, so a cycle of wraps never stops monomorphizing).
-pub(super) fn exec_bound_unpushed(
-    reader: &impl Reader,
-    bound: &rizzdb_sql::BoundSelect,
-) -> Result<ResultSet> {
-    if !bound.joins.is_empty() {
-        return join_tree::exec_bound(reader, bound);
-    }
-    match rizzdb_sql::lower_select(bound) {
-        Ok(logical) => exec_logical_select(reader, bound, logical),
-        Err(_) => select_exec::exec_select_with_exprs(reader, bound),
-    }
-}
-
-/// Runs `bound`'s lowered `logical` plan, then its `DISTINCT` and `OFFSET`.
-fn exec_logical_select(
-    reader: &impl Reader,
-    bound: &rizzdb_sql::BoundSelect,
-    logical: LogicalPlan,
-) -> Result<ResultSet> {
-    let rs = run_logical(reader, logical)?;
-    let offset = bound.offset.unwrap_or(0);
-    if !bound.distinct && offset == 0 {
-        return Ok(rs);
-    }
-    apply_distinct_and_offset(rs, bound.distinct, offset, bound.limit)
-}
-
-/// Optimizes and runs an unoptimized single-table [`LogicalPlan`], on the physical planner
-/// when it plans the statement and on the logical executor otherwise.
-pub(super) fn run_logical(reader: &impl Reader, logical: LogicalPlan) -> Result<ResultSet> {
-    use rizzdb_core::profile::{self, Phase};
-    let (opt, physical) = profile::timed(Phase::Plan, || {
-        let opt = optimize(logical);
-        crate::budget::check_cancel()?;
-        let physical = if !matches!(opt, LogicalPlan::Empty { .. }) {
-            plan_logical(reader, &opt).ok()
-        } else {
-            None
-        };
-        Ok::<_, Error>((opt, physical))
-    })?;
-    ANALYZE_PLANS.with(|p| {
-        if let Some(plans) = p.borrow_mut().as_mut() {
-            plans.push(match &physical {
-                Some(physical) => physical.to_string(),
-                None => opt.to_string(),
-            });
-        }
-    });
-    if let Some(physical) = physical {
-        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-            let scan_line = format!("{physical}")
-                .lines()
-                .last()
-                .unwrap_or("physical")
-                .trim()
-                .to_owned();
-            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
-        }
-        let ctx = crate::ExecCtx::current();
-        let res = crate::exec::run_falling_back(reader, &physical, &ctx);
-        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-            LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
-        }
-        res
-    } else {
-        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
-        }
-        execute_logical(reader, &opt)
-    }
-}
-
-fn exec_select_stream(
-    reader: &impl Reader,
-    select: &SelectStmt,
-    mut sink: impl FnMut(StreamItem<'_>) -> Result<()>,
-) -> Result<usize> {
-    // A join never streams here: its rows come from the join tree, which `exec_select` runs.
-    if select.joins.is_empty()
-        && !pg_catalog::select_references_catalog(select)
-        && !subquery::select_has_subqueries(select)
-    {
-        let eff = select;
-        let bound = bind_select(reader, eff)?;
-        if let Ok(logical) = rizzdb_sql::lower_select(&bound) {
-            let plain = PlainPlan::from_logical(
-                reader,
-                logical,
-                eff.distinct,
-                eff.offset.unwrap_or(0),
-                eff.limit,
-            )?;
-            if plain.can_stream() {
-                let cols = plain.schema();
-                sink(StreamItem::Columns(&cols))?;
-                let mut total = 0usize;
-                plain.stream(reader, |rb| {
-                    if !rb.is_empty() {
-                        total += rb.len();
-                        sink(StreamItem::Batch(rb))?;
-                    }
-                    Ok(())
-                })?;
-                return Ok(total);
-            }
-        } else if let Some(total) =
-            select_exec::try_stream_select_with_exprs(reader, &bound, &mut sink)?
-        {
-            return Ok(total);
-        }
-    }
-    let rs = exec_select(reader, select)?;
-    sink(StreamItem::Columns(rs.columns()))?;
-    let mut total = 0usize;
-    for rb in rs.into_batches() {
-        if !rb.is_empty() {
-            total += rb.len();
-            sink(StreamItem::Batch(rb))?;
-        }
-    }
-    Ok(total)
-}
-
-/// Pre-planned base scan for vectorized expression evaluation (`vec_expr`), avoiding duplicate
-/// binding/planning and enabling single-table batch streaming via [`crate::exec::run_each`].
-pub(super) struct PlainPlan {
-    joined: Option<Box<join_tree::JoinTree>>,
-    opt: LogicalPlan,
-    physical: Option<crate::plan::Plan>,
-    distinct: bool,
-    offset: usize,
-    limit: Option<usize>,
-}
-
-impl PlainPlan {
-    /// A plan whose rows are `tree`'s outputs.
-    fn from_tree(tree: join_tree::JoinTree) -> Self {
-        Self {
-            opt: LogicalPlan::Empty {
-                schema: tree.schema(),
-            },
-            joined: Some(Box::new(tree)),
-            physical: None,
-            distinct: false,
-            offset: 0,
-            limit: None,
-        }
-    }
-
-    /// Plans an unoptimized single-table `logical` plan whose rows `DISTINCT`, `OFFSET` and
-    /// `LIMIT` then shape (its own `Limit` fetches the `OFFSET` rows too).
-    pub(super) fn from_logical(
-        reader: &impl Reader,
-        logical: LogicalPlan,
-        distinct: bool,
-        offset: usize,
-        limit: Option<usize>,
-    ) -> Result<Self> {
-        use rizzdb_core::profile::{self, Phase};
-        let (opt, physical) = profile::timed(Phase::Plan, || {
-            let opt = optimize(logical);
-            crate::budget::check_cancel()?;
-            let physical = if !matches!(opt, LogicalPlan::Empty { .. }) {
-                plan_logical(reader, &opt).ok()
-            } else {
-                None
-            };
-            Ok::<_, Error>((opt, physical))
-        })?;
-        Ok(Self {
-            joined: None,
-            opt,
-            physical,
-            distinct,
-            offset,
-            limit,
-        })
-    }
-
-    pub(super) fn schema(&self) -> Vec<(String, rizzdb_core::DataType)> {
-        match &self.physical {
-            Some(p) => p.query.output.clone(),
-            None => self.opt.schema(),
-        }
-    }
-
-    /// Returns `true` when this plan can stream output batches one at a time via
-    /// [`crate::exec::run_each`] without full-result materialization.
-    pub(super) fn can_stream(&self) -> bool {
-        let Some(physical) = &self.physical else {
-            return false;
-        };
-        !physical.query.is_aggregate() && physical.query.order_by.is_empty() && !self.distinct
-    }
-
-    /// Executes the planned base scan, streaming one [`rizzdb_core::ResultBatch`] at a time via
-    /// [`crate::exec::run_each`] whenever the physical plan is an unaggregated, unordered scan.
-    pub(super) fn stream(
-        self,
-        reader: &impl Reader,
-        mut sink: impl FnMut(rizzdb_core::ResultBatch) -> Result<()>,
-    ) -> Result<()> {
-        // A join tree recorded its plan when it was planned.
-        if self.joined.is_none() {
-            ANALYZE_PLANS.with(|p| {
-                if let Some(plans) = p.borrow_mut().as_mut() {
-                    plans.push(match &self.physical {
-                        Some(physical) => physical.to_string(),
-                        None => self.opt.to_string(),
-                    });
-                }
-            });
-        }
-        if let Some(physical) = self.physical {
-            if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-                let scan_line = format!("{physical}")
-                    .lines()
-                    .last()
-                    .unwrap_or("physical")
-                    .trim()
-                    .to_owned();
-                LAST_SQL_PLAN.with(|p| *p.borrow_mut() = scan_line);
-            }
-            if !physical.query.is_aggregate()
-                && physical.query.order_by.is_empty()
-                && !self.distinct
-            {
-                if self.limit == Some(0) {
-                    return Ok(());
-                }
-                if self.offset == 0 && self.limit.is_none() {
-                    return crate::exec::run_each(reader, &physical, sink);
-                }
-                let mut skip = self.offset;
-                let mut rem = self.limit;
-                return crate::exec::run_each(reader, &physical, |rb| {
-                    if rem == Some(0) {
-                        return Ok(());
-                    }
-                    let n = rb.len();
-                    if skip >= n {
-                        skip -= n;
-                        return Ok(());
-                    }
-                    let start = skip;
-                    skip = 0;
-                    let avail = n - start;
-                    let take = rem.map_or(avail, |r| r.min(avail));
-                    if let Some(r) = &mut rem {
-                        *r -= take;
-                    }
-                    if take == 0 {
-                        return Ok(());
-                    }
-                    if start == 0 && take == n {
-                        sink(rb)
-                    } else {
-                        let idx: Vec<usize> = (start..start + take).collect();
-                        let cols = rb.columns().iter().map(|c| c.gather(&idx)).collect();
-                        sink(rizzdb_core::ResultBatch::new(cols))
-                    }
-                });
-            }
-            let ctx = crate::ExecCtx::current();
-            let mut rs = crate::exec::run_falling_back(reader, &physical, &ctx)?;
-            if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-                LAST_SQL_ROWS_FETCHED.with(|f| f.set(ctx.rows_fetched()));
-            }
-            if self.distinct || self.offset > 0 {
-                rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
-            }
-            for rb in rs.into_batches() {
-                if !rb.is_empty() {
-                    sink(rb)?;
-                }
-            }
-            return Ok(());
-        }
-        if let Some(tree) = self.joined {
-            if !self.distinct && self.offset == 0 && self.limit.is_none() {
-                return tree.stream(reader, &mut sink);
-            }
-            let schema = tree.schema();
-            let mut batches = Vec::new();
-            tree.stream(reader, &mut |b| {
-                batches.push(b);
-                Ok(())
-            })?;
-            let rs = apply_distinct_and_offset(
-                ResultSet::new(schema, batches),
-                self.distinct,
-                self.offset,
-                self.limit,
-            )?;
-            for rb in rs.into_batches() {
-                if !rb.is_empty() {
-                    sink(rb)?;
-                }
-            }
-            return Ok(());
-        }
-        if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-            LAST_SQL_PLAN.with(|p| *p.borrow_mut() = "logical".to_owned());
-        }
-        let mut rs = execute_logical(reader, &self.opt)?;
-        if self.distinct || self.offset > 0 {
-            rs = apply_distinct_and_offset(rs, self.distinct, self.offset, self.limit)?;
-        }
-        for rb in rs.into_batches() {
-            if !rb.is_empty() {
-                sink(rb)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Scale-invariant SQL row equality for `DISTINCT` / `UNION` deduplication.
-pub(super) fn sql_row_eq(a: &[Value], b: &[Value]) -> bool {
-    rizzdb_core::SqlSetKey::eq_slice(a, b)
-}
-
-/// Scale-invariant hash consistent with [`sql_row_eq`] for `DISTINCT` / `UNION` hash tables.
-pub(super) fn sql_row_hash(row: &[Value]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = crate::kernels::FxHasher::default();
-    rizzdb_core::SqlSetKey::hash_slice(row, &mut h);
-    h.finish()
-}
-
-fn apply_distinct_and_offset(
-    rs: ResultSet,
-    distinct: bool,
-    offset: usize,
-    limit: Option<usize>,
-) -> Result<ResultSet> {
-    let _t = rizzdb_core::profile::timer(rizzdb_core::profile::Phase::Materialize);
-    if crate::budget::metered() {
-        crate::budget::charge_checked(crate::budget::result_rows_bytes(&rs))?;
-    }
-    let meta = rs.columns().to_vec();
-    let mut rows = rs.to_rows();
-    if distinct {
-        let mut table = crate::kernels::GroupTable::default();
-        let mut unique: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        for (i, row) in rows.into_iter().enumerate() {
-            if (i & 4095) == 0 {
-                crate::budget::check_cancel()?;
-            }
-            let h = sql_row_hash(&row);
-            if table.find(h, |j| sql_row_eq(&unique[j], &row)).is_none() {
-                let idx = table.insert(h) as usize;
-                debug_assert_eq!(idx, unique.len());
-                unique.push(row);
-            }
-        }
-        rows = unique;
-    }
-    if offset >= rows.len() {
-        return Ok(ResultSet::new(meta, Vec::new()));
-    }
-    if offset > 0 {
-        rows.drain(..offset);
-    }
-    if let Some(lim) = limit
-        && rows.len() > lim
-    {
-        rows.truncate(lim);
-    }
-    Ok(ResultSet::from_rows(meta, rows))
-}
-
 fn exec_explain(
     reader: &impl Reader,
     select: &SelectStmt,
-    logical_only: bool,
+    params: &[Value],
     analyze: bool,
 ) -> Result<String> {
-    if analyze {
-        // `EXPLAIN ANALYZE` runs the query and reports the plan of every plain select it ran
-        // (one per CTE, subquery or expression layer, in execution order) and what the run did.
-        ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-        let stmt = Statement::Select(select.clone());
-        let (rs, profile) = rizzdb_core::profile::capture(|| {
-            let text: std::sync::Arc<str> =
-                std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
-            routed::query(reader, None, &text, &stmt, &[])
-                .unwrap_or_else(|| exec_select(reader, select))
-        });
-        let plans = ANALYZE_PLANS
-            .with(|p| p.borrow_mut().take())
-            .unwrap_or_default();
-        let rows = rs?.row_count();
-        return Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")));
+    let stmt = Statement::Select(select.clone());
+    if !analyze {
+        return routed::explain(reader, &stmt, params);
     }
-    if !logical_only && let Some(text) = routed::explain(reader, &Statement::Select(select.clone()))
-    {
-        return text;
-    }
-    if fts_pushdown::select_has_fts_expr(select)
-        && let Some(plan) = fts_pushdown::explain_fts_select(reader, &bind_select(reader, select)?)?
-    {
-        return Ok(plan);
-    }
-    let cat = pg_catalog::CatalogReader::new(reader);
-    if !select.joins.is_empty()
-        && let Some(text) = join_tree::explain_select(&cat, select)?
-    {
-        return Ok(text);
-    }
-    let logical = optimize(rizzdb_sql::plan_select(&ReaderCatalog(&cat), select)?);
-    crate::budget::check_cancel()?;
-    if logical_only {
-        return Ok(logical.to_string());
-    }
-    match plan_logical(&cat, &logical) {
-        Ok(p) => Ok(p.to_string()),
-        Err(_) => Ok(logical.to_string()),
-    }
+    // `EXPLAIN ANALYZE` runs the query and reports the plan of every select it ran (one per
+    // subquery run once, in execution order) and what the run did.
+    ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    let (rs, profile) = rizzdb_core::profile::capture(|| {
+        let text: std::sync::Arc<str> = std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
+        routed::select(reader, None, &text, &stmt, params)
+    });
+    let plans = ANALYZE_PLANS
+        .with(|p| p.borrow_mut().take())
+        .unwrap_or_default();
+    let rows = rs?.row_count();
+    Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")))
 }
 
 fn estimate_str_bytes(s: &str) -> usize {
@@ -1772,392 +1098,6 @@ fn max_param_in_stmt(stmt: &Statement) -> usize {
         | Statement::ReleaseSavepoint { .. }
         | Statement::RollbackToSavepoint { .. } => 0,
     }
-}
-
-fn subst_expr(expr: &SqlExpr, params: &[Value]) -> Result<SqlExpr> {
-    Ok(match expr {
-        // ast: parameter substitution copies the reference unread.
-        SqlExpr::Column(c) => SqlExpr::Column(c.clone()),
-        SqlExpr::Agg { func, arg } => SqlExpr::Agg {
-            func: *func,
-            arg: arg
-                .as_deref()
-                .map(|a| subst_expr(a, params).map(Box::new))
-                .transpose()?,
-        },
-        SqlExpr::Literal(v) => SqlExpr::Literal(v.clone()),
-        SqlExpr::Param(idx) => {
-            let v = params
-                .get(*idx - 1)
-                .cloned()
-                .ok_or_else(|| Error::InvalidQuery {
-                    message: format!("missing parameter ${idx}"),
-                })?;
-            SqlExpr::Literal(v)
-        }
-        SqlExpr::Cmp(op, a, b) => SqlExpr::Cmp(
-            *op,
-            Box::new(subst_expr(a, params)?),
-            Box::new(subst_expr(b, params)?),
-        ),
-        SqlExpr::And(a, b) => SqlExpr::And(
-            Box::new(subst_expr(a, params)?),
-            Box::new(subst_expr(b, params)?),
-        ),
-        SqlExpr::Or(a, b) => SqlExpr::Or(
-            Box::new(subst_expr(a, params)?),
-            Box::new(subst_expr(b, params)?),
-        ),
-        SqlExpr::Not(a) => SqlExpr::Not(Box::new(subst_expr(a, params)?)),
-        SqlExpr::IsNull(a) => SqlExpr::IsNull(Box::new(subst_expr(a, params)?)),
-        SqlExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => SqlExpr::Like {
-            expr: Box::new(subst_expr(expr, params)?),
-            pattern: Box::new(subst_expr(pattern, params)?),
-            negated: *negated,
-        },
-        SqlExpr::BinOp(op, a, b) => SqlExpr::BinOp(
-            *op,
-            Box::new(subst_expr(a, params)?),
-            Box::new(subst_expr(b, params)?),
-        ),
-        SqlExpr::Neg(a) => SqlExpr::Neg(Box::new(subst_expr(a, params)?)),
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => SqlExpr::Case {
-            operand: operand
-                .as_deref()
-                .map(|e| subst_expr(e, params).map(Box::new))
-                .transpose()?,
-            branches: branches
-                .iter()
-                .map(|(w, t)| Ok((subst_expr(w, params)?, subst_expr(t, params)?)))
-                .collect::<Result<Vec<_>>>()?,
-            else_expr: else_expr
-                .as_deref()
-                .map(|e| subst_expr(e, params).map(Box::new))
-                .transpose()?,
-        },
-        SqlExpr::Func { name, args } => SqlExpr::Func {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| subst_expr(a, params))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        SqlExpr::Cast { expr, target } => SqlExpr::Cast {
-            expr: Box::new(subst_expr(expr, params)?),
-            target: target.clone(),
-        },
-        SqlExpr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => SqlExpr::InSubquery {
-            expr: Box::new(subst_expr(expr, params)?),
-            subquery: Box::new(subst_select(subquery, params)?),
-            negated: *negated,
-        },
-        SqlExpr::InSet {
-            expr,
-            values,
-            negated,
-        } => SqlExpr::InSet {
-            expr: Box::new(subst_expr(expr, params)?),
-            values: std::sync::Arc::clone(values),
-            negated: *negated,
-        },
-        SqlExpr::Exists { subquery, negated } => SqlExpr::Exists {
-            subquery: Box::new(subst_select(subquery, params)?),
-            negated: *negated,
-        },
-        SqlExpr::ScalarSubquery(subquery) => {
-            SqlExpr::ScalarSubquery(Box::new(subst_select(subquery, params)?))
-        }
-        SqlExpr::ArraySubquery(subquery) => {
-            SqlExpr::ArraySubquery(Box::new(subst_select(subquery, params)?))
-        }
-    })
-}
-
-fn subst_table_ref(tr: &TableRef, params: &[Value]) -> Result<TableRef> {
-    Ok(TableRef {
-        name: tr.name.clone(),
-        alias: tr.alias.clone(),
-        subquery: tr
-            .subquery
-            .as_deref()
-            .map(|s| subst_select(s, params).map(Box::new))
-            .transpose()?,
-        table_func: tr
-            .table_func
-            .as_ref()
-            .map(|(f, args)| {
-                let bound_args = args
-                    .iter()
-                    .map(|a| subst_expr(a, params))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok::<_, Error>((f.clone(), bound_args))
-            })
-            .transpose()?,
-        with_ordinality: tr.with_ordinality,
-        // ast: parameter substitution copies the alias list unread.
-        column_aliases: tr.column_aliases.clone(),
-    })
-}
-
-fn expr_has_limit_offset_expr(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Column(_) | SqlExpr::Literal(_) | SqlExpr::Param(_) => false,
-        SqlExpr::Agg { arg, .. } => arg.as_deref().is_some_and(expr_has_limit_offset_expr),
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => expr_has_limit_offset_expr(a) || expr_has_limit_offset_expr(b),
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_has_limit_offset_expr(a),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_has_limit_offset_expr(expr) || expr_has_limit_offset_expr(pattern)
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_has_limit_offset_expr)
-                || branches
-                    .iter()
-                    .any(|(w, t)| expr_has_limit_offset_expr(w) || expr_has_limit_offset_expr(t))
-                || else_expr.as_deref().is_some_and(expr_has_limit_offset_expr)
-        }
-        SqlExpr::Func { args, .. } => args.iter().any(expr_has_limit_offset_expr),
-        SqlExpr::InSubquery { expr, subquery, .. } => {
-            expr_has_limit_offset_expr(expr) || select_has_limit_offset_expr(subquery)
-        }
-        SqlExpr::Exists { subquery, .. }
-        | SqlExpr::ScalarSubquery(subquery)
-        | SqlExpr::ArraySubquery(subquery) => select_has_limit_offset_expr(subquery),
-    }
-}
-
-fn select_has_limit_offset_expr(select: &SelectStmt) -> bool {
-    select.limit_expr.is_some()
-        || select.offset_expr.is_some()
-        || select
-            .ctes
-            .iter()
-            .any(|c| select_has_limit_offset_expr(&c.query))
-        || select
-            .unions
-            .iter()
-            .any(|(_, b)| select_has_limit_offset_expr(b))
-        || select.items.iter().any(|it| match it {
-            SelectItem::Expr { expr, .. } => expr_has_limit_offset_expr(expr),
-            _ => false,
-        })
-        || select
-            .filter
-            .as_ref()
-            .is_some_and(expr_has_limit_offset_expr)
-        || select
-            .having
-            .as_ref()
-            .is_some_and(expr_has_limit_offset_expr)
-        || select.group_by.iter().any(expr_has_limit_offset_expr)
-        || select.order_by.iter().any(|o| match &o.target {
-            OrderTarget::Expr(e) => expr_has_limit_offset_expr(e),
-            _ => false,
-        })
-        || select.from.as_ref().is_some_and(|t| {
-            t.subquery
-                .as_deref()
-                .is_some_and(select_has_limit_offset_expr)
-                || t.table_func
-                    .as_ref()
-                    .is_some_and(|(_, args)| args.iter().any(expr_has_limit_offset_expr))
-        })
-        || select.joins.iter().any(|j| {
-            j.table
-                .subquery
-                .as_deref()
-                .is_some_and(select_has_limit_offset_expr)
-                || j.table
-                    .table_func
-                    .as_ref()
-                    .is_some_and(|(_, args)| args.iter().any(expr_has_limit_offset_expr))
-                || j.on.as_ref().is_some_and(expr_has_limit_offset_expr)
-        })
-}
-
-pub(super) fn eval_limit_offset_expr(
-    expr: &SqlExpr,
-    params: &[Value],
-    clause: &str,
-) -> Result<Option<usize>> {
-    let bound = subst_expr(expr, params)?;
-    let val = eval_constant_expr(&bound)?;
-    match val {
-        Value::Null => Ok(None),
-        Value::Int64(n) => usize::try_from(n)
-            .map(Some)
-            .map_err(|_| Error::InvalidQuery {
-                message: format!("{clause} must not be negative (got {n})"),
-            }),
-        other => Err(Error::InvalidQuery {
-            message: format!("{clause} expression must evaluate to Int64, got {other:?}"),
-        }),
-    }
-}
-
-/// Returns `true` when `expr` contains no column references or subqueries and can be folded at
-/// statement-substitution time; correlated or subquery expressions remain deferred for
-/// `subquery.rs`.
-fn expr_is_limit_foldable(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Literal(_) | SqlExpr::Param(_) => true,
-        SqlExpr::Column(_)
-        | SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => false,
-        SqlExpr::Agg { arg, .. } => arg.as_deref().is_none_or(expr_is_limit_foldable),
-        SqlExpr::Cmp(_, a, b)
-        | SqlExpr::And(a, b)
-        | SqlExpr::Or(a, b)
-        | SqlExpr::BinOp(_, a, b) => expr_is_limit_foldable(a) && expr_is_limit_foldable(b),
-        SqlExpr::Not(a)
-        | SqlExpr::IsNull(a)
-        | SqlExpr::Neg(a)
-        | SqlExpr::Cast { expr: a, .. }
-        | SqlExpr::InSet { expr: a, .. } => expr_is_limit_foldable(a),
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_is_limit_foldable(expr) && expr_is_limit_foldable(pattern)
-        }
-        SqlExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand.as_deref().is_none_or(expr_is_limit_foldable)
-                && branches
-                    .iter()
-                    .all(|(w, t)| expr_is_limit_foldable(w) && expr_is_limit_foldable(t))
-                && else_expr.as_deref().is_none_or(expr_is_limit_foldable)
-        }
-        SqlExpr::Func { args, .. } => args.iter().all(expr_is_limit_foldable),
-    }
-}
-
-pub(super) fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<SelectStmt> {
-    if params.is_empty()
-        && max_param_in_select(select) == 0
-        && !select_has_limit_offset_expr(select)
-    {
-        return Ok(select.clone());
-    }
-    let mut ctes = Vec::with_capacity(select.ctes.len());
-    for cte in &select.ctes {
-        ctes.push(CteDef {
-            name: cte.name.clone(),
-            columns: cte.columns.clone(),
-            query: subst_select(&cte.query, params)?,
-        });
-    }
-    let mut items = Vec::with_capacity(select.items.len());
-    for item in &select.items {
-        match item {
-            SelectItem::Expr { expr, alias } => items.push(SelectItem::Expr {
-                expr: subst_expr(expr, params)?,
-                alias: alias.clone(),
-            }),
-            other => items.push(other.clone()),
-        }
-    }
-    let from = select
-        .from
-        .as_ref()
-        .map(|tr| subst_table_ref(tr, params))
-        .transpose()?;
-    let mut joins = Vec::with_capacity(select.joins.len());
-    for j in &select.joins {
-        joins.push(JoinClause {
-            kind: j.kind,
-            natural: j.natural,
-            table: subst_table_ref(&j.table, params)?,
-            on: j.on.as_ref().map(|e| subst_expr(e, params)).transpose()?,
-        });
-    }
-    let mut group_by = Vec::with_capacity(select.group_by.len());
-    for g in &select.group_by {
-        group_by.push(subst_expr(g, params)?);
-    }
-    let mut order_by = Vec::with_capacity(select.order_by.len());
-    for o in &select.order_by {
-        let target = match &o.target {
-            OrderTarget::Expr(e) => OrderTarget::Expr(subst_expr(e, params)?),
-            other => other.clone(),
-        };
-        order_by.push(OrderItem {
-            target,
-            order: o.order,
-        });
-    }
-    let mut unions = Vec::with_capacity(select.unions.len());
-    for (all, branch) in &select.unions {
-        unions.push((*all, subst_select(branch, params)?));
-    }
-    let (limit, limit_expr) = if let Some(le) = &select.limit_expr {
-        let se = subst_expr(le, params)?;
-        if expr_is_limit_foldable(&se) {
-            (eval_limit_offset_expr(&se, &[], "LIMIT")?, None)
-        } else {
-            (select.limit, Some(Box::new(se)))
-        }
-    } else {
-        (select.limit, None)
-    };
-    let (offset, offset_expr) = if let Some(oe) = &select.offset_expr {
-        let se = subst_expr(oe, params)?;
-        if expr_is_limit_foldable(&se) {
-            (eval_limit_offset_expr(&se, &[], "OFFSET")?, None)
-        } else {
-            (select.offset, Some(Box::new(se)))
-        }
-    } else {
-        (select.offset, None)
-    };
-    Ok(SelectStmt {
-        ctes,
-        distinct: select.distinct,
-        items,
-        from,
-        joins,
-        filter: select
-            .filter
-            .as_ref()
-            .map(|e| subst_expr(e, params))
-            .transpose()?,
-        group_by,
-        having: select
-            .having
-            .as_ref()
-            .map(|e| subst_expr(e, params))
-            .transpose()?,
-        order_by,
-        limit,
-        offset,
-        limit_expr,
-        offset_expr,
-        unions,
-    })
 }
 
 /// Whether column `column` of table `table` is an object-identifier column of a system catalog

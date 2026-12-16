@@ -13,9 +13,9 @@ workspace = true
 [features]
 default = ["tls"]
 tls = ["dep:rustls", "dep:rustls-pki-types"]
-# A test build with the type oracle and the old-versus-new engine differential on
-# (`scripts/verify-pg-compat.py --engine-diff`); a production build never enables it.
-engine-diff = ["rizzdb-query/testing"]
+# A test build with the type oracle on (`scripts/verify-pg-compat.py --type-oracle`); a
+# production build never enables it.
+type-oracle = ["rizzdb-query/testing"]
 
 [dependencies]
 rand.workspace = true

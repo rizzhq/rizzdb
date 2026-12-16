@@ -18,10 +18,8 @@ use rizzdb_core::{
     TableId, Value,
 };
 use rizzdb_log::SimVfs;
-use rizzdb_query::{AccessPath, Expr, Query, col, lit};
-use rizzdb_query::{
-    FacetBy, FacetPath, FacetQuery, Scan, execute, explain, explain_facets, facets,
-};
+use rizzdb_query::{Expr, col, lit};
+use rizzdb_query::{FacetBy, FacetPath, FacetQuery, explain_facets, facets};
 use rizzdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 
 /// `p(id, a, price, stock, cat, e)`, all `Int64`, NOT NULL.
@@ -477,61 +475,6 @@ fn band_queries_equal_the_oracle_on_every_path(storage: RowStorage) {
 }
 
 on_storages!(band_queries_equal_the_oracle_on_every_path);
-
-/// Resolution: `cat` resolves to the lowest `(index, position)` holding it unbanded, `g[1]`
-/// (not the one-column `cat_i` of a higher id); raw `price` to `price_i`, never to `f`'s
-/// banded position; a raw `stock` predicate has no unbanded position and is no bitmap scan.
-/// The bitmap scans return the filtered rows.
-#[test]
-fn a_column_resolves_to_the_lowest_unbanded_position() {
-    let (e, t) = engine(RowStorage::Reference, 1);
-    let mut rng = ChaCha8Rng::seed_from_u64(1);
-    for _ in 0..30 {
-        commit_random(&e, t, &mut rng);
-    }
-    let tx = e.begin();
-    let text = |q: &Query| explain(&tx, q).unwrap().to_string();
-    let forced = |name: &str, v: i64| {
-        Query::table("p")
-            .filter(col(name).eq(lit(v)))
-            .select(["id"])
-            .force_access_path(AccessPath::Index)
-    };
-    assert_eq!(
-        text(&forced("cat", 1)),
-        "Project [id]\n  BitmapScan g[1] cat in (1) (forced)\n"
-    );
-    assert_eq!(
-        text(&forced("price", 30)),
-        "Project [id]\n  BitmapScan price_i in (30) (forced)\n"
-    );
-    assert!(
-        matches!(
-            explain(&tx, &forced("stock", 0)),
-            Err(Error::AccessPathUnavailable { .. })
-        ),
-        "a forced index path on the banded-only stock"
-    );
-    let auto = explain(&tx, &Query::table("p").filter(col("stock").eq(lit(0_i64)))).unwrap();
-    assert!(!matches!(auto.scan, Scan::Bitmap { .. }), "{auto}");
-    let rows = tx.scan(t).unwrap();
-    for (name, v) in [("cat", 1), ("price", 30), ("stock", 0), ("e", 2)] {
-        let q = if name == "stock" {
-            Query::table("p")
-                .filter(col(name).eq(lit(v)))
-                .select(["id"])
-        } else {
-            forced(name, v)
-        };
-        let got = execute(&tx, &q).unwrap().to_rows();
-        let want: Vec<Vec<Value>> = rows
-            .iter()
-            .filter(|(_, r)| r.values()[slot(name)] == Value::Int64(v))
-            .map(|(_, r)| vec![r.values()[0].clone()])
-            .collect();
-        assert_eq!(got, want, "{name} = {v}");
-    }
-}
 
 /// `count_bands` and `select_bands` on a column no position bands, and a band above the
 /// band count, are `InvalidQuery` on every path (automatic and forced).

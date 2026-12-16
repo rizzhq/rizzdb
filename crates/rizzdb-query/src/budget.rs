@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use rizzdb_core::{Batch, Column, ColumnVec, Error, Result, ResultBatch};
+use rizzdb_core::{Batch, Column, Error, Result, ResultBatch};
 
 /// The memory a database's queries may hold at once (module docs).
 #[derive(Debug)]
@@ -538,27 +538,6 @@ impl ExecCtx {
         }
     }
 
-    /// Records the number of rows fetched by an ordered-index or PK scan in this query.
-    #[inline]
-    pub(crate) fn set_rows_fetched(&self, n: usize) {
-        self.rows_fetched.set(n);
-    }
-
-    /// Adds `n` rows to the rows fetched by the current scan (a streamed scan counts as its
-    /// batches arrive).
-    #[inline]
-    pub(crate) fn add_rows_fetched(&self, n: usize) {
-        self.rows_fetched
-            .set(self.rows_fetched.get().saturating_add(n));
-    }
-
-    /// Returns the number of rows fetched by the last scan in this context.
-    #[inline]
-    #[must_use]
-    pub(crate) fn rows_fetched(&self) -> usize {
-        self.rows_fetched.get()
-    }
-
     /// Runs `f` with this context's memory meter and cancellation token installed as the active
     /// thread-local query scope (restoring any outer scope on exit, even on panic).
     ///
@@ -998,12 +977,6 @@ impl BudgetGuard {
         ExecCtx::current().budget_guard()
     }
 
-    /// Whether this guard is backed by an active [`QueryMemoryPool`].
-    #[inline]
-    pub(crate) fn metered(&self) -> bool {
-        self.meter.is_some()
-    }
-
     /// Total bytes currently held by this guard.
     #[inline]
     pub(crate) fn reserved(&self) -> usize {
@@ -1024,26 +997,6 @@ impl BudgetGuard {
             self.charged = self.charged.saturating_add(from_pool);
         }
         Ok(())
-    }
-
-    /// Attempts to reserve `bytes` atomically without latching `Meter::exceeded` on insufficient
-    /// headroom. Returns `Ok(true)` if reserved, `Ok(false)` if insufficient headroom (allowing
-    /// clean fallback), or `Err(QueryCancelled)` if cancelled.
-    pub(crate) fn try_reserve(&mut self, bytes: usize) -> Result<bool> {
-        self.cancel_token.check()?;
-        if bytes > 0 {
-            let mut from_pool = 0usize;
-            if let Some(m) = &self.meter {
-                let mut m = m.borrow_mut();
-                let Some(pool_bytes) = m.try_charge(bytes) else {
-                    return Ok(false);
-                };
-                from_pool = pool_bytes;
-            }
-            self.reserved = self.reserved.saturating_add(bytes);
-            self.charged = self.charged.saturating_add(from_pool);
-        }
-        Ok(true)
     }
 
     /// Releases up to `bytes` of this guard's tracked reservation immediately.
@@ -1076,51 +1029,6 @@ impl BudgetGuard {
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
         self.clear();
-    }
-}
-
-/// Checked allocation extension trait for [`Vec`] that reserves growth against a [`BudgetGuard`]
-/// **before** allocating or pushing.
-pub(crate) trait VecAllocExt<T> {
-    /// Inline buffer allocation size (`capacity * size_of::<T>()`).
-    fn allocated_size(&self) -> usize;
-
-    /// Reserves capacity for `additional` elements after charging projected capacity growth
-    /// against `guard`.
-    fn try_reserve_budgeted(&mut self, additional: usize, guard: &mut BudgetGuard) -> Result<()>;
-}
-
-impl<T> VecAllocExt<T> for Vec<T> {
-    #[inline]
-    fn allocated_size(&self) -> usize {
-        self.capacity().saturating_mul(std::mem::size_of::<T>())
-    }
-
-    fn try_reserve_budgeted(&mut self, additional: usize, guard: &mut BudgetGuard) -> Result<()> {
-        let need = self.len().saturating_add(additional);
-        if need <= self.capacity() {
-            return Ok(());
-        }
-        let elem = std::mem::size_of::<T>();
-        if guard.metered() && elem > 0 {
-            let projected_cap = self.capacity().saturating_mul(2).max(need);
-            let pre_delta = projected_cap
-                .saturating_sub(self.capacity())
-                .saturating_mul(elem);
-            guard.reserve(pre_delta)?;
-            let before = self.allocated_size();
-            self.reserve(additional);
-            let actual = self.allocated_size().saturating_sub(before);
-            if actual > pre_delta {
-                guard.reserve(actual - pre_delta)?;
-            } else if pre_delta > actual {
-                guard.release(pre_delta - actual);
-            }
-        } else {
-            guard.cancel_token.check()?;
-            self.reserve(additional);
-        }
-        Ok(())
     }
 }
 
@@ -1159,8 +1067,6 @@ pub(crate) fn remaining_bytes() -> Option<usize> {
     CURRENT.with(|c| c.borrow().as_ref().map(|m| m.borrow().remaining_bytes()))
 }
 
-use rizzdb_core::query_memory::VALUE_OVERHEAD;
-
 /// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
 pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
     rizzdb_core::query_memory::value_bytes(v)
@@ -1169,41 +1075,6 @@ pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
 /// Approximate heap + inline bytes of a materialized row (`Vec<Value>` or [`rizzdb_core::Row`]).
 pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
     rizzdb_core::query_memory::values_bytes(vals)
-}
-
-/// Approximate bytes of materializing `rs` into `Vec<Vec<Value>>` rows.
-pub(crate) fn result_rows_bytes(rs: &crate::ResultSet) -> usize {
-    let mut bytes = rs.row_count() * std::mem::size_of::<Vec<rizzdb_core::Value>>();
-    for b in rs.batches() {
-        let n = b.len();
-        bytes += n * b.columns().len() * std::mem::size_of::<rizzdb_core::Value>();
-        for col in b.columns() {
-            match col.data() {
-                ColumnVec::Text(v) => {
-                    bytes += v.iter().map(|s| s.len() + VALUE_OVERHEAD).sum::<usize>();
-                }
-                ColumnVec::Dict(d) => {
-                    bytes += d
-                        .dict
-                        .iter()
-                        .chain(d.extra().iter())
-                        .map(|s| s.len() + VALUE_OVERHEAD)
-                        .sum::<usize>();
-                }
-                ColumnVec::Json(v) => {
-                    bytes += v
-                        .iter()
-                        .map(|j| j.as_str().len() + VALUE_OVERHEAD)
-                        .sum::<usize>();
-                }
-                ColumnVec::Bytes(v) => {
-                    bytes += v.iter().map(|b| b.len() + VALUE_OVERHEAD).sum::<usize>();
-                }
-                _ => {}
-            }
-        }
-    }
-    bytes
 }
 
 /// About the heap and inline bytes of `rows` rows of `cols`.
@@ -1223,13 +1094,6 @@ pub(crate) fn charge_batch(batch: &Batch) {
     }
 }
 
-/// [`charge`] an output batch kept (no-op outside a pool).
-pub(crate) fn charge_result(batch: &ResultBatch) {
-    if metered() {
-        charge(columns_bytes(batch.columns(), batch.len()));
-    }
-}
-
 /// Estimates the heap + inline byte footprint of a materialized [`crate::ResultSet`].
 pub fn estimate_result_set_bytes(rs: &crate::ResultSet) -> usize {
     rs.batches()
@@ -1237,9 +1101,6 @@ pub fn estimate_result_set_bytes(rs: &crate::ResultSet) -> usize {
         .map(|b| columns_bytes(b.columns(), b.len()))
         .sum()
 }
-
-/// The bytes charged per aggregate group (its key, slots and index entry).
-pub(crate) const GROUP_BYTES: usize = 160;
 
 #[cfg(test)]
 mod tests {
@@ -1428,34 +1289,6 @@ mod tests {
             0,
             "ExecCtxGuard drop must refund all pool bytes"
         );
-    }
-
-    #[test]
-    fn vec_alloc_ext_rejects_before_exceeding_budget() {
-        let pool = QueryMemoryPool::new(256);
-        let (ctx, _ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), CancelToken::none());
-        ctx.charge(FREE_BYTES);
-
-        let mut bg = ctx.budget_guard();
-        let mut v: Vec<u64> = Vec::new();
-        v.try_reserve_budgeted(8, &mut bg).unwrap();
-        v.extend(0..8u64);
-        assert!(bg.reserved() >= v.allocated_size());
-        // Attempting to reserve 1024 * 8 = 8192 bytes must fail BEFORE growing the Vec.
-        let cap_before = v.capacity();
-        let err = v.try_reserve_budgeted(1_024, &mut bg).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::MemoryBudgetExceeded { budget: 256, .. }
-        ));
-        assert_eq!(
-            v.capacity(),
-            cap_before,
-            "rejected try_reserve_budgeted must not grow Vec"
-        );
-        drop(bg);
-        drop(_ctx_guard);
-        assert_eq!(pool.used(), 0);
     }
 
     #[test]

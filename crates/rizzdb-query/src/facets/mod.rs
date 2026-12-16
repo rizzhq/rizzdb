@@ -33,7 +33,7 @@ use rizzdb_core::{
 };
 use rizzdb_txn::{Candidates, Estimate, FacetRequest, FacetSelect};
 
-use crate::plan::{BitmapCond, expr_text, literal, position_name};
+use crate::facets::support::{expr_text, literal, position_name};
 use crate::reader::Reader;
 
 /// How a selection or a count addresses its column: by value, or by band (band
@@ -284,9 +284,11 @@ struct FacetPlan {
 mod bitmap_exec;
 mod plan;
 mod sort_rows;
+pub(crate) mod support;
 
 pub use bitmap_exec::facets;
 pub use sort_rows::{FacetRows, facet_rows, facet_rows_after};
+pub use support::BitmapCond;
 
 use plan::plan_facets;
 

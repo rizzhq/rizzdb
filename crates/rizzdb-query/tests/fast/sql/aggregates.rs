@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{Error, Value};
 use rizzdb_log::SimVfs;
-use rizzdb_query::{Query, SqlResult, execute_sql};
+use rizzdb_query::{SqlResult, execute_sql};
 use rizzdb_txn::{Engine, EngineConfig};
 
 use super::query_rows;
@@ -866,14 +866,13 @@ fn min_and_max_from_pk_and_ordered_index_ends() {
             vec![vec![int(10), int(70), int(5), int(100), int(-10), int(200)]],
             "storage={storage} after reopen"
         );
-        // Verify zero rows fetched on the builder API too.
+        // The extremes are read from the keys: no row is fetched.
         let ro = e.begin_read_only();
-        let bq = Query::table("items")
-            .agg(rizzdb_query::min("id"))
-            .agg(rizzdb_query::max("b"));
-        let (res, trace) = rizzdb_query::execute_traced(&ro, &bq).unwrap();
+        let (res, stats) =
+            rizzdb_query::execute_sql_query_with_stats(&ro, "SELECT MIN(id), MAX(b) FROM items")
+                .unwrap();
         assert_eq!(res.to_rows(), vec![vec![int(10), int(200)]]);
-        assert_eq!(trace.rows_fetched, 0, "storage={storage} zero row fetches");
+        assert_eq!(stats.rows_fetched, 0, "storage={storage} zero row fetches");
     }
 }
 
