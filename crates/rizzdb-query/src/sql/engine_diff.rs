@@ -110,9 +110,13 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
                     ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
                 }
                 let storage = super::catalog_storage::CatalogStorage::new(reader, txn);
-                // Its reads are not the measured statement's.
-                let new =
-                    rizzdb_core::profile::unrecorded(|| run_bounded(&p, params, &ctx, &storage))?;
+                // Its reads are not the measured statement's: they charge neither its memory
+                // pool nor its profile and index counters (its cancellation still holds).
+                let new = rizzdb_txn::ordered_entries_unrecorded(|| {
+                    crate::budget::ExecCtx::unmetered().enter(|| {
+                        rizzdb_core::profile::unrecorded(|| run_bounded(&p, params, &ctx, &storage))
+                    })
+                })?;
                 return Some(Shadow {
                     new,
                     rows_open: p.limit_without_order(),

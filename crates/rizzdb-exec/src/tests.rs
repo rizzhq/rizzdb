@@ -301,6 +301,54 @@ impl Storage for Spy<'_> {
         self.reads.borrow_mut().push(format!("rows {}", ids.len()));
         Storage::rows_by_id(self.txn, t, ids, columns)
     }
+    fn ordered_filter_limit(
+        &self,
+        t: TableId,
+        index: Option<rizzdb_core::IndexId>,
+        range: &rizzdb_core::KeyRange,
+        cut: &crate::storage::Cut<'_>,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&Row) -> bool,
+    ) -> Result<rizzdb_core::Batch> {
+        let what = index.map_or_else(|| "pk".to_owned(), |i| format!("index {i:?}"));
+        self.reads
+            .borrow_mut()
+            .push(format!("{what} cut {} {:?}", cut.n, cut.tie));
+        Storage::ordered_filter_limit(
+            self.txn,
+            t,
+            index,
+            range,
+            cut,
+            predicate_columns,
+            columns,
+            predicate,
+        )
+    }
+    fn reads_extremes(&self, t: TableId) -> bool {
+        Storage::reads_extremes(self.txn, t)
+    }
+    fn pk_extreme(
+        &self,
+        t: TableId,
+        range: &rizzdb_core::KeyRange,
+        max: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.reads.borrow_mut().push(format!("pk end {max}"));
+        Storage::pk_extreme(self.txn, t, range, max)
+    }
+    fn index_extreme(
+        &self,
+        i: rizzdb_core::IndexId,
+        range: &rizzdb_core::KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.reads
+            .borrow_mut()
+            .push(format!("index {i:?} end {reverse}"));
+        Storage::index_extreme(self.txn, i, range, reverse)
+    }
     fn index_range_count(
         &self,
         i: rizzdb_core::IndexId,
@@ -1216,4 +1264,63 @@ fn explain_names_each_read_and_what_the_filter_leaves() {
     }
     let (_, line) = explain(&e, "SELECT k FROM t WHERE n >= 5 AND n < 9 LIMIT 1", &[]);
     assert_eq!(line, "OrderedIndex t_n range=[5, 9) keep=all");
+}
+
+#[test]
+fn min_and_max_read_the_key_and_index_ends() {
+    let e = indexed(false);
+    let (rows, reads) = spy(&e, "SELECT MIN(k), MAX(k), MIN(n), MAX(n) FROM t", &[]);
+    assert_eq!(
+        rows,
+        [vec![
+            Value::Int64(0),
+            Value::Int64(5009),
+            Value::Int64(1),
+            Value::Int64(9)
+        ]]
+    );
+    assert_eq!(
+        reads,
+        [
+            "pk end false",
+            "pk end true",
+            "index IndexId(0) end false",
+            "index IndexId(0) end true"
+        ]
+    );
+    // A conjunct the ends do not answer, or another aggregate, folds the rows.
+    let (rows, reads) = spy(&e, "SELECT MAX(k) FROM t WHERE k < 7", &[]);
+    assert_eq!(ints(&rows), [6]);
+    assert_eq!(reads, ["pk end true"]);
+    let (_, reads) = spy(&e, "SELECT MAX(k) FROM t WHERE v = 'v1'", &[]);
+    assert!(!reads.iter().any(|r| r.contains("end")), "{reads:?}");
+    let (_, reads) = spy(&e, "SELECT MAX(k), COUNT(*) FROM t", &[]);
+    assert!(!reads.iter().any(|r| r.contains("end")), "{reads:?}");
+}
+
+#[test]
+fn an_ordered_read_runs_the_filter_and_stops_at_the_limit() {
+    let e = indexed(false);
+    // The key's order is the sort's; `v` is left to the filter, which the read runs.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM t WHERE k > 4000 AND v = 'w' ORDER BY k LIMIT 3",
+        &[],
+    );
+    assert_eq!(ints(&rows), [4001, 4002, 4003]);
+    assert_eq!(reads, ["pk cut 3 0..1"]);
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM t WHERE v = 'w' ORDER BY k DESC LIMIT 2",
+        &[],
+    );
+    assert_eq!(ints(&rows), [5009, 5008]);
+    assert_eq!(reads, ["pk cut 2 0..1"]);
+    // A filter error ends the read.
+    let err = run(
+        &e,
+        "SELECT k FROM t WHERE k > 4000 AND 1 / (k - 4002) > 0 ORDER BY k LIMIT 3",
+        &[],
+    );
+    assert!(err.is_err(), "{err:?}");
 }

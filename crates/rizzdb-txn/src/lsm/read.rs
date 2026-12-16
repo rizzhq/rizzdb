@@ -623,6 +623,17 @@ impl TableReader for LsmAuthority {
         Some(levels.runs().map(|(_, r)| r.props().distinct_keys).sum())
     }
 
+    fn memtable_entries(&self) -> u64 {
+        self.load()
+            .row_mems()
+            .iter()
+            .map(|m| match m {
+                rizzdb_lsm::Mem::Rows(d) => d.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
     fn lower(&self) -> Timestamp {
         Timestamp::new(self.lower.load(Ordering::Acquire))
     }

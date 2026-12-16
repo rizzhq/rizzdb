@@ -157,6 +157,53 @@ pub trait Storage {
     /// The read's error.
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
 
+    /// The rows of `t` that `cut` reads in the order of the primary key (`index: None`) or of
+    /// ordered index `index`, in `range`, keeping those `predicate` holds for until `cut.n` are
+    /// kept and the entries tied with the last on `cut.tie` are seen; in `RowId` order, `columns`
+    /// of each. `predicate` sees `predicate_columns` of a row (the other slots `NULL`). With
+    /// `cut.prefilter`, only the rows its bitmap scan selects are read; with `cut.exact`, those
+    /// rows pass without `predicate`.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    #[allow(clippy::too_many_arguments)]
+    fn ordered_filter_limit(
+        &self,
+        t: TableId,
+        index: Option<IndexId>,
+        range: &KeyRange,
+        cut: &Cut<'_>,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
+    ) -> Result<Batch>;
+
+    /// Whether the primary key's and ordered indexes' ends of `t` can be read
+    /// ([`Storage::pk_extreme`], [`Storage::index_extreme`]).
+    fn reads_extremes(&self, t: TableId) -> bool;
+
+    /// The smallest (`!max`) or largest (`max`) visible primary-key tuple of `t` in `range`,
+    /// without reading rows; `None` when the range holds no row.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>>;
+
+    /// The first (`!reverse`) or last (`reverse`) visible tuple of ordered index `i` in
+    /// `range`, without reading rows; `None` when the range holds no entry.
+    ///
+    /// # Errors
+    ///
+    /// `NotCovered` when the index stopped covering the snapshot, or the read's error.
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>>;
+
     /// How many visible entries of ordered index `i` fall in `range`, without reading rows.
     ///
     /// # Errors
@@ -199,6 +246,22 @@ pub trait Storage {
     ) -> Result<Vec<(RowId, f32)>>;
 }
 
+/// How an ordered read with a filter stops: after `n` kept rows and the entries tied with the
+/// last on the tuple positions `tie`, walking the order backwards when `reverse`.
+#[derive(Clone, Debug)]
+pub struct Cut<'a> {
+    /// Whether the order is walked backwards.
+    pub reverse: bool,
+    /// How many kept rows end the read.
+    pub n: usize,
+    /// The key tuple positions whose ties with the last kept row are also read.
+    pub tie: std::ops::Range<usize>,
+    /// A bitmap scan whose rows are the only ones read.
+    pub prefilter: Option<&'a BitmapScan>,
+    /// Whether every row of `prefilter` satisfies the filter.
+    pub exact: bool,
+}
+
 impl Storage for Txn<'_> {
     fn table_def(&self, t: TableId) -> Result<Arc<TableDef>> {
         Txn::table_def(self, t)
@@ -213,7 +276,7 @@ impl Storage for Txn<'_> {
     }
 
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
-        Txn::table_rows_estimate(self, t)
+        Txn::table_rows_estimate_with_memtables(self, t)
     }
 
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
@@ -372,6 +435,73 @@ impl Storage for Txn<'_> {
         profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
         profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
         Ok(batch)
+    }
+
+    fn ordered_filter_limit(
+        &self,
+        t: TableId,
+        index: Option<IndexId>,
+        range: &KeyRange,
+        cut: &Cut<'_>,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
+    ) -> Result<Batch> {
+        let phase = if index.is_some() {
+            Phase::OrderedRead
+        } else {
+            Phase::Scan
+        };
+        let batch = profile::timed(phase, || match index {
+            Some(i) => Txn::index_range_filter_limit_columns(
+                self,
+                i,
+                range,
+                cut.reverse,
+                cut.n,
+                &cut.tie,
+                cut.prefilter,
+                cut.exact,
+                predicate_columns,
+                columns,
+                predicate,
+            ),
+            None => Txn::scan_range_filter_limit_columns(
+                self,
+                t,
+                range,
+                cut.reverse,
+                cut.n,
+                &cut.tie,
+                cut.prefilter,
+                cut.exact,
+                predicate_columns,
+                columns,
+                predicate,
+            ),
+        })?;
+        profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
+        profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
+        Ok(batch)
+    }
+
+    fn reads_extremes(&self, _t: TableId) -> bool {
+        true
+    }
+
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
+        profile::timed(Phase::PointRead, || Txn::pk_extreme(self, t, range, max))
+    }
+
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        profile::timed(Phase::OrderedRead, || {
+            Txn::index_extreme(self, i, range, reverse)
+        })
     }
 
     fn index_range_count(&self, i: IndexId, range: &KeyRange) -> Result<u64> {

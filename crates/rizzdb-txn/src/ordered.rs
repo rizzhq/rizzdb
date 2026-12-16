@@ -24,6 +24,21 @@ pub type IndexEntries = Vec<(Vec<Value>, RowId)>;
 
 thread_local! {
     static THREAD_ORDERED_ENTRIES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether reads on this thread leave the entries-asked counters alone.
+    static ENTRIES_UNRECORDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with its ordered-index reads left out of the entries-asked counters (a read that is
+/// not the measured statement's, such as the old-versus-new differential's).
+pub fn ordered_entries_unrecorded<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ENTRIES_UNRECORDED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ENTRIES_UNRECORDED.with(|c| c.replace(true)));
+    f()
 }
 
 /// Monotonic count of ordered-index entries asked by reads on the current thread, for per-query
@@ -42,6 +57,9 @@ fn chunk_ids_bytes(n: usize) -> usize {
 }
 
 fn record_ordered_entries_asked(stats: &crate::index::IndexStats, max: usize) {
+    if ENTRIES_UNRECORDED.with(std::cell::Cell::get) {
+        return;
+    }
     stats
         .ordered_entries_asked
         .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
@@ -329,6 +347,15 @@ impl crate::Txn<'_> {
     /// planner's cost model; `None` when its storage cannot tell.
     pub fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         self.reader_of(t).rows_estimate()
+    }
+
+    /// [`Self::table_rows_estimate`] with the rows not yet flushed: the memtables' row versions
+    /// (an over-estimate of their rows), so a table not yet flushed is not taken for empty.
+    pub fn table_rows_estimate_with_memtables(&self, t: TableId) -> Option<u64> {
+        let reader = self.reader_of(t);
+        reader
+            .rows_estimate()
+            .map(|n| n.saturating_add(reader.memtable_entries()))
     }
 
     /// The entries of ordered index `i` in `range` that `keep` selects, in index order, with

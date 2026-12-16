@@ -272,20 +272,55 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
                 ranges.join(" ∪ ")
             )
         }
-        Read::Bitmap(scan) => {
-            let conds: Vec<String> = scan
-                .conds
-                .iter()
-                .map(|c| {
+        Read::Stop(index, ranges, stop) => {
+            let dir = if stop.reverse { "last" } else { "first" };
+            let pre = match &stop.prefilter {
+                Some((scan, exact)) => format!(
+                    ", prefilter={}{}",
+                    bitmap_text(scan, &index_name),
+                    if *exact { " exact" } else { "" }
+                ),
+                None => String::new(),
+            };
+            match index {
+                None => {
+                    let types: Vec<DataType> = def
+                        .primary_key
+                        .iter()
+                        .map(|c| def.columns[c.index()].data_type)
+                        .collect();
+                    let range = range_text(&ranges[0], &Decode::Pk(&types));
                     format!(
-                        "{}[{}] in ({})",
-                        index_name(c.index),
-                        c.position,
-                        values_text(&c.values)
+                        "RowRangeScan {table} range={range}, stop={dir}({}){pre}",
+                        stop.n
                     )
-                })
-                .collect();
-            format!("BitmapScan {table} {}", conds.join(" ∧ "))
+                }
+                Some(id) => {
+                    let cols = indexes
+                        .iter()
+                        .find(|i| i.id == *id)
+                        .map(|i| i.ordered_index_columns(def))
+                        .unwrap_or_default();
+                    let kind = if ranges.len() > 1 {
+                        "OrderedIndexIn"
+                    } else {
+                        "OrderedIndex"
+                    };
+                    let ranges: Vec<String> = ranges
+                        .iter()
+                        .map(|r| range_text(r, &Decode::Index(&cols)))
+                        .collect();
+                    format!(
+                        "{kind} {} range={} stop={dir}({}){pre}",
+                        index_name(*id),
+                        ranges.join(" ∪ "),
+                        stop.n
+                    )
+                }
+            }
+        }
+        Read::Bitmap(scan) => {
+            format!("BitmapScan {table} {}", bitmap_text(scan, &index_name))
         }
         Read::Rows(ids, used) => {
             let names: Vec<String> = used.iter().map(|i| index_name(*i)).collect();
@@ -296,4 +331,24 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
             )
         }
     }
+}
+
+/// The conditions of a bitmap scan, `idx[pos] in (..) ∧ ..`.
+fn bitmap_text(
+    scan: &rizzdb_txn::BitmapScan,
+    index_name: &dyn Fn(rizzdb_core::IndexId) -> String,
+) -> String {
+    let conds: Vec<String> = scan
+        .conds
+        .iter()
+        .map(|c| {
+            format!(
+                "{}[{}] in ({})",
+                index_name(c.index),
+                c.position,
+                values_text(&c.values)
+            )
+        })
+        .collect();
+    conds.join(" ∧ ")
 }
