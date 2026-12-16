@@ -20,6 +20,26 @@ use crate::storage::Storage;
 
 /// `s` with every `WITH` reference, at any depth, replaced by the derived table of its item;
 /// `None` when a reference names no item in scope.
+/// Whether `s` has no `WITH` items, derived tables, `UNION` arms or subqueries: a statement
+/// the select planner takes as it is.
+pub(crate) fn plain(s: &BoundSelect) -> bool {
+    fn no_subquery(e: &TypedExpr) -> bool {
+        if subquery_of(e).is_some() {
+            return false;
+        }
+        let mut ok = true;
+        e.for_each_child(|c| ok = ok && no_subquery(c));
+        ok
+    }
+    let from_plain = |f: &BoundFrom| !matches!(f, BoundFrom::Subquery { .. });
+    let mut ok = s.ctes.is_empty()
+        && s.unions.is_empty()
+        && s.from.as_ref().is_none_or(from_plain)
+        && s.joins.iter().all(|j| from_plain(&j.right));
+    for_each_expr(s, &mut |e| ok = ok && no_subquery(e));
+    ok
+}
+
 pub(crate) fn inline_ctes(s: &BoundSelect) -> Option<BoundSelect> {
     let mut s = s.clone();
     inline(&mut s, &mut Vec::new()).then_some(s)
@@ -96,6 +116,27 @@ fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
         | TypedExpr::ArraySubquery { subquery } => Some(subquery),
         _ => None,
     }
+}
+
+/// [`for_each_expr_mut`], reading.
+fn for_each_expr(s: &BoundSelect, f: &mut dyn FnMut(&TypedExpr)) {
+    for j in &s.joins {
+        if let Some(on) = &j.on {
+            f(on);
+        }
+    }
+    s.filter.iter().for_each(&mut *f);
+    s.group_by.iter().for_each(&mut *f);
+    s.having.iter().for_each(&mut *f);
+    for p in &s.projections {
+        f(&p.expr);
+    }
+    for o in &s.order_by {
+        if let BoundOrderTarget::Expr(e) = &o.target {
+            f(e);
+        }
+    }
+    s.limit_expr.iter().chain(s.offset_expr.iter()).for_each(f);
 }
 
 /// Calls `f` on each clause expression of `s` (not its `FROM` items' or arms' statements).
@@ -351,6 +392,9 @@ struct Correlated {
 
 /// Plans `s` (its `WITH` items inlined), or `None` when a shape is not covered.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Statement> {
+    if plain(s) && !correlated_in(s) {
+        return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
+    }
     if correlated_in(s) {
         if apply_shaped(s) {
             return apply_of(s).map(|a| Statement::Apply(Box::new(a)));
@@ -639,9 +683,8 @@ impl Statement {
 
 /// Whether a clause of `s` holds a subquery that reads `s`'s row.
 fn correlated_in(s: &BoundSelect) -> bool {
-    let mut s = s.clone();
     let mut found = false;
-    for_each_expr_mut(&mut s, &mut |e| found |= has_correlated(e));
+    for_each_expr(s, &mut |e| found |= has_correlated(e));
     found
 }
 

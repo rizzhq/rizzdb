@@ -367,6 +367,9 @@ fn remap_slots(e: &mut TypedExpr, used: &[usize]) {
 ///
 /// A constraint that no longer parses or binds against the table.
 pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
+    if def.constraints.checks.is_empty() {
+        return Ok(Vec::new());
+    }
     let binder = RowBinder::new(RowScope::Table(def))?;
     let check = RowClause {
         place: "in CHECK constraint",
