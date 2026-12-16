@@ -352,3 +352,30 @@ fn bitmap_text(
         .collect();
     conds.join(" ∧ ")
 }
+
+/// The scan's `LIKE` tests (with its value ranges), ` pushdown=c LIKE 'p' AND ..`.
+pub(crate) fn pushdown(scan: &crate::storage::ScanFilters, def: &TableDef) -> String {
+    let name = |c: rizzdb_core::ColumnId| def.columns[c.index()].name.clone();
+    let mut preds: Vec<String> = scan
+        .ranges
+        .iter()
+        .map(|r| {
+            let lo = match &r.lower {
+                std::ops::Bound::Included(v) => format!("[{}", v.literal_text()),
+                std::ops::Bound::Excluded(v) => format!("({}", v.literal_text()),
+                std::ops::Bound::Unbounded => "(-inf".to_owned(),
+            };
+            let hi = match &r.upper {
+                std::ops::Bound::Included(v) => format!("{}]", v.literal_text()),
+                std::ops::Bound::Excluded(v) => format!("{})", v.literal_text()),
+                std::ops::Bound::Unbounded => "+inf)".to_owned(),
+            };
+            format!("{} in {lo}, {hi}", name(r.column))
+        })
+        .collect();
+    for t in &scan.text {
+        let op = if t.negated { "NOT LIKE" } else { "LIKE" };
+        preds.push(format!("{} {op} '{}'", name(t.column), t.pattern_text));
+    }
+    format!(" pushdown={}", preds.join(" AND "))
+}

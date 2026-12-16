@@ -40,6 +40,8 @@ pub(crate) struct Facts {
     json: Vec<JsonFact>,
     /// The other `OR` conjuncts (keyset bounds among them).
     ors: Vec<TypedExpr>,
+    /// Conjuncts `column [NOT] LIKE 'pattern'`: `(slot, pattern, negated)`.
+    likes: Vec<(usize, String, bool)>,
     /// How many conjuncts the filter has.
     conjuncts: usize,
     /// The sort keys as table slots, when every key is a plain column.
@@ -238,6 +240,32 @@ impl Facts {
     /// The value ranges of the comparisons with a constant of the column's type, which a
     /// table scan keeps rows inside of (`Float64` columns aside). A parameter's value is
     /// known only at execution: the filter decides those comparisons.
+    /// The conjuncts a table scan applies (value ranges of literal comparisons, `LIKE` tests
+    /// of text columns), and whether they are all of the filter's.
+    pub(crate) fn scan_filters(
+        &self,
+        def: &TableDef,
+        slots: &[ColumnId],
+    ) -> (crate::storage::ScanFilters, bool) {
+        let ranges = self.literal_ranges(def, slots);
+        // A column with one range answers its comparison.
+        let answered = ranges
+            .iter()
+            .filter(|r| ranges.iter().filter(|o| o.column == r.column).count() == 1)
+            .count();
+        let text: Vec<rizzdb_core::TextFilter> = self
+            .likes
+            .iter()
+            .filter_map(|(slot, pattern, negated)| {
+                let column = *slots.get(*slot)?;
+                (def.columns[column.index()].data_type == DataType::Text)
+                    .then(|| rizzdb_core::TextFilter::like(column, pattern, *negated))
+            })
+            .collect();
+        let all = self.conjuncts > 0 && answered + text.len() == self.conjuncts;
+        (crate::storage::ScanFilters { ranges, text }, all)
+    }
+
     pub(crate) fn literal_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
         self.cmps
             .iter()
@@ -247,7 +275,11 @@ impl Facts {
                 };
                 let column = *slots.get(*slot)?;
                 let dt = def.columns[column.index()].data_type;
-                if *v == Value::Null || dt == DataType::Float64 || !dt.admits(v) {
+                if *v == Value::Null
+                    || dt == DataType::Float64
+                    || dt == DataType::Json
+                    || !dt.admits(v)
+                {
                     return None;
                 }
                 let (lower, upper) = bounds(*op, v.clone())?;
@@ -324,6 +356,16 @@ impl Facts {
                 }
             } else if let Some(f) = json_fact(c) {
                 facts.json.push(f);
+            } else if let TypedExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } = c
+                && let TypedExpr::Column(b) = &**expr
+                && b.depth == 0
+                && let TypedExpr::Literal(Value::Text(p), _) = &**pattern
+            {
+                facts.likes.push((b.slot.0, p.to_string(), *negated));
             }
         }
         facts
