@@ -445,7 +445,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Reads wall-clock UTC microseconds strictly for SQL `CURRENT_TIMESTAMP` / `NOW()` /
 /// `CURRENT_DATE` (never used for engine scheduling, durability, or liveness; ADR-0017).
 #[allow(clippy::disallowed_methods)]
-fn system_utc_micros() -> i64 {
+pub(crate) fn system_utc_micros() -> i64 {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

@@ -478,10 +478,7 @@ fn slow_in_lists_equal_the_rows_kept_by_hand() {
         .unwrap() else {
             panic!("expected Explain");
         };
-        assert!(
-            plan.contains("(a IN (1, 2, 3, 4, 7, 9, 12, 40, ... 9 values))"),
-            "{plan}"
-        );
+        assert!(plan.contains("(a = 40) OR (a = 7)"), "{plan}");
         assert!(plan.contains("pushdown=a in [1, 300]"), "{plan}");
         // Row at a time: the filter of an UPDATE and of a DELETE.
         let list = ids(700, 5);

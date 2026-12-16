@@ -1001,7 +1001,11 @@ impl SelectPlan {
             filter(out);
         }
         let mut line = crate::explain::read(&read, &t.def, &storage.indexes_of(t.table));
-        if full && (!t.scan.text.is_empty() || !t.scan.json.is_empty() || !t.scan.projs.is_empty())
+        if full
+            && (!t.scan.ranges.is_empty()
+                || !t.scan.text.is_empty()
+                || !t.scan.json.is_empty()
+                || !t.scan.projs.is_empty())
         {
             line.push_str(&crate::explain::pushdown(&t.scan, &t.def));
         }
@@ -1095,14 +1099,14 @@ impl SelectPlan {
         Ok(crate::access::extremes(&t.facts, &target, &cols, env, storage)?.map(|e| (t.table, e)))
     }
 
-    /// How many rows a table plan without outputs reads, when its read answers the whole
-    /// filter without reading rows (an ordered index's ranges, counted in the index, or the
-    /// rows a JSON-path bitmap gives); else `None`.
-    pub(crate) fn count_in_index(
+    /// The read a table plan without outputs is counted from, when it answers the whole
+    /// filter without reading rows: an ordered index's ranges, counted in the index, the rows a
+    /// JSON-path bitmap gives, or nothing; else `None`.
+    fn count_read(
         &self,
         env: &Env<'_>,
         storage: &dyn Storage,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(&TableSource, Read)>> {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
@@ -1117,9 +1121,35 @@ impl SelectPlan {
             filters: false,
         };
         let (read, exact) = choose(&t.facts, &target, None, env, storage)?;
-        if !exact {
+        Ok((exact
+            && matches!(
+                read,
+                Read::Index(_, _, rizzdb_txn::IndexKeep::All) | Read::Rows(..) | Read::Nothing
+            ))
+        .then_some((t, read)))
+    }
+
+    /// The `EXPLAIN` line of the read [`Self::count_read`] gives, if it gives one.
+    pub(crate) fn count_read_line(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .count_read(env, storage)?
+            .map(|(t, read)| crate::explain::read(&read, &t.def, &storage.indexes_of(t.table))))
+    }
+
+    /// How many rows a table plan without outputs reads, when [`Self::count_read`] gives the
+    /// read to count; else `None`.
+    pub(crate) fn count_in_index(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<u64>> {
+        let Some((_, read)) = self.count_read(env, storage)? else {
             return Ok(None);
-        }
+        };
         let (i, ranges) = match read {
             Read::Index(i, ranges, rizzdb_txn::IndexKeep::All) => (i, ranges),
             Read::Rows(ids, _) => return Ok(Some(ids.len() as u64)),

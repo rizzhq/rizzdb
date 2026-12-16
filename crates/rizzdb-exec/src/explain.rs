@@ -368,11 +368,11 @@ pub(crate) fn json_path_text(p: &rizzdb_core::JsonPathProj, def: &TableDef) -> S
 }
 
 /// What the scan answers besides its read: its `LIKE` tests (with its value ranges),
-/// ` pushdown=c LIKE 'p' AND ..`, its JSON-path tests, ` json_filters=[col.path:Type, ..]`,
+/// ` pushdown=c in [lo, hi] AND c LIKE 'p' AND ..`, its JSON-path tests, ` json_filters=[col.path:Type, ..]`,
 /// and its JSON-path reads, ` json_projs=[..]`.
 pub(crate) fn pushdown(scan: &crate::storage::ScanFilters, def: &TableDef) -> String {
     let mut out = String::new();
-    if !scan.text.is_empty() {
+    if !scan.text.is_empty() || !scan.ranges.is_empty() {
         out.push_str(&predicates(scan, def));
     }
     let path = |column: rizzdb_core::ColumnId, path: &str, target| {

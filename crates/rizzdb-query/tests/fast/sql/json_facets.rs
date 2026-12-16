@@ -199,7 +199,10 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
         // Five rows: the index or the scan with the JSON test pushed down.
         assert!(
             plan.contains("OrderedIndex idx_cat")
-                || plan.contains("TableColumnsScan products json_filters=[specs.processor:Text]"),
+                || plan.contains(
+                    "TableColumnsScan products pushdown=category in ['laptop', 'laptop'] \
+                     json_filters=[specs.processor:Text]"
+                ),
             "{storage}: {plan}"
         );
         assert!(plan.contains("Rows: 2"), "{storage}: {plan}");

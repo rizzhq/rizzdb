@@ -175,7 +175,7 @@ pub struct Txn<'e> {
     /// The resources of the statement the transaction runs (ADR-0080): its reads poll the
     /// statement's cancellation and count their buffers against its memory account. Empty
     /// between statements.
-    statement: Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>,
+    statement: std::sync::OnceLock<Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>>,
     /// Incremental undo log populated only while `!savepoints.is_empty()`.
     undo: Vec<UndoEntry>,
     /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
@@ -317,7 +317,7 @@ impl<'e> Txn<'e> {
             staged_ddl: None,
             savepoints: Vec::new(),
             next_savepoint_gen: 0,
-            statement: Arc::default(),
+            statement: std::sync::OnceLock::new(),
             undo: Vec::new(),
             undo_bytes: 0,
         }
@@ -667,15 +667,17 @@ impl<'e> Txn<'e> {
     /// transaction's reads poll its cancellation and count their buffers against it
     /// (ADR-0080). The guard restores the resources it replaced.
     pub fn enter_statement(&self, res: rizzdb_core::ctx::SharedResources) -> StatementGuard {
+        // The slot is allocated by the first statement entered: a transaction that never
+        // enters one (a point read through the query layer) allocates nothing.
+        let slot = self.statement.get_or_init(Arc::default);
         let prev = std::mem::replace(
-            &mut *self
-                .statement
+            &mut *slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             res,
         );
         StatementGuard {
-            slot: Arc::clone(&self.statement),
+            slot: Arc::clone(slot),
             prev: Some(prev),
         }
     }
@@ -683,15 +685,22 @@ impl<'e> Txn<'e> {
     /// The resources of the running statement ([`Txn::enter_statement`]).
     #[must_use]
     pub fn statement(&self) -> rizzdb_core::ctx::SharedResources {
-        self.statement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.statement.get().map_or_else(Default::default, |slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     /// Polls the running statement's cancellation.
     pub(crate) fn check_cancel(&self) -> Result<()> {
-        self.statement().check_cancel()
+        match self.statement.get() {
+            Some(slot) => slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .check_cancel(),
+            None => Ok(()),
+        }
     }
 
     /// Runs `f` under the read guard: enter, read, then re-check exclusion, discarding the

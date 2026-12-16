@@ -13,6 +13,8 @@ pub struct QueryCtx {
     used: AtomicUsize,
     cancelled: AtomicBool,
     micros: OnceLock<i64>,
+    /// Reads the statement time when there is no statement to ask.
+    clock: Option<fn() -> i64>,
     /// The statement this execution belongs to: its cancellation, memory account and time.
     statement: SharedResources,
     /// The values of the functions that read the system catalog, as the snapshot sees it.
@@ -33,6 +35,7 @@ impl QueryCtx {
             used: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             micros: OnceLock::from(micros),
+            clock: None,
             statement: SharedResources::default(),
             catalog_funcs: None,
         }
@@ -46,6 +49,14 @@ impl QueryCtx {
             statement,
             ..Self::new(usize::MAX, 0)
         }
+    }
+
+    /// This context, reading the statement time from `clock` (once, when first asked) if it
+    /// has no statement.
+    #[must_use]
+    pub fn with_clock(mut self, clock: fn() -> i64) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// This context, answering the catalog functions with `funcs`.
@@ -124,8 +135,9 @@ impl Resources for QueryCtx {
     }
 
     fn statement_micros(&self) -> i64 {
-        *self
-            .micros
-            .get_or_init(|| self.statement.get().statement_micros())
+        *self.micros.get_or_init(|| match self.clock {
+            Some(clock) if !self.statement.is_some() => clock(),
+            _ => self.statement.get().statement_micros(),
+        })
     }
 }
