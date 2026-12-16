@@ -598,8 +598,7 @@ impl Write {
 
 impl Delete {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
-        let (rows, mut _held) = collect(&self.target, env, &*writer)?;
-        let ids = row_ids(&rows, &self.key, &self.def, &env, &*writer)?;
+        let (rows, ids, mut _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
         for row in &rows {
             cap.key(|| {
                 (!self.key.is_empty()).then(|| self.key.iter().map(|&i| row[i].clone()).collect())
@@ -646,14 +645,14 @@ impl Delete {
 impl Update {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
         let ids = {
-            let (rows, _held) = collect(&self.target, env, &*writer)?;
+            let (rows, ids, _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
             for row in &rows {
                 cap.key(|| {
                     (!self.key.is_empty())
                         .then(|| self.key.iter().map(|&i| row[i].clone()).collect())
                 });
             }
-            row_ids(&rows, &self.key, &self.def, &env, &*writer)?
+            ids
         };
         let def = &*self.def;
         let mut returned = Vec::new();
@@ -1080,6 +1079,43 @@ fn row_ids(
         ids.push(id);
     }
     Ok(ids)
+}
+
+/// The rows of a write's target `plan` with the row id of each, and their bytes held against
+/// the statement's memory: the ids as the plan's read finds them when it reads one table,
+/// else by the primary key `key` (positions in a row) or the whole row.
+fn targets<'a>(
+    plan: &Statement,
+    key: &[usize],
+    def: &TableDef,
+    env: Env<'a>,
+    writer: &dyn Writer,
+) -> Result<(
+    Vec<Vec<Value>>,
+    Vec<RowId>,
+    rizzdb_core::ctx::Reservation<'a>,
+)> {
+    let storage: &dyn crate::storage::Storage = writer;
+    if let Statement::Plan(p) = plan
+        && let Some(read) = p.rows_with_ids(env, storage)
+    {
+        let (batches, ids) = read?;
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let mut rows = Vec::with_capacity(ids.len());
+        for b in &batches {
+            held.grow(rizzdb_core::query_memory::columns_bytes(
+                b.columns(),
+                b.len(),
+            ))?;
+            for i in 0..b.len() {
+                rows.push(b.columns().iter().map(|c| c.get(i)).collect());
+            }
+        }
+        return Ok((rows, ids, held));
+    }
+    let (rows, held) = collect(plan, env, writer)?;
+    let ids = row_ids(&rows, key, def, &env, writer)?;
+    Ok((rows, ids, held))
 }
 
 /// The rows of `plan`, and their bytes held against the statement's memory.

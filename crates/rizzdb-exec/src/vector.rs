@@ -1926,7 +1926,20 @@ pub fn filter_batch(
     post_filter: &CompiledExpr,
     env: &Env<'_>,
 ) -> Result<Option<ResultBatch>> {
-    let pred = eval_column(post_filter, &batch, env)?;
+    Ok(match filter_selection(&batch, post_filter, env)? {
+        None => Some(batch),
+        Some(sel) if sel.is_empty() => None,
+        Some(sel) => Some(gather_batch(&batch, &sel)),
+    })
+}
+
+/// The positions of the rows of `batch` that `post_filter` keeps, `None` when it keeps all.
+pub(crate) fn filter_selection(
+    batch: &ResultBatch,
+    post_filter: &CompiledExpr,
+    env: &Env<'_>,
+) -> Result<Option<Vec<usize>>> {
+    let pred = eval_column(post_filter, batch, env)?;
     let ColumnVec::Bool(bits) = pred.data() else {
         unreachable!("post_filter must be Bool");
     };
@@ -1938,13 +1951,7 @@ pub fn filter_batch(
             sel.push(i);
         }
     }
-    if sel.is_empty() {
-        return Ok(None);
-    }
-    if sel.len() == n {
-        return Ok(Some(batch));
-    }
-    Ok(Some(gather_batch(&batch, &sel)))
+    Ok((sel.len() != n).then_some(sel))
 }
 
 /// Whether every value of a validity mask is set.

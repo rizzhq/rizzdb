@@ -13,6 +13,7 @@ mod expr_eval;
 pub(crate) use expr_eval::current_stmt_utc_micros as stmt_utc_micros;
 mod pk_fast;
 mod routed;
+mod write_template;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
 pub use dml::{CompiledTableConstraints, InsertFkValidator};

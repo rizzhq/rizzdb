@@ -213,6 +213,12 @@ pub(super) fn write(
         let m = m.as_ref()?;
         (m.version == version && m.params == key).then(|| m.plan.clone())
     });
+    if memo.is_none()
+        && let Some((plan, all)) =
+            super::write_template::plan(txn, stmt, params, version, hint, admitted)
+    {
+        return Some(run_write(&plan, &all, txn));
+    }
     let plan = match cached {
         Some(plan) => plan,
         None => {
@@ -232,15 +238,29 @@ pub(super) fn write(
             plan
         }
     }?;
+    Some(run_write(&plan, params, txn))
+}
+
+fn run_write(
+    plan: &rizzdb_exec::PreparedWrite,
+    params: &[Value],
+    txn: &mut rizzdb_txn::Txn<'_>,
+) -> Result<SqlResult> {
     let _clock = super::expr_eval::StatementClockGuard::enter();
     let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
     let ctx =
         rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
             .with_cancel_check(crate::budget::check_cancel);
-    Some(plan.execute(params, &ctx, txn).map(|r| match r.returning {
+    plan.execute(params, &ctx, txn).map(|r| match r.returning {
         Some(rs) => SqlResult::Query(rs),
         None => SqlResult::Affected(r.affected),
-    }))
+    })
+}
+
+/// Whether the route runs the write `p`: a write reads the transaction alone, with no catalog
+/// views or catalog functions.
+fn admitted(p: &rizzdb_exec::PreparedWrite) -> bool {
+    !p.calls_catalog() && !p.tables().any(pg_catalog::CatalogView::is_view)
 }
 
 fn plan_write(
@@ -257,8 +277,7 @@ fn plan_write(
     let cat = pg_catalog::CatalogReader::new(txn);
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
-    // A write reads the transaction alone: no catalog views or catalog functions.
     Ok(rizzdb_exec::prepare_write(bound, txn)?
-        .filter(|p| !p.calls_catalog() && !p.tables().any(pg_catalog::CatalogView::is_view))
+        .filter(admitted)
         .map(Arc::new))
 }

@@ -139,7 +139,7 @@ pub(super) fn write(
     let Some(p) = prepare_write(txn, stmt, params) else {
         return old(txn);
     };
-    let p = match p {
+    let (p, params) = match p {
         Ok(p) => p,
         Err(new) => {
             let res = old(txn);
@@ -147,6 +147,7 @@ pub(super) fn write(
             return res;
         }
     };
+    let params = &params[..];
     let table = p.table();
     let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
         .with_cancel_check(crate::budget::check_cancel);
@@ -173,13 +174,14 @@ pub(super) fn write(
     res
 }
 
-/// The new engine's plan of the write `stmt`: `None` when the differential is off, it is not a
-/// covered write, or binding fails the same way as for the old engine (`Some(Err)`).
+/// The new engine's plan of the write `stmt` and the parameters to run it with (its literals
+/// after `params` when it runs as a shape shared with writes that differ only in them): `None`
+/// when the differential is off or it is not a covered write; `Some(Err)` when binding fails.
 fn prepare_write(
     txn: &rizzdb_txn::Txn<'_>,
     stmt: &Statement,
     params: &[Value],
-) -> Option<Result<rizzdb_exec::PreparedWrite, Error>> {
+) -> Option<Result<super::write_template::Shaped, Error>> {
     if mode() == Mode::Off
         || !matches!(
             stmt,
@@ -187,6 +189,18 @@ fn prepare_write(
         )
     {
         return None;
+    }
+    if let Some(version) = rizzdb_exec::storage::Storage::plan_catalog_version(txn)
+        && let Some(shaped) = super::write_template::plan(
+            txn,
+            stmt,
+            params,
+            version,
+            |v| super::agreement::value_hints(std::slice::from_ref(v))[0],
+            |p| !write_uncovered(p),
+        )
+    {
+        return Some(Ok(shaped));
     }
     let cat = pg_catalog::CatalogReader::new(txn);
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
@@ -197,17 +211,16 @@ fn prepare_write(
     };
     match rizzdb_exec::prepare_write(bound, txn) {
         Err(e) => Some(Err(e)),
-        // A write reads the transaction alone: no catalog views or catalog functions.
-        Ok(Some(p))
-            if p.reads_clock()
-                || p.calls_catalog()
-                || p.tables().any(pg_catalog::CatalogView::is_view) =>
-        {
-            uncovered(stmt).and(None)
-        }
-        Ok(Some(p)) => Some(Ok(p)),
+        Ok(Some(p)) if write_uncovered(&p) => uncovered(stmt).and(None),
+        Ok(Some(p)) => Some(Ok((std::sync::Arc::new(p), params.to_vec()))),
         Ok(None) => uncovered(stmt).and(None),
     }
+}
+
+/// Whether the differential leaves the planned write `p` out: a write reads the transaction
+/// alone (no catalog views or catalog functions), and the statement time differs between runs.
+fn write_uncovered(p: &rizzdb_exec::PreparedWrite) -> bool {
+    p.reads_clock() || p.calls_catalog() || p.tables().any(pg_catalog::CatalogView::is_view)
 }
 
 /// The rows of `table` with the primary keys `keys`, as debug strings (`None` for an absent
