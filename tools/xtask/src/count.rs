@@ -27,6 +27,7 @@ use std::process::Command;
 
 /// Test files under `crates/*/src`.
 const TEST_FILES: &[&str] = &[
+    "crates/rizzdb-exec/src/tests.rs",
     "crates/rizzdb-log/src/checkpoint/edit_log_tests.rs",
     "crates/rizzdb-log/src/checkpoint/edit_log_tests/crash_points.rs",
     "crates/rizzdb-log/src/checkpoint/v2_tests.rs",
