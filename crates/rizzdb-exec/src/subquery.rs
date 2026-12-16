@@ -45,6 +45,71 @@ pub(crate) fn inline_ctes(s: &BoundSelect) -> Option<BoundSelect> {
     inline(&mut s, &mut Vec::new(), 0).then_some(s)
 }
 
+/// Merges into `s` each derived table it reads (outermost last) whose statement only renames
+/// and filters one table's columns: `s` then reads the table, with the derived table's filter
+/// after its own, so its conjuncts reach the table's keys and indexes.
+pub(crate) fn flatten_derived(s: &mut BoundSelect) {
+    let Some(BoundFrom::Subquery { query, .. }) = &mut s.from else {
+        return;
+    };
+    flatten_derived(query);
+    let q = &**query;
+    let renames = matches!(q.from, Some(BoundFrom::Table { .. }))
+        && q.joins.is_empty()
+        && q.ctes.is_empty()
+        && !q.distinct
+        && q.group_by.is_empty()
+        && q.having.is_none()
+        && q.order_by.is_empty()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && q.limit_expr.is_none()
+        && q.offset_expr.is_none()
+        && q.unions.is_empty()
+        && q.outer_refs.is_empty()
+        && q.filter.as_ref().is_none_or(|f| !reads_subquery(f))
+        && q
+            .projections
+            .iter()
+            .all(|p| matches!(&p.expr, TypedExpr::Column(b) if b.depth == 0));
+    let mut plain = s.joins.is_empty() && s.outer_refs.is_empty();
+    for_each_expr_mut(s, &mut |e| plain &= !reads_subquery(e));
+    if !renames || !plain {
+        return;
+    }
+    let Some(BoundFrom::Subquery { query, .. }) = s.from.take() else {
+        unreachable!("matched above");
+    };
+    let q = *query;
+    let outputs: Vec<TypedExpr> = q.projections.into_iter().map(|p| p.expr).collect();
+    for_each_expr_mut(s, &mut |e| renamed(e, &outputs));
+    s.from = q.from;
+    s.input_scope = q.input_scope;
+    s.filter = match (s.filter.take(), q.filter) {
+        (Some(a), Some(b)) => Some(TypedExpr::And(Box::new(a), Box::new(b))),
+        (a, b) => a.or(b),
+    };
+}
+
+/// `e` with each column of the statement's input replaced by the expression `outputs` gives
+/// it.
+fn renamed(e: &mut TypedExpr, outputs: &[TypedExpr]) {
+    if let TypedExpr::Column(b) = e
+        && b.depth == 0
+    {
+        *e = outputs[b.slot.0].clone();
+        return;
+    }
+    e.for_each_child_mut(|c| renamed(c, outputs));
+}
+
+/// Whether `e` holds a subquery.
+fn reads_subquery(e: &TypedExpr) -> bool {
+    let mut found = false;
+    crate::select::walk(e, |n| found |= subquery_of(n).is_some());
+    found
+}
+
 /// A `WITH` item in scope: its name, statement and the nesting level of the statement that
 /// defines it.
 type CteScope = Vec<(String, BoundSelect, u16)>;
