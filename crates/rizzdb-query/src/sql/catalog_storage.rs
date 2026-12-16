@@ -123,6 +123,37 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         self.txn.index_range_count(i, range)
     }
 
+    fn ordered_filter_limit(
+        &self,
+        t: TableId,
+        index: Option<IndexId>,
+        range: &KeyRange,
+        cut: &rizzdb_exec::storage::Cut<'_>,
+        predicate_columns: &[ColumnId],
+        columns: &[ColumnId],
+        predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
+    ) -> Result<Batch> {
+        self.txn
+            .ordered_filter_limit(t, index, range, cut, predicate_columns, columns, predicate)
+    }
+
+    fn reads_extremes(&self, t: TableId) -> bool {
+        !CatalogView::is_view(t) && self.txn.reads_extremes(t)
+    }
+
+    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
+        self.txn.pk_extreme(t, range, max)
+    }
+
+    fn index_extreme(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        reverse: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.txn.index_extreme(i, range, reverse)
+    }
+
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
         self.txn.json_bitmap(i, preds)
     }

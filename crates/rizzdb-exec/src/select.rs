@@ -902,6 +902,7 @@ impl SelectPlan {
                     slots: &t.slots,
                     read_cols: t.columns.len(),
                     pk: t.pk.as_ref(),
+                    filters: t.fts.is_none() && self.filter.is_some(),
                 };
                 choose(&t.facts, &target, keep, env, storage)?
             }
@@ -957,6 +958,46 @@ impl SelectPlan {
         }
     }
 
+    /// The ends that answer `MIN` or `MAX` (`true`) of each output of `wanted` (an output
+    /// position each, which must be a column of the plan's one table), when the plan keeps every
+    /// row its filter keeps and the ends answer that filter (ADR-0086: `IndexExtremes`).
+    pub(crate) fn extremes(
+        &self,
+        wanted: &[(usize, bool)],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<(TableId, Vec<crate::access::Extreme>)>> {
+        let Source::Table(t) = &self.source else {
+            return Ok(None);
+        };
+        if t.fts.is_some()
+            || self.distinct
+            || !self.sort.is_empty()
+            || self.limit.is_some()
+            || !matches!(self.offset, Count::Const(0))
+        {
+            return Ok(None);
+        }
+        let mut cols = Vec::with_capacity(wanted.len());
+        for &(pos, max) in wanted {
+            let Some(TypedExpr::Column(b)) = self.outputs.get(pos) else {
+                return Ok(None);
+            };
+            let Some(&c) = t.columns.get(b.slot.0).filter(|_| b.depth == 0) else {
+                return Ok(None);
+            };
+            cols.push((c, max));
+        }
+        let target = Target {
+            def: &t.def,
+            slots: &t.slots,
+            read_cols: t.columns.len(),
+            pk: t.pk.as_ref(),
+            filters: false,
+        };
+        Ok(crate::access::extremes(&t.facts, &target, &cols, env, storage)?.map(|e| (t.table, e)))
+    }
+
     /// How many rows a table plan without outputs reads, when its read answers the whole
     /// filter without reading rows (an ordered index's ranges, counted in the index, or the
     /// rows a JSON-path bitmap gives); else `None`.
@@ -976,6 +1017,7 @@ impl SelectPlan {
             slots: &t.slots,
             read_cols: 0,
             pk: t.pk.as_ref(),
+            filters: false,
         };
         let (read, exact) = choose(&t.facts, &target, None, env, storage)?;
         if !exact {
@@ -1041,19 +1083,21 @@ impl SelectPlan {
             }
         };
         let columns: &'a [ColumnId] = &t.columns;
-        let target = Target {
+        let mut target = Target {
             def: &t.def,
             slots: &t.slots,
             read_cols: columns.len(),
             pk: t.pk.as_ref(),
+            filters: false,
         };
         if let Some(f) = &t.fts {
             let batches = fts::open(f, t.table, &t.def, columns, env, storage, || {
                 let (read, _) = choose(&t.facts, &target, keep, env, storage)?;
-                Self::read(t, read, columns, env, storage)
+                Self::read(t, read, columns, None, env, storage)
             })?;
             return Ok((Input::Table(batches), false));
         }
+        target.filters = self.filter.is_some();
         let keyed = keys.map(|(slot, values)| t.facts.with_in(slot, values));
         let facts = keyed.as_ref().unwrap_or(&t.facts);
         let (read, exact) = choose(facts, &target, keep, env, storage)?;
@@ -1064,20 +1108,37 @@ impl SelectPlan {
             columns
         };
         Ok((
-            Input::Table(Self::read(t, read, columns, env, storage)?),
+            Input::Table(Self::read(
+                t,
+                read,
+                columns,
+                self.filter.as_ref(),
+                env,
+                storage,
+            )?),
             exact,
         ))
     }
 
-    /// The batches of `read`.
+    /// The batches of `read`; `filter`, over `t`'s columns, is what a [`Read::Stop`] keeps
+    /// rows by.
     fn read<'a>(
         t: &'a TableSource,
         read: Read,
         columns: &'a [ColumnId],
+        filter: Option<&TypedExpr>,
         env: &Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Batches<'a>> {
         Ok(match read {
+            Read::Stop(index, ranges, stop) => {
+                // Without the filter, the scan's rows (the filter runs after either read).
+                let Some(filter) = filter else {
+                    return storage.scan(t.table, columns, &t.ranges);
+                };
+                let batches = stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?;
+                Box::new(batches.into_iter().map(Ok))
+            }
             Read::Full => storage.scan(t.table, columns, &t.ranges)?,
             Read::Nothing => Box::new(std::iter::empty()),
             Read::Points(keys) => {
@@ -1635,6 +1696,88 @@ fn declared(c: Column, t: DataType) -> Result<Column> {
     for i in 0..c.len() {
         out.try_push(&c.get(i))
             .map_err(|message| Error::InvalidQuery { message })?;
+    }
+    Ok(out)
+}
+
+/// The batches of an ordered read of `t` that keeps the rows `filter` holds for, one per
+/// range of `ranges` (of the primary key, or of ordered index `index`).
+#[allow(clippy::too_many_arguments)]
+fn stop_read(
+    t: &TableSource,
+    index: Option<rizzdb_core::IndexId>,
+    ranges: &[rizzdb_core::KeyRange],
+    stop: &crate::access::Stop,
+    columns: &[ColumnId],
+    filter: &TypedExpr,
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Vec<Batch>> {
+    // The columns the filter reads, at their positions among `t.columns`.
+    let mut used = vec![false; t.columns.len()];
+    walk(filter, |n| {
+        if let TypedExpr::Column(b) = n
+            && b.depth == 0
+            && let Some(u) = used.get_mut(b.slot.0)
+        {
+            *u = true;
+        }
+    });
+    let predicate_columns: Vec<ColumnId> = t
+        .columns
+        .iter()
+        .zip(&used)
+        .filter(|(_, u)| **u)
+        .map(|(c, _)| *c)
+        .collect();
+    let cut = crate::storage::Cut {
+        reverse: stop.reverse,
+        n: stop.n,
+        tie: stop.tie.clone(),
+        prefilter: stop.prefilter.as_ref().map(|(s, _)| s),
+        exact: stop.prefilter.as_ref().is_some_and(|(_, e)| *e),
+    };
+    let failed = std::cell::Cell::new(None);
+    let mut values = vec![Value::Null; t.columns.len()];
+    let mut predicate = |row: &rizzdb_core::Row| {
+        // After an error (a cancel among them), every row passes: the read reaches its count
+        // and ends, and the error is returned in place of its rows.
+        if let Some(e) = failed.take() {
+            failed.set(Some(e));
+            return true;
+        }
+        for (i, c) in t.columns.iter().enumerate() {
+            if used[i] {
+                values[i] = row.slot(&t.def, *c).clone();
+            }
+        }
+        match crate::expr::eval_row(filter, &values, &[], env) {
+            Ok(v) => matches!(v, Value::Bool(true)),
+            Err(e) => {
+                failed.set(Some(e));
+                true
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        env.rc.check_cancel()?;
+        if range.is_empty() {
+            continue;
+        }
+        let batch = storage.ordered_filter_limit(
+            t.table,
+            index,
+            range,
+            &cut,
+            &predicate_columns,
+            columns,
+            &mut predicate,
+        )?;
+        if let Some(e) = failed.take() {
+            return Err(e);
+        }
+        out.push(batch);
     }
     Ok(out)
 }

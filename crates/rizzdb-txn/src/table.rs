@@ -213,6 +213,12 @@ pub trait TableReader: Send + Sync {
         None
     }
 
+    /// The row versions the table's memtables hold, which [`TableReader::rows_estimate`] does
+    /// not count. Default: 0.
+    fn memtable_entries(&self) -> u64 {
+        0
+    }
+
     /// One chunk of ordered index `index`'s entries in `range` visible at `ts`, in entry order,
     /// after `after` (exclusive; `None`: from the range's start; ADR-0029). At most `max ≥ 1`
     /// entries are walked (the work bound; invisible ones count), so a chunk may hold none

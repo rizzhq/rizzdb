@@ -223,6 +223,28 @@ impl Aggregate {
                 }
             })
             .collect();
+        if let Some((t, ends)) = self.extremes(env, storage)? {
+            let indexes = storage.indexes_of(t);
+            let items: Vec<String> = ends
+                .iter()
+                .zip(&self.aggs)
+                .zip(&self.args)
+                .map(|((e, a), (arg, _))| {
+                    let f = match a {
+                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Max, _) => "max",
+                        _ => "min",
+                    };
+                    let col = arg.map_or_else(String::new, |i| input[i].clone());
+                    format!("{f}({col}) <- {}", e.source(&indexes))
+                })
+                .collect();
+            out.push(format!(
+                "IndexExtremes {} [{}]",
+                storage.table_def(t)?.name,
+                items.join(", ")
+            ));
+            return Ok(());
+        }
         out.push(format!(
             "HashAggregate group=[{}] aggs=[{}]",
             groups.join(", "),
@@ -247,6 +269,10 @@ impl Aggregate {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<(Vec<ResultBatch>, Reservation<'a>)> {
+        if let Some((t, ends)) = self.extremes(&env, storage)? {
+            let row = self.read_extremes(t, &ends, env, storage)?;
+            return Ok((vec![row], Reservation::new(env.rc)));
+        }
         if let Some(n) = self.count_only(env, storage)? {
             let mut cols: Vec<Column> = self
                 .types
@@ -267,6 +293,52 @@ impl Aggregate {
             }
         }
         self.fold_rows(env, storage)
+    }
+
+    /// The ends that answer an ungrouped aggregation of `MIN` and `MAX` of columns alone.
+    fn extremes(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Option<(rizzdb_core::TableId, Vec<crate::access::Extreme>)>> {
+        use rizzdb_core::ast::AggFunc;
+        if self.groups > 0 || self.aggs.is_empty() {
+            return Ok(None);
+        }
+        let mut wanted = Vec::with_capacity(self.aggs.len());
+        for (a, (arg, _)) in self.aggs.iter().zip(&self.args) {
+            let max = match a {
+                PlanAgg::Std(AggFunc::Min, Some(_)) => false,
+                PlanAgg::Std(AggFunc::Max, Some(_)) => true,
+                _ => return Ok(None),
+            };
+            let Some(pos) = arg else {
+                return Ok(None);
+            };
+            wanted.push((*pos, max));
+        }
+        self.input.extremes(&wanted, env, storage)
+    }
+
+    /// The one row of the aggregation the ends `ends` of table `t` answer.
+    fn read_extremes(
+        &self,
+        t: rizzdb_core::TableId,
+        ends: &[crate::access::Extreme],
+        env: Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<ResultBatch> {
+        let _t = profile::timer(Phase::Aggregate);
+        let mut cols = Vec::with_capacity(ends.len());
+        for (end, ty) in ends.iter().zip(&self.types) {
+            env.rc.check_cancel()?;
+            let v = end.read(t, storage)?;
+            let mut c = Column::with_capacity(*ty, 1);
+            c.try_push(&v)
+                .map_err(|message| Error::InvalidQuery { message })?;
+            cols.push(c);
+        }
+        Ok(ResultBatch::new(cols))
     }
 
     /// The row count of an ungrouped aggregation of `COUNT(*)` alone, when the index read

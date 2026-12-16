@@ -416,6 +416,16 @@ impl ExecCtx {
         (ctx, guard)
     }
 
+    /// A context with the thread's current cancellation and no memory pool.
+    #[must_use]
+    pub fn unmetered() -> Self {
+        Self {
+            meter: None,
+            cancel_token: CancelToken::current(),
+            rows_fetched: Rc::new(Cell::new(0)),
+        }
+    }
+
     /// Captures the active crate-boundary [`QueryMemoryPool`] meter and [`CancelToken`] into an
     /// explicit [`ExecCtx`] handle (O(1), zero allocation beyond the small `rows_fetched` cell).
     #[must_use]

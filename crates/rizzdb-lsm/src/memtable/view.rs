@@ -135,6 +135,18 @@ impl DeltaRoot {
         tail
     }
 
+    /// Entries published: row versions, so at least the rows the generation holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no entry is published.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Entries with `ts ≤ t` (binary search: the log is in ts order).
     pub fn entries_at_or_below(&self, t: Timestamp) -> usize {
         let (mut lo, mut hi) = (0, self.len);

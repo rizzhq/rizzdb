@@ -328,6 +328,7 @@ impl Facts {
 }
 
 /// The read a path resolved to.
+#[derive(Clone)]
 pub(crate) enum Read {
     Full,
     Nothing,
@@ -337,6 +338,21 @@ pub(crate) enum Read {
     Bitmap(BitmapScan),
     /// Rows by id, ascending, the candidates of the JSON-path indexes named.
     Rows(Vec<RowId>, Vec<IndexId>),
+    /// The rows of each range of the primary key (`None`) or of an ordered index, read in
+    /// its order and kept by the filter until the stop's count of them is reached.
+    Stop(Option<IndexId>, Vec<KeyRange>, Stop),
+}
+
+/// Where an ordered read that runs the filter stops: after `n` kept rows of a range and the
+/// entries tied with the last on the key positions `tie`, the order walked backwards when
+/// `reverse`. Only the rows of `prefilter`'s bitmap scan are read; with its `bool`, they
+/// satisfy the whole filter.
+#[derive(Clone, Debug)]
+pub(crate) struct Stop {
+    pub reverse: bool,
+    pub n: usize,
+    pub tie: Range<usize>,
+    pub prefilter: Option<(BitmapScan, bool)>,
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -345,6 +361,8 @@ pub(crate) enum Read {
 struct KeyUse<'f> {
     eq: Vec<&'f TypedExpr>,
     lead_in: Option<&'f [Member]>,
+    /// Equalities on the columns after an `IN` set's.
+    tail: Vec<&'f TypedExpr>,
     lower: Option<(&'f TypedExpr, bool)>,
     upper: Option<(&'f TypedExpr, bool)>,
     /// How many conjuncts the key answers.
@@ -373,6 +391,7 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
     let mut u = KeyUse {
         eq: Vec::new(),
         lead_in: None,
+        tail: Vec::new(),
         lower: None,
         upper: None,
         answered: 0,
@@ -397,6 +416,18 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
             u.lead_in = Some(values);
             u.answered += 1;
             pos += 1;
+            while let Some(&slot) = key.get(pos) {
+                let Some((_, _, v)) = facts
+                    .cmps
+                    .iter()
+                    .find(|(s, op, _)| *s == slot && *op == CmpOp::Eq)
+                else {
+                    break;
+                };
+                u.tail.push(v);
+                u.answered += 1;
+                pos += 1;
+            }
         }
         if let Some(&slot) = key.get(pos) {
             for (s, op, v) in &facts.cmps {
@@ -425,7 +456,7 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
 impl KeyUse<'_> {
     /// The key columns each range of the read pins: the equalities, and an `IN` set's.
     fn fixed(&self) -> usize {
-        self.eq.len() + usize::from(self.lead_in.is_some())
+        self.eq.len() + usize::from(self.lead_in.is_some()) + self.tail.len()
     }
 }
 
@@ -573,6 +604,8 @@ pub(crate) struct Target<'a> {
     pub read_cols: usize,
     /// Its primary key, as [`PkKey::of`] gives it.
     pub pk: Option<&'a PkKey>,
+    /// Whether the read may run the filter on the rows it reads ([`Read::Stop`]).
+    pub filters: bool,
 }
 
 /// A table's primary key as the key read uses it: the key columns' slots, index columns and
@@ -619,6 +652,7 @@ pub(crate) fn choose(
     let def = t.def;
     // Primary key: points of the whole key, or nothing, need no price.
     let mut pk = None;
+    let mut pk_stop = None;
     if let Some(key) = t.pk {
         let u = key_use(facts, &key.slots, &key.icols);
         // The conjuncts the key read answers: rows in a range of key-encoded values satisfy
@@ -629,10 +663,30 @@ pub(crate) fn choose(
             None => u.eq.len() + usize::from(u.lower.is_some()) + usize::from(u.upper.is_some()),
         };
         let exact = answered == facts.conjuncts;
-        if let Some(read) = pk_read(def, &u, &key.dts, facts, keep, env)? {
-            if matches!(read, Read::Points(_) | Read::Nothing) || u.eq.len() == key.dts.len() {
-                return Ok((read, exact));
+        let read = pk_read(def, &u, &key.dts, facts, keep, env)?;
+        if let Some(read) = &read
+            && (matches!(read, Read::Points(_) | Read::Nothing) || u.eq.len() == key.dts.len())
+        {
+            return Ok((read.clone(), exact));
+        }
+        // A read in key order that runs the filter: the range the key's conjuncts give.
+        if let Some((n, reverse, tie)) = stop_of(&u, facts, keep).filter(|_| t.filters) {
+            let range = match &read {
+                Some(Read::Pk(r, IndexKeep::All)) => Some(r.clone()),
+                None if u.eq.is_empty()
+                    && u.lead_in.is_none()
+                    && u.lower.is_none()
+                    && u.upper.is_none() =>
+                {
+                    Some(KeyRange::all())
+                }
+                _ => None,
+            };
+            if let Some(range) = range.filter(|_| u.lead_in.is_none()) {
+                pk_stop = Some((range, n, reverse, tie, u.answered));
             }
+        }
+        if let Some(read) = read {
             pk = Some((read, exact, u));
         }
     }
@@ -650,6 +704,20 @@ pub(crate) fn choose(
             count_only: false,
         });
         (c.bitmap, c.scan)
+    };
+    // Walking `entries` of an ordered index without fetching their rows.
+    let walk = |entries: u64| {
+        estimate_ordered_vs_scan(OrderedCostInput {
+            storage: def.storage,
+            rows,
+            candidates: entries.min(rows),
+            scan_cols: t.read_cols,
+            fetch_cols: 0,
+            filter_conjuncts: 0,
+            residual_conjuncts: 0,
+            count_only: true,
+        })
+        .bitmap
     };
     let (_, full) = price(0, 0);
     let mut best = (full, Read::Full, false);
@@ -677,12 +745,88 @@ pub(crate) fn choose(
     }
 
     let indexes = storage.indexes_of(def.id);
-    match bitmap_read(facts, t, &indexes, env, storage)? {
+    let bitmap = match bitmap_conds(facts, t, &indexes, env, storage)? {
         Some(Err(read)) => return Ok((read, false)),
-        Some(Ok((scan, cost))) if cost < best.0 => {
-            best = (cost, Read::Bitmap(scan), false);
+        Some(Ok(b)) => Some(b),
+        None => None,
+    };
+    if let Some((scan, cost)) = bitmap.as_ref().and_then(|b| bitmap_price(facts, t, b))
+        && cost < best.0
+    {
+        best = (cost, Read::Bitmap(scan), false);
+    }
+    // The bitmap scan of the conditions on columns the key's ranges do not pin, that a read
+    // which runs the filter reads only the rows of; whether its rows then satisfy the filter
+    // (its conjuncts and the key's are all of them); how many conjuncts it answers; and the
+    // share of the table's rows it keeps.
+    let prefilter = |key: &[usize], fixed: usize, answered: usize| {
+        let b = bitmap.as_ref()?;
+        let (conds, slots): (Vec<_>, Vec<_>) = b
+            .scan
+            .conds
+            .iter()
+            .zip(&b.slots)
+            .filter(|(_, s)| !key[..fixed].contains(s))
+            .map(|(c, s)| (c.clone(), *s))
+            .unzip();
+        if conds.is_empty() {
+            return None;
         }
-        _ => {}
+        let exact = slots.len() + answered == facts.conjuncts;
+        #[allow(clippy::cast_precision_loss)]
+        let kept = b.candidates as f64 / b.rows.max(1) as f64;
+        let scan = BitmapScan {
+            table: def.id,
+            conds,
+        };
+        Some((scan, exact, slots.len(), kept))
+    };
+    // The cost of a read in order that runs the filter until `n` rows of each of `ranges`
+    // ranges pass it, `entries` in them: walking the entries, and fetching the rows the
+    // prefilter keeps of them.
+    let stop_cost = |n: usize, ranges: usize, entries: u64, answered: usize, pre: Option<f64>| {
+        let residual = facts.conjuncts.saturating_sub(answered);
+        let fetched = stop_entries(n, residual, entries)
+            .saturating_mul(ranges as u64)
+            .min(entries);
+        match pre {
+            None => price(fetched, answered).0,
+            Some(kept) => {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let walked = ((fetched as f64 / kept.max(1e-6)) as u64).min(entries);
+                walk(walked) + price(fetched, answered).0
+            }
+        }
+    };
+    if let (Some((range, n, reverse, tie, answered)), Some(key)) = (pk_stop, t.pk) {
+        let fixed = tie.start;
+        let pre = prefilter(&key.slots, fixed, answered);
+        let residual = facts
+            .conjuncts
+            .saturating_sub(answered + pre.as_ref().map_or(0, |p| p.2));
+        let kept = pre.as_ref().map_or(1.0, |p| p.3);
+        // A key read walks the table in key order: a share of the scan's cost.
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let entries = ((stop_entries(n, residual, rows) as f64 / kept.max(1e-6)) as u64).min(rows);
+        #[allow(clippy::cast_precision_loss)]
+        let cost = full * (entries as f64 / rows.max(1) as f64);
+        if cost < best.0 {
+            let stop = Stop {
+                reverse,
+                n,
+                tie,
+                prefilter: pre.map(|(s, e, _, _)| (s, e)),
+            };
+            best = (cost, Read::Stop(None, vec![range], stop), false);
+        }
     }
     match json_read(facts, t, &indexes, rows, env, storage)? {
         Some(Err(read)) => return Ok((read, false)),
@@ -692,7 +836,9 @@ pub(crate) fn choose(
         _ => {}
     }
 
-    // Ordered indexes.
+    // Ordered indexes. Whether the best read is one of ranges without an estimate, or one in
+    // order that stops before `RANGE_ESTIMATE_MIN_ENTRIES` entries.
+    let (mut unestimated_best, mut bounded_stop_best) = (false, false);
     for idx in indexes {
         let IndexKind::Ordered { columns, .. } = &idx.kind else {
             continue;
@@ -711,18 +857,58 @@ pub(crate) fn choose(
         let Some(ranges) = ranges else {
             return Ok((Read::Nothing, false));
         };
-        let mut entries = 0u64;
+        // The estimate counts whole blocks of entries: below `RANGE_ESTIMATE_MIN_ENTRIES` over
+        // all the ranges it says nothing, and each range is taken as one entry.
+        let mut estimated = 0u64;
         for r in &ranges {
-            // The estimate counts whole blocks of entries: below `RANGE_ESTIMATE_MIN_ENTRIES`
-            // it says nothing, and a range without one is taken as one entry.
-            let e = storage
-                .index_range_estimate(idx.id, r)
-                .filter(|e| *e >= RANGE_ESTIMATE_MIN_ENTRIES)
-                .unwrap_or(1);
-            entries = entries.saturating_add(e);
+            let e = storage.index_range_estimate(idx.id, r).unwrap_or(0);
+            estimated = estimated.saturating_add(e);
+        }
+        let unknown = estimated < RANGE_ESTIMATE_MIN_ENTRIES;
+        let mut entries = if unknown {
+            ranges.len() as u64
+        } else {
+            estimated
+        };
+        if let Some((n, reverse, tie, true)) = keep_rows.clone() {
+            if !t.filters {
+                // Without the filter the read keeps every row of its ranges: none when they
+                // are the whole index.
+                if u.answered == 0 {
+                    continue;
+                }
+            } else {
+                let pre = prefilter(&key, tie.start, u.answered);
+                let answered = u.answered + pre.as_ref().map_or(0, |p| p.2);
+                let cost = stop_cost(
+                    n,
+                    ranges.len(),
+                    entries,
+                    answered,
+                    pre.as_ref().map(|p| p.3),
+                );
+                // At an equal cost, the read in the sort's order that stops wins; and over a
+                // read of ranges without an estimate (up to `RANGE_ESTIMATE_MIN_ENTRIES`
+                // entries), one that stops before as many.
+                let bound = stop_entries(n, facts.conjuncts - u.answered, u64::MAX)
+                    .saturating_mul(ranges.len() as u64);
+                let bounded = bound < RANGE_ESTIMATE_MIN_ENTRIES;
+                if cost <= best.0 || (bounded && unestimated_best) {
+                    bounded_stop_best = bounded;
+                    unestimated_best = false;
+                    let stop = Stop {
+                        reverse,
+                        n,
+                        tie,
+                        prefilter: pre.map(|(s, e, _, _)| (s, e)),
+                    };
+                    best = (cost, Read::Stop(Some(idx.id), ranges, stop), false);
+                }
+                continue;
+            }
         }
         let keep_rule = match keep_rows {
-            Some((n, reverse, tie)) => {
+            Some((n, reverse, tie, false)) => {
                 // Each range keeps `n`.
                 entries = entries.min((n as u64).saturating_mul(ranges.len() as u64));
                 if reverse {
@@ -731,10 +917,13 @@ pub(crate) fn choose(
                     IndexKeep::First { n, tie }
                 }
             }
-            None => IndexKeep::All,
+            _ => IndexKeep::All,
         };
         let (cost, _) = price(entries, u.answered);
-        if cost < best.0 {
+        let unestimated = unknown && matches!(keep_rule, IndexKeep::All);
+        if cost < best.0 && !(unestimated && bounded_stop_best) {
+            unestimated_best = unestimated;
+            bounded_stop_best = false;
             // The ranges hold keys of values the columns' types admit, so the entries in them
             // satisfy every comparison that bounds them (no `Float64` key: its equality is
             // not the encoding's); an index entry is never `NULL` where a comparison bound it.
@@ -753,13 +942,13 @@ pub(crate) fn choose(
 /// The bitmap scan of every equality and `IN` set on a column a bitmap index holds unbanded
 /// (their intersection) and its cost on the full scan's scale; `Err(Nothing)` when one of
 /// them matches nothing, `None` when there is none or no index of them covers the snapshot.
-fn bitmap_read(
+fn bitmap_conds(
     facts: &Facts,
     t: &Target<'_>,
     indexes: &[rizzdb_core::IndexDef],
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Option<std::result::Result<(BitmapScan, f64), Read>>> {
+) -> Result<Option<std::result::Result<BitmapConds, Read>>> {
     let def = t.def;
     let position = |slot: usize| {
         let col = *t.slots.get(slot)?;
@@ -778,6 +967,7 @@ fn bitmap_read(
             .min()
     };
     let mut conds = Vec::new();
+    let mut slots = Vec::new();
     let mut estimate: Option<(u64, u64)> = None;
     let eqs = facts
         .cmps
@@ -813,31 +1003,54 @@ fn bitmap_read(
                 Some((c, r)) => (c.min(e.candidates), r.min(e.rows)),
             });
             conds.push(cond);
+            slots.push(slot);
         }
     }
     let Some((candidates, rows)) = estimate else {
         return Ok(None);
     };
-    let c = estimate_bitmap_vs_scan(BitmapCostInput {
-        storage: def.storage,
-        rows,
-        candidates,
-        scan_cols: t.read_cols,
-        fetch_cols: t.read_cols,
-        filter_conjuncts: facts.conjuncts,
-        residual_conjuncts: facts.conjuncts.saturating_sub(conds.len()),
-        is_facet_fetch: false,
-    });
-    if c.bitmap > c.scan {
-        return Ok(None);
-    }
-    Ok(Some(Ok((
-        BitmapScan {
+    Ok(Some(Ok(BitmapConds {
+        scan: BitmapScan {
             table: def.id,
             conds,
         },
-        c.bitmap,
-    ))))
+        slots,
+        candidates,
+        rows,
+    })))
+}
+
+/// The bitmap conditions of a table's filter: their scan, the slot of each, and the
+/// estimated candidates and table rows.
+struct BitmapConds {
+    scan: BitmapScan,
+    slots: Vec<usize>,
+    candidates: u64,
+    rows: u64,
+}
+
+/// The bitmap scan of `b` and its cost on the full scan's scale, `None` when the scan is
+/// cheaper.
+fn bitmap_price(facts: &Facts, t: &Target<'_>, b: &BitmapConds) -> Option<(BitmapScan, f64)> {
+    let c = estimate_bitmap_vs_scan(BitmapCostInput {
+        storage: t.def.storage,
+        rows: b.rows,
+        candidates: b.candidates,
+        scan_cols: t.read_cols,
+        fetch_cols: t.read_cols,
+        filter_conjuncts: facts.conjuncts,
+        residual_conjuncts: facts.conjuncts.saturating_sub(b.scan.conds.len()),
+        is_facet_fetch: false,
+    });
+    (c.bitmap <= c.scan).then(|| (b.scan.clone(), c.bitmap))
+}
+
+/// The entries a read that runs the filter is taken to walk before `n` rows pass it, with
+/// `residual` conjuncts left to the filter and `entries` in its range: each is taken to keep
+/// half the rows.
+fn stop_entries(n: usize, residual: usize, entries: u64) -> u64 {
+    let pass = 1u64 << residual.min(4);
+    (n as u64).saturating_mul(pass).min(entries)
 }
 
 /// A read with its cost on the full scan's scale.
@@ -972,10 +1185,28 @@ fn keep_of(
     facts: &Facts,
     keep: Option<usize>,
 ) -> Option<(usize, bool, Range<usize>)> {
+    stop_of(u, facts, keep).filter(|_| u.answered == facts.conjuncts)
+}
+
+/// The `(n, reverse, tie columns)` of an ordered read that keeps `n` rows: its order is the
+/// sort's and a limit is known (conjuncts it does not answer are left to the filter).
+fn stop_of(
+    u: &KeyUse<'_>,
+    facts: &Facts,
+    keep: Option<usize>,
+) -> Option<(usize, bool, Range<usize>)> {
     let (reverse, k) = u.order?;
     let n = keep?;
-    (facts.limited && u.answered == facts.conjuncts && k > 0)
-        .then(|| (n, reverse, u.fixed()..u.fixed() + k))
+    (facts.limited && k > 0).then(|| (n, reverse, u.fixed()..u.fixed() + k))
+}
+
+/// [`stop_of`] of an index read, with whether conjuncts are left to the filter.
+fn index_stop(
+    u: &KeyUse<'_>,
+    facts: &Facts,
+    keep: Option<usize>,
+) -> Option<(usize, bool, Range<usize>, bool)> {
+    stop_of(u, facts, keep).map(|(n, r, tie)| (n, r, tie, u.answered < facts.conjuncts))
 }
 
 /// The primary-key read of `u`, `None` when the key is not usable.
@@ -1080,7 +1311,10 @@ fn as_slices(b: &Bound<Vec<Value>>) -> Bound<&[Value]> {
     }
 }
 
-type IndexRead = (Option<Vec<KeyRange>>, Option<(usize, bool, Range<usize>)>);
+type IndexRead = (
+    Option<Vec<KeyRange>>,
+    Option<(usize, bool, Range<usize>, bool)>,
+);
 
 /// The ranges of ordered index `idx` for `u` (`Some(None)`: nothing matches) and its keep
 /// rule; `None` when the index is not usable.
@@ -1105,8 +1339,13 @@ fn index_ranges(
         if values.is_empty() {
             return Ok(Some((None, None)));
         }
-        // Bounds on the column after the set's, and a cut of each range.
-        let (lower, upper) = match dts.get(m + 1) {
+        let tail = match key_values(&u.tail, dts[m + 1..].iter().copied(), env)? {
+            Ok(v) => v,
+            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(None) => return Ok(None),
+        };
+        // Bounds on the column after the set's and its equalities', and a cut of each range.
+        let (lower, upper) = match dts.get(m + 1 + tail.len()) {
             Some(dt) => {
                 let lower = match bound_value(u.lower, *dt, env)? {
                     Ok(b) => b,
@@ -1126,6 +1365,7 @@ fn index_ranges(
         for v in values {
             let mut p = eq.clone();
             p.push(v);
+            p.extend(tail.iter().cloned());
             let range = if lower.is_some() || upper.is_some() {
                 KeyRange::index(
                     icols,
@@ -1143,9 +1383,9 @@ fn index_ranges(
         if ranges.is_empty() {
             return Ok(Some((None, None)));
         }
-        return Ok(Some((Some(ranges), keep_of(u, facts, keep))));
+        return Ok(Some((Some(ranges), index_stop(u, facts, keep))));
     }
-    let keep_rule = keep_of(u, facts, keep);
+    let keep_rule = index_stop(u, facts, keep);
     let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());
     if m == 0 && !bounded && keep_rule.is_none() {
         return Ok(None);
@@ -1174,4 +1414,260 @@ fn index_ranges(
         return Ok(Some((None, None)));
     }
     Ok(Some((Some(vec![range]), keep_rule)))
+}
+
+/// Where `MIN` or `MAX` of a column is read: the first or last visible tuple of the primary
+/// key or of an ordered index in a range, at `slot` of the tuple.
+#[derive(Clone, Debug)]
+pub(crate) enum Extreme {
+    Pk {
+        range: KeyRange,
+        max: bool,
+        slot: usize,
+    },
+    Index {
+        id: IndexId,
+        range: KeyRange,
+        reverse: bool,
+        slot: usize,
+    },
+}
+
+impl Extreme {
+    /// What `EXPLAIN` names its source: `pk` or the index's name.
+    pub(crate) fn source(&self, indexes: &[rizzdb_core::IndexDef]) -> String {
+        match self {
+            Self::Pk { .. } => "pk".to_owned(),
+            Self::Index { id, .. } => indexes
+                .iter()
+                .find(|i| i.id == *id)
+                .map_or_else(|| format!("#{id:?}"), |i| i.name.clone()),
+        }
+    }
+
+    /// The value: the tuple's at `slot`, `NULL` when the range holds none.
+    pub(crate) fn read(&self, t: rizzdb_core::TableId, storage: &dyn Storage) -> Result<Value> {
+        let (tuple, slot) = match self {
+            Self::Pk { range, max, slot } => (storage.pk_extreme(t, range, *max)?, *slot),
+            Self::Index {
+                id,
+                range,
+                reverse,
+                slot,
+            } => (storage.index_extreme(*id, range, *reverse)?, *slot),
+        };
+        Ok(tuple.map_or(Value::Null, |mut v| v.swap_remove(slot)))
+    }
+}
+
+/// A conjunct the ends answer: a key column compared with a value.
+type KeyCmp = (ColumnId, CmpOp, Value);
+
+/// The ends that answer `MIN` (`false`) or `MAX` (`true`) of each column of `wanted`, when every
+/// conjunct of the filter compares a key column with a value and, for each column, the primary
+/// key or a readable ordered index orders it after an equality prefix that answers them all;
+/// `None` otherwise.
+pub(crate) fn extremes(
+    facts: &Facts,
+    t: &Target<'_>,
+    wanted: &[(ColumnId, bool)],
+    env: &Env<'_>,
+    storage: &dyn Storage,
+) -> Result<Option<Vec<Extreme>>> {
+    let def = t.def;
+    let key_type = |c: ColumnId| {
+        let dt = def.columns[c.index()].data_type;
+        dt.is_key_type() && dt != DataType::Float64
+    };
+    if !storage.reads_extremes(def.id)
+        || !facts.ins.is_empty()
+        || !facts.json.is_empty()
+        || facts.cmps.len() != facts.conjuncts
+        || !wanted.iter().all(|(c, _)| key_type(*c))
+    {
+        return Ok(None);
+    }
+    let mut cmps: Vec<KeyCmp> = Vec::with_capacity(facts.cmps.len());
+    for (slot, op, e) in &facts.cmps {
+        let Some(&col) = t.slots.get(*slot) else {
+            return Ok(None);
+        };
+        if *op == CmpOp::Ne || !key_type(col) {
+            return Ok(None);
+        }
+        match key_value(e, def.columns[col.index()].data_type, env)? {
+            KeyValue::Value(v) => cmps.push((col, *op, v)),
+            KeyValue::Null | KeyValue::Foreign => return Ok(None),
+        }
+    }
+    let indexes = storage.indexes_of(def.id);
+    let mut out = Vec::with_capacity(wanted.len());
+    for &(col, max) in wanted {
+        let found = match pk_extreme(def, col, max, &cmps)? {
+            Some(e) => Some(e),
+            None => index_extreme(def, &indexes, storage, col, max, &cmps)?,
+        };
+        let Some(e) = found else {
+            return Ok(None);
+        };
+        out.push(e);
+    }
+    Ok(Some(out))
+}
+
+/// The equality prefix of `cols[..slot]` and the bounds of `cols[slot]` that answer every
+/// conjunct of `cmps`; `Some(None)` when they contradict each other, `None` when a conjunct is
+/// on another column or not an equality before `slot`.
+#[allow(clippy::type_complexity)]
+fn extreme_prefix(
+    cols: &[ColumnId],
+    slot: usize,
+    cmps: &[KeyCmp],
+) -> Option<Option<(Vec<Value>, Bound<Value>, Bound<Value>)>> {
+    let target = cols[slot];
+    let mut eq: Vec<Option<Value>> = vec![None; slot];
+    let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+    for (c, op, v) in cmps {
+        if *c == target {
+            match op {
+                CmpOp::Eq => {
+                    lower = tighter(lower, Bound::Included(v.clone()), true);
+                    upper = tighter(upper, Bound::Included(v.clone()), false);
+                }
+                CmpOp::Gt => lower = tighter(lower, Bound::Excluded(v.clone()), true),
+                CmpOp::Ge => lower = tighter(lower, Bound::Included(v.clone()), true),
+                CmpOp::Lt => upper = tighter(upper, Bound::Excluded(v.clone()), false),
+                CmpOp::Le => upper = tighter(upper, Bound::Included(v.clone()), false),
+                CmpOp::Ne => return None,
+            }
+            continue;
+        }
+        let pos = cols[..slot].iter().position(|x| x == c)?;
+        if *op != CmpOp::Eq {
+            return None;
+        }
+        match &eq[pos] {
+            None => eq[pos] = Some(v.clone()),
+            Some(prev) if prev == v => {}
+            Some(_) => return Some(None),
+        }
+    }
+    let eq: Vec<Value> = eq.into_iter().collect::<Option<_>>()?;
+    Some(Some((eq, lower, upper)))
+}
+
+/// The tighter of two lower (`lower`) or upper bounds.
+fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
+    match (a, b) {
+        (Bound::Unbounded, x) | (x, Bound::Unbounded) => x,
+        (a, b) => {
+            let (Bound::Included(av) | Bound::Excluded(av)) = &a else {
+                unreachable!("bounded")
+            };
+            let (Bound::Included(bv) | Bound::Excluded(bv)) = &b else {
+                unreachable!("bounded")
+            };
+            match av.cmp(bv) {
+                std::cmp::Ordering::Equal if matches!(a, Bound::Excluded(_)) => a,
+                std::cmp::Ordering::Equal => b,
+                std::cmp::Ordering::Greater if lower => a,
+                std::cmp::Ordering::Greater => b,
+                std::cmp::Ordering::Less if lower => b,
+                std::cmp::Ordering::Less => a,
+            }
+        }
+    }
+}
+
+/// The empty key range.
+fn no_keys() -> KeyRange {
+    let k = rizzdb_core::Key::from_bytes(&[]);
+    KeyRange {
+        lower: Bound::Excluded(k.clone()),
+        upper: Bound::Excluded(k),
+    }
+}
+
+/// The primary key's end that answers `MIN`/`MAX` (`max`) of `col`.
+fn pk_extreme(
+    def: &TableDef,
+    col: ColumnId,
+    max: bool,
+    cmps: &[KeyCmp],
+) -> Result<Option<Extreme>> {
+    let Some(slot) = def.primary_key.iter().position(|&c| c == col) else {
+        return Ok(None);
+    };
+    let Some(matched) = extreme_prefix(&def.primary_key, slot, cmps) else {
+        return Ok(None);
+    };
+    let range = match matched {
+        None => no_keys(),
+        Some((eq, Bound::Unbounded, Bound::Unbounded)) if slot == 0 && eq.is_empty() => {
+            KeyRange::all()
+        }
+        Some((eq, lower, upper)) => {
+            let with = |b: &Value| {
+                let mut v = eq.clone();
+                v.push(b.clone());
+                v
+            };
+            let (lo, hi) = (lower.as_ref().map(with), upper.as_ref().map(with));
+            let lo = match &lo {
+                Bound::Unbounded if slot == 0 => Bound::Unbounded,
+                Bound::Unbounded => Bound::Included(eq.as_slice()),
+                Bound::Included(v) => Bound::Included(v.as_slice()),
+                Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            };
+            let hi = match &hi {
+                Bound::Unbounded if slot == 0 => Bound::Unbounded,
+                Bound::Unbounded => Bound::Included(eq.as_slice()),
+                Bound::Included(v) => Bound::Included(v.as_slice()),
+                Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            };
+            KeyRange::from_values(def, lo, hi)?
+        }
+    };
+    Ok(Some(Extreme::Pk { range, max, slot }))
+}
+
+/// The end of the lowest-id readable ordered index that answers `MIN`/`MAX` (`max`) of `col`.
+fn index_extreme(
+    def: &TableDef,
+    indexes: &[rizzdb_core::IndexDef],
+    storage: &dyn Storage,
+    col: ColumnId,
+    max: bool,
+    cmps: &[KeyCmp],
+) -> Result<Option<Extreme>> {
+    let mut best: Option<Extreme> = None;
+    let mut ordered: Vec<&rizzdb_core::IndexDef> = indexes
+        .iter()
+        .filter(|i| i.is_ordered() && storage.index_readable(i.id))
+        .collect();
+    ordered.sort_by_key(|i| i.id.get());
+    for index in ordered {
+        let cols = index.ordered_columns();
+        let Some(slot) = cols.iter().position(|&c| c == col) else {
+            continue;
+        };
+        let Some(matched) = extreme_prefix(cols, slot, cmps) else {
+            continue;
+        };
+        let icols = index.ordered_index_columns(def);
+        let range = match matched {
+            None => no_keys(),
+            Some((eq, lower, upper)) => {
+                KeyRange::index(&icols, &eq, lower.as_ref(), upper.as_ref())?
+            }
+        };
+        best = Some(Extreme::Index {
+            id: index.id,
+            range,
+            reverse: max ^ icols[slot].desc,
+            slot,
+        });
+        break;
+    }
+    Ok(best)
 }
