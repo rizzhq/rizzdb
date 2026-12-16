@@ -1,12 +1,14 @@
 ---
 id: ISS-1rk4
 title: "New engine: plan shapes the old engine has and the new one lacks"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0038
 depends: []
 split-from: ISS-zsh6
 created: 2026-12-16
+adrs: [ADR-0086]
+closed: 2026-12-16
 ---
 
 # ISS-1rk4 — New engine: plan shapes the old engine has and the new one lacks
@@ -69,3 +71,47 @@ where it changes a documented contract), and the push suite passes with `RIZZDB_
   for a decided one, and still passes on the old engine until ISS-zsh6.
 - A unit test in `rizzdb-exec` for each ported shape (the read it asks of storage).
 - The bench gate of ISS-zsh6 runs after this issue.
+
+## Outcome
+
+Every item is ported; four tests are restated where they asserted the old engine's operator
+names or a choice the cost model makes differently on a few rows. The push suite passes with
+`RIZZDB_ENGINE=new` (1,667 of 1,668; the one failure is the differential's own routing test,
+which asserts that both engines run) and in default mode with the differential on (1,668).
+
+- **0. Unflushed tables (ported).** `Storage::table_rows_estimate` counts the memtables' row
+  versions as well as the row tree's runs. The differential's shadow now runs under
+  `ExecCtx::unmetered()`, which keeps the statement's cancel token and charges no pool, and
+  inside `ordered_entries_unrecorded` and `profile::unrecorded`, so it no longer moves the
+  measured statement's counters or memory.
+- **1. MIN/MAX from key ends (ported).** `IndexExtremes`: the primary key's and an ordered
+  index's first or last entry (`Storage::pk_extreme`, `index_extreme`).
+- **2. Filters into derived tables (ported).** A derived table that only renames and filters one
+  table merges into its statement, the inner filter first, so the outer key reaches the read.
+- **3. Ordered reads that run the filter and stop (ported).** `Read::Stop` walks the primary key
+  or an ordered index in the sort's order, runs the filter per row and stops after `n` kept
+  rows and their ties (`Storage::ordered_filter_limit`), optionally only over a bitmap scan's
+  rows (`exact` when they pass the whole filter).
+- **4. Keyset `OR` bounds (ported).** `a > x OR (a = x AND b > y)` in any branch order and
+  nesting, mixed directions included, reads one side of the key's tuple.
+- **5. JSON bitmap ∩ scalar bitmap (ported).** The JSON-path bitmap's rows are intersected with
+  the rows the bitmap indexes of the equalities keep (`Storage::bitmap_rows`).
+- **6. Column-scan pushdowns (ported).** `LIKE` tests, scalar JSON-path tests (`json_filters`)
+  and JSON-path reads (`json_projs`, computed after the table's columns) go into the table
+  scan, so shredded subcolumns answer them without the documents; other reads compute the
+  paths from the JSON column.
+- **7. JSON ordered top-N (ported).** A read in order takes only the JSON bitmap's rows
+  (`txn::Prefilter::Rows`), printed `prefilter=JsonBitmap … candidates=n`.
+- **8. Cost-model differences (decided).** `order_by_nulls_first_last_and_index_pushdown`
+  inserts 2,000 more rows, so reading two index entries is cheaper than the scan;
+  `json_path_operators_…` accepts the scan with the JSON test pushed down on its five rows;
+  `fts::final_blind_audit_p0_regressions` passes unchanged once read batches charge the query
+  pool while handed out.
+- **Restated:** `json_and_scalar_bitmap_intersection_and_chunked_limit` and
+  `sql_ordered_index_plus_json_bitmap_top_n_parity` accept `Empty <table>`, `stop=first(0)` and
+  the ordered read over the JSON bitmap as well as the old names; the shredded-subcolumn test
+  accepts the filter's path among `json_projs`. ADR-0086 is amended with the new plan text.
+
+Unit tests in `rizzdb-exec` cover each ported read (the storage calls it makes). The bench
+gate runs in ISS-zsh6. The issue adds about 2,000 lines to `rizzdb-exec`, so ISS-zsh6's
+deletion must remove more to meet the milestone's line budget.

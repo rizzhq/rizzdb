@@ -3,7 +3,7 @@ id: ADR-0086
 title: "EXPLAIN text of the new engine's plans"
 status: accepted
 created: 2026-12-16
-issues: [ISS-k3cj]
+issues: [ISS-k3cj, ISS-1rk4]
 ---
 
 # ADR-0086 — EXPLAIN text of the new engine's plans
@@ -48,3 +48,26 @@ say what runs. Before the old engine goes, the new one must print its own plans.
 `EXPLAIN` of a statement with uncorrelated subqueries runs them. Plans the old engine has and
 the new one lacks no longer print (`IndexExtremes`, `JsonOrderedTopNScan`, column-scan
 `pushdown=`); ISS-1rk4 ports or decides each.
+
+## Amendments
+
+### 2026-12-16, ISS-1rk4
+
+The new engine gained the reads the old engine had and it lacked, and prints them:
+
+- `MIN`/`MAX` read from key ends print `IndexExtremes <table> [<column> min|max, ..]`.
+- A read in order that runs the filter and stops after `n` kept rows prints `stop=first(n)` or
+  `stop=last(n)` in place of `keep=`: `RowRangeScan t range=.., stop=first(n)` and
+  `OrderedIndex[In] idx range=.., stop=..`. When it reads only the rows of a bitmap scan it adds
+  `, prefilter=<bitmap scan>` (` exact` when those rows pass the whole filter); when it reads only
+  the rows the JSON-path bitmap indexes keep, `, prefilter=JsonBitmap <indexes> candidates=n`.
+  This replaces the old engine's `JsonOrderedTopNScan`.
+- A whole-table read prints what the scan answers after its columns: `pushdown=<col in
+  [lo, hi) AND col LIKE 'p' ..>` when it tests `LIKE`, `json_filters=[col.path:Type, ..]` for
+  JSON-path tests and `json_projs=[col.path:Type, ..]` for JSON-path reads it computes.
+- `JsonBitmapScan` names every index whose rows it reads, the bitmap indexes of the
+  statement's equalities included (`idx_json ∧ idx_cat`).
+- A read of rows no row can pass prints `Empty <table>`, where the old engine printed
+  `candidates=0` or `JsonOrderedTopNScan empty`.
+
+An `OR` of keyset bounds reads one side of the key, and prints as that range.
