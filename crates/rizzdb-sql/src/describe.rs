@@ -87,18 +87,6 @@ fn infer_update_expr_params(
     }
 }
 
-/// Infers the output [`DataType`] of `expr` against a column schema + qualifier list via the
-/// unified SQL binder and `TypeCoercion` pass (`ADR-0062`).
-pub fn infer_expr_type_in_meta(
-    expr: &SqlExpr,
-    base_cols: &[(String, DataType)],
-    quals: &[String],
-) -> Option<DataType> {
-    let bound = crate::ir::bind_expr_in_meta_permissive(expr, base_cols, quals, &mut []);
-    let coerced = crate::coercion::TypeCoercer::coerce_expr(bound);
-    coerced.describe_data_type()
-}
-
 /// Output [`DataType`] of an aggregate function `func` over an optional input column type.
 pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
     crate::ir::agg_output_type(func, input)
@@ -111,7 +99,7 @@ fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::C
 
 /// Describes the output column names and types for a DML `RETURNING <items>` clause against `def`,
 /// also inferring any positional parameter types referenced in `RETURNING` expressions.
-pub fn describe_returning_items(
+pub(crate) fn describe_returning_items(
     def: &rizzdb_core::TableDef,
     items: &[SelectItem],
     params: &mut [Option<DataType>],
@@ -119,18 +107,24 @@ pub fn describe_returning_items(
     Ok(crate::row_bind::bind_returning(def, items, params)?.columns)
 }
 
-/// Describes parameter types and output column metadata for a parsed SQL [`Statement`].
-pub fn describe_stmt(
+/// Describes the parameter types and output columns of `parsed`, seeding unknown parameter
+/// slots with `param_hints` (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse`
+/// message).
+///
+/// # Errors
+///
+/// Any binding error.
+pub fn describe(
     reader: &impl CatalogLookup,
-    stmt: &Statement,
-    param_count: usize,
+    parsed: &crate::Parsed,
+    param_hints: &[Option<DataType>],
 ) -> Result<PreparedDescription> {
-    describe_stmt_with_hints(reader, stmt, param_count, &[])
+    describe_stmt_with_hints(reader, parsed.stmt(), parsed.param_count(), param_hints)
 }
 
 /// Like [`describe_stmt`], but seeds unknown parameter slots with caller-supplied type hints
 /// (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse` message).
-pub fn describe_stmt_with_hints(
+pub(crate) fn describe_stmt_with_hints(
     reader: &impl CatalogLookup,
     stmt: &Statement,
     param_count: usize,
@@ -300,14 +294,7 @@ fn describe_typed(
                 columns: out_cols,
             })
         }
-        Statement::CreateTable { .. }
-        | Statement::CreateIndex { .. }
-        | Statement::DropIndex { .. }
-        | Statement::DropTable { .. }
-        | Statement::AlterTable { .. }
-        | Statement::Truncate { .. }
-        | Statement::Checkpoint
-        | Statement::CompactTable { .. }
+        Statement::Utility(_)
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback

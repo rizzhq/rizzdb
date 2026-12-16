@@ -3,7 +3,7 @@ id: ADR-0073
 title: "Plain plans lower from the one bound statement"
 status: accepted
 created: 2026-12-14
-issues: [ISS-h7w8, ISS-kff7]
+issues: [ISS-h7w8, ISS-kff7, ISS-zsh6]
 ---
 
 # ADR-0073 — Plain plans lower from the one bound statement
@@ -83,3 +83,10 @@ AST:
   `resolve_col_in_meta`, `expand_group_by_aliases`, `collect_select_aggs`) are deleted. JSON
   pushdown takes the columns an aggregate reads from the select items, `GROUP BY` and `HAVING`
   directly.
+
+### 2026-12-16, ISS-zsh6
+
+The lowering to `LogicalPlan` and the logical planner itself (`lower`, `logical`, and the
+`key_lookup` analysis of the syntax tree) are deleted. The old engine that ran them is gone, and
+the new engine (`rizzdb-exec`) plans from the bound statement (`BoundSelect`) directly, so the IR
+this ADR introduced has no reader left. `JoinKind` moved to the binder's IR (`ir.rs`).

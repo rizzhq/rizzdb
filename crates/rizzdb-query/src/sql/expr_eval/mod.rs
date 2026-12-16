@@ -81,10 +81,7 @@ pub(super) fn eval_typed_expr(
 #[cfg(test)]
 mod typed_ir_tests {
     use super::*;
-    use rizzdb_sql::{
-        BindMode, ColumnBinding, ExprType, ScopeId, SlotId, TypedExpr, ast::Statement,
-        ast::parse_sql, bind_and_coerce_select, describe_stmt,
-    };
+    use rizzdb_sql::{BoundStatement, ColumnBinding, ExprType, ScopeId, SlotId, TypedExpr};
     use std::sync::Arc;
 
     #[test]
@@ -107,15 +104,14 @@ mod typed_ir_tests {
 
         let sql = "SELECT CASE WHEN qty > 5 THEN id ELSE weight END AS mix, \
                    qty * 2 + 1 AS score FROM items";
-        let stmt = parse_sql(sql).unwrap();
-        let Statement::Select(sel) = &stmt else {
-            panic!("expected SELECT");
-        };
+        let parsed = rizzdb_sql::parse(sql).unwrap();
         let txn = engine.begin_read_only();
         let catalog = super::super::ReaderCatalog(&txn);
-        let desc = describe_stmt(&catalog, &stmt, 0).unwrap();
-        let mut params = [];
-        let bound = bind_and_coerce_select(&catalog, sel, BindMode::Strict, &mut params).unwrap();
+        let desc = rizzdb_sql::describe::describe(&catalog, &parsed, &[]).unwrap();
+        let Ok(BoundStatement::Query(query)) = rizzdb_sql::bind(&parsed, &catalog, &[]) else {
+            panic!("expected a query");
+        };
+        let bound = query.select;
         assert_eq!(
             desc.columns.as_deref(),
             Some(bound.output_schema.as_slice())

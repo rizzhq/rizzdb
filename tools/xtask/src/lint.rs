@@ -437,86 +437,6 @@ pub(crate) fn scope_rules(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
-/// ADR-0079 (the AST stays in the frontend): a path through `rizzdb_sql::ast`, the parser's
-/// syntax tree, outside `rizzdb-sql` and the old engine `rizzdb-query`, test code included.
-pub(crate) fn ast_module_uses(src: &Source) -> BTreeSet<usize> {
-    let t = &src.toks;
-    let mut out = BTreeSet::new();
-    for i in 0..t.len() {
-        if !t[i].is_ident("rizzdb_sql") || !path_sep(t, i + 1) {
-            continue;
-        }
-        let Some(next) = t.get(i + 3) else {
-            continue;
-        };
-        if next.is_ident("ast") {
-            out.insert(t[i].line);
-        } else if let Some(close) = next.opens('{') {
-            // A group: `rizzdb_sql::{ast::X, ...}` at its top level.
-            let mut depth = 0usize;
-            for k in i + 4..close {
-                if t[k].opens('{').is_some() {
-                    depth += 1;
-                } else if t[k].is_punct('}') {
-                    depth = depth.saturating_sub(1);
-                } else if depth == 0 && t[k].is_ident("ast") && path_sep(t, k + 1) {
-                    out.insert(t[k].line);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// ADR-0076 (names are the binder's): outside `rizzdb-sql`, production code reads no column
-/// name out of the parsed AST. A pattern or construction of `SqlExpr::Column`,
-/// `SelectItem::{Column, QualifiedWildcard, Agg}` or `OrderTarget::{Col, Agg}` whose payload is
-/// more than `_` / `..`, and any `.column_aliases` read, is reported unless marked
-/// `// ast: <why>` (a statement built for the binder, a byte estimate, a substitution that
-/// copies the reference unread).
-pub(crate) fn ast_names(src: &Source) -> BTreeSet<usize> {
-    let t = &src.toks;
-    let mut uses = BTreeSet::new();
-    walk(t, src.all(), &(), &mut |item, ()| {
-        if test_only(t, item) {
-            return None;
-        }
-        for i in direct(t, item.body.clone()) {
-            if t[i].is_punct('.') && t.get(i + 1).is_some_and(|x| x.is_ident("column_aliases")) {
-                uses.insert(t[i + 1].line);
-                continue;
-            }
-            let Some(ty) = t[i].ident() else {
-                continue;
-            };
-            if !matches!(ty, "SqlExpr" | "SelectItem" | "OrderTarget") || !path_sep(t, i + 1) {
-                continue;
-            }
-            let Some(variant) = t.get(i + 3).and_then(Tok::ident) else {
-                continue;
-            };
-            let named = match ty {
-                "SqlExpr" => variant == "Column",
-                "SelectItem" => matches!(variant, "Column" | "QualifiedWildcard" | "Agg"),
-                _ => matches!(variant, "Col" | "Agg"),
-            };
-            let Some(close) = t.get(i + 4).and_then(Tok::close) else {
-                continue;
-            };
-            let unread = (i + 5..close)
-                .all(|k| t[k].is_ident("_") || t[k].is_punct('_') || t[k].is_punct('.'));
-            if named && !unread {
-                uses.insert(t[i + 3].line);
-            }
-        }
-        Some(())
-    });
-    uses.iter()
-        .copied()
-        .filter(|&l| !marked(src, l, "// ast:", &uses))
-        .collect()
-}
-
 const RETIRED_CAST_SHIMS: [&str; 3] = [
     "\"PG_CAST_ARRAY\"",
     "\"PG_CAST_ARRAY_NUMERIC\"",
@@ -1845,75 +1765,6 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0076: column names of the parsed AST are resolved only in `rizzdb-sql`.
-    /// ADR-0079: the syntax tree does not leave `rizzdb-sql`; the old engine `rizzdb-query`
-    /// reads it until the switch to `rizzdb-exec` deletes it.
-    fn ast_module(&self) -> Res<()> {
-        let fixture = self.fixture("ast-module", &["ast/module.rs"], &ast_module_uses)?;
-        let crates = self.root.join("crates");
-        let mut dirs = vec![self.root.join("fuzz"), self.root.join("tests")];
-        for entry in std::fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
-            let dir = entry.map_err(|e| e.to_string())?.path();
-            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-            if dir.is_dir() && !matches!(name.as_deref(), Some("rizzdb-sql" | "rizzdb-query")) {
-                dirs.push(dir);
-            }
-        }
-        if !crates.join("rizzdb-sql/src/bound.rs").is_file() {
-            return Err(
-                "the ast-module check's frontend entry crates/rizzdb-sql/src/bound.rs does not exist (moved? update its scope)"
-                    .to_owned(),
-            );
-        }
-        dirs.retain(|d| d.is_dir());
-        dirs.sort();
-        let fixtures = self.root.join("tests/fixtures");
-        let paths = self.non_empty(
-            "ast-module",
-            files(&dirs, &|p| is_rust(p) && !p.starts_with(&fixtures))?,
-        )?;
-        self.scan(
-            &paths,
-            "the parser's syntax tree (rizzdb_sql::ast) used outside rizzdb-sql and the old engine (parse and bind with rizzdb_sql::{parse, bind}; ADR-0079)",
-            &ast_module_uses,
-        )?;
-        println!(
-            "check-disallowed: AST module ok ({} files; fixture: {fixture} flagged)",
-            paths.len()
-        );
-        Ok(())
-    }
-
-    fn ast_names(&self) -> Res<()> {
-        let fixture = self.fixture("ast-names", &["ast/names.rs"], &ast_names)?;
-        let crates = self.root.join("crates");
-        let mut dirs = Vec::new();
-        for entry in std::fs::read_dir(&crates).map_err(|e| format!("{}: {e}", crates.display()))? {
-            let dir = entry.map_err(|e| e.to_string())?.path().join("src");
-            if dir.is_dir() && !dir.starts_with(crates.join("rizzdb-sql")) {
-                dirs.push(dir);
-            }
-        }
-        if !crates.join("rizzdb-sql/src/ir.rs").is_file() {
-            return Err(
-                "the ast-names check's binder crates/rizzdb-sql/src/ir.rs does not exist (moved? update its scope)"
-                    .to_owned(),
-            );
-        }
-        dirs.sort();
-        let paths = self.non_empty("ast-names", files(&dirs, &is_production_name)?)?;
-        self.scan(
-            &paths,
-            "a column name read out of the parsed AST outside rizzdb-sql (bind the statement and read the bound plan, or mark '// ast: <why>'; ADR-0076)",
-            &ast_names,
-        )?;
-        println!(
-            "check-disallowed: AST names ok ({} files; fixture: {fixture} flagged)",
-            paths.len()
-        );
-        Ok(())
-    }
-
     /// ADR-0068: a join's scoping rules are `BindScope`'s alone.
     fn scope_rules(&self) -> Res<()> {
         let fixture = self.fixture("scope-rules", &["scope/rules.rs"], &scope_rules)?;
@@ -2040,8 +1891,6 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.query_limits()?;
     lint.whole_range_reads()?;
     lint.scope_rules()?;
-    lint.ast_names()?;
-    lint.ast_module()?;
     lint.testing_feature()?;
     lint.index_gates()?;
     lint.model()?;
@@ -2064,7 +1913,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 18] = [
+        let cases: [(&str, &[&str], Rule<'_>); 16] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -2084,8 +1933,6 @@ mod tests {
             ("query-limits", &["limits/uses.rs"], &limit_uses),
             ("whole-reads", &["reads/whole.rs"], &whole_reads),
             ("scope-rules", &["scope/rules.rs"], &scope_rules),
-            ("ast-names", &["ast/names.rs"], &ast_names),
-            ("ast-module", &["ast/module.rs"], &ast_module_uses),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),
             ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),

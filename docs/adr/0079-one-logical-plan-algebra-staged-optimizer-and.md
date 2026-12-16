@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-91rr, ISS-dhc0]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-91rr, ISS-dhc0, ISS-zsh6]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -221,3 +221,20 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
   sort, `DISTINCT`, offset, limit or full-text calls) hands its rows' ids to the write, which
   looks rows up by primary key only for other plans.
 - `prepare_write` takes the bound statement by value, so planning a write copies no bound tree.
+
+### 2026-12-16, ISS-zsh6
+
+The syntax tree is private to `rizzdb-sql`: the hidden `rizzdb_sql::ast` module is gone, the
+parser's types are `pub(crate)`, and the `ast-module` check that stood in for this is deleted.
+What the execution layer needs comes out of `Parsed` without the tree:
+
+- `kind()`, `returns_rows()`, `param_count()` and `explained()` for dispatch;
+- `utility()`: DDL and maintenance statements as plain data (`rizzdb_sql::utility::Utility`,
+  with `CreateTable`, `CreateIndex`, `AlterTableOp` and `ParsedForeignKey`);
+- `estimated_bytes()` for memory budgets, and `literals_as_params()`, the shape that unprepared
+  `UPDATE`/`DELETE` statements share a plan by;
+- `describe::describe(catalog, &Parsed, hints)`, and `row_bind`'s `bind_sql`, which parses and
+  binds a stored `DEFAULT` or `CHECK` expression.
+
+Functions of the binder that took syntax tree nodes are `pub(crate)`; those only the old engine
+called are deleted.

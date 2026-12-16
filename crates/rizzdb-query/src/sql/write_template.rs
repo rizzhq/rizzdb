@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rizzdb_core::{CatalogVersion, DataType, Result, Value};
 use rizzdb_exec::PreparedWrite;
-use rizzdb_sql::ast::{SqlExpr, SqlUpdateExpr};
+use rizzdb_sql::Parsed;
 
-use super::{Statement, pg_catalog};
+use super::pg_catalog;
 use crate::reader::ReaderCatalog;
 
 /// Shapes kept.
@@ -19,7 +19,7 @@ const ENTRIES: usize = 256;
 
 struct Entry {
     version: CatalogVersion,
-    shape: Statement,
+    shape: Parsed,
     types: Vec<DataType>,
     /// `None`: the shape binds a parameter to another type than its literal's.
     plan: Option<Arc<PreparedWrite>>,
@@ -39,13 +39,13 @@ pub(super) type Shaped = (Arc<PreparedWrite>, Vec<Value>);
 /// as parameters. `hint` gives a parameter value's type hint, `admit` whether a plan may run.
 pub(super) fn plan(
     txn: &rizzdb_txn::Txn<'_>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
     version: CatalogVersion,
     hint: impl Fn(&Value) -> Option<DataType>,
     admit: impl Fn(&PreparedWrite) -> bool,
 ) -> Option<Shaped> {
-    let (shape, literals) = holes(stmt, params.len())?;
+    let (shape, literals) = stmt.with_param_count(params.len()).literals_as_params()?;
     let types: Vec<DataType> = params
         .iter()
         .chain(&literals)
@@ -91,13 +91,12 @@ pub(super) fn plan(
 /// `literals`.
 fn planned(
     txn: &rizzdb_txn::Txn<'_>,
-    shape: &Statement,
+    shape: &Parsed,
     hints: &[Option<DataType>],
     literals: &[DataType],
 ) -> Result<Option<PreparedWrite>> {
     let cat = pg_catalog::CatalogReader::new(txn);
-    let parsed = rizzdb_sql::Parsed::from_ast(shape.clone(), hints.len());
-    let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), hints)?;
+    let bound = rizzdb_sql::bind(shape, &ReaderCatalog(&cat), hints)?;
     let types = match &bound {
         rizzdb_sql::BoundStatement::Update(u) => &u.params,
         rizzdb_sql::BoundStatement::Delete(d) => &d.params,
@@ -107,61 +106,4 @@ fn planned(
         return Ok(None);
     }
     rizzdb_exec::prepare_write(bound, txn)
-}
-
-/// `stmt` with its column-comparison and assigned literals replaced by parameters numbered
-/// after `first`, and those literals in order; `None` when it has none.
-fn holes(stmt: &Statement, first: usize) -> Option<(Statement, Vec<Value>)> {
-    if !matches!(stmt, Statement::Update { .. } | Statement::Delete { .. }) {
-        return None;
-    }
-    let mut shape = stmt.clone();
-    let mut literals = Vec::new();
-    let mut take = |e: &mut SqlExpr| {
-        if let SqlExpr::Literal(v) = e
-            && matches!(v, Value::Int64(_) | Value::Text(_) | Value::Bool(_))
-        {
-            literals.push(std::mem::replace(v, Value::Null));
-            *e = SqlExpr::Param(first + literals.len());
-        }
-    };
-    match &mut shape {
-        Statement::Update {
-            assignments,
-            filter,
-            ..
-        } => {
-            for (_, a) in assignments.iter_mut() {
-                if let SqlUpdateExpr::Expr(e) = a {
-                    take(e);
-                }
-            }
-            if let Some(f) = filter {
-                comparisons(f, &mut take);
-            }
-        }
-        Statement::Delete {
-            filter: Some(f), ..
-        } => comparisons(f, &mut take),
-        _ => {}
-    }
-    (!literals.is_empty()).then_some((shape, literals))
-}
-
-/// Calls `take` on each literal compared with a column in the conjunctions and disjunctions of
-/// `e`.
-fn comparisons(e: &mut SqlExpr, take: &mut impl FnMut(&mut SqlExpr)) {
-    match e {
-        SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
-            comparisons(a, take);
-            comparisons(b, take);
-        }
-        SqlExpr::Not(a) => comparisons(a, take),
-        SqlExpr::Cmp(_, a, b) => match (&**a, &**b) {
-            (SqlExpr::Column(_), SqlExpr::Literal(_)) => take(b),
-            (SqlExpr::Literal(_), SqlExpr::Column(_)) => take(a),
-            _ => {}
-        },
-        _ => {}
-    }
 }

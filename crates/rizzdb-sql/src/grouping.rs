@@ -21,7 +21,7 @@ pub fn is_agg_func(name: &str) -> bool {
 
 /// Whether `e` holds an aggregate outside any subquery.
 #[must_use]
-pub fn contains_agg(e: &SqlExpr) -> bool {
+pub(crate) fn contains_agg(e: &SqlExpr) -> bool {
     match e {
         SqlExpr::Agg { .. } => true,
         SqlExpr::Func { name, .. } if is_agg_func(name) => true,
@@ -35,7 +35,7 @@ pub fn contains_agg(e: &SqlExpr) -> bool {
 
 /// Whether `select` aggregates: it groups, or an item, `HAVING` or `ORDER BY` holds an aggregate.
 #[must_use]
-pub fn select_is_aggregate(select: &SelectStmt) -> bool {
+pub(crate) fn select_is_aggregate(select: &SelectStmt) -> bool {
     !select.group_by.is_empty()
         || select.having.is_some()
         || select.items.iter().any(|it| match it {
@@ -57,7 +57,7 @@ pub fn select_is_aggregate(select: &SelectStmt) -> bool {
 ///
 /// An ordinal outside the select list, an ordinal naming an aggregate, or an ordinal reached
 /// past a `*` (a grouped statement never selects `*`).
-pub fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Option<SqlExpr>> {
+pub(crate) fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Option<SqlExpr>> {
     let SqlExpr::Literal(rizzdb_core::Value::Int64(n)) = key else {
         return Ok(None);
     };

@@ -2,7 +2,6 @@
 //! [`rizzdb_sql::row_bind`] (ADR-0062).
 
 use rizzdb_core::{Error, Result, Row, TableDef, Value};
-use rizzdb_sql::ast::SqlExpr;
 use rizzdb_sql::row_bind::RowBinder;
 pub(super) use rizzdb_sql::row_bind::{BoundRowExpr as RowExpr, RowClause, RowScope};
 
@@ -55,14 +54,14 @@ impl<'a> LazyRowBinder<'a> {
         }
     }
 
-    /// Binds `expr` in this scope (see [`RowBinder::bind`]).
-    pub(super) fn bind(&self, expr: &SqlExpr, clause: RowClause<'_>) -> Result<RowExpr> {
+    /// Parses and binds the SQL expression `sql` in this scope (see [`RowBinder::bind_sql`]).
+    pub(super) fn bind(&self, sql: &str, clause: RowClause<'_>) -> Result<RowExpr> {
         if self.binder.get().is_none() {
             let _ = self.binder.set(RowBinder::new(self.scope)?);
         }
         self.binder
             .get()
             .expect("binder is set above")
-            .bind(expr, clause)
+            .bind_sql(sql, clause)
     }
 }
