@@ -1544,6 +1544,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
     fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
         self.0.table_def(table)
     }
+
+    fn oid_column(&self, table: TableId, column: &str) -> bool {
+        crate::sql::catalog_oid_column(table, column)
+    }
 }
 
 /// The error of a [`Reader`] default for a read the reader does not offer.

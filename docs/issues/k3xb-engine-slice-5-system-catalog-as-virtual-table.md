@@ -1,11 +1,12 @@
 ---
 id: ISS-k3xb
 title: "Engine slice 5: system catalog as virtual table scans"
-status: planned
+status: in-progress
 priority: P2
 milestone: MS-0038
 depends: [ISS-d0dh]
 created: 2026-12-15
+adrs: [ADR-0079]
 ---
 
 # ISS-k3xb — Engine slice 5: system catalog as virtual table scans

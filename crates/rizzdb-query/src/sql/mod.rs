@@ -19,6 +19,7 @@ pub use dml::{CompiledTableConstraints, InsertFkValidator};
 use pk_fast::{SelectFastPath, try_exec_fast_path, try_stream_pk_in_list, try_stream_pk_range};
 use row_expr::eval_constant_expr;
 mod catalog_funcs;
+mod catalog_storage;
 mod fk;
 pub(crate) mod fts_pushdown;
 mod join_tree;
@@ -2122,4 +2123,10 @@ pub(super) fn subst_select(select: &SelectStmt, params: &[Value]) -> Result<Sele
         offset_expr,
         unions,
     })
+}
+
+/// Whether column `column` of table `table` is an object-identifier column of a system catalog
+/// view.
+pub(crate) fn catalog_oid_column(table: rizzdb_core::TableId, column: &str) -> bool {
+    pg_catalog::CatalogView::is_view(table) && pg_catalog::is_catalog_oid_col(column)
 }

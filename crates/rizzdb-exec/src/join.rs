@@ -962,18 +962,12 @@ impl JoinPlan {
         self.leaves.iter().flat_map(|l| l.plan().tables())
     }
 
-    pub(crate) fn reads_clock(&self) -> bool {
-        let mut clock = false;
-        for e in self.joins.iter().flat_map(|j| j.on.iter().chain(&j.after)) {
-            walk(e, |n| {
-                if let TypedExpr::Func { name, .. } = n
-                    && matches!(name.as_str(), "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_DATE")
-                {
-                    clock = true;
-                }
-            });
-        }
-        clock || self.leaves.iter().any(|l| l.plan().reads_clock())
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
+        self.joins
+            .iter()
+            .flat_map(|j| j.on.iter().chain(&j.after))
+            .any(|e| crate::select::calls_expr(e, names))
+            || self.leaves.iter().any(|l| l.plan().calls(names))
     }
 
     /// The order the leaves join in: the statement's unless every join is inner (and no

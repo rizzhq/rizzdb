@@ -98,16 +98,21 @@ pub(super) fn shadow(reader: &impl Reader, stmt: &Statement, params: &[Value]) -
         Err(e) => Err(e),
         Ok(bound) => match rizzdb_exec::prepare(&bound) {
             Err(e) => Err(e),
-            // The statement time differs between the two runs; system tables are not the
-            // new engine's scan sources yet.
-            Ok(Some(p)) if p.reads_clock() || p.tables().any(pg_catalog::CatalogView::is_view) => {
+            // The statement time differs between the two runs.
+            Ok(Some(p)) if p.reads_clock() => {
                 return uncovered(stmt);
             }
             Ok(Some(p)) => {
-                let ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
+                let mut ctx = rizzdb_exec::ctx::QueryCtx::new(usize::MAX, 0)
                     .with_cancel_check(crate::budget::check_cancel);
+                if p.calls_catalog() {
+                    let snap = pg_catalog::CatalogFnSnapshot::of(reader);
+                    ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
+                }
+                let storage = super::catalog_storage::CatalogStorage::new(reader, txn);
                 // Its reads are not the measured statement's.
-                let new = rizzdb_core::profile::unrecorded(|| run_bounded(&p, params, &ctx, txn))?;
+                let new =
+                    rizzdb_core::profile::unrecorded(|| run_bounded(&p, params, &ctx, &storage))?;
                 return Some(Shadow {
                     new,
                     rows_open: p.limit_without_order(),
@@ -192,7 +197,12 @@ fn prepare_write(
     };
     match rizzdb_exec::prepare_write(&bound, txn) {
         Err(e) => Some(Err(e)),
-        Ok(Some(p)) if p.reads_clock() || p.tables().any(pg_catalog::CatalogView::is_view) => {
+        // A write reads the transaction alone: no catalog views or catalog functions.
+        Ok(Some(p))
+            if p.reads_clock()
+                || p.calls_catalog()
+                || p.tables().any(pg_catalog::CatalogView::is_view) =>
+        {
             uncovered(stmt).and(None)
         }
         Ok(Some(p)) => Some(Ok(p)),
@@ -266,13 +276,13 @@ fn run_bounded(
     p: &rizzdb_exec::Prepared,
     params: &[Value],
     ctx: &rizzdb_exec::ctx::QueryCtx,
-    txn: &rizzdb_txn::Txn<'_>,
+    storage: &dyn rizzdb_exec::storage::Storage,
 ) -> Option<Result<ResultSet, Error>> {
     let params = match p.bind_params(params) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let out = match p.execute(&params, ctx, txn) {
+    let out = match p.execute(&params, ctx, storage) {
         Ok(out) => out,
         Err(e) => return Some(Err(e)),
     };

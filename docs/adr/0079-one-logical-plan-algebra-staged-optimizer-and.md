@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -169,3 +169,21 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
 - In test builds a covered write runs on the new engine in a savepoint rolled back before the
   old engine runs it; their results and the rows the new engine wrote, read back by primary key,
   must agree.
+
+### 2026-12-16, ISS-k3xb
+
+- The virtual `pg_catalog` and `information_schema` views are scan sources of the new engine:
+  `rizzdb-query` wraps the transaction in a `Storage` that materializes a view's rows from the
+  statement's catalog snapshot as one batch (no indexes, no estimates) and forwards every other
+  table to the transaction. Joins, filters, aggregates and subqueries over views are the
+  engine's ordinary nodes; there is no catalog-specific planning.
+- Catalog functions (`pg_get_constraintdef`, `pg_get_indexdef`, `to_regclass`, `::regclass` and
+  the like) are a `QueryCtx` capability: the caller installs a function table built over an
+  explicit catalog snapshot (`QueryCtx::with_catalog_funcs`), so they never read thread-local
+  state. A plan reports whether it calls one (`calls_catalog`), and only such plans pay for the
+  snapshot.
+- Binding rule: `CatalogLookup::oid_column(table, column)` names object-identifier columns. A
+  quoted integer compared with such a column binds as an integer, as PostgreSQL's `oid` type
+  reads it; every other column keeps strict comparison typing.
+- Writes that read a view or call a catalog function stay on the old engine (they have no
+  differential), and so do writes that read the clock.

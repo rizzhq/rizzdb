@@ -1101,6 +1101,8 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     scope_stack: Vec<BindScope>,
     cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
+    /// The base-table slots holding object identifiers ([`CatalogLookup::oid_column`]).
+    oid_slots: std::collections::HashSet<(ScopeId, SlotId)>,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -1114,6 +1116,30 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             scope_stack: Vec::new(),
             cte_schemas: HashMap::new(),
             outer_ref_stack: Vec::new(),
+            oid_slots: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Notes the object-identifier columns of `from`, bound at `slots` of `scope`.
+    fn note_oid_slots(&mut self, scope: ScopeId, from: &BoundFrom, slots: std::ops::Range<usize>) {
+        let BoundFrom::Table { table_id, def, .. } = from else {
+            return;
+        };
+        for (slot, (_, col)) in slots.zip(def.live_columns()) {
+            if self.catalog.oid_column(*table_id, &col.name) {
+                self.oid_slots.insert((scope, SlotId(slot)));
+            }
+        }
+    }
+
+    /// A quoted integer literal compared with an object-identifier column becomes an integer,
+    /// as PostgreSQL reads it as an `oid`.
+    fn coerce_oid_literal(&self, lit: &mut TypedExpr, other: &TypedExpr) {
+        if let (TypedExpr::Literal(Value::Text(s), _), TypedExpr::Column(b)) = (&*lit, other)
+            && self.oid_slots.contains(&(b.scope, b.slot))
+            && let Ok(n) = s.trim().parse::<i64>()
+        {
+            *lit = TypedExpr::Literal(Value::Int64(n), ExprType::Known(DataType::Int64));
         }
     }
 
@@ -1278,7 +1304,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let bound_from = match &select.from {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                    scope.push_item(Some(qual), cols)?;
+                    let slots = scope.push_item(Some(qual), cols)?;
+                    self.note_oid_slots(scope_id, &bf, slots);
                     Some(bf)
                 }
                 None => None,
@@ -1293,6 +1320,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
                 let joined = scope.push_join(Some(qual), cols, join.natural)?;
+                self.note_oid_slots(scope_id, &right, joined.slots.clone());
                 let bound_on = match &join.on {
                     Some(on_expr) => {
                         if let Some(top) = self.scope_stack.last_mut() {
@@ -1839,6 +1867,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut lhs = self.bind_expr_inner(a, params)?;
                 let mut rhs = self.bind_expr_inner(b, params)?;
                 propagate_binary_param_types(&mut lhs, &mut rhs, params);
+                self.coerce_oid_literal(&mut lhs, &rhs);
+                self.coerce_oid_literal(&mut rhs, &lhs);
                 TypedExpr::Cmp {
                     op: *op,
                     lhs: Box::new(lhs),

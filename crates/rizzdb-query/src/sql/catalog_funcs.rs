@@ -5,14 +5,29 @@ use rizzdb_core::{Result, Value};
 
 use super::expr_eval::invalid;
 
-/// The catalog-reading functions; `None` for any other name.
+use super::pg_catalog::CatalogFnSnapshot;
+
+/// The catalog-reading functions over the snapshot the executing statement installed; `None`
+/// for any other name.
 pub(super) fn eval_catalog_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
     rizzdb_exec::funcs::CATALOG_FUNCTIONS
         .contains(&name)
-        .then(|| catalog_func(name, args))
+        .then(|| super::pg_catalog::with_snapshot(|snap| catalog_func(name, args, snap)))
 }
 
-fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
+/// The catalog-reading functions over `snap`, for the new engine's query context.
+pub(super) fn snapshot_funcs(
+    snap: CatalogFnSnapshot,
+) -> std::sync::Arc<rizzdb_exec::ctx::CatalogFuncs> {
+    std::sync::Arc::new(move |name: &str, args: &[Value]| {
+        rizzdb_exec::funcs::CATALOG_FUNCTIONS
+            .contains(&name)
+            .then(|| catalog_func(name, args, Some(&snap)))
+    })
+}
+
+fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) -> Result<Value> {
+    let regclass_oid = |name: &str| snap.and_then(|s| s.regclass_oid(name));
     let eval = |v: &Value| -> Result<Value> { Ok(v.clone()) };
     match name {
         "PG_GET_CONSTRAINTDEF" => {
@@ -28,7 +43,8 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
             if let Some(a1) = args.get(1) {
                 let _ = eval(a1)?;
             }
-            Ok(super::pg_catalog::lookup_constraintdef(oid)
+            Ok(snap
+                .and_then(|s| s.constraintdef(oid))
                 .map_or(Value::Null, |s| Value::text(&s)))
         }
         "PG_GET_INDEXDEF" => {
@@ -44,7 +60,9 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
             for a in &args[1..] {
                 let _ = eval(a)?;
             }
-            Ok(super::pg_catalog::lookup_indexdef(oid).map_or(Value::Null, |s| Value::text(&s)))
+            Ok(snap
+                .and_then(|s| s.indexdef(oid))
+                .map_or(Value::Null, |s| Value::text(&s)))
         }
         "PG_REGCLASS" => {
             if args.len() != 1 {
@@ -54,7 +72,9 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
                 Value::Null => Ok(Value::Null),
                 // `oid::regclass` formats as relation name (regclassout).
                 Value::Int64(oid) => Ok(Value::text(
-                    &super::pg_catalog::lookup_regclass(oid).unwrap_or_else(|| oid.to_string()),
+                    &snap
+                        .and_then(|s| s.regclass(oid))
+                        .unwrap_or_else(|| oid.to_string()),
                 )),
                 // `'100001'::regclass` or `'users'::regclass` resolves to OID (regclassin).
                 Value::Text(s) => {
@@ -64,11 +84,11 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
                     }
                     // regclassin: a name that names no relation fails (SQLSTATE 42P01),
                     // so the value always has the type the cast states.
-                    super::pg_catalog::lookup_regclass_oid(trimmed)
-                        .map(Value::Int64)
-                        .ok_or_else(|| rizzdb_core::Error::UnknownTableName {
+                    regclass_oid(trimmed).map(Value::Int64).ok_or_else(|| {
+                        rizzdb_core::Error::UnknownTableName {
                             name: trimmed.to_owned(),
-                        })
+                        }
+                    })
                 }
                 other => Ok(Value::text(&other.format_text().unwrap_or_default())),
             }
@@ -80,11 +100,9 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
             let Value::Text(s) = eval(&args[0])? else {
                 return Ok(Value::Null);
             };
-            Ok(
-                super::pg_catalog::lookup_regclass_oid(s.trim().trim_matches('"'))
-                    .map(Value::Int64)
-                    .unwrap_or(Value::Null),
-            )
+            Ok(regclass_oid(s.trim().trim_matches('"'))
+                .map(Value::Int64)
+                .unwrap_or(Value::Null))
         }
         "TO_REGNAMESPACE" => {
             if args.len() != 1 {
@@ -113,7 +131,7 @@ fn catalog_func(name: &str, args: &[Value]) -> Result<Value> {
                     if let Ok(oid) = trimmed.parse::<i64>() {
                         Ok(Value::Int64(oid))
                     } else {
-                        Ok(super::pg_catalog::lookup_regclass_oid(trimmed)
+                        Ok(regclass_oid(trimmed)
                             .map(Value::Int64)
                             .unwrap_or(Value::Null))
                     }

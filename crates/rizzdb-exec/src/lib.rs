@@ -131,7 +131,14 @@ impl PreparedWrite {
     /// Whether the statement reads the statement time.
     #[must_use]
     pub fn reads_clock(&self) -> bool {
-        self.plan.reads_clock()
+        self.plan.calls(&select::CLOCK_FUNCTIONS)
+    }
+
+    /// Whether the statement calls a function that reads the system catalog
+    /// ([`funcs::CATALOG_FUNCTIONS`]), which the context's catalog functions answer.
+    #[must_use]
+    pub fn calls_catalog(&self) -> bool {
+        self.plan.calls(&funcs::CATALOG_FUNCTIONS)
     }
 
     /// The table the statement writes.
@@ -186,7 +193,7 @@ impl PreparedWrite {
         let env = Env {
             params: &params,
             rc: ctx,
-            catalog_funcs: None,
+            catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
         };
         self.plan.run(env, writer, capture)
     }
@@ -232,7 +239,14 @@ impl Prepared {
     /// `CURRENT_DATE`).
     #[must_use]
     pub fn reads_clock(&self) -> bool {
-        self.plan.reads_clock()
+        self.plan.calls(&select::CLOCK_FUNCTIONS)
+    }
+
+    /// Whether the statement calls a function that reads the system catalog
+    /// ([`funcs::CATALOG_FUNCTIONS`]), which the context's catalog functions answer.
+    #[must_use]
+    pub fn calls_catalog(&self) -> bool {
+        self.plan.calls(&funcs::CATALOG_FUNCTIONS)
     }
 
     /// Whether a `LIMIT` or `OFFSET` applies without `ORDER BY`, so which rows it returns is
@@ -271,7 +285,7 @@ impl Prepared {
         let env = Env {
             params,
             rc: ctx,
-            catalog_funcs: None,
+            catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
         };
         self.plan.run(env, storage)
     }
