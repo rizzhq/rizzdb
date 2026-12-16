@@ -803,6 +803,7 @@ impl TypedExpr {
             | "PG_BACKEND_PID"
             | "ARRAY_UPPER"
             | "PG_PARTITION_ANCESTORS"
+            | "PG_PARTITION_ROOT"
             | "TO_REGTYPE"
             | "TO_REGCLASS"
             | "TO_REGNAMESPACE" => ExprType::Known(DataType::Int64),

@@ -283,6 +283,16 @@ pub(crate) fn with_param_ranges(
 }
 
 impl Facts {
+    /// The equalities and `IN` sets on columns other than `pinned`.
+    fn equalities_off(&self, pinned: &[usize]) -> usize {
+        let eqs = self
+            .cmps
+            .iter()
+            .filter(|(s, op, _)| *op == CmpOp::Eq && !pinned.contains(s))
+            .count();
+        eqs + self.ins.iter().filter(|(s, _)| !pinned.contains(s)).count()
+    }
+
     /// The conjuncts a table scan applies (value ranges of literal comparisons, `LIKE` tests
     /// of text columns), whether they and the comparisons with a parameter are all of the
     /// filter's, and those comparisons ([`with_param_ranges`]).
@@ -338,6 +348,10 @@ impl Facts {
             })
             .collect();
         let all = self.conjuncts > 0 && answered + text.len() == self.conjuncts;
+        // An `IN` set keeps the rows between its least and greatest member; the filter still
+        // tests the members.
+        let mut ranges = ranges;
+        ranges.extend(self.in_ranges(def, slots));
         let scan = crate::storage::ScanFilters {
             ranges,
             text,
@@ -392,6 +406,45 @@ impl Facts {
                     column,
                     lower,
                     upper,
+                })
+            })
+            .collect()
+    }
+
+    /// The range from the least to the greatest member of each `IN` set of literals, its
+    /// `NULL` members aside.
+    fn in_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
+        self.ins
+            .iter()
+            .filter_map(|(slot, members)| {
+                let column = *slots.get(*slot)?;
+                let dt = def.columns[column.index()].data_type;
+                if dt == DataType::Float64 || dt == DataType::Json {
+                    return None;
+                }
+                let (mut lo, mut hi): (Option<&Value>, Option<&Value>) = (None, None);
+                for m in members {
+                    let v = match m {
+                        Member::Value(v) | Member::Expr(TypedExpr::Literal(v, _)) => v,
+                        Member::Expr(_) => return None,
+                    };
+                    if *v == Value::Null {
+                        continue;
+                    }
+                    if !dt.admits(v) {
+                        return None;
+                    }
+                    if lo.is_none_or(|l| v.sql_cmp(l) == Some(std::cmp::Ordering::Less)) {
+                        lo = Some(v);
+                    }
+                    if hi.is_none_or(|h| v.sql_cmp(h) == Some(std::cmp::Ordering::Greater)) {
+                        hi = Some(v);
+                    }
+                }
+                Some(ValueRange {
+                    column,
+                    lower: Bound::Included(lo?.clone()),
+                    upper: Bound::Included(hi?.clone()),
                 })
             })
             .collect()
@@ -874,6 +927,8 @@ pub(crate) fn choose(
     }
     // Without an estimate, a table is assumed large enough that a key read pays.
     let rows = storage.table_rows_estimate(def.id).unwrap_or(ASSUMED_ROWS);
+    // A read of no columns whose index answers every conjunct counts the index's entries
+    // without fetching a row (`COUNT(*)`).
     let price = |entries: u64, answered: usize| {
         let c = estimate_ordered_vs_scan(OrderedCostInput {
             storage: def.storage,
@@ -883,7 +938,7 @@ pub(crate) fn choose(
             fetch_cols: t.read_cols,
             filter_conjuncts: facts.conjuncts,
             residual_conjuncts: facts.conjuncts - answered,
-            count_only: false,
+            count_only: t.read_cols == 0 && answered >= facts.conjuncts,
         });
         (c.bitmap, c.scan)
     };
@@ -966,24 +1021,25 @@ pub(crate) fn choose(
     // The cost of a read in order that runs the filter until `n` rows of each of `ranges`
     // ranges pass it, `entries` in them: walking the entries, and fetching the rows the
     // prefilter keeps of them.
-    let stop_cost = |n: usize, ranges: usize, entries: u64, answered: usize, pre: Option<f64>| {
-        let residual = facts.conjuncts.saturating_sub(answered);
-        let fetched = stop_entries(n, residual, entries)
-            .saturating_mul(ranges as u64)
-            .min(entries);
-        match pre {
-            None => price(fetched, answered).0,
-            Some(kept) => {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                let walked = ((fetched as f64 / kept.max(1e-6)) as u64).min(entries);
-                walk(walked) + price(fetched, answered).0
+    let stop_cost =
+        |n: usize, ranges: usize, entries: u64, answered: usize, eqs: usize, pre: Option<f64>| {
+            let residual = facts.conjuncts.saturating_sub(answered);
+            let fetched = stop_entries(n, residual, eqs, entries)
+                .saturating_mul(ranges as u64)
+                .min(entries);
+            match pre {
+                None => price(fetched, answered).0,
+                Some(kept) => {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss
+                    )]
+                    let walked = ((fetched as f64 / kept.max(1e-6)) as u64).min(entries);
+                    walk(walked) + price(fetched, answered).0
+                }
             }
-        }
-    };
+        };
     // The rows of the JSON-path tests, and how many conjuncts they answer: read by row id, or
     // the rows a read in order takes.
     let mut json_rows: Option<(Arc<Candidates>, Vec<IndexId>, usize)> = None;
@@ -1021,7 +1077,9 @@ pub(crate) fn choose(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss
         )]
-        let entries = ((stop_entries(n, residual, rows) as f64 / kept.max(1e-6)) as u64).min(rows);
+        let eqs = facts.equalities_off(&key.slots[..fixed]);
+        let entries =
+            ((stop_entries(n, residual, eqs, rows) as f64 / kept.max(1e-6)) as u64).min(rows);
         #[allow(clippy::cast_precision_loss)]
         let cost = full * (entries as f64 / rows.max(1) as f64);
         if cost < best.0 {
@@ -1079,17 +1137,19 @@ pub(crate) fn choose(
             } else {
                 let pre = prefilter(&key, tie.start, u.answered);
                 let answered = (u.answered + pre.as_ref().map_or(0, |p| p.1)).min(facts.conjuncts);
+                let eqs = facts.equalities_off(&key[..tie.start]);
                 let cost = stop_cost(
                     n,
                     ranges.len(),
                     entries,
                     answered,
+                    eqs,
                     pre.as_ref().map(|p| p.2),
                 );
                 // At an equal cost, the read in the sort's order that stops wins; and over a
                 // read of ranges without an estimate (up to `RANGE_ESTIMATE_MIN_ENTRIES`
                 // entries), one that stops before as many.
-                let bound = stop_entries(n, facts.conjuncts - u.answered, u64::MAX)
+                let bound = stop_entries(n, facts.conjuncts - u.answered, eqs, u64::MAX)
                     .saturating_mul(ranges.len() as u64);
                 let bounded = bound < RANGE_ESTIMATE_MIN_ENTRIES;
                 if cost <= best.0 || (bounded && unestimated_best) {
@@ -1250,10 +1310,14 @@ fn bitmap_price(facts: &Facts, t: &Target<'_>, b: &BitmapConds) -> Option<(Bitma
 }
 
 /// The entries a read that runs the filter is taken to walk before `n` rows pass it, with
-/// `residual` conjuncts left to the filter and `entries` in its range: each is taken to keep
-/// half the rows.
-fn stop_entries(n: usize, residual: usize, entries: u64) -> u64 {
-    let pass = 1u64 << residual.min(4);
+/// `residual` conjuncts left to the filter, `eqs` of them equalities or `IN` sets, and
+/// `entries` in its range: an equality is taken to keep a tenth of the rows, another conjunct
+/// half.
+fn stop_entries(n: usize, residual: usize, eqs: usize, entries: u64) -> u64 {
+    let eqs = eqs.min(residual);
+    let pass = 10u64
+        .pow(u32::try_from(eqs.min(4)).unwrap_or(4))
+        .saturating_mul(1u64 << (residual - eqs).min(4));
     (n as u64).saturating_mul(pass).min(entries)
 }
 

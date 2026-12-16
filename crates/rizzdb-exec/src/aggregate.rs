@@ -245,6 +245,14 @@ impl Aggregate {
             ));
             return Ok(());
         }
+        if self.counts_rows()
+            && let Some(line) = self.input.count_read_line(env, storage)?
+        {
+            // The rows are counted where the read finds them, none is fetched.
+            out.push(format!("IndexCount aggs=[{}]", aggs.join(", ")));
+            out.push(line);
+            return Ok(());
+        }
         out.push(format!(
             "HashAggregate group=[{}] aggs=[{}]",
             groups.join(", "),
@@ -347,9 +355,14 @@ impl Aggregate {
 
     /// The row count of an ungrouped aggregation of `COUNT(*)` alone, when the index read
     /// counts it.
-    fn count_only(&self, env: Env<'_>, storage: &dyn Storage) -> Result<Option<u64>> {
+    /// Whether every aggregate is `COUNT(*)` over the whole input (no groups).
+    fn counts_rows(&self) -> bool {
         let star = |a: &PlanAgg| matches!(a, PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None));
-        if self.groups > 0 || self.aggs.is_empty() || !self.aggs.iter().all(star) {
+        self.groups == 0 && !self.aggs.is_empty() && self.aggs.iter().all(star)
+    }
+
+    fn count_only(&self, env: Env<'_>, storage: &dyn Storage) -> Result<Option<u64>> {
+        if !self.counts_rows() {
             return Ok(None);
         }
         self.input.count_in_index(&env, storage)

@@ -2406,6 +2406,14 @@ fn pg_catalog_and_information_schema_introspection() {
         ]
     );
 
+    // psql's `\d` asks for the partition root: NULL for a table that is not partitioned.
+    let roots = query_rows(
+        &engine,
+        "SELECT c.relname, pg_catalog.pg_partition_root(c.oid) \
+         FROM pg_catalog.pg_class c WHERE c.relname = 'users'",
+    );
+    assert_eq!(roots, vec![vec![Value::text("users"), Value::Null]]);
+
     // pg_attribute + format_type + correlated pg_attrdef lookup.
     let cols = query_rows(
         &engine,

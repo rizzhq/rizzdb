@@ -1119,7 +1119,11 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
                 ))
                 .unwrap()
             });
-            assert!(read.counter(Counter::OrderedEntries) > 0, "{read}");
+            // A short page walks the index; a long one may scan and sort, whichever the cost
+            // model prices lower (about 40% of the rows pass the filter).
+            if limit < 100 {
+                assert!(read.counter(Counter::OrderedEntries) > 0, "{read}");
+            }
             let mut want: Vec<&Item> = model.iter().filter(|i| i.w < 25 && i.rating >= 2).collect();
             want.sort_by_key(|i| (i.price, i.id));
             if direction == "DESC" {

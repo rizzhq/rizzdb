@@ -203,8 +203,8 @@ fn with_ctx<R>(
     plan: &rizzdb_exec::Prepared,
     f: impl FnOnce(&rizzdb_exec::ctx::QueryCtx, &dyn rizzdb_exec::storage::Storage) -> R,
 ) -> R {
-    let _entered = crate::budget::ensure(txn);
-    let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement());
+    let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement())
+        .with_clock(crate::budget::system_utc_micros);
     if plan.calls_catalog() {
         let snap = pg_catalog::CatalogFnSnapshot::of(reader);
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
@@ -326,6 +326,8 @@ fn run_write(
     params: &[Value],
     txn: &mut rizzdb_txn::Txn<'_>,
 ) -> Result<SqlResult> {
+    // A write enters a statement when it has none: defaults and checks evaluated through the
+    // transaction read the same statement time as the plan.
     let _entered = crate::budget::ensure(txn);
     let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement());
     if plan.calls_catalog() {

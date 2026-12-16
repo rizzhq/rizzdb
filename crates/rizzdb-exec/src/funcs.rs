@@ -30,7 +30,7 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 96] = [
+pub const SCALAR_FUNCTIONS: [&str; 97] = [
     "ABS",
     "ARRAY_TO_STRING",
     "ARRAY_UPPER",
@@ -103,6 +103,7 @@ pub const SCALAR_FUNCTIONS: [&str; 96] = [
     "PG_IS_NOT_TRUE",
     "PG_IS_TRUE",
     "PG_LIKE_ESCAPE",
+    "PG_PARTITION_ROOT",
     "PG_REGEX_IMATCH",
     "PG_REGEX_MATCH",
     "PG_RELATION_IS_PUBLISHABLE",
@@ -1538,6 +1539,15 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let parsed = rizzdb_core::Json::parse(&out).map(Value::Json);
             drop(guard);
             parsed
+        }
+        "PG_PARTITION_ROOT" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_PARTITION_ROOT requires 1 argument"));
+            }
+            // No table is partitioned, and the root of a relation that is neither a partition
+            // nor partitioned is NULL.
+            let _ = eval(&args[0])?;
+            Ok(Value::Null)
         }
         "PG_RELATION_IS_PUBLISHABLE" => {
             if args.len() != 1 {
