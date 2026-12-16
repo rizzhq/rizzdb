@@ -1,11 +1,12 @@
 ---
 id: ISS-f7e6
 title: "New engine: close the bench host's latency gap on prepared point reads"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0038
 depends: [ISS-d0dh]
 created: 2026-12-15
+closed: 2026-12-16
 ---
 
 # ISS-f7e6 — New engine: close the bench host's latency gap on prepared point reads
@@ -35,3 +36,27 @@ with a measurement that says so.
 
 - `engine-ab` on the bench host: `oltp/2d` and `fts/fts_update_docs` within 10%, the A/A half
   within 10% on the same metrics.
+
+## Outcome
+
+The prepared point read is within 10% on the bench host; the full-text update loop is not, and
+its gap now belongs to the write path.
+
+- `engine-profile` suite added (`scripts/bench/gce_startup.py`): `perf record` (cpu-clock) of
+  the `oltp-embedded` read loop on the profiling build, old and new engine interleaved twice,
+  plus `perf stat` of each. `engine-profile-1` showed the new path's extra per-execution work:
+  the plan memo's reference counting, parameter vectors cloned per execution, the clock and
+  catalog-function walks of the plan per execution, the output column list cloned.
+- Fixes, for every statement of the kind: the memoized plan runs under the memo's lock, the
+  plan's calls to the clock and catalog functions are found once when it is prepared,
+  parameters are borrowed when they need no coercion, a primary-key point read reads only the
+  output columns (not the key the filter pins), and a bare parameter key is taken without
+  evaluating an expression.
+- `oltp/2d` on the bench host: +30.3% (`engine-ab-9`), +14.5% (`engine-ab-10`), **+9.7%**
+  (`engine-ab-11`, 1.5937 µs against 1.7476 µs); A/A half −0.7%. **MET.**
+- `fts/fts_update_docs`: **NOT MET** (+155.6% in `engine-ab-11`; A/A half +17.9%). When this
+  issue was filed the new engine did not run `UPDATE`; since ISS-b98m it does, and the gap is
+  its per-statement bind and plan cost, which ISS-dhc0 owns with the same gate (`dml/*` and
+  `fts/fts_update_docs` within 10%).
+- The A/A half of `fts/fts_update_docs` is itself outside 10% (+17.9%): the metric times 50
+  updates; logged as a suggestion.
