@@ -198,6 +198,40 @@ impl Capture {
     }
 }
 
+/// Plans the target rows `target` (the live columns), with the positions `key` of the primary
+/// key among them. With `key_only` and a primary key, the plan reads only the key: the write
+/// reads the rest of a row from storage as it needs it.
+fn plan_target(
+    target: &rizzdb_sql::BoundSelect,
+    key: Vec<usize>,
+    key_only: bool,
+) -> Option<(Statement, Vec<usize>)> {
+    if !key_only || key.is_empty() {
+        let columns = target.output_schema.clone();
+        if subquery::plain(target) {
+            return Some((subquery::plan(target, &columns)?, key));
+        }
+        return Some((
+            subquery::plan(&subquery::inline_ctes(target)?, &columns)?,
+            key,
+        ));
+    }
+    let mut narrowed = if subquery::plain(target) {
+        target.clone()
+    } else {
+        subquery::inline_ctes(target)?
+    };
+    let projections = std::mem::take(&mut narrowed.projections);
+    narrowed.projections = key.iter().map(|&i| projections[i].clone()).collect();
+    narrowed.output_schema = key
+        .iter()
+        .map(|&i| target.output_schema[i].clone())
+        .collect();
+    let columns = narrowed.output_schema.clone();
+    let plan = subquery::plan(&narrowed, &columns)?;
+    Some((plan, (0..key.len()).collect()))
+}
+
 /// Plans `d`, or `None` when an expression's shape is not covered.
 pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write> {
     let live: Vec<_> = d.def.live_columns().map(|(id, _)| id).collect();
@@ -207,12 +241,11 @@ pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write>
         .iter()
         .map(|k| live.iter().position(|c| c == k))
         .collect::<Option<Vec<_>>>()?;
-    let columns: Vec<(String, DataType)> = d.target.output_schema.clone();
-    let target = subquery::plan(&subquery::inline_ctes(&d.target)?, &columns)?;
     let returning = match &d.returning {
         Some(r) => Some(Returning::of(r, &d.def)?),
         None => None,
     };
+    let (target, key) = plan_target(&d.target, key, returning.is_none())?;
     Some(Write::Delete(Box::new(Delete {
         table: d.table,
         def: d.def.clone(),
@@ -249,12 +282,11 @@ pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write>
         .iter()
         .map(|(name, e)| Some((name.clone(), RowSlots::of(e)?)))
         .collect::<Option<Vec<_>>>()?;
-    let columns: Vec<(String, DataType)> = u.target.output_schema.clone();
-    let target = subquery::plan(&subquery::inline_ctes(&u.target)?, &columns)?;
     let returning = match &u.returning {
         Some(r) => Some(Returning::of(r, def)?),
         None => None,
     };
+    let (target, key) = plan_target(&u.target, key, returning.is_none())?;
     Some(Write::Update(Box::new(Update {
         table: u.table,
         def: def.clone(),

@@ -601,6 +601,16 @@ impl<'e> Txn<'e> {
             .collect()
     }
 
+    /// Whether any live table in the transaction's effective catalog passes `f`, without
+    /// copying the definitions.
+    pub fn any_live_table(&self, f: impl FnMut(&rizzdb_core::TableDef) -> bool) -> bool {
+        self.catalog_view()
+            .catalog
+            .live_tables(self.effective_catalog_version())
+            .into_iter()
+            .any(f)
+    }
+
     /// Resolves a table name in the transaction's effective catalog.
     fn table_unguarded(&self, name: &str) -> Result<TableId> {
         self.catalog_view()

@@ -12,6 +12,38 @@ use rizzdb_core::{
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
 use rizzdb_txn::{Candidates, JsonBitmapPred, Txn};
 
+/// The values of `columns` of the row of `t` whose primary key is `key`, when every one of
+/// `columns` is a key column whose value in `key` is already of the column's type: found
+/// through the key index without reading the row. `None` when the read needs the row.
+fn key_only_point(
+    txn: &Txn<'_>,
+    t: TableId,
+    key: &[Value],
+    columns: &[ColumnId],
+) -> Result<Option<Option<Vec<Value>>>> {
+    let def = Txn::table_def(txn, t)?;
+    if key.len() != def.primary_key.len() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(columns.len());
+    for c in columns {
+        let Some(pos) = def.primary_key.iter().position(|k| k == c) else {
+            return Ok(None);
+        };
+        let v = &key[pos];
+        // Only values that equal their key encoding exactly (no float signed zeros or
+        // decimal scales); the temporal types stay with the row read (ADR-0026).
+        let exact = matches!(v, Value::Bool(_) | Value::Int64(_) | Value::Text(_));
+        if !exact || !def.columns[c.index()].data_type.admits(v) {
+            return Ok(None);
+        }
+        values.push(v.clone());
+    }
+    Ok(Some(
+        Txn::row_id_by_pk(txn, t, key)?.is_some().then_some(values),
+    ))
+}
+
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
 pub type Batches<'a> = Box<dyn Iterator<Item = Result<Batch>> + 'a>;
 
@@ -212,7 +244,14 @@ impl Storage for Txn<'_> {
         };
         // One key: a point read, without the batched read's sorting and merging.
         let def = Txn::table_def(self, t)?;
-        let row = Txn::get_by_pk_projected(self, t, std::slice::from_ref(key), columns)?;
+        let key = std::slice::from_ref(key);
+        let row = match key_only_point(self, t, key, columns)? {
+            Some(found) => match found {
+                Some(values) => Txn::row_id_by_pk(self, t, key)?.map(|id| (id, values)),
+                None => None,
+            },
+            None => Txn::get_by_pk_projected(self, t, key, columns)?,
+        };
         let mut out: Vec<rizzdb_core::Column> = columns
             .iter()
             .map(|c| rizzdb_core::Column::with_capacity(def.columns[c.index()].data_type, 1))
@@ -236,7 +275,11 @@ impl Storage for Txn<'_> {
         key: &Value,
         columns: &[ColumnId],
     ) -> Result<Option<Vec<Value>>> {
-        Ok(Txn::get_by_pk_projected(self, t, std::slice::from_ref(key), columns)?.map(|(_, v)| v))
+        let key = std::slice::from_ref(key);
+        if let Some(found) = key_only_point(self, t, key, columns)? {
+            return Ok(found);
+        }
+        Ok(Txn::get_by_pk_projected(self, t, key, columns)?.map(|(_, v)| v))
     }
 
     fn pk_range<'a>(
@@ -574,7 +617,7 @@ impl Writer for Txn<'_> {
     }
 
     fn referenced(&self, t: TableId, cols: Option<&[ColumnId]>) -> bool {
-        self.live_tables().iter().any(|d| {
+        self.any_live_table(|d| {
             d.constraints.foreign_keys.iter().any(|fk| {
                 fk.parent_table == t
                     && cols.is_none_or(|cols| fk.parent_columns.iter().any(|c| cols.contains(c)))
