@@ -259,6 +259,12 @@ impl Storage for Spy<'_> {
         if !filters.text.is_empty() {
             read.push_str(&format!(" {} like", filters.text.len()));
         }
+        if !filters.json.is_empty() {
+            read.push_str(&format!(" {} json", filters.json.len()));
+        }
+        if !filters.projs.is_empty() {
+            read.push_str(&format!(" {} paths", filters.projs.len()));
+        }
         self.reads.borrow_mut().push(read);
         Storage::scan(self.txn, t, columns, filters)
     }
@@ -318,9 +324,14 @@ impl Storage for Spy<'_> {
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<rizzdb_core::Batch> {
         let what = index.map_or_else(|| "pk".to_owned(), |i| format!("index {i:?}"));
+        let pre = match cut.prefilter {
+            Some(rizzdb_txn::Prefilter::Rows(c)) => format!(" of {} rows", c.len()),
+            Some(rizzdb_txn::Prefilter::Bitmap(_)) => " of bitmap".to_owned(),
+            None => String::new(),
+        };
         self.reads
             .borrow_mut()
-            .push(format!("{what} cut {} {:?}", cut.n, cut.tie));
+            .push(format!("{what} cut {} {:?}{pre}", cut.n, cut.tie));
         Storage::ordered_filter_limit(
             self.txn,
             t,
@@ -707,7 +718,7 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     // inside the constant comparisons' ranges; the filter decides a parameter's.
     let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = 'blue'", &[]);
     assert_eq!(rows.len(), 1980);
-    assert_eq!(reads, ["json 1", "scan"]);
+    assert_eq!(reads, ["json 1", "scan 1 json 1 paths"]);
     let e = engine();
     let (rows, reads) = spy(
         &e,
@@ -716,6 +727,89 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     );
     assert_eq!(ints(&rows), [7]);
     assert_eq!(reads, ["scan 1 ranges"]);
+}
+
+#[test]
+fn json_paths_go_into_the_scan_and_json_bitmap_rows_into_ordered_reads() {
+    let e = engine();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "j".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "a".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "g".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut txn = e.begin();
+    for k in 0..2000_i64 {
+        let c = if k % 100 == 0 { "red" } else { "blue" };
+        let doc = format!(r#"{{"c":"{c}","n":{}}}"#, k * 2);
+        let a = Value::Json(rizzdb_core::Json::parse(&doc).unwrap());
+        let g = Value::Int64(k % 200 / 100);
+        txn.insert(t, Row::new(vec![Value::Int64(k), a, g]))
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    e.checkpoint_flushing().unwrap();
+    // The scan tests the path and computes the one the output reads.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT JSON_INT(a, 'n') FROM j WHERE a->>'c' = 'red' ORDER BY 1 LIMIT 3",
+        &[],
+    );
+    assert_eq!(ints(&rows), [0, 200, 400]);
+    assert_eq!(reads, ["scan 1 json 2 paths"]);
+    // A read by key computes the path from the document.
+    let (rows, reads) = spy(&e, "SELECT JSON_INT(a, 'n') FROM j WHERE k = 7", &[]);
+    assert_eq!(ints(&rows), [14]);
+    assert_eq!(reads, ["points 1"]);
+    // With a JSON bitmap index, few rows are read by id; a read in key order takes only the
+    // rows it keeps.
+    e.create_json_bitmap_index("j_a", t, ColumnId::new(1))
+        .unwrap();
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k, JSON_INT(a, 'n') FROM j WHERE a->>'c' = 'red' AND JSON_INT(a, 'n') >= 0 \
+         ORDER BY k DESC LIMIT 2",
+        &[],
+    );
+    assert_eq!(ints(&rows), [1900, 1800]);
+    assert_eq!(rows[0][1], Value::Int64(3800));
+    assert_eq!(reads, ["json 2", "rows 20"]);
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM j WHERE a->>'c' = 'blue' AND JSON_INT(a, 'n') >= 10 \
+         ORDER BY k DESC LIMIT 2",
+        &[],
+    );
+    // 1,980 blue rows, less the four with `k < 5`.
+    assert_eq!(ints(&rows), [1999, 1998]);
+    assert_eq!(reads, ["json 2", "pk cut 2 0..1 of 1976 rows"]);
+    // The rows of a bitmap index's equality narrow the JSON bitmap's.
+    let (i, ts) = e.create_index("j_g", t, ColumnId::new(2)).unwrap();
+    assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM j WHERE g = 1 AND a->>'c' = 'red' ORDER BY k",
+        &[],
+    );
+    assert_eq!(ints(&rows), (100..2000).step_by(200).collect::<Vec<i64>>());
+    assert_eq!(reads, ["json 1", "bitmap rows", "rows 10"]);
 }
 
 #[test]
