@@ -1109,11 +1109,12 @@ fn targets<'a>(
     rizzdb_core::ctx::Reservation<'a>,
 )> {
     let storage: &dyn crate::storage::Storage = writer;
+    let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
     if let Statement::Plan(p) = plan
-        && let Some(read) = p.rows_with_ids(env, storage)
+        && let Some(read) = p.rows_with_ids(env, storage, &mut held)
     {
+        // The batches stay reserved while their rows are copied out: the rows count again.
         let (batches, ids) = read?;
-        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut rows = Vec::with_capacity(ids.len());
         for b in &batches {
             held.grow(rizzdb_core::query_memory::columns_bytes(

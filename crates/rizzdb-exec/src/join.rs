@@ -694,9 +694,27 @@ fn probe(
     batch: &ResultBatch,
     out: &mut dyn FnMut(ResultBatch) -> Result<()>,
 ) -> Result<()> {
+    let mut start = 0;
+    while start < batch.len() {
+        if let Some(b) = probe_chunk(env, step, h, batch, &mut start)? {
+            out(b)?;
+        }
+    }
+    Ok(())
+}
+
+/// Joins `batch`'s probe rows from `*start` until about [`CHUNK_PAIRS`] pairs or the batch's
+/// end, moving `*start` past them: one bounded chunk of the joined rows (`None` when none is
+/// kept), so a join's output streams whatever its fan-out.
+fn probe_chunk(
+    env: &Env<'_>,
+    step: &Step,
+    h: &Hashed,
+    batch: &ResultBatch,
+    start: &mut usize,
+) -> Result<Option<ResultBatch>> {
     let _t = profile::timer(Phase::JoinProbe);
     let n = batch.len();
-    profile::count(Counter::JoinProbeRows, n as u64);
     let keys: Vec<&Column> = step
         .probe_keys
         .iter()
@@ -705,15 +723,23 @@ fn probe(
     let mut prober = Prober::new(&h.build.table, keys);
     let mut pi: Vec<usize> = Vec::new();
     let mut bi: Vec<usize> = Vec::new();
-    let mut start = 0;
-    for i in 0..n {
+    let begin = *start;
+    let mut i = begin;
+    loop {
         for &r in prober.rows(i) {
             pi.push(i);
             bi.push(r);
         }
         if pi.len() < CHUNK_PAIRS && i + 1 < n {
+            i += 1;
             continue;
         }
+        break;
+    }
+    profile::count(Counter::JoinProbeRows, (i + 1 - begin) as u64);
+    *start = i + 1;
+    let start = begin;
+    {
         env.rc.check_cancel()?;
         keep_residual(env, step, h, batch, &mut pi, &mut bi)?;
         if step.kind == JoinKind::Left {
@@ -756,14 +782,11 @@ fn probe(
         if !pi.is_empty() {
             let b = ResultBatch::new(pair_columns(h, batch, &pi, &bi));
             if !b.is_empty() {
-                out(b)?;
+                return Ok(Some(b));
             }
         }
-        pi.clear();
-        bi.clear();
-        start = i + 1;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// One join as bound: its kind and the conjuncts it runs (statement slots).
@@ -1189,6 +1212,7 @@ impl JoinPlan {
             hashed: Vec::new(),
             source: SourceRows::Empty,
             buf: VecDeque::new(),
+            pending: Vec::new(),
             out_pos,
             window: None,
             steps: Vec::new(),
@@ -1403,6 +1427,13 @@ enum SourceRows<'a> {
     Empty,
 }
 
+/// A batch some joins in: its rows from `start` still go through step `step` on.
+struct Pending {
+    step: usize,
+    batch: ResultBatch,
+    start: usize,
+}
+
 /// The joined rows of a [`JoinPlan`], as batches of its `read` columns.
 pub(crate) struct Joined<'a> {
     plan: &'a JoinPlan,
@@ -1413,8 +1444,10 @@ pub(crate) struct Joined<'a> {
     steps: Vec<Step>,
     hashed: Vec<Hashed>,
     source: SourceRows<'a>,
-    /// Joined batches not handed out yet.
+    /// Joined batches not handed out yet (a window plan's).
     buf: VecDeque<ResultBatch>,
+    /// The batches being joined, one a step: each step's rows from `start` are still to probe.
+    pending: Vec<Pending>,
     /// The joined batch column of each `read` slot.
     out_pos: Vec<usize>,
     window: Option<(&'a [(usize, Order)], usize)>,
@@ -1425,26 +1458,13 @@ impl Iterator for Joined<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(b) = self.buf.pop_front() {
-                return Some(Ok(self.project(b)));
-            }
-            let batch = match &mut self.source {
-                SourceRows::Rows(rows) => match rows.next()? {
-                    Ok(b) => b,
-                    Err(e) => return Some(Err(e)),
-                },
-                SourceRows::Batches(it) => it.next()?,
-                SourceRows::Empty => return None,
-            };
-            if let Err(e) = self.env.rc.check_cancel() {
-                return Some(Err(e));
-            }
-            let mut out = Vec::new();
-            if let Err(e) = self.run(0, &batch, &mut out) {
-                return Some(Err(e));
-            }
-            self.buf.extend(out);
+        if let Some(b) = self.buf.pop_front() {
+            return Some(Ok(self.project(b)));
+        }
+        match self.advance() {
+            Ok(Some(b)) => Some(Ok(self.project(b))),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
         }
     }
 }
@@ -1472,27 +1492,58 @@ impl Joined<'_> {
         ResultBatch::new(cols)
     }
 
-    /// Runs `batch` through the joins from `j` on, into `out`.
-    fn run(&self, j: usize, batch: &ResultBatch, out: &mut Vec<ResultBatch>) -> Result<()> {
-        let Some(step) = self.steps.get(j) else {
-            out.push(batch.clone());
-            return Ok(());
-        };
-        probe(&self.env, step, &self.hashed[j], batch, &mut |b| {
+    /// The next joined batch: the deepest pending chunk is joined on one step at a time, so
+    /// at most one bounded chunk a join is held besides the hashed sides.
+    fn advance(&mut self) -> Result<Option<ResultBatch>> {
+        loop {
+            let Some(top) = self.pending.last_mut() else {
+                let batch = match &mut self.source {
+                    SourceRows::Rows(rows) => match rows.next() {
+                        Some(b) => b?,
+                        None => return Ok(None),
+                    },
+                    SourceRows::Batches(it) => match it.next() {
+                        Some(b) => b,
+                        None => return Ok(None),
+                    },
+                    SourceRows::Empty => return Ok(None),
+                };
+                self.env.rc.check_cancel()?;
+                self.pending.push(Pending {
+                    step: 0,
+                    batch,
+                    start: 0,
+                });
+                continue;
+            };
+            let j = top.step;
+            if j == self.steps.len() {
+                let done = self.pending.pop().expect("a pending batch");
+                return Ok(Some(done.batch));
+            }
+            if top.start >= top.batch.len() {
+                self.pending.pop();
+                continue;
+            }
+            let step = &self.steps[j];
+            let Some(b) =
+                probe_chunk(&self.env, step, &self.hashed[j], &top.batch, &mut top.start)?
+            else {
+                continue;
+            };
             let b = match &step.after {
                 Some(f) => match filter_batch(b, f, &self.env)? {
                     Some(b) if !b.is_empty() => b,
-                    _ => return Ok(()),
+                    _ => continue,
                 },
                 None => b,
             };
-            if j + 1 == self.steps.len() {
-                out.push(b);
-                Ok(())
-            } else {
-                self.run(j + 1, &b, out)
-            }
-        })
+            self.pending.push(Pending {
+                step: j + 1,
+                batch: b,
+                start: 0,
+            });
+        }
     }
 
     /// The window plan: the first table read in order a window at a time, each join reading

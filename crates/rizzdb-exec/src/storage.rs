@@ -459,7 +459,7 @@ impl Storage for Txn<'_> {
                 txn: self,
                 def,
                 range: Some(range.clone()),
-                ask: 256,
+                ask: KEY_ORDER_FIRST_ROWS,
                 columns,
                 read,
                 key_at,
@@ -780,10 +780,23 @@ const KEY_ORDER_BATCH_BYTES: usize = 256 * 1024;
 /// The most rows of one primary-key-order chunk.
 const KEY_ORDER_MAX_ROWS: usize = 1024;
 
-/// The rows to ask of the chunk after `batch`: twice `ask`, at most as many as fit in
-/// [`KEY_ORDER_BATCH_BYTES`] at `batch`'s row width (at least 1).
+/// The rows of a primary-key-order read's first chunk, read before the rows' width is known:
+/// few, so a range of wide rows holds a few rows, not a full chunk, before it is sized.
+const KEY_ORDER_FIRST_ROWS: usize = 4;
+
+/// The rows of the second chunk at most: the first chunk only measures the width.
+const KEY_ORDER_SECOND_ROWS: usize = 256;
+
+/// The rows to ask of the chunk after `batch`: twice `ask` ([`KEY_ORDER_SECOND_ROWS`] after
+/// the first chunk), at most as many as fit in [`KEY_ORDER_BATCH_BYTES`] at `batch`'s row width
+/// (at least 1).
 fn next_ask(ask: usize, batch: &Batch) -> usize {
-    let doubled = ask.saturating_mul(2).min(KEY_ORDER_MAX_ROWS);
+    let grown = if ask <= KEY_ORDER_FIRST_ROWS {
+        KEY_ORDER_SECOND_ROWS
+    } else {
+        ask.saturating_mul(2)
+    };
+    let doubled = grown.min(KEY_ORDER_MAX_ROWS);
     if batch.row_ids.is_empty() {
         return doubled;
     }
