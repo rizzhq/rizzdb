@@ -798,6 +798,24 @@ impl Statement {
         }
     }
 
+    /// Numbers the table scans with parameter ranges from `next` on (`Env::scans`).
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+        match self {
+            Self::Plan(p) => p.number_scans(next),
+            Self::WithSubqueries { subs, probe, .. } => {
+                probe.number_scans(next);
+                subs.iter_mut().for_each(|s| s.plan.number_scans(next));
+            }
+            Self::Apply(a) => {
+                a.input.number_scans(next);
+                a.subs
+                    .iter_mut()
+                    .for_each(|c| c.sub.plan.number_scans(next));
+            }
+            Self::TableFunc(_) => {}
+        }
+    }
+
     pub(crate) fn limit_without_order(&self) -> bool {
         match self {
             Self::Plan(p) => p.limit_without_order(),
@@ -1741,6 +1759,7 @@ impl Apply {
                             params.extend(key.iter().cloned());
                             let inner = Env {
                                 params: &params,
+                                scans: &[],
                                 ..env
                             };
                             let (v, set) = c.sub.value(inner, storage)?;

@@ -223,7 +223,8 @@ pub(super) fn explain(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> 
     let plan = rizzdb_exec::prepare(&bound)?.ok_or_else(not_covered)?;
     let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
-        plan.explain(&params, ctx, storage).map(|(text, _)| text)
+        plan.explain(params.values(), ctx, storage)
+            .map(|(text, _)| text)
     })
 }
 

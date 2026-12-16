@@ -90,9 +90,14 @@ struct TableSource {
     /// Whether the outputs read any of `columns` (else only the filter does).
     outputs_read: bool,
     facts: Facts,
-    /// The conjuncts a table scan applies, and whether they are all of the filter's.
+    /// The conjuncts a table scan applies, and whether they are all of the filter's once the
+    /// parameter ranges apply too.
     scan: crate::storage::ScanFilters,
     scanned_exact: bool,
+    /// The comparisons with a parameter the scan adds to `scan` once their values are known,
+    /// and the scan's number in [`Env::scans`] when there are any.
+    params: Vec<crate::access::ParamRange>,
+    scan_number: Option<usize>,
     /// The full-text calls, computed as the columns after `columns`.
     fts: Option<Fts>,
     /// The columns a read other than the scan reads: `columns`, then the JSON columns the
@@ -105,8 +110,23 @@ struct TableSource {
 impl TableSource {
     /// Whether the scan's filters are the whole filter and the storage keeps only the rows
     /// that pass them.
-    fn scan_answers(&self, storage: &dyn Storage) -> bool {
-        self.scanned_exact && storage.scan_filters_rows(self.table)
+    fn scan_answers(&self, env: &Env<'_>, storage: &dyn Storage) -> bool {
+        self.scanned_exact
+            && (self.params.is_empty()
+                || self.scan_number.is_some_and(|i| i < env.scans.len())
+                    && crate::access::param_ranges_apply(&self.params, env.params))
+            && storage.scan_filters_rows(self.table)
+    }
+
+    /// The filters a table scan applies under `env`: with the parameter ranges where `env`
+    /// holds the statement's parameters.
+    fn scan_filters<'a>(&'a self, env: &Env<'a>) -> &'a crate::storage::ScanFilters {
+        match self.scan_number.and_then(|i| env.scans.get(i)) {
+            Some(cell) => cell.get_or_init(|| {
+                crate::access::with_param_ranges(&self.scan, &self.params, env.params)
+            }),
+            None => &self.scan,
+        }
     }
 }
 
@@ -300,7 +320,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 .filter(|s| **s < base)
                 .map(|s| slots[*s])
                 .collect();
-            let (mut scan, scanned_exact) = facts.scan_filters(def, &slots);
+            let (mut scan, scanned_exact, params) = facts.scan_filters(def, &slots);
             let mut fetch: Vec<ColumnId> = columns.clone();
             let sources = projs
                 .iter()
@@ -329,6 +349,8 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 facts,
                 scan,
                 scanned_exact,
+                params,
+                scan_number: None,
                 fts,
                 fetch,
                 sources,
@@ -592,6 +614,23 @@ impl SelectPlan {
                 Source::Union(u) => u.arms.iter().any(|p| p.calls(names)),
                 _ => false,
             }
+    }
+
+    /// Numbers the table scans with parameter ranges from `next` on ([`Env::scans`]).
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+        match &mut self.source {
+            Source::Table(t) => {
+                if !t.params.is_empty() {
+                    t.scan_number = Some(*next);
+                    *next += 1;
+                }
+            }
+            Source::OneRow => {}
+            Source::Aggregate(a) => a.number_scans(next),
+            Source::Join(j) => j.number_scans(next),
+            Source::Derived(d) => d.number_scans(next),
+            Source::Union(u) => u.arms.iter_mut().for_each(|p| p.number_scans(next)),
+        }
     }
 
     pub(crate) fn limit_without_order(&self) -> bool {
@@ -947,7 +986,7 @@ impl SelectPlan {
             }
         };
         let full = matches!(read, Read::Full);
-        let exact = exact || (full && t.scan_answers(storage));
+        let exact = exact || (full && t.scan_answers(env, storage));
         if !exact {
             filter(out);
         }
@@ -1149,8 +1188,8 @@ impl SelectPlan {
         let keyed = keys.map(|(slot, values)| t.facts.with_in(slot, values));
         let facts = keyed.as_ref().unwrap_or(&t.facts);
         let (read, exact) = choose(facts, &target, keep, env, storage)?;
-        let exact =
-            exact || (matches!(read, Read::Full) && keyed.is_none() && t.scan_answers(storage));
+        let exact = exact
+            || (matches!(read, Read::Full) && keyed.is_none() && t.scan_answers(env, storage));
         // A read that answers the filter reads no column the outputs do not.
         let columns = if exact && !t.outputs_read && !matches!(read, Read::Full) {
             &[]
@@ -1196,12 +1235,12 @@ impl SelectPlan {
             Read::Stop(index, ranges, stop) => {
                 // Without the filter, the scan's rows (the filter runs after either read).
                 let Some(filter) = filter else {
-                    return storage.scan(t.table, columns, &t.scan);
+                    return storage.scan(t.table, columns, t.scan_filters(env));
                 };
                 let batches = stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?;
                 Box::new(batches.into_iter().map(Ok))
             }
-            Read::Full => storage.scan(t.table, columns, &t.scan)?,
+            Read::Full => storage.scan(t.table, columns, t.scan_filters(env))?,
             Read::Nothing => Box::new(std::iter::empty()),
             Read::Points(keys) => {
                 Box::new(std::iter::once(storage.pk_points(t.table, &keys, columns)))
@@ -1211,7 +1250,9 @@ impl SelectPlan {
             // An index that stopped covering the snapshot since the choice: the scan reads
             // the same rows.
             Read::Bitmap(scan) => match storage.bitmap_scan(&scan, columns) {
-                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &t.scan)?,
+                Err(Error::NotCovered { .. }) => {
+                    storage.scan(t.table, columns, t.scan_filters(env))?
+                }
                 other => Box::new(std::iter::once(other)),
             },
             Read::Rows(ids, _) => {
