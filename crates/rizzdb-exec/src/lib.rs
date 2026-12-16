@@ -49,6 +49,25 @@ pub struct Prepared {
     params: Vec<DataType>,
     columns: Vec<(String, DataType)>,
     plan: subquery::Statement,
+    /// What the plan calls, found once at prepare.
+    calls: Calls,
+}
+
+/// Which functions a plan calls that the caller answers from outside the plan: the clock and
+/// the system catalog.
+#[derive(Clone, Copy, Debug)]
+struct Calls {
+    clock: bool,
+    catalog: bool,
+}
+
+impl Calls {
+    fn of(plan_calls: impl Fn(&[&str]) -> bool) -> Self {
+        Self {
+            clock: plan_calls(&select::CLOCK_FUNCTIONS),
+            catalog: plan_calls(&funcs::CATALOG_FUNCTIONS),
+        }
+    }
 }
 
 /// The output batches of an execution, pulled one at a time; dropping it stops the reads.
@@ -72,6 +91,7 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     Ok(subquery::plan(&select, &q.columns).map(|plan| Prepared {
         params: q.params.clone(),
         columns: q.columns.clone(),
+        calls: Calls::of(|names| plan.calls(names)),
         plan,
     }))
 }
@@ -85,6 +105,7 @@ pub use storage::Writer;
 pub struct PreparedWrite {
     params: Vec<DataType>,
     plan: dml::Write,
+    calls: Calls,
 }
 
 /// Prepares the write `stmt` against `writer`'s catalog, or `None` when it is not a write or
@@ -100,6 +121,7 @@ pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Optio
             decorrelate::decorrelate(&mut d.target);
             dml::plan_delete(&d, writer).map(|plan| PreparedWrite {
                 params: d.params.clone(),
+                calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })
         }
@@ -108,6 +130,7 @@ pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Optio
             decorrelate::decorrelate(&mut u.target);
             dml::plan_update(&u, writer).map(|plan| PreparedWrite {
                 params: u.params.clone(),
+                calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })
         }
@@ -118,6 +141,7 @@ pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Optio
             }
             dml::plan_insert(&i, writer)?.map(|plan| PreparedWrite {
                 params: i.params.clone(),
+                calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })
         }
@@ -135,14 +159,14 @@ impl PreparedWrite {
     /// Whether the statement reads the statement time.
     #[must_use]
     pub fn reads_clock(&self) -> bool {
-        self.plan.calls(&select::CLOCK_FUNCTIONS)
+        self.calls.clock
     }
 
     /// Whether the statement calls a function that reads the system catalog
     /// ([`funcs::CATALOG_FUNCTIONS`]), which the context's catalog functions answer.
     #[must_use]
     pub fn calls_catalog(&self) -> bool {
-        self.plan.calls(&funcs::CATALOG_FUNCTIONS)
+        self.calls.catalog
     }
 
     /// The table the statement writes.
@@ -204,7 +228,10 @@ impl PreparedWrite {
 }
 
 /// `params` as values of the parameter types `types`.
-fn bind_param_values(types: &[DataType], params: &[Value]) -> Result<Vec<Value>> {
+fn bind_param_values<'a>(
+    types: &[DataType],
+    params: &'a [Value],
+) -> Result<std::borrow::Cow<'a, [Value]>> {
     if params.len() < types.len() {
         return Err(Error::InvalidQuery {
             message: format!(
@@ -213,6 +240,10 @@ fn bind_param_values(types: &[DataType], params: &[Value]) -> Result<Vec<Value>>
                 params.len()
             ),
         });
+    }
+    let admitted = |(v, dt): (&Value, &DataType)| *v == Value::Null || dt.admits(v);
+    if params.iter().zip(types).all(admitted) {
+        return Ok(std::borrow::Cow::Borrowed(params));
     }
     params
         .iter()
@@ -223,7 +254,8 @@ fn bind_param_values(types: &[DataType], params: &[Value]) -> Result<Vec<Value>>
             }
             _ => Ok(v.clone()),
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()
+        .map(std::borrow::Cow::Owned)
 }
 
 impl Prepared {
@@ -243,14 +275,14 @@ impl Prepared {
     /// `CURRENT_DATE`).
     #[must_use]
     pub fn reads_clock(&self) -> bool {
-        self.plan.calls(&select::CLOCK_FUNCTIONS)
+        self.calls.clock
     }
 
     /// Whether the statement calls a function that reads the system catalog
     /// ([`funcs::CATALOG_FUNCTIONS`]), which the context's catalog functions answer.
     #[must_use]
     pub fn calls_catalog(&self) -> bool {
-        self.plan.calls(&funcs::CATALOG_FUNCTIONS)
+        self.calls.catalog
     }
 
     /// Whether a `LIMIT` or `OFFSET` applies without `ORDER BY`, so which rows it returns is
@@ -271,7 +303,7 @@ impl Prepared {
     ///
     /// Too few values, or a value that does not cast to its parameter's type.
     pub fn bind_params(&self, params: &[Value]) -> Result<Vec<Value>> {
-        bind_param_values(&self.params, params)
+        bind_param_values(&self.params, params).map(std::borrow::Cow::into_owned)
     }
 
     /// Runs the statement with `params` (as [`Prepared::bind_params`] returns them) over
@@ -306,7 +338,7 @@ impl Prepared {
         ctx: &QueryCtx,
         storage: &dyn Storage,
     ) -> Result<ResultSet> {
-        let params = self.bind_params(params)?;
+        let params = bind_param_values(&self.params, params)?;
         let mut held = rizzdb_core::ctx::Reservation::new(ctx);
         let mut batches = Vec::new();
         for batch in self.execute(&params, ctx, storage)? {
