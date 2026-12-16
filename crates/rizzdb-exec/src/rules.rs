@@ -75,3 +75,71 @@ pub fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
     }
     statement_exprs(b).try_for_each(|e| walk(e, false))
 }
+
+/// The error a statement the planner does not cover raises: a full-text call over a join, a
+/// grouping error, an aggregate in `WHERE`, or an aggregate nested in another. Run only when
+/// planning found no plan, so a covered statement pays nothing for it.
+///
+/// # Errors
+///
+/// `InvalidQuery` for the first such shape, in that order.
+pub(crate) fn uncovered_error(b: &BoundSelect) -> Result<()> {
+    let has = |hit: &dyn Fn(&TypedExpr) -> bool| {
+        statement_exprs(b).any(|e| {
+            let mut found = false;
+            crate::select::walk(e, |n| found |= hit(n));
+            found
+        })
+    };
+    if !b.joins.is_empty()
+        && has(&|n| matches!(n, TypedExpr::Func { name, .. } if crate::fts::is_fts(name)))
+    {
+        return Err(invalid(
+            "fts_match / MATCH ... AGAINST / bm25 are currently supported on single-table queries",
+        ));
+    }
+    if crate::aggregate::aggregates(b) {
+        rizzdb_sql::grouping::AggregatePlan::from_bound(b)?;
+    }
+    let mut out = Ok(());
+    if let Some(f) = &b.filter {
+        crate::select::walk(f, |n| {
+            if out.is_ok() {
+                out = aggregate_call(n).map_or(Ok(()), Err);
+            }
+        });
+    }
+    for e in statement_exprs(b) {
+        crate::select::walk(e, |n| {
+            if out.is_ok() && aggregate_call(n).is_some() {
+                n.for_each_child(|c| {
+                    crate::select::walk(c, |m| {
+                        if out.is_ok() {
+                            out = aggregate_call(m).map_or(Ok(()), Err);
+                        }
+                    });
+                });
+            }
+        });
+    }
+    out
+}
+
+/// The error evaluating `e` row by row raises when it is an aggregate call.
+fn aggregate_call(e: &TypedExpr) -> Option<Error> {
+    match e {
+        TypedExpr::Agg { .. } => Some(invalid(
+            "unexpected unlowered aggregate in typed expression",
+        )),
+        TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => Some(invalid(
+            "aggregate function STRING_AGG is not allowed in this clause",
+        )),
+        _ => None,
+    }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::InvalidQuery {
+        message: message.to_owned(),
+    }
+}

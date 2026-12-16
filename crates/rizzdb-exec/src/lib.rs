@@ -88,7 +88,11 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     rules::check_outer_aggregates(&q.select)?;
     subquery::check_grouping(&select)?;
     decorrelate::decorrelate(&mut select);
-    Ok(subquery::plan(&select, &q.columns).map(|plan| Prepared {
+    let Some(plan) = subquery::plan(&select, &q.columns) else {
+        rules::uncovered_error(&select)?;
+        return Ok(None);
+    };
+    Ok(Some(Prepared {
         params: q.params.clone(),
         columns: q.columns.clone(),
         calls: Calls::of(|names| plan.calls(names)),

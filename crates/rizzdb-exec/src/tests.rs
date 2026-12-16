@@ -154,6 +154,35 @@ fn uncovered_shapes_prepare_to_none() {
 }
 
 #[test]
+fn statements_the_planner_rejects_raise_their_errors_when_prepared() {
+    let e = engine();
+    let txn = e.begin_read_only();
+    let unlowered = "unexpected unlowered aggregate in typed expression";
+    let ungrouped = "column \"v\" must appear in GROUP BY";
+    for (sql, message) in [
+        ("SELECT v FROM t WHERE COUNT(*) > 1", unlowered),
+        (
+            "SELECT v FROM t WHERE STRING_AGG(v, ',') = 'a'",
+            "aggregate function STRING_AGG is not allowed in this clause",
+        ),
+        ("SELECT SUM(COUNT(*)) FROM t", unlowered),
+        ("SELECT SUM(COUNT(n)) FROM t", unlowered),
+        ("SELECT v, COUNT(*) FROM t GROUP BY k", ungrouped),
+        ("SELECT v FROM t ORDER BY SUM(n) DESC", ungrouped),
+        (
+            "SELECT a.k, BM25() FROM t a JOIN t b ON a.k = b.k WHERE FTS_MATCH('x')",
+            "fts_match / MATCH ... AGAINST / bm25 are currently supported on single-table queries",
+        ),
+    ] {
+        let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
+        match prepare(&bound) {
+            Err(Error::InvalidQuery { message: m }) => assert_eq!(m, message, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn early_stop_and_memory_limit() {
     let e = engine();
     let txn = e.begin_read_only();
