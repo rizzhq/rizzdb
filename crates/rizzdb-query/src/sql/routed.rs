@@ -108,10 +108,15 @@ pub(super) fn query(
         }
     }?;
     let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
-    let ctx =
+    let mut ctx =
         rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
             .with_cancel_check(crate::budget::check_cancel);
-    Some(plan.execute_all(params, &ctx, txn))
+    if plan.calls_catalog() {
+        let snap = pg_catalog::CatalogFnSnapshot::of(reader);
+        ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
+    }
+    let storage = super::catalog_storage::CatalogStorage::new(reader, txn);
+    Some(plan.execute_all(params, &ctx, &storage))
 }
 
 /// The plan of `stmt` from the plan cache, planned and cached on a miss.
@@ -135,10 +140,7 @@ fn lookup(
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     let prepared = rizzdb_exec::prepare(&bound)?;
-    // System tables are not the new engine's scan sources yet.
-    let prepared = prepared
-        .filter(|p| !p.tables().any(pg_catalog::CatalogView::is_view))
-        .map(Arc::new);
+    let prepared = prepared.map(Arc::new);
     cache().insert(key, prepared.clone());
     Ok(prepared)
 }
@@ -241,7 +243,8 @@ fn plan_write(
     let cat = pg_catalog::CatalogReader::new(txn);
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
+    // A write reads the transaction alone: no catalog views or catalog functions.
     Ok(rizzdb_exec::prepare_write(&bound, txn)?
-        .filter(|p| !p.tables().any(pg_catalog::CatalogView::is_view))
+        .filter(|p| !p.calls_catalog() && !p.tables().any(pg_catalog::CatalogView::is_view))
         .map(Arc::new))
 }

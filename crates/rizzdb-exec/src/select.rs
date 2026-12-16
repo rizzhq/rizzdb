@@ -492,7 +492,11 @@ pub(crate) fn covered(e: &TypedExpr) -> bool {
         | TypedExpr::ArraySubquery { .. }
         | TypedExpr::UnresolvedColumn(_) => ok = false,
         TypedExpr::Column(b) if b.depth != 0 => ok = false,
-        TypedExpr::Func { name, .. } if name != "COALESCE" && !crate::funcs::is_scalar(name) => {
+        TypedExpr::Func { name, .. }
+            if name != "COALESCE"
+                && !crate::funcs::is_scalar(name)
+                && !crate::funcs::CATALOG_FUNCTIONS.contains(&name.as_str()) =>
+        {
             ok = false;
         }
         _ => {}
@@ -520,30 +524,33 @@ fn collect_slots(e: &TypedExpr, out: &mut Vec<usize>) {
     });
 }
 
-/// Whether `e` reads the statement time.
-pub(crate) fn reads_clock_expr(e: &TypedExpr) -> bool {
-    let mut clock = false;
+/// The functions that read the statement time.
+pub(crate) const CLOCK_FUNCTIONS: [&str; 3] = ["NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE"];
+
+/// Whether `e` calls one of the functions `names`.
+pub(crate) fn calls_expr(e: &TypedExpr, names: &[&str]) -> bool {
+    let mut found = false;
     walk(e, |n| {
         if let TypedExpr::Func { name, .. } = n
-            && matches!(name.as_str(), "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_DATE")
+            && names.contains(&name.as_str())
         {
-            clock = true;
+            found = true;
         }
     });
-    clock
+    found
 }
 
 impl SelectPlan {
-    pub(crate) fn reads_clock(&self) -> bool {
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
         self.outputs
             .iter()
             .chain(self.filter.iter())
-            .any(reads_clock_expr)
+            .any(|e| calls_expr(e, names))
             || match &self.source {
-                Source::Aggregate(a) => a.reads_clock(),
-                Source::Join(j) => j.reads_clock(),
-                Source::Derived(d) => d.reads_clock(),
-                Source::Union(u) => u.arms.iter().any(SelectPlan::reads_clock),
+                Source::Aggregate(a) => a.calls(names),
+                Source::Join(j) => j.calls(names),
+                Source::Derived(d) => d.calls(names),
+                Source::Union(u) => u.arms.iter().any(|p| p.calls(names)),
                 _ => false,
             }
     }

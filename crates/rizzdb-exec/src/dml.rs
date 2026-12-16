@@ -489,10 +489,10 @@ impl Returning {
         &self.columns
     }
 
-    fn reads_clock(&self) -> bool {
+    fn calls(&self, names: &[&str]) -> bool {
         self.items.iter().any(|i| match i {
             Item::Wildcard => false,
-            Item::Expr { expr, .. } => crate::select::reads_clock_expr(expr),
+            Item::Expr { expr, .. } => crate::select::calls_expr(expr, names),
         })
     }
 }
@@ -506,48 +506,48 @@ impl Write {
         }
     }
 
-    pub(crate) fn reads_clock(&self) -> bool {
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
         match self {
             Self::Delete(d) => {
-                d.target.reads_clock() || d.returning.as_ref().is_some_and(Returning::reads_clock)
+                d.target.calls(names) || d.returning.as_ref().is_some_and(|r| r.calls(names))
             }
             Self::Update(u) => {
-                u.target.reads_clock()
-                    || u.returning.as_ref().is_some_and(Returning::reads_clock)
-                    || checks_read_clock(&u.checks)
+                u.target.calls(names)
+                    || u.returning.as_ref().is_some_and(|r| r.calls(names))
+                    || checks_call(&u.checks, names)
                     || u.assigns.iter().any(|a| match a {
                         Assign::Default(d) => d
                             .as_ref()
-                            .is_some_and(|(_, e)| crate::select::reads_clock_expr(e)),
+                            .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                         Assign::Literal(_) => false,
-                        Assign::Expr(e) => crate::select::reads_clock_expr(&e.expr),
+                        Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
                     })
             }
             Self::Insert(i) => {
-                i.returning.as_ref().is_some_and(Returning::reads_clock)
-                    || checks_read_clock(&i.checks)
+                i.returning.as_ref().is_some_and(|r| r.calls(names))
+                    || checks_call(&i.checks, names)
                     || i.conflict
                         .as_ref()
                         .and_then(|c| c.update.as_ref())
                         .is_some_and(|u| {
                             u.filter
                                 .as_ref()
-                                .is_some_and(|f| crate::select::reads_clock_expr(&f.expr))
+                                .is_some_and(|f| crate::select::calls_expr(&f.expr, names))
                                 || u.assigns.iter().any(|a| match a {
                                     Assign::Default(d) => d
                                         .as_ref()
-                                        .is_some_and(|(_, e)| crate::select::reads_clock_expr(e)),
+                                        .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                                     Assign::Literal(_) => false,
-                                    Assign::Expr(e) => crate::select::reads_clock_expr(&e.expr),
+                                    Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
                                 })
                         })
                     || i.defaults
                         .values()
-                        .any(|(_, e)| crate::select::reads_clock_expr(e))
+                        .any(|(_, e)| crate::select::calls_expr(e, names))
                     || match &i.source {
-                        InsertSource::Select(s) => s.reads_clock(),
+                        InsertSource::Select(s) => s.calls(names),
                         InsertSource::Values(rows) => rows.iter().flatten().any(|a| match a {
-                            Assign::Expr(e) => crate::select::reads_clock_expr(&e.expr),
+                            Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
                             _ => false,
                         }),
                     }
@@ -983,10 +983,10 @@ impl Insert {
     }
 }
 
-fn checks_read_clock(checks: &[(Option<String>, RowSlots)]) -> bool {
+fn checks_call(checks: &[(Option<String>, RowSlots)], names: &[&str]) -> bool {
     checks
         .iter()
-        .any(|(_, c)| crate::select::reads_clock_expr(&c.expr))
+        .any(|(_, c)| crate::select::calls_expr(&c.expr, names))
 }
 
 /// Checks the table's `CHECK` constraints over `values` (indexed by column id): `TRUE` and

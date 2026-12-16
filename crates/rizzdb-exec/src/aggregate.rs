@@ -203,8 +203,8 @@ impl Aggregate {
         self.input.tables()
     }
 
-    pub(crate) fn reads_clock(&self) -> bool {
-        self.input.reads_clock()
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
+        self.input.calls(names)
     }
 
     /// The aggregate rows and the memory they hold: by the column kernels where they fold

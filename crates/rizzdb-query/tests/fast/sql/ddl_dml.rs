@@ -4832,3 +4832,59 @@ fn dropping_a_table_written_after_the_snapshot_conflicts() {
         );
     }
 }
+
+#[test]
+fn catalog_oid_columns_take_quoted_integers_and_catalog_functions_read_the_snapshot() {
+    let engine = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).expect("engine");
+    execute_sql(&engine, "CREATE TABLE oid_t (id INT PRIMARY KEY, n INT)").expect("create");
+    let oid = match query_rows(
+        &engine,
+        "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'oid_t'",
+    )
+    .as_slice()
+    {
+        [row] => row[0].clone(),
+        other => panic!("one pg_class row expected, got {other:?}"),
+    };
+    let Value::Int64(oid) = oid else {
+        panic!("an integer oid expected, got {oid:?}");
+    };
+    // A quoted integer compared with an object-identifier column reads as an oid, on either
+    // side and through a join.
+    for sql in [
+        format!("SELECT relname FROM pg_catalog.pg_class WHERE oid = '{oid}'"),
+        format!("SELECT relname FROM pg_catalog.pg_class WHERE '{oid}' = oid"),
+        format!(
+            "SELECT c.relname FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+             WHERE a.attrelid = '{oid}' AND a.attname = 'n'"
+        ),
+    ] {
+        assert_eq!(
+            query_rows(&engine, &sql),
+            vec![vec![Value::text("oid_t")]],
+            "{sql}"
+        );
+    }
+    // Catalog functions read the statement's catalog.
+    assert_eq!(
+        query_rows(
+            &engine,
+            &format!(
+                "SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint \
+                 WHERE conrelid = '{oid}'"
+            ),
+        ),
+        vec![vec![Value::text("PRIMARY KEY (id)")]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT to_regclass('oid_t')"),
+        vec![vec![Value::Int64(oid)]]
+    );
+    // A user table's integer column keeps strict typing.
+    execute_sql(&engine, "INSERT INTO oid_t VALUES (1, 5)").expect("insert");
+    assert!(
+        execute_sql(&engine, "SELECT id FROM oid_t WHERE n = '5'").is_err(),
+        "a quoted integer against a user column must not coerce"
+    );
+}

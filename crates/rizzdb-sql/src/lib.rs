@@ -65,6 +65,12 @@ pub trait CatalogLookup {
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// Returns the snapshot's [`TableDef`] for `table`.
     fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>>;
+    /// Whether column `column` of `table` holds object identifiers, which take a quoted
+    /// integer literal in a comparison as PostgreSQL's `oid` input does.
+    fn oid_column(&self, table: TableId, column: &str) -> bool {
+        let _ = (table, column);
+        false
+    }
 }
 
 /// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced

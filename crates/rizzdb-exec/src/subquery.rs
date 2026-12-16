@@ -569,16 +569,16 @@ impl Sub {
 }
 
 impl Statement {
-    pub(crate) fn reads_clock(&self) -> bool {
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
         match self {
-            Self::Plan(p) => p.reads_clock(),
+            Self::Plan(p) => p.calls(names),
             Self::WithSubqueries { subs, probe, .. } => {
-                probe.reads_clock() || subs.iter().any(|s| s.plan.reads_clock())
+                probe.calls(names) || subs.iter().any(|s| s.plan.calls(names))
             }
             Self::Apply(a) => {
-                a.input.reads_clock() || a.subs.iter().any(|c| c.sub.plan.reads_clock())
+                a.input.calls(names) || a.subs.iter().any(|c| c.sub.plan.calls(names))
             }
-            Self::TableFunc(f) => f.args.iter().any(crate::select::reads_clock_expr),
+            Self::TableFunc(f) => f.args.iter().any(|e| crate::select::calls_expr(e, names)),
         }
     }
 

@@ -187,7 +187,7 @@ impl CatalogView {
         Self::from_table_id(id).is_some()
     }
 
-    fn from_table_id(id: TableId) -> Option<Self> {
+    pub(super) fn from_table_id(id: TableId) -> Option<Self> {
         let raw = id.get();
         let offset = raw.checked_sub(CATALOG_TABLE_ID_BASE)?;
         match offset {
@@ -775,31 +775,15 @@ fn format_fk_constraintdef(
 /// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, and `::regclass`
 /// (ADR-0057).
 #[derive(Default)]
-struct CatalogFnSnapshot {
+pub(super) struct CatalogFnSnapshot {
     constraint_defs: HashMap<i64, String>,
     index_defs: HashMap<i64, String>,
     table_names: HashMap<i64, String>,
 }
 
-thread_local! {
-    static CATALOG_FN_SNAPSHOT: RefCell<Option<CatalogFnSnapshot>> = const { RefCell::new(None) };
-}
-
-/// RAII guard installing snapshot-scoped `pg_get_constraintdef`/`pg_get_indexdef`/`::regclass`
-/// definitions for catalog queries.
-pub(super) struct CatalogFnGuard {
-    prev: Option<CatalogFnSnapshot>,
-    active: bool,
-}
-
-impl CatalogFnGuard {
-    pub(super) fn enter_if_needed(reader: &impl Reader, select: &SelectStmt) -> Self {
-        if !select_needs_catalog_fn_ctx(select) {
-            return Self {
-                prev: None,
-                active: false,
-            };
-        }
+impl CatalogFnSnapshot {
+    /// The definitions and names of the catalog `reader` sees.
+    pub(super) fn of(reader: &(impl Reader + ?Sized)) -> Self {
         let tables = reader.live_tables();
         let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
         let mut snap = CatalogFnSnapshot::default();
@@ -831,6 +815,60 @@ impl CatalogFnGuard {
                 );
             }
         }
+        snap
+    }
+
+    pub(super) fn constraintdef(&self, oid: i64) -> Option<String> {
+        self.constraint_defs.get(&oid).cloned()
+    }
+
+    pub(super) fn indexdef(&self, oid: i64) -> Option<String> {
+        self.index_defs.get(&oid).cloned()
+    }
+
+    pub(super) fn regclass(&self, oid: i64) -> Option<String> {
+        self.table_names.get(&oid).cloned()
+    }
+
+    /// The OID of the relation `name` (optionally `public.`-qualified or quoted) names.
+    pub(super) fn regclass_oid(&self, name: &str) -> Option<i64> {
+        let trimmed = name.trim();
+        let bare = trimmed
+            .strip_prefix("public.")
+            .or_else(|| trimmed.strip_prefix("PUBLIC."))
+            .unwrap_or(trimmed);
+        let target = if bare.len() >= 2 && bare.starts_with('"') && bare.ends_with('"') {
+            bare[1..bare.len() - 1].replace("\"\"", "\"")
+        } else {
+            bare.to_ascii_lowercase()
+        };
+        self.table_names
+            .iter()
+            .find(|(_, v)| **v == target)
+            .map(|(k, _)| *k)
+    }
+}
+
+thread_local! {
+    static CATALOG_FN_SNAPSHOT: RefCell<Option<CatalogFnSnapshot>> = const { RefCell::new(None) };
+}
+
+/// RAII guard installing snapshot-scoped `pg_get_constraintdef`/`pg_get_indexdef`/`::regclass`
+/// definitions for catalog queries.
+pub(super) struct CatalogFnGuard {
+    prev: Option<CatalogFnSnapshot>,
+    active: bool,
+}
+
+impl CatalogFnGuard {
+    pub(super) fn enter_if_needed(reader: &impl Reader, select: &SelectStmt) -> Self {
+        if !select_needs_catalog_fn_ctx(select) {
+            return Self {
+                prev: None,
+                active: false,
+            };
+        }
+        let snap = CatalogFnSnapshot::of(reader);
         let prev = CATALOG_FN_SNAPSHOT.with(|cell| cell.borrow_mut().replace(snap));
         Self { prev, active: true }
     }
@@ -847,49 +885,13 @@ impl Drop for CatalogFnGuard {
     }
 }
 
-pub(super) fn lookup_constraintdef(oid: i64) -> Option<String> {
-    CATALOG_FN_SNAPSHOT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|snap| snap.constraint_defs.get(&oid).cloned())
-    })
-}
-
-pub(super) fn lookup_indexdef(oid: i64) -> Option<String> {
-    CATALOG_FN_SNAPSHOT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|snap| snap.index_defs.get(&oid).cloned())
-    })
-}
-
-pub(super) fn lookup_regclass(oid: i64) -> Option<String> {
-    CATALOG_FN_SNAPSHOT.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|snap| snap.table_names.get(&oid).cloned())
-    })
+/// `f` of the catalog snapshot the executing statement installed, if any.
+pub(super) fn with_snapshot<T>(f: impl FnOnce(Option<&CatalogFnSnapshot>) -> T) -> T {
+    CATALOG_FN_SNAPSHOT.with(|cell| f(cell.borrow().as_ref()))
 }
 
 pub(super) fn lookup_regclass_oid(name: &str) -> Option<i64> {
-    let trimmed = name.trim();
-    let bare = trimmed
-        .strip_prefix("public.")
-        .or_else(|| trimmed.strip_prefix("PUBLIC."))
-        .unwrap_or(trimmed);
-    let target = if bare.len() >= 2 && bare.starts_with('"') && bare.ends_with('"') {
-        bare[1..bare.len() - 1].replace("\"\"", "\"")
-    } else {
-        bare.to_ascii_lowercase()
-    };
-    CATALOG_FN_SNAPSHOT.with(|cell| {
-        cell.borrow().as_ref().and_then(|snap| {
-            snap.table_names
-                .iter()
-                .find(|(_, v)| **v == target)
-                .map(|(k, _)| *k)
-        })
-    })
+    with_snapshot(|snap| snap.and_then(|s| s.regclass_oid(name)))
 }
 
 fn select_needs_catalog_fn_ctx(select: &SelectStmt) -> bool {
@@ -1788,7 +1790,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
         }
     }
 
-    fn materialize_batch(&self, view: CatalogView, columns: &[ColumnId]) -> Batch {
+    pub(super) fn materialize_batch(&self, view: CatalogView, columns: &[ColumnId]) -> Batch {
         let schema = view.schema_cols();
         let rows = self.materialize_rows(view);
         let row_ids: Vec<RowId> = (0..rows.len() as u64).map(RowId::new).collect();
@@ -2596,7 +2598,7 @@ fn expr_references_catalog(expr: &SqlExpr) -> bool {
     }
 }
 
-fn is_catalog_oid_col(name: &str) -> bool {
+pub(super) fn is_catalog_oid_col(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "oid"

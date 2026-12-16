@@ -413,7 +413,9 @@ flowchart TD
 - **Virtual system catalogs ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)):**
   `pg_catalog.*` and `information_schema.*` tables are synthesized on demand from the active MVCC
   catalog snapshot so PostgreSQL clients and ORMs (`psql`, `psycopg`, `sqlx`, SQLAlchemy, Drizzle)
-  introspect schemas transactionally.
+  introspect schemas transactionally. To the new engine they are ordinary scan sources of its
+  `Storage`, and catalog functions are a `QueryCtx` capability over the statement's catalog
+  snapshot (ADR-0079); object-identifier columns compare with quoted integers.
 
 ## 9. Deployment Modes & Client Interfaces
 
