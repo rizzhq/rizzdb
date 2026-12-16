@@ -7,7 +7,6 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use rizzdb_query::{Query, col, lit, sum};
 //! use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
 //! use rizzdb_log::SimVfs;
 //! use rizzdb_txn::{Engine, EngineConfig};
@@ -38,17 +37,14 @@
 //! }
 //! txn.commit()?;
 //!
-//! let q = Query::table("items")
-//!     .filter(col("category").eq(lit("books")))
-//!     .group_by(["category"])
-//!     .agg(sum("value"));
+//! let q = "SELECT category, sum(value) FROM items WHERE category = 'books' GROUP BY category";
 //! let expected = vec![vec![Value::text("books"), Value::Int64(15)]];
-//! assert_eq!(rizzdb_query::execute(&engine.begin_read_only(), &q)?.to_rows(), expected);
-//! println!("{}", rizzdb_query::explain(&engine.begin_read_only(), &q)?);
+//! let rows = |engine: &Engine| rizzdb_query::execute_sql_query(&engine.begin_read_only(), q);
+//! assert_eq!(rows(&engine)?.to_rows(), expected);
 //!
 //! drop(engine);
 //! let engine = Engine::open(vfs, EngineConfig::default())?;
-//! assert_eq!(rizzdb_query::execute(&engine.begin_read_only(), &q)?.to_rows(), expected);
+//! assert_eq!(rows(&engine)?.to_rows(), expected);
 //! # Ok(())
 //! # }
 //! ```

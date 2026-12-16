@@ -316,6 +316,29 @@ impl Leaf {
     }
 }
 
+/// The leaf's rows up to `cap`, held against `held`, and the rest of its rows when there are
+/// more.
+fn collect_upto<'a>(
+    leaf: &'a Leaf,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    cap: usize,
+    held: &mut Reservation<'_>,
+) -> Result<(Vec<ResultBatch>, Option<select::Rows<'a>>)> {
+    let mut rows = leaf.plan().rows(env, storage)?;
+    let (mut out, mut len) = (Vec::new(), 0);
+    while len <= cap {
+        let Some(rb) = rows.next() else {
+            return Ok((out, None));
+        };
+        let rb = rb?;
+        held.grow(columns_bytes(rb.columns(), rb.len()))?;
+        len += rb.len();
+        out.push(rb);
+    }
+    Ok((out, Some(rows)))
+}
+
 /// The distinct non-`NULL` values of `cols`.
 fn key_values(cols: &[&Column]) -> Vec<Value> {
     let mut seen = HashSet::new();
@@ -1348,7 +1371,9 @@ fn first_join<'a>(
         ([l], [r]) => {
             let (lk, rk) = (leaf0.keyed(storage, *l), leaf1.keyed(storage, *r));
             let (lf, rf) = (!leaf0.pushed.is_empty(), !leaf1.pushed.is_empty());
-            if rk && (!lk || (!rf && lf)) && small(leaf0, rows0) {
+            // A derived table has no estimate: its first rows tell whether it is small.
+            let small0 = small(leaf0, rows0) || leaf0.table.is_none();
+            if rk && (!lk || (!rf && lf)) && small0 {
                 First::DriveLeft
             } else if kind == JoinKind::Inner && lk && (!rk || (!lf && rf)) && small(leaf1, rows1) {
                 First::DriveRight
@@ -1377,6 +1402,24 @@ fn first_join<'a>(
         First::Swapped => {
             let b = build_leaf(env, storage, leaf0, &left_keys, None, held)?;
             (stream(leaf1)?, b, true)
+        }
+        First::DriveLeft if leaf0.table.is_none() => {
+            match collect_upto(leaf0, env, storage, KEY_LOOKUP_MAX_KEYS, held)? {
+                (buf, None) => {
+                    let key_cols: Vec<&Column> =
+                        buf.iter().map(|b| &b.columns()[probe_left[0]]).collect();
+                    let b = build_leaf(env, storage, leaf1, &right_keys, Some(&key_cols), held)?;
+                    (SourceRows::Batches(buf.into_iter()), b, false)
+                }
+                (buf, Some(rest)) => {
+                    let b = build_leaf(env, storage, leaf1, &right_keys, None, held)?;
+                    (
+                        SourceRows::Prefixed(buf.into_iter(), Box::new(rest)),
+                        b,
+                        false,
+                    )
+                }
+            }
         }
         First::DriveLeft => {
             let buf = leaf0.collect(env, storage, None, held)?;
@@ -1423,6 +1466,8 @@ fn first_join<'a>(
 enum SourceRows<'a> {
     Rows(Box<select::Rows<'a>>),
     Batches(std::vec::IntoIter<ResultBatch>),
+    /// Rows already read, then the rest.
+    Prefixed(std::vec::IntoIter<ResultBatch>, Box<select::Rows<'a>>),
     /// An inner join with an empty hashed side: no row.
     Empty,
 }
@@ -1505,6 +1550,13 @@ impl Joined<'_> {
                     SourceRows::Batches(it) => match it.next() {
                         Some(b) => b,
                         None => return Ok(None),
+                    },
+                    SourceRows::Prefixed(first, rest) => match first.next() {
+                        Some(b) => b,
+                        None => match rest.next() {
+                            Some(b) => b?,
+                            None => return Ok(None),
+                        },
                     },
                     SourceRows::Empty => return Ok(None),
                 };
