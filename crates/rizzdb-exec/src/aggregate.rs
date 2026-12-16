@@ -377,17 +377,25 @@ impl Aggregate {
         let mem = Meter::new(env.rc);
         let layout = Layout(&self.positions);
         let mut agg = Aggregator::new(q, &mem);
+        // The row positions a batch is folded with, rebuilt only when a batch's length differs
+        // from the last one's.
+        let mut row_ids: Vec<RowId> = Vec::new();
         for batch in self.input.rows(env, storage)? {
             let batch = batch?;
             let len = batch.len();
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, len as u64);
             if len > 0 {
+                if row_ids.len() != len {
+                    row_ids.clear();
+                    row_ids.extend((0..len as u64).map(RowId::new));
+                }
                 let batch = Batch {
-                    row_ids: (0..len as u64).map(RowId::new).collect(),
+                    row_ids: std::mem::take(&mut row_ids),
                     columns: batch.into_columns(),
                 };
                 agg.fold_all(&layout, &batch);
+                row_ids = batch.row_ids;
             }
             mem.check()?;
         }
