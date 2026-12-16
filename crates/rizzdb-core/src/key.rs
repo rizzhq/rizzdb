@@ -376,6 +376,22 @@ impl Key {
         Some((out, RowId::new(u64::from_be_bytes(suffix))))
     }
 
+    /// The tuple prefix of an ordered index of `cols` that the bytes encode exactly (a range
+    /// bound's, as [`Key::encode_index_prefix`] writes it); `None` when they do not.
+    pub fn decode_index_prefix(&self, cols: &[IndexColumn]) -> Option<Vec<Value>> {
+        let mut rest: &[u8] = self.bytes();
+        let mut out = Vec::new();
+        for c in cols {
+            if rest.is_empty() {
+                break;
+            }
+            let (v, tail) = decode_index_component(rest, *c)?;
+            out.push(v);
+            rest = tail;
+        }
+        rest.is_empty().then_some(out)
+    }
+
     /// The bytes of an ordered-index entry without its `RowId` suffix (the tuple's encoding;
     /// the Bloom filter key and the uniqueness prefix, ADR-0029 decision 3). The whole key if it
     /// is shorter than the suffix.

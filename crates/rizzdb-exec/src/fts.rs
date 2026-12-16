@@ -164,6 +164,36 @@ pub(crate) struct TopK {
     pub(crate) ask: usize,
 }
 
+impl Call {
+    /// The call as `EXPLAIN` names it.
+    pub(crate) fn label(&self) -> String {
+        let q = self.query.as_ref().map_or_else(String::new, |q| {
+            crate::explain::expr(q, &|i| format!("${i}"))
+        });
+        match self.kind {
+            Kind::Match => format!("fts_match({q})"),
+            Kind::Bm25 => format!("bm25({q})"),
+        }
+    }
+}
+
+impl Fts {
+    /// The `EXPLAIN` line of the full-text read of `table`; `tie_keys` sort keys follow the
+    /// score.
+    pub(crate) fn line(&self, table: &str, tie_keys: usize) -> String {
+        let mut line = format!("FtsIndexScan {table}");
+        let wheres: Vec<String> = self.wheres.iter().map(|k| self.calls[*k].label()).collect();
+        if !wheres.is_empty() {
+            line.push_str(&format!(" match=[{}]", wheres.join(", ")));
+        }
+        if let Some(k) = &self.top_k {
+            let ties = if k.ties { tie_keys } else { 0 };
+            line.push_str(&format!(" top_k={} ties={ties}", k.ask));
+        }
+        line
+    }
+}
+
 impl TopK {
     /// The page when it holds at most [`TOP_K_MAX_ASK`] rows.
     pub(crate) fn of(order: usize, ties: bool, ask: usize) -> Option<Self> {

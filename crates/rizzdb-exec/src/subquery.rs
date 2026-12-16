@@ -786,6 +786,58 @@ impl Statement {
     }
 
     /// The output batches, pulled one at a time.
+    /// Pushes the `EXPLAIN` lines of the statement run with `env`'s parameters to `out`
+    /// (ADR-0086): a statement with subqueries run once is explained with their values,
+    /// which are run for it, each subquery's plan under a `SubPlan` line.
+    pub(crate) fn explain(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        names: Option<&[String]>,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        match self {
+            Self::Plan(p) => p.explain(env, storage, names, out),
+            Self::TableFunc(f) => {
+                out.push(format!("TableFunction {}", f.name.to_lowercase()));
+                Ok(())
+            }
+            Self::Apply(a) => {
+                a.input.explain(env, storage, names, out)?;
+                for c in &a.subs {
+                    out.push("SubPlan (per row)");
+                    out.nest(|out| c.sub.plan.explain(env, storage, None, out))?;
+                }
+                Ok(())
+            }
+            Self::WithSubqueries {
+                select,
+                columns,
+                subs,
+                ..
+            } => {
+                let mut values = Vec::with_capacity(subs.len());
+                let mut sets = Vec::with_capacity(subs.len());
+                for sub in subs {
+                    env.rc.check_cancel()?;
+                    let (v, set) = sub.value(*env, storage)?;
+                    values.push(v);
+                    sets.push(set);
+                }
+                let bound = substitute(select, subs, &values, &sets)?;
+                let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
+                    message: "a statement with its subqueries' values did not plan".into(),
+                })?;
+                plan.explain(env, storage, names, out)?;
+                for sub in subs {
+                    out.push("SubPlan (once)");
+                    out.nest(|out| sub.plan.explain(env, storage, None, out))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn run<'a>(
         &'a self,
         env: Env<'a>,

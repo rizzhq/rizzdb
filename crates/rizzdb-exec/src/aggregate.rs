@@ -2,6 +2,7 @@
 //! by a plan of the `FROM` and `WHERE` alone) folded into one row per group,
 //! `[groups..., aggs...]`, which the select list, `HAVING`, sort and limit then read.
 
+use rizzdb_core::profile::{self, Counter, Phase};
 use std::collections::HashMap;
 
 use rizzdb_core::ast::{BoundAgg, BoundQuery};
@@ -199,6 +200,37 @@ fn kernel_query(
 }
 
 impl Aggregate {
+    /// Pushes the `EXPLAIN` lines of the aggregation to `out` (ADR-0086).
+    pub(crate) fn explain(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        let input: Vec<String> = (0..self.input.output_count())
+            .map(|i| self.input.output_text(i))
+            .collect();
+        let groups = &input[..self.groups];
+        let aggs: Vec<String> = self
+            .aggs
+            .iter()
+            .zip(&self.args)
+            .map(|(a, (arg, _))| {
+                let arg = arg.map_or_else(|| "*".to_owned(), |i| input[i].clone());
+                match a {
+                    PlanAgg::Std(f, _) => format!("{}({arg})", format!("{f:?}").to_uppercase()),
+                    PlanAgg::StringAgg { .. } => format!("STRING_AGG({arg})"),
+                }
+            })
+            .collect();
+        out.push(format!(
+            "HashAggregate group=[{}] aggs=[{}]",
+            groups.join(", "),
+            aggs.join(", ")
+        ));
+        self.input.explain_input(env, storage, None, out)
+    }
+
     pub(crate) fn tables(&self) -> impl Iterator<Item = TableId> + '_ {
         self.input.tables()
     }
@@ -259,6 +291,8 @@ impl Aggregate {
         for batch in self.input.rows(env, storage)? {
             let batch = batch?;
             let len = batch.len();
+            let _t = profile::timer(Phase::Aggregate);
+            profile::count(Counter::AggregateRows, len as u64);
             if len > 0 {
                 let batch = Batch {
                     row_ids: (0..len as u64).map(RowId::new).collect(),
@@ -289,6 +323,8 @@ impl Aggregate {
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         for batch in self.input.rows(env, storage)? {
             let batch = batch?;
+            let _t = profile::timer(Phase::Aggregate);
+            profile::count(Counter::AggregateRows, batch.len() as u64);
             let cols = batch.columns();
             for i in 0..batch.len() {
                 let key: Vec<Value> = cols[..self.groups].iter().map(|c| c.get(i)).collect();

@@ -1100,6 +1100,70 @@ impl JoinPlan {
     }
 
     /// The joined rows, as batches of the `read` columns.
+    /// The name `EXPLAIN` gives statement slot `s`.
+    pub(crate) fn slot_name(&self, s: usize) -> String {
+        self.owner
+            .get(s)
+            .and_then(|&(l, ls)| self.leaves[l].names.get(ls).cloned())
+            .unwrap_or_else(|| format!("${s}"))
+    }
+
+    /// Pushes the `EXPLAIN` lines of the join, in the statement's order of its inputs, to
+    /// `out` (ADR-0086).
+    pub(crate) fn explain(
+        &self,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        self.explain_upto(self.leaves.len() - 1, env, storage, out)
+    }
+
+    /// The lines of the inputs up to leaf `last`, joined.
+    fn explain_upto(
+        &self,
+        last: usize,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        if last == 0 {
+            return self.explain_leaf(0, env, storage, out);
+        }
+        let join = &self.joins[last - 1];
+        let name = |s: usize| self.slot_name(s);
+        let on: Vec<String> = join
+            .on
+            .iter()
+            .map(|e| crate::explain::expr(e, &name))
+            .collect();
+        out.push(format!("Join {:?} on=[{}]", join.kind, on.join(", ")));
+        out.nest(|out| {
+            for e in &join.after {
+                out.push(format!("Filter {}", crate::explain::expr(e, &name)));
+            }
+            self.explain_upto(last - 1, env, storage, out)?;
+            self.explain_leaf(last, env, storage, out)
+        })
+    }
+
+    fn explain_leaf(
+        &self,
+        l: usize,
+        env: &Env<'_>,
+        storage: &dyn Storage,
+        out: &mut crate::explain::Lines,
+    ) -> Result<()> {
+        let leaf = &self.leaves[l];
+        match &leaf.plan {
+            Some(p) => p.explain(env, storage, None, out),
+            None => {
+                out.push(format!("Input [{}]", leaf.names.join(", ")));
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn open<'a>(&'a self, env: Env<'a>, storage: &'a dyn Storage) -> Result<Joined<'a>> {
         let order = self.order(storage);
         let (mut steps, base) = self.steps(&order, env.params)?;

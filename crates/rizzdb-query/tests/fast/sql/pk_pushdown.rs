@@ -121,7 +121,12 @@ fn in_list_on_the_primary_key_reads_by_key() {
             plan.contains(&format!("RowPointLookup {table} keys=[3, 150, 999]")),
             "{plan}"
         );
-        assert!(plan.contains("Filter (grp < 5)"), "{plan}");
+        // The filter re-checks what the key read leaves: at least `grp < 5`.
+        assert!(
+            plan.lines()
+                .any(|l| l.trim_start().starts_with("Filter") && l.contains("(grp < 5)")),
+            "{plan}"
+        );
         assert_eq!(
             query_rows(
                 &engine,

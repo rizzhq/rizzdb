@@ -105,7 +105,10 @@ pub(super) fn query(
     if let Some(out) = memo.and_then(|m| m.with(version, params, run)) {
         return out;
     }
-    let plan = match lookup(reader, text, stmt, params, version) {
+    let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
+        lookup(reader, text, stmt, params, version)
+    });
+    let plan = match plan {
         Ok(plan) => plan,
         Err(e) => return Some(Err(e)),
     };
@@ -121,6 +124,26 @@ fn execute(
     plan: &rizzdb_exec::Prepared,
     params: &[Value],
 ) -> Result<ResultSet> {
+    with_ctx(reader, txn, plan, |ctx, storage| {
+        if !super::capturing_plans() {
+            return plan.execute_all(params, ctx, storage);
+        }
+        let (text, line) = plan.explain(params, ctx, storage)?;
+        super::record_routed_plan(line, text);
+        let (rs, profile) =
+            rizzdb_core::profile::capture(|| plan.execute_all(params, ctx, storage));
+        super::record_rows_fetched(profile.counter(rizzdb_core::profile::Counter::RowsFetched));
+        rs
+    })
+}
+
+/// `f` with the context and storage `plan` runs with on `reader`.
+fn with_ctx<R>(
+    reader: &impl Reader,
+    txn: &rizzdb_txn::Txn,
+    plan: &rizzdb_exec::Prepared,
+    f: impl FnOnce(&rizzdb_exec::ctx::QueryCtx, &dyn rizzdb_exec::storage::Storage) -> R,
+) -> R {
     let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
     let mut ctx =
         rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
@@ -130,7 +153,29 @@ fn execute(
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
     }
     let storage = super::catalog_storage::CatalogStorage::new(reader, txn);
-    plan.execute_all(params, &ctx, &storage)
+    f(&ctx, &storage)
+}
+
+/// The `EXPLAIN` text of the `SELECT` `stmt` on the new engine (ADR-0086); `None` when
+/// routing is off or the new engine does not cover it on this reader.
+pub(super) fn explain(reader: &impl Reader, stmt: &Statement) -> Option<Result<String>> {
+    if !on() {
+        return None;
+    }
+    let txn = reader.as_txn()?;
+    let plan = (|| {
+        let cat = pg_catalog::CatalogReader::new(reader);
+        let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), 0);
+        let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &[])?;
+        rizzdb_exec::prepare(&bound)
+    })();
+    let plan = match plan {
+        Ok(plan) => plan?,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(with_ctx(reader, txn, &plan, |ctx, storage| {
+        plan.explain(&[], ctx, storage).map(|(text, _)| text)
+    }))
 }
 
 /// The plan of `stmt` from the plan cache, planned and cached on a miss.
@@ -222,7 +267,10 @@ pub(super) fn write(
     let plan = match cached {
         Some(plan) => plan,
         None => {
-            let plan = match plan_write(txn, stmt, params) {
+            let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
+                plan_write(txn, stmt, params)
+            });
+            let plan = match plan {
                 Ok(plan) => plan,
                 Err(e) => return Some(Err(e)),
             };
