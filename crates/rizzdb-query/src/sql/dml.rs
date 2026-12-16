@@ -29,18 +29,14 @@ impl CompiledTableConstraints {
         let mut defaults = HashMap::with_capacity(def.constraints.default_exprs.len());
         for (&cid, expr_sql) in &def.constraints.default_exprs {
             if !def.is_dropped(cid) {
-                let bound = RowExpr::bind(
-                    &parse_sql_expr(expr_sql)?,
-                    RowScope::Constant,
-                    DEFAULT_CLAUSE,
-                )?;
+                let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
                 defaults.insert(cid, (expr_sql.clone(), bound));
             }
         }
         let mut checks = Vec::with_capacity(def.constraints.checks.len());
         let binder = LazyRowBinder::new(RowScope::Table(def));
         for chk in &def.constraints.checks {
-            let bound = binder.bind(&parse_sql_expr(&chk.expr)?, CHECK_CLAUSE)?;
+            let bound = binder.bind(&chk.expr, CHECK_CLAUSE)?;
             checks.push((chk.name.clone(), bound));
         }
         Ok(Self { defaults, checks })
@@ -276,8 +272,7 @@ pub(super) fn build_table_constraints(
             message: format!("table {table_name:?} has too many columns"),
         })?);
         let col = &columns[pos];
-        let parsed = parse_sql_expr(expr_sql)?;
-        let bound = RowExpr::bind(&parsed, RowScope::Constant, DEFAULT_CLAUSE)?;
+        let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
         let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
             v
         } else {
@@ -309,9 +304,8 @@ pub(super) fn build_table_constraints(
     }
     let mut validated_checks = Vec::with_capacity(checks.len());
     for chk in checks {
-        let parsed = parse_sql_expr(&chk.expr)?;
-        RowExpr::bind(
-            &parsed,
+        RowExpr::bind_sql(
+            &chk.expr,
             RowScope::Columns {
                 table: table_name,
                 columns,
@@ -334,7 +328,7 @@ pub(super) fn validate_table_checks(def: &TableDef) -> Result<()> {
     }
     let binder = LazyRowBinder::new(RowScope::Table(def));
     for chk in &def.constraints.checks {
-        binder.bind(&parse_sql_expr(&chk.expr)?, CHECK_CLAUSE)?;
+        binder.bind(&chk.expr, CHECK_CLAUSE)?;
     }
     Ok(())
 }

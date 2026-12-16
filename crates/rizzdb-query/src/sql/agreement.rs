@@ -8,7 +8,9 @@ use rizzdb_core::result::ResultSet;
 use rizzdb_core::result::{check_batch_agreement, check_declared_columns, check_type_agreement};
 use rizzdb_core::{DataType, Value};
 
-use super::{Statement, StreamItem, describe, pg_catalog};
+use rizzdb_sql::{Parsed, StatementKind};
+
+use super::{StreamItem, describe, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
 
 /// The statement's described output columns on `reader` as execution binds it: with its
@@ -16,16 +18,19 @@ use crate::reader::{Reader, ReaderCatalog};
 /// describe's message.
 pub(super) fn described(
     reader: &impl Reader,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
 ) -> Result<Option<Vec<(String, DataType)>>, String> {
     let cat = pg_catalog::CatalogReader::new(reader);
     let hints = value_hints(params);
-    let described =
-        describe::describe_stmt_with_hints(&ReaderCatalog(&cat), stmt, params.len(), &hints)
-            .map(|d| d.columns)
-            .map_err(|e| e.to_string())?;
-    if let (Statement::Select(_), Some(cols)) = (stmt, &described) {
+    let described = describe::describe(
+        &ReaderCatalog(&cat),
+        &stmt.with_param_count(params.len()),
+        &hints,
+    )
+    .map(|d| d.columns)
+    .map_err(|e| e.to_string())?;
+    if let (StatementKind::Query, Some(cols)) = (stmt.kind(), &described) {
         bound_once(&ReaderCatalog(&cat), stmt, &hints, cols)?;
     }
     Ok(described)
@@ -37,11 +42,11 @@ pub(super) use super::routed::param_hints as value_hints;
 /// `Param` nodes typed by `hints`, has final types and the described columns.
 fn bound_once(
     cat: &impl rizzdb_sql::CatalogLookup,
-    stmt: &Statement,
+    stmt: &Parsed,
     hints: &[Option<DataType>],
     described: &[(String, DataType)],
 ) -> Result<(), String> {
-    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), hints.len());
+    let parsed = stmt.with_param_count(hints.len());
     match rizzdb_sql::bind(&parsed, cat, hints) {
         Ok(rizzdb_sql::BoundStatement::Query(q)) if q.columns == described => Ok(()),
         Ok(rizzdb_sql::BoundStatement::Query(q)) => Err(format!(
@@ -59,10 +64,10 @@ fn bound_once(
 /// [`described`] for a statement that returns rows (`Ok(None)` otherwise, without describing).
 pub(super) fn described_if_rows(
     reader: &impl Reader,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
 ) -> Result<Option<Vec<(String, DataType)>>, String> {
-    if super::returns_rows(stmt) {
+    if stmt.returns_rows() {
         described(reader, stmt, params)
     } else {
         Ok(None)
@@ -72,7 +77,7 @@ pub(super) fn described_if_rows(
 /// Panics unless `result` agrees with `declared` (the statement's description).
 pub(super) fn check(
     declared: &Result<Option<Vec<(String, DataType)>>, String>,
-    stmt: &Statement,
+    stmt: &Parsed,
     sql: Option<&str>,
     result: &ResultSet,
 ) {
@@ -89,7 +94,7 @@ pub(super) fn check(
     }
 }
 
-fn disagree(e: &str, stmt: &Statement, sql: Option<&str>) -> ! {
+fn disagree(e: &str, stmt: &Parsed, sql: Option<&str>) -> ! {
     match sql {
         Some(sql) => panic!("type/value agreement: {e}\nSQL: {sql}"),
         None => panic!("type/value agreement: {e}\nstatement: {stmt:?}"),
@@ -99,7 +104,7 @@ fn disagree(e: &str, stmt: &Statement, sql: Option<&str>) -> ! {
 /// The check of a streamed result, item by item.
 pub(super) struct Stream<'a> {
     declared: &'a Result<Option<Vec<(String, DataType)>>, String>,
-    stmt: &'a Statement,
+    stmt: &'a Parsed,
     columns: Option<Vec<(String, DataType)>>,
     rows: usize,
 }
@@ -107,7 +112,7 @@ pub(super) struct Stream<'a> {
 impl<'a> Stream<'a> {
     pub(super) fn new(
         declared: &'a Result<Option<Vec<(String, DataType)>>, String>,
-        stmt: &'a Statement,
+        stmt: &'a Parsed,
     ) -> Self {
         Self {
             declared,

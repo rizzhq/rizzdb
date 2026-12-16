@@ -7,8 +7,9 @@ use rizzdb_core::result::ResultSet;
 use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
 use rizzdb_exec::cache::{Cached, PlanCache, PlanKey};
 
-use super::{SqlResult, Statement, pg_catalog};
+use super::{SqlResult, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
+use rizzdb_sql::{Parsed, StatementKind};
 
 /// Plans the route keeps.
 const PLAN_CACHE_ENTRIES: usize = 4096;
@@ -103,7 +104,7 @@ pub(super) fn select(
     reader: &impl Reader,
     memo: Option<&Memo>,
     text: &Arc<str>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
 ) -> Result<ResultSet> {
     let txn = txn_of(reader)?;
@@ -125,7 +126,7 @@ fn plan_of(
     reader: &impl Reader,
     memo: Option<&Memo>,
     text: &Arc<str>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
     version: Option<CatalogVersion>,
 ) -> Result<Cached> {
@@ -149,7 +150,7 @@ pub(super) fn stream(
     reader: &impl Reader,
     memo: Option<&Memo>,
     text: &Arc<str>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
     mut sink: impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<usize> {
@@ -214,10 +215,10 @@ fn with_ctx<R>(
 }
 
 /// The `EXPLAIN` text of the `SELECT` `stmt` with `params` (ADR-0086).
-pub(super) fn explain(reader: &impl Reader, stmt: &Statement, params: &[Value]) -> Result<String> {
+pub(super) fn explain(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<String> {
     let txn = txn_of(reader)?;
     let cat = pg_catalog::CatalogReader::new(reader);
-    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
+    let parsed = stmt.with_param_count(params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
     let plan = rizzdb_exec::prepare(&bound)?.ok_or_else(not_covered)?;
     let params = plan.bind_params(params)?;
@@ -230,7 +231,7 @@ pub(super) fn explain(reader: &impl Reader, stmt: &Statement, params: &[Value]) 
 fn lookup(
     reader: &impl Reader,
     text: &Arc<str>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
     version: CatalogVersion,
 ) -> Result<Cached> {
@@ -248,10 +249,10 @@ fn lookup(
 }
 
 /// The plan of `stmt` for `params`' types, bound against `reader`'s catalog.
-fn prepare(reader: &impl Reader, stmt: &Statement, params: &[Value]) -> Result<Cached> {
+fn prepare(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<Cached> {
     let hints = param_hints(params);
     let cat = pg_catalog::CatalogReader::new(reader);
-    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
+    let parsed = stmt.with_param_count(params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     Ok(rizzdb_exec::prepare(&bound)?.map(Arc::new))
 }
@@ -292,7 +293,7 @@ impl WriteMemo {
 /// caller rolls a failed statement back.
 pub(super) fn write(
     txn: &mut rizzdb_txn::Txn<'_>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
 ) -> Result<SqlResult> {
     let Some(version) = version_of(txn) else {
@@ -363,17 +364,17 @@ fn admitted(p: &rizzdb_exec::PreparedWrite) -> bool {
 
 fn plan_write(
     txn: &rizzdb_txn::Txn<'_>,
-    stmt: &Statement,
+    stmt: &Parsed,
     params: &[Value],
 ) -> Result<Option<Arc<rizzdb_exec::PreparedWrite>>> {
     if !matches!(
-        stmt,
-        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. }
+        stmt.kind(),
+        StatementKind::Insert | StatementKind::Update | StatementKind::Delete
     ) {
         return Ok(None);
     }
     let cat = pg_catalog::CatalogReader::new(txn);
-    let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
+    let parsed = stmt.with_param_count(params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
     Ok(rizzdb_exec::prepare_write(bound, txn)?
         .filter(admitted)

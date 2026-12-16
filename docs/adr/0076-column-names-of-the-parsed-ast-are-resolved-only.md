@@ -3,7 +3,7 @@ id: ADR-0076
 title: "Column names of the parsed AST are resolved only in rizzdb-sql"
 status: accepted
 created: 2026-12-15
-issues: [ISS-hdw2]
+issues: [ISS-hdw2, ISS-zsh6]
 ---
 
 # ADR-0076 — Column names of the parsed AST are resolved only in rizzdb-sql
@@ -49,3 +49,12 @@ after another. `MS-0032` moved every one of them onto the binder's result (`ADR-
   take the other operand's type.
 - The lint matches token patterns, not types: a name read through a helper that hides these
   patterns (a method on `ColRef` called elsewhere) is not caught; review keeps that rare.
+
+## Amendments
+
+### 2026-12-16, ISS-zsh6
+
+The `ast-names` check and its `// ast:` markers are deleted. The syntax tree is now private to
+`rizzdb-sql` (ADR-0079 amendment of the same date): no other crate can name `SqlExpr`,
+`SelectItem` or `OrderTarget`, so the compiler enforces what the check approximated. Names are
+still resolved only by the binder.

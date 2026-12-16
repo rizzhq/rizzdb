@@ -1866,7 +1866,7 @@ fn verification_round2_p0_regressions() {
     let sql = format!("SELECT ARRAY[ARRAY[{inner}]]{casts}");
     assert!(
         matches!(
-            rizzdb_sql::ast::parse_sql(&sql),
+            rizzdb_sql::parse(&sql),
             Err(rizzdb_core::Error::InvalidQuery { .. })
         ),
         "chained multi-dimensional array cast exceeding MAX_AST_NODES must fail cleanly"
@@ -2145,7 +2145,7 @@ fn verification_round4_p0_regressions() {
     let e2 = format!("SELECT (SELECT {e1}) + {chain}");
     assert!(
         matches!(
-            rizzdb_sql::ast::parse_sql(&e2),
+            rizzdb_sql::parse(&e2),
             Err(rizzdb_core::Error::InvalidQuery { .. })
         ),
         "cumulative AST height across subquery boundaries must exceed MAX_TREE_DEPTH"
@@ -2159,7 +2159,7 @@ fn verification_round4_p0_regressions() {
     let too_many_ctes = format!("WITH {} SELECT * FROM c0", ctes.join(", "));
     assert!(
         matches!(
-            rizzdb_sql::ast::parse_sql(&too_many_ctes),
+            rizzdb_sql::parse(&too_many_ctes),
             Err(rizzdb_core::Error::InvalidQuery { .. })
         ),
         "CTE count above MAX_CTES must fail with InvalidQuery"

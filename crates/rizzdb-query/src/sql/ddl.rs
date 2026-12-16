@@ -1,7 +1,15 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
+use rizzdb_sql::utility::{AlterTableOp, CreateIndex, CreateTable, ParsedForeignKey, Utility};
+
 use super::dml::{build_table_constraints, validate_table_checks};
 use super::*;
+
+fn transaction_control() -> Error {
+    Error::InvalidQuery {
+        message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
+    }
+}
 
 pub(super) fn with_stmt_savepoint<T>(
     txn: &mut Txn<'_>,
@@ -22,22 +30,30 @@ pub(super) fn with_stmt_savepoint<T>(
 
 pub(super) fn exec_stmt_in_txn(
     txn: &mut Txn<'_>,
-    stmt: &Statement,
+    stmt: &Parsed,
     text: &std::sync::Arc<str>,
     memo: Option<&super::routed::Memo>,
     params: &[Value],
 ) -> Result<SqlResult> {
-    match stmt {
-        Statement::Select(_) => Ok(SqlResult::Query(super::routed::select(
-            &*txn, memo, text, stmt, params,
-        )?)),
-        Statement::Explain { analyze, query, .. } => Ok(SqlResult::Explain(exec_explain(
-            &*txn, query, params, *analyze,
-        )?)),
-        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } => {
-            with_stmt_savepoint(txn, |txn| super::routed::write(txn, stmt, params))
-        }
-        Statement::Truncate { table } => {
+    let Some(utility) = stmt.utility() else {
+        return match stmt.kind() {
+            StatementKind::Query => Ok(SqlResult::Query(super::routed::select(
+                &*txn, memo, text, stmt, params,
+            )?)),
+            StatementKind::Explain => {
+                let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
+                Ok(SqlResult::Explain(exec_explain(
+                    &*txn, &query, params, analyze,
+                )?))
+            }
+            StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
+                with_stmt_savepoint(txn, |txn| super::routed::write(txn, stmt, params))
+            }
+            _ => Err(transaction_control()),
+        };
+    };
+    match utility {
+        Utility::Truncate { table } => {
             let table_id = txn.table(table)?;
             fk::check_no_external_fk_dependents(txn, table_id)?;
             let est = txn.table_rows_estimate(table_id);
@@ -64,7 +80,7 @@ pub(super) fn exec_stmt_in_txn(
                 ))
             })
         }
-        Statement::CreateTable {
+        Utility::CreateTable(CreateTable {
             name,
             if_not_exists,
             columns,
@@ -75,7 +91,7 @@ pub(super) fn exec_stmt_in_txn(
             unique_constraints,
             foreign_keys,
             type_bounds,
-        } => with_stmt_savepoint(txn, |txn| {
+        }) => with_stmt_savepoint(txn, |txn| {
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
                 txn,
                 name,
@@ -96,7 +112,7 @@ pub(super) fn exec_stmt_in_txn(
             )?;
             Ok(SqlResult::Ddl)
         }),
-        Statement::CreateIndex {
+        Utility::CreateIndex(CreateIndex {
             name,
             if_not_exists,
             table,
@@ -106,7 +122,7 @@ pub(super) fn exec_stmt_in_txn(
             unique,
             bitmap,
             fulltext,
-        } => with_stmt_savepoint(txn, |txn| {
+        }) => with_stmt_savepoint(txn, |txn| {
             let table_id = txn.table(table)?;
             let def = txn.table_def(table_id)?;
             let mut col_ids = Vec::with_capacity(columns.len());
@@ -157,7 +173,7 @@ pub(super) fn exec_stmt_in_txn(
             let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
             Ok(SqlResult::Ddl)
         }),
-        Statement::DropIndex { name } => with_stmt_savepoint(txn, |txn| {
+        Utility::DropIndex { name } => with_stmt_savepoint(txn, |txn| {
             let Some(idx_id) = txn.index(name) else {
                 return Err(Error::InvalidQuery {
                     message: format!("unknown index {name:?}"),
@@ -167,7 +183,7 @@ pub(super) fn exec_stmt_in_txn(
             txn.drop_index(idx_id)?;
             Ok(SqlResult::Ddl)
         }),
-        Statement::DropTable { name, if_exists } => with_stmt_savepoint(txn, |txn| {
+        Utility::DropTable { name, if_exists } => with_stmt_savepoint(txn, |txn| {
             let found = txn.table(name);
             match found {
                 Ok(table_id) => {
@@ -179,7 +195,7 @@ pub(super) fn exec_stmt_in_txn(
                 Err(e) => Err(e),
             }
         }),
-        Statement::AlterTable { table, op } => with_stmt_savepoint(txn, |txn| {
+        Utility::AlterTable { table, op } => with_stmt_savepoint(txn, |txn| {
             let table_id = txn.table(table)?;
             let def = txn.table_def(table_id)?;
             match op {
@@ -232,16 +248,8 @@ pub(super) fn exec_stmt_in_txn(
             }
             Ok(SqlResult::Ddl)
         }),
-        Statement::Checkpoint | Statement::CompactTable { .. } => Err(Error::InvalidQuery {
+        Utility::Checkpoint | Utility::CompactTable { .. } => Err(Error::InvalidQuery {
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
-        }),
-        Statement::Begin
-        | Statement::Commit
-        | Statement::Rollback
-        | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. }
-        | Statement::RollbackToSavepoint { .. } => Err(Error::InvalidQuery {
-            message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
         }),
     }
 }
@@ -261,7 +269,7 @@ fn prepare_create_table_ddl(
     default_exprs: &[(String, String)],
     checks: &[CheckConstraint],
     unique_constraints: &[(Option<String>, Vec<String>)],
-    foreign_keys: &[rizzdb_sql::ast::ParsedForeignKey],
+    foreign_keys: &[ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
     rizzdb_sql::Limit::Columns.check(columns.len(), || format!("table {name:?}"))?;
@@ -357,29 +365,37 @@ fn prepare_create_table_ddl(
 
 pub(super) fn exec_stmt_on_engine(
     engine: &Engine,
-    stmt: &Statement,
+    stmt: &Parsed,
     text: &std::sync::Arc<str>,
     memo: Option<&super::routed::Memo>,
     params: &[Value],
 ) -> Result<SqlResult> {
-    match stmt {
-        Statement::Select(_) => {
-            let ro = engine.begin_read_only();
-            Ok(SqlResult::Query(super::routed::select(
-                &ro, memo, text, stmt, params,
-            )?))
-        }
-        Statement::Explain { analyze, query, .. } => {
-            let ro = engine.begin_read_only();
-            Ok(SqlResult::Explain(exec_explain(&ro, query, params, *analyze)?))
-        }
-        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } => {
-            let mut tx = engine.begin();
-            let res = super::routed::write(&mut tx, stmt, params)?;
-            tx.commit()?;
-            Ok(res)
-        }
-        Statement::CreateTable {
+    let Some(utility) = stmt.utility() else {
+        return match stmt.kind() {
+            StatementKind::Query => {
+                let ro = engine.begin_read_only();
+                Ok(SqlResult::Query(super::routed::select(
+                    &ro, memo, text, stmt, params,
+                )?))
+            }
+            StatementKind::Explain => {
+                let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
+                let ro = engine.begin_read_only();
+                Ok(SqlResult::Explain(exec_explain(
+                    &ro, &query, params, analyze,
+                )?))
+            }
+            StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
+                let mut tx = engine.begin();
+                let res = super::routed::write(&mut tx, stmt, params)?;
+                tx.commit()?;
+                Ok(res)
+            }
+            _ => Err(transaction_control()),
+        };
+    };
+    match utility {
+        Utility::CreateTable(CreateTable {
             name,
             if_not_exists,
             columns,
@@ -390,7 +406,7 @@ pub(super) fn exec_stmt_on_engine(
             unique_constraints,
             foreign_keys,
             type_bounds,
-        } => {
+        }) => {
             let ro = engine.begin_read_only();
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
                 &ro,
@@ -413,7 +429,7 @@ pub(super) fn exec_stmt_on_engine(
             )?;
             Ok(SqlResult::Ddl)
         }
-        Statement::CreateIndex {
+        Utility::CreateIndex(CreateIndex {
             name,
             if_not_exists,
             table,
@@ -423,7 +439,7 @@ pub(super) fn exec_stmt_on_engine(
             unique,
             bitmap,
             fulltext,
-        } => {
+        }) => {
             let ro = engine.begin_read_only();
             let table_id = ro.table(table)?;
             let def = ro.table_def(table_id)?;
@@ -502,7 +518,7 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Statement::DropIndex { name } => {
+        Utility::DropIndex { name } => {
             let ro = engine.begin_read_only();
             let found = ro.index(name);
             if let Some(idx_id) = found {
@@ -517,7 +533,7 @@ pub(super) fn exec_stmt_on_engine(
             let _ = engine.drop_index(idx_id)?;
             Ok(SqlResult::Ddl)
         }
-        Statement::DropTable { name, if_exists } => {
+        Utility::DropTable { name, if_exists } => {
             let ro = engine.begin_read_only();
             let found = ro.table(name);
             if let Ok(table_id) = found {
@@ -533,7 +549,7 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Statement::AlterTable { table, op } => {
+        Utility::AlterTable { table, op } => {
             let ro = engine.begin_read_only();
             let table_id = ro.table(table)?;
             let def = ro.table_def(table_id)?;
@@ -590,7 +606,7 @@ pub(super) fn exec_stmt_on_engine(
             }
             Ok(SqlResult::Ddl)
         }
-        Statement::Truncate { table } => {
+        Utility::Truncate { table } => {
             let ro = engine.begin_read_only();
             let table_id = ro.table(table)?;
             fk::check_no_external_fk_dependents(&ro, table_id)?;
@@ -600,11 +616,11 @@ pub(super) fn exec_stmt_on_engine(
                 usize::try_from(removed).unwrap_or(usize::MAX),
             ))
         }
-        Statement::Checkpoint => {
+        Utility::Checkpoint => {
             engine.checkpoint_flushing()?;
             Ok(SqlResult::Ddl)
         }
-        Statement::CompactTable { table } => {
+        Utility::CompactTable { table } => {
             let table_id = engine.begin_read_only().table(table)?;
             engine.checkpoint_flushing()?;
             match engine.lsm_compact_all(table_id) {
@@ -618,27 +634,16 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
-        Statement::Begin
-        | Statement::Commit
-        | Statement::Rollback
-        | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. }
-        | Statement::RollbackToSavepoint { .. } => Err(Error::InvalidQuery {
-            message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
-        }),
     }
 }
 
 /// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's
 /// name rule.
 fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
-    parse_sql_expr(sql)
-        .and_then(|e| {
-            rizzdb_sql::row_bind::BoundRowExpr::bind(
-                &e,
-                rizzdb_sql::row_bind::RowScope::Table(def),
-                rizzdb_sql::row_bind::RowClause::ANY,
-            )
-        })
-        .is_ok_and(|b| b.reads(cid))
+    rizzdb_sql::row_bind::BoundRowExpr::bind_sql(
+        sql,
+        rizzdb_sql::row_bind::RowScope::Table(def),
+        rizzdb_sql::row_bind::RowClause::ANY,
+    )
+    .is_ok_and(|b| b.reads(cid))
 }

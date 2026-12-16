@@ -490,7 +490,7 @@ fn coerce_lossless_cmp_literals(lhs: &mut TypedExpr, rhs: &mut TypedExpr) {
 
 /// Convenience frontend entry point: binds `select` against `catalog` and runs
 /// [`TypeCoercer::coerce_select`], returning the coerced [`BoundSelect`].
-pub fn bind_and_coerce_select(
+pub(crate) fn bind_and_coerce_select(
     catalog: &impl CatalogLookup,
     select: &SelectStmt,
     mode: BindMode,

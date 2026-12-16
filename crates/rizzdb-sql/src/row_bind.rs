@@ -64,8 +64,18 @@ impl BoundRowExpr {
     /// # Errors
     ///
     /// As [`RowBinder::bind`].
-    pub fn bind(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<Self> {
+    pub(crate) fn bind(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<Self> {
         RowBinder::new(scope)?.bind(expr, clause)
+    }
+
+    /// Parses the SQL expression `sql` (a stored `DEFAULT` or `CHECK`) and binds it against
+    /// `scope`, enforcing `clause`'s restrictions (see [`RowBinder::bind_sql`]).
+    ///
+    /// # Errors
+    ///
+    /// A parse error, or as [`RowBinder::bind_sql`].
+    pub fn bind_sql(sql: &str, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<Self> {
+        Self::bind(&crate::parser::parse_sql_expr(sql)?, scope, clause)
     }
 
     /// Whether the expression reads column `id` of the target (not the `EXCLUDED`) row.
@@ -145,8 +155,19 @@ impl<'a> RowBinder<'a> {
     /// `InvalidQuery` for a column reference outside the scope, a qualifier other than the
     /// table's (or `EXCLUDED`), an aggregate, a subquery, or a parameter where none is allowed;
     /// `UnknownColumnName` for a name the row lacks; any binding error.
-    pub fn bind(&self, expr: &SqlExpr, clause: RowClause<'_>) -> Result<BoundRowExpr> {
+    pub(crate) fn bind(&self, expr: &SqlExpr, clause: RowClause<'_>) -> Result<BoundRowExpr> {
         self.bind_inferring(expr, clause, &mut [])
+    }
+
+    /// Parses the SQL expression `sql` and binds it, enforcing `clause`'s restrictions.
+    ///
+    /// # Errors
+    ///
+    /// A parse error; `InvalidQuery` for a column reference outside the scope, a qualifier
+    /// other than the table's (or `EXCLUDED`), an aggregate, a subquery, or a parameter where
+    /// none is allowed; `UnknownColumnName` for a name the row lacks; any binding error.
+    pub fn bind_sql(&self, sql: &str, clause: RowClause<'_>) -> Result<BoundRowExpr> {
+        self.bind(&crate::parser::parse_sql_expr(sql)?, clause)
     }
 
     /// [`Self::bind`], inferring the types of the positional parameters in `params`.
@@ -215,7 +236,7 @@ pub struct BoundReturning {
 ///
 /// As [`RowBinder::bind`] in a `RETURNING` clause; `InvalidQuery` for `table.*` naming
 /// another table or past the column limit.
-pub fn bind_returning(
+pub(crate) fn bind_returning(
     def: &TableDef,
     items: &[SelectItem],
     params: &mut [Option<DataType>],

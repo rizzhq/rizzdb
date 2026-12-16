@@ -16,7 +16,7 @@ use crate::{CatalogLookup, Limit};
 
 /// A parsed SQL statement. Its syntax tree is private to `rizzdb-sql`; [`bind`] is the only way
 /// to an executable form.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Parsed {
     stmt: Statement,
     param_count: usize,
@@ -86,14 +86,7 @@ impl Parsed {
             Statement::RollbackToSavepoint { name } => {
                 StatementKind::RollbackToSavepoint(name.clone())
             }
-            Statement::CreateTable { .. }
-            | Statement::CreateIndex { .. }
-            | Statement::DropIndex { .. }
-            | Statement::DropTable { .. }
-            | Statement::AlterTable { .. }
-            | Statement::Truncate { .. }
-            | Statement::Checkpoint
-            | Statement::CompactTable { .. } => StatementKind::Utility,
+            Statement::Utility(_) => StatementKind::Utility,
         }
     }
 
@@ -109,12 +102,112 @@ impl Parsed {
         }
     }
 
-    /// Wraps a syntax tree the old engine parsed (`rizzdb-query`, until the switch to
-    /// `rizzdb-exec`), whose highest parameter is `param_count`.
-    #[doc(hidden)]
+    pub(crate) fn stmt(&self) -> &Statement {
+        &self.stmt
+    }
+
+    /// The catalog statement, for DDL and maintenance.
     #[must_use]
-    pub fn from_ast(stmt: Statement, param_count: usize) -> Self {
-        Self { stmt, param_count }
+    pub fn utility(&self) -> Option<&crate::utility::Utility> {
+        match &self.stmt {
+            Statement::Utility(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// For `EXPLAIN [ANALYZE]`: whether it is `ANALYZE`, and the explained query.
+    #[must_use]
+    pub fn explained(&self) -> Option<(bool, Self)> {
+        match &self.stmt {
+            Statement::Explain { analyze, query, .. } => Some((
+                *analyze,
+                Self {
+                    stmt: Statement::Select(query.clone()),
+                    param_count: self.param_count,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    /// This statement bound with `param_count` parameters (the values a caller passes, which
+    /// may be more than it references).
+    #[must_use]
+    pub fn with_param_count(&self, param_count: usize) -> Self {
+        Self {
+            stmt: self.stmt.clone(),
+            param_count,
+        }
+    }
+
+    /// A conservative estimate of the heap bytes this statement holds, for memory budgets.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(crate::estimate::estimate_stmt_bytes(&self.stmt))
+    }
+
+    /// For an `UPDATE` or `DELETE`: the statement with the integer, text and boolean literals it
+    /// assigns to columns, or compares columns with in the conjunctions and disjunctions of its
+    /// `WHERE`, replaced by parameters numbered after its `param_count`, and those literals in
+    /// order. `None` when it has none. Writes that differ only in those literals share this
+    /// shape (ADR-0079).
+    #[must_use]
+    pub fn literals_as_params(&self) -> Option<(Self, Vec<Value>)> {
+        use crate::parser::{SqlExpr, SqlUpdateExpr};
+        fn comparisons(e: &mut SqlExpr, take: &mut impl FnMut(&mut SqlExpr)) {
+            match e {
+                SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {
+                    comparisons(a, take);
+                    comparisons(b, take);
+                }
+                SqlExpr::Not(a) => comparisons(a, take),
+                SqlExpr::Cmp(_, a, b) => match (&**a, &**b) {
+                    (SqlExpr::Column(_), SqlExpr::Literal(_)) => take(b),
+                    (SqlExpr::Literal(_), SqlExpr::Column(_)) => take(a),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if !matches!(
+            self.stmt,
+            Statement::Update { .. } | Statement::Delete { .. }
+        ) {
+            return None;
+        }
+        let first = self.param_count;
+        let mut stmt = self.stmt.clone();
+        let mut literals = Vec::new();
+        let mut take = |e: &mut SqlExpr| {
+            if let SqlExpr::Literal(v) = e
+                && matches!(v, Value::Int64(_) | Value::Text(_) | Value::Bool(_))
+            {
+                literals.push(std::mem::replace(v, Value::Null));
+                *e = SqlExpr::Param(first + literals.len());
+            }
+        };
+        match &mut stmt {
+            Statement::Update {
+                assignments,
+                filter,
+                ..
+            } => {
+                for (_, a) in assignments.iter_mut() {
+                    if let SqlUpdateExpr::Expr(e) = a {
+                        take(e);
+                    }
+                }
+                if let Some(f) = filter {
+                    comparisons(f, &mut take);
+                }
+            }
+            Statement::Delete {
+                filter: Some(f), ..
+            } => comparisons(f, &mut take),
+            _ => {}
+        }
+        let param_count = first + literals.len();
+        (!literals.is_empty()).then_some((Self { stmt, param_count }, literals))
     }
 }
 

@@ -6,9 +6,12 @@ use rizzdb_core::{
     Value,
 };
 
+use crate::ir::JoinKind;
 use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
-use crate::logical::JoinKind;
+pub(crate) use crate::utility::{
+    AlterTableOp, CreateIndex, CreateTable, ParsedForeignKey, Utility,
+};
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
 /// their order, as a tree of logarithmic depth: a chain of thousands of operands, which the
@@ -87,7 +90,7 @@ fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
 
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Statement {
+pub(crate) enum Statement {
     /// `SELECT …`
     Select(SelectStmt),
     /// `EXPLAIN [LOGICAL | ANALYZE] <select>`
@@ -132,83 +135,8 @@ pub enum Statement {
         /// Optional `RETURNING <items>` projection.
         returning: Option<Vec<SelectItem>>,
     },
-    /// `CREATE TABLE [IF NOT EXISTS] name (...) [WITH (storage = 'row'|'column')]`
-    CreateTable {
-        /// Table name.
-        name: String,
-        /// Suppress error if table already exists.
-        if_not_exists: bool,
-        /// Column definitions.
-        columns: Vec<ColumnDef>,
-        /// Primary-key column names.
-        primary_key: Vec<String>,
-        /// Optional per-table physical storage override (`WITH (storage = 'row' | 'column')`).
-        storage: Option<rizzdb_core::TableStorage>,
-        /// Per-column SQL `DEFAULT <expr>` text `(column_name, expr_sql)` (ADR-0056).
-        default_exprs: Vec<(String, String)>,
-        /// Table-level and column-level `CHECK (...)` constraints (ADR-0056).
-        checks: Vec<CheckConstraint>,
-        /// Table-level and column-level `UNIQUE (...)` constraints `(optional_name, columns)`.
-        unique_constraints: Vec<(Option<String>, Vec<String>)>,
-        /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints (ADR-0056).
-        foreign_keys: Vec<ParsedForeignKey>,
-        /// Per-column persisted range or length bounds (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
-        type_bounds: Vec<(String, ColumnTypeBound)>,
-    },
-    /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table [USING ORDERED|BITMAP|FULLTEXT] (cols)`
-    /// (also accepts the shorthand `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (cols)`);
-    /// a bitmap index's column may carry `BANDS (bound, ...)` (ADR-0033).
-    CreateIndex {
-        /// Index name.
-        name: String,
-        /// Suppress error if index already exists.
-        if_not_exists: bool,
-        /// Target table name.
-        table: String,
-        /// Indexed column names.
-        columns: Vec<String>,
-        /// Per column, `true` if declared `DESC` (ordered indexes only).
-        desc: Vec<bool>,
-        /// Per column, its band bounds (`BANDS (...)`, bitmap indexes only).
-        bands: Vec<Option<Vec<Value>>>,
-        /// `UNIQUE` ordered index.
-        unique: bool,
-        /// `true` for bitmap index.
-        bitmap: bool,
-        /// `true` for full-text search index.
-        fulltext: bool,
-    },
-    /// `DROP INDEX name`
-    DropIndex {
-        /// Index name.
-        name: String,
-    },
-    /// `DROP TABLE [IF EXISTS] name`.
-    DropTable {
-        /// Table name.
-        name: String,
-        /// Suppress error if table does not exist.
-        if_exists: bool,
-    },
-    /// `ALTER TABLE name <op>`.
-    AlterTable {
-        /// Table name.
-        table: String,
-        /// Schema evolution operation.
-        op: AlterTableOp,
-    },
-    /// `TRUNCATE [TABLE] name`.
-    Truncate {
-        /// Table name.
-        table: String,
-    },
-    /// `CHECKPOINT` (ADR-0054).
-    Checkpoint,
-    /// `COMPACT [TABLE] name` (ADR-0054).
-    CompactTable {
-        /// Table name.
-        table: String,
-    },
+    /// DDL and maintenance (`CREATE`, `DROP`, `ALTER`, `TRUNCATE`, `CHECKPOINT`, `COMPACT`).
+    Utility(Utility),
     /// `BEGIN [WORK | TRANSACTION] ...` / `START TRANSACTION ...`.
     Begin,
     /// `COMMIT [WORK | TRANSACTION]` / `END [WORK | TRANSACTION]`.
@@ -232,35 +160,9 @@ pub enum Statement {
     },
 }
 
-/// One `ALTER TABLE` operation.
-#[derive(Clone, Debug, PartialEq)]
-pub enum AlterTableOp {
-    /// `ADD [COLUMN] name type [NOT NULL] [DEFAULT lit]`
-    AddColumn {
-        /// Column definition.
-        column: ColumnDef,
-        /// Default value for existing rows (`Value::Null` when omitted).
-        default: Value,
-        /// Optional persisted range or character-length bound.
-        type_bound: Option<ColumnTypeBound>,
-    },
-    /// `DROP [COLUMN] name`
-    DropColumn {
-        /// Column name to drop.
-        name: String,
-    },
-    /// `RENAME [COLUMN] old TO new`
-    RenameColumn {
-        /// Current column name.
-        old_name: String,
-        /// New column name.
-        new_name: String,
-    },
-}
-
 /// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]` clause on `INSERT`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct OnConflictClause {
+pub(crate) struct OnConflictClause {
     /// Conflict arbiter columns (`None` only permitted with [`ConflictAction::DoNothing`]).
     pub target_columns: Option<Vec<String>>,
     /// Conflict resolution action.
@@ -269,7 +171,7 @@ pub struct OnConflictClause {
 
 /// Resolution action for `INSERT ... ON CONFLICT`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum ConflictAction {
+pub(crate) enum ConflictAction {
     /// `DO NOTHING`: skip conflicting rows.
     DoNothing,
     /// `DO UPDATE SET col = expr, ... [WHERE cond]`: update conflicting row in place.
@@ -281,26 +183,9 @@ pub enum ConflictAction {
     },
 }
 
-/// Parsed `FOREIGN KEY` specification from `CREATE TABLE` before catalog ID resolution (ADR-0056).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedForeignKey {
-    /// Optional explicit constraint name (`CONSTRAINT <name>`).
-    pub name: Option<String>,
-    /// Referencing child column names.
-    pub columns: Vec<String>,
-    /// Referenced parent table name.
-    pub parent_table: String,
-    /// Optional referenced parent column names (`None` defaults to parent's `PRIMARY KEY`).
-    pub parent_columns: Option<Vec<String>>,
-    /// Action taken when a referenced parent row is deleted.
-    pub on_delete: ForeignKeyAction,
-    /// Action taken when a referenced parent key is updated.
-    pub on_update: ForeignKeyAction,
-}
-
 /// One Common Table Expression (`name [(c1, c2)] AS (SELECT ...)`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct CteDef {
+pub(crate) struct CteDef {
     /// CTE name.
     pub name: String,
     /// Optional explicit column rename list.
@@ -311,7 +196,7 @@ pub struct CteDef {
 
 /// A parsed `SELECT` statement.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SelectStmt {
+pub(crate) struct SelectStmt {
     /// Zero or more `WITH` Common Table Expressions.
     pub ctes: Vec<CteDef>,
     /// `SELECT DISTINCT`.
@@ -345,7 +230,7 @@ pub struct SelectStmt {
 /// A table reference `table [AS alias]`, derived table `(SELECT ...) [AS alias]`, or table-valued
 /// function `func(args...) [AS alias]`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TableRef {
+pub(crate) struct TableRef {
     /// Table name (or synthetic name for an unaliased derived table / table function).
     pub name: String,
     /// Optional alias.
@@ -376,7 +261,7 @@ impl TableRef {
 
 /// A `JOIN` clause.
 #[derive(Clone, Debug, PartialEq)]
-pub struct JoinClause {
+pub(crate) struct JoinClause {
     /// Join kind.
     pub kind: JoinKind,
     /// Whether `NATURAL` was specified (equijoins on all common column names).
@@ -398,7 +283,7 @@ pub struct ColRef {
 
 /// One item in a `SELECT` list.
 #[derive(Clone, Debug, PartialEq)]
-pub enum SelectItem {
+pub(crate) enum SelectItem {
     /// `*` (all columns from all tables in `FROM`/`JOIN`).
     Wildcard,
     /// `table.*` / `alias.*` (all columns from one named/aliased relation in `FROM`/`JOIN`).
@@ -430,7 +315,7 @@ pub enum SelectItem {
 
 /// Target of an `ORDER BY` key.
 #[derive(Clone, Debug, PartialEq)]
-pub enum OrderTarget {
+pub(crate) enum OrderTarget {
     /// Column reference or output alias (`col` or `table.col`).
     Col(ColRef),
     /// 1-based ordinal position in the `SELECT` list (`ORDER BY 2 DESC`).
@@ -448,27 +333,16 @@ pub enum OrderTarget {
 
 /// One `ORDER BY` key.
 #[derive(Clone, Debug, PartialEq)]
-pub struct OrderItem {
+pub(crate) struct OrderItem {
     /// Sort key target (column/alias, 1-based ordinal, aggregate, or general expression).
     pub target: OrderTarget,
     /// Direction (`Asc` by default).
     pub order: Order,
 }
 
-/// A literal value or positional parameter (`$1`, `$2`, ...) in `INSERT`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SqlArg {
-    /// Constant literal value.
-    Literal(Value),
-    /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
-    DecimalText(String),
-    /// Positional parameter (1-based).
-    Param(usize),
-}
-
 /// One cell in an `INSERT ... VALUES (...)` row.
 #[derive(Clone, Debug, PartialEq)]
-pub enum InsertValue {
+pub(crate) enum InsertValue {
     /// Explicit `DEFAULT` keyword.
     Default,
     /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
@@ -479,7 +353,7 @@ pub enum InsertValue {
 
 /// Row source for an `INSERT INTO` statement.
 #[derive(Clone, Debug, PartialEq)]
-pub enum InsertSource {
+pub(crate) enum InsertSource {
     /// `VALUES (...), ...`
     Values(Vec<Vec<InsertValue>>),
     /// `[WITH ...] SELECT ...`
@@ -517,7 +391,7 @@ impl SqlArithOp {
 
 /// Right-hand-side expression of an `UPDATE table SET col = <expr>` assignment.
 #[derive(Clone, Debug, PartialEq)]
-pub enum SqlUpdateExpr {
+pub(crate) enum SqlUpdateExpr {
     /// Explicit `DEFAULT` keyword.
     Default,
     /// Fixed-point decimal literal text (parsed directly to target `Decimal` or `Float64`).
@@ -528,7 +402,7 @@ pub enum SqlUpdateExpr {
 
 /// A parsed SQL expression.
 #[derive(Clone, Debug, PartialEq)]
-pub enum SqlExpr {
+pub(crate) enum SqlExpr {
     /// Column reference.
     Column(ColRef),
     /// Aggregate call (`SUM(expr)`, `COUNT(*)`, `COUNT(DISTINCT expr)`, ...).
@@ -597,16 +471,6 @@ pub enum SqlExpr {
         /// `true` for `NOT IN`.
         negated: bool,
     },
-    /// Materialized `expr [NOT] IN (<hashed value set>)` produced from `InSubquery`.
-    /// Preserves `expr` even when `values` is empty so binding and type-checking still run.
-    InSet {
-        /// Left-hand expression.
-        expr: Box<SqlExpr>,
-        /// Materialized hashed set of subquery values.
-        values: std::sync::Arc<InValueSet>,
-        /// `true` for `NOT IN`.
-        negated: bool,
-    },
     /// `[NOT] EXISTS (SELECT ...)`.
     Exists {
         /// Subquery tested for non-emptiness.
@@ -640,17 +504,6 @@ impl SqlExpr {
         std::mem::replace(self, SqlExpr::Param(0))
     }
 
-    /// The column reference this expression is, or the expression itself.
-    pub fn into_column(mut self) -> std::result::Result<ColRef, SqlExpr> {
-        match &mut self {
-            SqlExpr::Column(c) => Ok(ColRef {
-                table: c.table.take(),
-                column: std::mem::take(&mut c.column),
-            }),
-            _ => Err(self),
-        }
-    }
-
     /// Calls `f` on each direct child expression, subqueries aside.
     pub fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut SqlExpr)) {
         match self {
@@ -677,8 +530,7 @@ impl SqlExpr {
             | SqlExpr::IsNull(a)
             | SqlExpr::Neg(a)
             | SqlExpr::Cast { expr: a, .. }
-            | SqlExpr::InSubquery { expr: a, .. }
-            | SqlExpr::InSet { expr: a, .. } => f(a),
+            | SqlExpr::InSubquery { expr: a, .. } => f(a),
             SqlExpr::Case {
                 operand,
                 branches,
@@ -721,8 +573,7 @@ impl SqlExpr {
             | SqlExpr::IsNull(a)
             | SqlExpr::Neg(a)
             | SqlExpr::Cast { expr: a, .. }
-            | SqlExpr::InSubquery { expr: a, .. }
-            | SqlExpr::InSet { expr: a, .. } => f(a),
+            | SqlExpr::InSubquery { expr: a, .. } => f(a),
             SqlExpr::Case {
                 operand,
                 branches,
@@ -892,18 +743,14 @@ impl InValueSet {
 
 /// Parses a single SQL statement (trailing `;` optional) with the default [`Limit::Tokens`]
 /// lexer token ceiling.
-pub fn parse_sql(sql: &str) -> Result<Statement> {
-    parse_sql_with_token_limit(sql, Limit::Tokens.max())
+#[cfg(test)]
+pub(crate) fn parse_sql(sql: &str) -> Result<Statement> {
+    parse_sql_counting_params(sql, Limit::Tokens.max()).map(|(stmt, _)| stmt)
 }
 
 /// Parses a single SQL statement (trailing `;` optional), capping tokenization at
-/// `max_tokens` (at most [`Limit::Tokens`]) to bound transient lexer memory before AST construction.
-pub fn parse_sql_with_token_limit(sql: &str, max_tokens: usize) -> Result<Statement> {
-    parse_sql_counting_params(sql, max_tokens).map(|(stmt, _)| stmt)
-}
-
-/// [`parse_sql_with_token_limit`], also returning the highest positional parameter `$n` the
-/// statement references (0 for none).
+/// `max_tokens` (at most [`Limit::Tokens`]) to bound transient lexer memory, and returns it
+/// with the highest positional parameter `$n` it references (0 for none).
 pub(crate) fn parse_sql_counting_params(
     sql: &str,
     max_tokens: usize,
@@ -942,7 +789,7 @@ pub(crate) fn parse_sql_counting_params(
 
 /// Parses a standalone SQL expression (used for persisted column `DEFAULT` and table `CHECK`
 /// expressions; ADR-0056).
-pub fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
+pub(crate) fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
     let spanned = tokenize_spanned(expr_sql)?;
     let (tokens, spans): (Vec<_>, Vec<_>) =
         spanned.into_iter().map(|(tok, s, e)| (tok, (s, e))).unzip();
@@ -1137,7 +984,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("TRUNCATE") {
             self.parse_truncate()
         } else if self.eat_kw("CHECKPOINT") {
-            Ok(Statement::Checkpoint)
+            Ok(Statement::Utility(Utility::Checkpoint))
         } else if self.eat_kw("COMPACT") {
             self.parse_compact()
         } else if self.eat_kw("BEGIN") {
@@ -2142,7 +1989,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(&Token::RParen)?;
             }
-            return Ok(Statement::CreateTable {
+            return Ok(Statement::Utility(Utility::CreateTable(CreateTable {
                 name,
                 if_not_exists,
                 columns,
@@ -2153,7 +2000,7 @@ impl<'a> Parser<'a> {
                 unique_constraints,
                 foreign_keys,
                 type_bounds,
-            });
+            })));
         }
         let unique = self.eat_kw("UNIQUE");
         let prefix_fulltext = self.eat_kw("FULLTEXT");
@@ -2233,7 +2080,7 @@ impl<'a> Parser<'a> {
             if fulltext && unique {
                 return Err(self.err("FULLTEXT index cannot be UNIQUE"));
             }
-            return Ok(Statement::CreateIndex {
+            return Ok(Statement::Utility(Utility::CreateIndex(CreateIndex {
                 name,
                 if_not_exists,
                 table,
@@ -2243,7 +2090,7 @@ impl<'a> Parser<'a> {
                 unique,
                 bitmap,
                 fulltext,
-            });
+            })));
         }
         Err(self.err(format!("unexpected token after CREATE: {:?}", self.peek())))
     }
@@ -2334,7 +2181,7 @@ impl<'a> Parser<'a> {
     fn parse_drop(&mut self) -> Result<Statement> {
         if self.eat_kw("INDEX") {
             let name = self.parse_ident()?;
-            return Ok(Statement::DropIndex { name });
+            return Ok(Statement::Utility(Utility::DropIndex { name }));
         }
         if self.eat_kw("TABLE") {
             let if_exists = if self.eat_kw("IF") {
@@ -2344,7 +2191,7 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_table_name()?;
-            return Ok(Statement::DropTable { name, if_exists });
+            return Ok(Statement::Utility(Utility::DropTable { name, if_exists }));
         }
         Err(Error::Unsupported {
             message: format!("DROP {:?} is not supported yet", self.peek()),
@@ -2379,7 +2226,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            return Ok(Statement::AlterTable {
+            return Ok(Statement::Utility(Utility::AlterTable {
                 table,
                 op: AlterTableOp::AddColumn {
                     column: ColumnDef {
@@ -2390,25 +2237,25 @@ impl<'a> Parser<'a> {
                     default,
                     type_bound,
                 },
-            });
+            }));
         }
         if self.eat_kw("DROP") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
-            return Ok(Statement::AlterTable {
+            return Ok(Statement::Utility(Utility::AlterTable {
                 table,
                 op: AlterTableOp::DropColumn { name },
-            });
+            }));
         }
         if self.eat_kw("RENAME") {
             let _ = self.eat_kw("COLUMN");
             let old_name = self.parse_ident()?;
             self.expect_kw("TO")?;
             let new_name = self.parse_ident()?;
-            return Ok(Statement::AlterTable {
+            return Ok(Statement::Utility(Utility::AlterTable {
                 table,
                 op: AlterTableOp::RenameColumn { old_name, new_name },
-            });
+            }));
         }
         Err(self.err(format!(
             "expected ADD, DROP, or RENAME after ALTER TABLE {table:?}, found {:?}",
@@ -2419,13 +2266,13 @@ impl<'a> Parser<'a> {
     fn parse_truncate(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
         let table = self.parse_table_name()?;
-        Ok(Statement::Truncate { table })
+        Ok(Statement::Utility(Utility::Truncate { table }))
     }
 
     fn parse_compact(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
         let table = self.parse_table_name()?;
-        Ok(Statement::CompactTable { table })
+        Ok(Statement::Utility(Utility::CompactTable { table }))
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
@@ -4246,35 +4093,41 @@ fn is_clause_keyword(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Statement, parse_sql};
+    use super::{CreateIndex, Statement, Utility, parse_sql};
 
     #[test]
     fn parses_checkpoint_and_compact_statements() {
-        assert_eq!(parse_sql("CHECKPOINT").unwrap(), Statement::Checkpoint);
-        assert_eq!(parse_sql("checkpoint;").unwrap(), Statement::Checkpoint);
+        assert_eq!(
+            parse_sql("CHECKPOINT").unwrap(),
+            Statement::Utility(Utility::Checkpoint)
+        );
+        assert_eq!(
+            parse_sql("checkpoint;").unwrap(),
+            Statement::Utility(Utility::Checkpoint)
+        );
         assert_eq!(
             parse_sql("COMPACT TABLE items").unwrap(),
-            Statement::CompactTable {
+            Statement::Utility(Utility::CompactTable {
                 table: "items".to_owned(),
-            }
+            })
         );
         assert_eq!(
             parse_sql("compact items;").unwrap(),
-            Statement::CompactTable {
+            Statement::Utility(Utility::CompactTable {
                 table: "items".to_owned(),
-            }
+            })
         );
         assert_eq!(
             parse_sql(r#"COMPACT TABLE "my items""#).unwrap(),
-            Statement::CompactTable {
+            Statement::Utility(Utility::CompactTable {
                 table: "my items".to_owned(),
-            }
+            })
         );
         assert_eq!(
             parse_sql(r#"COMPACT "table""#).unwrap(),
-            Statement::CompactTable {
+            Statement::Utility(Utility::CompactTable {
                 table: "table".to_owned(),
-            }
+            })
         );
 
         assert!(parse_sql("CHECKPOINT now").is_err());
@@ -4298,13 +4151,13 @@ mod tests {
         assert_eq!(using_fts, shorthand);
         assert!(matches!(
             using_fts,
-            Statement::CreateIndex {
+            Statement::Utility(Utility::CreateIndex(CreateIndex {
                 fulltext: true,
                 bitmap: false,
                 unique: false,
                 if_not_exists: false,
                 ..
-            }
+            }))
         ));
 
         let using_fts_ine =

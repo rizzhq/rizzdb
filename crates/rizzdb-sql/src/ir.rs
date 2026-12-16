@@ -14,11 +14,34 @@ use rizzdb_core::{
 };
 
 use crate::CatalogLookup;
-use crate::logical::JoinKind;
 use crate::parser::{
     ColRef, InValueSet, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr,
     TableRef,
 };
+
+/// Join semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Inner equijoin / theta-join.
+    Inner,
+    /// Left outer join.
+    Left,
+    /// Left semi-join (left rows that match at least one right row).
+    Semi,
+    /// Left anti-join (left rows that match no right row).
+    Anti,
+}
+
+impl std::fmt::Display for JoinKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner => f.write_str("Inner"),
+            Self::Left => f.write_str("Left"),
+            Self::Semi => f.write_str("Semi"),
+            Self::Anti => f.write_str("Anti"),
+        }
+    }
+}
 
 /// Logical scope identifier allocated monotonically by [`SqlBinder`] within a bound query tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -224,7 +247,7 @@ impl BindScope {
             .collect()
     }
 
-    /// Reconstructs a [`ColRef`] for a local `SlotId` (used when lowering back to [`SqlExpr`]).
+    /// Reconstructs a [`ColRef`] for a local `SlotId`.
     #[must_use]
     pub fn col_ref_for_slot(&self, slot: SlotId) -> Option<ColRef> {
         self.entries.get(slot.0).map(|e| ColRef {
@@ -1074,10 +1097,6 @@ pub struct BoundSelect {
     pub outer_refs: Vec<ColumnBinding>,
     /// The select list holds `*` or `t.*`.
     pub wildcard: bool,
-    /// The parsed statement of a nested query (a subquery, CTE, derived table or `UNION`
-    /// branch), which the expression evaluator still runs; `None` for the statement the binder
-    /// was given, whose caller holds it.
-    pub original: Option<Box<SelectStmt>>,
 }
 
 /// Binding strictness mode.
@@ -1092,7 +1111,7 @@ pub enum BindMode {
 
 type BoundTableRef = (BoundFrom, Vec<(String, DataType)>, String);
 
-/// Unified SQL binder translating [`SelectStmt`] and [`SqlExpr`] into [`BoundSelect`] and
+/// Unified SQL binder translating the parsed statement into [`BoundSelect`] and
 /// [`TypedExpr`] with integer [`ColumnBinding`] / [`SlotId`] coordinates (`ADR-0062`).
 pub struct SqlBinder<'a, C: CatalogLookup> {
     catalog: &'a C,
@@ -1262,12 +1281,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
     /// Binds a [`SelectStmt`] into a typed [`BoundSelect`], also inferring any positional parameter
     /// types in `params`.
-    pub fn bind_select(
+    pub(crate) fn bind_select(
         &mut self,
         select: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<BoundSelect> {
-        let nested = !self.scope_stack.is_empty();
         let saved_ctes = self.cte_schemas.clone();
         let scope_id = self.alloc_scope_id();
         let mut scope = BindScope::new(scope_id);
@@ -1687,7 +1705,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 wildcard: select.items.iter().any(|it| {
                     matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
                 }),
-                original: nested.then(|| Box::new(select.clone())),
             })
         })();
 
@@ -1800,7 +1817,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 
     /// Binds `expr` against `scope` with optional parameter type inference.
-    pub fn bind_expr(
+    pub(crate) fn bind_expr(
         &mut self,
         expr: &SqlExpr,
         scope: &BindScope,
@@ -1813,7 +1830,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 
     /// [`Self::bind_expr`] against a scope lent for the call instead of copied.
-    pub fn bind_expr_lent(
+    pub(crate) fn bind_expr_lent(
         &mut self,
         expr: &SqlExpr,
         scope: &mut BindScope,
@@ -1897,11 +1914,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 pattern,
                 negated,
             } => self.bind_like_expr(expr, pattern, *negated, params)?,
-            SqlExpr::InSet {
-                expr,
-                values,
-                negated,
-            } => self.bind_inset_expr(expr, values, *negated, params)?,
             SqlExpr::Case {
                 operand,
                 branches,
@@ -1956,28 +1968,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Ok(TypedExpr::Like {
             expr: Box::new(lhs),
             pattern: Box::new(pat),
-            negated,
-        })
-    }
-
-    #[inline(never)]
-    fn bind_inset_expr(
-        &mut self,
-        expr: &SqlExpr,
-        values: &Arc<InValueSet>,
-        negated: bool,
-        params: &mut [Option<DataType>],
-    ) -> Result<TypedExpr> {
-        let mut lhs = self.bind_expr_inner(expr, params)?;
-        if let (TypedExpr::Param { index, ty }, Some(set_dt)) = (&mut lhs, values.data_type()) {
-            set_param(params, *index, set_dt);
-            if *ty == ExprType::Unknown {
-                *ty = ExprType::Known(set_dt);
-            }
-        }
-        Ok(TypedExpr::InSet {
-            expr: Box::new(lhs),
-            values: Arc::clone(values),
             negated,
         })
     }
@@ -2170,8 +2160,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 }
 
-/// Empty catalog stub used by [`bind_expr_in_meta`] when binding expressions against an already
-/// materialized `(name, DataType)` schema without catalog table lookups.
+/// Empty catalog stub for binding expressions against an already materialized
+/// `(name, DataType)` schema without catalog table lookups.
 pub struct EmptyCatalog;
 
 impl CatalogLookup for EmptyCatalog {
@@ -2186,48 +2176,11 @@ impl CatalogLookup for EmptyCatalog {
     }
 }
 
-/// Binds a standalone [`SqlExpr`] against a flat `(name, DataType)` + qualifier schema using
-/// [`SqlBinder`] in [`BindMode::Strict`] (every column becomes an integer [`ColumnBinding`]).
-pub fn bind_expr_in_meta(
-    expr: &SqlExpr,
-    base_cols: &[(String, DataType)],
-    quals: &[String],
-) -> Result<TypedExpr> {
-    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
-    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
-    binder.bind_expr(expr, &scope, &mut [])
-}
-
-/// Binds a standalone [`SqlExpr`] in [`BindMode::Strict`] against an already built `scope`
-/// with no catalog (expressions over one row, such as DML assignments and constraints).
-///
-/// # Errors
-///
-/// The binder's errors for unknown or ambiguous columns and ill-typed operations.
-pub fn bind_expr_in_scope(expr: &SqlExpr, scope: &BindScope) -> Result<TypedExpr> {
-    let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
-    binder.bind_expr(expr, scope, &mut [])
-}
-
-/// Binds a standalone [`SqlExpr`] against a flat `(name, DataType)` + qualifier schema in
-/// [`BindMode::Permissive`] (used for metadata inference where subqueries or opaque catalog
-/// columns degrade cleanly to [`ExprType::Unknown`]).
-#[must_use]
-pub fn bind_expr_in_meta_permissive(
-    expr: &SqlExpr,
-    base_cols: &[(String, DataType)],
-    quals: &[String],
-    params: &mut [Option<DataType>],
-) -> TypedExpr {
-    let scope = BindScope::from_meta(ScopeId(0), base_cols, quals);
-    bind_expr_in_scope_permissive(None::<&EmptyCatalog>, expr, &scope, params)
-}
-
 /// Binds `expr` in [`BindMode::Permissive`] against a query's namespace `scope`, with
 /// `catalog` (if any) for the tables its subqueries read, so a scalar subquery takes the static
 /// type of its output column.
 #[must_use]
-pub fn bind_expr_in_scope_permissive<C: CatalogLookup>(
+pub(crate) fn bind_expr_in_scope_permissive<C: CatalogLookup>(
     catalog: Option<&C>,
     expr: &SqlExpr,
     scope: &BindScope,
