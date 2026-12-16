@@ -419,6 +419,23 @@ ENGINE_PROFILE = (
       for engine in ("old", "new")),
 )
 
+# The full-text update metric of engine-ab on both engines (ADR-0079): fts-probe's run as
+# bench-smoke runs it (50 updates) and with 1,000 updates, the old engine and
+# `RIZZDB_ENGINE=new` interleaved, so that its fixed and per-update costs part on the host.
+def _engine_fts(engine, updates, k):
+    return Cmd(f"fts-{engine}-{updates}-{k}",
+               ("env", f"RIZZDB_ENGINE={engine}", EXP, "fts-probe", "--dir",
+                f"{{nvme}}/fts-{engine}-{updates}-{k}", "--rows", "50000", "--reps", "15",
+                "--updates", str(updates), "--json"))
+
+
+ENGINE_FTS = tuple(
+    step
+    for updates, rounds in ((50, 6), (1000, 3))
+    for k in range(1, rounds + 1)
+    for step in (_engine_fts("old", updates, k), _engine_fts("new", updates, k))
+)
+
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
 # queries and fts-probe's facet query on the resident index and on 1 to 64 immutable pieces,
 # with a quarter, a twentieth and a hundredth of the rows rewritten by the newer pieces.
@@ -474,6 +491,7 @@ SUITES = {
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "engine-ab": ENGINE_AB,
+    "engine-fts": ENGINE_FTS,
     "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,
     "smoke": (
