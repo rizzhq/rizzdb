@@ -1775,7 +1775,7 @@ impl Lint<'_> {
             );
         }
         let mut dirs = Vec::new();
-        for name in ["rizzdb-sql", "rizzdb-query", "rizzdb-server"] {
+        for name in ["rizzdb-sql", "rizzdb-exec", "rizzdb-query", "rizzdb-server"] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
                 return Err(format!(
@@ -1811,7 +1811,7 @@ impl Lint<'_> {
             );
         }
         let mut dirs = Vec::new();
-        for name in ["rizzdb-sql", "rizzdb-query", "rizzdb-server"] {
+        for name in ["rizzdb-sql", "rizzdb-exec", "rizzdb-query", "rizzdb-server"] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
                 return Err(format!(
@@ -1903,6 +1903,7 @@ impl Lint<'_> {
         let mut dirs = Vec::new();
         for name in [
             "rizzdb-sql",
+            "rizzdb-exec",
             "rizzdb-log",
             "rizzdb-lsm",
             "rizzdb-index",
