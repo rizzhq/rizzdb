@@ -250,14 +250,20 @@ impl Storage for Spy<'_> {
         &'b self,
         t: TableId,
         columns: &'b [ColumnId],
-        ranges: &'b [rizzdb_core::ValueRange],
+        filters: &'b storage::ScanFilters,
     ) -> Result<storage::Batches<'b>> {
-        let read = match ranges.len() {
+        let mut read = match filters.ranges.len() {
             0 => "scan".to_owned(),
             n => format!("scan {n} ranges"),
         };
+        if !filters.text.is_empty() {
+            read.push_str(&format!(" {} like", filters.text.len()));
+        }
         self.reads.borrow_mut().push(read);
-        Storage::scan(self.txn, t, columns, ranges)
+        Storage::scan(self.txn, t, columns, filters)
+    }
+    fn scan_filters_rows(&self, t: TableId) -> bool {
+        Storage::scan_filters_rows(self.txn, t)
     }
     fn pk_points(
         &self,
@@ -1250,7 +1256,7 @@ fn explain_names_each_read_and_what_the_filter_leaves() {
         (
             "SELECT count(*) FROM t WHERE v LIKE 'v%'",
             vec![],
-            "HashAggregate group=[] aggs=[COUNT(*)]\nFilter (v LIKE 'v%')\nTableColumnsScan t",
+            "HashAggregate group=[] aggs=[COUNT(*)]\nTableColumnsScan t pushdown=v LIKE 'v%'",
         ),
         (
             "SELECT a.k FROM t a JOIN t b ON a.n = b.k WHERE a.k < 6",

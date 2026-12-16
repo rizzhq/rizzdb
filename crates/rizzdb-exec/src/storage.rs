@@ -86,8 +86,9 @@ pub trait Storage {
     /// snapshot holds uncommitted DDL.
     fn plan_catalog_version(&self) -> Option<CatalogVersion>;
 
-    /// Every row of `t`, the given columns in order; a row passes `ranges` (one per column,
-    /// already part of the predicate) when the storage can tell, and may pass anyway.
+    /// Every row of `t`, the given columns in order, that passes `filters` (conjuncts of the
+    /// predicate): each of them when [`Storage::scan_filters_rows`] holds for `t`, else when
+    /// the storage can tell (a row may pass anyway).
     ///
     /// # Errors
     ///
@@ -96,8 +97,11 @@ pub trait Storage {
         &'a self,
         t: TableId,
         columns: &'a [ColumnId],
-        ranges: &'a [ValueRange],
+        filters: &'a ScanFilters,
     ) -> Result<Batches<'a>>;
+
+    /// Whether [`Storage::scan`] of `t` keeps only the rows that pass its filters.
+    fn scan_filters_rows(&self, t: TableId) -> bool;
 
     /// The rows of `t` whose single-column primary key is one of `keys`, in `keys` order,
     /// absent keys skipped.
@@ -246,6 +250,16 @@ pub trait Storage {
     ) -> Result<Vec<(RowId, f32)>>;
 }
 
+/// The conjuncts a table scan applies: value ranges of columns, and `LIKE` tests of text
+/// columns.
+#[derive(Clone, Debug, Default)]
+pub struct ScanFilters {
+    /// One range per column.
+    pub ranges: Vec<ValueRange>,
+    /// `LIKE` / `NOT LIKE` tests.
+    pub text: Vec<rizzdb_core::TextFilter>,
+}
+
 /// How an ordered read with a filter stops: after `n` kept rows and the entries tied with the
 /// last on the tuple positions `tie`, walking the order backwards when `reverse`.
 #[derive(Clone, Debug)]
@@ -302,14 +316,20 @@ impl Storage for Txn<'_> {
         &'a self,
         t: TableId,
         columns: &'a [ColumnId],
-        ranges: &'a [ValueRange],
+        filters: &'a ScanFilters,
     ) -> Result<Batches<'a>> {
-        let read = profile::timed(Phase::Scan, || Txn::table_columns(self, t, columns, ranges))?;
+        let read = profile::timed(Phase::Scan, || {
+            Txn::table_columns_filtered(self, t, columns, &filters.ranges, &filters.text)
+        })?;
         Ok(Box::new(Profiled {
             inner: Box::new(read),
             phase: Phase::Scan,
             fetched: false,
         }))
+    }
+
+    fn scan_filters_rows(&self, _t: TableId) -> bool {
+        true
     }
 
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch> {

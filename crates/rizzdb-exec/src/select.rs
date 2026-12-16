@@ -10,7 +10,7 @@ use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{
     Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, SqlSetKey, TableDef,
-    TableId, Value, ValueRange,
+    TableId, Value,
 };
 use rizzdb_sql::{BoundFrom, BoundOrderTarget, BoundSelect, ExprType, SlotId, TypedExpr};
 
@@ -90,10 +90,19 @@ struct TableSource {
     /// Whether the outputs read any of `columns` (else only the filter does).
     outputs_read: bool,
     facts: Facts,
-    /// The value ranges a table scan keeps rows inside of.
-    ranges: Vec<ValueRange>,
+    /// The conjuncts a table scan applies, and whether they are all of the filter's.
+    scan: crate::storage::ScanFilters,
+    scanned_exact: bool,
     /// The full-text calls, computed as the columns after `columns`.
     fts: Option<Fts>,
+}
+
+impl TableSource {
+    /// Whether the scan's filters are the whole filter and the storage keeps only the rows
+    /// that pass them.
+    fn scan_answers(&self, storage: &dyn Storage) -> bool {
+        self.scanned_exact && storage.scan_filters_rows(self.table)
+    }
 }
 
 /// Plans `s`, or `None` when its shape is outside the engine's slices.
@@ -278,7 +287,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 .filter(|s| **s < base)
                 .map(|s| slots[*s])
                 .collect();
-            let ranges = facts.literal_ranges(def, &slots);
+            let (scan, scanned_exact) = facts.scan_filters(def, &slots);
             let fts = has_fts.then(|| fts_of(s, calls, filter.as_ref(), &outputs, &sort, base));
             for e in outputs.iter_mut().chain(filter.iter_mut()) {
                 remap(e, &read);
@@ -291,7 +300,8 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 columns,
                 outputs_read,
                 facts,
-                ranges,
+                scan,
+                scanned_exact,
                 fts,
             }))
         }
@@ -907,10 +917,15 @@ impl SelectPlan {
                 choose(&t.facts, &target, keep, env, storage)?
             }
         };
+        let full = matches!(read, Read::Full);
+        let exact = exact || (full && t.scan_answers(storage));
         if !exact {
             filter(out);
         }
-        let line = crate::explain::read(&read, &t.def, &storage.indexes_of(t.table));
+        let mut line = crate::explain::read(&read, &t.def, &storage.indexes_of(t.table));
+        if full && !t.scan.text.is_empty() {
+            line.push_str(&crate::explain::pushdown(&t.scan, &t.def));
+        }
         match &t.fts {
             Some(f) => {
                 out.push(f.line(&t.def.name, self.sort.len().saturating_sub(1)));
@@ -1101,6 +1116,8 @@ impl SelectPlan {
         let keyed = keys.map(|(slot, values)| t.facts.with_in(slot, values));
         let facts = keyed.as_ref().unwrap_or(&t.facts);
         let (read, exact) = choose(facts, &target, keep, env, storage)?;
+        let exact =
+            exact || (matches!(read, Read::Full) && keyed.is_none() && t.scan_answers(storage));
         // A read that answers the filter reads no column the outputs do not.
         let columns = if exact && !t.outputs_read && !matches!(read, Read::Full) {
             &[]
@@ -1134,12 +1151,12 @@ impl SelectPlan {
             Read::Stop(index, ranges, stop) => {
                 // Without the filter, the scan's rows (the filter runs after either read).
                 let Some(filter) = filter else {
-                    return storage.scan(t.table, columns, &t.ranges);
+                    return storage.scan(t.table, columns, &t.scan);
                 };
                 let batches = stop_read(t, index, &ranges, &stop, columns, filter, env, storage)?;
                 Box::new(batches.into_iter().map(Ok))
             }
-            Read::Full => storage.scan(t.table, columns, &t.ranges)?,
+            Read::Full => storage.scan(t.table, columns, &t.scan)?,
             Read::Nothing => Box::new(std::iter::empty()),
             Read::Points(keys) => {
                 Box::new(std::iter::once(storage.pk_points(t.table, &keys, columns)))
@@ -1149,7 +1166,7 @@ impl SelectPlan {
             // An index that stopped covering the snapshot since the choice: the scan reads
             // the same rows.
             Read::Bitmap(scan) => match storage.bitmap_scan(&scan, columns) {
-                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &t.ranges)?,
+                Err(Error::NotCovered { .. }) => storage.scan(t.table, columns, &t.scan)?,
                 other => Box::new(std::iter::once(other)),
             },
             Read::Rows(ids, _) => {

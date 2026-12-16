@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{
     Batch, CatalogVersion, ColumnId, IndexDef, IndexId, KeyRange, Result, RowId, TableDef, TableId,
-    Value, ValueRange,
+    Value,
 };
 use rizzdb_exec::storage::{Batches, BitmapScan, Estimate, IndexKeep, Storage};
 use rizzdb_txn::{Candidates, JsonBitmapPred};
@@ -73,13 +73,17 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         &'b self,
         t: TableId,
         columns: &'b [ColumnId],
-        ranges: &'b [ValueRange],
+        filters: &'b rizzdb_exec::storage::ScanFilters,
     ) -> Result<Batches<'b>> {
         if let Some(view) = CatalogView::from_table_id(t) {
             let batch = self.views.materialize_batch(view, columns);
             return Ok(Box::new(std::iter::once(Ok(batch))));
         }
-        self.txn.scan(t, columns, ranges)
+        self.txn.scan(t, columns, filters)
+    }
+
+    fn scan_filters_rows(&self, t: TableId) -> bool {
+        CatalogView::from_table_id(t).is_none()
     }
 
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch> {
