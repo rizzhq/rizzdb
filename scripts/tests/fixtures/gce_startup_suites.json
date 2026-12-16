@@ -14,6 +14,7 @@
   "commit",
   "compare-write",
   "engine-ab",
+  "engine-profile",
   "facets",
   "facets-multi",
   "indexes",
@@ -2970,6 +2971,1306 @@
    }
   },
   {
+   "suite": "engine-profile",
+   "env": {},
+   "dry": [
+    "perf-install: apt-get install -y linux-perf",
+    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
+    "oltp-perf-old-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-1.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-1",
+    "oltp-perf-old-1-report: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-old-1-report-flat: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-new-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-1.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-1",
+    "oltp-perf-new-1-report: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-new-1-report-flat: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-old-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-2.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-2",
+    "oltp-perf-old-2-report: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-old-2-report-flat: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-new-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-2.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-2",
+    "oltp-perf-new-2-report: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-new-2-report-flat: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-stat-old: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-old",
+    "oltp-stat-new: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-new"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-old",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-old"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-new",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-new"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "oltp-perf-new-1-report-flat.err": "perf err\n",
+     "oltp-perf-new-1-report-flat.txt": null,
+     "oltp-perf-new-1-report.err": "perf err\n",
+     "oltp-perf-new-1-report.txt": null,
+     "oltp-perf-new-1.time": null,
+     "oltp-perf-new-1.txt": null,
+     "oltp-perf-new-2-report-flat.err": "perf err\n",
+     "oltp-perf-new-2-report-flat.txt": null,
+     "oltp-perf-new-2-report.err": "perf err\n",
+     "oltp-perf-new-2-report.txt": null,
+     "oltp-perf-new-2.time": null,
+     "oltp-perf-new-2.txt": null,
+     "oltp-perf-old-1-report-flat.err": "perf err\n",
+     "oltp-perf-old-1-report-flat.txt": null,
+     "oltp-perf-old-1-report.err": "perf err\n",
+     "oltp-perf-old-1-report.txt": null,
+     "oltp-perf-old-1.time": null,
+     "oltp-perf-old-1.txt": null,
+     "oltp-perf-old-2-report-flat.err": "perf err\n",
+     "oltp-perf-old-2-report-flat.txt": null,
+     "oltp-perf-old-2-report.err": "perf err\n",
+     "oltp-perf-old-2-report.txt": null,
+     "oltp-perf-old-2.time": null,
+     "oltp-perf-old-2.txt": null,
+     "oltp-stat-new.time": null,
+     "oltp-stat-new.txt": null,
+     "oltp-stat-old.time": null,
+     "oltp-stat-old.txt": null,
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "perf-install exit 1\nprof-build exit 3\nq3-perf skipped: no profiling build\n",
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_noprof": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "q3-perf skipped: no profiling build\n",
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_perffail": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-old",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-old"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-new",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-new"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "perf-install exit 1\noltp-perf-old-1-report exit 1\noltp-perf-old-1-report-flat exit 1\noltp-perf-new-1-report exit 1\noltp-perf-new-1-report-flat exit 1\noltp-perf-old-2-report exit 1\noltp-perf-old-2-report-flat exit 1\noltp-perf-new-2-report exit 1\noltp-perf-new-2-report-flat exit 1\n",
+     "oltp-perf-new-1-report-flat.err": "perf err\n",
+     "oltp-perf-new-1-report-flat.txt": null,
+     "oltp-perf-new-1-report.err": "perf err\n",
+     "oltp-perf-new-1-report.txt": null,
+     "oltp-perf-new-1.time": null,
+     "oltp-perf-new-1.txt": null,
+     "oltp-perf-new-2-report-flat.err": "perf err\n",
+     "oltp-perf-new-2-report-flat.txt": null,
+     "oltp-perf-new-2-report.err": "perf err\n",
+     "oltp-perf-new-2-report.txt": null,
+     "oltp-perf-new-2.time": null,
+     "oltp-perf-new-2.txt": null,
+     "oltp-perf-old-1-report-flat.err": "perf err\n",
+     "oltp-perf-old-1-report-flat.txt": null,
+     "oltp-perf-old-1-report.err": "perf err\n",
+     "oltp-perf-old-1-report.txt": null,
+     "oltp-perf-old-1.time": null,
+     "oltp-perf-old-1.txt": null,
+     "oltp-perf-old-2-report-flat.err": "perf err\n",
+     "oltp-perf-old-2-report-flat.txt": null,
+     "oltp-perf-old-2-report.err": "perf err\n",
+     "oltp-perf-old-2-report.txt": null,
+     "oltp-perf-old-2.time": null,
+     "oltp-perf-old-2.txt": null,
+     "oltp-stat-new.time": null,
+     "oltp-stat-new.txt": null,
+     "oltp-stat-old.time": null,
+     "oltp-stat-old.txt": null,
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   }
+  },
+  {
+   "suite": "engine-profile",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "dry": [
+    "perf-install: apt-get install -y linux-perf",
+    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
+    "oltp-perf-old-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-1.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-1",
+    "oltp-perf-old-1-report: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-old-1-report-flat: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-new-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-1.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-1",
+    "oltp-perf-new-1-report: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-new-1-report-flat: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-old-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-2.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-2",
+    "oltp-perf-old-2-report: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-old-2-report-flat: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-perf-new-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-2.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-2",
+    "oltp-perf-new-2-report: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio --percent-limit 0.5",
+    "oltp-perf-new-2-report-flat: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio -g none --sort dso,symbol",
+    "oltp-stat-old: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-old",
+    "oltp-stat-new: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-new"
+   ],
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-1",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-1"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-1.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-old-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-old-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-old-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-perf-new-2",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-new-2"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/oltp-new-2.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-old",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=old",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-old"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "oltp-stat-new",
+      "perf",
+      "stat",
+      "-e",
+      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+      "--",
+      "env",
+      "RIZZDB_ENGINE=new",
+      "{root}/repo/target/prof/release/rizzdb-experiment",
+      "oltp-embedded",
+      "--rows",
+      "50000",
+      "--reads",
+      "1000000",
+      "--scans",
+      "10",
+      "--sync-ops",
+      "10",
+      "--async-ops",
+      "10",
+      "--seed",
+      "1",
+      "--dir",
+      "{root}/mnt/nvme/oltp-stat-new"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "oltp-perf-new-1-report-flat.err": "perf err\n",
+     "oltp-perf-new-1-report-flat.txt": null,
+     "oltp-perf-new-1-report.err": "perf err\n",
+     "oltp-perf-new-1-report.txt": null,
+     "oltp-perf-new-1.time": null,
+     "oltp-perf-new-1.txt": null,
+     "oltp-perf-new-2-report-flat.err": "perf err\n",
+     "oltp-perf-new-2-report-flat.txt": null,
+     "oltp-perf-new-2-report.err": "perf err\n",
+     "oltp-perf-new-2-report.txt": null,
+     "oltp-perf-new-2.time": null,
+     "oltp-perf-new-2.txt": null,
+     "oltp-perf-old-1-report-flat.err": "perf err\n",
+     "oltp-perf-old-1-report-flat.txt": null,
+     "oltp-perf-old-1-report.err": "perf err\n",
+     "oltp-perf-old-1-report.txt": null,
+     "oltp-perf-old-1.time": null,
+     "oltp-perf-old-1.txt": null,
+     "oltp-perf-old-2-report-flat.err": "perf err\n",
+     "oltp-perf-old-2-report-flat.txt": null,
+     "oltp-perf-old-2-report.err": "perf err\n",
+     "oltp-perf-old-2-report.txt": null,
+     "oltp-perf-old-2.time": null,
+     "oltp-perf-old-2.txt": null,
+     "oltp-stat-new.time": null,
+     "oltp-stat-new.txt": null,
+     "oltp-stat-old.time": null,
+     "oltp-stat-old.txt": null,
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   }
+  },
+  {
    "suite": "facets",
    "env": {},
    "dry": [
@@ -3923,6 +5224,7 @@
     "commit",
     "compare-write",
     "engine-ab",
+    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",
@@ -3957,6 +5259,7 @@
     "commit",
     "compare-write",
     "engine-ab",
+    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",

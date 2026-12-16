@@ -1,7 +1,7 @@
 ---
 id: ISS-f7e6
 title: "New engine: close the bench host's latency gap on prepared point reads"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-d0dh]

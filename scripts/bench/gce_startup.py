@@ -375,6 +375,50 @@ ENGINE_AB = (
                       "--rounds", "5", "--work", "{nvme}/bench-smoke")),
 )
 
+# The new engine's prepared point read on the host (ADR-0079): the profiling build's
+# oltp-embedded read loop under `perf record -e cpu-clock -g` (the VM has no PMU), the old
+# engine and `RIZZDB_ENGINE=new` interleaved twice, each recorded profile as a call-graph and a
+# flat `perf report`, then one `perf stat` of each engine. The loop's other steps run 10 ops, so
+# the profiles are the point reads' (the engine-independent API reads 2a-2c and the prepared
+# SQL read 2d).
+ENGINE_READ = ("oltp-embedded", "--rows", "50000", "--reads", "1000000", "--scans", "10",
+               "--sync-ops", "10", "--async-ops", "10", "--seed", "1")
+
+
+def _engine_perf(engine, k):
+    data = f"{{nvme}}/perf/oltp-{engine}-{k}.data"
+    run = ("env", f"RIZZDB_ENGINE={engine}", "{prof}", *ENGINE_READ, "--dir",
+           f"{{nvme}}/oltp-{engine}-{k}")
+    return (
+        Cmd(f"oltp-perf-{engine}-{k}", ("perf", "record", "-e", "cpu-clock", "-g", "-o", data,
+                                         "--", *run)),
+        PerfText(f"oltp-perf-{engine}-{k}-report",
+                 ("report", "-i", data, "--no-children", "--stdio", "--percent-limit", "0.5")),
+        PerfText(f"oltp-perf-{engine}-{k}-report-flat",
+                 ("report", "-i", data, "--no-children", "--stdio", "-g", "none",
+                  "--sort", "dso,symbol")),
+    )
+
+
+ENGINE_PROFILE = (
+    PerfInstall(),
+    Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
+                       "RUSTFLAGS=-Cforce-frame-pointers=yes",
+                       "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+                       "cargo", "build", "--release", "-q", "-p", "rizzdb-bench")),
+    ProfGate(),
+    *_engine_perf("old", 1),
+    *_engine_perf("new", 1),
+    *_engine_perf("old", 2),
+    *_engine_perf("new", 2),
+    *(Cmd(f"oltp-stat-{engine}",
+          ("perf", "stat", "-e",
+           "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults", "--",
+           "env", f"RIZZDB_ENGINE={engine}", "{prof}", *ENGINE_READ, "--dir",
+           f"{{nvme}}/oltp-stat-{engine}"))
+      for engine in ("old", "new")),
+)
+
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
 # queries and fts-probe's facet query on the resident index and on 1 to 64 immutable pieces,
 # with a quarter, a twentieth and a hundredth of the rows rewritten by the newer pieces.
@@ -430,6 +474,7 @@ SUITES = {
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "engine-ab": ENGINE_AB,
+    "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
