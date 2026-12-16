@@ -1454,11 +1454,11 @@ def check_expected_pg_major(server_version_num: int, expect_major: int | None) -
     return actual
 
 
-ENGINE_DIFF_TARGET = ROOT / "target" / "engine-diff"
+TYPE_ORACLE_TARGET = ROOT / "target" / "type-oracle"
 
 
-def engine_diff_build_cmd() -> list[str]:
-    """The build of a server with the oracles on, in its own target directory."""
+def type_oracle_build_cmd() -> list[str]:
+    """The build of a server with the type oracle on, in its own target directory."""
     return [
         "cargo",
         "build",
@@ -1468,19 +1468,19 @@ def engine_diff_build_cmd() -> list[str]:
         "--bin",
         "rizzdb-server",
         "--features",
-        "engine-diff",
+        "type-oracle",
         "--target-dir",
-        str(ENGINE_DIFF_TARGET),
+        str(TYPE_ORACLE_TARGET),
     ]
 
 
-def build_engine_diff_server() -> Path | None:
-    cmd = engine_diff_build_cmd()
+def build_type_oracle_server() -> Path | None:
+    cmd = type_oracle_build_cmd()
     print("verify-pg-compat: " + " ".join(cmd), file=sys.stderr, flush=True)
     if subprocess.run(cmd, cwd=ROOT, check=False).returncode != 0:
-        print("verify-pg-compat: the engine-diff server build failed", file=sys.stderr)
+        print("verify-pg-compat: the type-oracle server build failed", file=sys.stderr)
         return None
-    return ENGINE_DIFF_TARGET / "release" / "rizzdb-server"
+    return TYPE_ORACLE_TARGET / "release" / "rizzdb-server"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1535,12 +1535,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional filter for tests/pg_regress/*.sql filenames or stems (repeatable)",
     )
     ap.add_argument(
-        "--engine-diff",
+        "--type-oracle",
         action="store_true",
         help=(
-            "Build rizzdb-server with the engine-diff feature (the type oracle and the "
-            "old-versus-new engine differential) and run the suites against it; "
-            "RIZZDB_ENGINE_DIFF=strict also fails statements the new engine does not cover"
+            "Build rizzdb-server with the type-oracle feature (every result's column types "
+            "checked against its values) and run the suites against it"
         ),
     )
     ap.add_argument(
@@ -1561,8 +1560,8 @@ def summarize(results: list[SuiteResult]) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     suites = tuple(args.suite) if args.suite else ALL_SUITES
-    if args.engine_diff:
-        built = build_engine_diff_server()
+    if args.type_oracle:
+        built = build_type_oracle_server()
         if built is None:
             return 2
         args.server_bin = built

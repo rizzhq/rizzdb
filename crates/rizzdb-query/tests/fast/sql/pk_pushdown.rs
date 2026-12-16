@@ -665,14 +665,8 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
     );
     let probes = e.lsm_cache_stats().filter_probes - before.filter_probes;
     let row_blocks = u64::try_from(e.lsm_status(tid).unwrap().row_blocks).unwrap();
-    // The old-versus-new differential runs the statement on both engines.
-    let runs = if rizzdb_query::sql::engine_diff::on() {
-        2
-    } else {
-        1
-    };
     assert!(
-        probes <= runs * (row_blocks + 4) && probes < runs * 100,
+        probes <= row_blocks + 4 && probes < 100,
         "clustered 600-key range should probe at most once per block (got {probes} probes across {row_blocks} row blocks)"
     );
 

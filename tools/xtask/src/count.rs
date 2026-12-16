@@ -37,7 +37,6 @@ const TEST_FILES: &[&str] = &[
     "crates/rizzdb-lsm/src/encoding/tests/codecs_and_json.rs",
     "crates/rizzdb-lsm/src/encoding/tests/fused_select.rs",
     "crates/rizzdb-lsm/src/encoding/tests/mod.rs",
-    "crates/rizzdb-query/src/exec_kernel_tests.rs",
     "crates/rizzdb-index/src/file_tests.rs",
     "crates/rizzdb-index/src/fts/tests.rs",
     "crates/rizzdb-txn/src/checkpoint_capture_tests.rs",

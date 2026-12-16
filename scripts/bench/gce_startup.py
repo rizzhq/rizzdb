@@ -75,7 +75,7 @@ class Vm:
     drop_caches: str = "/proc/sys/vm/drop_caches"
     timer: str = "/usr/bin/time"
     # Derived from the fields above unless given: the measurement build, the `verify` build
-    # (shadow validator, test hooks: `correctness`, `recovery`'s ratio and `scan-costs`, Phase
+    # (shadow validator, test hooks: `correctness` and `recovery`'s ratio, Phase
     # 29a criterion 5), the profiling build, the disks' mount points, the result comparison.
     bin: str = ""
     vbin: str = ""
@@ -362,78 +362,24 @@ MS36_PIPELINE = (
                                "--rounds", "7")),
 )
 
-# The two query engines on one build (ADR-0079): scripts/bench-smoke.py's four suites at full
-# scale, the old engine against `RIZZDB_ENGINE=new`, five interleaved rounds each. The same
-# comparison of the old engine with itself comes first: what the host's order and directories
-# alone make of each metric.
+# The engine switch (ADR-0079): scripts/bench-smoke.py's four suites at full scale, the build of
+# ENGINE_BASE (the last commit that ran statements on the old engine) against this commit, five
+# interleaved rounds each. This commit against itself comes first: what the host's order and
+# directories alone make of each metric.
+ENGINE_BASE = "507af1184415cd1de6a7744cb354e9afe15e2e8e"
+ENGINE_BASE_DIR = "{nvme}/engine-base"
 ENGINE_AB = (
+    Cmd("engine-base-worktree", ("git", "worktree", "add", "-f", "--detach", ENGINE_BASE_DIR,
+                                 ENGINE_BASE)),
+    Cmd("engine-base-build", ("cargo", "build", "--release", "-q", "--manifest-path",
+                              f"{ENGINE_BASE_DIR}/Cargo.toml", "-p", "rizzdb-bench",
+                              "--bin", "rizzdb-experiment", "--bin", "rizzdb-sqlbench")),
     Cmd("engine-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                      "--baseline-bin-dir", "{bin}", "--env", "RIZZDB_ENGINE=old",
+                      "--baseline-bin-dir", "{bin}",
                       "--rounds", "5", "--work", "{nvme}/bench-smoke-aa")),
     Cmd("engine-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                      "--baseline-bin-dir", "{bin}", "--env", "RIZZDB_ENGINE=new",
+                      "--baseline-bin-dir", f"{ENGINE_BASE_DIR}/target/release",
                       "--rounds", "5", "--work", "{nvme}/bench-smoke")),
-)
-
-# The new engine's prepared point read on the host (ADR-0079): the profiling build's
-# oltp-embedded read loop under `perf record -e cpu-clock -g` (the VM has no PMU), the old
-# engine and `RIZZDB_ENGINE=new` interleaved twice, each recorded profile as a call-graph and a
-# flat `perf report`, then one `perf stat` of each engine. The loop's other steps run 10 ops, so
-# the profiles are the point reads' (the engine-independent API reads 2a-2c and the prepared
-# SQL read 2d).
-ENGINE_READ = ("oltp-embedded", "--rows", "50000", "--reads", "1000000", "--scans", "10",
-               "--sync-ops", "10", "--async-ops", "10", "--seed", "1")
-
-
-def _engine_perf(engine, k):
-    data = f"{{nvme}}/perf/oltp-{engine}-{k}.data"
-    run = ("env", f"RIZZDB_ENGINE={engine}", "{prof}", *ENGINE_READ, "--dir",
-           f"{{nvme}}/oltp-{engine}-{k}")
-    return (
-        Cmd(f"oltp-perf-{engine}-{k}", ("perf", "record", "-e", "cpu-clock", "-g", "-o", data,
-                                         "--", *run)),
-        PerfText(f"oltp-perf-{engine}-{k}-report",
-                 ("report", "-i", data, "--no-children", "--stdio", "--percent-limit", "0.5")),
-        PerfText(f"oltp-perf-{engine}-{k}-report-flat",
-                 ("report", "-i", data, "--no-children", "--stdio", "-g", "none",
-                  "--sort", "dso,symbol")),
-    )
-
-
-ENGINE_PROFILE = (
-    PerfInstall(),
-    Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
-                       "RUSTFLAGS=-Cforce-frame-pointers=yes",
-                       "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-                       "cargo", "build", "--release", "-q", "-p", "rizzdb-bench")),
-    ProfGate(),
-    *_engine_perf("old", 1),
-    *_engine_perf("new", 1),
-    *_engine_perf("old", 2),
-    *_engine_perf("new", 2),
-    *(Cmd(f"oltp-stat-{engine}",
-          ("perf", "stat", "-e",
-           "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults", "--",
-           "env", f"RIZZDB_ENGINE={engine}", "{prof}", *ENGINE_READ, "--dir",
-           f"{{nvme}}/oltp-stat-{engine}"))
-      for engine in ("old", "new")),
-)
-
-# The full-text update metric of engine-ab on both engines (ADR-0079): fts-probe's run as
-# bench-smoke runs it (50 updates) and with 1,000 updates, the old engine and
-# `RIZZDB_ENGINE=new` interleaved, so that its fixed and per-update costs part on the host.
-def _engine_fts(engine, updates, k):
-    return Cmd(f"fts-{engine}-{updates}-{k}",
-               ("env", f"RIZZDB_ENGINE={engine}", EXP, "fts-probe", "--dir",
-                f"{{nvme}}/fts-{engine}-{updates}-{k}", "--rows", "50000", "--reps", "15",
-                "--updates", str(updates), "--json"))
-
-
-ENGINE_FTS = tuple(
-    step
-    for updates, rounds in ((50, 6), (1000, 3))
-    for k in range(1, rounds + 1)
-    for step in (_engine_fts("old", updates, k), _engine_fts("new", updates, k))
 )
 
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
@@ -491,8 +437,6 @@ SUITES = {
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "engine-ab": ENGINE_AB,
-    "engine-fts": ENGINE_FTS,
-    "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
@@ -580,18 +524,13 @@ SUITES = {
     # profile at the Phase 26 close, p27-profile-1. In this order:
     # 1. the standard release build: eshop-analytics 10 M with the DuckDB side: the profile's
     #    reference, the prediction's base (decision 5) and the no-regression base (decision 13);
-    # 2. scan-costs at 2 M lines from the `verify` build (it reports the gated kernel counters,
-    #    Phase 29a): the GCP constants and Q3's step replicas (summing to Q3's warm time);
-    # 3. the profiling build in target/prof (frame pointers, line tables), linux-perf, and two
+    # 2. the profiling build in target/prof (frame pointers, line tables), linux-perf, and two
     #    eshop-analytics --reuse --only-query 3 runs of it on step 1's directory under
     #    perf record -e cpu-clock -g (the VM has no PMU), their perf report --no-children and
     #    perf annotate of the top symbols as text, and a perf stat run; the profiling build's
     #    Q3 is reported beside step 1's (q3-profile-summary.txt).
     "q3-profile": (
         ANALYTICS_10M,
-        Cmd("scan-costs", (VEXP, "scan-costs", "--dir", "{nvme}/scan-costs",
-                           "--lines", "2000000")),
-        Remove("scan-costs-cleanup: rm -rf {nvme}/scan-costs*", ("{nvme}/scan-costs*",)),
         PerfInstall(),
         Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
                            "RUSTFLAGS=-Cforce-frame-pointers=yes",

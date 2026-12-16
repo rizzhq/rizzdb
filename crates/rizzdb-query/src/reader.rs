@@ -411,9 +411,7 @@ pub trait Reader {
                 }
             }
         }
-        Ok(Box::new(
-            combined.map(|b| Ok(crate::exec::by_row_id(b))).into_iter(),
-        ))
+        Ok(Box::new(combined.map(|b| Ok(by_row_id(b))).into_iter()))
     }
     /// Chunked early-stopping ordered-index scan with a row predicate and `ORDER BY … LIMIT`
     /// pushdown (`Txn::index_range_filter_limit`). Default: falls back to `index_range_keep`
@@ -1554,5 +1552,19 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
 fn unsupported(read: &str) -> rizzdb_core::Error {
     rizzdb_core::Error::Unsupported {
         message: format!("this reader has no {read}"),
+    }
+}
+
+/// A batch in key order put into `RowId` order, as every scan gives its rows (float sums
+/// depend on the row order).
+fn by_row_id(batch: Batch) -> Batch {
+    if batch.row_ids.windows(2).all(|w| w[0] <= w[1]) {
+        return batch;
+    }
+    let mut rows: Vec<usize> = (0..batch.row_ids.len()).collect();
+    rows.sort_by_key(|i| batch.row_ids[*i]);
+    Batch {
+        row_ids: rows.iter().map(|i| batch.row_ids[*i]).collect(),
+        columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
     }
 }

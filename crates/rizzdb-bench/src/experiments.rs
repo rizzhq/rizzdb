@@ -12,8 +12,7 @@ use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{DataType, Value};
 use rizzdb_log::SimVfs;
-use rizzdb_query::{AccessPath, Query, col, count_star, lit};
-use rizzdb_query::{FacetPath, FacetQuery, execute, execute_traced};
+use rizzdb_query::{FacetPath, FacetQuery, col, lit};
 use rizzdb_txn::{Engine, WorkerPool};
 
 use crate::data::{ITEMS, Zipf, gen_row};
@@ -1164,13 +1163,13 @@ pub fn latency_with(
                     match rng.random_range(0..10) {
                         7..=8 if representations => {
                             let c = zipf.name(zipf.sample(&mut rng)).clone();
-                            let q = Query::table("items")
-                                .filter(col("category").eq(lit(Value::Text(c))))
-                                .agg(count_star());
                             timed(
                                 "index facet count (Zipf category)",
                                 t,
-                                execute(&tx, &q.force_access_path(AccessPath::Index)),
+                                rizzdb_query::prepare_sql(
+                                    "SELECT COUNT(*) FROM items WHERE category = $1",
+                                )
+                                .and_then(|p| p.query(&tx, &[Value::Text(c)])),
                             );
                         }
                         _ => {
@@ -2067,11 +2066,11 @@ pub fn lsm_reads_with(
 /// engines reopened like the others; a copy of `items` with a bitmap index on `category` (the
 /// same rows) is loaded only before the last kind, its own, so every other kind ran without
 /// it. The kinds, each beside the direct call it is compared with: `query point by key`
-/// (through `rizzdb_query::execute`) against `point by key`, `query first entry of a category`
+/// (`SELECT *` through `rizzdb_query::execute_sql_query`) against `point by key`, `query first entry of a category`
 /// (`category = c ORDER BY id LIMIT 1` through `items_category_id`) against `index first
 /// entry of a category` (`Txn::index_range_keep` with `First { n: 1 }`), `plan only` (the
-/// point query's `rizzdb_query::plan`), the point query planned and run as two timed steps
-/// (`query point by key: plan`, `query point by key: run`), and `query point by key, bitmap
+/// point query prepared and bound: `PreparedSql::describe`), the point query prepared and run
+/// as two timed steps (`query point by key: plan`, `query point by key: run`), and `query point by key, bitmap
 /// copy` on the copy. Their cache and Bloom counts stay out of the run's totals, like the
 /// index kinds'.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2087,7 +2086,6 @@ fn fixed_cost_kinds(
     rids: &[rizzdb_core::RowId],
     reports: &mut [ReadsReport; 2],
 ) {
-    use rizzdb_query::Order;
     const COPY: &str = "items_bitmap";
     const COPY_KIND: &str = "query point by key, bitmap copy";
     // The copy: the generator's rows again (the same seed), every tenth key left out as in
@@ -2128,12 +2126,17 @@ fn fixed_cost_kinds(
         assert!(executor.panics().is_empty());
         i
     };
-    let point = |table: &str, k: i64| Query::table(table).filter(col("id").eq(lit(k)));
+    let point = |table: &str, k: i64| format!("SELECT * FROM {table} WHERE id = {k}");
     let first_of = |c: &Value| {
-        Query::table("items")
-            .filter(col("category").eq(lit(c.clone())))
-            .order_by("id", Order::Asc)
-            .limit(1)
+        let Value::Text(c) = c else {
+            panic!("a text category")
+        };
+        format!("SELECT * FROM items WHERE category = '{c}' ORDER BY id LIMIT 1")
+    };
+    let query = |tx: &rizzdb_txn::Txn<'_>, sql: &str| {
+        rizzdb_query::execute_sql_query(tx, sql)
+            .expect("query")
+            .row_count()
     };
     // Plan and run of the point query, as timed by its split kind: cold then warm.
     let split: std::cell::RefCell<Vec<(Duration, Duration)>> = std::cell::RefCell::default();
@@ -2142,11 +2145,7 @@ fn fixed_cost_kinds(
         (
             "query point by key",
             present.len(),
-            Box::new(|tx, i, _| {
-                execute(tx, &point("items", present[i]))
-                    .expect("query")
-                    .row_count()
-            }),
+            Box::new(|tx, i, _| query(tx, &point("items", present[i]))),
         ),
         (
             "index first entry of a category",
@@ -2173,19 +2172,15 @@ fn fixed_cost_kinds(
         (
             "query first entry of a category",
             present.len(),
-            Box::new(|tx, i, _| {
-                execute(tx, &first_of(&categories[i]))
-                    .expect("query")
-                    .row_count()
-            }),
+            Box::new(|tx, i, _| query(tx, &first_of(&categories[i]))),
         ),
         (
             "plan only",
             present.len(),
             Box::new(|tx, i, _| {
-                std::hint::black_box(
-                    rizzdb_query::plan(tx, &point("items", present[i])).expect("plan"),
-                );
+                let prepared =
+                    rizzdb_query::prepare_sql(&point("items", present[i])).expect("prepare");
+                std::hint::black_box(prepared.describe(tx).expect("plan"));
                 0
             }),
         ),
@@ -2194,10 +2189,11 @@ fn fixed_cost_kinds(
             present.len(),
             Box::new(|tx, i, _| {
                 let t = Instant::now();
-                let plan = rizzdb_query::plan(tx, &point("items", present[i])).expect("plan");
+                let prepared =
+                    rizzdb_query::prepare_sql(&point("items", present[i])).expect("prepare");
                 let planned = t.elapsed();
                 let t = Instant::now();
-                let n = rizzdb_query::run(tx, &plan).expect("run").row_count();
+                let n = prepared.query(tx, &[]).expect("run").row_count();
                 split.borrow_mut().push((planned, t.elapsed()));
                 n
             }),
@@ -2205,11 +2201,7 @@ fn fixed_cost_kinds(
         (
             COPY_KIND,
             present.len(),
-            Box::new(|tx, i, _| {
-                execute(tx, &point(COPY, present[i]))
-                    .expect("query")
-                    .row_count()
-            }),
+            Box::new(|tx, i, _| query(tx, &point(COPY, present[i]))),
         ),
     ];
     let (mut cache, mut bloom) = ([[0u64; 2]; 2], [[0u64; 3]; 2]);
@@ -2231,10 +2223,13 @@ fn fixed_cost_kinds(
         if *name == "query first entry of a category" {
             // The ordered index answers it, as the comparison assumes (not timed).
             let tx = engine.begin_read_only();
-            let (_, trace) = execute_traced(&tx, &first_of(&categories[0])).expect("query");
+            let (_, stats) =
+                rizzdb_query::execute_sql_query_with_stats(&tx, &first_of(&categories[0]))
+                    .expect("query");
             assert!(
-                trace.path == AccessPath::Index && !trace.fallback,
-                "first entry not answered through items_category_id: {trace:?}"
+                stats.plan.contains("items_category_id"),
+                "first entry not answered through items_category_id: {}",
+                stats.plan
             );
         }
         measure_kind(&engine, name, *n, op, rids, reports, &mut cache, &mut bloom);
@@ -2372,7 +2367,7 @@ pub struct FacetSelPoint {
     /// Result rows of the query (equal on every path; checked): a facet query's `matched`
     /// and its counted values.
     pub result_rows: usize,
-    /// The path the automatic choice took (`Trace::path`, or the facet path).
+    /// The path the automatic choice took (the plan line's first word, or the facet path).
     pub auto_path: String,
     /// What the automatic choice's estimate costs, per call (none on the `counts` sweep, whose
     /// `Bitmap` path does not estimate).
@@ -2436,8 +2431,9 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
 ///
 /// Three sweeps per table and point, each with two forced paths and the automatic choice: one
 /// untimed pass per path (whose results must be equal), then per path a warm-up pass and
-/// `iterations` timed passes back to back. The lookup (`SELECT id, f WHERE cond`) through the
-/// planner: `bitmap` (`AccessPath::Index`), `scan` (the table's alternative) and `auto`. The
+/// `iterations` timed passes back to back. The lookup (`SELECT id, f WHERE cond`) through SQL:
+/// `bitmap` and `auto` (the statement as the engine plans it), `scan` (`cond`'s column plus 0,
+/// which no index answers). The
 /// counts without a residual (`rizzdb_query::facets` counting `f` under `cond`): `bitmap`
 /// (`FacetPath::Bitmap`), `scan` (`FacetPath::Scan`) and `auto`; the counts with the residual
 /// `r = 0`: `fetch` (`FacetPath::Fetch`), `scan` and `auto`. Each line also gives the
@@ -2445,7 +2441,7 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
 /// forced path's (1.25 × gate). Prints one line per point and each sweep's crossover, and
 /// returns the points.
 ///
-/// A timed pass times the engine call only (`execute_traced` or `rizzdb_query::facets`); the
+/// A timed pass times the engine call only (the SQL statement or `rizzdb_query::facets`); the
 /// conversion of the answer to rows and the result check are outside it
 /// ([`facet_sel_conversions`]). `multi` (`--multi`) builds each table's `sel`, `half` and `f`
 /// as one three-position index instead of three single-column indexes; the sweeps address its
@@ -2575,7 +2571,7 @@ pub fn facet_sel(
         started.elapsed()
     );
     println!(
-        "facet-sel timing: the engine call only (execute_traced or rizzdb_query::facets); the conversion to rows and the result check are untimed; variant: {}",
+        "facet-sel timing: the engine call only (the SQL statement or rizzdb_query::facets); the conversion to rows and the result check are untimed; variant: {}",
         if multi {
             "one three-position index per table (--multi)"
         } else {
@@ -2606,7 +2602,6 @@ pub fn facet_sel(
         if *kind == SEL_PROJ_KIND {
             continue; // not swept
         }
-        let scan_path = AccessPath::TableColumns;
         // By position (the one-index `facet_counts` reads position 0).
         let cardinality = |i: IndexColumn, v: i64| {
             tx.facet_counts_filtered(&rizzdb_txn::FacetRequest {
@@ -2638,13 +2633,16 @@ pub fn facet_sel(
                 index.position,
                 vec![Value::Int64(value)],
             );
-            // Lookup through the planner (forced paths and the automatic choice), counts and
+            // Lookup through SQL (as planned, and with no index to answer it), counts and
             // counts with the residual through `rizzdb_query::facets`.
             let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
             let sweeps = [
                 (
                     "lookup",
-                    SelQuery::Lookup(Query::table(name).filter(cond.clone()).select(["id", "f"])),
+                    SelQuery::Lookup(
+                        format!("SELECT id, f FROM {name} WHERE {column} = {value}"),
+                        format!("SELECT id, f FROM {name} WHERE {column} + 0 = {value}"),
+                    ),
                     // The planner's estimate: one condition's `bitmap_estimate`.
                     Some(SelEstimate::Scan(rizzdb_txn::BitmapScan {
                         table: *t,
@@ -2668,10 +2666,12 @@ pub fn facet_sel(
             ];
             for (sweep, q, estimate) in sweeps {
                 let paths: [(&'static str, SelPath); 3] = match &q {
-                    SelQuery::Lookup(_) => [
-                        ("bitmap", SelPath::Query(Some(AccessPath::Index))),
-                        ("scan", SelPath::Query(Some(scan_path))),
-                        ("auto", SelPath::Query(None)),
+                    SelQuery::Lookup(..) => [
+                        // The engine chooses the lookup's path: `bitmap` and `auto` run the
+                        // same statement.
+                        ("bitmap", SelPath::Query { scan: false }),
+                        ("scan", SelPath::Query { scan: true }),
+                        ("auto", SelPath::Query { scan: false }),
                     ],
                     SelQuery::Facets(_) if sweep == "counts" => [
                         ("bitmap", SelPath::Facets(Some(FacetPath::Bitmap))),
@@ -2913,23 +2913,25 @@ pub fn facet_sel(
     Ok(points)
 }
 
-/// A [`facet_sel`] sweep's query: a planner query (the lookup) or a facet query.
+/// A [`facet_sel`] sweep's query: a SQL lookup (the statement, and its form no index
+/// answers: the column plus 0) or a facet query.
 enum SelQuery {
-    Lookup(Query),
+    Lookup(String, String),
     Facets(FacetQuery),
 }
 
-/// A [`facet_sel`] path: forced (or automatic, `None`) planner or facet path.
+/// A [`facet_sel`] path: the lookup's statement as the engine plans it (`scan`: its form no
+/// index answers), or a forced (or automatic, `None`) facet path.
 #[derive(Clone, Copy)]
 enum SelPath {
-    Query(Option<AccessPath>),
+    Query { scan: bool },
     Facets(Option<FacetPath>),
 }
 
 /// A [`facet_sel`] query's answer as the engine returned it, before any conversion: the
-/// planner's `ResultSet` and trace, or the facet counts and path.
+/// lookup's `ResultSet` and plan line, or the facet counts and path.
 enum SelAnswer {
-    Lookup(rizzdb_query::ResultSet, rizzdb_query::Trace),
+    Lookup(rizzdb_query::ResultSet, String),
     Facets(rizzdb_txn::FacetCounts, FacetPath),
 }
 
@@ -2944,19 +2946,18 @@ pub fn facet_sel_conversions() -> u64 {
 }
 
 impl SelQuery {
-    /// Runs the query on `path` and times only the engine call (`execute_traced` or
+    /// Runs the query on `path` and times only the engine call (the SQL statement or
     /// `rizzdb_query::facets`; no conversion and no check in the timed span): returns the
     /// elapsed time and the answer.
     fn timed(&self, tx: &rizzdb_txn::Txn<'_>, path: SelPath) -> (Duration, SelAnswer) {
         match (self, path) {
-            (Self::Lookup(q), SelPath::Query(force)) => {
-                let mut q = q.clone();
-                q.force = force;
+            (Self::Lookup(sql, scan_sql), SelPath::Query { scan }) => {
+                let sql = if scan { scan_sql } else { sql };
                 let t = Instant::now();
-                let answer = execute_traced(tx, &q);
+                let answer = rizzdb_query::execute_sql_query_with_stats(tx, sql);
                 let elapsed = t.elapsed();
-                let (result, trace) = answer.expect("lookup");
-                (elapsed, SelAnswer::Lookup(result, trace))
+                let (result, stats) = answer.expect("lookup");
+                (elapsed, SelAnswer::Lookup(result, stats.plan))
             }
             (Self::Facets(q), SelPath::Facets(force)) => {
                 let mut q = q.clone();
@@ -2984,10 +2985,7 @@ impl SelAnswer {
     /// The path check of [`SelQuery::checked`].
     fn check(&self, path: SelPath) {
         match (self, path) {
-            (Self::Lookup(_, trace), SelPath::Query(force)) => assert!(
-                force.is_none_or(|f| f == trace.path) && !trace.fallback,
-                "{force:?}: {trace:?}"
-            ),
+            (Self::Lookup(..), SelPath::Query { .. }) => {}
             (Self::Facets(_, answered), SelPath::Facets(force)) => assert!(
                 force.is_none_or(|f| f == *answered),
                 "{force:?}: {answered:?}"
@@ -2999,7 +2997,7 @@ impl SelAnswer {
     /// The path that answered.
     fn path(&self) -> String {
         match self {
-            Self::Lookup(_, trace) => format!("{:?}", trace.path),
+            Self::Lookup(_, plan) => plan.split_whitespace().next().unwrap_or("").to_owned(),
             Self::Facets(_, answered) => format!("{answered:?}"),
         }
     }

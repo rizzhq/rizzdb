@@ -14,8 +14,6 @@
   "commit",
   "compare-write",
   "engine-ab",
-  "engine-fts",
-  "engine-profile",
   "facets",
   "facets-multi",
   "indexes",
@@ -2735,14 +2733,49 @@
    "suite": "engine-ab",
    "env": {},
    "dry": [
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=old --rounds 5 --work /mnt/nvme/bench-smoke-aa",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
+    "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
+    "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke"
    ],
    "run": {
     "exit": 0,
     "events": [
      [
       "cmd",
+      "engine-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/engine-base",
+      "507af1184415cd1de6a7744cb354e9afe15e2e8e"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "engine-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/engine-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
       "engine-aa",
       "python3",
       "scripts/bench-smoke.py",
@@ -2750,8 +2783,6 @@
       "{root}/bin",
       "--baseline-bin-dir",
       "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=old",
       "--rounds",
       "5",
       "--work",
@@ -2768,63 +2799,7 @@
       "--bin-dir",
       "{root}/bin",
       "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=new",
-      "--rounds",
-      "5",
-      "--work",
-      "{root}/mnt/nvme/bench-smoke"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "engine-aa.time": null,
-     "engine-aa.txt": null,
-     "engine-ab.time": null,
-     "engine-ab.txt": null
-    },
-    "stdout": []
-   },
-   "run_failing": {
-    "exit": 0,
-    "events": [
-     [
-      "cmd",
-      "engine-aa",
-      "python3",
-      "scripts/bench-smoke.py",
-      "--bin-dir",
-      "{root}/bin",
-      "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=old",
-      "--rounds",
-      "5",
-      "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "engine-ab",
-      "python3",
-      "scripts/bench-smoke.py",
-      "--bin-dir",
-      "{root}/bin",
-      "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=new",
+      "{root}/mnt/nvme/engine-base/target/release",
       "--rounds",
       "5",
       "--work",
@@ -2843,7 +2818,98 @@
      "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null,
-     "failures.txt": "engine-aa exit 3\nengine-ab exit 3\n"
+     "engine-base-build.time": null,
+     "engine-base-build.txt": null,
+     "engine-base-worktree.time": null,
+     "engine-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "engine-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/engine-base",
+      "507af1184415cd1de6a7744cb354e9afe15e2e8e"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "engine-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/engine-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/engine-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
+     "engine-ab.time": null,
+     "engine-ab.txt": null,
+     "engine-base-build.time": null,
+     "engine-base-build.txt": null,
+     "engine-base-worktree.time": null,
+     "engine-base-worktree.txt": null,
+     "failures.txt": "engine-base-worktree exit 3\nengine-base-build exit 3\nengine-aa exit 3\nengine-ab exit 3\n"
     },
     "stdout": []
    }
@@ -2858,14 +2924,49 @@
     "RIZZDB_DUCKDB_CURRENT": "1"
    },
    "dry": [
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=old --rounds 5 --work /mnt/nvme/bench-smoke-aa",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --env RIZZDB_ENGINE=new --rounds 5 --work /mnt/nvme/bench-smoke"
+    "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
+    "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke"
    ],
    "run": {
     "exit": 0,
     "events": [
      [
       "cmd",
+      "engine-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/engine-base",
+      "507af1184415cd1de6a7744cb354e9afe15e2e8e"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "engine-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/engine-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
       "engine-aa",
       "python3",
       "scripts/bench-smoke.py",
@@ -2873,8 +2974,6 @@
       "{root}/bin",
       "--baseline-bin-dir",
       "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=old",
       "--rounds",
       "5",
       "--work",
@@ -2891,63 +2990,7 @@
       "--bin-dir",
       "{root}/bin",
       "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=new",
-      "--rounds",
-      "5",
-      "--work",
-      "{root}/mnt/nvme/bench-smoke"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "engine-aa.time": null,
-     "engine-aa.txt": null,
-     "engine-ab.time": null,
-     "engine-ab.txt": null
-    },
-    "stdout": []
-   },
-   "run_failing": {
-    "exit": 0,
-    "events": [
-     [
-      "cmd",
-      "engine-aa",
-      "python3",
-      "scripts/bench-smoke.py",
-      "--bin-dir",
-      "{root}/bin",
-      "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=old",
-      "--rounds",
-      "5",
-      "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "engine-ab",
-      "python3",
-      "scripts/bench-smoke.py",
-      "--bin-dir",
-      "{root}/bin",
-      "--baseline-bin-dir",
-      "{root}/bin",
-      "--env",
-      "RIZZDB_ENGINE=new",
+      "{root}/mnt/nvme/engine-base/target/release",
       "--rounds",
       "5",
       "--work",
@@ -2966,439 +3009,10 @@
      "engine-aa.txt": null,
      "engine-ab.time": null,
      "engine-ab.txt": null,
-     "failures.txt": "engine-aa exit 3\nengine-ab exit 3\n"
-    },
-    "stdout": []
-   }
-  },
-  {
-   "suite": "engine-fts",
-   "env": {},
-   "dry": [
-    "fts-old-50-1: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-1 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-1: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-1 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-2: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-2 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-2: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-2 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-3: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-3 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-3: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-3 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-4: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-4 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-4: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-4 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-5: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-5 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-5: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-5 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-6: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-6 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-6: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-6 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-1000-1: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-1 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-1: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-1 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-old-1000-2: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-2 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-2: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-2 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-old-1000-3: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-3 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-3: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-3 --rows 50000 --reps 15 --updates 1000 --json"
-   ],
-   "run": {
-    "exit": 0,
-    "events": [
-     [
-      "cmd",
-      "fts-old-50-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-4",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-4",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-5",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-5",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-6",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-6",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "fts-new-1000-1.time": null,
-     "fts-new-1000-1.txt": null,
-     "fts-new-1000-2.time": null,
-     "fts-new-1000-2.txt": null,
-     "fts-new-1000-3.time": null,
-     "fts-new-1000-3.txt": null,
-     "fts-new-50-1.time": null,
-     "fts-new-50-1.txt": null,
-     "fts-new-50-2.time": null,
-     "fts-new-50-2.txt": null,
-     "fts-new-50-3.time": null,
-     "fts-new-50-3.txt": null,
-     "fts-new-50-4.time": null,
-     "fts-new-50-4.txt": null,
-     "fts-new-50-5.time": null,
-     "fts-new-50-5.txt": null,
-     "fts-new-50-6.time": null,
-     "fts-new-50-6.txt": null,
-     "fts-old-1000-1.time": null,
-     "fts-old-1000-1.txt": null,
-     "fts-old-1000-2.time": null,
-     "fts-old-1000-2.txt": null,
-     "fts-old-1000-3.time": null,
-     "fts-old-1000-3.txt": null,
-     "fts-old-50-1.time": null,
-     "fts-old-50-1.txt": null,
-     "fts-old-50-2.time": null,
-     "fts-old-50-2.txt": null,
-     "fts-old-50-3.time": null,
-     "fts-old-50-3.txt": null,
-     "fts-old-50-4.time": null,
-     "fts-old-50-4.txt": null,
-     "fts-old-50-5.time": null,
-     "fts-old-50-5.txt": null,
-     "fts-old-50-6.time": null,
-     "fts-old-50-6.txt": null
+     "engine-base-build.time": null,
+     "engine-base-build.txt": null,
+     "engine-base-worktree.time": null,
+     "engine-base-worktree.txt": null
     },
     "stdout": []
    },
@@ -3407,1616 +3021,67 @@
     "events": [
      [
       "cmd",
-      "fts-old-50-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
+      "engine-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/engine-base",
+      "507af1184415cd1de6a7744cb354e9afe15e2e8e"
      ],
      [
       "upload"
      ],
      [
       "cmd",
-      "fts-new-50-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-4",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-4",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-5",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-5",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-6",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-6",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "failures.txt": "fts-old-50-1 exit 3\nfts-new-50-1 exit 3\nfts-old-50-2 exit 3\nfts-new-50-2 exit 3\nfts-old-50-3 exit 3\nfts-new-50-3 exit 3\nfts-old-50-4 exit 3\nfts-new-50-4 exit 3\nfts-old-50-5 exit 3\nfts-new-50-5 exit 3\nfts-old-50-6 exit 3\nfts-new-50-6 exit 3\nfts-old-1000-1 exit 3\nfts-new-1000-1 exit 3\nfts-old-1000-2 exit 3\nfts-new-1000-2 exit 3\nfts-old-1000-3 exit 3\nfts-new-1000-3 exit 3\n",
-     "fts-new-1000-1.time": null,
-     "fts-new-1000-1.txt": null,
-     "fts-new-1000-2.time": null,
-     "fts-new-1000-2.txt": null,
-     "fts-new-1000-3.time": null,
-     "fts-new-1000-3.txt": null,
-     "fts-new-50-1.time": null,
-     "fts-new-50-1.txt": null,
-     "fts-new-50-2.time": null,
-     "fts-new-50-2.txt": null,
-     "fts-new-50-3.time": null,
-     "fts-new-50-3.txt": null,
-     "fts-new-50-4.time": null,
-     "fts-new-50-4.txt": null,
-     "fts-new-50-5.time": null,
-     "fts-new-50-5.txt": null,
-     "fts-new-50-6.time": null,
-     "fts-new-50-6.txt": null,
-     "fts-old-1000-1.time": null,
-     "fts-old-1000-1.txt": null,
-     "fts-old-1000-2.time": null,
-     "fts-old-1000-2.txt": null,
-     "fts-old-1000-3.time": null,
-     "fts-old-1000-3.txt": null,
-     "fts-old-50-1.time": null,
-     "fts-old-50-1.txt": null,
-     "fts-old-50-2.time": null,
-     "fts-old-50-2.txt": null,
-     "fts-old-50-3.time": null,
-     "fts-old-50-3.txt": null,
-     "fts-old-50-4.time": null,
-     "fts-old-50-4.txt": null,
-     "fts-old-50-5.time": null,
-     "fts-old-50-5.txt": null,
-     "fts-old-50-6.time": null,
-     "fts-old-50-6.txt": null
-    },
-    "stdout": []
-   }
-  },
-  {
-   "suite": "engine-fts",
-   "env": {
-    "RIZZDB_LINES": "123456",
-    "RIZZDB_RATE": "77",
-    "RIZZDB_PACED_SECONDS": "33",
-    "RIZZDB_FACET_SEL_MULTI": "1",
-    "RIZZDB_DUCKDB_CURRENT": "1"
-   },
-   "dry": [
-    "fts-old-50-1: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-1 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-1: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-1 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-2: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-2 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-2: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-2 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-3: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-3 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-3: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-3 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-4: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-4 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-4: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-4 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-5: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-5 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-5: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-5 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-50-6: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-50-6 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-new-50-6: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-50-6 --rows 50000 --reps 15 --updates 50 --json",
-    "fts-old-1000-1: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-1 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-1: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-1 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-old-1000-2: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-2 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-2: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-2 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-old-1000-3: env RIZZDB_ENGINE=old /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-old-1000-3 --rows 50000 --reps 15 --updates 1000 --json",
-    "fts-new-1000-3: env RIZZDB_ENGINE=new /opt/nexdb/target/release/rizzdb-experiment fts-probe --dir /mnt/nvme/fts-new-1000-3 --rows 50000 --reps 15 --updates 1000 --json"
-   ],
-   "run": {
-    "exit": 0,
-    "events": [
-     [
-      "cmd",
-      "fts-old-50-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-4",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-4",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-5",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-5",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-6",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-6",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "fts-new-1000-1.time": null,
-     "fts-new-1000-1.txt": null,
-     "fts-new-1000-2.time": null,
-     "fts-new-1000-2.txt": null,
-     "fts-new-1000-3.time": null,
-     "fts-new-1000-3.txt": null,
-     "fts-new-50-1.time": null,
-     "fts-new-50-1.txt": null,
-     "fts-new-50-2.time": null,
-     "fts-new-50-2.txt": null,
-     "fts-new-50-3.time": null,
-     "fts-new-50-3.txt": null,
-     "fts-new-50-4.time": null,
-     "fts-new-50-4.txt": null,
-     "fts-new-50-5.time": null,
-     "fts-new-50-5.txt": null,
-     "fts-new-50-6.time": null,
-     "fts-new-50-6.txt": null,
-     "fts-old-1000-1.time": null,
-     "fts-old-1000-1.txt": null,
-     "fts-old-1000-2.time": null,
-     "fts-old-1000-2.txt": null,
-     "fts-old-1000-3.time": null,
-     "fts-old-1000-3.txt": null,
-     "fts-old-50-1.time": null,
-     "fts-old-50-1.txt": null,
-     "fts-old-50-2.time": null,
-     "fts-old-50-2.txt": null,
-     "fts-old-50-3.time": null,
-     "fts-old-50-3.txt": null,
-     "fts-old-50-4.time": null,
-     "fts-old-50-4.txt": null,
-     "fts-old-50-5.time": null,
-     "fts-old-50-5.txt": null,
-     "fts-old-50-6.time": null,
-     "fts-old-50-6.txt": null
-    },
-    "stdout": []
-   },
-   "run_failing": {
-    "exit": 0,
-    "events": [
-     [
-      "cmd",
-      "fts-old-50-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-4",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-4",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-4",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-5",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-5",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-5",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-50-6",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-50-6",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-50-6",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "50",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-1",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-1",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-1",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-2",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-2",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-2",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-old-1000-3",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-old-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "fts-new-1000-3",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/bin/rizzdb-experiment",
-      "fts-probe",
-      "--dir",
-      "{root}/mnt/nvme/fts-new-1000-3",
-      "--rows",
-      "50000",
-      "--reps",
-      "15",
-      "--updates",
-      "1000",
-      "--json"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "failures.txt": "fts-old-50-1 exit 3\nfts-new-50-1 exit 3\nfts-old-50-2 exit 3\nfts-new-50-2 exit 3\nfts-old-50-3 exit 3\nfts-new-50-3 exit 3\nfts-old-50-4 exit 3\nfts-new-50-4 exit 3\nfts-old-50-5 exit 3\nfts-new-50-5 exit 3\nfts-old-50-6 exit 3\nfts-new-50-6 exit 3\nfts-old-1000-1 exit 3\nfts-new-1000-1 exit 3\nfts-old-1000-2 exit 3\nfts-new-1000-2 exit 3\nfts-old-1000-3 exit 3\nfts-new-1000-3 exit 3\n",
-     "fts-new-1000-1.time": null,
-     "fts-new-1000-1.txt": null,
-     "fts-new-1000-2.time": null,
-     "fts-new-1000-2.txt": null,
-     "fts-new-1000-3.time": null,
-     "fts-new-1000-3.txt": null,
-     "fts-new-50-1.time": null,
-     "fts-new-50-1.txt": null,
-     "fts-new-50-2.time": null,
-     "fts-new-50-2.txt": null,
-     "fts-new-50-3.time": null,
-     "fts-new-50-3.txt": null,
-     "fts-new-50-4.time": null,
-     "fts-new-50-4.txt": null,
-     "fts-new-50-5.time": null,
-     "fts-new-50-5.txt": null,
-     "fts-new-50-6.time": null,
-     "fts-new-50-6.txt": null,
-     "fts-old-1000-1.time": null,
-     "fts-old-1000-1.txt": null,
-     "fts-old-1000-2.time": null,
-     "fts-old-1000-2.txt": null,
-     "fts-old-1000-3.time": null,
-     "fts-old-1000-3.txt": null,
-     "fts-old-50-1.time": null,
-     "fts-old-50-1.txt": null,
-     "fts-old-50-2.time": null,
-     "fts-old-50-2.txt": null,
-     "fts-old-50-3.time": null,
-     "fts-old-50-3.txt": null,
-     "fts-old-50-4.time": null,
-     "fts-old-50-4.txt": null,
-     "fts-old-50-5.time": null,
-     "fts-old-50-5.txt": null,
-     "fts-old-50-6.time": null,
-     "fts-old-50-6.txt": null
-    },
-    "stdout": []
-   }
-  },
-  {
-   "suite": "engine-profile",
-   "env": {},
-   "dry": [
-    "perf-install: apt-get install -y linux-perf",
-    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
-    "oltp-perf-old-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-1.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-1",
-    "oltp-perf-old-1-report: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-old-1-report-flat: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-new-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-1.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-1",
-    "oltp-perf-new-1-report: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-new-1-report-flat: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-old-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-2.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-2",
-    "oltp-perf-old-2-report: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-old-2-report-flat: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-new-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-2.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-2",
-    "oltp-perf-new-2-report: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-new-2-report-flat: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-stat-old: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-old",
-    "oltp-stat-new: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-new"
-   ],
-   "run": {
-    "exit": 0,
-    "events": [
-     [
-      "apt-get",
-      "install",
-      "-y",
-      "-qq",
-      "linux-perf"
-     ],
-     [
-      "sysctl",
-      "-w",
-      "kernel.kptr_restrict=0",
-      "kernel.perf_event_paranoid=-1"
-     ],
-     [
-      "perf",
-      "--version"
-     ],
-     [
-      "cmd",
-      "prof-build",
-      "env",
-      "CARGO_TARGET_DIR=target/prof",
-      "RUSTFLAGS=-Cforce-frame-pointers=yes",
-      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "engine-base-build",
       "cargo",
       "build",
       "--release",
       "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/engine-base/Cargo.toml",
       "-p",
-      "rizzdb-bench"
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
      ],
      [
       "upload"
      ],
      [
       "cmd",
-      "oltp-perf-old-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
+      "engine-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa"
      ],
      [
       "upload"
      ],
      [
       "cmd",
-      "oltp-perf-new-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-old-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-new-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-old",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-old"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-new",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-new"
+      "engine-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/engine-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke"
      ],
      [
       "upload"
@@ -5027,934 +3092,15 @@
      ]
     ],
     "files": {
-     "oltp-perf-new-1-report-flat.err": "perf err\n",
-     "oltp-perf-new-1-report-flat.txt": null,
-     "oltp-perf-new-1-report.err": "perf err\n",
-     "oltp-perf-new-1-report.txt": null,
-     "oltp-perf-new-1.time": null,
-     "oltp-perf-new-1.txt": null,
-     "oltp-perf-new-2-report-flat.err": "perf err\n",
-     "oltp-perf-new-2-report-flat.txt": null,
-     "oltp-perf-new-2-report.err": "perf err\n",
-     "oltp-perf-new-2-report.txt": null,
-     "oltp-perf-new-2.time": null,
-     "oltp-perf-new-2.txt": null,
-     "oltp-perf-old-1-report-flat.err": "perf err\n",
-     "oltp-perf-old-1-report-flat.txt": null,
-     "oltp-perf-old-1-report.err": "perf err\n",
-     "oltp-perf-old-1-report.txt": null,
-     "oltp-perf-old-1.time": null,
-     "oltp-perf-old-1.txt": null,
-     "oltp-perf-old-2-report-flat.err": "perf err\n",
-     "oltp-perf-old-2-report-flat.txt": null,
-     "oltp-perf-old-2-report.err": "perf err\n",
-     "oltp-perf-old-2-report.txt": null,
-     "oltp-perf-old-2.time": null,
-     "oltp-perf-old-2.txt": null,
-     "oltp-stat-new.time": null,
-     "oltp-stat-new.txt": null,
-     "oltp-stat-old.time": null,
-     "oltp-stat-old.txt": null,
-     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
-     "prof-build.time": null,
-     "prof-build.txt": null
-    },
-    "stdout": []
-   },
-   "run_failing": {
-    "exit": 0,
-    "events": [
-     [
-      "apt-get",
-      "install",
-      "-y",
-      "-qq",
-      "linux-perf"
-     ],
-     [
-      "sysctl",
-      "-w",
-      "kernel.kptr_restrict=0",
-      "kernel.perf_event_paranoid=-1"
-     ],
-     [
-      "perf",
-      "--version"
-     ],
-     [
-      "cmd",
-      "prof-build",
-      "env",
-      "CARGO_TARGET_DIR=target/prof",
-      "RUSTFLAGS=-Cforce-frame-pointers=yes",
-      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-      "cargo",
-      "build",
-      "--release",
-      "-q",
-      "-p",
-      "rizzdb-bench"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "failures.txt": "perf-install exit 1\nprof-build exit 3\nq3-perf skipped: no profiling build\n",
-     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
-     "prof-build.time": null,
-     "prof-build.txt": null
-    },
-    "stdout": []
-   },
-   "run_noprof": {
-    "exit": 0,
-    "events": [
-     [
-      "apt-get",
-      "install",
-      "-y",
-      "-qq",
-      "linux-perf"
-     ],
-     [
-      "sysctl",
-      "-w",
-      "kernel.kptr_restrict=0",
-      "kernel.perf_event_paranoid=-1"
-     ],
-     [
-      "perf",
-      "--version"
-     ],
-     [
-      "cmd",
-      "prof-build",
-      "env",
-      "CARGO_TARGET_DIR=target/prof",
-      "RUSTFLAGS=-Cforce-frame-pointers=yes",
-      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-      "cargo",
-      "build",
-      "--release",
-      "-q",
-      "-p",
-      "rizzdb-bench"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "failures.txt": "q3-perf skipped: no profiling build\n",
-     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
-     "prof-build.time": null,
-     "prof-build.txt": null
-    },
-    "stdout": []
-   },
-   "run_perffail": {
-    "exit": 0,
-    "events": [
-     [
-      "apt-get",
-      "install",
-      "-y",
-      "-qq",
-      "linux-perf"
-     ],
-     [
-      "sysctl",
-      "-w",
-      "kernel.kptr_restrict=0",
-      "kernel.perf_event_paranoid=-1"
-     ],
-     [
-      "perf",
-      "--version"
-     ],
-     [
-      "cmd",
-      "prof-build",
-      "env",
-      "CARGO_TARGET_DIR=target/prof",
-      "RUSTFLAGS=-Cforce-frame-pointers=yes",
-      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-      "cargo",
-      "build",
-      "--release",
-      "-q",
-      "-p",
-      "rizzdb-bench"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-old-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-new-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-old-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-new-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-old",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-old"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-new",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-new"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "failures.txt": "perf-install exit 1\noltp-perf-old-1-report exit 1\noltp-perf-old-1-report-flat exit 1\noltp-perf-new-1-report exit 1\noltp-perf-new-1-report-flat exit 1\noltp-perf-old-2-report exit 1\noltp-perf-old-2-report-flat exit 1\noltp-perf-new-2-report exit 1\noltp-perf-new-2-report-flat exit 1\n",
-     "oltp-perf-new-1-report-flat.err": "perf err\n",
-     "oltp-perf-new-1-report-flat.txt": null,
-     "oltp-perf-new-1-report.err": "perf err\n",
-     "oltp-perf-new-1-report.txt": null,
-     "oltp-perf-new-1.time": null,
-     "oltp-perf-new-1.txt": null,
-     "oltp-perf-new-2-report-flat.err": "perf err\n",
-     "oltp-perf-new-2-report-flat.txt": null,
-     "oltp-perf-new-2-report.err": "perf err\n",
-     "oltp-perf-new-2-report.txt": null,
-     "oltp-perf-new-2.time": null,
-     "oltp-perf-new-2.txt": null,
-     "oltp-perf-old-1-report-flat.err": "perf err\n",
-     "oltp-perf-old-1-report-flat.txt": null,
-     "oltp-perf-old-1-report.err": "perf err\n",
-     "oltp-perf-old-1-report.txt": null,
-     "oltp-perf-old-1.time": null,
-     "oltp-perf-old-1.txt": null,
-     "oltp-perf-old-2-report-flat.err": "perf err\n",
-     "oltp-perf-old-2-report-flat.txt": null,
-     "oltp-perf-old-2-report.err": "perf err\n",
-     "oltp-perf-old-2-report.txt": null,
-     "oltp-perf-old-2.time": null,
-     "oltp-perf-old-2.txt": null,
-     "oltp-stat-new.time": null,
-     "oltp-stat-new.txt": null,
-     "oltp-stat-old.time": null,
-     "oltp-stat-old.txt": null,
-     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
-     "prof-build.time": null,
-     "prof-build.txt": null
-    },
-    "stdout": []
-   }
-  },
-  {
-   "suite": "engine-profile",
-   "env": {
-    "RIZZDB_LINES": "123456",
-    "RIZZDB_RATE": "77",
-    "RIZZDB_PACED_SECONDS": "33",
-    "RIZZDB_FACET_SEL_MULTI": "1",
-    "RIZZDB_DUCKDB_CURRENT": "1"
-   },
-   "dry": [
-    "perf-install: apt-get install -y linux-perf",
-    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
-    "oltp-perf-old-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-1.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-1",
-    "oltp-perf-old-1-report: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-old-1-report-flat: perf report -i /mnt/nvme/perf/oltp-old-1.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-new-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-1.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-1",
-    "oltp-perf-new-1-report: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-new-1-report-flat: perf report -i /mnt/nvme/perf/oltp-new-1.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-old-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-old-2.data -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-old-2",
-    "oltp-perf-old-2-report: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-old-2-report-flat: perf report -i /mnt/nvme/perf/oltp-old-2.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-perf-new-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/oltp-new-2.data -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-new-2",
-    "oltp-perf-new-2-report: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio --percent-limit 0.5",
-    "oltp-perf-new-2-report-flat: perf report -i /mnt/nvme/perf/oltp-new-2.data --no-children --stdio -g none --sort dso,symbol",
-    "oltp-stat-old: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=old /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-old",
-    "oltp-stat-new: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- env RIZZDB_ENGINE=new /opt/nexdb/target/prof/release/rizzdb-experiment oltp-embedded --rows 50000 --reads 1000000 --scans 10 --sync-ops 10 --async-ops 10 --seed 1 --dir /mnt/nvme/oltp-stat-new"
-   ],
-   "run": {
-    "exit": 0,
-    "events": [
-     [
-      "apt-get",
-      "install",
-      "-y",
-      "-qq",
-      "linux-perf"
-     ],
-     [
-      "sysctl",
-      "-w",
-      "kernel.kptr_restrict=0",
-      "kernel.perf_event_paranoid=-1"
-     ],
-     [
-      "perf",
-      "--version"
-     ],
-     [
-      "cmd",
-      "prof-build",
-      "env",
-      "CARGO_TARGET_DIR=target/prof",
-      "RUSTFLAGS=-Cforce-frame-pointers=yes",
-      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-      "cargo",
-      "build",
-      "--release",
-      "-q",
-      "-p",
-      "rizzdb-bench"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-old-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-new-1",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-1"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-1.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-old-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-old-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-old-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-perf-new-2",
-      "perf",
-      "record",
-      "-e",
-      "cpu-clock",
-      "-g",
-      "-o",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-new-2"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "--percent-limit",
-      "0.5"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "perf",
-      "report",
-      "-i",
-      "{root}/mnt/nvme/perf/oltp-new-2.data",
-      "--no-children",
-      "--stdio",
-      "-g",
-      "none",
-      "--sort",
-      "dso,symbol"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-old",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=old",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-old"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "cmd",
-      "oltp-stat-new",
-      "perf",
-      "stat",
-      "-e",
-      "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
-      "--",
-      "env",
-      "RIZZDB_ENGINE=new",
-      "{root}/repo/target/prof/release/rizzdb-experiment",
-      "oltp-embedded",
-      "--rows",
-      "50000",
-      "--reads",
-      "1000000",
-      "--scans",
-      "10",
-      "--sync-ops",
-      "10",
-      "--async-ops",
-      "10",
-      "--seed",
-      "1",
-      "--dir",
-      "{root}/mnt/nvme/oltp-stat-new"
-     ],
-     [
-      "upload"
-     ],
-     [
-      "returned",
-      "0"
-     ]
-    ],
-    "files": {
-     "oltp-perf-new-1-report-flat.err": "perf err\n",
-     "oltp-perf-new-1-report-flat.txt": null,
-     "oltp-perf-new-1-report.err": "perf err\n",
-     "oltp-perf-new-1-report.txt": null,
-     "oltp-perf-new-1.time": null,
-     "oltp-perf-new-1.txt": null,
-     "oltp-perf-new-2-report-flat.err": "perf err\n",
-     "oltp-perf-new-2-report-flat.txt": null,
-     "oltp-perf-new-2-report.err": "perf err\n",
-     "oltp-perf-new-2-report.txt": null,
-     "oltp-perf-new-2.time": null,
-     "oltp-perf-new-2.txt": null,
-     "oltp-perf-old-1-report-flat.err": "perf err\n",
-     "oltp-perf-old-1-report-flat.txt": null,
-     "oltp-perf-old-1-report.err": "perf err\n",
-     "oltp-perf-old-1-report.txt": null,
-     "oltp-perf-old-1.time": null,
-     "oltp-perf-old-1.txt": null,
-     "oltp-perf-old-2-report-flat.err": "perf err\n",
-     "oltp-perf-old-2-report-flat.txt": null,
-     "oltp-perf-old-2-report.err": "perf err\n",
-     "oltp-perf-old-2-report.txt": null,
-     "oltp-perf-old-2.time": null,
-     "oltp-perf-old-2.txt": null,
-     "oltp-stat-new.time": null,
-     "oltp-stat-new.txt": null,
-     "oltp-stat-old.time": null,
-     "oltp-stat-old.txt": null,
-     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
-     "prof-build.time": null,
-     "prof-build.txt": null
+     "engine-aa.time": null,
+     "engine-aa.txt": null,
+     "engine-ab.time": null,
+     "engine-ab.txt": null,
+     "engine-base-build.time": null,
+     "engine-base-build.txt": null,
+     "engine-base-worktree.time": null,
+     "engine-base-worktree.txt": null,
+     "failures.txt": "engine-base-worktree exit 3\nengine-base-build exit 3\nengine-aa exit 3\nengine-ab exit 3\n"
     },
     "stdout": []
    }
@@ -6913,8 +4059,6 @@
     "commit",
     "compare-write",
     "engine-ab",
-    "engine-fts",
-    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",
@@ -6949,8 +4093,6 @@
     "commit",
     "compare-write",
     "engine-ab",
-    "engine-fts",
-    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",
@@ -10991,8 +8133,6 @@
     "analytics-du: du -sb /mnt/nvme/analytics",
     "duckdb: v1.1.3 (duckdb-install, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb.csv; every step -bail, its Run Time lines counted",
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
-    "scan-costs: /opt/nexdb/target/verify/release/rizzdb-experiment scan-costs --dir /mnt/nvme/scan-costs --lines 2000000",
-    "scan-costs-cleanup: rm -rf /mnt/nvme/scan-costs*",
     "perf-install: apt-get install -y linux-perf",
     "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
     "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
@@ -11040,19 +8180,6 @@
       "",
       "",
       ""
-     ],
-     [
-      "cmd",
-      "scan-costs",
-      "{root}/vbin/rizzdb-experiment",
-      "scan-costs",
-      "--dir",
-      "{root}/mnt/nvme/scan-costs",
-      "--lines",
-      "2000000"
-     ],
-     [
-      "upload"
      ],
      [
       "apt-get",
@@ -11270,9 +8397,7 @@
      "q3-perf-2.txt": null,
      "q3-perf-stat.time": null,
      "q3-perf-stat.txt": null,
-     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n",
-     "scan-costs.time": null,
-     "scan-costs.txt": null
+     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n"
     },
     "stdout": []
    },
@@ -11356,19 +8481,6 @@
       ""
      ],
      [
-      "cmd",
-      "scan-costs",
-      "{root}/vbin/rizzdb-experiment",
-      "scan-costs",
-      "--dir",
-      "{root}/mnt/nvme/scan-costs",
-      "--lines",
-      "2000000"
-     ],
-     [
-      "upload"
-     ],
-     [
       "apt-get",
       "install",
       "-y",
@@ -11417,9 +8529,7 @@
      "failures.txt": "q3-perf skipped: no profiling build\n",
      "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
      "prof-build.time": null,
-     "prof-build.txt": null,
-     "scan-costs.time": null,
-     "scan-costs.txt": null
+     "prof-build.txt": null
     },
     "stdout": []
    },
@@ -11457,19 +8567,6 @@
       "",
       "",
       ""
-     ],
-     [
-      "cmd",
-      "scan-costs",
-      "{root}/vbin/rizzdb-experiment",
-      "scan-costs",
-      "--dir",
-      "{root}/mnt/nvme/scan-costs",
-      "--lines",
-      "2000000"
-     ],
-     [
-      "upload"
      ],
      [
       "apt-get",
@@ -11688,9 +8785,7 @@
      "q3-perf-2.txt": null,
      "q3-perf-stat.time": null,
      "q3-perf-stat.txt": null,
-     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n",
-     "scan-costs.time": null,
-     "scan-costs.txt": null
+     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n"
     },
     "stdout": []
    }
@@ -11711,8 +8806,6 @@
     "crosscheck: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)",
     "duckdb-current: v1.5.6 (duckdb-install-current, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results/q1-q3.duckdb-current.csv; every step -bail, its Run Time lines counted",
     "crosscheck-current: compare-results.py --min-rows 1 analytics-results/qN.rizzdb.csv against qN.duckdb-current.csv, N = 1..3 (a difference fails the run)",
-    "scan-costs: /opt/nexdb/target/verify/release/rizzdb-experiment scan-costs --dir /mnt/nvme/scan-costs --lines 2000000",
-    "scan-costs-cleanup: rm -rf /mnt/nvme/scan-costs*",
     "perf-install: apt-get install -y linux-perf",
     "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
     "q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/nexdb/target/prof/release/rizzdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3",
@@ -11767,19 +8860,6 @@
       "v1.5.6",
       "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
       "-current"
-     ],
-     [
-      "cmd",
-      "scan-costs",
-      "{root}/vbin/rizzdb-experiment",
-      "scan-costs",
-      "--dir",
-      "{root}/mnt/nvme/scan-costs",
-      "--lines",
-      "2000000"
-     ],
-     [
-      "upload"
      ],
      [
       "apt-get",
@@ -11997,9 +9077,7 @@
      "q3-perf-2.txt": null,
      "q3-perf-stat.time": null,
      "q3-perf-stat.txt": null,
-     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n",
-     "scan-costs.time": null,
-     "scan-costs.txt": null
+     "q3-profile-summary.txt": "eshop-analytics (standard build): Q1-Q3 warm median: 1.5 s\nq3-perf-1 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-2 (profiling build): Q1-Q3 warm median: 1.5 s\nq3-perf-stat (profiling build): Q1-Q3 warm median: 1.5 s\n"
     },
     "stdout": []
    }

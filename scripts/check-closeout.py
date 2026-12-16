@@ -322,16 +322,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{i}/{len(plan)}] {label}: {line}")
         return 0
 
-    tally = ROOT / "target" / "engine-diff-tally"  # a byte per statement the engine differential compares
-    shutil.rmtree(tally, ignore_errors=True)
-    tally.mkdir(parents=True)
     t_start = time.monotonic()
     for i, (label, cmd, extra_env) in enumerate(plan, 1):
         print(f"\n=== [{i}/{len(plan)}] {label} ===", flush=True)
         env = os.environ.copy()
         if "RUSTFLAGS" not in extra_env:
             env.update(linker_env)
-        env.update({**extra_env, "RIZZDB_ENGINE_DIFF_TALLY": str(tally)})
+        env.update(extra_env)
         t0 = time.monotonic()
         res = subprocess.run(cmd, cwd=ROOT, env=env, check=False)
         dt = time.monotonic() - t0
@@ -340,8 +337,7 @@ def main(argv: list[str] | None = None) -> int:
             return res.returncode
         print(f"OK [{i}/{len(plan)}] {label} ({dt:.1f}s)", flush=True)
 
-    compared = sum(p.stat().st_size for p in tally.iterdir())
-    print(f"\nAll {len(plan)} steps passed in {time.monotonic() - t_start:.1f}s; engine differential: {compared} compared.")
+    print(f"\nAll {len(plan)} steps passed in {time.monotonic() - t_start:.1f}s.")
     return 0
 
 

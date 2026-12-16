@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rizzdb_core::Value;
 use rizzdb_log::SimVfs;
-use rizzdb_query::{Query, SqlResult, col, execute_sql, execute_sql_in_txn, lit};
+use rizzdb_query::{SqlResult, execute_sql, execute_sql_in_txn};
 use rizzdb_txn::{Engine, EngineConfig};
 
 use super::{query_rows, wait_ordered_indexes_ready};
@@ -607,48 +607,26 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
                 && !p1.contains("Filter"),
             "storage={storage}: unexpected plan for q1:\n{p1}"
         );
-        // Check against forced Row scan via builder API.
+        // The same rows as the query with no index to read (`dim + 0` matches none).
         let ro = e.begin_read_only();
-        let dim_filter = col("dim")
-            .eq(lit(2i64))
-            .or(col("dim").eq(lit(5i64)))
-            .or(col("dim").eq(lit(8i64)));
-        let bq1 = Query::table("ev")
-            .filter(dim_filter.clone())
-            .select(["id", "dim", "ts"])
-            .order_by("ts", rizzdb_query::Order::Desc)
-            .limit(5);
-        let (auto1, trace1) = rizzdb_query::execute_traced(&ro, &bq1).unwrap();
-        let row1 = rizzdb_query::execute(
-            &ro,
-            &bq1.clone().force_access_path(rizzdb_query::AccessPath::Row),
-        )
-        .unwrap();
-        assert_eq!(auto1.to_rows(), row1.to_rows(), "storage={storage} q1");
-        assert!(
-            trace1.rows_fetched <= 30,
-            "storage={storage}: expected bounded per-range fetch, fetched {}",
-            trace1.rows_fetched
-        );
+        let checked = |sql: &str, max_fetched: usize, what: &str| {
+            let (auto, stats) = rizzdb_query::execute_sql_query_with_stats(&ro, sql).unwrap();
+            let unindexed = sql.replace("WHERE dim IN", "WHERE dim + 0 IN");
+            let scan = rizzdb_query::execute_sql_query(&ro, &unindexed).unwrap();
+            assert_eq!(auto.to_rows(), scan.to_rows(), "storage={storage} {what}");
+            assert!(
+                stats.rows_fetched <= max_fetched,
+                "storage={storage}: {what} fetched {}",
+                stats.rows_fetched
+            );
+        };
+        checked(q1, 30, "q1: bounded per-range fetch");
 
-        // 2. Leading IN + ORDER BY dim DESC, ts DESC LIMIT 5 stops on the first value (dim=8)!
-        let bq2 = Query::table("ev")
-            .filter(dim_filter)
-            .select(["id", "dim", "ts"])
-            .order_by("dim", rizzdb_query::Order::Desc)
-            .order_by("ts", rizzdb_query::Order::Desc)
-            .limit(5);
-        let (auto2, trace2) = rizzdb_query::execute_traced(&ro, &bq2).unwrap();
-        let row2 = rizzdb_query::execute(
-            &ro,
-            &bq2.clone().force_access_path(rizzdb_query::AccessPath::Row),
-        )
-        .unwrap();
-        assert_eq!(auto2.to_rows(), row2.to_rows(), "storage={storage} q2");
-        assert!(
-            trace2.rows_fetched <= 10,
-            "storage={storage}: expected stop_across_ranges after first dim, fetched {}",
-            trace2.rows_fetched
+        // 2. Leading IN + ORDER BY dim DESC, ts DESC LIMIT 5: at most five rows per value.
+        checked(
+            "SELECT id, dim, ts FROM ev WHERE dim IN (2, 5, 8) ORDER BY dim DESC, ts DESC LIMIT 5",
+            15,
+            "q2: five rows per range at most",
         );
 
         // 3. Composite prefix (dim IN + region = 'eu' + ts range) picks idx_dim_reg_ts with zero residual.

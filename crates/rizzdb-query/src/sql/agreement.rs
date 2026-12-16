@@ -11,9 +11,8 @@ use rizzdb_core::{DataType, Value};
 use super::{Statement, StreamItem, describe, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
 
-/// The statement's described output columns on `reader` as execution binds it: a `SELECT`
-/// runs with its parameter values substituted as literals, so it is described so too; any other
-/// statement with its parameters typed by their values (text and NULL untyped). `Err` is a failed
+/// The statement's described output columns on `reader` as execution binds it: with its
+/// parameters typed by their values (text and NULL untyped). `Err` is a failed
 /// describe's message.
 pub(super) fn described(
     reader: &impl Reader,
@@ -21,23 +20,13 @@ pub(super) fn described(
     params: &[Value],
 ) -> Result<Option<Vec<(String, DataType)>>, String> {
     let cat = pg_catalog::CatalogReader::new(reader);
-    let original = (stmt, value_hints(params));
-    let substituted;
-    let (stmt, params) = match stmt {
-        Statement::Select(sel) if !params.is_empty() => {
-            substituted =
-                Statement::Select(super::subst_select(sel, params).map_err(|e| e.to_string())?);
-            (&substituted, &[][..])
-        }
-        _ => (stmt, params),
-    };
     let hints = value_hints(params);
     let described =
         describe::describe_stmt_with_hints(&ReaderCatalog(&cat), stmt, params.len(), &hints)
             .map(|d| d.columns)
             .map_err(|e| e.to_string())?;
     if let (Statement::Select(_), Some(cols)) = (stmt, &described) {
-        bound_once(&ReaderCatalog(&cat), original.0, &original.1, cols)?;
+        bound_once(&ReaderCatalog(&cat), stmt, &hints, cols)?;
     }
     Ok(described)
 }

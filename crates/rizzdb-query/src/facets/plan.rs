@@ -11,7 +11,9 @@ use rizzdb_core::{
 use rizzdb_txn::{Candidates, FacetRequest, FacetSelect, IndexColumn};
 
 use crate::cost::{BitmapCostInput, choose_bitmap_vs_scan};
-use crate::plan::{BitmapCond, bitmap_index_on, equality_condition, expr_text, position_on};
+use crate::facets::support::{
+    BitmapCond, bitmap_index_on, equality_condition, expr_text, position_on,
+};
 use crate::reader::Reader;
 use crate::{BoundExpr, CmpOp, Query};
 
@@ -48,7 +50,10 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
     let indexes = reader.indexes_of(table);
     let mut query = Query::table(&q.table);
     query.filter.clone_from(&q.filter);
-    let filter = query.bind(&def)?.filter.map(crate::rewrite::simplify_expr);
+    let filter = query
+        .bind(&def)?
+        .filter
+        .map(crate::facets::support::simplify_expr);
     crate::budget::check_cancel()?;
     let column = |name: &str| {
         def.live_column_named(name)
@@ -432,8 +437,8 @@ pub(super) fn take_range(
             CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
             CmpOp::Eq | CmpOp::Ne => return true,
         };
-        lower = crate::plan::tighter(lower.clone(), l, true);
-        upper = crate::plan::tighter(upper.clone(), u, false);
+        lower = crate::facets::support::tighter(lower.clone(), l, true);
+        upper = crate::facets::support::tighter(upper.clone(), u, false);
         false
     });
     (lower, upper)
@@ -596,8 +601,8 @@ pub(super) fn banded_ranges(
                         let range = rizzdb_core::KeyRange::index(
                             &index_cols,
                             &[],
-                            crate::plan::tighter(lower.clone(), lo, true).as_ref(),
-                            crate::plan::tighter(upper.clone(), hi, false).as_ref(),
+                            crate::facets::support::tighter(lower.clone(), lo, true).as_ref(),
+                            crate::facets::support::tighter(upper.clone(), hi, false).as_ref(),
                         )?;
                         crate::budget::check_cancel()?;
                         let mut range_guard = crate::budget::BudgetGuard::new();

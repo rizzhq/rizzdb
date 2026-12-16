@@ -3899,7 +3899,8 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
         Err(Error::MemoryBudgetExceeded { .. })
     ));
     assert!(matches!(
-        run_metered("SELECT * FROM generate_series(1, 50000)"),
+        // 500,000 eight-byte values: about 4 MiB against the 512 KiB pool.
+        run_metered("SELECT * FROM generate_series(1, 500000)"),
         Err(Error::MemoryBudgetExceeded { .. })
     ));
     execute_sql(&engine, "CREATE TABLE t2 (id INT PRIMARY KEY)").unwrap();

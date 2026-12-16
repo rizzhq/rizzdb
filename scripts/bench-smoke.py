@@ -23,7 +23,7 @@ changed, or a query's rows differ. Two ways to compare, both on one host:
 
 `--env KEY=VALUE` (repeatable) sets a variable for the candidate's runs only: with
 `--baseline-bin-dir` naming the candidate's own directory, one build is compared with itself
-under the variable (`--env RIZZDB_ENGINE=new` measures the new query engine).
+under the variable.
 
 `--scale full` (default) uses the protocol's arguments; `--scale quick` is a seconds-long run
 for checking the script itself.

@@ -53,43 +53,23 @@
 //! # }
 //! ```
 
-use rizzdb_exec::aggregator as aggregate;
-#[cfg(test)]
-mod exec_kernel_tests;
 use rizzdb_core::ast;
 mod budget;
-pub mod coop;
 pub use rizzdb_exec::cost;
-mod exec;
 mod facets;
 mod kernels;
-mod logical_exec;
-mod operators;
-mod plan;
 mod reader;
-mod rewrite;
 pub mod sql;
-
-use rizzdb_sql::logical;
 
 pub use budget::{
     CancelToken, ExecCtx, ExecCtxGuard, MemoryReservation, QueryMemoryPool,
     estimate_result_set_bytes, with_query_control, with_query_control_hook,
 };
-pub use coop::{EnsureCooperative, EvaluationType, PhysicalNode, PlanProperties, SchedulingType};
-pub use exec::{
-    Trace, execute, execute_traced, execute_with_ctx, run, run_falling_back, run_with_ctx,
-};
 pub use facets::{
-    FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets, facet_rows,
-    facet_rows_after, facets,
-};
-pub use logical_exec::execute_logical;
-pub use plan::{
-    BitmapCond, ExtremeSource, MAX_POINT_KEYS, Plan, Scan, plan, plan_logical, verify_plan,
+    BitmapCond, FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets,
+    facet_rows, facet_rows_after, facets,
 };
 pub use reader::{Batches, Reader};
-pub use rewrite::{optimize, simplify_expr};
 pub use rizzdb_core::ast::{
     AccessPath, Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, InList, Order, Query,
     ResultSet, RowView, Rows, avg, col, count, count_star, lit, max, min, sum,
@@ -104,20 +84,3 @@ pub use sql::{
     execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse, prepare_sql,
     with_statement_clock,
 };
-
-/// The plan a query would run with (the `EXPLAIN` form is its `Display`).
-pub fn explain(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<Plan> {
-    plan(reader, query)
-}
-
-/// Lowers a builder [`Query`] into an unoptimized [`LogicalPlan`].
-pub fn logical_plan(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<LogicalPlan> {
-    rizzdb_sql::logical_plan(&reader::ReaderCatalog(reader), query)
-}
-
-/// Optimized logical plan tree formatted as a multi-line `EXPLAIN (LOGICAL)` string.
-pub fn explain_logical(reader: &impl Reader, query: &Query) -> rizzdb_core::Result<String> {
-    let opt = rewrite::optimize(logical_plan(reader, query)?);
-    crate::budget::check_cancel()?;
-    Ok(opt.to_string())
-}

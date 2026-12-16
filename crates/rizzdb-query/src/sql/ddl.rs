@@ -1,8 +1,6 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
-use super::dml::{
-    build_table_constraints, exec_delete, exec_insert, exec_update, validate_table_checks,
-};
+use super::dml::{build_table_constraints, validate_table_checks};
 use super::*;
 
 pub(super) fn with_stmt_savepoint<T>(
@@ -22,120 +20,22 @@ pub(super) fn with_stmt_savepoint<T>(
     }
 }
 
-/// [`with_stmt_savepoint`] for a statement `f` may decline (`None`): its writes are rolled
-/// back unless it ran and succeeded.
-fn with_stmt_savepoint_opt<T>(
-    txn: &mut Txn<'_>,
-    f: impl FnOnce(&mut Txn<'_>) -> Option<Result<T>>,
-) -> Option<Result<T>> {
-    let sp = txn.savepoint();
-    let res = f(txn);
-    match &res {
-        Some(Ok(_)) | None => txn.release_savepoint(sp),
-        Some(Err(_)) => txn.rollback_to(sp),
-    }
-    res
-}
-
 pub(super) fn exec_stmt_in_txn(
     txn: &mut Txn<'_>,
     stmt: &Statement,
+    text: &std::sync::Arc<str>,
+    memo: Option<&super::routed::Memo>,
     params: &[Value],
 ) -> Result<SqlResult> {
     match stmt {
-        Statement::Select(select) => {
-            let bound = subst_select(select, params)?;
-            Ok(SqlResult::Query(exec_select(txn, &bound)?))
-        }
-        Statement::Explain {
-            logical,
-            analyze,
-            query,
-        } => {
-            let bound = subst_select(query, params)?;
-            Ok(SqlResult::Explain(exec_explain(
-                txn, &bound, *logical, *analyze,
-            )?))
-        }
-        Statement::Insert {
-            table,
-            columns,
-            source,
-            on_conflict,
-            returning,
-        } => {
-            let old = |txn: &mut Txn<'_>| {
-                with_stmt_savepoint(txn, |txn| {
-                    exec_insert(
-                        txn,
-                        table,
-                        columns.as_deref(),
-                        source,
-                        on_conflict.as_ref(),
-                        returning.as_deref(),
-                        params,
-                    )
-                })
-            };
-            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
-                return res;
-            }
-            #[cfg(feature = "testing")]
-            return super::engine_diff::write(txn, stmt, params, old);
-            #[cfg(not(feature = "testing"))]
-            old(txn)
-        }
-        Statement::Update {
-            table,
-            assignments,
-            filter,
-            returning,
-        } => {
-            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            let old = |txn: &mut Txn<'_>| {
-                with_stmt_savepoint(txn, |txn| {
-                    exec_update(
-                        txn,
-                        table,
-                        assignments,
-                        bound_filter.as_ref(),
-                        returning.as_deref(),
-                        params,
-                    )
-                })
-            };
-            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
-                return res;
-            }
-            #[cfg(feature = "testing")]
-            return super::engine_diff::write(txn, stmt, params, old);
-            #[cfg(not(feature = "testing"))]
-            old(txn)
-        }
-        Statement::Delete {
-            table,
-            filter,
-            returning,
-        } => {
-            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            let old = |txn: &mut Txn<'_>| {
-                with_stmt_savepoint(txn, |txn| {
-                    exec_delete(
-                        txn,
-                        table,
-                        bound_filter.as_ref(),
-                        returning.as_deref(),
-                        params,
-                    )
-                })
-            };
-            if let Some(res) = with_stmt_savepoint_opt(txn, |txn| super::routed::write(txn, stmt, params)) {
-                return res;
-            }
-            #[cfg(feature = "testing")]
-            return super::engine_diff::write(txn, stmt, params, old);
-            #[cfg(not(feature = "testing"))]
-            old(txn)
+        Statement::Select(_) => Ok(SqlResult::Query(super::routed::select(
+            &*txn, memo, text, stmt, params,
+        )?)),
+        Statement::Explain { analyze, query, .. } => Ok(SqlResult::Explain(exec_explain(
+            &*txn, query, params, *analyze,
+        )?)),
+        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } => {
+            with_stmt_savepoint(txn, |txn| super::routed::write(txn, stmt, params))
         }
         Statement::Truncate { table } => {
             let table_id = txn.table(table)?;
@@ -458,111 +358,24 @@ fn prepare_create_table_ddl(
 pub(super) fn exec_stmt_on_engine(
     engine: &Engine,
     stmt: &Statement,
+    text: &std::sync::Arc<str>,
+    memo: Option<&super::routed::Memo>,
     params: &[Value],
 ) -> Result<SqlResult> {
     match stmt {
-        Statement::Select(select) => {
+        Statement::Select(_) => {
             let ro = engine.begin_read_only();
-            let bound = subst_select(select, params)?;
-            Ok(SqlResult::Query(exec_select(&ro, &bound)?))
-        }
-        Statement::Explain {
-            logical,
-            analyze,
-            query,
-        } => {
-            let ro = engine.begin_read_only();
-            let bound = subst_select(query, params)?;
-            Ok(SqlResult::Explain(exec_explain(
-                &ro, &bound, *logical, *analyze,
+            Ok(SqlResult::Query(super::routed::select(
+                &ro, memo, text, stmt, params,
             )?))
         }
-        Statement::Insert {
-            table,
-            columns,
-            source,
-            on_conflict,
-            returning,
-        } => {
-            let mut tx = engine.begin();
-            let old = |tx: &mut Txn<'_>| {
-                exec_insert(
-                    tx,
-                    table,
-                    columns.as_deref(),
-                    source,
-                    on_conflict.as_ref(),
-                    returning.as_deref(),
-                    params,
-                )
-            };
-            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
-                let res = res?;
-                tx.commit()?;
-                return Ok(res);
-            }
-            #[cfg(feature = "testing")]
-            let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
-            #[cfg(not(feature = "testing"))]
-            let res = old(&mut tx)?;
-            tx.commit()?;
-            Ok(res)
+        Statement::Explain { analyze, query, .. } => {
+            let ro = engine.begin_read_only();
+            Ok(SqlResult::Explain(exec_explain(&ro, query, params, *analyze)?))
         }
-        Statement::Update {
-            table,
-            assignments,
-            filter,
-            returning,
-        } => {
-            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
+        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } => {
             let mut tx = engine.begin();
-            let old = |tx: &mut Txn<'_>| {
-                exec_update(
-                    tx,
-                    table,
-                    assignments,
-                    bound_filter.as_ref(),
-                    returning.as_deref(),
-                    params,
-                )
-            };
-            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
-                let res = res?;
-                tx.commit()?;
-                return Ok(res);
-            }
-            #[cfg(feature = "testing")]
-            let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
-            #[cfg(not(feature = "testing"))]
-            let res = old(&mut tx)?;
-            tx.commit()?;
-            Ok(res)
-        }
-        Statement::Delete {
-            table,
-            filter,
-            returning,
-        } => {
-            let bound_filter = filter.as_ref().map(|f| subst_expr(f, params)).transpose()?;
-            let mut tx = engine.begin();
-            let old = |tx: &mut Txn<'_>| {
-                exec_delete(
-                    tx,
-                    table,
-                    bound_filter.as_ref(),
-                    returning.as_deref(),
-                    params,
-                )
-            };
-            if let Some(res) = super::routed::write(&mut tx, stmt, params) {
-                let res = res?;
-                tx.commit()?;
-                return Ok(res);
-            }
-            #[cfg(feature = "testing")]
-            let res = super::engine_diff::write(&mut tx, stmt, params, old)?;
-            #[cfg(not(feature = "testing"))]
-            let res = old(&mut tx)?;
+            let res = super::routed::write(&mut tx, stmt, params)?;
             tx.commit()?;
             Ok(res)
         }

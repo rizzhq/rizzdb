@@ -469,23 +469,6 @@ fn main() {
         }
         Some("eshop") => eshop(seed),
         Some("eshop-analytics") => eshop_analytics(seed),
-        Some("scan-costs") => {
-            // The analytics cost model's constants and Q3's per-step breakdown (local and suite
-            // `q3-profile`). Reports the gated kernel counters (`verify`).
-            needs_verify("scan-costs");
-            #[cfg(feature = "verify")]
-            {
-                let dir = str_arg("--dir").expect("--dir <empty directory>");
-                let costs = rizzdb_bench::scan_costs::scan_costs(
-                    std::path::Path::new(&dir),
-                    i64::try_from(arg("--lines", 2_000_000)).expect("lines"),
-                    usize::try_from(arg("--reps", 7)).expect("reps"),
-                    seed,
-                );
-                println!("{costs:#?}");
-                print!("{}", costs.q3.table());
-            }
-        }
         Some("backup") => {
             // `--backups N` backups in a row of a loaded LSM database on `StdVfs` under
             // `--commit-rate`, a window of equal length without, and a restore check. Every
@@ -593,7 +576,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: rizzdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install|oltp-embedded [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--reads N] [--scans N] [--sync-ops N] [--async-ops N] [--json] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
+                "usage: rizzdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|facet-plan|manifest-install|oltp-embedded [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--reads N] [--scans N] [--sync-ops N] [--async-ops N] [--json] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
             );
             std::process::exit(2);
         }

@@ -12,7 +12,6 @@ use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Json, Row, TableDefInput, TableId, Value,
 };
-use rizzdb_query::{Order, Query, col, lit, sum};
 use rizzdb_txn::Engine;
 
 use crate::experiments::percentile;
@@ -1097,18 +1096,17 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
 /// On engine errors, and if the query is not answered through the index without a fallback.
 pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
     let tx = engine.begin_read_only();
-    let q = Query::table("orders")
-        .filter(col("customer").eq(lit(customer)))
-        .order_by("created", Order::Desc)
-        .limit(20);
-    let (result, trace) = rizzdb_query::execute_traced(&tx, &q).expect("history");
-    // `rows_fetched` counts only ordered-index reads, so a history answered any other way
-    // would pass the rows-fetched gate trivially: the bench fails.
+    let sql =
+        format!("SELECT * FROM orders WHERE customer = {customer} ORDER BY created DESC LIMIT 20");
+    let (result, stats) = rizzdb_query::execute_sql_query_with_stats(&tx, &sql).expect("history");
+    // A history answered other than through the ordered index would pass the rows-fetched
+    // gate trivially: the bench fails.
     assert!(
-        trace.path == rizzdb_query::AccessPath::Index && !trace.fallback,
-        "history of customer {customer} not answered through orders_customer_created: {trace:?}"
+        stats.plan.contains("orders_customer_created"),
+        "history of customer {customer} not answered through orders_customer_created: {}",
+        stats.plan
     );
-    (result.to_rows(), trace.rows_fetched)
+    (result.to_rows(), stats.rows_fetched)
 }
 
 /// Revenue per category over the days from `from_day` (analytics Q3).
@@ -1117,13 +1115,7 @@ pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
 ///
 /// On engine errors.
 pub fn revenue_since(engine: &Engine, from_day: i64) -> Vec<(i64, i64)> {
-    let tx = engine.begin_read_only();
-    let q = Query::table("order_lines")
-        .filter(col("day").ge(lit(date(from_day))))
-        .group_by(["category"])
-        .agg(sum("amount"));
-    let result = rizzdb_query::execute(&tx, &q).expect("analytics");
-    unit_rows(&result)
+    single_query(engine, 2, from_day)
 }
 
 /// The rows of an analytics result as `(category, sum in cents)`, sorted (`-1` for an
@@ -2219,25 +2211,15 @@ pub fn config(base: rizzdb_txn::EngineConfig) -> rizzdb_txn::EngineConfig {
 ///
 /// On engine errors.
 pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3] {
-    let tx = engine.begin_read_only();
-    analytics_query_defs(from_day)
-        .map(|q| unit_rows(&rizzdb_query::execute(&tx, &q).expect("analytics")))
+    [0, 1, 2].map(|q| single_query(engine, q, from_day))
 }
 
-/// The analytics comparison's queries Q1–Q3 (their `explain` output is covered by a golden
-/// test).
-pub fn analytics_query_defs(from_day: i64) -> [Query; 3] {
-    [
-        Query::table("order_lines").agg(sum("amount")),
-        Query::table("order_lines")
-            .group_by(["category"])
-            .agg(sum("amount")),
-        Query::table("order_lines")
-            .filter(col("day").ge(lit(date(from_day))))
-            .group_by(["category"])
-            .agg(sum("amount")),
-    ]
-}
+/// The analytics comparison's queries Q1–Q3; Q3 compares `day` with `$1`.
+const ANALYTICS_SQL: [&str; 3] = [
+    "SELECT SUM(amount) FROM order_lines",
+    "SELECT category, SUM(amount) FROM order_lines GROUP BY category",
+    "SELECT category, SUM(amount) FROM order_lines WHERE day >= $1 GROUP BY category",
+];
 
 /// One generated analytics line: `(id, order, product, category, qty, price, amount, day)`.
 pub(crate) fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
@@ -2602,17 +2584,14 @@ fn prior_reads(engine: &Engine) -> u64 {
 
 pub(crate) fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
     let tx = engine.begin_read_only();
-    let query = match q {
-        0 => Query::table("order_lines").agg(sum("amount")),
-        1 => Query::table("order_lines")
-            .group_by(["category"])
-            .agg(sum("amount")),
-        _ => Query::table("order_lines")
-            .filter(col("day").ge(lit(date(from_day))))
-            .group_by(["category"])
-            .agg(sum("amount")),
+    let q = q.min(2);
+    let params = if q == 2 {
+        vec![date(from_day)]
+    } else {
+        Vec::new()
     };
-    unit_rows(&rizzdb_query::execute(&tx, &query).expect("analytics"))
+    let prepared = rizzdb_query::prepare_sql(ANALYTICS_SQL[q]).expect("analytics");
+    unit_rows(&prepared.query(&tx, &params).expect("analytics"))
 }
 
 /// Query `q`'s (0-based) full result as CSV, matching DuckDB's `COPY … (HEADER)` from

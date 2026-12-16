@@ -6,9 +6,8 @@
 //! tables — across memtable, `CHECKPOINT`, `ALTER TABLE ADD/DROP COLUMN`, secondary index builds
 //! (`ORDERED`, scalar `BITMAP` with `BANDS`, `JSON BITMAP`, `FULLTEXT`), and `COMPACT TABLE` —
 //! against:
-//! 1. An unoptimized full-scan oracle (`ScanOnlyReader` over `RowStorage::Reference` with
-//!    `Maintenance::Manual`, disabling all secondary index pushdowns, PK fast paths, zone maps, and
-//!    `JsonShredded` subcolumns, and evaluating FTS through `fts_scan_fallback`).
+//! 1. A full-scan oracle: `RowStorage::Reference` with `Maintenance::Manual`, whose secondary
+//!    indexes never become readable, so every read scans the reference row store.
 //! 2. SQLite 3 (persistent Python `sqlite3` subprocess) for the portable relational SQL subset.
 //!
 //! Every query checks all output values, column names, `DataType`, PostgreSQL wire OIDs
@@ -25,16 +24,13 @@ use std::time::{Duration, Instant};
 
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rizzdb_core::{
-    Batch, Column, ColumnId, DataType, Error, IndexDef, Key, KeyRange, Result, Row, RowId,
-    TableDef, TableId, Value, ValueRange,
-};
+use rizzdb_core::{DataType, Error, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
-    Batches, QueryMemoryPool, Reader, ResultSet, execute_sql, execute_sql_in_txn,
-    execute_sql_query, prepare_sql, with_query_control,
+    QueryMemoryPool, ResultSet, execute_sql, execute_sql_in_txn, execute_sql_query, prepare_sql,
+    with_query_control,
 };
-use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage, Txn};
+use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage};
 
 const SQLITE_WORKER_PY: &str = r#"
 import json, math, sqlite3, sys
@@ -411,100 +407,6 @@ fn parse_sqlite_query_response(raw: &str, sql: &str) -> (usize, Vec<Vec<SqliteCe
     (col_count, rows)
 }
 
-/// Unoptimized full-scan reader over `RowStorage::Reference` (`Maintenance::Manual`):
-/// - Hides all `Ordered`, `Bitmap`, and `JsonBitmap` indexes so the planner never takes any index
-///   or `JsonBitmapScan` path.
-/// - Evaluates `get_by_pk`, `scan_range`, `table_columns`, and `table_columns_json` purely over
-///   `Reader::scan` (`Row::slot`), bypassing key trees, zone maps, and `Encoding::JsonShredded`.
-/// - Evaluates `fts_search` via `fts_scan_fallback` (since `Maintenance::Manual` keeps FTS indexes
-///   in `Building` state).
-struct ScanOnlyReader<'a, 'e>(&'a Txn<'e>);
-
-impl Reader for ScanOnlyReader<'_, '_> {
-    fn table_id(&self, name: &str) -> Result<TableId> {
-        self.0.table_id(name)
-    }
-
-    fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
-        Reader::table_def(self.0, t)
-    }
-
-    fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        Reader::indexes_of(self.0, t)
-            .into_iter()
-            .filter(|idx| idx.is_fulltext())
-            .collect()
-    }
-
-    fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
-        Reader::scan(self.0, t)
-    }
-
-    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        let def = self.table_def(t)?;
-        let target = Key::encode(&def, key)?;
-        for (id, row) in self.scan(t)? {
-            if Key::of_row(&def, &row).as_ref() == Some(&target) {
-                return Ok(Some((id, row)));
-            }
-        }
-        Ok(None)
-    }
-
-    fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let def = self.table_def(t)?;
-        let mut matched: Vec<(Key, RowId, Row)> = Vec::new();
-        for (id, row) in self.scan(t)? {
-            if let Some(rk) = Key::of_row(&def, &row)
-                && range.contains(&rk)
-            {
-                matched.push((rk, id, row));
-            }
-        }
-        matched.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(matched.into_iter().map(|(_, id, row)| (id, row)).collect())
-    }
-
-    fn table_columns<'r>(
-        &'r self,
-        t: TableId,
-        columns: &'r [ColumnId],
-        filter: &'r [ValueRange],
-    ) -> Result<Batches<'r>> {
-        let def = self.table_def(t)?;
-        let rows: Vec<(RowId, Row)> = self
-            .scan(t)?
-            .into_iter()
-            .filter(|(_, row)| filter.iter().all(|f| f.matches(row.slot(&def, f.column))))
-            .collect();
-        let mut cols: Vec<Column> = columns
-            .iter()
-            .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
-            .collect();
-        let mut row_ids = Vec::with_capacity(rows.len());
-        for (id, row) in &rows {
-            row_ids.push(*id);
-            for (dst, c) in cols.iter_mut().zip(columns) {
-                dst.push(row.slot(&def, *c));
-            }
-        }
-        Ok(Box::new(std::iter::once(Ok(Batch {
-            row_ids,
-            columns: cols,
-        }))))
-    }
-
-    fn fts_search(
-        &self,
-        index: &str,
-        query: &str,
-        within: Option<&rizzdb_txn::Candidates>,
-        limit: usize,
-    ) -> Result<rizzdb_txn::FtsHits> {
-        Reader::fts_search(self.0, index, query, within, limit)
-    }
-}
-
 struct DifferentialCluster {
     row_engine: Engine,
     col_engine: Engine,
@@ -578,7 +480,6 @@ impl DifferentialCluster {
         let ro_row = self.row_engine.begin_read_only();
         let ro_col = self.col_engine.begin_read_only();
         let ro_ref_tx = self.ref_engine.begin_read_only();
-        let ro_scan = ScanOnlyReader(&ro_ref_tx);
 
         let prepared = prepare_sql(sql).unwrap_or_else(|e| {
             panic!("seed={seed} [{phase}] prepare_sql failed: {e}\nSQL: {sql}")
@@ -593,7 +494,7 @@ impl DifferentialCluster {
         let rs_col = execute_sql_query(&ro_col, sql).unwrap_or_else(|e| {
             panic!("seed={seed} [{phase}] col_engine query failed: {e}\nSQL: {sql}")
         });
-        let rs_scan = execute_sql_query(&ro_scan, sql).unwrap_or_else(|e| {
+        let rs_scan = execute_sql_query(&ro_ref_tx, sql).unwrap_or_else(|e| {
             panic!("seed={seed} [{phase}] scan_oracle query failed: {e}\nSQL: {sql}")
         });
 
@@ -651,7 +552,7 @@ impl DifferentialCluster {
             "seed={seed} [{phase}] LIMIT 0 altered column types on col_engine:\n{lim0_sql}"
         );
 
-        // 3. Compare output rows across RizzRow, RizzColumn, and ScanOnlyReader.
+        // 3. Compare output rows across RizzRow, RizzColumn, and the reference scan.
         assert_result_sets_match(
             seed,
             phase,

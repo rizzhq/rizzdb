@@ -41,12 +41,6 @@ impl RowEval for RowExpr {
     }
 }
 
-/// Binds and evaluates a constant expression (no column references, aggregates or
-/// subqueries).
-pub(super) fn eval_constant_expr(expr: &SqlExpr) -> Result<Value> {
-    RowExpr::bind(expr, RowScope::Constant, RowClause::ANY)?.eval_constant()
-}
-
 /// A [`RowBinder`] built on its first use, shared by the expressions of one statement.
 pub(super) struct LazyRowBinder<'a> {
     scope: RowScope<'a>,
