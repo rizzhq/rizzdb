@@ -1,13 +1,14 @@
 ---
 id: ISS-dhc0
 title: "New engine: per-statement bind and plan cost of unprepared writes"
-status: in-progress
+status: done
 priority: P1
 milestone: MS-0038
 depends: [ISS-b98m]
 split-from: ISS-b98m
 created: 2026-12-16
 adrs: [ADR-0079]
+closed: 2026-12-16
 ---
 
 # ISS-dhc0 — New engine: per-statement bind and plan cost of unprepared writes
@@ -46,3 +47,42 @@ for any statement or table.
 - `engine-ab` on the bench host: `dml/*` and `fts/fts_update_docs` within 10%, the A/A half
   within 10% on the same metrics.
 - Workspace tests with the differential on, release differentials, pre-push.
+
+## Outcome
+
+Three changes cut what an unprepared write costs to bind and plan:
+
+- **One plan per write shape (ADR-0079, amended).** An `UPDATE` or `DELETE` turns the literals it
+  assigns, and the literals it compares a column with, into parameters numbered after its own,
+  and plans that shape once. The shape is kept only when binding types each such parameter as
+  its literal would have been typed.
+- **No second key lookup.** A write's target rows come with the row ids the read finds. Range
+  writes keep their scan's ids, and a write pinned by its primary key reads its row and id in
+  one point read: before, it read the row and then looked its key up again.
+- **No copies of bound trees.** `prepare_write` takes the bound statement by value, and plain
+  literal `INSERT` values bind as literals.
+
+Exit criteria:
+
+- MET: every `dml/*` metric of `engine-ab` on the bench host is within 10% (`engine-ab-14`, on
+  `fc9900c`):
+
+  | Metric | Change |
+  |---|---|
+  | `dml_delete_range_100` | −9.4% |
+  | `dml_insert_row` | +3.1% |
+  | `dml_update_point` | +2.7% |
+  | `dml_update_range_100` | −6.7% |
+
+  Their A/A half is within 3.4%.
+- `fts/fts_update_docs`: MET on the bench host's dedicated suite `engine-fts-1` (the user
+  accepted that run as the gate's measurement): +9.3% at the gate's 50 updates (median of 6
+  interleaved runs each) and +3.8% at 1,000 updates (3 each). NOT MET as `engine-ab` reads it:
+  +77% in `engine-ab-14`. That run's own A/A half measured +37% on this metric, so it cannot
+  judge a 10% bar.
+- MET: the old-versus-new write differential shows no differences (workspace tests, release
+  differentials, pre-push).
+
+Locally, an interleaved 7-round A/B measures `fts_update_docs` at −0.8%. A pinned-key `UPDATE`
+in `fts-probe` costs about 100K instructions in the new engine against 93K in the old; the first
+statement of each shape adds about 93K of planning.
