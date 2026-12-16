@@ -44,11 +44,17 @@ impl std::fmt::Debug for Memo {
 }
 
 impl Memo {
-    fn get(&self, version: CatalogVersion, params: &[Value]) -> Option<Cached> {
+    /// `f` over the memoized plan when it is the plan of `version` and `params`' types.
+    fn with<R>(
+        &self,
+        version: CatalogVersion,
+        params: &[Value],
+        f: impl FnOnce(&Cached) -> R,
+    ) -> Option<R> {
         let memo = self.0.try_lock().ok()?;
         let m = memo.as_ref()?;
         (m.version == version && m.params.iter().copied().eq(params.iter().map(key_type)))
-            .then(|| m.plan.clone())
+            .then(|| f(&m.plan))
     }
 
     fn set(&self, version: CatalogVersion, params: Vec<DataType>, plan: Cached) {
@@ -94,19 +100,27 @@ pub(super) fn query(
     }
     let txn = reader.as_txn()?;
     let version = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
-    let plan = match memo.and_then(|m| m.get(version, params)) {
-        Some(plan) => plan,
-        None => {
-            let plan = match lookup(reader, text, stmt, params, version) {
-                Ok(plan) => plan,
-                Err(e) => return Some(Err(e)),
-            };
-            if let Some(m) = memo {
-                m.set(version, params.iter().map(key_type).collect(), plan.clone());
-            }
-            plan
-        }
-    }?;
+    // The memoized plan runs under the memo's lock: no reference count per execution.
+    let run = |plan: &Cached| plan.as_deref().map(|p| execute(reader, txn, p, params));
+    if let Some(out) = memo.and_then(|m| m.with(version, params, run)) {
+        return out;
+    }
+    let plan = match lookup(reader, text, stmt, params, version) {
+        Ok(plan) => plan,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Some(m) = memo {
+        m.set(version, params.iter().map(key_type).collect(), plan.clone());
+    }
+    run(&plan)
+}
+
+fn execute(
+    reader: &impl Reader,
+    txn: &rizzdb_txn::Txn,
+    plan: &rizzdb_exec::Prepared,
+    params: &[Value],
+) -> Result<ResultSet> {
     let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
     let mut ctx =
         rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
@@ -116,7 +130,7 @@ pub(super) fn query(
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
     }
     let storage = super::catalog_storage::CatalogStorage::new(reader, txn);
-    Some(plan.execute_all(params, &ctx, &storage))
+    plan.execute_all(params, &ctx, &storage)
 }
 
 /// The plan of `stmt` from the plan cache, planned and cached on a miss.
