@@ -46,8 +46,8 @@ pub(crate) fn inline_ctes(s: &BoundSelect) -> Option<BoundSelect> {
 }
 
 /// Merges into `s` each derived table it reads (outermost last) whose statement only renames
-/// and filters one table's columns: `s` then reads the table, with the derived table's filter
-/// after its own, so its conjuncts reach the table's keys and indexes.
+/// and filters one table's columns: `s` then reads the table, the derived table's filter
+/// before its own, so its conjuncts reach the table's keys and indexes.
 pub(crate) fn flatten_derived(s: &mut BoundSelect) {
     let Some(BoundFrom::Subquery { query, .. }) = &mut s.from else {
         return;
@@ -68,8 +68,7 @@ pub(crate) fn flatten_derived(s: &mut BoundSelect) {
         && q.unions.is_empty()
         && q.outer_refs.is_empty()
         && q.filter.as_ref().is_none_or(|f| !reads_subquery(f))
-        && q
-            .projections
+        && q.projections
             .iter()
             .all(|p| matches!(&p.expr, TypedExpr::Column(b) if b.depth == 0));
     let mut plain = s.joins.is_empty() && s.outer_refs.is_empty();
@@ -85,7 +84,9 @@ pub(crate) fn flatten_derived(s: &mut BoundSelect) {
     for_each_expr_mut(s, &mut |e| renamed(e, &outputs));
     s.from = q.from;
     s.input_scope = q.input_scope;
-    s.filter = match (s.filter.take(), q.filter) {
+    // The derived table's filter first: the statement's runs only on the rows it keeps
+    // (`WHERE d <> 0` guards a `1 / d` outside).
+    s.filter = match (q.filter, s.filter.take()) {
         (Some(a), Some(b)) => Some(TypedExpr::And(Box::new(a), Box::new(b))),
         (a, b) => a.or(b),
     };
