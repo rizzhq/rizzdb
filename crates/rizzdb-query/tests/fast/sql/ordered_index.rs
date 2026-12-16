@@ -1337,6 +1337,18 @@ fn order_by_nulls_first_last_and_index_pushdown() {
         // - NOT NULL column `nn` pushes down for both SQL defaults (ASC NULLS LAST & DESC NULLS FIRST).
         // - Nullable column `v` (index ASC stores NULL first) pushes down for ASC NULLS FIRST and
         //   DESC NULLS LAST (reverse scan), but must NOT push down for ASC NULLS LAST or DESC NULLS FIRST.
+        // Enough rows that reading two index entries costs less than scanning the table.
+        let rows: Vec<String> = (100..2_100)
+            .map(|i| {
+                let v = if i % 2 == 0 { "NULL".to_owned() } else { i.to_string() };
+                format!("({i}, {v}, {i}, NULL)")
+            })
+            .collect();
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO t VALUES {}", rows.join(", ")),
+        )
+        .unwrap();
         let explain = |sql: &str| -> String {
             let SqlResult::Explain(p) = execute_sql(&engine, &format!("EXPLAIN {sql}")).unwrap()
             else {

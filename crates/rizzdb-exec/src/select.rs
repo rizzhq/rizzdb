@@ -1124,17 +1124,8 @@ impl SelectPlan {
         } else {
             columns
         };
-        Ok((
-            Input::Table(Self::read(
-                t,
-                read,
-                columns,
-                self.filter.as_ref(),
-                env,
-                storage,
-            )?),
-            exact,
-        ))
+        let batches = Self::read(t, read, columns, self.filter.as_ref(), env, storage)?;
+        Ok((Input::Table(charged(batches, env.rc)), exact))
     }
 
     /// The batches of `read`; `filter`, over `t`'s columns, is what a [`Read::Stop`] keeps
@@ -1797,4 +1788,14 @@ fn stop_read(
         out.push(batch);
     }
     Ok(out)
+}
+
+/// `batches`, each charged to `rc`'s memory pool while it is handed out: a read whose batch
+/// does not fit fails, though the filter may keep none of its rows.
+fn charged<'a>(batches: Batches<'a>, rc: &'a dyn rizzdb_core::ctx::Resources) -> Batches<'a> {
+    Box::new(batches.map(move |b| {
+        let b = b?;
+        Reservation::new(rc).grow(rizzdb_core::query_memory::batch_bytes(&b))?;
+        Ok(b)
+    }))
 }
