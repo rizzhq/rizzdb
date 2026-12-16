@@ -12,15 +12,19 @@ use rizzdb_core::{
 pub use rizzdb_txn::{BitmapScan, Estimate, FacetSelect, IndexKeep};
 use rizzdb_txn::{Candidates, JsonBitmapPred, Txn};
 
+/// A row's id and the values of the columns read.
+type IdRow = (RowId, Vec<Value>);
+
 /// The values of `columns` of the row of `t` whose primary key is `key`, when every one of
 /// `columns` is a key column whose value in `key` is already of the column's type: found
-/// through the key index without reading the row. `None` when the read needs the row.
+/// through the key index without reading the row, with the row's id. `None` when the read
+/// needs the row.
 fn key_only_point(
     txn: &Txn<'_>,
     t: TableId,
     key: &[Value],
     columns: &[ColumnId],
-) -> Result<Option<Option<Vec<Value>>>> {
+) -> Result<Option<Option<IdRow>>> {
     let def = Txn::table_def(txn, t)?;
     if key.len() != def.primary_key.len() {
         return Ok(None);
@@ -39,9 +43,7 @@ fn key_only_point(
         }
         values.push(v.clone());
     }
-    Ok(Some(
-        Txn::row_id_by_pk(txn, t, key)?.is_some().then_some(values),
-    ))
+    Ok(Some(Txn::row_id_by_pk(txn, t, key)?.map(|id| (id, values))))
 }
 
 /// Batches of a read, pulled one at a time; dropping the iterator stops the read.
@@ -246,10 +248,7 @@ impl Storage for Txn<'_> {
         let def = Txn::table_def(self, t)?;
         let key = std::slice::from_ref(key);
         let row = match key_only_point(self, t, key, columns)? {
-            Some(found) => match found {
-                Some(values) => Txn::row_id_by_pk(self, t, key)?.map(|id| (id, values)),
-                None => None,
-            },
+            Some(found) => found,
             None => Txn::get_by_pk_projected(self, t, key, columns)?,
         };
         let mut out: Vec<rizzdb_core::Column> = columns
@@ -277,7 +276,7 @@ impl Storage for Txn<'_> {
     ) -> Result<Option<Vec<Value>>> {
         let key = std::slice::from_ref(key);
         if let Some(found) = key_only_point(self, t, key, columns)? {
-            return Ok(found);
+            return Ok(found.map(|(_, values)| values));
         }
         Ok(Txn::get_by_pk_projected(self, t, key, columns)?.map(|(_, v)| v))
     }
