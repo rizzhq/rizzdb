@@ -95,6 +95,11 @@ struct TableSource {
     scanned_exact: bool,
     /// The full-text calls, computed as the columns after `columns`.
     fts: Option<Fts>,
+    /// The columns a read other than the scan reads: `columns`, then the JSON columns the
+    /// scan's `projs` read that `columns` lack.
+    fetch: Vec<ColumnId>,
+    /// The position in `fetch` of each of the scan's `projs`' JSON column.
+    sources: Vec<usize>,
 }
 
 impl TableSource {
@@ -250,6 +255,14 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             }
         }
     }
+    // Scalar JSON-path reads of the table become columns read after the table's.
+    let mut projs = Vec::new();
+    if !has_fts && let Some(BoundFrom::Table { def, .. }) = &s.from {
+        let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
+        for e in outputs.iter_mut().chain(filter.iter_mut()) {
+            json_projs(e, slots.len(), &slots, &mut projs);
+        }
+    }
     let all = outputs.iter().chain(filter.iter());
     let mut exprs: Vec<&TypedExpr> = all.collect();
     exprs.extend(s.limit_expr.iter().chain(s.offset_expr.iter()));
@@ -267,7 +280,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             }
             // Outputs that read no column (a count) need no read once the read answers the
             // filter.
-            let outputs_read = read.iter().any(|s| *s < base);
+            let outputs_read = read.iter().any(|s| *s < base + projs.len());
             if let Some(e) = &filter {
                 collect_slots(e, &mut read);
             }
@@ -282,12 +295,26 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 .collect();
             let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
             let facts = Facts::new(s.filter.as_ref(), order, limited);
-            let columns = read
+            let columns: Vec<ColumnId> = read
                 .iter()
                 .filter(|s| **s < base)
                 .map(|s| slots[*s])
                 .collect();
-            let (scan, scanned_exact) = facts.scan_filters(def, &slots);
+            let (mut scan, scanned_exact) = facts.scan_filters(def, &slots);
+            let mut fetch: Vec<ColumnId> = columns.clone();
+            let sources = projs
+                .iter()
+                .map(|p: &rizzdb_core::JsonPathProj| {
+                    fetch
+                        .iter()
+                        .position(|c| *c == p.column)
+                        .unwrap_or_else(|| {
+                            fetch.push(p.column);
+                            fetch.len() - 1
+                        })
+                })
+                .collect();
+            scan.projs = projs;
             let fts = has_fts.then(|| fts_of(s, calls, filter.as_ref(), &outputs, &sort, base));
             for e in outputs.iter_mut().chain(filter.iter_mut()) {
                 remap(e, &read);
@@ -303,6 +330,8 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 scan,
                 scanned_exact,
                 fts,
+                fetch,
+                sources,
             }))
         }
         Some(BoundFrom::Subquery {
@@ -923,7 +952,8 @@ impl SelectPlan {
             filter(out);
         }
         let mut line = crate::explain::read(&read, &t.def, &storage.indexes_of(t.table));
-        if full && !t.scan.text.is_empty() {
+        if full && (!t.scan.text.is_empty() || !t.scan.json.is_empty() || !t.scan.projs.is_empty())
+        {
             line.push_str(&crate::explain::pushdown(&t.scan, &t.def));
         }
         match &t.fts {
@@ -945,11 +975,14 @@ impl SelectPlan {
             // calls.
             Source::Table(t) => match t.columns.get(i) {
                 Some(c) => t.def.columns[c.index()].name.clone(),
-                None => t
-                    .fts
-                    .as_ref()
-                    .and_then(|f| f.calls.get(i - t.columns.len()))
-                    .map_or_else(|| format!("${i}"), crate::fts::Call::label),
+                None => match (&t.fts, t.scan.projs.get(i - t.columns.len())) {
+                    (Some(f), _) => f
+                        .calls
+                        .get(i - t.columns.len())
+                        .map_or_else(|| format!("${i}"), crate::fts::Call::label),
+                    (None, Some(p)) => crate::explain::json_path_text(p, &t.def),
+                    (None, None) => format!("${i}"),
+                },
             },
             Source::Join(j) => j.slot_name(i),
             _ => format!("${i}"),
@@ -1129,8 +1162,29 @@ impl SelectPlan {
     }
 
     /// The batches of `read`; `filter`, over `t`'s columns, is what a [`Read::Stop`] keeps
-    /// rows by.
+    /// rows by. A read of the plan's columns carries the scan's JSON-path reads after them.
     fn read<'a>(
+        t: &'a TableSource,
+        read: Read,
+        columns: &'a [ColumnId],
+        filter: Option<&TypedExpr>,
+        env: &Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Batches<'a>> {
+        let scanned =
+            matches!(read, Read::Full) || matches!(read, Read::Stop(..)) && filter.is_none();
+        if t.scan.projs.is_empty() || columns.len() != t.columns.len() || scanned {
+            return Self::read_rows(t, read, columns, filter, env, storage);
+        }
+        // Other reads read the JSON columns and compute the paths from them.
+        let batches = Self::read_rows(t, read, &t.fetch, filter, env, storage)?;
+        let keep = columns.len();
+        Ok(Box::new(batches.map(move |b| {
+            b.map(|b| crate::storage::project_json(b, keep, &t.scan.projs, &t.sources))
+        })))
+    }
+
+    fn read_rows<'a>(
         t: &'a TableSource,
         read: Read,
         columns: &'a [ColumnId],
@@ -1187,7 +1241,7 @@ impl PointGet {
     /// sort or `DISTINCT` (`ordered`) applies.
     fn of(t: &TableSource, outputs: &[TypedExpr], ordered: bool) -> Option<Self> {
         let def = &t.def;
-        if ordered || t.pk.is_none() || def.primary_key.len() != 1 {
+        if ordered || t.pk.is_none() || def.primary_key.len() != 1 || !t.scan.projs.is_empty() {
             return None;
         }
         let slot = t.slots.iter().position(|c| *c == def.primary_key[0])?;
@@ -1327,6 +1381,43 @@ pub(crate) fn bind_params(e: &mut TypedExpr, params: Option<&[Value]>) -> Result
 }
 
 /// Points column references at their position among the `read` slots.
+/// Replaces each scalar JSON-path read of a table column in `e` by a column at slot
+/// `base + k`, `k` the read's position in `projs` (added when new).
+fn json_projs(
+    e: &mut TypedExpr,
+    base: usize,
+    slots: &[ColumnId],
+    projs: &mut Vec<rizzdb_core::JsonPathProj>,
+) {
+    if let Some((slot, path, target)) = crate::access::json_path(e)
+        && let Some(&column) = slots.get(slot)
+    {
+        let proj = rizzdb_core::JsonPathProj {
+            column,
+            path,
+            target_type: target,
+        };
+        let k = match projs
+            .iter()
+            .position(|p| p.column == proj.column && p.path == proj.path && p.target_type == target)
+        {
+            Some(k) => k,
+            None => {
+                projs.push(proj);
+                projs.len() - 1
+            }
+        };
+        *e = TypedExpr::Column(rizzdb_sql::ColumnBinding {
+            scope: rizzdb_sql::ScopeId(0),
+            slot: SlotId(base + k),
+            depth: 0,
+            data_type: target,
+        });
+        return;
+    }
+    e.for_each_child_mut(|c| json_projs(c, base, slots, projs));
+}
+
 fn remap(e: &mut TypedExpr, read: &[usize]) {
     if let TypedExpr::Column(b) = e
         && b.depth == 0
@@ -1721,8 +1812,10 @@ fn stop_read(
     env: &Env<'_>,
     storage: &dyn Storage,
 ) -> Result<Vec<Batch>> {
-    // The columns the filter reads, at their positions among `t.columns`.
-    let mut used = vec![false; t.columns.len()];
+    // The columns the filter reads, at their positions among `t.columns` and then the scan's
+    // JSON-path reads.
+    let base = t.columns.len();
+    let mut used = vec![false; base + t.scan.projs.len()];
     walk(filter, |n| {
         if let TypedExpr::Column(b) = n
             && b.depth == 0
@@ -1731,22 +1824,33 @@ fn stop_read(
             *u = true;
         }
     });
-    let predicate_columns: Vec<ColumnId> = t
+    let mut predicate_columns: Vec<ColumnId> = t
         .columns
         .iter()
         .zip(&used)
         .filter(|(_, u)| **u)
         .map(|(c, _)| *c)
         .collect();
+    for (p, _) in t.scan.projs.iter().zip(&used[base..]).filter(|(_, u)| **u) {
+        if !predicate_columns.contains(&p.column) {
+            predicate_columns.push(p.column);
+        }
+    }
     let cut = crate::storage::Cut {
         reverse: stop.reverse,
         n: stop.n,
         tie: stop.tie.clone(),
-        prefilter: stop.prefilter.as_ref().map(|(s, _)| s),
-        exact: stop.prefilter.as_ref().is_some_and(|(_, e)| *e),
+        prefilter: stop.prefilter.as_ref().map(|p| match p {
+            crate::access::Prefilter::Bitmap(s, _) => rizzdb_txn::Prefilter::Bitmap(s),
+            crate::access::Prefilter::Rows(set, _) => rizzdb_txn::Prefilter::Rows(set),
+        }),
+        exact: matches!(
+            stop.prefilter,
+            Some(crate::access::Prefilter::Bitmap(_, true))
+        ),
     };
     let failed = std::cell::Cell::new(None);
-    let mut values = vec![Value::Null; t.columns.len()];
+    let mut values = vec![Value::Null; used.len()];
     let mut predicate = |row: &rizzdb_core::Row| {
         // After an error (a cancel among them), every row passes: the read reaches its count
         // and ends, and the error is returned in place of its rows.
@@ -1757,6 +1861,11 @@ fn stop_read(
         for (i, c) in t.columns.iter().enumerate() {
             if used[i] {
                 values[i] = row.slot(&t.def, *c).clone();
+            }
+        }
+        for (k, p) in t.scan.projs.iter().enumerate() {
+            if used[base + k] {
+                values[base + k] = p.eval(row.slot(&t.def, p.column)).unwrap_or(Value::Null);
             }
         }
         match crate::expr::eval_row(filter, &values, &[], env) {

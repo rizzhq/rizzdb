@@ -28,6 +28,7 @@ mod ddl;
 mod events;
 mod executor;
 mod facets;
+pub use facets::Prefilter;
 pub mod fts;
 mod handover;
 mod index;

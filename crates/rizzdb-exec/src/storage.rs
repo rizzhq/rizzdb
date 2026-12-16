@@ -222,6 +222,14 @@ pub trait Storage {
     /// `NotCovered` when the index does not cover the snapshot; the read's error.
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates>;
 
+    /// The rows of the bitmap scan `s`, as a set; `None` when its indexes do not cover the
+    /// snapshot.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn bitmap_rows(&self, s: &BitmapScan) -> Result<Option<Candidates>>;
+
     /// The rows (sequences) the full-text `query` matches in index `index`, among `within`.
     ///
     /// # Errors
@@ -258,6 +266,36 @@ pub struct ScanFilters {
     pub ranges: Vec<ValueRange>,
     /// `LIKE` / `NOT LIKE` tests.
     pub text: Vec<rizzdb_core::TextFilter>,
+    /// Scalar JSON-path tests, which shredded subcolumns answer without the documents.
+    pub json: Vec<rizzdb_core::JsonPathFilter>,
+    /// Scalar JSON-path reads, the columns a scan's batches carry after its columns.
+    pub projs: Vec<rizzdb_core::JsonPathProj>,
+}
+
+/// `batch`, read as its first `keep` columns and the JSON columns at `sources`, as those
+/// columns and then each of `projs` read from its source column.
+#[must_use]
+pub fn project_json(
+    mut batch: Batch,
+    keep: usize,
+    projs: &[rizzdb_core::JsonPathProj],
+    sources: &[usize],
+) -> Batch {
+    let n = batch.row_ids.len();
+    let computed: Vec<rizzdb_core::Column> = projs
+        .iter()
+        .zip(sources)
+        .map(|(p, &s)| {
+            let mut col = rizzdb_core::Column::with_capacity(p.target_type, n);
+            for i in 0..n {
+                col.push(&p.eval(&batch.columns[s].get(i)).unwrap_or(Value::Null));
+            }
+            col
+        })
+        .collect();
+    batch.columns.truncate(keep);
+    batch.columns.extend(computed);
+    batch
 }
 
 /// How an ordered read with a filter stops: after `n` kept rows and the entries tied with the
@@ -271,7 +309,7 @@ pub struct Cut<'a> {
     /// The key tuple positions whose ties with the last kept row are also read.
     pub tie: std::ops::Range<usize>,
     /// A bitmap scan whose rows are the only ones read.
-    pub prefilter: Option<&'a BitmapScan>,
+    pub prefilter: Option<rizzdb_txn::Prefilter<'a>>,
     /// Whether every row of `prefilter` satisfies the filter.
     pub exact: bool,
 }
@@ -319,7 +357,19 @@ impl Storage for Txn<'_> {
         filters: &'a ScanFilters,
     ) -> Result<Batches<'a>> {
         let read = profile::timed(Phase::Scan, || {
-            Txn::table_columns_filtered(self, t, columns, &filters.ranges, &filters.text)
+            if filters.json.is_empty() && filters.projs.is_empty() {
+                Txn::table_columns_filtered(self, t, columns, &filters.ranges, &filters.text)
+            } else {
+                Txn::table_columns_json(
+                    self,
+                    t,
+                    columns,
+                    &filters.ranges,
+                    &filters.text,
+                    &filters.json,
+                    &filters.projs,
+                )
+            }
         })?;
         Ok(Box::new(Profiled {
             inner: Box::new(read),
@@ -532,6 +582,20 @@ impl Storage for Txn<'_> {
 
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
         Txn::json_bitmap_eval(self, i, preds)
+    }
+
+    fn bitmap_rows(&self, s: &BitmapScan) -> Result<Option<Candidates>> {
+        let r = rizzdb_txn::FacetRequest {
+            table: s.table,
+            rows: None,
+            rows_not: None,
+            filters: s.conds.clone(),
+            selections: Vec::new(),
+            counts: Vec::new(),
+        };
+        profile::timed(Phase::FacetCandidates, || {
+            Txn::try_facet_matched_rows(self, &r)
+        })
     }
 
     fn fts_matched(

@@ -7,6 +7,7 @@
 //! the primary-key read answers each of its conjuncts.
 
 use std::ops::{Bound, Range};
+use std::sync::Arc;
 
 use rizzdb_core::ast::{CmpOp, Order};
 use rizzdb_core::{
@@ -70,7 +71,7 @@ enum JsonTest {
 
 /// The JSON column slot, normalized path and scalar type of a scalar JSON-path read of a
 /// literal path.
-fn json_path(e: &TypedExpr) -> Option<(usize, String, DataType)> {
+pub(crate) fn json_path(e: &TypedExpr) -> Option<(usize, String, DataType)> {
     let TypedExpr::Func { name, args, .. } = e else {
         return None;
     };
@@ -262,8 +263,39 @@ impl Facts {
                     .then(|| rizzdb_core::TextFilter::like(column, pattern, *negated))
             })
             .collect();
+        // Kept inexact: the filter still runs over the rows they keep.
+        let json = self
+            .json
+            .iter()
+            .filter_map(|f| {
+                let JsonTest::Cmp(op, TypedExpr::Literal(v, _)) = &f.test else {
+                    return None;
+                };
+                let column = *slots.get(f.slot)?;
+                if *v == Value::Null || f.target == DataType::Json || !f.target.admits(v) {
+                    return None;
+                }
+                let (lower, upper) = bounds(*op, v.clone())?;
+                Some(rizzdb_core::JsonPathFilter {
+                    column,
+                    path: f.path.clone(),
+                    target_type: f.target,
+                    range: ValueRange {
+                        column,
+                        lower,
+                        upper,
+                    },
+                })
+            })
+            .collect();
         let all = self.conjuncts > 0 && answered + text.len() == self.conjuncts;
-        (crate::storage::ScanFilters { ranges, text }, all)
+        let scan = crate::storage::ScanFilters {
+            ranges,
+            text,
+            json,
+            projs: Vec::new(),
+        };
+        (scan, all)
     }
 
     pub(crate) fn literal_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {
@@ -390,14 +422,22 @@ pub(crate) enum Read {
 
 /// Where an ordered read that runs the filter stops: after `n` kept rows of a range and the
 /// entries tied with the last on the key positions `tie`, the order walked backwards when
-/// `reverse`. Only the rows of `prefilter`'s bitmap scan are read; with its `bool`, they
-/// satisfy the whole filter.
+/// `reverse`. Only the rows of `prefilter` are read.
 #[derive(Clone, Debug)]
 pub(crate) struct Stop {
     pub reverse: bool,
     pub n: usize,
     pub tie: Range<usize>,
-    pub prefilter: Option<(BitmapScan, bool)>,
+    pub prefilter: Option<Prefilter>,
+}
+
+/// The rows an ordered read that runs the filter reads.
+#[derive(Clone, Debug)]
+pub(crate) enum Prefilter {
+    /// The rows of a bitmap scan; with the `bool`, they satisfy the whole filter.
+    Bitmap(BitmapScan, bool),
+    /// The rows the JSON-path bitmap indexes (and the bitmap indexes of the equalities) keep.
+    Rows(Arc<Candidates>, Vec<IndexId>),
 }
 
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
@@ -848,7 +888,7 @@ pub(crate) fn choose(
             table: def.id,
             conds,
         };
-        Some((scan, exact, slots.len(), kept))
+        Some((Prefilter::Bitmap(scan, exact), slots.len(), kept))
     };
     // The cost of a read in order that runs the filter until `n` rows of each of `ranges`
     // ranges pass it, `entries` in them: walking the entries, and fetching the rows the
@@ -871,13 +911,37 @@ pub(crate) fn choose(
             }
         }
     };
+    // The rows of the JSON-path tests, and how many conjuncts they answer: read by row id, or
+    // the rows a read in order takes.
+    let mut json_rows: Option<(Arc<Candidates>, Vec<IndexId>, usize)> = None;
+    match json_read(facts, t, &indexes, rows, bitmap.as_ref(), env, storage)? {
+        Some(Err(read)) => return Ok((read, false)),
+        Some(Ok(j)) => {
+            if j.cost < best.0 {
+                let ids = j.set.iter().map(RowId::new).collect();
+                best = (j.cost, Read::Rows(ids, j.used.clone()), j.exact);
+            }
+            json_rows = Some((Arc::new(j.set), j.used, j.answered));
+        }
+        None => {}
+    }
+    // A read in order takes the JSON-path tests' rows over the bitmap scan's: they hold the
+    // bitmap scan's conditions too.
+    let prefilter = |key: &[usize], fixed: usize, answered: usize| match &json_rows {
+        Some((set, used, n)) => {
+            #[allow(clippy::cast_precision_loss)]
+            let kept = set.len() as f64 / rows.max(1) as f64;
+            Some((Prefilter::Rows(set.clone(), used.clone()), *n, kept))
+        }
+        None => prefilter(key, fixed, answered),
+    };
     if let (Some((range, n, reverse, tie, answered)), Some(key)) = (pk_stop, t.pk) {
         let fixed = tie.start;
         let pre = prefilter(&key.slots, fixed, answered);
         let residual = facts
             .conjuncts
-            .saturating_sub(answered + pre.as_ref().map_or(0, |p| p.2));
-        let kept = pre.as_ref().map_or(1.0, |p| p.3);
+            .saturating_sub(answered + pre.as_ref().map_or(0, |p| p.1));
+        let kept = pre.as_ref().map_or(1.0, |p| p.2);
         // A key read walks the table in key order: a share of the scan's cost.
         #[allow(
             clippy::cast_precision_loss,
@@ -892,17 +956,10 @@ pub(crate) fn choose(
                 reverse,
                 n,
                 tie,
-                prefilter: pre.map(|(s, e, _, _)| (s, e)),
+                prefilter: pre.map(|p| p.0),
             };
             best = (cost, Read::Stop(None, vec![range], stop), false);
         }
-    }
-    match json_read(facts, t, &indexes, rows, env, storage)? {
-        Some(Err(read)) => return Ok((read, false)),
-        Some(Ok(((ids, used, exact), cost))) if cost < best.0 => {
-            best = (cost, Read::Rows(ids, used), exact);
-        }
-        _ => {}
     }
 
     // Ordered indexes. Whether the best read is one of ranges without an estimate, or one in
@@ -948,13 +1005,13 @@ pub(crate) fn choose(
                 }
             } else {
                 let pre = prefilter(&key, tie.start, u.answered);
-                let answered = u.answered + pre.as_ref().map_or(0, |p| p.2);
+                let answered = (u.answered + pre.as_ref().map_or(0, |p| p.1)).min(facts.conjuncts);
                 let cost = stop_cost(
                     n,
                     ranges.len(),
                     entries,
                     answered,
-                    pre.as_ref().map(|p| p.3),
+                    pre.as_ref().map(|p| p.2),
                 );
                 // At an equal cost, the read in the sort's order that stops wins; and over a
                 // read of ranges without an estimate (up to `RANGE_ESTIMATE_MIN_ENTRIES`
@@ -969,7 +1026,7 @@ pub(crate) fn choose(
                         reverse,
                         n,
                         tie,
-                        prefilter: pre.map(|(s, e, _, _)| (s, e)),
+                        prefilter: pre.map(|p| p.0),
                     };
                     best = (cost, Read::Stop(Some(idx.id), ranges, stop), false);
                 }
@@ -1127,11 +1184,15 @@ fn stop_entries(n: usize, residual: usize, entries: u64) -> u64 {
     (n as u64).saturating_mul(pass).min(entries)
 }
 
-/// A read with its cost on the full scan's scale.
-type Priced<T> = (T, f64);
-
-/// The rows a JSON-path read gives, and whether they pass every conjunct.
-type JsonRows = (Vec<RowId>, Vec<IndexId>, bool);
+/// The rows the JSON-path bitmap indexes keep, the indexes, how many conjuncts they answer,
+/// whether that is all of them, and the cost of reading the rows by id.
+struct JsonRows {
+    set: Candidates,
+    used: Vec<IndexId>,
+    answered: usize,
+    exact: bool,
+    cost: f64,
+}
 
 /// The rows the JSON-path bitmap indexes give for the JSON-path tests (the intersection over
 /// the indexes) and their cost on the full scan's scale; `Err(Nothing)` when a test matches
@@ -1142,9 +1203,10 @@ fn json_read(
     t: &Target<'_>,
     indexes: &[rizzdb_core::IndexDef],
     rows: u64,
+    scalar: Option<&BitmapConds>,
     env: &Env<'_>,
     storage: &dyn Storage,
-) -> Result<Option<std::result::Result<Priced<JsonRows>, Read>>> {
+) -> Result<Option<std::result::Result<JsonRows, Read>>> {
     if facts.json.is_empty() {
         return Ok(None);
     }
@@ -1218,10 +1280,24 @@ fn json_read(
             });
         }
     }
-    let answered = answered.iter().filter(|a| **a).count();
-    let Some(set) = set else {
+    let mut answered = answered.iter().filter(|a| **a).count();
+    let Some(mut set) = set else {
         return Ok(None);
     };
+    // The rows the bitmap indexes of the other equalities keep narrow the set: those
+    // indexes hold exactly the rows that pass their tests.
+    if !set.is_empty()
+        && let Some(b) = scalar
+        && let Some(rows) = storage.bitmap_rows(&b.scan)?
+    {
+        set = set.and(&rows);
+        answered += b.slots.len();
+        for c in &b.scan.conds {
+            if !used.contains(&c.index) {
+                used.push(c.index);
+            }
+        }
+    }
     if set.is_empty() {
         return Ok(Some(Err(Read::Nothing)));
     }
@@ -1235,15 +1311,21 @@ fn json_read(
         residual_conjuncts: facts.conjuncts.saturating_sub(answered),
         is_facet_fetch: false,
     });
-    if c.bitmap > c.scan {
-        return Ok(None);
-    }
+    // Dearer than the scan: the rows are only a read in order's to take.
+    let cost = if c.bitmap > c.scan {
+        f64::INFINITY
+    } else {
+        c.bitmap
+    };
     // An index that answers a test holds exactly the rows that pass it.
     let exact = answered == facts.conjuncts;
-    Ok(Some(Ok((
-        (set.iter().map(RowId::new).collect(), used, exact),
-        c.bitmap,
-    ))))
+    Ok(Some(Ok(JsonRows {
+        set,
+        used,
+        answered,
+        exact,
+        cost,
+    })))
 }
 
 /// The values of one bitmap condition, before they are resolved.

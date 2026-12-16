@@ -76,7 +76,24 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         filters: &'b rizzdb_exec::storage::ScanFilters,
     ) -> Result<Batches<'b>> {
         if let Some(view) = CatalogView::from_table_id(t) {
-            let batch = self.views.materialize_batch(view, columns);
+            // The scan's JSON-path reads come after the columns, read from their JSON columns.
+            let mut fetch = columns.to_vec();
+            let sources: Vec<usize> = filters
+                .projs
+                .iter()
+                .map(|p| {
+                    fetch
+                        .iter()
+                        .position(|c| *c == p.column)
+                        .unwrap_or_else(|| {
+                            fetch.push(p.column);
+                            fetch.len() - 1
+                        })
+                })
+                .collect();
+            let batch = self.views.materialize_batch(view, &fetch);
+            let batch =
+                rizzdb_exec::storage::project_json(batch, columns.len(), &filters.projs, &sources);
             return Ok(Box::new(std::iter::once(Ok(batch))));
         }
         self.txn.scan(t, columns, filters)
@@ -160,6 +177,10 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
 
     fn json_bitmap(&self, i: IndexId, preds: &[JsonBitmapPred<'_>]) -> Result<Candidates> {
         self.txn.json_bitmap(i, preds)
+    }
+
+    fn bitmap_rows(&self, s: &rizzdb_exec::storage::BitmapScan) -> Result<Option<Candidates>> {
+        self.txn.bitmap_rows(s)
     }
 
     fn fts_matched(

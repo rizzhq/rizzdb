@@ -1499,7 +1499,7 @@ impl<'e> Txn<'e> {
         desc: bool,
         limit: usize,
         tie: &std::ops::Range<usize>,
-        prefilter: Option<&crate::BitmapScan>,
+        prefilter: Option<crate::Prefilter<'_>>,
         prefilter_exact: bool,
         predicate_columns: &[ColumnId],
         output_columns: &[ColumnId],
@@ -1517,7 +1517,7 @@ impl<'e> Txn<'e> {
             if limit == 0 || range.is_empty() {
                 return Ok(empty_batch());
             }
-            let allowed = prefilter.and_then(|s| self.bitmap_prefilter_with_dirty(s));
+            let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
             if let Some((ref c, _)) = allowed
                 && c.is_empty()
                 && !self.writes.keys().any(|(wt, _)| *wt == t)
@@ -1525,7 +1525,7 @@ impl<'e> Txn<'e> {
                 return Ok(empty_batch());
             }
             let dirty_if_exact = if prefilter_exact {
-                allowed.as_ref().map(|(_, d)| d)
+                allowed.as_ref().and_then(|(_, d)| d.as_ref())
             } else {
                 None
             };

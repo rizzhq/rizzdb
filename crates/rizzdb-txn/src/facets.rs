@@ -26,6 +26,16 @@ use rizzdb_index::facets::{
     facet_matched_rows, images,
 };
 
+/// The rows an ordered read with a filter takes: those of a bitmap scan, or a set of rows
+/// (own writes included) that holds every row that passes the filter.
+#[derive(Clone, Copy, Debug)]
+pub enum Prefilter<'a> {
+    /// The rows of a bitmap scan.
+    Bitmap(&'a BitmapScan),
+    /// A set of rows.
+    Rows(&'a rizzdb_index::pbitmap::Candidates),
+}
+
 impl Txn<'_> {
     /// Returns the facet counts of `r` in one call (ADR-0032): per counted index its values'
     /// rows under every filter and every selection on another column, `matched` under all,
@@ -265,6 +275,23 @@ impl Txn<'_> {
     /// Like [`Txn::bitmap_prefilter`], also returning the union of dirty rows across every
     /// involved bitmap position: committed rows in `candidates \ dirty` are exact matches of `s`
     /// at this snapshot (`ADR-0008`) and need no row-store recheck for `s`.
+    /// The rows `p` lets an ordered read take, and of those the ones whose committed version
+    /// the bitmap indexes may not describe (`None`: not known, so every row is fetched).
+    pub(crate) fn prefilter_rows<'p>(
+        &self,
+        p: Prefilter<'p>,
+    ) -> Option<(
+        std::borrow::Cow<'p, rizzdb_index::pbitmap::Candidates>,
+        Option<rizzdb_index::pbitmap::Candidates>,
+    )> {
+        match p {
+            Prefilter::Bitmap(s) => self
+                .bitmap_prefilter_with_dirty(s)
+                .map(|(c, d)| (std::borrow::Cow::Owned(c), Some(d))),
+            Prefilter::Rows(c) => Some((std::borrow::Cow::Borrowed(c), None)),
+        }
+    }
+
     pub(crate) fn bitmap_prefilter_with_dirty(
         &self,
         s: &BitmapScan,

@@ -275,11 +275,19 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
         Read::Stop(index, ranges, stop) => {
             let dir = if stop.reverse { "last" } else { "first" };
             let pre = match &stop.prefilter {
-                Some((scan, exact)) => format!(
+                Some(crate::access::Prefilter::Bitmap(scan, exact)) => format!(
                     ", prefilter={}{}",
                     bitmap_text(scan, &index_name),
                     if *exact { " exact" } else { "" }
                 ),
+                Some(crate::access::Prefilter::Rows(set, used)) => {
+                    let names: Vec<String> = used.iter().map(|i| index_name(*i)).collect();
+                    format!(
+                        ", prefilter=JsonBitmap {} candidates={}",
+                        names.join(" ∧ "),
+                        set.len()
+                    )
+                }
                 None => String::new(),
             };
             match index {
@@ -353,8 +361,44 @@ fn bitmap_text(
     conds.join(" ∧ ")
 }
 
-/// The scan's `LIKE` tests (with its value ranges), ` pushdown=c LIKE 'p' AND ..`.
+/// A scalar JSON-path read, `col.path:Type`.
+pub(crate) fn json_path_text(p: &rizzdb_core::JsonPathProj, def: &TableDef) -> String {
+    let col = &def.columns[p.column.index()].name;
+    format!("{col}.{}:{:?}", p.path, p.target_type)
+}
+
+/// What the scan answers besides its read: its `LIKE` tests (with its value ranges),
+/// ` pushdown=c LIKE 'p' AND ..`, its JSON-path tests, ` json_filters=[col.path:Type, ..]`,
+/// and its JSON-path reads, ` json_projs=[..]`.
 pub(crate) fn pushdown(scan: &crate::storage::ScanFilters, def: &TableDef) -> String {
+    let mut out = String::new();
+    if !scan.text.is_empty() {
+        out.push_str(&predicates(scan, def));
+    }
+    let path = |column: rizzdb_core::ColumnId, path: &str, target| {
+        let p = rizzdb_core::JsonPathProj {
+            column,
+            path: path.to_owned(),
+            target_type: target,
+        };
+        json_path_text(&p, def)
+    };
+    if !scan.json.is_empty() {
+        let fs: Vec<String> = scan
+            .json
+            .iter()
+            .map(|f| path(f.column, &f.path, f.target_type))
+            .collect();
+        out.push_str(&format!(" json_filters=[{}]", fs.join(", ")));
+    }
+    if !scan.projs.is_empty() {
+        let ps: Vec<String> = scan.projs.iter().map(|p| json_path_text(p, def)).collect();
+        out.push_str(&format!(" json_projs=[{}]", ps.join(", ")));
+    }
+    out
+}
+
+fn predicates(scan: &crate::storage::ScanFilters, def: &TableDef) -> String {
     let name = |c: rizzdb_core::ColumnId| def.columns[c.index()].name.clone();
     let mut preds: Vec<String> = scan
         .ranges
