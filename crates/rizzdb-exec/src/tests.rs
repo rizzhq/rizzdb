@@ -875,7 +875,7 @@ fn write(e: &Engine, sql: &str, params: &[Value]) -> Result<(usize, Option<Vec<V
     let mut txn = e.begin();
     let hints: Vec<Option<DataType>> = params.iter().map(|_| None).collect();
     let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql)?, &Cat(&txn), &hints)?;
-    let p = prepare_write(&bound, &txn)?.expect("covered");
+    let p = prepare_write(bound, &txn)?.expect("covered");
     let ctx = QueryCtx::new(usize::MAX, 0);
     let out = p.execute(params, &ctx, &mut txn)?;
     txn.commit()?;
@@ -1026,7 +1026,7 @@ fn insert_on_conflict_do_nothing_and_do_update() {
         &[],
     )
     .unwrap();
-    assert!(prepare_write(&bound, &txn).is_err());
+    assert!(prepare_write(bound, &txn).is_err());
 }
 
 /// Adds `name(id INT64 PRIMARY KEY, p INT64 NULL REFERENCES t(k))` whose key deletes by
