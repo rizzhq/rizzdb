@@ -38,6 +38,8 @@ pub(crate) struct Facts {
     ins: Vec<(usize, Vec<Member>)>,
     /// Conjuncts testing a scalar at a JSON path of a column.
     json: Vec<JsonFact>,
+    /// The other `OR` conjuncts (keyset bounds among them).
+    ors: Vec<TypedExpr>,
     /// How many conjuncts the filter has.
     conjuncts: usize,
     /// The sort keys as table slots, when every key is a plain column.
@@ -190,7 +192,7 @@ fn or_of_equalities(e: &TypedExpr) -> Option<(usize, Vec<Member>)> {
 }
 
 /// A comparison of a table column with a constant or parameter.
-fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
+pub(crate) fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
     let TypedExpr::Cmp { op, lhs, rhs } = e else {
         return None;
     };
@@ -315,10 +317,11 @@ impl Facts {
             {
                 let members = values.values().iter().cloned().map(Member::Value);
                 facts.ins.push((b.slot.0, members.collect()));
-            } else if let TypedExpr::Or(..) = c
-                && let Some(set) = or_of_equalities(c)
-            {
-                facts.ins.push(set);
+            } else if let TypedExpr::Or(..) = c {
+                match or_of_equalities(c) {
+                    Some(set) => facts.ins.push(set),
+                    None => facts.ors.push(c.clone()),
+                }
             } else if let Some(f) = json_fact(c) {
                 facts.json.push(f);
             }
@@ -363,6 +366,8 @@ struct KeyUse<'f> {
     lead_in: Option<&'f [Member]>,
     /// Equalities on the columns after an `IN` set's.
     tail: Vec<&'f TypedExpr>,
+    /// A keyset bound on the columns after the equalities, when no `IN` set or bound is.
+    keyset: Option<crate::keyset::Keyset<'f>>,
     lower: Option<(&'f TypedExpr, bool)>,
     upper: Option<(&'f TypedExpr, bool)>,
     /// How many conjuncts the key answers.
@@ -392,6 +397,7 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
         eq: Vec::new(),
         lead_in: None,
         tail: Vec::new(),
+        keyset: None,
         lower: None,
         upper: None,
         answered: 0,
@@ -448,7 +454,22 @@ fn key_use<'f>(facts: &'f Facts, key: &[usize], icols: &[IndexColumn]) -> KeyUse
             }
         }
     }
-    let bounded = u.lower.is_some() || u.upper.is_some();
+    if let Some(pos) = next
+        && u.lead_in.is_none()
+        && u.lower.is_none()
+        && u.upper.is_none()
+    {
+        let descs: Vec<bool> = icols[pos..].iter().map(|c| c.desc).collect();
+        if let Some(k) = crate::keyset::of(&facts.ors, &key[pos..], &descs) {
+            // The range holds the conjunct's rows only, NULLs of the columns aside.
+            let cols = &icols[pos..pos + k.values.len()];
+            if k.exact && cols.iter().all(|c| !c.nullable) {
+                u.answered += 1;
+            }
+            u.keyset = Some(k);
+        }
+    }
+    let bounded = u.lower.is_some() || u.upper.is_some() || u.keyset.is_some();
     u.order = key_order(facts, key, icols, u.fixed(), bounded);
     u
 }
@@ -660,7 +681,12 @@ pub(crate) fn choose(
         let answered = match u.lead_in {
             Some(_) if u.eq.is_empty() && key.dts.len() == 1 => 1,
             Some(_) => usize::MAX,
-            None => u.eq.len() + usize::from(u.lower.is_some()) + usize::from(u.upper.is_some()),
+            None => {
+                u.eq.len()
+                    + usize::from(u.lower.is_some())
+                    + usize::from(u.upper.is_some())
+                    + usize::from(u.keyset.as_ref().is_some_and(|k| k.exact))
+            }
         };
         let exact = answered == facts.conjuncts;
         let read = pk_read(def, &u, &key.dts, facts, keep, env)?;
@@ -676,7 +702,8 @@ pub(crate) fn choose(
                 None if u.eq.is_empty()
                     && u.lead_in.is_none()
                     && u.lower.is_none()
-                    && u.upper.is_none() =>
+                    && u.upper.is_none()
+                    && u.keyset.is_none() =>
                 {
                     Some(KeyRange::all())
                 }
@@ -927,7 +954,12 @@ pub(crate) fn choose(
             // The ranges hold keys of values the columns' types admit, so the entries in them
             // satisfy every comparison that bounds them (no `Float64` key: its equality is
             // not the encoding's); an index entry is never `NULL` where a comparison bound it.
-            let bounded = usize::from(u.lower.is_some() || u.upper.is_some());
+            let bounded = u
+                .keyset
+                .as_ref()
+                .map_or(usize::from(u.lower.is_some() || u.upper.is_some()), |k| {
+                    k.values.len()
+                });
             let exact = u.answered == facts.conjuncts
                 && icols
                     .iter()
@@ -1255,6 +1287,41 @@ fn pk_read(
             Bound::Included(&eq),
         )?)));
     }
+    let keep_rule = keep_of(u, facts, keep);
+    if let Some(k) = &u.keyset {
+        // The keys on one side of the equalities' prefix and the keyset's tuple.
+        let tail = match key_values(&k.values, dts[m..].iter().copied(), env)? {
+            Ok(v) => v,
+            Err(r) => return Ok(r),
+        };
+        let mut tuple = eq.clone();
+        tuple.extend(tail);
+        let side = if k.inclusive {
+            Bound::Included(tuple.as_slice())
+        } else {
+            Bound::Excluded(tuple.as_slice())
+        };
+        let prefix = if eq.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Included(eq.as_slice())
+        };
+        let (lo, hi) = if k.above {
+            (side, prefix)
+        } else {
+            (prefix, side)
+        };
+        let range = KeyRange::from_values(def, lo, hi)?;
+        if range.is_empty() {
+            return Ok(Some(Read::Nothing));
+        }
+        let keep_rule = match keep_rule {
+            Some((n, true, tie)) => IndexKeep::Last { n, tie },
+            Some((n, false, tie)) => IndexKeep::First { n, tie },
+            None => IndexKeep::All,
+        };
+        return Ok(Some(Read::Pk(range, keep_rule)));
+    }
     let lower = match bound_value(u.lower, dts[m], env)? {
         Ok(b) => b,
         Err(r) => return Ok(r),
@@ -1263,7 +1330,6 @@ fn pk_read(
         Ok(b) => b,
         Err(r) => return Ok(r),
     };
-    let keep_rule = keep_of(u, facts, keep);
     if m == 0 && lower.is_none() && upper.is_none() && keep_rule.is_none() {
         return Ok(None);
     }
@@ -1387,10 +1453,17 @@ fn index_ranges(
     }
     let keep_rule = index_stop(u, facts, keep);
     let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());
-    if m == 0 && !bounded && keep_rule.is_none() {
+    if m == 0 && !bounded && u.keyset.is_none() && keep_rule.is_none() {
         return Ok(None);
     }
-    let range = if bounded {
+    let range = if let Some(k) = &u.keyset {
+        let tail = match key_values(&k.values, dts[m..].iter().copied(), env)? {
+            Ok(v) => v,
+            Err(Some(_)) => return Ok(Some((None, None))),
+            Err(None) => return Ok(None),
+        };
+        KeyRange::index_tuple(icols, &eq, &tail, k.above, k.inclusive)?
+    } else if bounded {
         let lower = match bound_value(u.lower, dts[m], env)? {
             Ok(b) => b,
             Err(Some(_)) => return Ok(Some((None, None))),

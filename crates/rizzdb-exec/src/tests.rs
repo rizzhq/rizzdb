@@ -1346,3 +1346,36 @@ fn a_derived_table_that_renames_and_filters_reads_the_table_by_key() {
     assert_eq!(ints(&rows), [1]);
     assert_ne!(reads, ["points 1"]);
 }
+
+#[test]
+fn a_keyset_bound_reads_one_side_of_the_index() {
+    let e = indexed(false);
+    let t = e.begin_read_only().table("t").unwrap();
+    let (i, _) = e
+        .create_ordered_index_with_desc(
+            "t_v_k",
+            t,
+            vec![ColumnId::new(1), ColumnId::ZERO],
+            vec![false, false],
+            false,
+        )
+        .unwrap();
+    e.wait_index_ready(i, std::time::Duration::from_secs(10))
+        .unwrap();
+    for sql in [
+        "SELECT k FROM t WHERE v > 'v2' OR (v = 'v2' AND k > 5) ORDER BY v, k LIMIT 3",
+        "SELECT k FROM t WHERE (v = 'v2' AND k > 5) OR v > 'v2' ORDER BY v, k LIMIT 3",
+        "SELECT k FROM t WHERE v > 'v2' OR (v = 'v2' AND (k > 5)) ORDER BY v, k LIMIT 3",
+    ] {
+        let (rows, reads) = spy(&e, sql, &[]);
+        assert_eq!(ints(&rows), [8, 10, 11], "{sql}");
+        assert_eq!(reads, ["index 1 First { n: 3, tie: 0..2 }"], "{sql}");
+    }
+    // Before the tuple, in the key's order backwards.
+    let (rows, _) = spy(
+        &e,
+        "SELECT k FROM t WHERE v < 'v1' OR (v = 'v1' AND k < 4) ORDER BY v DESC, k DESC LIMIT 2",
+        &[],
+    );
+    assert_eq!(ints(&rows), [1, 9]);
+}

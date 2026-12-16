@@ -26,6 +26,7 @@ pub mod funcs;
 mod join;
 #[doc(hidden)]
 pub mod kernels;
+mod keyset;
 pub mod meter;
 mod regex;
 mod rules;
