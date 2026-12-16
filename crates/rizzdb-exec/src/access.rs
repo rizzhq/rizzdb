@@ -1355,8 +1355,10 @@ fn json_read(
         let Some(col) = idx.json_bitmap_column() else {
             continue;
         };
-        let mut ranges: Vec<(&str, DataType, ValueRange)> = Vec::new();
-        let mut sets: Vec<(&str, Vec<Value>)> = Vec::new();
+        // The index strips one `$.` root itself, so the normalized path is handed back rooted:
+        // a path whose first key is `$` keeps it.
+        let mut ranges: Vec<(String, DataType, ValueRange)> = Vec::new();
+        let mut sets: Vec<(String, Vec<Value>)> = Vec::new();
         let mut asked = Vec::new();
         for (k, f) in facts.json.iter().enumerate() {
             if t.slots.get(f.slot) != Some(&col) {
@@ -1373,7 +1375,7 @@ fn json_read(
                             lower,
                             upper,
                         };
-                        ranges.push((&f.path, f.target, range));
+                        ranges.push((format!("$.{}", f.path), f.target, range));
                         asked.push(k);
                     }
                     KeyValue::Null => return Ok(Some(Err(Read::Nothing))),
@@ -1382,7 +1384,7 @@ fn json_read(
                 JsonTest::In(m) => match member_values(m, f.target, env)? {
                     Some(v) if v.is_empty() => return Ok(Some(Err(Read::Nothing))),
                     Some(v) => {
-                        sets.push((&f.path, v));
+                        sets.push((format!("$.{}", f.path), v));
                         asked.push(k);
                     }
                     None => {}
