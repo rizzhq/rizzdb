@@ -172,6 +172,7 @@ fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> 
         params: &[],
         rc,
         catalog_funcs: None,
+        scans: &[],
     };
     for (name, check) in rizzdb_sql::row_bind::bind_checks(def)? {
         let input: Vec<Value> = check

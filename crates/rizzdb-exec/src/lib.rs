@@ -53,6 +53,8 @@ pub struct Prepared {
     plan: subquery::Statement,
     /// What the plan calls, found once at prepare.
     calls: Calls,
+    /// How many table scans add parameter ranges ([`expr::Env::scans`]).
+    scans: usize,
 }
 
 /// Which functions a plan calls that the caller answers from outside the plan: the clock and
@@ -91,15 +93,18 @@ pub fn prepare(stmt: &BoundStatement) -> Result<Option<Prepared>> {
     subquery::check_grouping(&select)?;
     subquery::flatten_derived(&mut select);
     decorrelate::decorrelate(&mut select);
-    let Some(plan) = subquery::plan(&select, &q.columns) else {
+    let Some(mut plan) = subquery::plan(&select, &q.columns) else {
         rules::uncovered_error(&select)?;
         return Ok(None);
     };
+    let mut scans = 0;
+    plan.number_scans(&mut scans);
     Ok(Some(Prepared {
         params: q.params.clone(),
         columns: q.columns.clone(),
         calls: Calls::of(|names| plan.calls(names)),
         plan,
+        scans,
     }))
 }
 
@@ -113,6 +118,8 @@ pub struct PreparedWrite {
     params: Vec<DataType>,
     plan: dml::Write,
     calls: Calls,
+    /// How many table scans add parameter ranges ([`expr::Env::scans`]).
+    scans: usize,
 }
 
 /// Prepares the write `stmt` against `writer`'s catalog, or `None` when it is not a write or
@@ -122,13 +129,14 @@ pub struct PreparedWrite {
 ///
 /// `InvalidQuery` for `ON CONFLICT` columns no unique constraint matches.
 pub fn prepare_write(stmt: BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
-    Ok(match stmt {
+    let mut prepared = match stmt {
         BoundStatement::Delete(mut d) => {
             decorrelate::decorrelate(&mut d.target);
             dml::plan_delete(&mut d, writer).map(|plan| PreparedWrite {
                 params: std::mem::take(&mut d.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
+                scans: 0,
             })
         }
         BoundStatement::Update(mut u) => {
@@ -137,6 +145,7 @@ pub fn prepare_write(stmt: BoundStatement, writer: &dyn Writer) -> Result<Option
                 params: std::mem::take(&mut u.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
+                scans: 0,
             })
         }
         BoundStatement::Insert(mut i) => {
@@ -147,10 +156,15 @@ pub fn prepare_write(stmt: BoundStatement, writer: &dyn Writer) -> Result<Option
                 params: std::mem::take(&mut i.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
+                scans: 0,
             })
         }
         _ => None,
-    })
+    };
+    if let Some(p) = &mut prepared {
+        p.plan.number_scans(&mut p.scans);
+    }
+    Ok(prepared)
 }
 
 impl PreparedWrite {
@@ -222,12 +236,35 @@ impl PreparedWrite {
         capture: bool,
     ) -> Result<WriteResult> {
         let params = bind_param_values(&self.params, params)?;
+        let scans = scan_cells(self.scans);
         let env = Env {
             params: &params,
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
+            scans: &scans,
         };
         self.plan.run(env, writer, capture)
+    }
+}
+
+/// One empty filter cell per numbered scan.
+fn scan_cells(n: usize) -> Box<[std::cell::OnceCell<storage::ScanFilters>]> {
+    (0..n).map(|_| std::cell::OnceCell::new()).collect()
+}
+
+/// Parameter values of a statement's parameter types ([`Prepared::bind_params`]), with the
+/// table scans' filters each execution makes from them.
+#[derive(Debug)]
+pub struct Params {
+    values: Vec<Value>,
+    scans: Box<[std::cell::OnceCell<storage::ScanFilters>]>,
+}
+
+impl Params {
+    /// The values, `$1` first.
+    #[must_use]
+    pub fn values(&self) -> &[Value] {
+        &self.values
     }
 }
 
@@ -306,8 +343,11 @@ impl Prepared {
     /// # Errors
     ///
     /// Too few values, or a value that does not cast to its parameter's type.
-    pub fn bind_params(&self, params: &[Value]) -> Result<Vec<Value>> {
-        bind_param_values(&self.params, params).map(std::borrow::Cow::into_owned)
+    pub fn bind_params(&self, params: &[Value]) -> Result<Params> {
+        Ok(Params {
+            values: bind_param_values(&self.params, params)?.into_owned(),
+            scans: scan_cells(self.scans),
+        })
     }
 
     /// The `EXPLAIN` text of the statement run with `params` (ADR-0086), and its first table
@@ -327,6 +367,7 @@ impl Prepared {
             params,
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
+            scans: &[],
         };
         let names: Vec<String> = self.columns.iter().map(|(n, _)| n.clone()).collect();
         let mut out = explain::Lines::default();
@@ -342,14 +383,15 @@ impl Prepared {
     /// The statement's error before its first batch; later errors come as items.
     pub fn execute<'a>(
         &'a self,
-        params: &'a [Value],
+        params: &'a Params,
         ctx: &'a QueryCtx,
         storage: &'a dyn Storage,
     ) -> Result<Output<'a>> {
         let env = Env {
-            params,
+            params: &params.values,
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
+            scans: &params.scans,
         };
         self.plan.run(env, storage)
     }
@@ -366,7 +408,7 @@ impl Prepared {
         ctx: &QueryCtx,
         storage: &dyn Storage,
     ) -> Result<ResultSet> {
-        let params = bind_param_values(&self.params, params)?;
+        let params = self.bind_params(params)?;
         let mut held = rizzdb_core::ctx::Reservation::new(ctx);
         let mut batches = Vec::new();
         for batch in self.execute(&params, ctx, storage)? {

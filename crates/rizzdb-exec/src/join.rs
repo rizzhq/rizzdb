@@ -962,6 +962,14 @@ impl JoinPlan {
         self.leaves.iter().flat_map(|l| l.plan().tables())
     }
 
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+        for l in &mut self.leaves {
+            if let Some(p) = &mut l.plan {
+                p.number_scans(next);
+            }
+        }
+    }
+
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         self.joins
             .iter()

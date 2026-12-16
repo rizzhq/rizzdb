@@ -66,6 +66,7 @@ pub(in crate::sql) fn with_env<R>(f: impl FnOnce(&rizzdb_exec::expr::Env<'_>) ->
         params: &[],
         rc: &rc,
         catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
+        scans: &[],
     };
     f(&env)
 }

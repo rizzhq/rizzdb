@@ -568,6 +568,19 @@ impl Write {
         }
     }
 
+    /// Numbers the table scans with parameter ranges from `next` on (`Env::scans`).
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+        match self {
+            Self::Delete(d) => d.target.number_scans(next),
+            Self::Update(u) => u.target.number_scans(next),
+            Self::Insert(i) => {
+                if let InsertSource::Select(s) = &mut i.source {
+                    s.number_scans(next);
+                }
+            }
+        }
+    }
+
     pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
         match self {
             Self::Delete(d) => Box::new(std::iter::once(d.table).chain(d.target.tables())),

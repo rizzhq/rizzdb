@@ -452,6 +452,39 @@ fn spy(e: &Engine, sql: &str, params: &[Value]) -> (Vec<Vec<Value>>, Vec<String>
 }
 
 #[test]
+fn parameter_comparisons_go_into_the_scan_as_ranges() {
+    let e = engine();
+    let sql = "SELECT k FROM t WHERE n >= $1 ORDER BY k";
+    let (rows, reads) = spy(&e, sql, &[Value::Int64(5)]);
+    assert_eq!(ints(&rows), [5, 7, 9]);
+    assert_eq!(reads, ["scan 1 ranges"]);
+    // A NULL value admits no row, and no range.
+    let (rows, reads) = spy(&e, sql, &[Value::Null]);
+    assert!(rows.is_empty());
+    assert_eq!(reads, ["scan"]);
+    // With a literal range of the same column, both apply.
+    let sql = "SELECT k FROM t WHERE n >= $1 AND n < 9 ORDER BY k";
+    let (rows, reads) = spy(&e, sql, &[Value::Int64(3)]);
+    assert_eq!(ints(&rows), [3, 5, 7]);
+    assert_eq!(reads, ["scan 2 ranges"]);
+    // `<>` keeps no range.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT k FROM t WHERE n <> $1 ORDER BY k",
+        &[Value::Int64(3)],
+    );
+    assert_eq!(ints(&rows), [1, 5, 7, 9]);
+    assert_eq!(reads, ["scan"]);
+    // An aggregate over the scan answers from the ranged rows.
+    let (rows, _) = spy(
+        &e,
+        "SELECT count(*) FROM t WHERE n > $1",
+        &[Value::Int64(4)],
+    );
+    assert_eq!(ints(&rows), [3]);
+}
+
+#[test]
 fn ordered_index_ranges_and_sets() {
     for desc in [false, true] {
         let e = indexed(desc);
@@ -715,7 +748,7 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     assert!(rows.is_empty());
     assert!(reads.is_empty(), "{reads:?}");
     // Most rows match: the scan is cheaper than fetching them by id. It keeps the rows
-    // inside the constant comparisons' ranges; the filter decides a parameter's.
+    // inside the ranges of the comparisons with a constant or a parameter.
     let (rows, reads) = spy(&e, "SELECT k FROM j WHERE a->>'c' = 'blue'", &[]);
     assert_eq!(rows.len(), 1980);
     assert_eq!(reads, ["json 1", "scan 1 json 1 paths"]);
@@ -726,7 +759,7 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
         &[Value::Int64(2)],
     );
     assert_eq!(ints(&rows), [7]);
-    assert_eq!(reads, ["scan 1 ranges"]);
+    assert_eq!(reads, ["scan 2 ranges"]);
 }
 
 #[test]

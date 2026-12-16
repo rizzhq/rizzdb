@@ -24,6 +24,9 @@ pub struct Env<'a> {
     pub rc: &'a dyn Resources,
     /// The old engine's catalog functions.
     pub catalog_funcs: Option<&'a CatalogFuncs>,
+    /// The table scans' filters with their parameter ranges, by scan number, each made from
+    /// `params` at the scan's first read; empty where `params` are not the statement's.
+    pub scans: &'a [std::cell::OnceCell<crate::storage::ScanFilters>],
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

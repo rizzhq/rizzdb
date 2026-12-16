@@ -237,22 +237,71 @@ fn bounds(op: CmpOp, v: Value) -> Option<(Bound<Value>, Bound<Value>)> {
     })
 }
 
+/// A comparison of a column with a parameter (`index`, 1-based), the operator as seen from
+/// the column of type `dt`.
+#[derive(Clone, Debug)]
+pub(crate) struct ParamRange {
+    column: ColumnId,
+    op: CmpOp,
+    index: usize,
+    dt: DataType,
+}
+
+/// Whether `values` give each of `params` a value of its column's type, so that
+/// [`with_param_ranges`] adds a range for each.
+pub(crate) fn param_ranges_apply(params: &[ParamRange], values: &[Value]) -> bool {
+    params.iter().all(|r| {
+        values
+            .get(r.index.wrapping_sub(1))
+            .is_some_and(|v| *v != Value::Null && r.dt.admits(v))
+    })
+}
+
+/// `scan` with the ranges of `params` that `values` give a value of the column's type.
+pub(crate) fn with_param_ranges(
+    scan: &crate::storage::ScanFilters,
+    params: &[ParamRange],
+    values: &[Value],
+) -> crate::storage::ScanFilters {
+    let mut out = scan.clone();
+    for r in params {
+        let Some(v) = values.get(r.index.wrapping_sub(1)) else {
+            continue;
+        };
+        if *v == Value::Null || !r.dt.admits(v) {
+            continue;
+        }
+        if let Some((lower, upper)) = bounds(r.op, v.clone()) {
+            out.ranges.push(ValueRange {
+                column: r.column,
+                lower,
+                upper,
+            });
+        }
+    }
+    out
+}
+
 impl Facts {
-    /// The value ranges of the comparisons with a constant of the column's type, which a
-    /// table scan keeps rows inside of (`Float64` columns aside). A parameter's value is
-    /// known only at execution: the filter decides those comparisons.
     /// The conjuncts a table scan applies (value ranges of literal comparisons, `LIKE` tests
-    /// of text columns), and whether they are all of the filter's.
+    /// of text columns), whether they and the comparisons with a parameter are all of the
+    /// filter's, and those comparisons ([`with_param_ranges`]).
     pub(crate) fn scan_filters(
         &self,
         def: &TableDef,
         slots: &[ColumnId],
-    ) -> (crate::storage::ScanFilters, bool) {
+    ) -> (crate::storage::ScanFilters, bool, Vec<ParamRange>) {
         let ranges = self.literal_ranges(def, slots);
+        let params = self.param_ranges(def, slots);
         // A column with one range answers its comparison.
-        let answered = ranges
+        let columns: Vec<ColumnId> = ranges
             .iter()
-            .filter(|r| ranges.iter().filter(|o| o.column == r.column).count() == 1)
+            .map(|r| r.column)
+            .chain(params.iter().map(|p| p.column))
+            .collect();
+        let answered = columns
+            .iter()
+            .filter(|c| columns.iter().filter(|o| o == c).count() == 1)
             .count();
         let text: Vec<rizzdb_core::TextFilter> = self
             .likes
@@ -295,7 +344,31 @@ impl Facts {
             json,
             projs: Vec::new(),
         };
-        (scan, all)
+        (scan, all, params)
+    }
+
+    /// The comparisons with a parameter a table scan can keep rows inside of once the
+    /// parameter's value is known ([`with_param_ranges`]).
+    pub(crate) fn param_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ParamRange> {
+        self.cmps
+            .iter()
+            .filter_map(|(slot, op, e)| {
+                let TypedExpr::Param { index, .. } = e else {
+                    return None;
+                };
+                let column = *slots.get(*slot)?;
+                let dt = def.columns[column.index()].data_type;
+                if dt == DataType::Float64 || dt == DataType::Json || *op == CmpOp::Ne {
+                    return None;
+                }
+                Some(ParamRange {
+                    column,
+                    op: *op,
+                    index: *index,
+                    dt,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn literal_ranges(&self, def: &TableDef, slots: &[ColumnId]) -> Vec<ValueRange> {

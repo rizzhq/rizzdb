@@ -261,6 +261,10 @@ impl Aggregate {
         self.input.calls(names)
     }
 
+    pub(crate) fn number_scans(&mut self, next: &mut usize) {
+        self.input.number_scans(next);
+    }
+
     /// The aggregate rows and the memory they hold: by the column kernels where they fold
     /// every aggregate (an overflow there, which they report where a row fold might widen,
     /// folds again row by row), else by rows in the order their groups first appear.
