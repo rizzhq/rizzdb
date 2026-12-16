@@ -4888,3 +4888,84 @@ fn catalog_oid_columns_take_quoted_integers_and_catalog_functions_read_the_snaps
         "a quoted integer against a user column must not coerce"
     );
 }
+
+#[test]
+fn writes_that_differ_only_in_literals_read_each_literal_as_its_own_statement_would() {
+    let engine = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).expect("engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE lit_t (id INT PRIMARY KEY, n INT, f DOUBLE, s TEXT, b BOOL, v VARCHAR(3))",
+    )
+    .expect("create");
+    for i in 1..=6 {
+        execute_sql(
+            &engine,
+            &format!("INSERT INTO lit_t VALUES ({i}, {i}, {i}.5, 's{i}', true, 'v')"),
+        )
+        .expect("insert");
+    }
+    // The same shapes with other literals: each statement reads its own values.
+    for (id, n) in [(1, 10), (2, 20), (3, 30)] {
+        execute_sql(
+            &engine,
+            &format!("UPDATE lit_t SET n = {n}, s = 'x{n}' WHERE id = {id}"),
+        )
+        .expect("update");
+    }
+    for (lo, hi) in [(5, 5), (6, 6)] {
+        execute_sql(
+            &engine,
+            &format!("DELETE FROM lit_t WHERE id BETWEEN {lo} AND {hi}"),
+        )
+        .expect("delete");
+    }
+    assert_eq!(
+        query_rows(&engine, "SELECT id, n, s FROM lit_t ORDER BY id"),
+        vec![
+            vec![Value::Int64(1), Value::Int64(10), Value::text("x10")],
+            vec![Value::Int64(2), Value::Int64(20), Value::text("x20")],
+            vec![Value::Int64(3), Value::Int64(30), Value::text("x30")],
+            vec![Value::Int64(4), Value::Int64(4), Value::text("s4")],
+        ]
+    );
+    // Literals of another type than their column: an integer into a float column, a float
+    // column compared with an integer, a quoted integer assigned to an integer column (compared
+    // with one, it is an error), then a flag.
+    execute_sql(&engine, "UPDATE lit_t SET f = 7 WHERE f > 3").expect("int into float");
+    execute_sql(&engine, "UPDATE lit_t SET n = '40' WHERE id = 4").expect("quoted int");
+    assert!(execute_sql(&engine, "UPDATE lit_t SET n = 41 WHERE id = '4'").is_err());
+    execute_sql(
+        &engine,
+        "UPDATE lit_t SET b = false WHERE n = 40 AND b = true",
+    )
+    .expect("bool");
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, n, f, b FROM lit_t WHERE id >= 3 ORDER BY id"
+        ),
+        vec![
+            vec![
+                Value::Int64(3),
+                Value::Int64(30),
+                Value::float(7.0),
+                Value::Bool(true)
+            ],
+            vec![
+                Value::Int64(4),
+                Value::Int64(40),
+                Value::float(7.0),
+                Value::Bool(false)
+            ],
+        ]
+    );
+    // The errors a literal raises stay the statement's: a text that is no integer, a text
+    // longer than its column, and the shape run again with a value that fits.
+    assert!(execute_sql(&engine, "UPDATE lit_t SET n = 'abc' WHERE id = 1").is_err());
+    assert!(execute_sql(&engine, "UPDATE lit_t SET v = 'long' WHERE id = 1").is_err());
+    execute_sql(&engine, "UPDATE lit_t SET v = 'ok' WHERE id = 1").expect("fits");
+    assert_eq!(
+        query_rows(&engine, "SELECT v FROM lit_t WHERE id = 1"),
+        vec![vec![Value::text("ok")]]
+    );
+}

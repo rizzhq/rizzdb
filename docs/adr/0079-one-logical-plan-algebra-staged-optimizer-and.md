@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-91rr]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-91rr, ISS-dhc0]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -207,3 +207,17 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
 - Rules both engines raise come from one place: an aggregate of outer columns only in a
   subquery is `Unsupported` (`rizzdb_exec::check_outer_aggregates`), and an ungrouped column
   read by a subquery of a grouped statement is the binder's grouping error, raised at prepare.
+
+### 2026-12-16, ISS-dhc0
+
+- An unprepared `UPDATE` or `DELETE` shares its plan with every write of the same shape: the
+  integer, text and boolean literals it compares a column with (in its `WHERE` conjunctions
+  and disjunctions) and the literals it assigns become parameters after the statement's own,
+  and the shape is bound and planned once per catalog version and parameter types. A shape is
+  kept only when binding types each such parameter as its literal's own type, so the plan reads
+  the value as the literal statement would; any other shape binds its literals as before. The
+  old-versus-new write differential runs the shared plan.
+- A write's target rows carry the row ids their read found: a single-table target plan (no
+  sort, `DISTINCT`, offset, limit or full-text calls) hands its rows' ids to the write, which
+  looks rows up by primary key only for other plans.
+- `prepare_write` takes the bound statement by value, so planning a write copies no bound tree.

@@ -621,12 +621,7 @@ impl SelectPlan {
         keys: Option<(usize, Vec<Value>)>,
     ) -> Result<Rows<'a>> {
         let (input, exact) = self.open(&env, storage, keep, keys)?;
-        let filter = self.filter.is_some() && !exact;
-        let compiled = if self.with_params.contains(&true) || (self.filter.is_some() && exact) {
-            Arc::new(self.bind(env.params, filter)?)
-        } else {
-            Arc::clone(&self.compiled)
-        };
+        let compiled = self.compiled_for(&env, exact)?;
         Ok(Rows {
             visible: self.visible,
             distinct: self.distinct,
@@ -636,6 +631,77 @@ impl SelectPlan {
             seen: HashSet::new(),
             held: Reservation::new(env.rc),
         })
+    }
+
+    /// The compiled filter and outputs of a run with `env`'s parameters, the filter dropped
+    /// when the read answers it (`exact`).
+    fn compiled_for(&self, env: &Env<'_>, exact: bool) -> Result<Arc<Compiled>> {
+        let filter = self.filter.is_some() && !exact;
+        Ok(
+            if self.with_params.contains(&true) || (self.filter.is_some() && exact) {
+                Arc::new(self.bind(env.params, filter)?)
+            } else {
+                Arc::clone(&self.compiled)
+            },
+        )
+    }
+
+    /// The output rows of a plan that reads one table's stored rows and keeps or drops each
+    /// (no sort, `DISTINCT`, offset, limit or full-text calls), with the row id of each: the
+    /// target rows of a write. `None` for any other plan.
+    pub(crate) fn rows_with_ids<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Option<Result<(Vec<ResultBatch>, Vec<RowId>)>> {
+        match &self.source {
+            Source::Table(t) if t.fts.is_none() => {}
+            _ => return None,
+        }
+        if self.distinct
+            || !self.sort.is_empty()
+            || !matches!(self.offset, Count::Const(0))
+            || self.limit.is_some()
+        {
+            return None;
+        }
+        Some((|| {
+            let (input, exact) = self.open(&env, storage, None, None)?;
+            let Input::Table(batches) = input else {
+                unreachable!("a table source opens its stored rows");
+            };
+            let compiled = self.compiled_for(&env, exact)?;
+            let mut out = Vec::new();
+            let mut ids = Vec::new();
+            for batch in batches {
+                env.rc.check_cancel()?;
+                let Batch { row_ids, columns } = batch?;
+                if row_ids.is_empty() {
+                    continue;
+                }
+                let input = if columns.is_empty() {
+                    nulls(row_ids.len())
+                } else {
+                    ResultBatch::new(columns)
+                };
+                let (input, kept) = match compiled.filter.as_deref() {
+                    Some(f) => match crate::vector::filter_selection(&input, f, &env)? {
+                        None => (input, row_ids),
+                        Some(sel) if sel.is_empty() => continue,
+                        Some(sel) => (
+                            ResultBatch::new(
+                                input.columns().iter().map(|c| c.gather(&sel)).collect(),
+                            ),
+                            sel.iter().map(|&i| row_ids[i]).collect(),
+                        ),
+                    },
+                    None => (input, row_ids),
+                };
+                out.push(project(&compiled, input, &env)?);
+                ids.extend(kept);
+            }
+            Ok((out, ids))
+        })())
     }
 
     /// Every row of a plan without sort, offset or limit, in the types its expressions give.
@@ -1197,29 +1263,7 @@ impl Rows<'_> {
             },
             None => input,
         };
-        let mut cols = Vec::with_capacity(c.outputs.len());
-        for e in &c.outputs {
-            cols.push(match &**e {
-                // Taken from the input below.
-                CompiledExpr::Col { dt, .. } => Column::empty(*dt),
-                e => eval_column(e, &batch, &self.env)?,
-            });
-        }
-        // A column the outputs name is moved out of the input at its last use, else copied.
-        let mut input = batch.into_columns();
-        for (i, e) in c.outputs.iter().enumerate() {
-            if let CompiledExpr::Col { idx, .. } = &**e {
-                let later = c.outputs[i + 1..]
-                    .iter()
-                    .any(|l| matches!(&**l, CompiledExpr::Col { idx: j, .. } if j == idx));
-                cols[i] = if later {
-                    input[*idx].clone()
-                } else {
-                    std::mem::replace(&mut input[*idx], Column::empty(DataType::Bool))
-                };
-            }
-        }
-        let out = ResultBatch::new(cols);
+        let out = project(c, batch, &self.env)?;
         if !self.distinct {
             return Ok(Some(out));
         }
@@ -1245,6 +1289,33 @@ impl Rows<'_> {
             )),
         })
     }
+}
+
+/// The compiled outputs `c` of the input rows `batch`.
+fn project(c: &Compiled, batch: ResultBatch, env: &Env<'_>) -> Result<ResultBatch> {
+    let mut cols = Vec::with_capacity(c.outputs.len());
+    for e in &c.outputs {
+        cols.push(match &**e {
+            // Taken from the input below.
+            CompiledExpr::Col { dt, .. } => Column::empty(*dt),
+            e => eval_column(e, &batch, env)?,
+        });
+    }
+    // A column the outputs name is moved out of the input at its last use, else copied.
+    let mut input = batch.into_columns();
+    for (i, e) in c.outputs.iter().enumerate() {
+        if let CompiledExpr::Col { idx, .. } = &**e {
+            let later = c.outputs[i + 1..]
+                .iter()
+                .any(|l| matches!(&**l, CompiledExpr::Col { idx: j, .. } if j == idx));
+            cols[i] = if later {
+                input[*idx].clone()
+            } else {
+                std::mem::replace(&mut input[*idx], Column::empty(DataType::Bool))
+            };
+        }
+    }
+    Ok(ResultBatch::new(cols))
 }
 
 fn row_bytes(row: &[Value]) -> usize {

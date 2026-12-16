@@ -7,6 +7,7 @@ milestone: MS-0038
 depends: [ISS-b98m]
 split-from: ISS-b98m
 created: 2026-12-16
+adrs: [ADR-0079]
 ---
 
 # ISS-dhc0 — New engine: per-statement bind and plan cost of unprepared writes
