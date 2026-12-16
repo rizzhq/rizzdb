@@ -1,7 +1,6 @@
 //! Virtual `pg_catalog` and `information_schema` system views synthesized on demand from the
 //! active MVCC snapshot (`Reader::live_tables` + `Reader::indexes_of`; ADR-0057).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rizzdb_core::{
@@ -846,15 +845,6 @@ impl CatalogFnSnapshot {
             .find(|(_, v)| **v == target)
             .map(|(k, _)| *k)
     }
-}
-
-thread_local! {
-    static CATALOG_FN_SNAPSHOT: RefCell<Option<CatalogFnSnapshot>> = const { RefCell::new(None) };
-}
-
-/// `f` of the catalog snapshot the executing statement installed, if any.
-pub(super) fn with_snapshot<T>(f: impl FnOnce(Option<&CatalogFnSnapshot>) -> T) -> T {
-    CATALOG_FN_SNAPSHOT.with(|cell| f(cell.borrow().as_ref()))
 }
 
 /// Overlay [`Reader`] that exposes virtual `pg_catalog.*` and `information_schema.*` views over

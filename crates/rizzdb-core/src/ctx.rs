@@ -22,6 +22,21 @@ pub trait Resources {
     /// `MemoryBudgetExceeded` when the account is past its limit, or the cancel reason.
     fn reserve(&self, bytes: usize) -> Result<()>;
 
+    /// Counts `bytes` only if the account has room for them, without failing the statement
+    /// when it has not (`Ok(false)`, nothing counted): for a caller that can fall back to a
+    /// plan that holds less.
+    ///
+    /// # Errors
+    ///
+    /// The cancel reason.
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        match self.reserve(bytes) {
+            Ok(()) => Ok(true),
+            Err(Error::MemoryBudgetExceeded { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Returns `bytes` counted by [`Resources::reserve`].
     fn release(&self, bytes: usize);
 
@@ -29,6 +44,23 @@ pub trait Resources {
     /// what it would reserve.
     fn metered(&self) -> bool {
         true
+    }
+
+    /// The bytes [`Resources::reserve`] can still count, or `None` without a limit.
+    fn remaining_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// The statement these resources belong to, as storage holds it beyond one call (a scan's
+    /// `LIKE` filters poll its cancellation); none by default.
+    fn statement(&self) -> SharedResources {
+        SharedResources::default()
+    }
+
+    /// These resources as [`std::any::Any`], so the layer that made them can reach its own
+    /// statement state (the plans it reports); none by default.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
     }
 
     /// The statement time, microseconds since the Unix epoch in UTC, fixed for the statement
@@ -108,6 +140,57 @@ impl Drop for Reservation<'_> {
         }
     }
 }
+
+/// A statement's resources shared with the storage its reads cross, which may hold them
+/// past a borrow (a cursor, a transaction running the statement): no resources when empty,
+/// so reads outside a statement are neither metered nor cancelled.
+#[derive(Clone, Default)]
+pub struct SharedResources(Option<std::sync::Arc<dyn Resources + Send + Sync>>);
+
+impl std::fmt::Debug for SharedResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedResources")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl SharedResources {
+    /// The resources `res`.
+    pub fn new(res: std::sync::Arc<dyn Resources + Send + Sync>) -> Self {
+        Self(Some(res))
+    }
+
+    /// Whether there are resources (a statement is running).
+    #[must_use]
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The resources, unmetered and never cancelled when there are none.
+    #[must_use]
+    pub fn get(&self) -> &dyn Resources {
+        match &self.0 {
+            Some(r) => r.as_ref(),
+            None => &NONE,
+        }
+    }
+
+    /// [`Resources::check_cancel`] of the resources.
+    ///
+    /// # Errors
+    ///
+    /// The cancel reason.
+    #[inline]
+    pub fn check_cancel(&self) -> Result<()> {
+        match &self.0 {
+            Some(r) => r.check_cancel(),
+            None => Ok(()),
+        }
+    }
+}
+
+const NONE: Unmetered = Unmetered { micros: 0 };
 
 /// Resources with no limit, no cancellation and the given statement time: constant folding
 /// at plan time and tests.

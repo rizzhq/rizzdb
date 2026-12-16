@@ -882,6 +882,7 @@ impl TableReader for LsmAuthority {
         index: rizzdb_core::IndexId,
         range: &rizzdb_core::KeyRange,
         shadowed: Option<&std::collections::HashSet<RowId>>,
+        res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<u64> {
         assert_outside_commit_section();
         let root = self.load();
@@ -901,7 +902,7 @@ impl TableReader for LsmAuthority {
         let mut steps = 0u64;
         while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
             if steps & 0x3ff == 0 {
-                rizzdb_core::check_query_cancel()?;
+                res.check_cancel()?;
             }
             steps = steps.wrapping_add(1);
             if !in_upper_bound(&range.upper, &key_buf) {
@@ -1264,7 +1265,7 @@ fn walk_rows(
         visited += 1;
         chunk.last = Some(row_id(seq));
         if let Some((t, Some(RunValue::Row(row)))) = kv.version {
-            let full = bytes.add(&row)?;
+            let full = bytes.add(&row);
             chunk.rows.push((row_id(seq), t, row));
             if full {
                 chunk.more = true;
@@ -1392,7 +1393,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
             visited += 1;
             last = Some(row_id(seq));
             if let Some((t, row)) = matched {
-                let full = bytes.add(&row)?;
+                let full = bytes.add(&row);
                 rows.push((row_id(seq), t, row));
                 if full {
                     break;

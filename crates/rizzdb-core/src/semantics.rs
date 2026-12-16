@@ -320,10 +320,9 @@ impl<'a> CastContext<'a> {
 
     #[inline]
     fn check_cancel(&mut self) -> Result<()> {
-        if let Some(f) = self.check_cancel.as_mut() {
-            f()
-        } else {
-            crate::check_query_cancel()
+        match self.check_cancel.as_mut() {
+            Some(f) => f(),
+            None => Ok(()),
         }
     }
 

@@ -75,7 +75,7 @@ flowchart TB
 
 | Crate / Area | Responsibility | Boundary Rules |
 | --- | --- | --- |
-| `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, cooperative cancel hook. | Zero internal crate dependencies. |
+| `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, the `Resources` trait storage polls for cancellation and memory. | Zero internal crate dependencies. |
 | `crates/rizzdb-log` | `Vfs` / `StdVfs` / `SimVfs`, CRC-32C checksums, logical WAL writer/reader, manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. | Depends only on `rizzdb-core`. |
 | `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
@@ -388,17 +388,20 @@ flowchart TD
 
     snap["MVCC Snapshot & Uncommitted Overlay"] -.-> bind
     snap -.-> exec
-    guard["QueryMemoryPool & check_query_cancel()"] -.-> exec
+    guard["Statement: QueryMemoryPool account, deadline, cancel"] -.-> exec
 ```
 
 - **Vectorized batches ([ADR-0021](adr/0021-columnar-query-results.md)):** Operators exchange
   typed columnar `Batch` chunks rather than row-by-row `Vec<Value>` allocations.
 - **Bounded memory & cooperative cancellation:** Read queries reserve memory from a shared
   `QueryMemoryPool` (`MemoryReservation`) and fail cleanly with `MemoryBudgetExceeded` instead of
-  OOMing. Statement timeouts and client disconnects propagate through a thread-local
-  `check_query_cancel()` hook polled across scans, filters, joins, and codecs. Buffers that
-  `rizzdb-txn` fills for a whole key or index range are charged to the running query's pool
-  through `rizzdb_core::ReadBudget` (refunded when the read returns). Primary-key and
+  OOMing. Each statement is an explicit `rizzdb_query::Statement` (memory account, deadline,
+  cancel flag, disconnect check, statement time) passed to the entry points and entered on the
+  transaction (`Txn::enter_statement`), where storage polls it across scans, filters and
+  `LIKE` matching ([ADR-0080](adr/0080-explicit-query-context-one-memory-reservation.md)); no
+  thread-local carries per-statement state (`cargo xtask check-disallowed`). Buffers that
+  `rizzdb-txn` fills for a whole key or index range are charged to the statement through
+  `rizzdb_core::ReadBudget` (refunded when the read returns). Primary-key and
   ordered-index ranges stream to the executor as bounded `RowId`-ordered batches through
   `rizzdb_txn::RowCursor` ([ADR-0067](adr/0067-pull-based-row-cursors-for-key-and-ordered-index.md));
   `cargo xtask check-disallowed` rejects a whole-range read above `rizzdb-txn` that does not

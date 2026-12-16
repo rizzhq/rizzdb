@@ -247,24 +247,9 @@ impl Database {
         }
     }
 
-    /// Runs `f` under the query memory pool and cooperative statement deadline, if configured.
-    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
-    fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.metered_with_timeout(self.statement_timeout, f)
-    }
-
-    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
-    fn metered_with_timeout<T>(
-        &self,
-        timeout: Option<Duration>,
-        f: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
-        let run = || match &self.query_pool {
-            Some(pool) => pool.run(f),
-            None => f(),
-        };
-        rizzdb_query::with_query_control(deadline, None, run)
+    /// A statement under the query memory pool and the statement timeout, if configured.
+    fn statement(&self) -> Arc<rizzdb_query::Statement> {
+        new_statement(self.query_pool.as_ref(), self.statement_timeout)
     }
 
     /// The configured statement timeout, if any.
@@ -280,7 +265,7 @@ impl Database {
     /// Executes any SQL statement (`SELECT`, `EXPLAIN`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`,
     /// `ALTER`, `TRUNCATE`, `DROP`, `CHECKPOINT`, `COMPACT`).
     pub fn execute(&self, sql: &str) -> Result<SqlResult> {
-        self.metered(|| rizzdb_query::execute_sql(&self.engine, sql))
+        rizzdb_query::execute_sql_with(&self.engine, sql, &self.statement())
     }
 
     /// Like [`Database::execute`], with an explicit per-statement cooperative timeout.
@@ -292,13 +277,19 @@ impl Database {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        self.metered_with_timeout(effective, || rizzdb_query::execute_sql(&self.engine, sql))
+        rizzdb_query::execute_sql_with(
+            &self.engine,
+            sql,
+            &new_statement(self.query_pool.as_ref(), effective),
+        )
     }
 
     /// Executes a SQL `SELECT` and returns named/typed [`QueryRows`].
     pub fn query(&self, sql: &str) -> Result<QueryRows> {
         let ro = self.engine.begin_read_only();
-        let rs = self.metered(|| rizzdb_query::execute_sql_query(&ro, sql))?;
+        let rs = self
+            .statement()
+            .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -307,8 +298,9 @@ impl Database {
     pub fn query_with_stats(&self, sql: &str) -> Result<(QueryRows, SqlQueryStats)> {
         let before = rizzdb_txn::thread_ordered_entries_asked();
         let ro = self.engine.begin_read_only();
-        let (rs, mut stats) =
-            self.metered(|| rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
+        let (rs, mut stats) = self
+            .statement()
+            .run(&ro, || rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
         let after = rizzdb_txn::thread_ordered_entries_asked();
         stats.ordered_entries_asked = after.wrapping_sub(before);
         Ok((QueryRows::from_result_set(rs), stats))
@@ -319,7 +311,8 @@ impl Database {
     /// `Bitmap` / `Fetch` / `Scan` planner.
     pub fn facets(&self, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
         let ro = self.engine.begin_read_only();
-        self.metered(|| rizzdb_query::facets(&ro, query))
+        self.statement()
+            .run(&ro, || rizzdb_query::facets(&ro, query))
     }
 
     /// The rows a [`FacetQuery`] selects (its filter, selections and full-text match,
@@ -335,8 +328,9 @@ impl Database {
         limit: usize,
     ) -> Result<(usize, QueryRows)> {
         let ro = self.engine.begin_read_only();
-        let rows = self
-            .metered(|| rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit))?;
+        let rows = self.statement().run(&ro, || {
+            rizzdb_query::facet_rows(&ro, query, columns, order_by, offset, limit)
+        })?;
         Ok((rows.total, QueryRows::from_result_set(rows.rows)))
     }
 
@@ -354,7 +348,7 @@ impl Database {
         limit: usize,
     ) -> Result<(usize, QueryRows)> {
         let ro = self.engine.begin_read_only();
-        let rows = self.metered(|| {
+        let rows = self.statement().run(&ro, || {
             rizzdb_query::facet_rows_after(&ro, query, columns, order_by, after, limit)
         })?;
         Ok((rows.total, QueryRows::from_result_set(rows.rows)))
@@ -542,7 +536,7 @@ impl Database {
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row)?;
+                    compiled.check_row(&def, &row, tx.statement().get())?;
                 }
                 if has_fks && !has_self_ref_fk {
                     rizzdb_query::check_row_foreign_keys(&mut tx, &def, &row)?;
@@ -565,6 +559,7 @@ impl Database {
         }
 
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+        let statement = rizzdb_query::Statement::new();
         let has_checks = !def.constraints.checks.is_empty();
         let has_bounds = !def.constraints.type_bounds.is_empty();
         let live_slots: Vec<usize> = def.live_columns().map(|(c, _)| c.index()).collect();
@@ -600,7 +595,7 @@ impl Database {
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row)?;
+                    compiled.check_row(&def, &row, &statement)?;
                 }
                 Ok(row)
             };
@@ -650,6 +645,7 @@ impl Database {
         let table_id = tx.table(table)?;
         let def = tx.table_def(table_id)?;
         let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+        let statement = rizzdb_query::Statement::new();
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();
         let has_bounds = !def.constraints.type_bounds.is_empty();
@@ -711,7 +707,7 @@ impl Database {
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row)?;
+                    compiled.check_row(&def, &row, &statement)?;
                 }
                 if has_fks && !has_self_ref_fk {
                     rizzdb_query::check_row_foreign_keys(&mut tx, &def, &row)?;
@@ -800,7 +796,9 @@ impl Database {
     /// query runs; `ts` must be at or above the version horizon and at or below `visible_ts`).
     pub fn query_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
         let ro = self.engine.read_at(ts)?;
-        let rs = self.metered(|| rizzdb_query::execute_sql_query(&ro, sql))?;
+        let rs = self
+            .statement()
+            .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -813,8 +811,9 @@ impl Database {
     ) -> Result<(QueryRows, SqlQueryStats)> {
         let before = rizzdb_txn::thread_ordered_entries_asked();
         let ro = self.engine.read_at(ts)?;
-        let (rs, mut stats) =
-            self.metered(|| rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
+        let (rs, mut stats) = self
+            .statement()
+            .run(&ro, || rizzdb_query::execute_sql_query_with_stats(&ro, sql))?;
         let after = rizzdb_txn::thread_ordered_entries_asked();
         stats.ordered_entries_asked = after.wrapping_sub(before);
         Ok((QueryRows::from_result_set(rs), stats))
@@ -823,7 +822,8 @@ impl Database {
     /// Executes a disjunctive [`FacetQuery`] at snapshot timestamp `ts`.
     pub fn facets_at(&self, ts: Timestamp, query: &FacetQuery) -> Result<(FacetCounts, FacetPath)> {
         let ro = self.engine.read_at(ts)?;
-        self.metered(|| rizzdb_query::facets(&ro, query))
+        self.statement()
+            .run(&ro, || rizzdb_query::facets(&ro, query))
     }
 
     /// Opens an owned, `Clone + Send + Sync + 'static` low-level [`Session`] handle supporting
@@ -884,16 +884,8 @@ impl PreparedStatement {
         Ok(engine)
     }
 
-    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
-    fn metered<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let deadline = self
-            .statement_timeout
-            .map(|d| std::time::Instant::now() + d);
-        let run = || match &self.query_pool {
-            Some(pool) => pool.run(f),
-            None => f(),
-        };
-        rizzdb_query::with_query_control(deadline, None, run)
+    fn statement(&self) -> Arc<rizzdb_query::Statement> {
+        new_statement(self.query_pool.as_ref(), self.statement_timeout)
     }
 
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
@@ -904,14 +896,16 @@ impl PreparedStatement {
     /// Executes the statement with `params` against the database (DML auto-commits).
     pub fn execute(&self, params: &[Value]) -> Result<SqlResult> {
         let engine = self.engine()?;
-        self.metered(|| self.inner.execute(&engine, params))
+        self.inner.execute_with(&engine, params, &self.statement())
     }
 
     /// Executes a prepared `SELECT` with `params` and returns [`QueryRows`].
     pub fn query(&self, params: &[Value]) -> Result<QueryRows> {
         let engine = self.engine()?;
         let ro = engine.session().begin_read_only()?;
-        let rs = self.metered(|| self.inner.query(&ro, params))?;
+        let rs = self
+            .statement()
+            .run(&ro, || self.inner.query(&ro, params))?;
         Ok(QueryRows::from_result_set(rs))
     }
 }
@@ -938,18 +932,8 @@ impl Connection {
         Ok(engine)
     }
 
-    #[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
-    fn run_metered<T>(
-        pool: &Option<Arc<QueryMemoryPool>>,
-        timeout: Option<Duration>,
-        f: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
-        let run = || match pool {
-            Some(p) => p.run(f),
-            None => f(),
-        };
-        rizzdb_query::with_query_control(deadline, None, run)
+    fn statement(&self) -> Arc<rizzdb_query::Statement> {
+        new_statement(self.query_pool.as_ref(), self.statement_timeout)
     }
 
     /// Whether an explicit transaction is currently open on this connection.
@@ -1054,9 +1038,9 @@ impl Connection {
     pub fn read_at(&self, ts: Timestamp, sql: &str) -> Result<QueryRows> {
         let engine = self.engine()?;
         let ro = engine.session().read_at(ts)?;
-        let rs = Self::run_metered(&self.query_pool, self.statement_timeout, || {
-            rizzdb_query::execute_sql_query(&ro, sql)
-        })?;
+        let rs = self
+            .statement()
+            .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))?;
         Ok(QueryRows::from_result_set(rs))
     }
 
@@ -1140,15 +1124,15 @@ impl Connection {
                 _ => {}
             }
         }
-        let pool = self.query_pool.clone();
-        let timeout = self.statement_timeout;
-        Self::run_metered(&pool, timeout, || {
-            if let Some(tx) = self.txn.as_mut() {
-                rizzdb_query::execute_sql_in_txn(tx, sql)
-            } else {
-                rizzdb_query::execute_sql(&engine, sql)
-            }
-        })
+        let statement = self.statement();
+        if let Some(tx) = self.txn.as_mut() {
+            let _entered = statement.enter(tx)?;
+            let res = rizzdb_query::execute_sql_in_txn(tx, sql)?;
+            statement.finish()?;
+            Ok(res)
+        } else {
+            rizzdb_query::execute_sql_with(&engine, sql, &statement)
+        }
     }
 
     /// Executes a [`PreparedStatement`] with `params` on this connection (inside the active
@@ -1159,15 +1143,15 @@ impl Connection {
         params: &[Value],
     ) -> Result<SqlResult> {
         let engine = self.engine()?;
-        let pool = self.query_pool.clone();
-        let timeout = self.statement_timeout;
-        Self::run_metered(&pool, timeout, || {
-            if let Some(tx) = self.txn.as_mut() {
-                stmt.inner.execute_in_txn(tx, params)
-            } else {
-                stmt.inner.execute(&engine, params)
-            }
-        })
+        let statement = self.statement();
+        if let Some(tx) = self.txn.as_mut() {
+            let _entered = statement.enter(tx)?;
+            let res = stmt.inner.execute_in_txn(tx, params)?;
+            statement.finish()?;
+            Ok(res)
+        } else {
+            stmt.inner.execute_with(&engine, params, &statement)
+        }
     }
 
     /// Executes a row-returning SQL statement (`SELECT`, `EXPLAIN`, or DML with `RETURNING`) on
@@ -1181,15 +1165,15 @@ impl Connection {
             });
         }
         let engine = self.engine()?;
-        let pool = self.query_pool.clone();
-        let timeout = self.statement_timeout;
-        let res = Self::run_metered(&pool, timeout, || {
-            if let Some(tx) = self.txn.as_mut() {
-                prepared.execute_in_txn(tx, &[])
-            } else {
-                prepared.execute(&engine, &[])
-            }
-        })?;
+        let statement = self.statement();
+        let res = if let Some(tx) = self.txn.as_mut() {
+            let _entered = statement.enter(tx)?;
+            let res = prepared.execute_in_txn(tx, &[])?;
+            statement.finish()?;
+            res
+        } else {
+            prepared.execute_with(&engine, &[], &statement)?
+        };
         match res {
             SqlResult::Query(rs) => Ok(QueryRows::from_result_set(rs)),
             SqlResult::Explain(plan) => Ok(QueryRows {
@@ -1420,4 +1404,18 @@ fn strip_leading_sql_comments(mut sql: &str) -> &str {
             return sql;
         }
     }
+}
+
+/// A statement charging `pool` and cancelled after `timeout`, as configured (ADR-0080).
+#[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
+fn new_statement(
+    pool: Option<&Arc<QueryMemoryPool>>,
+    timeout: Option<Duration>,
+) -> Arc<rizzdb_query::Statement> {
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
+    Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(pool)
+            .with_deadline(deadline),
+    )
 }

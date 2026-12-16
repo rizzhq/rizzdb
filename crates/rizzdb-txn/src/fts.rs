@@ -1147,7 +1147,7 @@ impl crate::Txn<'_> {
             &[],
         )?;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let chunk = cursor.next_chunk(4_096)?;
             let batch = chunk
                 .fetched
@@ -1155,7 +1155,7 @@ impl crate::Txn<'_> {
                 .expect("a projected read gives a batch");
             for (j, &row_id) in batch.row_ids.iter().enumerate() {
                 if (j & 0x3f) == 0 {
-                    rizzdb_core::check_query_cancel()?;
+                    self.check_cancel()?;
                 }
                 if self.writes.contains_key(&(table, row_id)) {
                     continue;
@@ -1200,7 +1200,7 @@ impl crate::Txn<'_> {
             .enumerate()
         {
             if (wi & 0x3f) == 0 {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
             }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
@@ -1232,7 +1232,7 @@ impl crate::Txn<'_> {
         // All visible rows in `table` fit in `u32`, so projecting `within` to `u32` is exact.
         let within_u32 = within.map(Candidates::to_u32);
         if need_matched {
-            let res = eph.search(query, within_u32.as_ref(), limit)?;
+            let res = eph.search(query, within_u32.as_ref(), limit, self.statement().get())?;
             let top = res
                 .top_docs
                 .into_iter()
@@ -1246,9 +1246,14 @@ impl crate::Txn<'_> {
             ))
         } else {
             let (total, top_docs, typo) = if include_ties {
-                eph.search_top_k_with_ties(query, within_u32.as_ref(), limit)?
+                eph.search_top_k_with_ties(
+                    query,
+                    within_u32.as_ref(),
+                    limit,
+                    self.statement().get(),
+                )?
             } else {
-                eph.search_top_k(query, within_u32.as_ref(), limit)?
+                eph.search_top_k(query, within_u32.as_ref(), limit, self.statement().get())?
             };
             let top = top_docs
                 .into_iter()
@@ -1328,7 +1333,7 @@ impl crate::Txn<'_> {
             &[],
         )?;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let chunk = cursor.next_chunk(4_096)?;
             let batch = chunk
                 .fetched
@@ -1336,7 +1341,7 @@ impl crate::Txn<'_> {
                 .expect("a projected read gives a batch");
             for (j, &row_id) in batch.row_ids.iter().enumerate() {
                 if (j & 0x3f) == 0 {
-                    rizzdb_core::check_query_cancel()?;
+                    self.check_cancel()?;
                 }
                 if self.writes.contains_key(&(table, row_id)) {
                     continue;
@@ -1362,7 +1367,7 @@ impl crate::Txn<'_> {
             .enumerate()
         {
             if (wi & 0x3f) == 0 {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
             }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
@@ -1373,8 +1378,12 @@ impl crate::Txn<'_> {
         }
 
         if include_ties {
-            let (total, top_docs, typo) =
-                eph.search_top_k_with_ties(query, local_filter.as_ref(), limit)?;
+            let (total, top_docs, typo) = eph.search_top_k_with_ties(
+                query,
+                local_filter.as_ref(),
+                limit,
+                self.statement().get(),
+            )?;
             let top = top_docs
                 .into_iter()
                 .map(|(local_id, s)| (local_to_row[local_id as usize], s))
@@ -1382,7 +1391,7 @@ impl crate::Txn<'_> {
             return Ok((total, Candidates::new(), top, typo));
         }
 
-        let res = eph.search(query, local_filter.as_ref(), limit)?;
+        let res = eph.search(query, local_filter.as_ref(), limit, self.statement().get())?;
         let mut matched = Candidates::new();
         for local_id in res.matched.iter() {
             matched.insert(local_to_row[local_id as usize].sequence);
@@ -1453,7 +1462,7 @@ impl crate::Txn<'_> {
         let mut body = String::new();
 
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let missing_dirty = {
                 let state = live.read_state();
                 if state.uses_scan_fallback() || state.has_u64_row_ids {
@@ -1490,7 +1499,10 @@ impl crate::Txn<'_> {
                 // Fast path: clean index with zero commits after `read_ts` and zero own writes.
                 if dirty.is_empty() && own_bm.is_empty() {
                     if need_matched {
-                        let res = state.index.search(query, within_u32, limit)?;
+                        let res =
+                            state
+                                .index
+                                .search(query, within_u32, limit, self.statement().get())?;
                         let top = res
                             .top_docs
                             .into_iter()
@@ -1504,11 +1516,19 @@ impl crate::Txn<'_> {
                         ));
                     } else {
                         let (total, top_docs, typo) = if include_ties {
-                            state
-                                .index
-                                .search_top_k_with_ties(query, within_u32, limit)?
+                            state.index.search_top_k_with_ties(
+                                query,
+                                within_u32,
+                                limit,
+                                self.statement().get(),
+                            )?
                         } else {
-                            state.index.search_top_k(query, within_u32, limit)?
+                            state.index.search_top_k(
+                                query,
+                                within_u32,
+                                limit,
+                                self.statement().get(),
+                            )?
                         };
                         let top = top_docs
                             .into_iter()
@@ -1523,9 +1543,14 @@ impl crate::Txn<'_> {
                 needed |= &own_bm;
                 if own_inserted && needed.is_subset(&affected) {
                     if need_matched {
-                        let res = state
-                            .index
-                            .search_with_overlay(query, within_u32, limit, &affected, &overlay)?;
+                        let res = state.index.search_with_overlay(
+                            query,
+                            within_u32,
+                            limit,
+                            &affected,
+                            &overlay,
+                            self.statement().get(),
+                        )?;
                         let top = res
                             .top_docs
                             .into_iter()
@@ -1540,11 +1565,21 @@ impl crate::Txn<'_> {
                     } else {
                         let (total, top_docs, typo) = if include_ties {
                             state.index.search_top_k_with_ties_overlay(
-                                query, within_u32, limit, &affected, &overlay,
+                                query,
+                                within_u32,
+                                limit,
+                                &affected,
+                                &overlay,
+                                self.statement().get(),
                             )?
                         } else {
                             state.index.search_top_k_with_overlay(
-                                query, within_u32, limit, &affected, &overlay,
+                                query,
+                                within_u32,
+                                limit,
+                                &affected,
+                                &overlay,
+                                self.statement().get(),
                             )?
                         };
                         let top = top_docs
@@ -1565,7 +1600,7 @@ impl crate::Txn<'_> {
             if !own_inserted {
                 for (i, (&doc_id, opt_row)) in own_map.iter().enumerate() {
                     if (i & 0x3f) == 0 {
-                        rizzdb_core::check_query_cancel()?;
+                        self.check_cancel()?;
                     }
                     if let Some(row) = opt_row {
                         extract_title_body_into(row, columns, &mut title, &mut body);
@@ -1603,7 +1638,7 @@ impl crate::Txn<'_> {
                     if chunk.is_empty() {
                         break;
                     }
-                    rizzdb_core::check_query_cancel()?;
+                    self.check_cancel()?;
                     let batch = reader
                         .multi_get(
                             read_ts,
@@ -1617,7 +1652,7 @@ impl crate::Txn<'_> {
                         .expect("projected multi_get");
                     for (j, &row_id) in batch.row_ids.iter().enumerate() {
                         if (j & 0x3f) == 0 {
-                            rizzdb_core::check_query_cancel()?;
+                            self.check_cancel()?;
                         }
                         if let Ok(doc_id) = u32::try_from(row_id.sequence) {
                             title.clear();

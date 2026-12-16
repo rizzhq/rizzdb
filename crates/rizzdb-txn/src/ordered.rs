@@ -22,6 +22,7 @@ mod probe;
 /// Entries of an ordered index: each entry's tuple and row.
 pub type IndexEntries = Vec<(Vec<Value>, RowId)>;
 
+// thread-local: diagnostic counters of index entries asked for; they never change a result.
 thread_local! {
     static THREAD_ORDERED_ENTRIES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether reads on this thread leave the entries-asked counters alone.
@@ -173,9 +174,9 @@ impl crate::Txn<'_> {
                 IndexKeep::All => None,
             };
             let mut read = Vec::new();
-            let mut budget = rizzdb_core::ReadBudget::new();
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
             for range in ranges {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 if range.is_empty() {
                     continue;
                 }
@@ -286,6 +287,7 @@ impl crate::Txn<'_> {
                 i,
                 range,
                 shadowed.as_ref(),
+                self.statement().get(),
             ) {
                 Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                 r => r?,
@@ -380,7 +382,7 @@ impl crate::Txn<'_> {
                     // while the entry past the cut ties (mirror of `IndexKeep::First`).
                     let mut limit = n.saturating_add(1);
                     loop {
-                        rizzdb_core::check_query_cancel()?;
+                        self.check_cancel()?;
                         let (ix, mut read) = self.index_read_rev(i, range, Some(limit))?;
                         if read.len() <= *n {
                             read.reverse();
@@ -403,7 +405,7 @@ impl crate::Txn<'_> {
                     // Read `n + 1` entries, doubling while the entry after the cut ties.
                     let mut limit = n.saturating_add(1);
                     loop {
-                        rizzdb_core::check_query_cancel()?;
+                        self.check_cancel()?;
                         let (ix, mut read) = self.index_read(i, range, Some(limit))?;
                         if read.len() <= *n {
                             break read;
@@ -918,9 +920,9 @@ impl crate::Txn<'_> {
             // The entries kept (the tie group past the cut included) are charged to the query's
             // memory pool; past the pool's room or `MAX_WALK_ENTRY_BYTES` the walk gives up
             // (`None`) and the caller falls back to a plan that does not hold them.
-            let mut budget = rizzdb_core::ReadBudget::new();
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let (ix, entries) = if desc {
                     self.index_read_rev(i, &range, Some(chunk))?
                 } else {
@@ -1118,7 +1120,7 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut row_ids: Vec<RowId> = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut after: Option<Key> = None;
         loop {
             budget.grow(chunk_ids_bytes(batch))?;
@@ -1209,7 +1211,7 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut after: Option<Key> = None;
         // A limited read asks for the entries it still needs, not a whole work batch. The
         // storage's `max` bounds the keys walked, not the visible entries (tombstones and
@@ -1219,7 +1221,7 @@ impl crate::Txn<'_> {
         // the doubling has nothing left to amortize).
         let mut ask = 0;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             // A drop between the check above and this read detaches the index from the
@@ -1317,11 +1319,11 @@ impl crate::Txn<'_> {
         let reader = self.reader_of(table);
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut before: Option<Key> = None;
         let mut ask = 0;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             let chunk = match reader.index_entries_rev(

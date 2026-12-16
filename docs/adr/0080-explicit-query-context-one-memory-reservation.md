@@ -3,7 +3,7 @@ id: ADR-0080
 title: "Explicit query context, one memory-reservation interface and byte-capped batches"
 status: accepted
 created: 2026-12-15
-issues: [ISS-cm08, ISS-d0dh]
+issues: [ISS-cm08, ISS-d0dh, ISS-zsh6]
 ---
 
 # ADR-0080 — Explicit query context, one memory-reservation interface and byte-capped batches
@@ -91,3 +91,27 @@ The trait below the engine is `rizzdb_core::ctx::Resources` (`check_cancel`, `re
 functions and the regex engine (`rizzdb_exec::funcs`) take `&dyn Resources`; the old engine
 passes an adapter over its thread-local budget until the switch deletes it. The statement time
 is part of the trait, so `now()` reads no thread-local in the new engine.
+
+### 2026-12-16, ISS-zsh6
+
+The thread-local budget, cancel and statement-time state and the core cancel hook are deleted;
+the statement reaches storage through the transaction instead:
+
+- **The statement.** `rizzdb_query::Statement` (`Send + Sync`, shared in an `Arc`) holds the
+  memory account, deadline, cancel flag, disconnect check, latched reason, statement time and
+  the plans a caller collects (query stats, `EXPLAIN ANALYZE`). It implements `Resources`.
+  Entry points take it (`execute_sql_with`, `PreparedSql::execute_with`) or create an unmetered
+  one; `finish` reports a cancellation or memory refusal that storage swallowed, and `keep`
+  moves the bytes of a result the caller holds into a `MemoryReservation`.
+- **Through the transaction.** `Txn::enter_statement` installs a `SharedResources` (an
+  optional `Arc<dyn Resources>`) until the returned guard drops; `Txn::statement` reads it.
+  `rizzdb-txn`, `rizzdb-lsm` and `rizzdb-index` poll it and charge whole-range buffers to it
+  (`ReadBudget::new(txn.statement())`) instead of a process-wide hook. A storage `LIKE` filter
+  carries the statement, so matching a long value stays cancellable.
+- **`QueryCtx::over(statement)`** delegates cancellation, reservations and the statement time
+  to the entered statement; its own limit only narrows them.
+- **Lint.** `cargo xtask check-disallowed` rejects `thread_local!` outside test and `testing`
+  code in the execution and storage crates unless a `// thread-local:` marker says why it
+  holds no per-statement state. What remains are caches, properties of a thread (worker pool,
+  engine gates) and opt-in diagnostic counters (`rizzdb_core::profile`, scan stats, ordered
+  entries asked), which never change a result; the counters are not moved into the context.

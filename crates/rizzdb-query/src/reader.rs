@@ -18,6 +18,11 @@ pub trait Reader {
     fn as_txn(&self) -> Option<&Txn<'_>> {
         None
     }
+    /// The statement running on this reader (ADR-0080): its cancellation, memory account and
+    /// time; an unmetered one when none was entered.
+    fn statement(&self) -> rizzdb_core::ctx::SharedResources {
+        self.as_txn().map(Txn::statement).unwrap_or_default()
+    }
     /// Resolves a table name.
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// The table's definition.
@@ -359,16 +364,17 @@ pub trait Reader {
         shared_limit: bool,
         columns: &'r [ColumnId],
     ) -> Result<Batches<'r>> {
+        let st = self.statement();
         use rizzdb_txn::IndexKeep;
         let limit = match keep {
             IndexKeep::First { n, .. } | IndexKeep::Last { n, .. } => Some(*n),
             IndexKeep::All => None,
         };
         let mut combined: Option<Batch> = None;
-        let mut gathered = crate::budget::ExecCtx::current().budget_guard();
+        let mut gathered = crate::budget::BudgetGuard::new(&st);
         let mut total = 0usize;
         for range in ranges {
-            crate::budget::check_cancel()?;
+            st.check_cancel()?;
             if range.is_empty() {
                 continue;
             }
@@ -846,6 +852,7 @@ pub trait Reader {
         filter: &'r [ValueRange],
         text_filters: &'r [rizzdb_core::TextFilter],
     ) -> Result<Batches<'r>> {
+        let st = self.statement();
         if text_filters.is_empty() {
             return self.table_columns(t, columns, filter);
         }
@@ -856,7 +863,7 @@ pub trait Reader {
                 && text_filters
                     .iter()
                     .all(|f| f.matches(row.slot(&def, f.column)));
-            crate::budget::check_cancel()?;
+            st.check_cancel()?;
             if keep {
                 rows.push((rid, row));
             }
@@ -880,6 +887,7 @@ pub trait Reader {
         json_filters: &'r [rizzdb_core::JsonPathFilter],
         json_projs: &'r [rizzdb_core::JsonPathProj],
     ) -> Result<Batches<'r>> {
+        let st = self.statement();
         if json_filters.is_empty() && json_projs.is_empty() {
             return self.table_columns_filtered(t, columns, filter, text_filters);
         }
@@ -893,7 +901,7 @@ pub trait Reader {
                 && json_filters
                     .iter()
                     .all(|f| f.matches(row.slot(&def, f.column)));
-            crate::budget::check_cancel()?;
+            st.check_cancel()?;
             if keep {
                 rows.push((rid, row));
             }

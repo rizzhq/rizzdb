@@ -82,12 +82,8 @@ impl LikePattern {
     }
 
     /// Whether `text` matches this pattern.
-    ///
-    /// Cooperatively polls [`crate::check_query_cancel`] during long wildcard matches; callers
-    /// inside a query-control scope should check [`crate::check_query_cancel`] to propagate
-    /// cancellation errors rather than treating an aborted match as `false`.
     pub fn matches(&self, text: &str) -> bool {
-        self.matches_with_cancel(text, &mut crate::check_query_cancel)
+        self.matches_with_cancel(text, &mut || Ok(()))
             .unwrap_or(false)
     }
 
@@ -376,7 +372,7 @@ fn match_tokens_cancellable(
 /// column bytes directly without materializing strings for non-matching rows.
 ///
 /// SQL three-valued logic: `Value::Null` never matches, whether `negated` is `false` or `true`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TextFilter {
     /// Filtered column (of the table).
     pub column: ColumnId,
@@ -386,7 +382,21 @@ pub struct TextFilter {
     pub pattern: LikePattern,
     /// `false` for `LIKE`, `true` for `NOT LIKE`.
     pub negated: bool,
+    /// The statement whose cancellation a long match polls (ADR-0080); a cancelled match
+    /// fails the row, and the scan reports the cancellation at its next check.
+    pub statement: crate::ctx::SharedResources,
 }
+
+impl PartialEq for TextFilter {
+    fn eq(&self, other: &Self) -> bool {
+        self.column == other.column
+            && self.pattern_text == other.pattern_text
+            && self.pattern == other.pattern
+            && self.negated == other.negated
+    }
+}
+
+impl Eq for TextFilter {}
 
 impl TextFilter {
     /// Builds a `LIKE` (or `NOT LIKE` when `negated`) filter on `column`.
@@ -396,6 +406,7 @@ impl TextFilter {
             pattern_text: pattern.to_owned(),
             pattern: LikePattern::new(pattern),
             negated,
+            statement: crate::ctx::SharedResources::default(),
         }
     }
 
@@ -416,16 +427,14 @@ impl TextFilter {
     /// Whether a non-NULL string `s` satisfies this predicate.
     #[inline]
     pub fn matches_str(&self, s: &str) -> bool {
-        self.pattern.matches(s) ^ self.negated
-    }
-
-    /// Like [`TextFilter::matches_str`], propagating cooperative query cancellation errors.
-    #[inline]
-    pub fn try_matches_str(&self, s: &str) -> Result<bool> {
-        Ok(self
-            .pattern
-            .matches_with_cancel(s, &mut crate::check_query_cancel)?
-            ^ self.negated)
+        let matched = if self.statement.is_some() {
+            self.pattern
+                .matches_with_cancel(s, &mut || self.statement.check_cancel())
+                .unwrap_or(false)
+        } else {
+            self.pattern.matches(s)
+        };
+        matched ^ self.negated
     }
 
     /// Whether `value` satisfies this predicate (`Null` never matches).
@@ -434,15 +443,6 @@ impl TextFilter {
         match value {
             Value::Text(s) => self.matches_str(s),
             _ => false,
-        }
-    }
-
-    /// Like [`TextFilter::matches`], propagating cooperative query cancellation errors.
-    #[inline]
-    pub fn try_matches(&self, value: &Value) -> Result<bool> {
-        match value {
-            Value::Text(s) => self.try_matches_str(s),
-            _ => Ok(false),
         }
     }
 

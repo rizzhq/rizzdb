@@ -86,7 +86,7 @@ fn not_covered() -> Error {
 }
 
 /// The transaction `reader` reads.
-fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
+pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
     reader.as_txn().ok_or_else(|| Error::InvalidQuery {
         message: "a statement runs in a transaction".to_owned(),
     })
@@ -183,14 +183,15 @@ fn execute(
     params: &[Value],
 ) -> Result<ResultSet> {
     with_ctx(reader, txn, plan, |ctx, storage| {
-        if !super::capturing_plans() {
+        let res = rizzdb_core::ctx::Resources::statement(ctx);
+        let Some(statement) = crate::Statement::of(&res).filter(|s| s.capturing()) else {
             return plan.execute_all(params, ctx, storage);
-        }
+        };
         let (text, line) = plan.explain(params, ctx, storage)?;
-        super::record_routed_plan(line, text);
         let (rs, profile) =
             rizzdb_core::profile::capture(|| plan.execute_all(params, ctx, storage));
-        super::record_rows_fetched(profile.counter(rizzdb_core::profile::Counter::RowsFetched));
+        let fetched = profile.counter(rizzdb_core::profile::Counter::RowsFetched);
+        statement.record_plan(line, text, fetched);
         rs
     })
 }
@@ -202,10 +203,8 @@ fn with_ctx<R>(
     plan: &rizzdb_exec::Prepared,
     f: impl FnOnce(&rizzdb_exec::ctx::QueryCtx, &dyn rizzdb_exec::storage::Storage) -> R,
 ) -> R {
-    let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
-    let mut ctx =
-        rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
-            .with_cancel_check(crate::budget::check_cancel);
+    let _entered = crate::budget::ensure(txn);
+    let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement());
     if plan.calls_catalog() {
         let snap = pg_catalog::CatalogFnSnapshot::of(reader);
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
@@ -275,33 +274,18 @@ impl std::fmt::Debug for WriteMemo {
     }
 }
 
-thread_local! {
-    /// The memo of the prepared statement this thread is executing.
-    static CURRENT: std::cell::RefCell<Option<WriteMemo>> = const { std::cell::RefCell::new(None) };
-}
-
-impl WriteMemo {
-    /// Runs `f` with this memo as the executing statement's.
-    pub(super) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
-        let prev = CURRENT.with(|c| c.replace(Some(self.clone())));
-        let out = f();
-        CURRENT.with(|c| *c.borrow_mut() = prev);
-        out
-    }
-}
-
 /// Runs the write `stmt` with `params` in `txn`. Its writes stand only if it succeeds: the
 /// caller rolls a failed statement back.
 pub(super) fn write(
     txn: &mut rizzdb_txn::Txn<'_>,
     stmt: &Parsed,
     params: &[Value],
+    memo: Option<&WriteMemo>,
 ) -> Result<SqlResult> {
     let Some(version) = version_of(txn) else {
         let plan = plan_write(txn, stmt, params)?.ok_or_else(not_covered)?;
         return run_write(&plan, params, txn);
     };
-    let memo = CURRENT.with(|c| c.borrow().clone());
     let key: Vec<DataType> = params.iter().map(key_type).collect();
     let cached = memo.as_ref().and_then(|m| {
         let m = m.0.try_lock().ok()?;
@@ -342,11 +326,8 @@ fn run_write(
     params: &[Value],
     txn: &mut rizzdb_txn::Txn<'_>,
 ) -> Result<SqlResult> {
-    let _clock = super::expr_eval::StatementClockGuard::enter();
-    let limit = crate::budget::remaining_bytes().unwrap_or(usize::MAX);
-    let mut ctx =
-        rizzdb_exec::ctx::QueryCtx::with_clock(limit, super::expr_eval::current_stmt_utc_micros)
-            .with_cancel_check(crate::budget::check_cancel);
+    let _entered = crate::budget::ensure(txn);
+    let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement());
     if plan.calls_catalog() {
         let snap = pg_catalog::CatalogFnSnapshot::of(&*txn);
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));

@@ -4,6 +4,7 @@
 //! transaction). The engine's transaction keeps the read guard, the catalog lookups, the root
 //! capture, the write-set walk, the fetch from the store and the merge.
 
+use rizzdb_core::ctx::Resources;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rizzdb_core::{
@@ -474,6 +475,7 @@ pub fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
 /// # Errors
 ///
 /// `rows`' and the recheck read's.
+#[allow(clippy::too_many_arguments)]
 pub fn facet_counts<R: RowSource + ?Sized>(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
@@ -482,6 +484,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     read_ts: Timestamp,
     own: &[OwnRow<'_>],
     rows: &dyn Fn() -> Result<std::sync::Arc<R>>,
+    res: &dyn Resources,
 ) -> Result<FacetCounts> {
     // W, and X = W ∪ ⋃ D over every involved position (excluding the other positions of an
     // involved index).
@@ -595,7 +598,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
             if chunk.is_empty() {
                 break;
             }
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
             rows_fetched = rows_fetched.saturating_add(chunk.len());
             let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
             for j in 0..batch.row_ids.len() {
@@ -649,6 +652,7 @@ pub fn facet_matched_rows<R: RowSource + ?Sized>(
     table: &TableDef,
     read_ts: Timestamp,
     rows: &dyn Fn() -> Result<std::sync::Arc<R>>,
+    res: &dyn Resources,
 ) -> Result<Option<(Candidates, usize)>> {
     let Some(e_all) = sets.e(None) else {
         return Ok(None);
@@ -671,7 +675,7 @@ pub fn facet_matched_rows<R: RowSource + ?Sized>(
         if chunk.is_empty() {
             break;
         }
-        rizzdb_core::check_query_cancel()?;
+        res.check_cancel()?;
         rechecked = rechecked.saturating_add(chunk.len());
         let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
         for j in 0..batch.row_ids.len() {
@@ -712,6 +716,7 @@ pub struct ScanRows<'a> {
 /// # Errors
 ///
 /// `rows`' and the recheck read's.
+#[allow(clippy::too_many_arguments)]
 pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
@@ -720,6 +725,7 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
     read_ts: Timestamp,
     own: &[OwnRow<'a>],
     rows: &dyn Fn() -> Result<std::sync::Arc<R>>,
+    res: &dyn Resources,
 ) -> Result<ScanRows<'a>> {
     let c = sets.f.clone().expect("a bitmap scan has a condition");
     let w = own_set(own);
@@ -749,7 +755,7 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
             if chunk.is_empty() {
                 break;
             }
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
             let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
             for (j, id) in batch.row_ids.iter().enumerate() {
                 if meets(&|c| batch.columns[at(c)].get(j)) {

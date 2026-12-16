@@ -10,7 +10,7 @@ use rizzdb_core::{
 };
 use rizzdb_txn::{Candidates, FacetCounts, FacetRequest, JsonBitmapPred};
 
-use crate::kernels::{Layout, select};
+use crate::kernels::Layout;
 use crate::reader::Reader;
 
 use super::plan::plan_facets;
@@ -117,6 +117,7 @@ pub(super) fn intersect_candidates(
 
 /// Executes `FacetPath::Bitmap` when `plan.has_json_facets()` is true (`ADR-0049`).
 pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
+    let st = reader.statement();
     let json_by_col = eval_json_by_col(reader, plan, true)?;
     let mut json_all: Option<Candidates> = None;
     for set in json_by_col.values() {
@@ -187,18 +188,18 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
                 // Transaction has uncommitted writes on the table: stream exact counts from
                 // scalar candidates overlaid with own writes in bounded chunks.
                 if let Some(ids) = reader.facet_candidate_ids(req, plan.forced)? {
-                    let metered = crate::budget::metered();
-                    let mut ids_guard = crate::budget::BudgetGuard::new();
+                    let metered = st.get().metered();
+                    let mut ids_guard = crate::budget::BudgetGuard::new(&st);
                     if metered {
                         ids_guard
                             .reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                     }
-                    let mut counter = Counter::new(plan);
+                    let mut counter = Counter::new(plan, reader.statement());
                     for chunk in ids.chunks(4_096) {
-                        crate::budget::check_cancel()?;
+                        st.check_cancel()?;
                         // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = reader.fetch_rows_columns(plan.table, chunk, &plan.needed)?;
-                        let mut batch_guard = crate::budget::BudgetGuard::new();
+                        let mut batch_guard = crate::budget::BudgetGuard::new(&st);
                         if metered {
                             batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
                         }
@@ -211,9 +212,9 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
                 } else {
                     reader.try_facet_candidates(req, &plan.needed)?
                 };
-                crate::budget::charge_batch(&batch);
-                crate::budget::check()?;
-                return fetch_counts(plan, &batch);
+                crate::budget::charge_batch(st.get(), &batch);
+                st.check_cancel()?;
+                return fetch_counts(reader, plan, &batch);
             }
         }
     };
@@ -293,6 +294,7 @@ pub(super) fn bitmap_json_counts(reader: &impl Reader, plan: &FacetPlan) -> Resu
 /// The counts of the `Fetch` and `Scan` paths, folded batch by batch.
 struct Counter<'p> {
     plan: &'p FacetPlan,
+    st: rizzdb_core::ctx::SharedResources,
     matched: usize,
     columns: Vec<BTreeMap<Value, usize>>,
     json_columns: Vec<BTreeMap<Value, usize>>,
@@ -300,9 +302,10 @@ struct Counter<'p> {
 }
 
 impl<'p> Counter<'p> {
-    fn new(plan: &'p FacetPlan) -> Self {
+    fn new(plan: &'p FacetPlan, st: rizzdb_core::ctx::SharedResources) -> Self {
         Self {
             plan,
+            st,
             matched: 0,
             columns: vec![BTreeMap::new(); plan.counts.len()],
             json_columns: vec![BTreeMap::new(); plan.json_counts.len()],
@@ -313,11 +316,11 @@ impl<'p> Counter<'p> {
     /// Folds a batch of `plan.needed`: the rows where the whole filter is `TRUE`, each counted
     /// in every column whose filters and other selections it meets (disjunctive).
     fn fold(&mut self, batch: &Batch) -> Result<()> {
-        crate::budget::check_cancel()?;
+        self.st.check_cancel()?;
         let plan = self.plan;
         self.rows += batch.len();
         let layout = Layout(&plan.needed);
-        let mut rows = select(plan.filter.as_ref(), batch, &layout)?;
+        let mut rows = rizzdb_exec::kernels::select(plan.filter.as_ref(), batch, &layout)?;
         if let Some(set) = &plan.rows {
             rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
         }
@@ -354,11 +357,11 @@ impl<'p> Counter<'p> {
             .collect();
         let mut meets = vec![false; selected.len()];
         let mut json_meets = vec![false; json_selected.len()];
-        let metered = crate::budget::metered();
+        let metered = self.st.get().metered();
         // A column addressed by band is compared and counted by its band.
         for (idx, r) in rows.into_iter().enumerate() {
             if idx & 0xff == 0 {
-                crate::budget::check_cancel()?;
+                self.st.check_cancel()?;
             }
             for (m, (c, values, column)) in meets.iter_mut().zip(&selected) {
                 *m = values.contains(&plan.code(*c, column.get(r)));
@@ -380,9 +383,9 @@ impl<'p> Counter<'p> {
                             *cnt += 1;
                         } else {
                             if metered {
-                                crate::budget::charge_checked(
-                                    crate::budget::value_bytes(&key).saturating_add(64),
-                                )?;
+                                self.st
+                                    .get()
+                                    .reserve(crate::budget::value_bytes(&key).saturating_add(64))?;
                             }
                             counts.insert(key, 1);
                         }
@@ -403,9 +406,9 @@ impl<'p> Counter<'p> {
                             *cnt += 1;
                         } else {
                             if metered {
-                                crate::budget::charge_checked(
-                                    crate::budget::value_bytes(&sv).saturating_add(64),
-                                )?;
+                                self.st
+                                    .get()
+                                    .reserve(crate::budget::value_bytes(&sv).saturating_add(64))?;
                             }
                             counts.insert(sv, 1);
                         }
@@ -441,7 +444,7 @@ impl<'p> Counter<'p> {
 }
 
 pub(super) fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<FacetCounts> {
-    let mut counter = Counter::new(plan);
+    let mut counter = Counter::new(plan, reader.statement());
     let stream = if plan.def.storage != TableStorage::Reference {
         reader.table_columns(plan.table, &plan.needed, &[])?
     } else {
@@ -454,9 +457,13 @@ pub(super) fn scan_counts(reader: &impl Reader, plan: &FacetPlan) -> Result<Face
     Ok(counter.finish())
 }
 
-pub(super) fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> Result<FacetCounts> {
+pub(super) fn fetch_counts(
+    reader: &impl Reader,
+    plan: &FacetPlan,
+    batch: &Batch,
+) -> Result<FacetCounts> {
     let _t = profile::timer(Phase::FacetCount);
-    let mut counter = Counter::new(plan);
+    let mut counter = Counter::new(plan, reader.statement());
     counter.fold(batch)?;
     Ok(counter.finish())
 }
@@ -494,6 +501,7 @@ pub(super) fn facets_on_path(
     reader: &impl Reader,
     q: &FacetQuery,
 ) -> Result<(FacetCounts, FacetPath)> {
+    let st = reader.statement();
     let plan = profile::timed(Phase::Plan, || plan_facets(reader, q))?;
     let request = plan.request.as_ref();
     let not_covered = |e: &Error| matches!(e, Error::NotCovered { .. });
@@ -544,15 +552,15 @@ pub(super) fn facets_on_path(
                 };
                 if let Some(ids) = ids_opt {
                     let _t = profile::timer(Phase::FacetCount);
-                    let metered = crate::budget::metered();
-                    let mut ids_guard = crate::budget::BudgetGuard::new();
+                    let metered = st.get().metered();
+                    let mut ids_guard = crate::budget::BudgetGuard::new(&st);
                     if metered {
                         ids_guard
                             .reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                     }
-                    let mut counter = Counter::new(&plan);
+                    let mut counter = Counter::new(&plan, reader.statement());
                     for chunk in ids.chunks(4_096) {
-                        crate::budget::check_cancel()?;
+                        st.check_cancel()?;
                         // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = match reader.fetch_rows_columns(plan.table, chunk, &plan.needed)
                         {
@@ -562,7 +570,7 @@ pub(super) fn facets_on_path(
                             }
                             Err(e) => return Err(e),
                         };
-                        let mut batch_guard = crate::budget::BudgetGuard::new();
+                        let mut batch_guard = crate::budget::BudgetGuard::new(&st);
                         if metered {
                             batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
                         }
@@ -605,9 +613,9 @@ pub(super) fn facets_on_path(
                 match cand {
                     Some(c) => {
                         let _t = profile::timer(Phase::FacetCount);
-                        let mut counter = Counter::new(&plan);
+                        let mut counter = Counter::new(&plan, reader.statement());
                         let mut chunk = Vec::with_capacity(4_096);
-                        let metered = crate::budget::metered();
+                        let metered = st.get().metered();
                         let mut iter = c
                             .iter()
                             .filter(|&seq| {
@@ -620,7 +628,7 @@ pub(super) fn facets_on_path(
                             if chunk.is_empty() {
                                 break;
                             }
-                            crate::budget::check_cancel()?;
+                            st.check_cancel()?;
                             let batch =
                                 // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                                 match reader.fetch_rows_columns(plan.table, &chunk, &plan.needed) {
@@ -630,7 +638,7 @@ pub(super) fn facets_on_path(
                                     }
                                     Err(e) => return Err(e),
                                 };
-                            let mut batch_guard = crate::budget::BudgetGuard::new();
+                            let mut batch_guard = crate::budget::BudgetGuard::new(&st);
                             if metered {
                                 batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
                             }
@@ -647,9 +655,9 @@ pub(super) fn facets_on_path(
                 }
                 batch => {
                     let batch = batch?;
-                    crate::budget::charge_batch(&batch);
-                    crate::budget::check()?;
-                    Ok((fetch_counts(&plan, &batch)?, FacetPath::Fetch))
+                    crate::budget::charge_batch(st.get(), &batch);
+                    st.check_cancel()?;
+                    Ok((fetch_counts(reader, &plan, &batch)?, FacetPath::Fetch))
                 }
             }
         }

@@ -353,6 +353,18 @@ pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
 
 /// The `Txn` / `Reader` reads that return a whole key range, index range or id list in one
 /// `Vec` or `Batch` (ADR-0067).
+/// The execution and storage crates the thread-locals check covers (ADR-0080).
+const THREAD_LOCAL_CRATES: [&str; 8] = [
+    "rizzdb-core",
+    "rizzdb-sql",
+    "rizzdb-exec",
+    "rizzdb-query",
+    "rizzdb-txn",
+    "rizzdb-lsm",
+    "rizzdb-index",
+    "rizzdb-log",
+];
+
 const WHOLE_READS: [&str; 7] = [
     "scan_range",
     "scan_range_columns",
@@ -388,6 +400,29 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
         .iter()
         .copied()
         .filter(|&l| !marked(src, l, "// whole-read:", &calls))
+        .collect()
+}
+
+/// ADR-0080 (explicit query context): no thread-local carries per-statement state; outside
+/// test and `testing` code, a `thread_local!` needs a
+/// `// thread-local: <why it holds no per-statement state>` marker.
+pub(crate) fn thread_locals(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let mut uses = BTreeSet::new();
+    walk(t, src.all(), &(), &mut |item, ()| {
+        if test_only(t, item) || testing_only(t, item) {
+            return None;
+        }
+        for i in direct(t, item.body.clone()) {
+            if t[i].is_ident("thread_local") && t.get(i + 1).is_some_and(|x| x.is_punct('!')) {
+                uses.insert(t[i].line);
+            }
+        }
+        Some(())
+    });
+    uses.iter()
+        .copied()
+        .filter(|&l| !marked(src, l, "// thread-local:", &uses))
         .collect()
 }
 
@@ -1801,6 +1836,33 @@ impl Lint<'_> {
         Ok(())
     }
 
+    /// ADR-0080: production code of the execution and storage crates keeps no per-statement
+    /// state in a thread-local; each remaining one carries a `// thread-local:` reason.
+    fn thread_local_state(&self) -> Res<()> {
+        let fixture = self.fixture("thread-locals", &["thread_locals/uses.rs"], &thread_locals)?;
+        let mut dirs = Vec::new();
+        for name in THREAD_LOCAL_CRATES {
+            let dir = self.root.join("crates").join(name).join("src");
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the thread-locals check's directory crates/{name}/src does not exist"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty("thread-locals", files(&dirs, &is_production_name)?)?;
+        self.scan(
+            &paths,
+            "a thread_local! in an execution or storage crate without a '// thread-local: <why it holds no per-statement state>' marker (pass the statement explicitly; ADR-0080)",
+            &thread_locals,
+        )?;
+        println!(
+            "check-disallowed: thread-locals ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
     /// ADR-0067: production code of the crates above `rizzdb-txn` reads ranges through the
     /// streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
     fn whole_range_reads(&self) -> Res<()> {
@@ -1890,6 +1952,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.canonical_semantics()?;
     lint.query_limits()?;
     lint.whole_range_reads()?;
+    lint.thread_local_state()?;
     lint.scope_rules()?;
     lint.testing_feature()?;
     lint.index_gates()?;
@@ -1913,7 +1976,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 16] = [
+        let cases: [(&str, &[&str], Rule<'_>); 17] = [
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -1932,6 +1995,7 @@ mod tests {
             ),
             ("query-limits", &["limits/uses.rs"], &limit_uses),
             ("whole-reads", &["reads/whole.rs"], &whole_reads),
+            ("thread-locals", &["thread_locals/uses.rs"], &thread_locals),
             ("scope-rules", &["scope/rules.rs"], &scope_rules),
             ("tree", &["testing/tree.txt"], &tree_features),
             ("gates", &["testing/gates.rs"], &testing_gates),

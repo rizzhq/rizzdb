@@ -1299,7 +1299,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let result = (|| -> Result<BoundSelect> {
             let mut bound_ctes = Vec::with_capacity(select.ctes.len());
             for cte in &select.ctes {
-                rizzdb_core::check_query_cancel()?;
                 let bound_cte = self.bind_select(&cte.query, params)?;
                 let mut cols = bound_cte.output_schema.clone();
                 if let Some(rename) = &cte.columns {

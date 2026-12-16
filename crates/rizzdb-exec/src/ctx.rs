@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rizzdb_core::ctx::Resources;
+use rizzdb_core::ctx::{Resources, SharedResources};
 use rizzdb_core::{Error, Result};
 
 /// A statement's memory account, cancel state and statement time.
@@ -13,11 +13,8 @@ pub struct QueryCtx {
     used: AtomicUsize,
     cancelled: AtomicBool,
     micros: OnceLock<i64>,
-    /// Where the statement time comes from when it is first read.
-    clock: Option<fn() -> i64>,
-    /// A cancel check of the caller's, such as the old engine's statement deadline while both
-    /// engines exist.
-    outer_cancel: Option<fn() -> Result<()>>,
+    /// The statement this execution belongs to: its cancellation, memory account and time.
+    statement: SharedResources,
     /// The values of the functions that read the system catalog, as the snapshot sees it.
     catalog_funcs: Option<std::sync::Arc<CatalogFuncs>>,
 }
@@ -36,28 +33,19 @@ impl QueryCtx {
             used: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             micros: OnceLock::from(micros),
-            clock: None,
-            outer_cancel: None,
+            statement: SharedResources::default(),
             catalog_funcs: None,
         }
     }
 
-    /// A context allowing `limit` bytes of operator state, whose statement time `clock` gives
-    /// when it is first read (reading a clock can be a system call).
+    /// A context of `statement`: its cancellation, memory account and time.
     #[must_use]
-    pub fn with_clock(limit: usize, clock: fn() -> i64) -> Self {
+    pub fn over(statement: SharedResources) -> Self {
         Self {
-            clock: Some(clock),
             micros: OnceLock::new(),
-            ..Self::new(limit, 0)
+            statement,
+            ..Self::new(usize::MAX, 0)
         }
-    }
-
-    /// This context, also failing its cancel check when `check` fails.
-    #[must_use]
-    pub fn with_cancel_check(mut self, check: fn() -> Result<()>) -> Self {
-        self.outer_cancel = Some(check);
-        self
     }
 
     /// This context, answering the catalog functions with `funcs`.
@@ -92,11 +80,13 @@ impl Resources for QueryCtx {
                 reason: "canceling statement due to user request".into(),
             });
         }
-        self.outer_cancel.map_or(Ok(()), |f| f())
+        self.statement.check_cancel()
     }
 
     fn reserve(&self, bytes: usize) -> Result<()> {
-        self.check_cancel()?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return self.check_cancel();
+        }
         let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
         if used > self.limit {
             self.used.fetch_sub(bytes, Ordering::Relaxed);
@@ -105,20 +95,37 @@ impl Resources for QueryCtx {
                 budget: self.limit,
             });
         }
+        if let Err(e) = self.statement.get().reserve(bytes) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(e);
+        }
         Ok(())
     }
 
     fn release(&self, bytes: usize) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.statement.get().release(bytes);
     }
 
     fn metered(&self) -> bool {
-        self.limit != usize::MAX
+        self.limit != usize::MAX || self.statement.get().metered()
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        let own = (self.limit != usize::MAX).then(|| self.limit.saturating_sub(self.used()));
+        match (own, self.statement.get().remaining_bytes()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn statement(&self) -> SharedResources {
+        self.statement.clone()
     }
 
     fn statement_micros(&self) -> i64 {
         *self
             .micros
-            .get_or_init(|| self.clock.map_or(0, |clock| clock()))
+            .get_or_init(|| self.statement.get().statement_micros())
     }
 }

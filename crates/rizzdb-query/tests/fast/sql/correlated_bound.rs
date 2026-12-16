@@ -178,7 +178,11 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
          (SELECT 1 FROM cm b WHERE b.g <> a.g GROUP BY REPEAT(b.s, 2000) HAVING COUNT(*) > 5)",
     ] {
         let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
-        let err = pool.run(|| execute_sql(&e, sql)).unwrap_err();
+        let err = {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(&e, sql, &st)
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{sql}: {err:?}"
@@ -201,7 +205,11 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
         ),
     ] {
         let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
-        let SqlResult::Query(rs) = pool.run(|| execute_sql(&e, sql)).expect("ok") else {
+        let SqlResult::Query(rs) = {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(&e, sql, &st)
+        }
+        .expect("ok") else {
             panic!("expected rows");
         };
         assert_eq!(rs.row_count(), rows, "{sql}");

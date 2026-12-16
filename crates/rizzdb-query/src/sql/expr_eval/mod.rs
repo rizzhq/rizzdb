@@ -14,74 +14,28 @@ pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
     crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-thread_local! {
-    /// Statement-scoped UTC wall-clock timestamp in microseconds since Unix epoch so
-    /// `CURRENT_TIMESTAMP` / `NOW()` / `CURRENT_DATE` are consistent across all rows of a
-    /// single SQL statement.
-    static STMT_NOW_MICROS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Captures a consistent UTC timestamp for the duration of one SQL statement.
-pub(super) struct StatementClockGuard {
-    prev: Option<i64>,
-}
-
-impl StatementClockGuard {
-    pub(super) fn enter() -> Self {
-        let prev = STMT_NOW_MICROS.with(|c| c.replace(Some(system_utc_micros())));
-        Self { prev }
-    }
-}
-
-impl Drop for StatementClockGuard {
-    fn drop(&mut self) {
-        STMT_NOW_MICROS.with(|c| c.set(self.prev));
-    }
-}
-
-/// Reads wall-clock UTC microseconds strictly for SQL `CURRENT_TIMESTAMP` / `NOW()` /
-/// `CURRENT_DATE` (never used for engine scheduling, durability, or liveness; ADR-0017).
-#[allow(clippy::disallowed_methods)]
-fn system_utc_micros() -> i64 {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
-}
-
-pub(crate) fn current_stmt_utc_micros() -> i64 {
-    STMT_NOW_MICROS
-        .with(|c| c.get())
-        .unwrap_or_else(system_utc_micros)
-}
-
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional
 /// outer correlated row stack using integer [`rizzdb_sql::SlotId`] indexing (zero post-bind string
 /// column lookups; `ADR-0062`).
-/// Runs `f` with the evaluation environment of the running statement: its budget and the
-/// catalog functions.
-pub(in crate::sql) fn with_env<R>(f: impl FnOnce(&rizzdb_exec::expr::Env<'_>) -> R) -> R {
-    let rc = super::catalog_funcs::BudgetResources::current();
-    let env = rizzdb_exec::expr::Env {
-        params: &[],
-        rc: &rc,
-        catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
-        scans: &[],
-    };
-    f(&env)
-}
-
 pub(super) fn eval_typed_expr(
+    res: &dyn rizzdb_core::ctx::Resources,
     expr: &rizzdb_sql::TypedExpr,
     row: &[Value],
     outer_rows: &[&[Value]],
 ) -> Result<Value> {
-    with_env(|env| rizzdb_exec::expr::eval_row(expr, row, outer_rows, env))
+    let env = rizzdb_exec::expr::Env {
+        params: &[],
+        rc: res,
+        catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
+        scans: &[],
+    };
+    rizzdb_exec::expr::eval_row(expr, row, outer_rows, &env)
 }
 
 #[cfg(test)]
 mod typed_ir_tests {
     use super::*;
+    const RES: rizzdb_core::ctx::Unmetered = rizzdb_core::ctx::Unmetered { micros: 0 };
     use rizzdb_sql::{BoundStatement, ColumnBinding, ExprType, ScopeId, SlotId, TypedExpr};
     use std::sync::Arc;
 
@@ -130,15 +84,15 @@ mod typed_ir_tests {
         let row0 = vec![Value::Int64(1), Value::float(2.5), Value::Int64(4)];
         let row1 = vec![Value::Int64(2), Value::float(1.5), Value::Int64(10)];
         assert_eq!(
-            eval_typed_expr(&bound.projections[0].expr, &row0, &[]).unwrap(),
+            eval_typed_expr(&RES, &bound.projections[0].expr, &row0, &[]).unwrap(),
             Value::float(2.5)
         );
         assert_eq!(
-            eval_typed_expr(&bound.projections[0].expr, &row1, &[]).unwrap(),
+            eval_typed_expr(&RES, &bound.projections[0].expr, &row1, &[]).unwrap(),
             Value::float(2.0)
         );
         assert_eq!(
-            eval_typed_expr(&bound.projections[1].expr, &row1, &[]).unwrap(),
+            eval_typed_expr(&RES, &bound.projections[1].expr, &row1, &[]).unwrap(),
             Value::Int64(21)
         );
 
@@ -159,11 +113,11 @@ mod typed_ir_tests {
             })),
         };
         assert_eq!(
-            eval_typed_expr(&corr, &[Value::Int64(10)], &[&row1]).unwrap(),
+            eval_typed_expr(&RES, &corr, &[Value::Int64(10)], &[&row1]).unwrap(),
             Value::Bool(true)
         );
         assert_eq!(
-            eval_typed_expr(&corr, &[Value::Int64(99)], &[&row1]).unwrap(),
+            eval_typed_expr(&RES, &corr, &[Value::Int64(99)], &[&row1]).unwrap(),
             Value::Bool(false)
         );
         assert_eq!(corr.expr_type(), ExprType::Known(DataType::Bool));

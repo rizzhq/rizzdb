@@ -725,9 +725,11 @@ mod faulty {
             index: IndexId,
             range: &rizzdb_core::KeyRange,
             shadowed: Option<&std::collections::HashSet<RowId>>,
+            res: &dyn rizzdb_core::ctx::Resources,
         ) -> Result<u64> {
             self.faults.check_op(ReadOp::IndexScan)?;
-            self.reader.index_entries_count(ts, index, range, shadowed)
+            self.reader
+                .index_entries_count(ts, index, range, shadowed, res)
         }
         fn key_entries(
             &self,

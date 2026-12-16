@@ -7,7 +7,6 @@ mod agreement;
 mod ddl;
 mod dml;
 mod expr_eval;
-pub(crate) use expr_eval::current_stmt_utc_micros as stmt_utc_micros;
 mod routed;
 mod write_template;
 
@@ -35,13 +34,6 @@ pub use fk::check_row_foreign_keys;
 use rizzdb_sql::utility::Utility;
 pub use rizzdb_sql::{Parsed, PreparedDescription, StatementKind, parse};
 
-/// Runs `f` with a consistent statement-scoped UTC timestamp for SQL `CURRENT_TIMESTAMP` /
-/// `NOW()` / `CURRENT_DATE` evaluation.
-pub fn with_statement_clock<T>(f: impl FnOnce() -> T) -> T {
-    let _guard = expr_eval::StatementClockGuard::enter();
-    f()
-}
-
 /// A pre-parsed SQL statement with optional positional parameters (`$1`, `$2`, ...).
 ///
 /// Created once via [`prepare_sql`] and executed repeatedly with different parameter slices
@@ -59,8 +51,14 @@ pub struct PreparedSql {
 
 /// Parses and validates a SQL statement for repeated parameterized execution.
 pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
-    crate::budget::check_cancel()?;
-    let pool_max_tokens = crate::budget::remaining_bytes().map(|rem| {
+    prepare_sql_with(sql, &crate::Statement::new())
+}
+
+/// [`prepare_sql`] as `statement`: parsing charges its memory and polls its cancellation.
+pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<PreparedSql> {
+    use rizzdb_core::ctx::Resources;
+    statement.check_cancel()?;
+    let pool_max_tokens = statement.remaining_bytes().map(|rem| {
         // Each spanned token entry in the lexer + parser unzip costs ~64 bytes transiently.
         (rem / 64).clamp(1_024, rizzdb_sql::Limit::Tokens.max())
     });
@@ -71,7 +69,7 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
             if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::Limit::Tokens.max())
                 && message.contains("maximum token limit") =>
         {
-            crate::budget::charge_checked(max_tokens.saturating_mul(64).saturating_add(64))?;
+            statement.reserve(max_tokens.saturating_mul(64).saturating_add(64))?;
             return Err(Error::InvalidQuery {
                 message: message.clone(),
             });
@@ -86,13 +84,17 @@ pub fn prepare_sql(sql: &str) -> Result<PreparedSql> {
         routed: routed::Memo::default(),
         routed_write: routed::WriteMemo::default(),
     };
-    if crate::budget::metered() {
-        crate::budget::charge_checked(prepared.estimated_ast_bytes())?;
+    if statement.metered() {
+        statement.reserve(prepared.estimated_ast_bytes())?;
     }
     Ok(prepared)
 }
 
 impl PreparedSql {
+    fn memos(&self) -> (&routed::Memo, &routed::WriteMemo) {
+        (&self.routed, &self.routed_write)
+    }
+
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
     pub fn param_count(&self) -> usize {
         self.param_count
@@ -134,9 +136,8 @@ impl PreparedSql {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&*txn, &self.stmt, params);
         self.check_params(params)?;
-        let res = self
-            .routed_write
-            .enter(|| exec_stmt_in_txn(txn, &self.stmt, &self.text, Some(&self.routed), params))?;
+        let _entered = crate::budget::ensure(txn);
+        let res = exec_stmt_in_txn(txn, &self.stmt, &self.text, Some(self.memos()), params)?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
@@ -146,12 +147,33 @@ impl PreparedSql {
 
     /// Executes the prepared statement against `engine` with `params` (autocommit for DML).
     pub fn execute(&self, engine: &Engine, params: &[Value]) -> Result<SqlResult> {
+        self.execute_with(
+            engine,
+            params,
+            &std::sync::Arc::new(crate::Statement::new()),
+        )
+    }
+
+    /// [`Self::execute`] as `statement` (ADR-0080): its memory account, cancellation and time.
+    pub fn execute_with(
+        &self,
+        engine: &Engine,
+        params: &[Value],
+        statement: &std::sync::Arc<crate::Statement>,
+    ) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
         let declared = agreement::described_if_rows(&engine.begin_read_only(), &self.stmt, params);
         self.check_params(params)?;
-        let res = self.routed_write.enter(|| {
-            exec_stmt_on_engine(engine, &self.stmt, &self.text, Some(&self.routed), params)
-        })?;
+        statement.check_now()?;
+        let res = exec_stmt_on_engine(
+            engine,
+            &self.stmt,
+            &self.text,
+            Some(self.memos()),
+            params,
+            statement,
+        )?;
+        statement.finish()?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
@@ -346,62 +368,22 @@ pub struct SqlQueryStats {
     pub rows_out: usize,
 }
 
-thread_local! {
-    static CAPTURE_SQL_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LAST_SQL_PLAN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static LAST_SQL_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The plans of the plain selects an `EXPLAIN ANALYZE` on this thread has run
-    /// (`None`: no `EXPLAIN ANALYZE` is running).
-    static ANALYZE_PLANS: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct CaptureSqlPlanGuard {
-    prev: bool,
-}
-
-impl CaptureSqlPlanGuard {
-    fn enter() -> Self {
-        let prev = CAPTURE_SQL_PLAN.with(|c| c.replace(true));
-        Self { prev }
-    }
-}
-
-impl Drop for CaptureSqlPlanGuard {
-    fn drop(&mut self) {
-        CAPTURE_SQL_PLAN.with(|c| c.set(self.prev));
-    }
-}
-
-/// Sets the plan line `CAPTURE_SQL_PLAN` reports.
-pub(super) fn record_last_plan(plan: String) {
-    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-        LAST_SQL_PLAN.with(|p| *p.borrow_mut() = plan);
-    }
-}
-
-/// Whether a caller collects the plans of the statements run on this thread (query stats or
-/// `EXPLAIN ANALYZE`).
-pub(super) fn capturing_plans() -> bool {
-    CAPTURE_SQL_PLAN.with(std::cell::Cell::get) || ANALYZE_PLANS.with(|p| p.borrow().is_some())
-}
-
-/// Records the plan of a statement the new engine ran: its read `line` for the query stats,
-/// its whole `text` for `EXPLAIN ANALYZE`.
-pub(super) fn record_routed_plan(line: String, text: String) {
-    record_last_plan(line);
-    ANALYZE_PLANS.with(|p| {
-        if let Some(plans) = p.borrow_mut().as_mut() {
-            plans.push(text);
-        }
-    });
-}
-
-/// Records the rows a statement read for the query stats.
-pub(super) fn record_rows_fetched(n: u64) {
-    if CAPTURE_SQL_PLAN.with(std::cell::Cell::get) {
-        LAST_SQL_ROWS_FETCHED.with(|f| f.set(usize::try_from(n).unwrap_or(usize::MAX)));
-    }
+/// `f` with the statement entered on `reader`'s transaction collecting the plans it runs
+/// (a new unmetered one entered for the call when there is none), and what it collected.
+fn capturing_plans<T>(
+    reader: &impl Reader,
+    f: impl FnOnce() -> T,
+) -> Result<(T, crate::budget::PlanCapture)> {
+    let txn = routed::txn_of(reader)?;
+    let _entered = crate::budget::ensure(txn);
+    let res = txn.statement();
+    let Some(statement) = crate::Statement::of(&res) else {
+        // Another layer's resources report no plans.
+        return Ok((f(), crate::budget::PlanCapture::default()));
+    };
+    statement.start_capture();
+    let out = f();
+    Ok((out, statement.take_capture()))
 }
 
 /// Parses, binds, plans and executes a read-only SQL `SELECT` against `reader`.
@@ -426,21 +408,16 @@ pub fn execute_sql_query_with_stats(
     reader: &impl Reader,
     sql: &str,
 ) -> Result<(ResultSet, SqlQueryStats)> {
-    let _capture = CaptureSqlPlanGuard::enter();
-    LAST_SQL_PLAN.with(|p| p.borrow_mut().clear());
-    LAST_SQL_ROWS_FETCHED.with(|f| f.set(0));
-    let rs = execute_sql_query(reader, sql)?;
-    let plan = LAST_SQL_PLAN.with(|p| {
-        let s = p.borrow();
-        if s.is_empty() {
-            "logical".to_owned()
-        } else {
-            s.clone()
-        }
-    });
+    let (rs, capture) = capturing_plans(reader, || execute_sql_query(reader, sql))?;
+    let rs = rs?;
+    let plan = if capture.line.is_empty() {
+        "logical".to_owned()
+    } else {
+        capture.line
+    };
     let stats = SqlQueryStats {
         plan,
-        rows_fetched: LAST_SQL_ROWS_FETCHED.with(std::cell::Cell::get),
+        rows_fetched: usize::try_from(capture.rows_fetched).unwrap_or(usize::MAX),
         ordered_entries_asked: 0,
         rows_out: rs.row_count(),
     };
@@ -464,10 +441,28 @@ pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
 ///
 /// DML statements run in their own transaction and commit automatically.
 pub fn execute_sql(engine: &Engine, sql: &str) -> Result<SqlResult> {
+    execute_sql_with(engine, sql, &std::sync::Arc::new(crate::Statement::new()))
+}
+
+/// [`execute_sql`] as `statement` (ADR-0080): its memory account, cancellation and time.
+pub fn execute_sql_with(
+    engine: &Engine,
+    sql: &str,
+    statement: &std::sync::Arc<crate::Statement>,
+) -> Result<SqlResult> {
     let stmt = parse(sql)?;
     #[cfg(feature = "testing")]
     let declared = agreement::described_if_rows(&engine.begin_read_only(), &stmt, &[]);
-    let res = exec_stmt_on_engine(engine, &stmt, &std::sync::Arc::from(sql), None, &[])?;
+    statement.check_now()?;
+    let res = exec_stmt_on_engine(
+        engine,
+        &stmt,
+        &std::sync::Arc::from(sql),
+        None,
+        &[],
+        statement,
+    )?;
+    statement.finish()?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);
@@ -492,14 +487,14 @@ fn exec_explain(
     }
     // `EXPLAIN ANALYZE` runs the query and reports the plan of every select it ran (one per
     // subquery run once, in execution order) and what the run did.
-    ANALYZE_PLANS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-    let (rs, profile) = rizzdb_core::profile::capture(|| {
-        let text: std::sync::Arc<str> = std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
-        routed::select(reader, None, &text, stmt, params)
-    });
-    let plans = ANALYZE_PLANS
-        .with(|p| p.borrow_mut().take())
-        .unwrap_or_default();
+    let ((rs, profile), capture) = capturing_plans(reader, || {
+        rizzdb_core::profile::capture(|| {
+            let text: std::sync::Arc<str> =
+                std::sync::Arc::from(format!("EXPLAIN ANALYZE {stmt:?}"));
+            routed::select(reader, None, &text, stmt, params)
+        })
+    })?;
+    let plans = capture.plans;
     let rows = rs?.row_count();
     Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")))
 }

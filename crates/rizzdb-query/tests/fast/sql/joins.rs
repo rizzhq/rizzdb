@@ -452,22 +452,22 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
     //    Rows 2501..=2520 are dropped by INNER JOIN, widening the driving window automatically
     //    and returning exact rows 2495 down to 2481 without scanning `products`.
     let pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
-    let inner_rows = pool
-        .run(|| {
-            let SqlResult::Query(rs) = execute_sql(
-                &engine,
-                "SELECT m.id, p.sku, w.code \
+    let inner_rows = super::under(pool.statement(), |st| {
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT m.id, p.sku, w.code \
                  FROM movements m \
                  JOIN products p ON p.id = m.product_id \
                  JOIN warehouses w ON w.id = m.warehouse_id \
                  ORDER BY m.id DESC LIMIT 15 OFFSET 5",
-            )?
-            else {
-                panic!("expected query");
-            };
-            Ok(rs.to_rows())
-        })
-        .unwrap();
+            st,
+        )?
+        else {
+            panic!("expected query");
+        };
+        Ok(rs.to_rows())
+    })
+    .unwrap();
     let expected_inner: Vec<Vec<Value>> = (2_481..=2_495_i64)
         .rev()
         .map(|m| {
@@ -487,22 +487,22 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
     assert_eq!(inner_rows, expected_inner);
 
     // 2. LEFT JOIN preserves orphan/NULL trailing rows at the top of ORDER BY m.id DESC.
-    let left_rows = pool
-        .run(|| {
-            let SqlResult::Query(rs) = execute_sql(
-                &engine,
-                "SELECT m.id, p.sku, w.code \
+    let left_rows = super::under(pool.statement(), |st| {
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT m.id, p.sku, w.code \
                  FROM movements m \
                  LEFT JOIN products p ON p.id = m.product_id \
                  LEFT JOIN warehouses w ON w.id = m.warehouse_id \
                  ORDER BY m.id DESC LIMIT 5",
-            )?
-            else {
-                panic!("expected query");
-            };
-            Ok(rs.to_rows())
-        })
-        .unwrap();
+            st,
+        )?
+        else {
+            panic!("expected query");
+        };
+        Ok(rs.to_rows())
+    })
+    .unwrap();
     assert_eq!(
         left_rows,
         vec![
@@ -516,21 +516,21 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
 
     // 3. Flipped INNER JOIN (`FROM products p JOIN movements m ... ORDER BY m.id DESC LIMIT 5`)
     //    also stays within the 512 KiB pool and returns exact results.
-    let flipped_rows = pool
-        .run(|| {
-            let SqlResult::Query(rs) = execute_sql(
-                &engine,
-                "SELECT m.id, p.sku \
+    let flipped_rows = super::under(pool.statement(), |st| {
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT m.id, p.sku \
                  FROM products p \
                  JOIN movements m ON p.id = m.product_id \
                  ORDER BY m.id DESC LIMIT 5",
-            )?
-            else {
-                panic!("expected query");
-            };
-            Ok(rs.to_rows())
-        })
-        .unwrap();
+            st,
+        )?
+        else {
+            panic!("expected query");
+        };
+        Ok(rs.to_rows())
+    })
+    .unwrap();
     let expected_flipped: Vec<Vec<Value>> = (2_496..=2_500_i64)
         .rev()
         .map(|m| {
@@ -541,23 +541,23 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
     assert_eq!(flipped_rows, expected_flipped);
 
     // 4. Driving table with WHERE filter + 3-way JOIN + LIMIT under tight budget.
-    let filtered_rows = pool
-        .run(|| {
-            let SqlResult::Query(rs) = execute_sql(
-                &engine,
-                "SELECT m.id, p.sku, w.code \
+    let filtered_rows = super::under(pool.statement(), |st| {
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT m.id, p.sku, w.code \
                  FROM movements m \
                  JOIN products p ON p.id = m.product_id \
                  JOIN warehouses w ON w.id = m.warehouse_id \
                  WHERE m.warehouse_id = 3 \
                  ORDER BY m.id DESC LIMIT 4",
-            )?
-            else {
-                panic!("expected query");
-            };
-            Ok(rs.to_rows())
-        })
-        .unwrap();
+            st,
+        )?
+        else {
+            panic!("expected query");
+        };
+        Ok(rs.to_rows())
+    })
+    .unwrap();
     let expected_filtered: Vec<Vec<Value>> = (1..=2_500_i64)
         .rev()
         .filter(|m| m % 3 + 1 == 3)
@@ -644,22 +644,22 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
 
         // 1. Dense lookup filter with filter-only column (status is NOT selected) + ORDER BY +
         //    LIMIT + OFFSET inside a tight 512 KiB pool.
-        let dense = pool
-            .run(|| {
-                let SqlResult::Query(rs) = execute_sql(
-                    &engine,
-                    "SELECT a.id, a.handle, p.tier \
+        let dense = super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+                &engine,
+                "SELECT a.id, a.handle, p.tier \
                      FROM accounts a \
                      JOIN profiles p ON p.user_id = a.id \
                      WHERE p.status = 'active' \
                      ORDER BY a.id ASC LIMIT 10 OFFSET 5",
-                )?
-                else {
-                    panic!("expected query");
-                };
-                Ok(rs.to_rows())
-            })
-            .unwrap();
+                st,
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
         let expected_dense: Vec<Vec<Value>> = (1..=50_i64)
             .filter(|id| id % 10 != 0)
             .skip(5)
@@ -677,22 +677,22 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
 
         // 2. Sparse lookup filter requiring window widening (`tier = 'vip'` matches 1 in 25),
         //    still bounded within 512 KiB.
-        let sparse = pool
-            .run(|| {
-                let SqlResult::Query(rs) = execute_sql(
-                    &engine,
-                    "SELECT a.id, p.status \
+        let sparse = super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+                &engine,
+                "SELECT a.id, p.status \
                      FROM accounts a \
                      JOIN profiles p ON p.user_id = a.id \
                      WHERE p.tier = 'vip' AND p.status = 'active' \
                      ORDER BY a.id ASC LIMIT 12",
-                )?
-                else {
-                    panic!("expected query");
-                };
-                Ok(rs.to_rows())
-            })
-            .unwrap();
+                st,
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
         let expected_sparse: Vec<Vec<Value>> = (1..=5_000_i64)
             .filter(|id| id % 25 == 0 && id % 10 != 0)
             .take(12)
@@ -729,21 +729,21 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
 
         // 4. LEFT JOIN with ON-clause filter on lookup table keeps driving rows with NULLs
         //    when the lookup filter fails, while WHERE on right table filters out NULLs.
-        let left_on = pool
-            .run(|| {
-                let SqlResult::Query(rs) = execute_sql(
-                    &engine,
-                    "SELECT a.id, p.status \
+        let left_on = super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+                &engine,
+                "SELECT a.id, p.status \
                      FROM accounts a \
                      LEFT JOIN profiles p ON p.user_id = a.id AND p.status = 'active' \
                      ORDER BY a.id ASC LIMIT 12",
-                )?
-                else {
-                    panic!("expected query");
-                };
-                Ok(rs.to_rows())
-            })
-            .unwrap();
+                st,
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
         let expected_left_on: Vec<Vec<Value>> = (1..=12_i64)
             .map(|id| {
                 vec![
@@ -811,23 +811,23 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
         );
 
         // 5. Chained 3-way PK lookup join with residual filters on both lookup tables.
-        let chained = pool
-            .run(|| {
-                let SqlResult::Query(rs) = execute_sql(
-                    &engine,
-                    "SELECT e.id, p.tier, r.code \
+        let chained = super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+                &engine,
+                "SELECT e.id, p.tier, r.code \
                      FROM events e \
                      JOIN profiles p ON p.user_id = e.account_id \
                      JOIN regions r ON r.id = e.region_id \
                      WHERE p.status = 'active' AND r.active = true \
                      ORDER BY e.id DESC LIMIT 8",
-                )?
-                else {
-                    panic!("expected query");
-                };
-                Ok(rs.to_rows())
-            })
-            .unwrap();
+                st,
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
         let expected_chained: Vec<Vec<Value>> = (1..=1_000_i64)
             .rev()
             .filter(|&e| {
@@ -857,11 +857,10 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
 
         // 6. Small-side CTE joined to a large filtered PK lookup table (`lookup_by_keys`)
         //    succeeds inside the 512 KiB budget without materializing all 8,000 profiles.
-        let cte_lookup = pool
-            .run(|| {
-                let SqlResult::Query(rs) = execute_sql(
-                    &engine,
-                    "WITH top_ev AS ( \
+        let cte_lookup = super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(
+                &engine,
+                "WITH top_ev AS ( \
                          SELECT account_id, COUNT(*) AS cnt \
                          FROM events WHERE id <= 20 GROUP BY account_id \
                      ) \
@@ -870,13 +869,14 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
                      JOIN profiles p ON p.user_id = t.account_id \
                      WHERE p.status = 'active' \
                      ORDER BY t.account_id ASC",
-                )?
-                else {
-                    panic!("expected query");
-                };
-                Ok(rs.to_rows())
-            })
-            .unwrap();
+                st,
+            )?
+            else {
+                panic!("expected query");
+            };
+            Ok(rs.to_rows())
+        })
+        .unwrap();
         let expected_cte: Vec<Vec<Value>> = (1..=20_i64)
             .map(|e| e * 7)
             .filter(|aid| aid % 10 != 0)
@@ -1159,9 +1159,12 @@ fn join_build_side_is_charged_to_the_query_memory_pool() {
     }
     let sql = "SELECT a.id, b.payload FROM a JOIN b ON a.id = b.id";
     let pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
+    let ro = engine.begin_read_only();
     let err = pool
-        .run(|| rizzdb_query::execute_sql_query(&engine.begin_read_only(), sql))
+        .statement()
+        .run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))
         .unwrap_err();
+    drop(ro);
     assert!(
         matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
         "{err:?}"

@@ -8,7 +8,7 @@ use rizzdb_txn::{Candidates, FacetRequest, FacetSelect, IndexColumn};
 
 use crate::ResultSet;
 use crate::facets::support::bitmap_index_on;
-use crate::kernels::{Layout, select};
+use crate::kernels::Layout;
 use crate::reader::Reader;
 
 use super::bitmap_exec::{
@@ -94,6 +94,7 @@ fn facet_rows_inner(
     offset: usize,
     limit: usize,
 ) -> Result<FacetRows> {
+    let st = reader.statement();
     let mut query = q.clone();
     query.counts.clear();
     query.json_counts.clear();
@@ -198,7 +199,7 @@ fn facet_rows_inner(
                 total += 1;
                 within.insert(batch.row_ids[r].sequence);
             }
-            crate::budget::check()?;
+            st.check_cancel()?;
         }
         if total == 0 || limit == 0 || offset >= total {
             Vec::new()
@@ -214,15 +215,15 @@ fn facet_rows_inner(
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
             total += plan_select(&plan, &batch, &layout)?.len();
-            crate::budget::check()?;
+            st.check_cancel()?;
         }
         Vec::new()
     } else if take_n <= FACET_TOP_K_MAX {
         let orders: std::sync::Arc<[crate::Order]> = keys.iter().map(|(_, o)| *o).collect();
         let mut heap: std::collections::BinaryHeap<FacetSortItem> =
             std::collections::BinaryHeap::with_capacity(take_n.min(256));
-        let mut heap_guard = crate::budget::BudgetGuard::new();
-        let metered = crate::budget::metered();
+        let mut heap_guard = crate::budget::BudgetGuard::new(&st);
+        let metered = st.get().metered();
         let item_bytes = |it: &FacetSortItem| -> usize {
             std::mem::size_of::<FacetSortItem>()
                 + it.key.iter().map(crate::budget::value_bytes).sum::<usize>()
@@ -265,7 +266,7 @@ fn facet_rows_inner(
                     }
                 }
             }
-            crate::budget::check()?;
+            st.check_cancel()?;
         }
         heap.into_sorted_vec()
             .into_iter()
@@ -275,7 +276,7 @@ fn facet_rows_inner(
             .collect()
     } else {
         let mut selected: Vec<(Vec<Value>, RowId)> = Vec::new();
-        let metered = crate::budget::metered();
+        let metered = st.get().metered();
         for batch in candidate_batches(reader, &plan, request.as_ref(), &needed)? {
             let batch = batch?;
             let mut batch_bytes = 0usize;
@@ -297,9 +298,9 @@ fn facet_rows_inner(
                 selected.push((key, batch.row_ids[r]));
             }
             if metered && batch_bytes > 0 {
-                crate::budget::charge_checked(batch_bytes)?;
+                st.get().reserve(batch_bytes)?;
             } else {
-                crate::budget::check()?;
+                st.check_cancel()?;
             }
         }
         selected.sort_by(|(a, ra), (b, rb)| cmp_sort_keys(a, *ra, b, *rb, &keys));
@@ -333,13 +334,13 @@ fn facet_rows_inner(
         fetched_cols.sort_unstable();
         fetched_cols.dedup();
         let fetched_layout = Layout(&fetched_cols);
-        let metered = crate::budget::metered();
-        let mut out_guard = crate::budget::BudgetGuard::new();
+        let metered = st.get().metered();
+        let mut out_guard = crate::budget::BudgetGuard::new(&st);
         for chunk in page.chunks(4_096) {
-            crate::budget::check_cancel()?;
+            st.check_cancel()?;
             // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
             let fetched = reader.fetch_rows_columns(plan.table, chunk, &fetched_cols)?;
-            let mut chunk_guard = crate::budget::BudgetGuard::new();
+            let mut chunk_guard = crate::budget::BudgetGuard::new(&st);
             if metered {
                 chunk_guard.reserve(crate::budget::batch_bytes(&fetched))?;
             }
@@ -374,8 +375,8 @@ fn facet_rows_inner(
         if metered {
             let final_rows = cols.first().map_or(0, |c| c.len());
             drop(out_guard);
-            crate::budget::charge(crate::budget::columns_bytes(&cols, final_rows));
-            crate::budget::check()?;
+            crate::budget::charge(st.get(), crate::budget::columns_bytes(&cols, final_rows));
+            st.check_cancel()?;
         }
     }
     let rows = if cols.first().is_some_and(|c| !c.is_empty()) {
@@ -472,6 +473,7 @@ fn page_of_candidates_by_columns(
     offset: usize,
     limit: usize,
 ) -> Result<Vec<RowId>> {
+    let st = reader.statement();
     let take_n = offset.saturating_add(limit);
     if limit == 0 || set.is_empty() {
         return Ok(Vec::new());
@@ -482,8 +484,8 @@ fn page_of_candidates_by_columns(
     let layout = Layout(&columns);
     if set.len() > 4_096 {
         let orders: std::sync::Arc<[crate::Order]> = keys.iter().map(|(_, o)| *o).collect();
-        let metered = crate::budget::metered();
-        let mut guard = crate::budget::BudgetGuard::new();
+        let metered = st.get().metered();
+        let mut guard = crate::budget::BudgetGuard::new(&st);
         let item_bytes = |key: &[Value]| -> usize {
             std::mem::size_of::<FacetSortItem>()
                 + key.iter().map(crate::budget::value_bytes).sum::<usize>()
@@ -502,17 +504,17 @@ fn page_of_candidates_by_columns(
                 if chunk_ids.is_empty() {
                     break;
                 }
-                crate::budget::check_cancel()?;
+                st.check_cancel()?;
                 // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                 let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
-                let mut batch_guard = crate::budget::BudgetGuard::new();
+                let mut batch_guard = crate::budget::BudgetGuard::new(&st);
                 if metered {
                     batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
                 }
                 profile::count(profile::Counter::SortRows, batch.row_ids.len() as u64);
                 for r in 0..batch.row_ids.len() {
                     if (r & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
+                        st.check_cancel()?;
                     }
                     let key: Vec<Value> = keys
                         .iter()
@@ -566,10 +568,10 @@ fn page_of_candidates_by_columns(
                 if chunk_ids.is_empty() {
                     break;
                 }
-                crate::budget::check_cancel()?;
+                st.check_cancel()?;
                 // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                 let batch = reader.fetch_rows_columns(plan.table, &chunk_ids, &columns)?;
-                let mut batch_guard = crate::budget::BudgetGuard::new();
+                let mut batch_guard = crate::budget::BudgetGuard::new(&st);
                 if metered {
                     batch_guard.reserve(crate::budget::batch_bytes(&batch))?;
                 }
@@ -577,7 +579,7 @@ fn page_of_candidates_by_columns(
                 let mut chunk_bytes = 0usize;
                 for r in 0..batch.row_ids.len() {
                     if (r & 0x3ff) == 0 {
-                        crate::budget::check_cancel()?;
+                        st.check_cancel()?;
                     }
                     let key: Vec<Value> = keys
                         .iter()
@@ -614,15 +616,15 @@ fn page_of_candidates_by_columns(
                 .collect());
         }
     }
-    let mut ids_guard = crate::budget::BudgetGuard::new();
-    if crate::budget::metered() {
+    let mut ids_guard = crate::budget::BudgetGuard::new(&st);
+    if st.get().metered() {
         ids_guard.reserve((set.len() as usize).saturating_mul(std::mem::size_of::<RowId>()))?;
     }
     let ids: Vec<RowId> = set.iter().map(RowId::new).collect();
     // whole-read: the sort needs every candidate's keys; the ids are reserved first and the fetch charges the pool per work batch.
     let batch = reader.fetch_rows_columns(plan.table, &ids, &columns)?;
-    crate::budget::charge_batch(&batch);
-    crate::budget::check()?;
+    crate::budget::charge_batch(st.get(), &batch);
+    st.check_cancel()?;
     // The rows by position: a comparison reads the sort columns in place (no key per row).
     // A sort column of integers without NULLs compares its stored values (their order is
     // the values').
@@ -679,11 +681,11 @@ fn page_of_candidates_by_columns(
     profile::count(profile::Counter::SortRows, u64::from(n));
     let cap = take_n.saturating_mul(2).min(n as usize);
     let mut rows: Vec<u32> = Vec::with_capacity(cap);
-    crate::budget::charge_checked(cap * std::mem::size_of::<u32>())?;
+    st.get().reserve(cap * std::mem::size_of::<u32>())?;
     let mut worst: Option<u32> = None;
     for r in 0..n {
         if (r & 0x3ff) == 0 {
-            crate::budget::check_cancel()?;
+            st.check_cancel()?;
         }
         if let Some(cursor) = after
             && !row_is_after(r as usize, cursor)
@@ -730,6 +732,7 @@ fn page_by_values(
     offset: usize,
     limit: usize,
 ) -> Result<Option<Vec<RowId>>> {
+    let st = reader.statement();
     let Some(&(c, order)) = keys.first() else {
         return Ok(None);
     };
@@ -814,7 +817,7 @@ fn page_by_values(
                     left,
                 )?);
             }
-            crate::budget::check()?;
+            st.check_cancel()?;
         }
         return Ok(Some(page));
     }
@@ -870,7 +873,7 @@ fn page_by_values(
                 )?);
             }
         }
-        crate::budget::check()?;
+        st.check_cancel()?;
     }
     Ok(Some(page))
 }
@@ -968,6 +971,7 @@ fn walk_sorted(
     after: Option<&[Value]>,
     take_n: usize,
 ) -> Result<Option<rizzdb_txn::IndexEntries>> {
+    let st = reader.statement();
     if take_n > WALK_PAGE_MAX || keys.is_empty() {
         return Ok(None);
     }
@@ -1115,7 +1119,7 @@ fn walk_sorted(
                 .into_iter()
                 .map(|(tuple, id)| (tuple[eq_m..eq_m + keys.len()].to_vec(), id))
                 .collect();
-            crate::budget::charge_checked(
+            st.get().reserve(
                 entries
                     .iter()
                     .map(|(tuple, _)| crate::budget::row_values_bytes(tuple).saturating_add(16))
@@ -1175,7 +1179,7 @@ pub(super) fn plan_select(
     batch: &Batch,
     layout: &Layout<'_>,
 ) -> Result<Vec<usize>> {
-    let mut rows = select(plan.filter.as_ref(), batch, layout)?;
+    let mut rows = rizzdb_exec::kernels::select(plan.filter.as_ref(), batch, layout)?;
     if let Some(set) = &plan.rows {
         rows.retain(|&r| set.contains(batch.row_ids[r].sequence));
     }
@@ -1226,12 +1230,13 @@ pub(super) fn candidate_batches<'r>(
     request: Option<&FacetRequest>,
     columns: &'r [ColumnId],
 ) -> Result<BatchIter<'r>> {
+    let st = reader.statement();
     if let Some(r) = request {
         match reader.facet_candidate_ids(r, false) {
             Ok(Some(ids)) => {
                 let table = plan.table;
-                let metered = crate::budget::metered();
-                let mut ids_guard = crate::budget::BudgetGuard::new();
+                let metered = st.get().metered();
+                let mut ids_guard = crate::budget::BudgetGuard::new(&st);
                 if metered {
                     ids_guard.reserve(ids.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 }
@@ -1241,7 +1246,7 @@ pub(super) fn candidate_batches<'r>(
                     if pos >= ids.len() {
                         return None;
                     }
-                    if let Err(e) = crate::budget::check_cancel() {
+                    if let Err(e) = st.check_cancel() {
                         pos = ids.len();
                         return Some(Err(e));
                     }
@@ -1252,7 +1257,7 @@ pub(super) fn candidate_batches<'r>(
                     match reader.fetch_rows_columns(table, chunk, columns) {
                         Ok(batch) => {
                             if metered {
-                                let mut bg = crate::budget::BudgetGuard::new();
+                                let mut bg = crate::budget::BudgetGuard::new(&st);
                                 if let Err(e) = bg.reserve(crate::budget::batch_bytes(&batch)) {
                                     pos = ids.len();
                                     return Some(Err(e));
@@ -1270,8 +1275,8 @@ pub(super) fn candidate_batches<'r>(
             }
             Ok(None) => match reader.try_facet_candidates(r, columns) {
                 Ok(batch) => {
-                    crate::budget::charge_batch(&batch);
-                    crate::budget::check()?;
+                    crate::budget::charge_batch(st.get(), &batch);
+                    st.check_cancel()?;
                     return Ok(Box::new(std::iter::once(Ok(batch))));
                 }
                 Err(Error::NotCovered { .. }) => {}

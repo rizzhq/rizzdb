@@ -123,7 +123,15 @@ impl TableSource {
     fn scan_filters<'a>(&'a self, env: &Env<'a>) -> &'a crate::storage::ScanFilters {
         match self.scan_number.and_then(|i| env.scans.get(i)) {
             Some(cell) => cell.get_or_init(|| {
-                crate::access::with_param_ranges(&self.scan, &self.params, env.params)
+                let mut scan =
+                    crate::access::with_param_ranges(&self.scan, &self.params, env.params);
+                if !scan.text.is_empty() {
+                    let statement = env.rc.statement();
+                    for f in &mut scan.text {
+                        f.statement = statement.clone();
+                    }
+                }
+                scan
             }),
             None => &self.scan,
         }
@@ -620,7 +628,9 @@ impl SelectPlan {
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         match &mut self.source {
             Source::Table(t) => {
-                if !t.params.is_empty() {
+                // A scan with parameter ranges or `LIKE` tests builds its filters per execution:
+                // the ranges take the parameters' values, the tests the statement (ADR-0080).
+                if !t.params.is_empty() || !t.scan.text.is_empty() {
                     t.scan_number = Some(*next);
                     *next += 1;
                 }

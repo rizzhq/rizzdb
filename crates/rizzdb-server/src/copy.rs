@@ -552,12 +552,15 @@ struct ResolvedCopyTarget {
     target_slots: Vec<ColumnId>,
     row_defaults: Vec<Value>,
     compiled: rizzdb_query::CompiledTableConstraints,
+    /// The `COPY` statement: its time for `DEFAULT` and `CHECK` expressions (ADR-0080).
+    statement: Arc<rizzdb_query::Statement>,
 }
 
 fn resolve_copy_target(
     engine: &Engine,
     txn: Option<&OwnedTxn>,
     spec: &CopySpec,
+    statement: &Arc<rizzdb_query::Statement>,
 ) -> Result<ResolvedCopyTarget> {
     let (table_id, catalog_version, def) = if let Some(tx) = txn {
         let tid = tx.table(&spec.table)?;
@@ -601,7 +604,7 @@ fn resolve_copy_target(
             if def.is_dropped(cid) || is_spec {
                 vals.push(Value::Null);
             } else {
-                vals.push(compiled.eval_default(&def, cid)?);
+                vals.push(compiled.eval_default(&def, cid, &**statement)?);
             }
         }
         vals
@@ -614,6 +617,7 @@ fn resolve_copy_target(
         target_slots,
         row_defaults,
         compiled,
+        statement: Arc::clone(statement),
     })
 }
 
@@ -632,26 +636,29 @@ pub(crate) fn handle_copy_from_stdin(
     query_pool: Option<&Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
+    statement: &Arc<rizzdb_query::Statement>,
 ) -> Result<()> {
     if let Some(tx) = txn.as_ref()
         && tx.kind() == rizzdb_txn::TxnKind::ReadOnly
     {
         return Err(Error::ReadOnlyTransaction);
     }
-    rizzdb_query::with_statement_clock(|| {
-        handle_copy_from_stdin_inner(
-            stream,
-            engine,
-            session,
-            txn,
-            spec,
-            shutdown,
-            frame_timeout,
-            query_pool,
-            statement_timeout,
-            cancel_flag,
-        )
-    })
+    let _entered = txn
+        .as_ref()
+        .map(|tx| tx.enter_statement(statement.shared()));
+    handle_copy_from_stdin_inner(
+        stream,
+        engine,
+        session,
+        txn,
+        spec,
+        shutdown,
+        frame_timeout,
+        query_pool,
+        statement_timeout,
+        cancel_flag,
+        statement,
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
@@ -666,8 +673,9 @@ fn handle_copy_from_stdin_inner(
     query_pool: Option<&Arc<QueryMemoryPool>>,
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
+    statement: &Arc<rizzdb_query::Statement>,
 ) -> Result<()> {
-    let target = resolve_copy_target(engine, txn.as_ref(), spec)?;
+    let target = resolve_copy_target(engine, txn.as_ref(), spec, statement)?;
     let deadline = statement_timeout.map(|d| Instant::now() + d);
 
     write_copy_in_response(stream, target.target_slots.len())
@@ -1366,9 +1374,11 @@ impl CopyRecordParser {
                     ),
                 });
             }
-            return Ok(Some(
-                target.compiled.finalize_insert_row(&target.def, full)?,
-            ));
+            return Ok(Some(target.compiled.finalize_insert_row(
+                &target.def,
+                full,
+                &*target.statement,
+            )?));
         }
     }
 
@@ -1630,9 +1640,11 @@ impl CopyRecordParser {
                     ),
                 });
             }
-            return Ok(Some(
-                target.compiled.finalize_insert_row(&target.def, full)?,
-            ));
+            return Ok(Some(target.compiled.finalize_insert_row(
+                &target.def,
+                full,
+                &*target.statement,
+            )?));
         }
     }
 }

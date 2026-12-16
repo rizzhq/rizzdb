@@ -1293,7 +1293,11 @@ fn aggregate_argument_batches_are_charged_to_the_pool() {
         "SELECT g % 3, MAX(REPEAT('x', 10000)) FROM generate_series(1, 2000) g GROUP BY 1",
     ] {
         let pool = rizzdb_query::QueryMemoryPool::new(2 * 1024 * 1024);
-        let err = pool.run(|| execute_sql(&engine, sql)).unwrap_err();
+        let err = {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(&engine, sql, &st)
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{sql}: {err:?}"

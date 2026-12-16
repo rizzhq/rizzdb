@@ -1536,7 +1536,10 @@ fn range_scans_stream_within_the_query_pool() {
             true,
         ),
     ] {
-        let out = pool.run(|| execute_sql(&engine, sql));
+        let out = {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(&engine, sql, &st)
+        };
         if fits {
             assert!(out.is_ok(), "{sql}: {out:?}");
         } else {

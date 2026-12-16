@@ -383,7 +383,7 @@ impl Txn<'_> {
             .fetch_add(1, Ordering::Relaxed);
         // Projected `multi_get`s of at most a work batch each (the storage may decode only
         // `columns`), polling cancellation and charging the query's memory pool between them.
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut out: Option<Batch> = None;
         for part in ids.chunks(self.engine.work_batch().max(1)) {
             budget.grow(0)?;

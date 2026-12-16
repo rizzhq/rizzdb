@@ -144,6 +144,7 @@ impl ScanCounters {
     }
 }
 
+// thread-local: opt-in diagnostic scan counters; they never change a result.
 thread_local! {
     /// The open captures of this thread, innermost last.
     static CAPTURES: RefCell<Vec<ScanStats>> = const { RefCell::new(Vec::new()) };
