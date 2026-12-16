@@ -583,11 +583,11 @@ impl SelectPlan {
             let types = &self.types[..self.visible];
             let out = match keys.as_slice() {
                 [] => None,
-                [key] => match storage.pk_point(t.table, key, &t.columns)? {
+                [key] => match storage.pk_point(t.table, key, &p.read)? {
                     Some(row) => Some(p.emit_row(&row, types)?),
                     None => None,
                 },
-                _ => p.emit(storage.pk_points(t.table, &keys, &t.columns)?, types)?,
+                _ => p.emit(storage.pk_points(t.table, &keys, &p.read)?, types)?,
             };
             return Ok(Box::new(out.map(Ok).into_iter()));
         }
@@ -873,7 +873,9 @@ struct PointGet {
     points: Points,
     /// The key's type.
     dt: DataType,
-    /// The position among the read columns of each output.
+    /// The columns the outputs read, each once: the filter is the key, so it reads none.
+    read: Vec<ColumnId>,
+    /// The position in `read` of each output.
     outputs: Vec<usize>,
 }
 
@@ -887,16 +889,24 @@ impl PointGet {
         }
         let slot = t.slots.iter().position(|c| *c == def.primary_key[0])?;
         let points = t.facts.only_points(slot)?;
+        let mut read = Vec::new();
         let outputs = outputs
             .iter()
             .map(|e| match e {
-                TypedExpr::Column(b) if b.depth == 0 => Some(b.slot.0),
+                TypedExpr::Column(b) if b.depth == 0 => {
+                    let c = t.columns[b.slot.0];
+                    Some(read.iter().position(|r| *r == c).unwrap_or_else(|| {
+                        read.push(c);
+                        read.len() - 1
+                    }))
+                }
                 _ => None,
             })
             .collect::<Option<_>>()?;
         Some(Self {
             points,
             dt: def.columns[def.primary_key[0].index()].data_type,
+            read,
             outputs,
         })
     }

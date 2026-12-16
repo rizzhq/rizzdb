@@ -532,6 +532,13 @@ fn member_values(members: &[Member], dt: DataType, env: &Env<'_>) -> Result<Opti
     let mut out = Vec::with_capacity(members.len());
     for m in members {
         let v = match m {
+            // A bare parameter is its value: nothing to evaluate.
+            Member::Expr(e @ TypedExpr::Param { index, .. }) => {
+                match env.params.get(index.wrapping_sub(1)) {
+                    Some(v) => v.clone(),
+                    None => eval_row(e, &[], &[], env)?,
+                }
+            }
             Member::Expr(e) => eval_row(e, &[], &[], env)?,
             Member::Value(v) => v.clone(),
         };
@@ -543,8 +550,10 @@ fn member_values(members: &[Member], dt: DataType, env: &Env<'_>) -> Result<Opti
         }
         out.push(v);
     }
-    out.sort();
-    out.dedup();
+    if out.len() > 1 {
+        out.sort();
+        out.dedup();
+    }
     Ok(Some(out))
 }
 
