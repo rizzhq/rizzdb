@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::Reservation;
-use rizzdb_core::query_memory::value_bytes;
+use rizzdb_core::query_memory::{columns_bytes, value_bytes};
 use rizzdb_core::{
     Batch, Column, ColumnId, DataType, Error, Result, ResultBatch, RowId, SqlSetKey, TableDef,
     TableId, Value,
@@ -741,6 +741,7 @@ impl SelectPlan {
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
+        held: &mut Reservation<'_>,
     ) -> Option<Result<(Vec<ResultBatch>, Vec<RowId>)>> {
         let t = match &self.source {
             Source::Table(t) if t.fts.is_none() => t,
@@ -749,13 +750,19 @@ impl SelectPlan {
         if let Some(p) = &self.point {
             return Some((|| {
                 let Some(keys) = p.points.values(p.dt, &env)? else {
-                    return self.ids_of_table(env, storage);
+                    return self.ids_of_table(env, storage, held);
                 };
                 env.rc.check_cancel()?;
                 let batch = storage.pk_points(t.table, &keys, &p.read)?;
                 let ids = batch.row_ids.clone();
-                let out = p.emit(batch, &self.types[..self.visible])?;
-                Ok((out.into_iter().collect(), ids))
+                let out: Vec<ResultBatch> = p
+                    .emit(batch, &self.types[..self.visible])?
+                    .into_iter()
+                    .collect();
+                for b in &out {
+                    held.grow(columns_bytes(b.columns(), b.len()))?;
+                }
+                Ok((out, ids))
             })());
         }
         if self.distinct
@@ -765,14 +772,16 @@ impl SelectPlan {
         {
             return None;
         }
-        Some(self.ids_of_table(env, storage))
+        Some(self.ids_of_table(env, storage, held))
     }
 
-    /// The filtered, projected rows of a table source with the row id of each.
+    /// The filtered, projected rows of a table source with the row id of each, their bytes
+    /// reserved in `held` as each batch is kept.
     fn ids_of_table<'a>(
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
+        held: &mut Reservation<'_>,
     ) -> Result<(Vec<ResultBatch>, Vec<RowId>)> {
         (|| {
             let (input, exact) = self.open(&env, storage, None, None)?;
@@ -806,7 +815,9 @@ impl SelectPlan {
                     },
                     None => (input, row_ids),
                 };
-                out.push(project(&compiled, input, &env)?);
+                let b = project(&compiled, input, &env)?;
+                held.grow(columns_bytes(b.columns(), b.len()))?;
+                out.push(b);
                 ids.extend(kept);
             }
             Ok((out, ids))
