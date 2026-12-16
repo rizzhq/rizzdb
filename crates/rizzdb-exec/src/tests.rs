@@ -1324,3 +1324,25 @@ fn an_ordered_read_runs_the_filter_and_stops_at_the_limit() {
     );
     assert!(err.is_err(), "{err:?}");
 }
+
+#[test]
+fn a_derived_table_that_renames_and_filters_reads_the_table_by_key() {
+    let e = indexed(false);
+    for sql in [
+        "SELECT * FROM (SELECT k AS i, v FROM t WHERE v = 'w') d WHERE d.i = 4001",
+        "WITH d (i, w) AS (SELECT k, v FROM t) SELECT i FROM d WHERE i = 4001 AND w = 'w'",
+    ] {
+        let (rows, reads) = spy(&e, sql, &[]);
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!(rows[0][0], Value::Int64(4001), "{sql}");
+        assert_eq!(reads, ["points 1"], "{sql}");
+    }
+    // A derived table that keeps a limit is read as it is.
+    let (rows, reads) = spy(
+        &e,
+        "SELECT * FROM (SELECT k FROM t ORDER BY k LIMIT 3) d WHERE d.k = 1",
+        &[],
+    );
+    assert_eq!(ints(&rows), [1]);
+    assert_ne!(reads, ["points 1"]);
+}
