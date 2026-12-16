@@ -1377,7 +1377,34 @@ fn pull_guarded(
                 pull_guarded(x, width, pulled, path.as_deref(), ok);
             }
         }
-        TypedExpr::Case { .. } => *ok = false,
+        TypedExpr::Case {
+            operand: Some(operand),
+            branches,
+            else_expr,
+            ..
+        } => {
+            // `CASE x WHEN v THEN r` takes the first branch where `x = v` is true; the `WHEN`
+            // values are read only when `x` is not `NULL`.
+            pull_guarded(operand, width, pulled, guard, ok);
+            let not_null = guard_condition(operand)
+                .map(|x| TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(x)))));
+            let mut path = guard.map(<[TypedExpr]>::to_vec);
+            for (value, result) in branches.iter_mut() {
+                let compared = extend(path.as_deref(), not_null.clone());
+                pull_guarded(value, width, pulled, compared.as_deref(), ok);
+                let cond = TypedExpr::Cmp {
+                    op: rizzdb_core::ast::CmpOp::Eq,
+                    lhs: Box::new(operand.as_ref().clone()),
+                    rhs: Box::new(value.clone()),
+                };
+                let then = extend(path.as_deref(), guard_condition(&cond));
+                pull_guarded(result, width, pulled, then.as_deref(), ok);
+                path = extend(path.as_deref(), taken_unless(&cond, true));
+            }
+            if let Some(x) = else_expr {
+                pull_guarded(x, width, pulled, path.as_deref(), ok);
+            }
+        }
         _ => e.for_each_child_mut(|c| pull_guarded(c, width, pulled, guard, ok)),
     }
 }
@@ -1389,7 +1416,8 @@ fn extend(guard: Option<&[TypedExpr]>, cond: Option<TypedExpr>) -> Option<Vec<Ty
     Some(g)
 }
 
-/// `cond` as a guard: `None` when it holds a subquery (its value is a column only later).
+/// `cond` as a guard: `None` when it holds a subquery. A subquery pulled before is a column by
+/// now, which the apply computes before the subqueries after it.
 fn guard_condition(cond: &TypedExpr) -> Option<TypedExpr> {
     let mut sub = false;
     crate::select::walk(cond, |n| sub |= subquery_of(n).is_some());
@@ -1689,7 +1717,8 @@ impl Apply {
             let b = b?;
             let n = b.len();
             let mut cols = b.into_columns();
-            let mut added = Vec::with_capacity(self.subs.len());
+            // Each subquery's column joins the row as soon as it is computed: a later one's
+            // guard may read it (a `CASE` branch under a condition that is a subquery).
             for (c, memo) in self.subs.iter().zip(memo.iter_mut()) {
                 let mut out = Column::with_capacity(c.sub_type(), n);
                 for i in 0..n {
@@ -1742,9 +1771,8 @@ impl Apply {
                     out.try_push(&v)
                         .map_err(|message| Error::InvalidQuery { message })?;
                 }
-                added.push(out);
+                cols.push(out);
             }
-            cols.extend(added);
             Ok(ResultBatch::new(cols))
         })))
     }

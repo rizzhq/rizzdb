@@ -1,7 +1,7 @@
 ---
 id: ISS-zsh6
 title: "Switch to the new engine and delete the old routes and their lints"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-f7e6, ISS-91rr, ISS-dhc0, ISS-9nt9, ISS-k3cj, ISS-1rk4]

@@ -4221,6 +4221,37 @@ fn sql_semantics_hardening_regression() {
             vec![Value::Int64(3), Value::Int64(-1)],
         ]
     );
+    // A branch whose condition is itself a correlated subquery, and the operand form of CASE:
+    // the multi-row subquery still runs only on row 1.
+    let expected = vec![
+        vec![Value::Int64(1), Value::Int64(100)],
+        vec![Value::Int64(2), Value::Int64(-1)],
+        vec![Value::Int64(3), Value::Int64(-1)],
+    ];
+    for sql in [
+        "SELECT p.id, CASE WHEN (SELECT COUNT(*) FROM children c WHERE c.pid = p.id) = 1 \
+                      THEN (SELECT c.x FROM children c WHERE c.pid = p.id) ELSE -1 END \
+         FROM parents p ORDER BY p.id",
+        "SELECT p.id, CASE p.id WHEN 1 THEN (SELECT c.x FROM children c WHERE c.pid = p.id) \
+                      ELSE -1 END \
+         FROM parents p ORDER BY p.id",
+    ] {
+        assert_eq!(query_rows(&engine, sql), expected, "{sql}");
+    }
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT p.id, CASE (SELECT COUNT(*) FROM children c WHERE c.pid = p.id) \
+                          WHEN 1 THEN (SELECT c.x FROM children c WHERE c.pid = p.id) \
+                          WHEN 2 THEN p.val END \
+             FROM parents p ORDER BY p.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Int64(100)],
+            vec![Value::Int64(2), Value::Int64(10)],
+            vec![Value::Int64(3), Value::Int64(50)],
+        ]
+    );
     // Correlated IN (SELECT ...) + uncorrelated IN alongside correlated EXISTS.
     assert_eq!(
         query_rows(
