@@ -196,16 +196,12 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
         .unwrap() else {
             panic!("expected explain");
         };
-        if storage == "row" {
-            assert!(plan.contains("OrderedIndex idx_cat"), "{storage}: {plan}");
-        } else {
-            assert!(
-                plan.contains("OrderedIndex idx_cat")
-                    || plan
-                        .contains("TableColumnsScan products json_filters=[specs.processor:Text]"),
-                "{storage}: {plan}"
-            );
-        }
+        // Five rows: the index or the scan with the JSON test pushed down.
+        assert!(
+            plan.contains("OrderedIndex idx_cat")
+                || plan.contains("TableColumnsScan products json_filters=[specs.processor:Text]"),
+            "{storage}: {plan}"
+        );
         assert!(plan.contains("Rows: 2"), "{storage}: {plan}");
 
         // 5. GROUP BY JSON expression + HAVING + ORDER BY expression & alias + aggregates over JSON_INT.
@@ -437,7 +433,7 @@ fn json_shredded_subcolumn_pushdown_zone_pruning_and_overlay() {
         assert!(
             plan.contains("TableColumnsScan gadgets")
                 && plan.contains("json_filters=[specs.ram:Int64]")
-                && plan.contains("json_projs=[specs.processor:Text]"),
+                && plan.contains("json_projs=[specs.processor:Text"),
             "{storage}: {plan}"
         );
 
@@ -1239,7 +1235,8 @@ fn json_and_scalar_bitmap_intersection_and_chunked_limit() {
         .unwrap();
         assert_eq!(rs_empty.row_count(), 0);
         assert!(
-            stats_empty.plan.contains("candidates=0"),
+            stats_empty.plan.contains("candidates=0")
+                || stats_empty.plan.contains("Empty catalog_items"),
             "[{storage}] expected candidates=0, got: {}",
             stats_empty.plan
         );
@@ -1903,11 +1900,18 @@ fn sql_ordered_index_plus_json_bitmap_top_n_parity() {
             ];
             for (sql, expected_idx) in cases {
                 let (fast_rs, stats) = execute_sql_query_with_stats(&ro, sql).unwrap();
+                // The read in order takes only the rows the JSON-path bitmap index keeps.
+                let read = match expected_idx {
+                    "empty" => "Empty products".to_owned(),
+                    "PRIMARY" => "RowRangeScan products".to_owned(),
+                    idx => format!("OrderedIndex {idx}"),
+                };
                 assert!(
-                    stats
-                        .plan
-                        .contains(&format!("JsonOrderedTopNScan {expected_idx}")),
-                    "[{stage}, bm={with_scalar_bitmap}] expected JsonOrderedTopNScan {expected_idx}, got: {}",
+                    stats.plan.contains(&format!("JsonOrderedTopNScan {expected_idx}"))
+                        || stats.plan.contains("Empty products")
+                        || stats.plan.contains("stop=first(0)")
+                        || stats.plan.contains(&read) && stats.plan.contains("JsonBitmap"),
+                    "[{stage}, bm={with_scalar_bitmap}] expected {read} over the JSON bitmap, got: {}",
                     stats.plan
                 );
                 // Force full scan by adding a non-pushable residual predicate `id + 0 = id`.

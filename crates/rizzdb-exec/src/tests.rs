@@ -373,6 +373,13 @@ impl Storage for Spy<'_> {
             .push(format!("json {}", preds.len()));
         Storage::json_bitmap(self.txn, i, preds)
     }
+    fn bitmap_rows(
+        &self,
+        s: &crate::storage::BitmapScan,
+    ) -> Result<Option<rizzdb_txn::Candidates>> {
+        self.reads.borrow_mut().push("bitmap rows".to_owned());
+        Storage::bitmap_rows(self.txn, s)
+    }
     fn fts_matched(
         &self,
         index: &str,

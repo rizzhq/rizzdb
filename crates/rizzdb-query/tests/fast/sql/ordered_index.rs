@@ -1340,7 +1340,11 @@ fn order_by_nulls_first_last_and_index_pushdown() {
         // Enough rows that reading two index entries costs less than scanning the table.
         let rows: Vec<String> = (100..2_100)
             .map(|i| {
-                let v = if i % 2 == 0 { "NULL".to_owned() } else { i.to_string() };
+                let v = if i % 2 == 0 {
+                    "NULL".to_owned()
+                } else {
+                    i.to_string()
+                };
                 format!("({i}, {v}, {i}, NULL)")
             })
             .collect();
