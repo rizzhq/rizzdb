@@ -195,7 +195,7 @@ fn prepare_write(
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    match rizzdb_exec::prepare_write(&bound, txn) {
+    match rizzdb_exec::prepare_write(bound, txn) {
         Err(e) => Some(Err(e)),
         // A write reads the transaction alone: no catalog views or catalog functions.
         Ok(Some(p))

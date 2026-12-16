@@ -1,7 +1,7 @@
 ---
 id: ISS-dhc0
 title: "New engine: per-statement bind and plan cost of unprepared writes"
-status: planned
+status: in-progress
 priority: P1
 milestone: MS-0038
 depends: [ISS-b98m]

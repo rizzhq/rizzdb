@@ -114,33 +114,30 @@ pub struct PreparedWrite {
 /// # Errors
 ///
 /// `InvalidQuery` for `ON CONFLICT` columns no unique constraint matches.
-pub fn prepare_write(stmt: &BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
+pub fn prepare_write(stmt: BoundStatement, writer: &dyn Writer) -> Result<Option<PreparedWrite>> {
     Ok(match stmt {
-        BoundStatement::Delete(d) => {
-            let mut d = (**d).clone();
+        BoundStatement::Delete(mut d) => {
             decorrelate::decorrelate(&mut d.target);
-            dml::plan_delete(&d, writer).map(|plan| PreparedWrite {
-                params: d.params.clone(),
+            dml::plan_delete(&mut d, writer).map(|plan| PreparedWrite {
+                params: std::mem::take(&mut d.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })
         }
-        BoundStatement::Update(u) => {
-            let mut u = (**u).clone();
+        BoundStatement::Update(mut u) => {
             decorrelate::decorrelate(&mut u.target);
-            dml::plan_update(&u, writer).map(|plan| PreparedWrite {
-                params: u.params.clone(),
+            dml::plan_update(&mut u, writer).map(|plan| PreparedWrite {
+                params: std::mem::take(&mut u.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })
         }
-        BoundStatement::Insert(i) => {
-            let mut i = (**i).clone();
+        BoundStatement::Insert(mut i) => {
             if let rizzdb_sql::BoundInsertSource::Select(sel) = &mut i.source {
                 decorrelate::decorrelate(sel);
             }
             dml::plan_insert(&i, writer)?.map(|plan| PreparedWrite {
-                params: i.params.clone(),
+                params: std::mem::take(&mut i.params),
                 calls: Calls::of(|names| plan.calls(names)),
                 plan,
             })

@@ -258,7 +258,7 @@ fn plan_write(
     let parsed = rizzdb_sql::Parsed::from_ast(stmt.clone(), params.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
     // A write reads the transaction alone: no catalog views or catalog functions.
-    Ok(rizzdb_exec::prepare_write(&bound, txn)?
+    Ok(rizzdb_exec::prepare_write(bound, txn)?
         .filter(|p| !p.calls_catalog() && !p.tables().any(pg_catalog::CatalogView::is_view))
         .map(Arc::new))
 }

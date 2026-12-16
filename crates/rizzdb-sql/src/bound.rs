@@ -626,6 +626,12 @@ fn bind_insert(
                             {
                                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
                             }
+                            // A literal the column takes as it is: nothing to bind or coerce.
+                            InsertValue::Expr(SqlExpr::Literal(v))
+                                if matches!(v, Value::Null) || ty.admits(v) =>
+                            {
+                                BoundAssign::Literal(v.clone())
+                            }
                             InsertValue::Expr(e) => {
                                 hint_param(e, ty, params);
                                 BoundAssign::Expr(constant.bind_inferring(

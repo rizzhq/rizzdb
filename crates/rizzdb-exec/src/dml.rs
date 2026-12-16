@@ -201,8 +201,9 @@ impl Capture {
 /// Plans the target rows `target` (the live columns), with the positions `key` of the primary
 /// key among them. With `key_only` and a primary key, the plan reads only the key: the write
 /// reads the rest of a row from storage as it needs it.
+/// Plans the target query; with `key_only` it is narrowed in place to the key columns.
 fn plan_target(
-    target: &rizzdb_sql::BoundSelect,
+    target: &mut rizzdb_sql::BoundSelect,
     key: Vec<usize>,
     key_only: bool,
 ) -> Option<(Statement, Vec<usize>)> {
@@ -216,24 +217,28 @@ fn plan_target(
             key,
         ));
     }
-    let mut narrowed = if subquery::plain(target) {
-        target.clone()
+    let mut inlined;
+    let narrowed = if subquery::plain(target) {
+        target
     } else {
-        subquery::inline_ctes(target)?
+        inlined = subquery::inline_ctes(target)?;
+        &mut inlined
     };
-    let projections = std::mem::take(&mut narrowed.projections);
-    narrowed.projections = key.iter().map(|&i| projections[i].clone()).collect();
+    narrowed.projections = key
+        .iter()
+        .map(|&i| narrowed.projections[i].clone())
+        .collect();
     narrowed.output_schema = key
         .iter()
-        .map(|&i| target.output_schema[i].clone())
+        .map(|&i| narrowed.output_schema[i].clone())
         .collect();
     let columns = narrowed.output_schema.clone();
-    let plan = subquery::plan(&narrowed, &columns)?;
+    let plan = subquery::plan(narrowed, &columns)?;
     Some((plan, (0..key.len()).collect()))
 }
 
 /// Plans `d`, or `None` when an expression's shape is not covered.
-pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write> {
+pub(crate) fn plan_delete(d: &mut BoundDelete, writer: &dyn Writer) -> Option<Write> {
     let live: Vec<_> = d.def.live_columns().map(|(id, _)| id).collect();
     let key = d
         .def
@@ -245,7 +250,7 @@ pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write>
         Some(r) => Some(Returning::of(r, &d.def)?),
         None => None,
     };
-    let (target, key) = plan_target(&d.target, key, returning.is_none())?;
+    let (target, key) = plan_target(&mut d.target, key, returning.is_none())?;
     Some(Write::Delete(Box::new(Delete {
         table: d.table,
         def: d.def.clone(),
@@ -257,7 +262,7 @@ pub(crate) fn plan_delete(d: &BoundDelete, writer: &dyn Writer) -> Option<Write>
 }
 
 /// Plans `u`, or `None` when an expression's shape is not covered.
-pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write> {
+pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Write> {
     let def = &u.def;
     let changed: Vec<ColumnId> = u.assignments.iter().map(|(id, _)| *id).collect();
     let child_keys = def
@@ -286,7 +291,7 @@ pub(crate) fn plan_update(u: &BoundUpdate, writer: &dyn Writer) -> Option<Write>
         Some(r) => Some(Returning::of(r, def)?),
         None => None,
     };
-    let (target, key) = plan_target(&u.target, key, returning.is_none())?;
+    let (target, key) = plan_target(&mut u.target, key, returning.is_none())?;
     Some(Write::Update(Box::new(Update {
         table: u.table,
         def: def.clone(),
