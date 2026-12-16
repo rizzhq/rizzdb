@@ -139,6 +139,10 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
             .joins
             .iter()
             .any(|j| j.on.as_ref().is_some_and(|e| escapes(e, 0)))
+        || std::iter::once(sub.from.as_ref())
+            .flatten()
+            .chain(sub.joins.iter().map(|j| &j.right))
+            .any(from_escapes)
     {
         return None;
     }
@@ -245,6 +249,16 @@ fn lift_slots(e: &mut TypedExpr, width: usize, ok: &mut bool) {
 }
 
 /// Whether `e`, at nesting `n` below the subquery, reads a row outside the subquery.
+/// Whether a `FROM` item reads the outer row (a table function's argument, a derived table's
+/// clause): it is then no input of its own for a join.
+fn from_escapes(f: &BoundFrom) -> bool {
+    match f {
+        BoundFrom::TableFunc { args, .. } => args.iter().any(|a| escapes(a, 0)),
+        BoundFrom::Subquery { query, .. } => select_escapes(query, 1),
+        _ => false,
+    }
+}
+
 fn escapes(e: &TypedExpr, n: u16) -> bool {
     let mut out = false;
     crate::select::walk(e, |x| match x {

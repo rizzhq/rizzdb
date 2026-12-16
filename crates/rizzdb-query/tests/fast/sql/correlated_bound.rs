@@ -190,3 +190,131 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
         assert_eq!(pool.used(), 0, "{sql}");
     }
 }
+
+#[test]
+fn a_subquery_under_case_and_or_runs_only_where_its_branch_is_taken() {
+    // `(SELECT i.id FROM cb_i i WHERE i.o = o.id)` returns two rows for `o.id = 1`, an error
+    // wherever it runs for that row.
+    let e = engine();
+    let sub = "(SELECT i.id FROM cb_i i WHERE i.o = o.id)";
+    let cases = [
+        (
+            format!(
+                "SELECT o.id, CASE WHEN o.id = 2 THEN {sub} ELSE -1 END FROM cb_o o ORDER BY o.id"
+            ),
+            vec![
+                (1, Value::Int64(-1)),
+                (2, Value::Int64(20)),
+                (3, Value::Int64(-1)),
+            ],
+        ),
+        (
+            format!(
+                "SELECT o.id, CASE WHEN o.id = 1 THEN -1 WHEN o.n > 0 THEN {sub} END \
+                 FROM cb_o o ORDER BY o.id"
+            ),
+            vec![
+                (1, Value::Int64(-1)),
+                (2, Value::Int64(20)),
+                (3, Value::Null),
+            ],
+        ),
+        (
+            format!("SELECT o.id, o.id <> 1 AND {sub} = 20 FROM cb_o o ORDER BY o.id"),
+            vec![
+                (1, Value::Bool(false)),
+                (2, Value::Bool(true)),
+                (3, Value::Null),
+            ],
+        ),
+        (
+            format!("SELECT o.id, o.id = 1 OR {sub} = 20 FROM cb_o o ORDER BY o.id"),
+            vec![
+                (1, Value::Bool(true)),
+                (2, Value::Bool(true)),
+                (3, Value::Null),
+            ],
+        ),
+        (
+            format!("SELECT o.id, 0 FROM cb_o o WHERE o.id = 1 OR {sub} = 20 ORDER BY o.id"),
+            vec![(1, Value::Int64(0)), (2, Value::Int64(0))],
+        ),
+    ];
+    for (sql, want) in cases {
+        let want: Vec<Vec<Value>> = want
+            .into_iter()
+            .map(|(id, v)| vec![Value::Int64(id), v])
+            .collect();
+        assert_eq!(query_rows(&e, &sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn a_correlated_in_and_a_subquery_in_an_aggregate_argument_read_each_row() {
+    let e = engine();
+    let cases = [
+        (
+            "SELECT o.id, o.n IN (SELECT i.o FROM cb_i i WHERE i.o <= o.id) FROM cb_o o \
+             ORDER BY o.id",
+            vec![
+                vec![Value::Int64(1), Value::Bool(false)],
+                vec![Value::Int64(2), Value::Bool(true)],
+                vec![Value::Int64(3), Value::Bool(false)],
+            ],
+        ),
+        (
+            "SELECT o.id, o.n NOT IN (SELECT i.o FROM cb_i i WHERE i.o <= o.id) FROM cb_o o \
+             ORDER BY o.id",
+            vec![
+                vec![Value::Int64(1), Value::Bool(true)],
+                vec![Value::Int64(2), Value::Bool(false)],
+                vec![Value::Int64(3), Value::Bool(true)],
+            ],
+        ),
+        (
+            "SELECT SUM((SELECT COUNT(*) FROM cb_i i WHERE i.o = o.id)) FROM cb_o o",
+            vec![vec![Value::Int64(3)]],
+        ),
+        (
+            "SELECT o.n > 0, STRING_AGG(DISTINCT CAST((SELECT MAX(i.id) FROM cb_i i \
+             WHERE i.o = o.id) AS TEXT), ',') FROM cb_o o GROUP BY o.n > 0 ORDER BY 1",
+            vec![
+                vec![Value::Bool(false), Value::Null],
+                vec![Value::Bool(true), Value::text("11,20")],
+            ],
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(query_rows(&e, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn a_union_arm_with_a_correlated_subquery_runs_per_row_of_its_arm() {
+    let e = engine();
+    let sql = "SELECT o.id, (SELECT COUNT(*) FROM cb_i i WHERE i.o = o.id) FROM cb_o o \
+               UNION ALL SELECT o.id + 10, CASE WHEN o.id = 2 THEN \
+               (SELECT i.id FROM cb_i i WHERE i.o = o.id) ELSE -1 END FROM cb_o o \
+               ORDER BY 1";
+    let rows: Vec<(i64, i64)> = vec![(1, 2), (2, 1), (3, 0), (11, -1), (12, 20), (13, -1)];
+    let want: Vec<Vec<Value>> = rows
+        .into_iter()
+        .map(|(a, b)| vec![Value::Int64(a), Value::Int64(b)])
+        .collect();
+    assert_eq!(query_rows(&e, sql), want);
+}
+
+#[test]
+fn a_joined_table_function_reads_the_outer_row() {
+    let e = engine();
+    let sql = "SELECT o.id, (SELECT g.v FROM cb_i i, generate_series(1, o.n) AS g(v) \
+               WHERE i.o = o.id ORDER BY g.v DESC LIMIT 1) FROM cb_o o ORDER BY o.id";
+    assert_eq!(
+        query_rows(&e, sql),
+        vec![
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(1)],
+            vec![Value::Int64(3), Value::Null],
+        ]
+    );
+}

@@ -3,7 +3,7 @@ id: ADR-0079
 title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
 status: accepted
 created: 2026-12-15
-issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb]
+issues: [ISS-7zqe, ISS-zrk8, ISS-kwcs, ISS-rsr8, ISS-b98m, ISS-k3xb, ISS-91rr]
 ---
 
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
@@ -187,3 +187,23 @@ The input contract is in place in `rizzdb-sql` (`bound.rs`):
   reads it; every other column keeps strict comparison typing.
 - Writes that read a view or call a catalog function stay on the old engine (they have no
   differential), and so do writes that read the clock.
+
+### 2026-12-16, ISS-91rr
+
+- A correlated subquery under `CASE`, `AND` or `OR` is applied with a guard: the conditions
+  under which the evaluator's short circuit reaches it (earlier `WHEN`s not true and its own
+  true; `AND`'s left operand not false; `OR`'s not true). The apply runs it only for rows where
+  the guard holds and yields `NULL` elsewhere, so a subquery that errors for rows whose branch is
+  not taken never runs for them. A condition that itself holds a subquery is no guard: that
+  shape stays uncovered.
+- A correlated `[NOT] IN` outside a `WHERE` conjunct is applied: the subquery's rows are read
+  once per distinct outer value and the input row's left operand tested against them with
+  `IN`'s three-valued rules.
+- A correlated subquery inside an aggregate's argument reads the aggregated rows: it is pulled
+  below the aggregation like any row's subquery. One outside every aggregate reads the groups.
+- A `UNION` arm with a correlated subquery is a derived table of its own; a `WITH` item read
+  from a statement nested below the one that defines it has its outer reads shifted by the
+  nesting between them.
+- Rules both engines raise come from one place: an aggregate of outer columns only in a
+  subquery is `Unsupported` (`rizzdb_exec::check_outer_aggregates`), and an ungrouped column
+  read by a subquery of a grouped statement is the binder's grouping error, raised at prepare.

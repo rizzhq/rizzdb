@@ -144,7 +144,7 @@ fn uncovered_shapes_prepare_to_none() {
         |sql: &str| rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
     assert!(
         prepare(&bind(
-            "SELECT a.k IN (SELECT b.n FROM t b WHERE b.k = a.k) FROM t a"
+            "SELECT COUNT(*) FROM t a GROUP BY (SELECT b.n FROM t b WHERE b.k = a.k)"
         ))
         .unwrap()
         .is_none()
