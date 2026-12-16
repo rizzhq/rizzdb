@@ -233,7 +233,9 @@ fn fuzz_corpus_fts_decoder_replay_and_mutations() {
     for (name, bytes) in &expected {
         let (_, idx) = FtsIndex::decode_with_ts(name, bytes)
             .unwrap_or_else(|e| panic!("baseline FTS seed `{name}` failed decode: {e}"));
-        let _ = idx.search("alpha", None, 5).unwrap();
+        let _ = idx
+            .search("alpha", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 })
+            .unwrap();
     }
 
     run_decoder_fuzz_suite(

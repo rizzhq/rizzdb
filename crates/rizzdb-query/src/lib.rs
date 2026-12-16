@@ -62,8 +62,7 @@ mod reader;
 pub mod sql;
 
 pub use budget::{
-    CancelToken, ExecCtx, ExecCtxGuard, MemoryReservation, QueryMemoryPool,
-    estimate_result_set_bytes, with_query_control, with_query_control_hook,
+    DisconnectCheck, MemoryReservation, QueryMemoryPool, Statement, estimate_result_set_bytes,
 };
 pub use facets::{
     BitmapCond, FacetBy, FacetPath, FacetQuery, FacetRows, JsonFacetRange, explain_facets,
@@ -80,6 +79,6 @@ pub use rizzdb_exec::kernels::{group_key_values, kernel_rows};
 pub use sql::{
     CompiledTableConstraints, InsertFkValidator, Parsed, PreparedDescription, PreparedSql,
     SqlQueryStats, SqlResult, StatementKind, StreamItem, check_row_foreign_keys, execute_sql,
-    execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, parse, prepare_sql,
-    with_statement_clock,
+    execute_sql_in_txn, execute_sql_query, execute_sql_query_with_stats, execute_sql_with, parse,
+    prepare_sql, prepare_sql_with,
 };

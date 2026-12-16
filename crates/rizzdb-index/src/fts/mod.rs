@@ -22,6 +22,7 @@
 //!   title-field weighting (`tf_body + 2 * tf_title`), and exact Block-Max WAND over 128-doc
 //!   blocks.
 
+use rizzdb_core::ctx::Resources;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc as StdArc;
@@ -1581,6 +1582,7 @@ impl FtsIndex {
         skip_exact: bool,
         need_title: bool,
         exclude: Option<&RoaringBitmap>,
+        res: &dyn Resources,
     ) -> Result<Vec<(Box<str>, PostingPair)>> {
         let mut out: Vec<(Box<str>, PostingPair)> = Vec::new();
         let has_delta = !self.postings.is_empty();
@@ -1591,7 +1593,7 @@ impl FtsIndex {
         {
             let mut bi = seg.first_block_for_prefix(prefix);
             'blocks: while bi < seg.blocks.len() {
-                rizzdb_core::check_query_cancel()?;
+                res.check_cancel()?;
                 if bi > 0
                     && !seg.blocks[bi].first_term.starts_with(prefix)
                     && seg.blocks[bi].first_term.as_ref() > prefix
@@ -1652,7 +1654,7 @@ impl FtsIndex {
                 .enumerate()
             {
                 if (scanned & 0xff) == 0 {
-                    rizzdb_core::check_query_cancel()?;
+                    res.check_cancel()?;
                 }
                 if !term.starts_with(prefix) {
                     break;
@@ -1774,6 +1776,7 @@ impl FtsIndex {
         tok: &str,
         need_title: bool,
         exclude: Option<&RoaringBitmap>,
+        res: &dyn Resources,
     ) -> Result<Vec<(Box<str>, PostingPair)>> {
         let mut matches: Vec<(Box<str>, PostingPair)> = Vec::new();
         let mut visited: HashSet<Box<str>> = HashSet::new();
@@ -1796,7 +1799,7 @@ impl FtsIndex {
                 hit_blocks.sort_unstable();
                 let auto = Lev1Automaton::new(tok.as_bytes());
                 for bi in hit_blocks {
-                    rizzdb_core::check_query_cancel()?;
+                    res.check_cancel()?;
                     let block = seg.read_dict_block(bi)?;
                     for e in block.iter() {
                         let is_hit = match &auto {
@@ -1835,7 +1838,7 @@ impl FtsIndex {
                 }
             } else {
                 for bi in 0..seg.blocks.len() {
-                    rizzdb_core::check_query_cancel()?;
+                    res.check_cancel()?;
                     let block = seg.read_dict_block(bi)?;
                     for e in block.iter() {
                         if within_edit_distance_one(tok, e.term.as_ref())
@@ -1863,27 +1866,32 @@ impl FtsIndex {
         }
 
         let mut delta_err: Option<Error> = None;
-        collect_btree_typo_terms(&self.postings, tok, |term| {
-            if !visited.contains(term) {
-                match self.resolve_exact_term(term, need_title) {
-                    Ok(Some(pair)) => {
-                        visited.insert(Box::from(term));
-                        if let Some(filtered) = subtract_opt_docs(pair, exclude) {
-                            matches.push((Box::from(term), filtered));
-                            if matches.len() >= MAX_TYPO_EXPANSIONS {
-                                return false;
+        collect_btree_typo_terms(
+            &self.postings,
+            tok,
+            |term| {
+                if !visited.contains(term) {
+                    match self.resolve_exact_term(term, need_title) {
+                        Ok(Some(pair)) => {
+                            visited.insert(Box::from(term));
+                            if let Some(filtered) = subtract_opt_docs(pair, exclude) {
+                                matches.push((Box::from(term), filtered));
+                                if matches.len() >= MAX_TYPO_EXPANSIONS {
+                                    return false;
+                                }
                             }
                         }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        delta_err = Some(e);
-                        return false;
+                        Ok(None) => {}
+                        Err(e) => {
+                            delta_err = Some(e);
+                            return false;
+                        }
                     }
                 }
-            }
-            true
-        })?;
+                true
+            },
+            res,
+        )?;
         if let Some(e) = delta_err {
             return Err(e);
         }
@@ -1893,7 +1901,12 @@ impl FtsIndex {
 
     /// Resolves free tokens and exact phrase clauses into sorted [`ResolvedToken`]s plus the list
     /// of multi-term phrase clauses to verify positionally after bitmap intersection.
-    fn resolve_query_tokens(&self, query: &str, need_title: bool) -> Result<Option<ResolvedQuery>> {
+    fn resolve_query_tokens(
+        &self,
+        query: &str,
+        need_title: bool,
+        res: &dyn Resources,
+    ) -> Result<Option<ResolvedQuery>> {
         let parsed = parse_query(query);
         if parsed.is_empty() || self.doc_count == 0 {
             return Ok(None);
@@ -1904,7 +1917,7 @@ impl FtsIndex {
         let mut used_typo_fallback = false;
 
         for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
             let exact = self.resolve_exact_term(tok.as_str(), need_title)?;
             let mut expanded = Vec::new();
 
@@ -1917,6 +1930,7 @@ impl FtsIndex {
                         exact.is_some(),
                         need_title,
                         None,
+                        res,
                     )?;
                     for (_, (post, title_post)) in prefix_hits {
                         expanded.push((post, title_post, 0.75));
@@ -1924,7 +1938,7 @@ impl FtsIndex {
                 }
 
                 if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
-                    let typos = self.collect_typo_matches(tok.as_str(), need_title, None)?;
+                    let typos = self.collect_typo_matches(tok.as_str(), need_title, None, res)?;
                     if !typos.is_empty() {
                         used_typo_fallback = true;
                         for (_, (post, title_post)) in typos {
@@ -1942,7 +1956,7 @@ impl FtsIndex {
 
         for phrase in &parsed.phrases {
             for term in phrase {
-                rizzdb_core::check_query_cancel()?;
+                res.check_cancel()?;
                 let Some(exact) = self.resolve_exact_term(term.as_str(), need_title)? else {
                     return Ok(None);
                 };
@@ -1964,6 +1978,7 @@ impl FtsIndex {
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
         eff_doc_count: u64,
+        res: &dyn Resources,
     ) -> Result<Option<ResolvedQuery>> {
         let parsed = parse_query(query);
         if parsed.is_empty() || eff_doc_count == 0 {
@@ -1975,7 +1990,7 @@ impl FtsIndex {
         let mut used_typo_fallback = false;
 
         for (tok, explicit_prefix, exact_only) in &parsed.free_tokens {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
             let base_exact = self
                 .resolve_exact_term(tok.as_str(), need_title)?
                 .and_then(|p| subtract_opt_docs(p, Some(affected)));
@@ -1992,6 +2007,7 @@ impl FtsIndex {
                         exact.is_some(),
                         need_title,
                         Some(affected),
+                        res,
                     )?;
                     let ov_pref = overlay.resolve_prefix_postings(
                         tok.as_str(),
@@ -1999,6 +2015,7 @@ impl FtsIndex {
                         exact.is_some(),
                         need_title,
                         None,
+                        res,
                     )?;
                     for (post, title_post) in
                         merge_named_postings(base_pref, ov_pref, MAX_PREFIX_EXPANSIONS)
@@ -2009,8 +2026,9 @@ impl FtsIndex {
 
                 if exact.is_none() && expanded.is_empty() && tok.len() >= 4 {
                     let base_typos =
-                        self.collect_typo_matches(tok.as_str(), need_title, Some(affected))?;
-                    let ov_typos = overlay.collect_typo_matches(tok.as_str(), need_title, None)?;
+                        self.collect_typo_matches(tok.as_str(), need_title, Some(affected), res)?;
+                    let ov_typos =
+                        overlay.collect_typo_matches(tok.as_str(), need_title, None, res)?;
                     let merged_typos =
                         merge_named_postings(base_typos, ov_typos, MAX_TYPO_EXPANSIONS);
                     if !merged_typos.is_empty() {
@@ -2030,7 +2048,7 @@ impl FtsIndex {
 
         for phrase in &parsed.phrases {
             for term in phrase {
-                rizzdb_core::check_query_cancel()?;
+                res.check_cancel()?;
                 let base_exact = self
                     .resolve_exact_term(term.as_str(), need_title)?
                     .and_then(|p| subtract_opt_docs(p, Some(affected)));
@@ -2055,6 +2073,7 @@ impl FtsIndex {
         mut matched: RoaringBitmap,
         phrases: &[Vec<String>],
         overlay: Option<(&RoaringBitmap, &FtsIndex)>,
+        res: &dyn Resources,
     ) -> Result<RoaringBitmap> {
         if phrases.is_empty() || matched.is_empty() {
             return Ok(matched);
@@ -2085,9 +2104,9 @@ impl FtsIndex {
             let mut next_matched = RoaringBitmap::new();
             for (idx, doc_id) in matched.iter().enumerate() {
                 if (idx & 0x3f) == 0 {
-                    rizzdb_core::check_query_cancel()?;
+                    res.check_cancel()?;
                 }
-                if doc_matches_phrase(doc_id, &lists)? {
+                if doc_matches_phrase(doc_id, &lists, res)? {
                     next_matched.push(doc_id);
                 }
             }
@@ -2125,6 +2144,7 @@ impl FtsIndex {
         query: &str,
         filter: Option<&RoaringBitmap>,
         limit: usize,
+        res: &dyn Resources,
     ) -> Result<FtsSearchResult> {
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok(FtsSearchResult {
@@ -2136,7 +2156,7 @@ impl FtsIndex {
         }
         let need_title = limit > 0;
         let Some((mut resolved, phrases, used_typo_fallback)) =
-            self.resolve_query_tokens(query, need_title)?
+            self.resolve_query_tokens(query, need_title, res)?
         else {
             return Ok(FtsSearchResult {
                 total_hits: 0,
@@ -2147,7 +2167,7 @@ impl FtsIndex {
         };
 
         let mut matched = if let Some(f) = filter {
-            intersect_with_filter(&resolved, f)?
+            intersect_with_filter(&resolved, f, res)?
         } else if resolved.len() == 1 {
             if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
@@ -2162,11 +2182,11 @@ impl FtsIndex {
             }
             resolved[0].bitmap.as_ref().clone()
         } else {
-            intersect_resolved(&resolved)?
+            intersect_resolved(&resolved, res)?
         };
 
         if !phrases.is_empty() {
-            matched = self.filter_phrases(matched, &phrases, None)?;
+            matched = self.filter_phrases(matched, &phrases, None, res)?;
         }
 
         let total_hits = matched.len();
@@ -2189,6 +2209,7 @@ impl FtsIndex {
                 &self.block_min_dl,
                 self.global_min_dl,
                 limit,
+                res,
             )?
         } else {
             score_top_k_with_dl_fn(
@@ -2198,6 +2219,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
+                res,
             )?
         };
 
@@ -2220,8 +2242,9 @@ impl FtsIndex {
         query: &str,
         filter: Option<&RoaringBitmap>,
         limit: usize,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
-        self.search_top_k_inner(query, filter, limit, false)
+        self.search_top_k_inner(query, filter, limit, false, res)
     }
 
     /// Like [`Self::search_top_k`], retaining every document whose BM25 score equals the `limit`-th
@@ -2236,8 +2259,9 @@ impl FtsIndex {
         query: &str,
         filter: Option<&RoaringBitmap>,
         limit: usize,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
-        self.search_top_k_inner(query, filter, limit, true)
+        self.search_top_k_inner(query, filter, limit, true, res)
     }
 
     fn search_top_k_inner(
@@ -2246,13 +2270,14 @@ impl FtsIndex {
         filter: Option<&RoaringBitmap>,
         limit: usize,
         include_ties: bool,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok((0, Vec::new(), false));
         }
         let need_title = limit > 0;
         let Some((resolved, phrases, used_typo_fallback)) =
-            self.resolve_query_tokens(query, need_title)?
+            self.resolve_query_tokens(query, need_title, res)?
         else {
             return Ok((0, Vec::new(), false));
         };
@@ -2260,21 +2285,21 @@ impl FtsIndex {
         let owned_matched;
         let matched: &RoaringBitmap = if !phrases.is_empty() {
             let cand = if let Some(f) = filter {
-                intersect_with_filter(&resolved, f)?
+                intersect_with_filter(&resolved, f, res)?
             } else if resolved.len() == 1 {
                 resolved[0].bitmap.as_ref().clone()
             } else {
-                intersect_resolved(&resolved)?
+                intersect_resolved(&resolved, res)?
             };
-            owned_matched = self.filter_phrases(cand, &phrases, None)?;
+            owned_matched = self.filter_phrases(cand, &phrases, None, res)?;
             &owned_matched
         } else if let Some(f) = filter {
-            owned_matched = intersect_with_filter(&resolved, f)?;
+            owned_matched = intersect_with_filter(&resolved, f, res)?;
             &owned_matched
         } else if resolved.len() == 1 {
             resolved[0].bitmap.as_ref()
         } else {
-            owned_matched = intersect_resolved(&resolved)?;
+            owned_matched = intersect_resolved(&resolved, res)?;
             &owned_matched
         };
 
@@ -2294,6 +2319,7 @@ impl FtsIndex {
                     &self.block_min_dl,
                     self.global_min_dl,
                     limit,
+                    res,
                 )?
             } else {
                 score_top_k(
@@ -2305,6 +2331,7 @@ impl FtsIndex {
                     &self.block_min_dl,
                     self.global_min_dl,
                     limit,
+                    res,
                 )?
             }
         } else if include_ties {
@@ -2315,6 +2342,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
+                res,
             )?
         } else {
             score_top_k_with_dl_fn(
@@ -2324,6 +2352,7 @@ impl FtsIndex {
                 self.total_doc_len,
                 |d| self.doc_len(d),
                 limit,
+                res,
             )?
         };
 
@@ -2345,9 +2374,10 @@ impl FtsIndex {
         limit: usize,
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
+        res: &dyn Resources,
     ) -> Result<FtsSearchResult> {
         if affected.is_empty() && overlay.doc_count == 0 {
-            return self.search(query, filter, limit);
+            return self.search(query, filter, limit, res);
         }
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok(FtsSearchResult {
@@ -2366,6 +2396,7 @@ impl FtsIndex {
                 affected,
                 overlay,
                 eff_doc_count,
+                res,
             )?
         else {
             return Ok(FtsSearchResult {
@@ -2377,7 +2408,7 @@ impl FtsIndex {
         };
 
         let mut matched = if let Some(f) = filter {
-            intersect_with_filter(&resolved, f)?
+            intersect_with_filter(&resolved, f, res)?
         } else if resolved.len() == 1 {
             if limit == 0 && phrases.is_empty() {
                 let only = resolved.pop().expect("len == 1");
@@ -2392,11 +2423,11 @@ impl FtsIndex {
             }
             resolved[0].bitmap.as_ref().clone()
         } else {
-            intersect_resolved(&resolved)?
+            intersect_resolved(&resolved, res)?
         };
 
         if !phrases.is_empty() {
-            matched = self.filter_phrases(matched, &phrases, Some((affected, overlay)))?;
+            matched = self.filter_phrases(matched, &phrases, Some((affected, overlay)), res)?;
         }
 
         let total_hits = matched.len();
@@ -2425,6 +2456,7 @@ impl FtsIndex {
                 }
             },
             limit,
+            res,
         )?;
 
         Ok(FtsSearchResult {
@@ -2448,8 +2480,9 @@ impl FtsIndex {
         limit: usize,
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
-        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, false)
+        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, false, res)
     }
 
     /// Like [`Self::search_top_k_with_overlay`], retaining every document whose BM25 score equals
@@ -2465,10 +2498,12 @@ impl FtsIndex {
         limit: usize,
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
-        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, true)
+        self.search_top_k_with_overlay_inner(query, filter, limit, affected, overlay, true, res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_top_k_with_overlay_inner(
         &self,
         query: &str,
@@ -2477,9 +2512,10 @@ impl FtsIndex {
         affected: &RoaringBitmap,
         overlay: &FtsIndex,
         include_ties: bool,
+        res: &dyn Resources,
     ) -> Result<FtsTopKResult> {
         if affected.is_empty() && overlay.doc_count == 0 {
-            return self.search_top_k_inner(query, filter, limit, include_ties);
+            return self.search_top_k_inner(query, filter, limit, include_ties, res);
         }
         if filter.is_some_and(RoaringBitmap::is_empty) {
             return Ok((0, Vec::new(), false));
@@ -2493,6 +2529,7 @@ impl FtsIndex {
                 affected,
                 overlay,
                 eff_doc_count,
+                res,
             )?
         else {
             return Ok((0, Vec::new(), false));
@@ -2501,21 +2538,21 @@ impl FtsIndex {
         let owned_matched;
         let matched: &RoaringBitmap = if !phrases.is_empty() {
             let cand = if let Some(f) = filter {
-                intersect_with_filter(&resolved, f)?
+                intersect_with_filter(&resolved, f, res)?
             } else if resolved.len() == 1 {
                 resolved[0].bitmap.as_ref().clone()
             } else {
-                intersect_resolved(&resolved)?
+                intersect_resolved(&resolved, res)?
             };
-            owned_matched = self.filter_phrases(cand, &phrases, Some((affected, overlay)))?;
+            owned_matched = self.filter_phrases(cand, &phrases, Some((affected, overlay)), res)?;
             &owned_matched
         } else if let Some(f) = filter {
-            owned_matched = intersect_with_filter(&resolved, f)?;
+            owned_matched = intersect_with_filter(&resolved, f, res)?;
             &owned_matched
         } else if resolved.len() == 1 {
             resolved[0].bitmap.as_ref()
         } else {
-            owned_matched = intersect_resolved(&resolved)?;
+            owned_matched = intersect_resolved(&resolved, res)?;
             &owned_matched
         };
 
@@ -2542,6 +2579,7 @@ impl FtsIndex {
                 eff_total_doc_len,
                 dl_fn,
                 limit,
+                res,
             )?
         } else {
             score_top_k_with_dl_fn(
@@ -2551,6 +2589,7 @@ impl FtsIndex {
                 eff_total_doc_len,
                 dl_fn,
                 limit,
+                res,
             )?
         };
 
@@ -2560,7 +2599,7 @@ impl FtsIndex {
 
 /// Returns `true` if `doc_id` contains consecutive positions `p, p+1, ..., p+(k-1)` across `lists`.
 #[inline]
-fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> Result<bool> {
+fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList], res: &dyn Resources) -> Result<bool> {
     debug_assert!(lists.len() >= 2);
     let p0 = lists[0].positions_of(doc_id);
     if p0.is_empty() {
@@ -2572,7 +2611,7 @@ fn doc_matches_phrase(doc_id: u32, lists: &[&PositionList]) -> Result<bool> {
     }
     'outer: for (pi, &start_pos) in p0.iter().enumerate() {
         if (pi & 0xff) == 0 {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
         }
         for (offset_idx, slice) in rest.iter().enumerate() {
             let Some(target) = start_pos.checked_add((offset_idx + 1) as u32) else {
@@ -2682,11 +2721,12 @@ fn build_resolved_token(
 fn intersect_with_filter(
     resolved: &[ResolvedToken],
     filter: &RoaringBitmap,
+    res: &dyn Resources,
 ) -> Result<RoaringBitmap> {
     let mut m = resolved[0].bitmap.as_ref() & filter;
     for (idx, rt) in resolved[1..].iter().enumerate() {
         if (idx & 0x3f) == 0 {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
         }
         if m.is_empty() {
             break;
@@ -2696,11 +2736,11 @@ fn intersect_with_filter(
     Ok(m)
 }
 
-fn intersect_resolved(resolved: &[ResolvedToken]) -> Result<RoaringBitmap> {
+fn intersect_resolved(resolved: &[ResolvedToken], res: &dyn Resources) -> Result<RoaringBitmap> {
     let mut m = resolved[0].bitmap.as_ref() & resolved[1].bitmap.as_ref();
     for (idx, rt) in resolved[2..].iter().enumerate() {
         if (idx & 0x3f) == 0 {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
         }
         if m.is_empty() {
             break;

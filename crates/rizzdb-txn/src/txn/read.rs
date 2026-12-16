@@ -699,7 +699,7 @@ impl<'e> Txn<'e> {
                 &[],
             )?;
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
                 let raw_rows = chunk.fetched.into_rows();
@@ -799,7 +799,7 @@ impl<'e> Txn<'e> {
                 reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
             let mut own_pos = 0usize;
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let chunk = cursor.next_chunk(ask)?;
                 self.pin.check_live()?;
                 let raw_rows = chunk.fetched.into_rows();
@@ -876,7 +876,7 @@ impl<'e> Txn<'e> {
             let mut ask = 1usize;
             let mut best: Option<Key> = None;
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let limit = ask.min(batch);
                 let chunk = if max {
                     authority.reader.key_entries_rev(
@@ -1001,7 +1001,7 @@ impl<'e> Txn<'e> {
             let mut out: Vec<RowId> = Vec::with_capacity(limit.min(1024));
             let mut walked = 0usize;
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let chunk = if desc {
                     authority.key_entries_rev(
                         self.snapshot.read_ts,
@@ -1069,7 +1069,7 @@ impl<'e> Txn<'e> {
         let mut cursor: Option<Key> = None;
         let mut ask = 0usize;
         // The entries kept count against the query's memory pool while they are read.
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         loop {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
@@ -1154,7 +1154,7 @@ impl<'e> Txn<'e> {
                 }
                 let mut limit = n.saturating_add(1);
                 loop {
-                    rizzdb_core::check_query_cancel()?;
+                    self.check_cancel()?;
                     let mut read =
                         self.key_read_unguarded(t, def, authority, range, false, Some(limit))?;
                     if read.len() <= *n {
@@ -1181,7 +1181,7 @@ impl<'e> Txn<'e> {
                 }
                 let mut limit = n.saturating_add(1);
                 loop {
-                    rizzdb_core::check_query_cancel()?;
+                    self.check_cancel()?;
                     let mut read =
                         self.key_read_unguarded(t, def, authority, range, true, Some(limit))?;
                     if read.len() <= *n {
@@ -1250,7 +1250,7 @@ impl<'e> Txn<'e> {
             } else {
                 let read =
                     self.key_keep_read_unguarded(t, &def, &*authority.reader, range, keep)?;
-                let mut budget = rizzdb_core::ReadBudget::new();
+                let mut budget = rizzdb_core::ReadBudget::new(self.statement());
                 budget.grow(crate::chunked::key_entries_bytes(&read))?;
                 crate::row_cursor::split_entries(read)
             };
@@ -1279,14 +1279,14 @@ impl<'e> Txn<'e> {
         if range.is_empty() {
             return Ok(ids);
         }
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         let mut cursor = authority.key_range(
             self.snapshot.read_ts,
             range,
             crate::table::Projection::Columns { def, columns: &[] },
         )?;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let chunk = cursor.next_chunk(self.engine.work_batch())?;
             let crate::table::Fetched::Columns(b) = chunk.fetched else {
                 unreachable!("a columns projection gives columns")
@@ -1348,11 +1348,11 @@ impl<'e> Txn<'e> {
                 limit.saturating_mul(4).clamp(64, 1024)
             };
             let mut out: Vec<(RowId, Row)> = Vec::with_capacity(limit.min(1024));
-            let mut out_budget = rizzdb_core::ReadBudget::new();
+            let mut out_budget = rizzdb_core::ReadBudget::new(self.statement());
             let mut cutoff_tie: Option<Vec<Value>> = None;
             let conform = Conformer::of(&def);
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let mut entries = self.key_read_unguarded(
                     t,
                     &def,
@@ -1545,7 +1545,7 @@ impl<'e> Txn<'e> {
             let mut accepted: Vec<(Key, RowId, Option<Row>)> = Vec::with_capacity(limit.min(1024));
             let mut cutoff_tie: Option<Vec<Value>> = None;
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let mut entries = self.key_read_unguarded(
                     t,
                     &def,
@@ -1704,9 +1704,9 @@ impl<'e> Txn<'e> {
                 range,
                 crate::table::Projection::Columns { def: &def, columns },
             )?;
-            let mut budget = rizzdb_core::ReadBudget::new();
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
             loop {
-                rizzdb_core::check_query_cancel()?;
+                self.check_cancel()?;
                 let chunk = cursor.next_chunk(self.engine.work_batch())?;
                 if let crate::table::Fetched::Columns(b) = chunk.fetched {
                     if out.row_ids.is_empty() && !chunk.more {
@@ -1769,7 +1769,7 @@ impl<'e> Txn<'e> {
                 range,
                 crate::table::Projection::Columns { def: &def, columns },
             )?;
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let chunk = cursor.next_chunk(max.max(1))?;
             self.pin.check_live()?;
             let batch = match chunk.fetched {
@@ -2135,9 +2135,9 @@ impl<'e> Txn<'e> {
         let mut cursor =
             reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
         let mut found = Vec::new();
-        let mut budget = rizzdb_core::ReadBudget::new();
+        let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         loop {
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             let chunk = cursor.next_chunk(self.engine.work_batch())?;
             let before = found.len();
             found.extend(

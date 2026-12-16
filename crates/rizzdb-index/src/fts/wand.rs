@@ -6,6 +6,7 @@
 //! exact per-block maximum term frequencies (`extra_tf`), guaranteeing bit-identical results to
 //! full-corpus brute-force Okapi BM25.
 
+use rizzdb_core::ctx::Resources;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -213,7 +214,8 @@ fn max_competitive_dl(idf: f32, tf_weight: f32, avgdl: f32, threshold: f32) -> u
 }
 
 /// Min-heap top-K collector that optionally retains every document tied at the `limit`-th score.
-struct TopKCollector {
+struct TopKCollector<'r> {
+    res: &'r dyn Resources,
     limit: usize,
     include_ties: bool,
     heap: BinaryHeap<ScoredDoc>,
@@ -221,9 +223,10 @@ struct TopKCollector {
     cancelled: Option<rizzdb_core::Error>,
 }
 
-impl TopKCollector {
-    fn new(limit: usize, include_ties: bool) -> Self {
+impl<'r> TopKCollector<'r> {
+    fn new(limit: usize, include_ties: bool, res: &'r dyn Resources) -> Self {
         Self {
+            res,
             limit,
             include_ties,
             heap: BinaryHeap::with_capacity(limit.min(4096).saturating_add(1)),
@@ -237,7 +240,7 @@ impl TopKCollector {
         if self.cancelled.is_some() {
             return false;
         }
-        if let Err(e) = rizzdb_core::check_query_cancel() {
+        if let Err(e) = self.res.check_cancel() {
             self.cancelled = Some(e);
             return false;
         }
@@ -419,7 +422,7 @@ fn score_single_tier(
     doc_lengths: &[u16],
     block_min_dl: &[u16],
     global_min_dl: u16,
-    collector: &mut TopKCollector,
+    collector: &mut TopKCollector<'_>,
 ) {
     if tier_bm.is_empty() {
         return;
@@ -515,7 +518,7 @@ fn score_exact_high_tf(
     avgdl: f32,
     doc_lengths: &[u16],
     block_min_dl: &[u16],
-    collector: &mut TopKCollector,
+    collector: &mut TopKCollector<'_>,
 ) {
     let extra = all_pl.extra_tf.as_slice();
     if extra.is_empty() {
@@ -586,11 +589,12 @@ fn score_single_token(
     global_min_dl: u16,
     limit: usize,
     include_ties: bool,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
-    let mut collector = TopKCollector::new(limit, include_ties);
+    let mut collector = TopKCollector::new(limit, include_ties, res);
     let gmin = global_min_dl.max(1);
 
-    let can_tier_compete = |collector: &TopKCollector, tf_weight: f32| -> bool {
+    let can_tier_compete = |collector: &TopKCollector<'_>, tf_weight: f32| -> bool {
         if !collector.is_full() {
             return true;
         }
@@ -925,8 +929,9 @@ fn score_multi_token(
     block_min_dl: &[u16],
     limit: usize,
     include_ties: bool,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
-    let mut collector = TopKCollector::new(limit, include_ties);
+    let mut collector = TopKCollector::new(limit, include_ties, res);
     let m = resolved.len();
 
     let mut exact_all_cursors: Vec<Option<BlockCursor<'_>>> = resolved
@@ -1142,6 +1147,7 @@ pub(super) fn score_top_k(
     block_min_dl: &[u16],
     global_min_dl: u16,
     limit: usize,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_inner(
         matched,
@@ -1153,6 +1159,7 @@ pub(super) fn score_top_k(
         global_min_dl,
         limit,
         false,
+        res,
     )
 }
 
@@ -1169,6 +1176,7 @@ pub(super) fn score_top_k_with_ties(
     block_min_dl: &[u16],
     global_min_dl: u16,
     limit: usize,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_inner(
         matched,
@@ -1180,6 +1188,7 @@ pub(super) fn score_top_k_with_ties(
         global_min_dl,
         limit,
         true,
+        res,
     )
 }
 
@@ -1194,6 +1203,7 @@ fn score_top_k_inner(
     global_min_dl: u16,
     limit: usize,
     include_ties: bool,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
         return Ok(Vec::new());
@@ -1219,6 +1229,7 @@ fn score_top_k_inner(
             global_min_dl,
             limit,
             include_ties,
+            res,
         )
     } else {
         score_multi_token(
@@ -1230,6 +1241,7 @@ fn score_top_k_inner(
             block_min_dl,
             limit,
             include_ties,
+            res,
         )
     }
 }
@@ -1244,6 +1256,7 @@ pub(super) fn score_top_k_with_dl_fn(
     total_doc_len: u64,
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_with_dl_fn_inner(
         matched,
@@ -1253,6 +1266,7 @@ pub(super) fn score_top_k_with_dl_fn(
         doc_len,
         limit,
         false,
+        res,
     )
 }
 
@@ -1265,6 +1279,7 @@ pub(super) fn score_top_k_with_ties_dl_fn(
     total_doc_len: u64,
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     score_top_k_with_dl_fn_inner(
         matched,
@@ -1274,6 +1289,7 @@ pub(super) fn score_top_k_with_ties_dl_fn(
         doc_len,
         limit,
         true,
+        res,
     )
 }
 
@@ -1286,6 +1302,7 @@ fn score_top_k_with_dl_fn_inner(
     doc_len: impl Fn(u32) -> u16,
     limit: usize,
     include_ties: bool,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<Vec<(u32, f32)>> {
     if limit == 0 || matched.is_empty() || resolved.is_empty() || doc_count == 0 {
         return Ok(Vec::new());
@@ -1299,7 +1316,7 @@ fn score_top_k_with_dl_fn_inner(
             ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1)
         })
         .collect();
-    let mut collector = TopKCollector::new(limit, include_ties);
+    let mut collector = TopKCollector::new(limit, include_ties, res);
     for (idx, doc_id) in matched.iter().enumerate() {
         if (idx & 0xff) == 0 && !collector.check_cancel() {
             break;
@@ -1347,6 +1364,7 @@ pub(super) fn score_top_k_brute_force(
     total_doc_len: u64,
     doc_lengths: &[u16],
     limit: usize,
+    res: &dyn Resources,
 ) -> Vec<(u32, f32)> {
     score_top_k_with_dl_fn(
         matched,
@@ -1355,6 +1373,7 @@ pub(super) fn score_top_k_brute_force(
         total_doc_len,
         |doc_id| doc_len_of(doc_lengths, doc_id),
         limit,
+        res,
     )
     .expect("brute-force test scorer")
 }

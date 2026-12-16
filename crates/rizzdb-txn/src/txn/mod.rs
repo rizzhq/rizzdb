@@ -172,6 +172,10 @@ pub struct Txn<'e> {
     savepoints: Vec<SavepointMark>,
     /// Monotonic savepoint handle generator for stale-handle validation.
     next_savepoint_gen: u64,
+    /// The resources of the statement the transaction runs (ADR-0080): its reads poll the
+    /// statement's cancellation and count their buffers against its memory account. Empty
+    /// between statements.
+    statement: Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>,
     /// Incremental undo log populated only while `!savepoints.is_empty()`.
     undo: Vec<UndoEntry>,
     /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
@@ -196,6 +200,24 @@ pub struct CommitTrace {
     /// `visible_ts` loaded at the same time (at most `assigned`; below it while commits are
     /// in flight).
     pub visible: Timestamp,
+}
+
+/// The statement a transaction runs, until dropped ([`Txn::enter_statement`]).
+#[must_use]
+pub struct StatementGuard {
+    slot: Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>,
+    prev: Option<rizzdb_core::ctx::SharedResources>,
+}
+
+impl Drop for StatementGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = prev;
+        }
+    }
 }
 
 /// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
@@ -295,6 +317,7 @@ impl<'e> Txn<'e> {
             staged_ddl: None,
             savepoints: Vec::new(),
             next_savepoint_gen: 0,
+            statement: Arc::default(),
             undo: Vec::new(),
             undo_bytes: 0,
         }
@@ -638,6 +661,37 @@ impl<'e> Txn<'e> {
             }
         }
         Ok(())
+    }
+
+    /// Enters the statement with resources `res` until the returned guard drops: the
+    /// transaction's reads poll its cancellation and count their buffers against it
+    /// (ADR-0080). The guard restores the resources it replaced.
+    pub fn enter_statement(&self, res: rizzdb_core::ctx::SharedResources) -> StatementGuard {
+        let prev = std::mem::replace(
+            &mut *self
+                .statement
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            res,
+        );
+        StatementGuard {
+            slot: Arc::clone(&self.statement),
+            prev: Some(prev),
+        }
+    }
+
+    /// The resources of the running statement ([`Txn::enter_statement`]).
+    #[must_use]
+    pub fn statement(&self) -> rizzdb_core::ctx::SharedResources {
+        self.statement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Polls the running statement's cancellation.
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        self.statement().check_cancel()
     }
 
     /// Runs `f` under the read guard: enter, read, then re-check exclusion, discarding the

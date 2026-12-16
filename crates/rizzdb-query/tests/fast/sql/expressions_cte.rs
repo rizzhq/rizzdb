@@ -1169,8 +1169,9 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
                          LIMIT 25";
     let pool = rizzdb_query::QueryMemoryPool::new(128 * 1024);
     let (low_rows, prof) = rizzdb_core::profile::capture(|| {
-        pool.run(|| {
-            let SqlResult::Query(rs) = execute_sql(&e, low_stock_sql)? else {
+        super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(&e, low_stock_sql, st)?
+            else {
                 panic!("expected query");
             };
             Ok(rs.to_rows())
@@ -1205,8 +1206,8 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
     let pk_expr_sql =
         "SELECT id, price_cents / 100 AS price_usd FROM products ORDER BY id DESC LIMIT 10";
     let (pk_rows, prof) = rizzdb_core::profile::capture(|| {
-        pool.run(|| {
-            let SqlResult::Query(rs) = execute_sql(&e, pk_expr_sql)? else {
+        super::under(pool.statement(), |st| {
+            let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(&e, pk_expr_sql, st)? else {
                 panic!("expected query");
             };
             Ok(rs.to_rows())
@@ -1328,14 +1329,13 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
     let join_sql = "SELECT p.id, p.price_cents / 100 AS price_usd, c.label \
                     FROM products p JOIN cats c ON p.cat_id = c.id \
                     ORDER BY p.id DESC LIMIT 5";
-    let join_rows = pool
-        .run(|| {
-            let SqlResult::Query(rs) = execute_sql(&e, join_sql)? else {
-                panic!("expected query");
-            };
-            Ok(rs.to_rows())
-        })
-        .unwrap();
+    let join_rows = super::under(pool.statement(), |st| {
+        let SqlResult::Query(rs) = rizzdb_query::execute_sql_with(&e, join_sql, st)? else {
+            panic!("expected query");
+        };
+        Ok(rs.to_rows())
+    })
+    .unwrap();
     assert_eq!(join_rows.len(), 5);
     assert_eq!(join_rows[0][0], Value::Int64(2_000));
     assert_eq!(join_rows[0][2], Value::text("Office"));
@@ -1900,15 +1900,17 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
 
     // 1. Cross-join output is charged incrementally to QueryMemoryPool (not bypassed!).
     let small_pool = rizzdb_query::QueryMemoryPool::new(512 * 1024);
-    let err = small_pool
-        .run(|| {
+    let err = {
+        let st = small_pool.statement();
+        {
             let ro = engine.begin_read_only();
-            rizzdb_query::execute_sql_query(
+            st.run(&ro, || {rizzdb_query::execute_sql_query(
                 &ro,
                 "SELECT a.id, b.id FROM nums a CROSS JOIN nums b WHERE a.id < 500 AND b.id < 500",
-            )
-        })
-        .unwrap_err();
+            )})
+        }
+    }
+    .unwrap_err();
     assert!(
         matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
         "expected MemoryBudgetExceeded on cross-join, got {err:?}"
@@ -1917,15 +1919,19 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
 
     // 2. FTS pushdown (OR/NOT full scan path) is metered by QueryMemoryPool.
     let tiny_pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
-    let err = tiny_pool
-        .run(|| {
+    let err = {
+        let st = tiny_pool.statement();
+        {
             let ro = engine.begin_read_only();
-            rizzdb_query::execute_sql_query(
-                &ro,
-                "SELECT id, txt FROM nums WHERE fts_match('quantum') OR id >= 0",
-            )
-        })
-        .unwrap_err();
+            st.run(&ro, || {
+                rizzdb_query::execute_sql_query(
+                    &ro,
+                    "SELECT id, txt FROM nums WHERE fts_match('quantum') OR id >= 0",
+                )
+            })
+        }
+    }
+    .unwrap_err();
     assert!(
         matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
         "expected MemoryBudgetExceeded on FTS pushdown, got {err:?}"
@@ -1935,12 +1941,16 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
     // 3. PkRangeFastPath is metered by QueryMemoryPool.
     let prep =
         rizzdb_query::prepare_sql("SELECT id, txt FROM nums WHERE id >= $1 AND id <= $2").unwrap();
-    let err = tiny_pool
-        .run(|| {
+    let err = {
+        let st = tiny_pool.statement();
+        {
             let ro = engine.begin_read_only();
-            prep.query(&ro, &[Value::Int64(0), Value::Int64(999)])
-        })
-        .unwrap_err();
+            st.run(&ro, || {
+                prep.query(&ro, &[Value::Int64(0), Value::Int64(999)])
+            })
+        }
+    }
+    .unwrap_err();
     assert!(
         matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
         "expected MemoryBudgetExceeded on PkRangeFastPath, got {err:?}"
@@ -1949,10 +1959,18 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
 
     // 4. Cooperative cancellation token aborts a heavy cross-join immediately with QueryCancelled.
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
-        let ro = engine.begin_read_only();
-        rizzdb_query::execute_sql_query(&ro, "SELECT COUNT(*) FROM nums a CROSS JOIN nums b")
-    })
+    let err = {
+        let st = std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));
+        {
+            let ro = engine.begin_read_only();
+            st.run(&ro, || {
+                rizzdb_query::execute_sql_query(
+                    &ro,
+                    "SELECT COUNT(*) FROM nums a CROSS JOIN nums b",
+                )
+            })
+        }
+    }
     .unwrap_err();
     assert!(
         matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
@@ -3881,7 +3899,10 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
     // 5. QueryMemoryPool metering catches CONCAT_WS, ARRAY[...], SELECT-no-FROM, GENERATE_SERIES,
     //    UNION ALL, and correlated subqueries.
     let pool = QueryMemoryPool::new(512 * 1024);
-    let run_metered = |sql: &str| pool.run(|| execute_sql(&engine, sql));
+    let run_metered = |sql: &str| {
+        let st = pool.statement();
+        rizzdb_query::execute_sql_with(&engine, sql, &st)
+    };
     let big_args = (0..12)
         .map(|_| "REPEAT('a', 100000)")
         .collect::<Vec<_>>()
@@ -4112,10 +4133,14 @@ fn sql_semantics_hardening_regression() {
     );
     let pool = QueryMemoryPool::new(256 * 1024);
     assert!(matches!(
-        pool.run(|| execute_sql(
-            &engine,
-            "SELECT STRING_AGG(REPEAT('z', 50000), ',') FROM generate_series(1, 20)"
-        )),
+        {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(
+                &engine,
+                "SELECT STRING_AGG(REPEAT('z', 50000), ',') FROM generate_series(1, 20)",
+                &st,
+            )
+        },
         Err(Error::MemoryBudgetExceeded { .. })
     ));
 
@@ -4741,20 +4766,28 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
     let small_pool = QueryMemoryPool::new(512 * 1024);
     assert!(
         matches!(
-            small_pool.run(|| execute_sql(
-                &engine,
-                "SELECT g, REPEAT('a', 100000) FROM generate_series(1, 20) AS g GROUP BY g"
-            )),
+            {
+                let st = small_pool.statement();
+                rizzdb_query::execute_sql_with(
+                    &engine,
+                    "SELECT g, REPEAT('a', 100000) FROM generate_series(1, 20) AS g GROUP BY g",
+                    &st,
+                )
+            },
             Err(Error::MemoryBudgetExceeded { .. })
         ),
         "finish_agg_rows out_rows must enforce QueryMemoryPool"
     );
     assert!(
         matches!(
-            small_pool.run(|| execute_sql(
-                &engine,
-                "SELECT 1 FROM generate_series(1, 20) AS g ORDER BY REPEAT('a', 100000)"
-            )),
+            {
+                let st = small_pool.statement();
+                rizzdb_query::execute_sql_with(
+                    &engine,
+                    "SELECT 1 FROM generate_series(1, 20) AS g ORDER BY REPEAT('a', 100000)",
+                    &st,
+                )
+            },
             Err(Error::MemoryBudgetExceeded { .. })
         ),
         "sort_keys must enforce QueryMemoryPool"
@@ -4785,9 +4818,15 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
         tx.commit().unwrap();
     }
     let join_pool = QueryMemoryPool::new(512 * 1024);
-    let join_res = join_pool
-        .run(|| execute_sql(&engine, "SELECT COUNT(*) FROM ja JOIN jb ON ja.k = jb.k"))
-        .unwrap();
+    let join_res = {
+        let st = join_pool.statement();
+        rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT COUNT(*) FROM ja JOIN jb ON ja.k = jb.k",
+            &st,
+        )
+    }
+    .unwrap();
     let SqlResult::Query(rs) = join_res else {
         panic!("expected query result");
     };
@@ -5119,12 +5158,14 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
 
         // 2a. `LIMIT 1` projecting `id` succeeds comfortably inside 512 KiB budget (early-stop).
         let prep_lim1 = prepare_sql("SELECT id FROM big_pk WHERE id >= $1 LIMIT 1").unwrap();
-        let rs = pool
-            .run(|| {
+        let rs = {
+            let st = pool.statement();
+            {
                 let ro = engine.begin_read_only();
-                prep_lim1.query(&ro, &[Value::Int64(0)])
-            })
-            .unwrap();
+                st.run(&ro, || prep_lim1.query(&ro, &[Value::Int64(0)]))
+            }
+        }
+        .unwrap();
         assert_eq!(rs.to_rows(), vec![vec![Value::Int64(0)]]);
         assert_eq!(pool.used(), 0);
 
@@ -5132,12 +5173,14 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         let prep_page =
             prepare_sql("SELECT id FROM big_pk WHERE id >= $1 ORDER BY id ASC LIMIT 3 OFFSET 5")
                 .unwrap();
-        let page = pool
-            .run(|| {
+        let page = {
+            let st = pool.statement();
+            {
                 let ro = engine.begin_read_only();
-                prep_page.query(&ro, &[Value::Int64(100)])
-            })
-            .unwrap();
+                st.run(&ro, || prep_page.query(&ro, &[Value::Int64(100)]))
+            }
+        }
+        .unwrap();
         assert_eq!(
             page.to_rows(),
             vec![
@@ -5175,21 +5218,23 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         // 2c. Full materialized wide range exceeds 512 KiB budget, while `stream_query` streams
         //     all 2,500 wide rows within the same 512 KiB budget.
         let prep_all = prepare_sql("SELECT id, payload FROM big_pk WHERE id >= $1").unwrap();
-        let err = pool
-            .run(|| {
+        let err = {
+            let st = pool.statement();
+            {
                 let ro = engine.begin_read_only();
-                prep_all.query(&ro, &[Value::Int64(0)])
-            })
-            .unwrap_err();
+                st.run(&ro, || prep_all.query(&ro, &[Value::Int64(0)]))
+            }
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{storage:?}: expected MemoryBudgetExceeded on wide materialized PK range, got {err:?}"
         );
         assert_eq!(pool.used(), 0);
 
-        let streamed = pool
-            .run(|| {
-                let ro = engine.begin_read_only();
+        let streamed = super::under(pool.statement(), |st| {
+            let ro = engine.begin_read_only();
+            st.run(&ro, || {
                 let mut seen_cols = false;
                 let mut row_count = 0usize;
                 let total = prep_all.stream_query(&ro, &[Value::Int64(0)], |item| {
@@ -5208,7 +5253,8 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
                 assert_eq!(total, row_count);
                 Ok(total)
             })
-            .unwrap();
+        })
+        .unwrap();
         assert_eq!(
             streamed, 2_500,
             "{storage:?}: stream_query must stream wide PK range within tight budget"
@@ -5217,33 +5263,50 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
 
         // 3. Cooperative cancellation on PK range, non-matching DML RowScan, and FK child scan.
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let ro = engine.begin_read_only();
-            prep_all.query(&ro, &[Value::Int64(0)])
-        })
+        let err = {
+            let st = std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            );
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || prep_all.query(&ro, &[Value::Int64(0)]))
+            }
+        }
         .unwrap_err();
         assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
 
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let mut tx = engine.begin();
-            rizzdb_query::execute_sql_in_txn(
-                &mut tx,
-                "DELETE FROM big_pk WHERE payload = 'never_matches'",
-            )
-        })
+        let err = super::under(
+            std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            ),
+            |st| {
+                let mut tx = engine.begin();
+                let _entered = st.enter(&tx)?;
+                rizzdb_query::execute_sql_in_txn(
+                    &mut tx,
+                    "DELETE FROM big_pk WHERE payload = 'never_matches'",
+                )
+            },
+        )
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
             "{storage:?}: non-matching DELETE scan must honor cancellation, got {err:?}"
         );
 
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let mut tx = engine.begin();
-            rizzdb_query::execute_sql_in_txn(
-                &mut tx,
-                "UPDATE big_pk SET payload = 'x' WHERE payload = 'never_matches'",
-            )
-        })
+        let err = super::under(
+            std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            ),
+            |st| {
+                let mut tx = engine.begin();
+                let _entered = st.enter(&tx)?;
+                rizzdb_query::execute_sql_in_txn(
+                    &mut tx,
+                    "UPDATE big_pk SET payload = 'x' WHERE payload = 'never_matches'",
+                )
+            },
+        )
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
@@ -5258,10 +5321,16 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         .unwrap();
         execute_sql(&engine, "INSERT INTO fk_p VALUES (1)").unwrap();
         execute_sql(&engine, "INSERT INTO fk_c VALUES (10, 1), (11, 1)").unwrap();
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let mut tx = engine.begin();
-            rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM fk_p WHERE id = 1")
-        })
+        let err = super::under(
+            std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            ),
+            |st| {
+                let mut tx = engine.begin();
+                let _entered = st.enter(&tx)?;
+                rizzdb_query::execute_sql_in_txn(&mut tx, "DELETE FROM fk_p WHERE id = 1")
+            },
+        )
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
@@ -5279,14 +5348,22 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
             .count("payload")
             .force(FacetPath::Scan);
         let facet_pool = QueryMemoryPool::new(64 * 1024);
-        let err = facet_pool.run(|| facets(&ro, &fq)).unwrap_err();
+        let err = {
+            let st = facet_pool.statement();
+            st.run(&ro, || facets(&ro, &fq))
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{storage:?}: FacetPath::Scan must meter BTreeMap growth, got {err:?}"
         );
         assert_eq!(facet_pool.used(), 0);
-        let err = rizzdb_query::with_query_control(None, Some(cancelled), || facets(&ro, &fq))
-            .unwrap_err();
+        let err = {
+            let st =
+                std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));
+            st.run(&ro, || facets(&ro, &fq))
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
             "{storage:?}: FacetPath::Scan must honor cancellation, got {err:?}"
@@ -5448,21 +5525,24 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         let prep_in = prepare_sql(&in_list).unwrap();
 
         let pool_600k = QueryMemoryPool::new(600 * 1024);
-        let err = pool_600k
-            .run(|| {
+        let err = {
+            let st = pool_600k.statement();
+            {
                 let ro = engine.begin_read_only();
-                prep_in.query(&ro, &[])
-            })
-            .unwrap_err();
+                st.run(&ro, || prep_in.query(&ro, &[]))
+            }
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{storage:?}: materialized PK IN-list must meter QueryMemoryPool, got {err:?}"
         );
         assert_eq!(pool_600k.used(), 0);
 
+        let ro = engine.begin_read_only();
         let streamed = pool_600k
-            .run(|| {
-                let ro = engine.begin_read_only();
+            .statement()
+            .run(&ro, || {
                 let mut rows = 0usize;
                 let total = prep_in.stream_query(&ro, &[], |item| {
                     if let StreamItem::Batch(rb) = item {
@@ -5482,12 +5562,14 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
 
         let prep_pt = prepare_sql("SELECT id, payload FROM blobs WHERE id = $1").unwrap();
         let tiny_pool = QueryMemoryPool::new(64 * 1024);
-        let err = tiny_pool
-            .run(|| {
+        let err = {
+            let st = tiny_pool.statement();
+            {
                 let ro = engine.begin_read_only();
-                prep_pt.query(&ro, &[Value::Int64(9999)])
-            })
-            .unwrap_err();
+                st.run(&ro, || prep_pt.query(&ro, &[Value::Int64(9999)]))
+            }
+        }
+        .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
             "{storage:?}: PK point fast path must meter QueryMemoryPool, got {err:?}"
@@ -5495,16 +5577,25 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         assert_eq!(tiny_pool.used(), 0);
 
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let ro = engine.begin_read_only();
-            prep_pt.query(&ro, &[Value::Int64(0)])
-        })
+        let err = {
+            let st = std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            );
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || prep_pt.query(&ro, &[Value::Int64(0)]))
+            }
+        }
         .unwrap_err();
         assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
-        let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
-            let ro = engine.begin_read_only();
-            prep_in.query(&ro, &[])
-        })
+        let err = {
+            let st =
+                std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || prep_in.query(&ro, &[]))
+            }
+        }
         .unwrap_err();
         assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
 
@@ -5564,13 +5655,20 @@ fn round_nine_trim_array_json_budget_and_like_escape() {
             "{storage:?}: O(N+M) LTRIM/RTRIM/BTRIM must finish fast with exact results"
         );
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let err = rizzdb_query::with_query_control(None, Some(Arc::clone(&cancelled)), || {
-            let ro = engine.begin_read_only();
-            rizzdb_query::execute_sql_query(
-                &ro,
-                "SELECT LTRIM(REPEAT('é', 2000), REPEAT('à', 2000))",
-            )
-        })
+        let err = {
+            let st = std::sync::Arc::new(
+                rizzdb_query::Statement::new().with_cancel_flag(Arc::clone(&cancelled)),
+            );
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || {
+                    rizzdb_query::execute_sql_query(
+                        &ro,
+                        "SELECT LTRIM(REPEAT('é', 2000), REPEAT('à', 2000))",
+                    )
+                })
+            }
+        }
         .unwrap_err();
         assert!(
             matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
@@ -5585,22 +5683,33 @@ fn round_nine_trim_array_json_budget_and_like_escape() {
             "SELECT ARRAY_UPPER('{' || REPEAT('a,', 100000) || 'a}', 1)",
             "SELECT JSON_BUILD_OBJECT('k', REPEAT('\x01', 300000))",
         ] {
-            let err = pool_512k
-                .run(|| {
+            let err = {
+                let st = pool_512k.statement();
+                {
                     let ro = engine.begin_read_only();
-                    rizzdb_query::execute_sql_query(&ro, sql)
-                })
-                .unwrap_err();
+                    st.run(&ro, || rizzdb_query::execute_sql_query(&ro, sql))
+                }
+            }
+            .unwrap_err();
             assert!(
                 matches!(err, rizzdb_core::Error::MemoryBudgetExceeded { .. }),
                 "{storage:?}: expected MemoryBudgetExceeded for {sql}, got {err:?}"
             );
             assert_eq!(pool_512k.used(), 0);
         }
-        let err = rizzdb_query::with_query_control(None, Some(cancelled), || {
-            let ro = engine.begin_read_only();
-            rizzdb_query::execute_sql_query(&ro, "SELECT ARRAY_UPPER(REPEAT('a ', 1000), 1)")
-        })
+        let err = {
+            let st =
+                std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || {
+                    rizzdb_query::execute_sql_query(
+                        &ro,
+                        "SELECT ARRAY_UPPER(REPEAT('a ', 1000), 1)",
+                    )
+                })
+            }
+        }
         .unwrap_err();
         assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
 
@@ -5736,11 +5845,14 @@ fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk(
         for (label, sql) in &paths {
             let start = Instant::now();
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = rizzdb_query::with_query_control(
-                Some(Instant::now() + Duration::from_millis(30)),
-                Some(cancel),
-                || execute_sql(&engine, sql),
-            );
+            let res = {
+                let st = std::sync::Arc::new(
+                    rizzdb_query::Statement::new()
+                        .with_deadline(Some(Instant::now() + Duration::from_millis(30)))
+                        .with_cancel_flag(cancel),
+                );
+                rizzdb_query::execute_sql_with(&engine, sql, &st)
+            };
             let elapsed = start.elapsed();
             assert!(
                 matches!(res, Err(Error::QueryCancelled { .. })),

@@ -1,6 +1,7 @@
 //! Damerau-Levenshtein distance-1 automaton and per-block 1024-bit Bloom filter for sub-millisecond
 //! fuzzy/typo matching across both disk segments and in-memory deltas (`ADR-0046`).
 
+use rizzdb_core::ctx::Resources;
 use std::collections::BTreeMap;
 
 use super::TermKey;
@@ -316,6 +317,7 @@ pub(super) fn collect_btree_typo_terms<'a, V, F>(
     postings: &'a BTreeMap<TermKey, V>,
     tok: &str,
     mut on_match: F,
+    res: &dyn Resources,
 ) -> rizzdb_core::Result<()>
 where
     F: FnMut(&'a str) -> bool,
@@ -349,7 +351,7 @@ where
     // For tiny deltas (<= 256 terms) or very long tokens (> 30 chars), scan in lexicographic order.
     for (idx, term) in postings.keys().enumerate() {
         if (idx & 0xff) == 0 {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
         }
         if within_edit_distance_one(tok, term.as_ref()) && !on_match(term.as_ref()) {
             return Ok(());

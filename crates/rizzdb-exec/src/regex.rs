@@ -332,6 +332,7 @@ impl CompileCache {
     }
 }
 
+// thread-local: a matching scratch buffer and a compiled-pattern cache keyed by the pattern.
 thread_local! {
     static SIM_SCRATCH: RefCell<SimScratch> = RefCell::new(SimScratch::new());
     static COMPILE_CACHE: RefCell<CompileCache> = RefCell::new(CompileCache::new());

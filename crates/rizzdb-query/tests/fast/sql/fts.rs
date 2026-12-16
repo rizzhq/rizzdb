@@ -1506,16 +1506,18 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
         tx.commit().unwrap();
     }
     let pool = rizzdb_query::QueryMemoryPool::new(1024);
-    let fallback_rows = pool
-        .run(|| {
-            let tx = engine.begin();
+    let fallback_rows = {
+        let st = pool.statement();
+        let tx = engine.begin();
+        st.run(&tx, || {
             execute_sql_query(
                 &tx,
                 "SELECT COUNT(*) FROM jb_big WHERE JSON_TEXT(meta, '$.tag') = 'hot'",
             )
         })
-        .unwrap()
-        .to_rows();
+    }
+    .unwrap()
+    .to_rows();
     assert_eq!(
         fallback_rows,
         vec![vec![Value::Int64(200)]],
@@ -1540,13 +1542,16 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     )
     .unwrap();
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let cancel_err = rizzdb_query::with_query_control(None, Some(flag), || {
+    let cancel_err = {
+        let st = std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(flag));
         let tx = engine.begin();
-        execute_sql_query(
-            &tx,
-            "SELECT id FROM fts_cancel WHERE fts_match('rust engine')",
-        )
-    });
+        st.run(&tx, || {
+            execute_sql_query(
+                &tx,
+                "SELECT id FROM fts_cancel WHERE fts_match('rust engine')",
+            )
+        })
+    };
     assert!(
         matches!(cancel_err, Err(rizzdb_core::Error::QueryCancelled { .. })),
         "cancelled FTS query must return QueryCancelled, got {cancel_err:?}"
@@ -1724,15 +1729,18 @@ fn final_blind_audit_p0_regressions() {
         tx.commit().unwrap();
     }
     let tight_pool = rizzdb_query::QueryMemoryPool::new(64 * 1024);
-    let err_limit = tight_pool.run(|| {
+    let err_limit = {
+        let st = tight_pool.statement();
         let tx = engine.begin();
-        execute_sql_query(
-            &tx,
-            "SELECT o.id, p.payload FROM pj_orders o \
+        st.run(&tx, || {
+            execute_sql_query(
+                &tx,
+                "SELECT o.id, p.payload FROM pj_orders o \
              INNER JOIN pj_products p ON o.prod_id = p.id \
              WHERE p.flag = 1 LIMIT 1000",
-        )
-    });
+            )
+        })
+    };
     assert!(
         matches!(
             err_limit,
@@ -1741,15 +1749,18 @@ fn final_blind_audit_p0_regressions() {
         "LIMIT PK-lookup join must honor QueryMemoryPool, got {err_limit:?}"
     );
     assert_eq!(tight_pool.used(), 0);
-    let err_nolimit = tight_pool.run(|| {
+    let err_nolimit = {
+        let st = tight_pool.statement();
         let tx = engine.begin();
-        execute_sql_query(
-            &tx,
-            "SELECT o.id, p.payload FROM pj_orders o \
+        st.run(&tx, || {
+            execute_sql_query(
+                &tx,
+                "SELECT o.id, p.payload FROM pj_orders o \
              INNER JOIN pj_products p ON o.prod_id = p.id \
              WHERE p.flag = 1",
-        )
-    });
+            )
+        })
+    };
     assert!(
         matches!(
             err_nolimit,
@@ -2069,13 +2080,14 @@ fn verification_round3_p0_regressions() {
         tx.commit().unwrap();
     }
     let tight_fts_pool = QueryMemoryPool::new(256 * 1024);
-    let fts_err = tight_fts_pool.run(|| {
+    let fts_err = {
+        let st = tight_fts_pool.statement();
         let tx = engine.begin();
-        execute_sql_query(
-            &tx,
-            "SELECT id, body FROM fts_wide WHERE fts_match('rust') ORDER BY bm25() DESC LIMIT 320",
-        )
-    });
+        st.run(&tx, || execute_sql_query(
+                &tx,
+                "SELECT id, body FROM fts_wide WHERE fts_match('rust') ORDER BY bm25() DESC LIMIT 320",
+            ))
+    };
     assert!(
         matches!(
             fts_err,
@@ -2117,11 +2129,16 @@ fn verification_round3_p0_regressions() {
         tx.commit().unwrap();
     }
     let fac_pool = QueryMemoryPool::new(100 * 1024);
-    let fac_res = fac_pool.run(|| {
-        let ro = engine.begin_read_only();
-        let fq = FacetQuery::table("fac_mem").count("cat");
-        facet_rows(&ro, &fq, &["id", "pad"], &[("id", Order::Asc)], 0, 60)
-    });
+    let fac_res = {
+        let st = fac_pool.statement();
+        {
+            let ro = engine.begin_read_only();
+            st.run(&ro, || {
+                let fq = FacetQuery::table("fac_mem").count("cat");
+                facet_rows(&ro, &fq, &["id", "pad"], &[("id", Order::Asc)], 0, 60)
+            })
+        }
+    };
     assert!(
         fac_res.is_ok(),
         "facet hydration at ~65% of pool limit must not double-charge, got {fac_res:?}"
@@ -2133,9 +2150,7 @@ fn verification_round3_p0_regressions() {
 fn verification_round4_p0_regressions() {
     use rizzdb_core::Value;
     use rizzdb_core::ast::{col, lit};
-    use rizzdb_query::{
-        CancelToken, ExecCtx, FacetQuery, QueryMemoryPool, execute_sql_in_txn, facets,
-    };
+    use rizzdb_query::{FacetQuery, QueryMemoryPool, execute_sql_in_txn, facets};
 
     let engine = Engine::create(Arc::new(SimVfs::new(4277)), EngineConfig::default()).unwrap();
 
@@ -2232,30 +2247,21 @@ fn verification_round4_p0_regressions() {
         tx.commit().unwrap();
     }
     let tight = QueryMemoryPool::new(32 * 1024);
-    let (res, _) = tight
-        .run(|| {
-            let ro = engine.begin_read_only();
-            let fq = FacetQuery::table("wide_ix")
-                .filter(col("k").ge(lit(Value::text("0000"))))
-                .count("cat");
-            facets(&ro, &fq)
-        })
-        .unwrap();
+    let fq = FacetQuery::table("wide_ix")
+        .filter(col("k").ge(lit(Value::text("0000"))))
+        .count("cat");
+    let ro = engine.begin_read_only();
+    let (res, _) = tight.statement().run(&ro, || facets(&ro, &fq)).unwrap();
+    drop(ro);
     assert_eq!(res.matched, 50);
     assert_eq!(tight.used(), 0);
 
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let cancel = CancelToken::new(None, Some(flag));
-    let (ctx, _ctx_guard) = ExecCtx::new(None, cancel);
-    let cancel_res = ctx.enter(|| {
-        let ro = engine.begin_read_only();
-        let fq = FacetQuery::table("wide_ix")
-            .filter(col("k").ge(lit(Value::text("0000"))))
-            .count("cat");
-        facets(&ro, &fq)
-    });
+    let cancelled = Arc::new(rizzdb_query::Statement::new().with_cancel_flag(flag));
+    let ro = engine.begin_read_only();
+    let cancel_res = cancelled.run(&ro, || facets(&ro, &fq));
     assert!(
         matches!(cancel_res, Err(rizzdb_core::Error::QueryCancelled { .. })),
-        "ordered-index facet range scan must honor CancelToken"
+        "ordered-index facet range scan must honor the statement's cancellation"
     );
 }

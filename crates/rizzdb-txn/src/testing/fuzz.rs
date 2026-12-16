@@ -689,11 +689,21 @@ fn exercise_fts_index(idx: &FtsIndex) {
     let _ = idx.vocab_size();
     let _ = idx.doc_len(0);
     let _ = idx.doc_len(1);
-    let _ = idx.search("alpha", None, 5);
-    let _ = idx.search("wi*", None, 5);
-    let _ = idx.search("alphz", None, 5);
-    let _ = idx.search("\"alpha beta\"", None, 5);
-    let _ = idx.search_top_k("alpha beta", None, 3);
+    let _ = idx.search("alpha", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
+    let _ = idx.search("wi*", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
+    let _ = idx.search("alphz", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
+    let _ = idx.search(
+        "\"alpha beta\"",
+        None,
+        5,
+        &rizzdb_core::ctx::Unmetered { micros: 0 },
+    );
+    let _ = idx.search_top_k(
+        "alpha beta",
+        None,
+        3,
+        &rizzdb_core::ctx::Unmetered { micros: 0 },
+    );
     let _ = idx.suggest_terms("a", 5);
 }
 

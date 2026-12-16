@@ -269,6 +269,7 @@ pub trait TableReader: Send + Sync {
         index: rizzdb_core::IndexId,
         range: &KeyRange,
         shadowed: Option<&std::collections::HashSet<RowId>>,
+        res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<u64> {
         if range.is_empty() {
             return Ok(0);
@@ -276,7 +277,7 @@ pub trait TableReader: Send + Sync {
         let mut count = 0u64;
         let mut after: Option<Key> = None;
         loop {
-            rizzdb_core::check_query_cancel()?;
+            res.check_cancel()?;
             let chunk = self.index_entries(ts, index, range, after.as_ref(), 4096)?;
             for (_, id) in &chunk.entries {
                 if shadowed.is_none_or(|s| !s.contains(id)) {

@@ -32,13 +32,17 @@ pub(super) fn exec_stmt_in_txn(
     txn: &mut Txn<'_>,
     stmt: &Parsed,
     text: &std::sync::Arc<str>,
-    memo: Option<&super::routed::Memo>,
+    memo: Option<(&super::routed::Memo, &super::routed::WriteMemo)>,
     params: &[Value],
 ) -> Result<SqlResult> {
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
             StatementKind::Query => Ok(SqlResult::Query(super::routed::select(
-                &*txn, memo, text, stmt, params,
+                &*txn,
+                memo.map(|m| m.0),
+                text,
+                stmt,
+                params,
             )?)),
             StatementKind::Explain => {
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
@@ -47,7 +51,9 @@ pub(super) fn exec_stmt_in_txn(
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
-                with_stmt_savepoint(txn, |txn| super::routed::write(txn, stmt, params))
+                with_stmt_savepoint(txn, |txn| {
+                    super::routed::write(txn, stmt, params, memo.map(|m| m.1))
+                })
             }
             _ => Err(transaction_control()),
         };
@@ -300,7 +306,6 @@ fn prepare_create_table_ddl(
         std::collections::HashSet::with_capacity(unique_constraints.len());
     let mut base_counters: HashMap<String, usize> = HashMap::new();
     for (opt_name, cols) in unique_constraints {
-        crate::budget::check_cancel()?;
         if cols.is_empty() {
             return Err(Error::InvalidQuery {
                 message: "UNIQUE constraint must specify at least one column".to_owned(),
@@ -367,27 +372,36 @@ pub(super) fn exec_stmt_on_engine(
     engine: &Engine,
     stmt: &Parsed,
     text: &std::sync::Arc<str>,
-    memo: Option<&super::routed::Memo>,
+    memo: Option<(&super::routed::Memo, &super::routed::WriteMemo)>,
     params: &[Value],
+    statement: &std::sync::Arc<crate::Statement>,
 ) -> Result<SqlResult> {
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
             StatementKind::Query => {
                 let ro = engine.begin_read_only();
+                let _entered = ro.enter_statement(statement.shared());
                 Ok(SqlResult::Query(super::routed::select(
-                    &ro, memo, text, stmt, params,
+                    &ro,
+                    memo.map(|m| m.0),
+                    text,
+                    stmt,
+                    params,
                 )?))
             }
             StatementKind::Explain => {
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 let ro = engine.begin_read_only();
+                let _entered = ro.enter_statement(statement.shared());
                 Ok(SqlResult::Explain(exec_explain(
                     &ro, &query, params, analyze,
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
                 let mut tx = engine.begin();
-                let res = super::routed::write(&mut tx, stmt, params)?;
+                let entered = tx.enter_statement(statement.shared());
+                let res = super::routed::write(&mut tx, stmt, params, memo.map(|m| m.1))?;
+                drop(entered);
                 tx.commit()?;
                 Ok(res)
             }
@@ -491,7 +505,7 @@ pub(super) fn exec_stmt_on_engine(
                         // before returning success to SQL callers (PostgreSQL `CREATE [UNIQUE]
                         // INDEX` semantics; ADR-0030 online engine API remains available below SQL).
                         loop {
-                            if let Err(cancel_err) = crate::budget::check_cancel_now() {
+                            if let Err(cancel_err) = statement.check_now() {
                                 let _ = engine.drop_index(idx_id);
                                 return Err(cancel_err);
                             }

@@ -1182,7 +1182,6 @@ impl ColumnChunks for LsmColumnScan {
         let single_entries =
             !has_json && self.sources.len() == 1 && matches!(self.sources[0], Source::Entries(_));
         while examined < max && !out.full() {
-            rizzdb_core::check_query_cancel()?;
             if single_entries {
                 let Some(s) = self.head(0)? else {
                     more = false;
@@ -1273,7 +1272,6 @@ impl ColumnChunks for LsmColumnScan {
             examined += units;
             last = Some(through);
         }
-        rizzdb_core::check_query_cancel()?;
         // Every pending winner is gathered before the chunk is returned.
         for i in 0..self.sources.len() {
             self.flush(i, &mut out)?;
@@ -1295,7 +1293,6 @@ impl ColumnChunks for LsmColumnScan {
                 pending.extend(d.extra().iter().cloned());
             }
         }
-        rizzdb_core::check_query_cancel()?;
         Ok(ScanChunk {
             batch: Batch {
                 row_ids: out.row_ids,

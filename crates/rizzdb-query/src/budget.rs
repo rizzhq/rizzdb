@@ -1,151 +1,103 @@
-//! Memory pool shared by the queries of one database.
+//! The statement context (ADR-0080): one [`Statement`] per SQL statement, entered on the
+//! transaction it runs in ([`rizzdb_txn::Txn::enter_statement`]), so every layer below reads it
+//! from the handle it already holds instead of from a thread-local.
 //!
-//! A query run under a pool ([`QueryMemoryPool::run`]) charges the bytes it keeps while it
-//! runs: a scan batch held whole, a sort's input, the output batches it collects, its aggregate
-//! groups, a join's materialized result. A charge is never refunded before the query ends (an
-//! upper bound of what it held at once); the query's charges return to the pool when it ends,
-//! however it ends. Operators check the pool at batch boundaries: a query whose charges take
-//! the pool past its limit fails with `MemoryBudgetExceeded` (and frees its memory) instead of
-//! growing the process: concurrent queries share the limit, so a cheap query is never queued
-//! behind a heavy one, and the heavy ones together stay under it.
+//! A statement under a [`QueryMemoryPool`] charges the bytes it keeps while it runs: a scan batch
+//! held whole, a sort's input, the output batches it collects, its aggregate groups, a join's
+//! materialized result. Its charges return to the pool when the statement ends, however it ends.
+//! A charge that would take the pool past its limit is refused and latched: the statement fails
+//! with `MemoryBudgetExceeded` at its next check instead of growing the process. Concurrent
+//! statements share the limit, so a cheap statement is never queued behind a heavy one, and the
+//! heavy ones together stay under it. The first [`FREE_BYTES`] of every statement are free.
 //!
-//! Charging is per thread (the query runs on the caller's thread); outside a pool, charges and
-//! checks are no-ops.
+//! The statement also carries its cancellation (a flag another thread sets, a deadline, a
+//! disconnect check) and its time (`CURRENT_TIMESTAMP` is the same in every row).
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use rizzdb_core::{Batch, Column, Error, Result, ResultBatch};
+use rizzdb_core::ctx::{Resources, SharedResources};
+use rizzdb_core::{Batch, Column, Error, Result};
 
-/// The memory a database's queries may hold at once (module docs).
+/// The memory a database's statements may hold at once (module docs).
 #[derive(Debug)]
 pub struct QueryMemoryPool {
     limit: usize,
     used: AtomicUsize,
 }
 
-/// The pool of a running query, and what that query charged.
-struct Meter {
+/// The first bytes of every statement are not charged to the pool: a point read, a checkout's
+/// statements or a page of a listing run even while heavy statements hold the whole pool (the
+/// pool bounds the heavy ones; `FREE_BYTES` times the concurrent statements is its slack).
+pub(crate) const FREE_BYTES: usize = 256 * 1024;
+
+/// What a metered statement charged to its pool.
+#[derive(Debug)]
+struct Account {
     pool: Arc<QueryMemoryPool>,
-    /// What is left of the query's [`FREE_BYTES`].
+    /// What is left of the statement's [`FREE_BYTES`].
     free: usize,
-    /// Pool bytes currently held by this query (reduced by [`release`] when stages drop).
+    /// Pool bytes the statement holds.
     charged: usize,
-    /// Peak pool bytes held simultaneously by this query (for `Counter::MemoryBytes`).
+    /// The most pool bytes it held at once.
     peak_charged: usize,
+    /// The pool's would-be use of the first refused charge.
     exceeded: Option<usize>,
-    released: bool,
 }
 
-impl Meter {
-    fn new(pool: Arc<QueryMemoryPool>) -> Self {
-        Self {
-            pool,
-            free: FREE_BYTES,
-            charged: 0,
-            peak_charged: 0,
-            exceeded: None,
-            released: false,
-        }
-    }
-
-    /// Charges `bytes` (drawing from `self.free` first, then `self.pool.used`) and returns the
-    /// exact number of bytes added to `self.charged` / `self.pool.used`.
-    fn charge(&mut self, bytes: usize) -> usize {
-        if bytes == 0 || self.exceeded.is_some() || self.released {
-            return 0;
-        }
-        // The query's free allowance first: a small query never depends on the pool.
-        let from_free = bytes.min(self.free);
-        self.free -= from_free;
-        let bytes = bytes - from_free;
+impl Account {
+    /// Charges `bytes` (from the free allowance first); `latch` records a refusal so every
+    /// later check fails.
+    fn charge(&mut self, bytes: usize, latch: bool) -> Result<()> {
         if bytes == 0 {
-            return 0;
+            return Ok(());
         }
-        let mut cur = self.pool.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(bytes);
-            if next > self.pool.limit {
-                self.exceeded = Some(next);
-                return 0;
-            }
-            match self.pool.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.charged += bytes;
-                    self.peak_charged = self.peak_charged.max(self.charged);
-                    return bytes;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    /// Attempts to charge `bytes` atomically without latching `self.exceeded` on failure.
-    /// Returns `Some(pool_bytes)` on success, or `None` if headroom is insufficient (leaving
-    /// `self.free`, `self.charged`, and `self.exceeded` unchanged).
-    fn try_charge(&mut self, bytes: usize) -> Option<usize> {
-        if bytes == 0 || self.released {
-            return Some(0);
-        }
-        if self.exceeded.is_some() {
-            return None;
+        if let Some(used) = self.exceeded {
+            return Err(self.exceeded_error(used));
         }
         let from_free = bytes.min(self.free);
-        let pool_need = bytes - from_free;
-        if pool_need == 0 {
-            self.free -= from_free;
-            return Some(0);
-        }
+        let need = bytes - from_free;
         let mut cur = self.pool.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(pool_need);
-            if next > self.pool.limit {
-                return None;
-            }
-            match self.pool.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.free -= from_free;
-                    self.charged += pool_need;
-                    self.peak_charged = self.peak_charged.max(self.charged);
-                    return Some(pool_need);
+        if need > 0 {
+            loop {
+                let next = cur.saturating_add(need);
+                if next > self.pool.limit {
+                    if latch {
+                        self.exceeded = Some(next);
+                    }
+                    return Err(self.exceeded_error(next));
                 }
-                Err(actual) => cur = actual,
+                match self.pool.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
             }
+        }
+        self.free -= from_free;
+        self.charged += need;
+        self.peak_charged = self.peak_charged.max(self.charged);
+        Ok(())
+    }
+
+    fn exceeded_error(&self, used: usize) -> Error {
+        Error::MemoryBudgetExceeded {
+            used,
+            budget: self.pool.limit,
         }
     }
 
     fn release(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
         let refund = bytes.min(self.charged);
         if refund > 0 {
             self.charged -= refund;
             self.pool.used.fetch_sub(refund, Ordering::Relaxed);
         }
-    }
-
-    fn check(&self) -> Result<()> {
-        if let Some(used) = self.exceeded {
-            return Err(Error::MemoryBudgetExceeded {
-                used,
-                budget: self.pool.limit,
-            });
-        }
-        Ok(())
     }
 
     fn remaining_bytes(&self) -> usize {
@@ -155,47 +107,218 @@ impl Meter {
             .saturating_sub(self.pool.used.load(Ordering::Relaxed));
         self.free.saturating_add(pool_rem)
     }
-
-    fn finish(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        if self.charged > 0 {
-            self.pool.used.fetch_sub(self.charged, Ordering::Relaxed);
-            self.charged = 0;
-        }
-        rizzdb_core::profile::count(
-            rizzdb_core::profile::Counter::MemoryBytes,
-            (self.peak_charged + FREE_BYTES - self.free) as u64,
-        );
-    }
 }
 
-impl Drop for Meter {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
+/// A check whether the client of the statement went away.
+pub type DisconnectCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// Cooperative statement deadline and cancellation state for a running query.
-struct QueryControl {
+/// One SQL statement's memory account, cancellation and time (module docs).
+pub struct Statement {
+    account: Option<Mutex<Account>>,
     deadline: Option<Instant>,
     cancelled: Option<Arc<AtomicBool>>,
-    disconnect_check: Option<Box<dyn Fn() -> bool>>,
-    /// Latched once cancellation/timeout/disconnect fires so every subsequent `check_cancel`
-    /// returns `Err(QueryCancelled)` immediately without waiting for the next sample tick.
-    tripped: Option<&'static str>,
-    /// Check counter so `Instant::now()` and socket `peek` are sampled at most every 16 ticks.
-    ticks: u32,
+    disconnected: Option<DisconnectCheck>,
+    /// Why the statement was cancelled, once it was: every later check fails at once.
+    tripped: OnceLock<&'static str>,
+    /// Checks so far: the clock and the disconnect check are read every 16th.
+    ticks: AtomicU32,
+    micros: OnceLock<i64>,
+    /// The plans the statement reports, while a caller collects them.
+    capture: Mutex<Option<PlanCapture>>,
 }
 
-impl QueryControl {
-    #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
-    fn check(&mut self, immediate: bool) -> Result<()> {
-        if let Some(reason) = self.tripped {
+/// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
+#[derive(Debug, Default)]
+pub(crate) struct PlanCapture {
+    /// The read line of the last plan run (query stats).
+    pub(crate) line: String,
+    /// The rows the last plan read from table storage (query stats).
+    pub(crate) rows_fetched: u64,
+    /// The whole text of every plan run, in execution order (`EXPLAIN ANALYZE`).
+    pub(crate) plans: Vec<String>,
+}
+
+impl std::fmt::Debug for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Statement")
+            .field("metered", &self.account.is_some())
+            .field("deadline", &self.deadline)
+            .field("tripped", &self.tripped.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Statement {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Statement {
+    /// An unmetered statement that is never cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            account: None,
+            deadline: None,
+            cancelled: None,
+            disconnected: None,
+            tripped: OnceLock::new(),
+            ticks: AtomicU32::new(0),
+            micros: OnceLock::new(),
+            // lock: leaf (held only to swap or append a captured plan)
+            capture: Mutex::new(None),
+        }
+    }
+
+    /// This statement, charging `pool` (none: unmetered).
+    #[must_use]
+    pub fn metered(mut self, pool: Option<&Arc<QueryMemoryPool>>) -> Self {
+        self.account = pool.map(|pool| {
+            // lock: leaf (held only to count bytes; the pool is atomics)
+            Mutex::new(Account {
+                pool: Arc::clone(pool),
+                free: FREE_BYTES,
+                charged: 0,
+                peak_charged: 0,
+                exceeded: None,
+            })
+        });
+        self
+    }
+
+    /// This statement, cancelled once `deadline` passes.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// This statement, cancelled once `flag` is set.
+    #[must_use]
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(flag);
+        self
+    }
+
+    /// This statement, cancelled once `check` says the client went away.
+    #[must_use]
+    pub fn with_disconnect_check(mut self, check: Option<DisconnectCheck>) -> Self {
+        self.disconnected = check;
+        self
+    }
+
+    /// This statement as the transaction layer holds it.
+    #[must_use]
+    pub fn shared(self: &Arc<Self>) -> SharedResources {
+        SharedResources::new(Arc::clone(self) as Arc<dyn Resources + Send + Sync>)
+    }
+
+    /// Runs `f` as this statement on `txn`, then fails if a charge was refused.
+    ///
+    /// # Errors
+    ///
+    /// `f`'s; `QueryCancelled` or `MemoryBudgetExceeded` as the statement's checks report.
+    pub fn run<T>(
+        self: &Arc<Self>,
+        txn: &rizzdb_txn::Txn<'_>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _entered = self.enter(txn)?;
+        let out = f()?;
+        self.finish()?;
+        Ok(out)
+    }
+
+    /// Enters this statement on `txn` until the guard drops (ADR-0080), failing first if it
+    /// was already cancelled. Call [`Statement::finish`] when the statement ends.
+    ///
+    /// # Errors
+    ///
+    /// `QueryCancelled`.
+    pub fn enter(
+        self: &Arc<Self>,
+        txn: &rizzdb_txn::Txn<'_>,
+    ) -> Result<rizzdb_txn::StatementGuard> {
+        self.check_now()?;
+        Ok(txn.enter_statement(self.shared()))
+    }
+
+    /// Fails at once if the statement was cancelled (the clock and the client are read now).
+    ///
+    /// # Errors
+    ///
+    /// `QueryCancelled`.
+    pub fn check_now(&self) -> Result<()> {
+        self.check(true)
+    }
+
+    /// Fails if the statement was cancelled or a charge of it refused: call when it ends, so a
+    /// cancellation a step swallowed (a `LIKE` match that stopped early) is still reported.
+    ///
+    /// # Errors
+    ///
+    /// `QueryCancelled` or `MemoryBudgetExceeded`.
+    pub fn finish(&self) -> Result<()> {
+        if let Some(reason) = self.tripped.get() {
             return Err(Error::QueryCancelled {
-                reason: reason.to_owned(),
+                reason: (*reason).to_owned(),
+            });
+        }
+        self.check_memory()
+    }
+
+    fn check_memory(&self) -> Result<()> {
+        if let Some(account) = &self.account {
+            let account = lock(account);
+            if let Some(used) = account.exceeded {
+                return Err(account.exceeded_error(used));
+            }
+        }
+        Ok(())
+    }
+
+    /// Charges `bytes` that outlive the statement, such as a result held for the client, to a
+    /// reservation of their own: the bytes the statement already charged move to it, so they
+    /// are never counted twice nor uncounted in between. `None` when unmetered.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` when the pool cannot hold them.
+    pub fn keep(&self, bytes: usize) -> Result<Option<MemoryReservation>> {
+        let Some(account) = &self.account else {
+            return Ok(None);
+        };
+        let mut account = lock(account);
+        let moved = bytes.min(account.charged);
+        account.charged -= moved;
+        let mut reservation = MemoryReservation {
+            pool: Arc::clone(&account.pool),
+            bytes: moved,
+        };
+        drop(account);
+        reservation.resize(bytes)?;
+        Ok(Some(reservation))
+    }
+
+    /// The bytes charged so far beyond the free allowance.
+    #[must_use]
+    pub fn charged(&self) -> usize {
+        self.account.as_ref().map_or(0, |a| lock(a).charged)
+    }
+
+    fn trip(&self, reason: &'static str) -> Error {
+        let reason = *self.tripped.get_or_init(|| reason);
+        Error::QueryCancelled {
+            reason: reason.to_owned(),
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
+    fn check(&self, immediate: bool) -> Result<()> {
+        if let Some(reason) = self.tripped.get() {
+            return Err(Error::QueryCancelled {
+                reason: (*reason).to_owned(),
             });
         }
         if self
@@ -203,518 +326,233 @@ impl QueryControl {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            self.tripped = Some("statement cancelled");
-            return Err(Error::QueryCancelled {
-                reason: "statement cancelled".to_owned(),
-            });
+            return Err(self.trip("statement cancelled"));
         }
-        let sample = if immediate {
-            true
-        } else {
-            let tick = self.ticks;
-            self.ticks = self.ticks.wrapping_add(1);
-            tick & 0x0f == 0
-        };
-        if sample {
-            if let Some(deadline) = self.deadline
-                && Instant::now() >= deadline
-            {
-                self.tripped = Some("statement timeout exceeded");
-                return Err(Error::QueryCancelled {
-                    reason: "statement timeout exceeded".to_owned(),
-                });
-            }
-            if let Some(ref check_disc) = self.disconnect_check
-                && check_disc()
-            {
-                self.tripped = Some("client disconnected");
-                return Err(Error::QueryCancelled {
-                    reason: "client disconnected".to_owned(),
-                });
-            }
+        if self.deadline.is_none() && self.disconnected.is_none() {
+            return Ok(());
+        }
+        if !immediate && self.ticks.fetch_add(1, Ordering::Relaxed) & 0x0f != 0 {
+            return Ok(());
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(self.trip("statement timeout exceeded"));
+        }
+        if self.disconnected.as_ref().is_some_and(|check| check()) {
+            return Err(self.trip("client disconnected"));
         }
         Ok(())
     }
 }
 
-/// Explicit cooperative cancellation and deadline handle threaded through query operators via
-/// [`ExecCtx`]. Cheap to clone (shares control state via `Rc<RefCell<_>>`).
-#[derive(Clone, Default)]
-pub struct CancelToken {
-    inner: Option<Rc<RefCell<QueryControl>>>,
-}
-
-impl std::fmt::Debug for CancelToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CancelToken")
-            .field("active", &self.inner.is_some())
-            .finish()
-    }
-}
-
-impl CancelToken {
-    /// An inactive token whose checks are no-ops.
-    #[inline]
-    #[must_use]
-    pub const fn none() -> Self {
-        Self { inner: None }
-    }
-
-    /// Creates a token with an optional wall-clock deadline and/or atomic cancel flag.
-    #[must_use]
-    pub fn new(deadline: Option<Instant>, cancelled: Option<Arc<AtomicBool>>) -> Self {
-        Self::with_disconnect_hook(deadline, cancelled, None)
-    }
-
-    /// Creates a token with optional deadline, atomic cancel flag, and disconnect callback.
-    #[must_use]
-    pub fn with_disconnect_hook(
-        deadline: Option<Instant>,
-        cancelled: Option<Arc<AtomicBool>>,
-        disconnect_check: Option<Box<dyn Fn() -> bool>>,
-    ) -> Self {
-        if deadline.is_none() && cancelled.is_none() && disconnect_check.is_none() {
-            return Self::none();
-        }
-        Self {
-            inner: Some(Rc::new(RefCell::new(QueryControl {
-                deadline,
-                cancelled,
-                disconnect_check,
-                tripped: None,
-                ticks: 0,
-            }))),
-        }
-    }
-
-    /// Captures the active thread-local cancellation control (if any) in O(1).
-    #[inline]
-    #[must_use]
-    pub fn current() -> Self {
-        CONTROL.with(|c| Self {
-            inner: c.borrow().clone(),
-        })
-    }
-
-    /// Whether any cancellation source (deadline, atomic flag, or disconnect hook) is active.
-    #[inline]
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.inner.is_some()
-    }
-
-    /// Cooperative cancellation check (throttles wall-clock/socket checks to every 16 calls).
-    #[inline]
-    pub fn check(&self) -> Result<()> {
-        match &self.inner {
-            Some(ctrl) => ctrl.borrow_mut().check(false),
-            None => Ok(()),
-        }
-    }
-
-    /// Immediate unthrottled cancellation/deadline check.
-    #[inline]
-    pub fn check_now(&self) -> Result<()> {
-        match &self.inner {
-            Some(ctrl) => ctrl.borrow_mut().check(true),
-            None => Ok(()),
-        }
-    }
-}
-
-/// Explicit per-query execution context carrying the shared [`QueryMemoryPool`] meter,
-/// cooperative [`CancelToken`], and per-query fetched-row counter.
-///
-/// Operators receive `&ExecCtx` (or hold a cloned handle) instead of querying implicit
-/// thread-locals inside hot loops. Crate-boundary compatibility helpers (`QueryMemoryPool::run`,
-/// `with_query_control`) populate the boundary slots once, and entry points capture [`ExecCtx::current`]
-/// once and thread it explicitly down the execution tree.
-#[derive(Clone)]
-pub struct ExecCtx {
-    meter: Option<Rc<RefCell<Meter>>>,
-    cancel_token: CancelToken,
-    rows_fetched: Rc<Cell<usize>>,
-}
-
-impl Default for ExecCtx {
-    fn default() -> Self {
-        Self::unbounded()
-    }
-}
-
-impl std::fmt::Debug for ExecCtx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExecCtx")
-            .field("metered", &self.meter.is_some())
-            .field("cancel_token", &self.cancel_token)
-            .field("rows_fetched", &self.rows_fetched.get())
-            .finish()
-    }
-}
-
-/// RAII guard returned by [`ExecCtx::new`] that refunds all remaining memory-pool charges when
-/// dropped (even on panic).
-pub struct ExecCtxGuard {
-    meter: Option<Rc<RefCell<Meter>>>,
-}
-
-impl Drop for ExecCtxGuard {
+impl Drop for Statement {
     fn drop(&mut self) {
-        if let Some(m) = self.meter.take() {
-            m.borrow_mut().finish();
+        if let Some(account) = &self.account {
+            let mut account = lock(account);
+            let held = account.charged;
+            account.release(held);
+            rizzdb_core::profile::count(
+                rizzdb_core::profile::Counter::MemoryBytes,
+                (account.peak_charged + FREE_BYTES - account.free) as u64,
+            );
         }
     }
 }
 
-impl rizzdb_core::ctx::Resources for ExecCtx {
+impl Statement {
+    /// The statement `res` belongs to, when this crate made it.
+    pub(crate) fn of(res: &SharedResources) -> Option<&Self> {
+        res.get().as_any()?.downcast_ref()
+    }
+
+    /// Starts collecting the plans the statement runs, dropping any collected so far.
+    pub(crate) fn start_capture(&self) {
+        *lock(&self.capture) = Some(PlanCapture::default());
+    }
+
+    /// Whether a caller collects the statement's plans.
+    pub(crate) fn capturing(&self) -> bool {
+        lock(&self.capture).is_some()
+    }
+
+    /// Records a plan the statement ran: its read `line` and its whole `text`.
+    pub(crate) fn record_plan(&self, line: String, text: String, rows_fetched: u64) {
+        if let Some(c) = lock(&self.capture).as_mut() {
+            c.line = line;
+            c.rows_fetched = rows_fetched;
+            c.plans.push(text);
+        }
+    }
+
+    /// Stops collecting and returns what was collected.
+    pub(crate) fn take_capture(&self) -> PlanCapture {
+        lock(&self.capture).take().unwrap_or_default()
+    }
+}
+
+impl Resources for Statement {
     fn check_cancel(&self) -> Result<()> {
-        ExecCtx::check_cancel(self)
+        self.check(false)?;
+        self.check_memory()
     }
+
     fn reserve(&self, bytes: usize) -> Result<()> {
-        self.charge_checked(bytes)
+        self.check(false)?;
+        match &self.account {
+            Some(account) => lock(account).charge(bytes, true),
+            None => Ok(()),
+        }
     }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        self.check(false)?;
+        match &self.account {
+            Some(account) => match lock(account).charge(bytes, false) {
+                Ok(()) => Ok(true),
+                Err(Error::MemoryBudgetExceeded { .. }) => Ok(false),
+                Err(e) => Err(e),
+            },
+            None => Ok(true),
+        }
+    }
+
     fn release(&self, bytes: usize) {
-        ExecCtx::release(self, bytes);
+        if let Some(account) = &self.account {
+            lock(account).release(bytes);
+        }
     }
+
     fn metered(&self) -> bool {
-        ExecCtx::metered(self)
+        self.account.is_some()
     }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        self.account.as_ref().map(|a| lock(a).remaining_bytes())
+    }
+
     fn statement_micros(&self) -> i64 {
-        crate::sql::stmt_utc_micros()
+        *self.micros.get_or_init(system_utc_micros)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 
-impl ExecCtx {
-    /// Creates an unbounded, non-cancellable execution context.
-    #[must_use]
-    pub fn unbounded() -> Self {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reads wall-clock UTC microseconds strictly for SQL `CURRENT_TIMESTAMP` / `NOW()` /
+/// `CURRENT_DATE` (never used for engine scheduling, durability, or liveness; ADR-0017).
+#[allow(clippy::disallowed_methods)]
+fn system_utc_micros() -> i64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// The statement entered on `txn`, or a new unmetered one entered until the guard drops.
+pub(crate) fn ensure(txn: &rizzdb_txn::Txn<'_>) -> Option<rizzdb_txn::StatementGuard> {
+    (!txn.statement().is_some()).then(|| txn.enter_statement(Arc::new(Statement::new()).shared()))
+}
+
+/// Bytes an operator's working buffer holds, reserved from the statement and returned when it
+/// drops.
+pub(crate) struct BudgetGuard {
+    res: SharedResources,
+    reserved: usize,
+}
+
+impl BudgetGuard {
+    pub(crate) fn new(res: &SharedResources) -> Self {
         Self {
-            meter: None,
-            cancel_token: CancelToken::none(),
-            rows_fetched: Rc::new(Cell::new(0)),
+            res: res.clone(),
+            reserved: 0,
         }
     }
 
-    /// Constructs a standalone execution context bound directly to `pool` and `cancel_token`
-    /// without touching thread-locals. Drop the returned [`ExecCtxGuard`] when the query finishes
-    /// to return its charges to `pool`.
-    #[must_use]
-    pub fn new(
-        pool: Option<Arc<QueryMemoryPool>>,
-        cancel_token: CancelToken,
-    ) -> (Self, ExecCtxGuard) {
-        install_core_hooks();
-        let meter = pool.map(|p| Rc::new(RefCell::new(Meter::new(p))));
-        let guard = ExecCtxGuard {
-            meter: meter.clone(),
-        };
-        let ctx = Self {
-            meter,
-            cancel_token,
-            rows_fetched: Rc::new(Cell::new(0)),
-        };
-        (ctx, guard)
+    /// Bytes currently reserved.
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved
     }
 
-    /// A context with the thread's current cancellation and no memory pool.
-    #[must_use]
-    pub fn unmetered() -> Self {
-        Self {
-            meter: None,
-            cancel_token: CancelToken::current(),
-            rows_fetched: Rc::new(Cell::new(0)),
-        }
-    }
-
-    /// Captures the active crate-boundary [`QueryMemoryPool`] meter and [`CancelToken`] into an
-    /// explicit [`ExecCtx`] handle (O(1), zero allocation beyond the small `rows_fetched` cell).
-    #[must_use]
-    pub fn current() -> Self {
-        let meter = CURRENT.with(|c| c.borrow().clone());
-        let cancel_token = CancelToken::current();
-        Self {
-            meter,
-            cancel_token,
-            rows_fetched: Rc::new(Cell::new(0)),
-        }
-    }
-
-    /// Returns the cooperative [`CancelToken`] of this context.
-    #[inline]
-    #[must_use]
-    pub fn cancel_token(&self) -> &CancelToken {
-        &self.cancel_token
-    }
-
-    /// Polls cooperative cancellation/deadline (throttled every 16 calls).
-    #[inline]
-    pub fn check_cancel(&self) -> Result<()> {
-        self.cancel_token.check()
-    }
-
-    /// Immediate unthrottled cancellation/deadline poll.
-    #[inline]
-    pub fn check_cancel_now(&self) -> Result<()> {
-        self.cancel_token.check_now()
-    }
-
-    /// Whether a [`QueryMemoryPool`] meters this execution context.
-    #[inline]
-    #[must_use]
-    pub fn metered(&self) -> bool {
-        self.meter.is_some()
-    }
-
-    /// Charges `bytes` against this context's pool (no-op when unmetered).
-    #[inline]
-    pub fn charge(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(m) = &self.meter {
-            m.borrow_mut().charge(bytes);
-        }
-    }
-
-    /// Refunds `bytes` previously charged by a transient stage.
-    #[inline]
-    pub fn release(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(m) = &self.meter {
-            m.borrow_mut().release(bytes);
-        }
-    }
-
-    /// Checks cancellation and whether any prior charge exceeded the pool limit.
-    #[inline]
-    pub fn check(&self) -> Result<()> {
-        self.cancel_token.check()?;
-        if let Some(m) = &self.meter {
-            m.borrow().check()?;
-        }
+    /// Reserves `bytes` more.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` or `QueryCancelled`.
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
+        self.res.get().reserve(bytes)?;
+        self.reserved += bytes;
         Ok(())
     }
 
-    /// Charges `bytes` and immediately checks cancellation and pool limits.
-    #[inline]
-    pub fn charge_checked(&self, bytes: usize) -> Result<()> {
-        self.charge(bytes);
-        self.check()
-    }
-
-    /// Charges a whole scan [`Batch`] kept in memory (no-op when unmetered).
-    #[inline]
-    pub fn charge_batch(&self, batch: &Batch) {
-        if self.metered() {
-            self.charge(columns_bytes(&batch.columns, batch.len()) + batch.len() * 8);
+    /// Returns up to `bytes` now.
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let n = bytes.min(self.reserved);
+        if n > 0 {
+            self.res.get().release(n);
+            self.reserved -= n;
         }
     }
 
-    /// Charges an output [`ResultBatch`] kept in memory (no-op when unmetered).
-    #[inline]
-    pub fn charge_result(&self, batch: &ResultBatch) {
-        if self.metered() {
-            self.charge(columns_bytes(batch.columns(), batch.len()));
-        }
-    }
-
-    /// Remaining bytes available to this query (free slack + pool headroom), or `None` if unmetered.
-    #[must_use]
-    pub fn remaining_bytes(&self) -> Option<usize> {
-        self.meter.as_ref().map(|m| m.borrow().remaining_bytes())
-    }
-
-    /// Creates a [`BudgetGuard`] bound directly to this context's meter and cancel token.
-    #[inline]
-    #[must_use]
-    pub(crate) fn budget_guard(&self) -> BudgetGuard {
-        BudgetGuard {
-            meter: self.meter.clone(),
-            cancel_token: self.cancel_token.clone(),
-            reserved: 0,
-            charged: 0,
-        }
-    }
-
-    /// Runs `f` with this context's memory meter and cancellation token installed as the active
-    /// thread-local query scope (restoring any outer scope on exit, even on panic).
-    ///
-    /// When `self` already matches the active thread-local scope (e.g., from `ExecCtx::current()`),
-    /// this is a pointer-equality fast path with zero allocations. When `self` was created via
-    /// standalone [`ExecCtx::new`], this ensures all internal helpers (`SparseGroups`, `Distinct`,
-    /// planner checks, and `rizzdb_core::check_query_cancel` storage hooks) honor `self`.
-    pub fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
-        let prev_meter = CURRENT.with(|c| {
-            let mut slot = c.borrow_mut();
-            let same = match (&*slot, &self.meter) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
-                None
-            } else {
-                Some(std::mem::replace(&mut *slot, self.meter.clone()))
-            }
-        });
-        let prev_ctrl = CONTROL.with(|c| {
-            let mut slot = c.borrow_mut();
-            let same = match (&*slot, &self.cancel_token.inner) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
-                None
-            } else {
-                Some(std::mem::replace(
-                    &mut *slot,
-                    self.cancel_token.inner.clone(),
-                ))
-            }
-        });
-        let prev_core_hook = if prev_ctrl.is_some() {
-            let hook = self
-                .cancel_token
-                .inner
-                .as_ref()
-                .map(|_| check_cancel as rizzdb_core::QueryCancelHook);
-            Some(rizzdb_core::set_query_cancel_hook(hook))
-        } else {
-            None
-        };
-        struct EnterGuard {
-            prev_meter: Option<Option<Rc<RefCell<Meter>>>>,
-            prev_ctrl: Option<Option<Rc<RefCell<QueryControl>>>>,
-            prev_core_hook: Option<Option<rizzdb_core::QueryCancelHook>>,
-        }
-        impl Drop for EnterGuard {
-            fn drop(&mut self) {
-                if let Some(hook) = self.prev_core_hook.take() {
-                    rizzdb_core::set_query_cancel_hook(hook);
-                }
-                if let Some(ctrl) = self.prev_ctrl.take() {
-                    CONTROL.with(|c| *c.borrow_mut() = ctrl);
-                }
-                if let Some(meter) = self.prev_meter.take() {
-                    CURRENT.with(|c| *c.borrow_mut() = meter);
-                }
-            }
-        }
-        let _guard = EnterGuard {
-            prev_meter,
-            prev_ctrl,
-            prev_core_hook,
-        };
-        f()
+    /// Returns everything reserved.
+    pub(crate) fn clear(&mut self) {
+        let n = self.reserved;
+        self.release(n);
     }
 }
 
-/// The first bytes of every query are not charged to the pool: a point read, a checkout's
-/// statements or a page of a listing run even while heavy queries hold the whole pool (the
-/// pool bounds the heavy ones; `FREE_BYTES` times the concurrent queries is its slack).
-pub(crate) const FREE_BYTES: usize = 256 * 1024;
-
-thread_local! {
-    static CURRENT: RefCell<Option<Rc<RefCell<Meter>>>> = const { RefCell::new(None) };
-    static CONTROL: RefCell<Option<Rc<RefCell<QueryControl>>>> = const { RefCell::new(None) };
-}
-
-/// Ends the metered query: returns its charges to the pool, even on a panic.
-struct Release;
-
-impl Drop for Release {
+impl Drop for BudgetGuard {
     fn drop(&mut self) {
-        if let Some(m) = CURRENT.with(|c| c.borrow_mut().take()) {
-            m.borrow_mut().finish();
-        }
+        self.clear();
     }
 }
 
-/// Restores any outer [`QueryControl`] when a nested scope exits (even on panic).
-struct ControlGuard {
-    prev: Option<Rc<RefCell<QueryControl>>>,
-    prev_core_hook: Option<rizzdb_core::QueryCancelHook>,
+/// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
+pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
+    rizzdb_core::query_memory::value_bytes(v)
 }
 
-impl Drop for ControlGuard {
-    fn drop(&mut self) {
-        rizzdb_core::set_query_cancel_hook(self.prev_core_hook);
-        CONTROL.with(|c| {
-            *c.borrow_mut() = self.prev.take();
-        });
+/// Approximate heap + inline bytes of a materialized row.
+pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
+    rizzdb_core::query_memory::values_bytes(vals)
+}
+
+/// About the heap and inline bytes of `rows` rows of `cols`.
+pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
+    rizzdb_core::query_memory::columns_bytes(cols, rows)
+}
+
+/// Byte estimate for a fetched columnar [`Batch`] (columns + row-id vector).
+pub(crate) fn batch_bytes(batch: &Batch) -> usize {
+    rizzdb_core::query_memory::batch_bytes(batch)
+}
+
+/// Charges `bytes` kept until the statement ends (refusals are latched for the next check).
+pub(crate) fn charge(res: &dyn Resources, bytes: usize) {
+    let _ = res.reserve(bytes);
+}
+
+/// Charges a batch kept whole (refusals are latched for the next check).
+pub(crate) fn charge_batch(res: &dyn Resources, batch: &Batch) {
+    if res.metered() {
+        let _ = res.reserve(batch_bytes(batch));
     }
 }
 
-/// Runs `f` with a cooperative statement `deadline` and/or atomic `cancelled` flag.
-///
-/// Operators poll `ExecCtx::check_cancel` across scan/join/sort/expression loops and return
-/// [`Error::QueryCancelled`] promptly if the deadline expires or `cancelled` becomes `true`.
-pub fn with_query_control<T>(
-    deadline: Option<Instant>,
-    cancelled: Option<Arc<AtomicBool>>,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    with_query_control_hook(deadline, cancelled, None, f)
+/// Estimates the heap + inline byte footprint of a materialized [`crate::ResultSet`].
+pub fn estimate_result_set_bytes(rs: &crate::ResultSet) -> usize {
+    rs.batches()
+        .iter()
+        .map(|b| columns_bytes(b.columns(), b.len()))
+        .sum()
 }
 
-/// Like [`with_query_control`], also accepting an optional periodic `disconnect_check` callback
-/// (returns `true` if the client connection was closed/reset).
-pub fn with_query_control_hook<T>(
-    deadline: Option<Instant>,
-    cancelled: Option<Arc<AtomicBool>>,
-    disconnect_check: Option<Box<dyn Fn() -> bool>>,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if deadline.is_none() && cancelled.is_none() && disconnect_check.is_none() {
-        return f();
-    }
-    let ctrl = Rc::new(RefCell::new(QueryControl {
-        deadline,
-        cancelled,
-        disconnect_check,
-        tripped: None,
-        ticks: 0,
-    }));
-    let prev = CONTROL.with(|c| c.borrow_mut().replace(ctrl));
-    let prev_core_hook = rizzdb_core::set_query_cancel_hook(Some(check_cancel));
-    let _guard = ControlGuard {
-        prev,
-        prev_core_hook,
-    };
-    check_cancel_now()?;
-    f()
-}
-
-/// Checks whether the current query's cancellation flag, statement deadline, or disconnect
-/// hook has fired. Cheap in tight loops: samples wall-clock deadline and disconnect hook every
-/// 16 calls while checking the atomic flag and latched reason on every call.
-pub(crate) fn check_cancel() -> Result<()> {
-    CONTROL.with(|c| {
-        let borrow = c.borrow();
-        let Some(ctrl) = borrow.as_ref() else {
-            return Ok(());
-        };
-        ctrl.borrow_mut().check(false)
-    })
-}
-
-/// Immediate unthrottled cancellation/deadline check (called at query start and major stage boundaries).
-pub(crate) fn check_cancel_now() -> Result<()> {
-    CONTROL.with(|c| {
-        let borrow = c.borrow();
-        let Some(ctrl) = borrow.as_ref() else {
-            return Ok(());
-        };
-        ctrl.borrow_mut().check(true)
-    })
-}
-
-/// RAII reservation of `bytes` held against a [`QueryMemoryPool`] outside a single
-/// [`QueryMemoryPool::run`] scope (for example, a suspended `pgwire` portal retaining a
-/// materialized [`crate::ResultSet`]). Released automatically when dropped.
+/// RAII reservation of `bytes` held against a [`QueryMemoryPool`] beyond the [`Statement`] that
+/// charged them (for example, a suspended `pgwire` portal retaining a materialized
+/// [`crate::ResultSet`]; see [`Statement::keep`]). Released automatically when dropped.
 #[derive(Debug)]
 pub struct MemoryReservation {
     pool: Arc<QueryMemoryPool>,
@@ -781,11 +619,16 @@ impl Drop for MemoryReservation {
 impl QueryMemoryPool {
     /// A pool of `limit` bytes.
     pub fn new(limit: usize) -> Arc<Self> {
-        install_core_hooks();
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
         })
+    }
+
+    /// A new statement charging this pool.
+    #[must_use]
+    pub fn statement(self: &Arc<Self>) -> Arc<Statement> {
+        Arc::new(Statement::new().metered(Some(self)))
     }
 
     /// The limit in bytes.
@@ -834,532 +677,129 @@ impl QueryMemoryPool {
             }
         }
     }
-
-    /// Runs one query under this pool. A query already metered on this thread (a nested call)
-    /// keeps its meter.
-    ///
-    /// # Errors
-    ///
-    /// `f`'s; `MemoryBudgetExceeded` when the query's charges take the pool past its limit.
-    pub fn run<T>(self: &Arc<Self>, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        if CURRENT.with(|c| c.borrow().is_some()) {
-            return f();
-        }
-        CURRENT.with(|c| {
-            *c.borrow_mut() = Some(Rc::new(RefCell::new(Meter::new(Arc::clone(self)))));
-        });
-        let _release = Release;
-        let out = f()?;
-        check()?;
-        Ok(out)
-    }
-
-    /// Runs one query under this pool and atomically transfers `keep_bytes(&out)` from the
-    /// query's active meter into a [`MemoryReservation`] before releasing the remaining charges.
-    ///
-    /// Guarantees zero unmetered gap and zero double-counting when a materialized result (such as
-    /// a `pgwire` `ResultSet`) outlives the execution scope during wire emission or portal
-    /// suspension.
-    ///
-    /// # Errors
-    ///
-    /// `f`'s; `MemoryBudgetExceeded` if the query or retained reservation exceeds [`Self::limit`].
-    pub fn run_keeping<T>(
-        self: &Arc<Self>,
-        f: impl FnOnce() -> Result<T>,
-        keep_bytes: impl FnOnce(&T) -> usize,
-    ) -> Result<(T, MemoryReservation)> {
-        if CURRENT.with(|c| c.borrow().is_some()) {
-            let out = f()?;
-            let keep = keep_bytes(&out);
-            let res = self.reserve(keep)?;
-            return Ok((out, res));
-        }
-        CURRENT.with(|c| {
-            *c.borrow_mut() = Some(Rc::new(RefCell::new(Meter::new(Arc::clone(self)))));
-        });
-        let _release = Release;
-        let out = f()?;
-        check()?;
-        let keep = keep_bytes(&out);
-        let transferred = CURRENT.with(|c| {
-            let b = c.borrow();
-            let Some(m_rc) = b.as_ref() else {
-                return 0;
-            };
-            let mut m = m_rc.borrow_mut();
-            let take = keep.min(m.charged);
-            m.charged -= take;
-            take
-        });
-        let mut reservation = MemoryReservation {
-            pool: Arc::clone(self),
-            bytes: transferred,
-        };
-        if keep > transferred {
-            reservation.resize(keep)?;
-        }
-        Ok((out, reservation))
-    }
-}
-
-/// Lets the storage and transaction layers charge the running query's pool for the buffers
-/// they fill (`rizzdb_core::ReadBudget`).
-fn install_core_hooks() {
-    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
-        reserve: core_reserve,
-        try_reserve: core_try_reserve,
-        release: core_release,
-    });
-}
-
-fn core_reserve(bytes: usize) -> Result<usize> {
-    CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(m) => {
-            let mut m = m.borrow_mut();
-            let pooled = m.charge(bytes);
-            m.check()?;
-            Ok(pooled)
-        }
-        None => Ok(0),
-    })
-}
-
-fn core_try_reserve(bytes: usize) -> Option<usize> {
-    CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(m) => m.borrow_mut().try_charge(bytes),
-        None => Some(0),
-    })
-}
-
-fn core_release(bytes: usize) {
-    CURRENT.with(|c| {
-        if let Some(m) = c.borrow().as_ref() {
-            m.borrow_mut().release(bytes);
-        }
-    });
-}
-
-/// Charges `bytes` to the running query's pool (no-op outside a pool). A charge that would
-/// take the pool past its limit is refused without incrementing the shared counter (so an
-/// oversized query never poisons concurrent queries) and is reported by the next [`check`].
-pub(crate) fn charge(bytes: usize) {
-    if bytes == 0 {
-        return;
-    }
-    CURRENT.with(|c| {
-        if let Some(m) = c.borrow().as_ref() {
-            m.borrow_mut().charge(bytes);
-        }
-    });
-}
-
-/// RAII memory reservation for an operator's transient working buffer (hash-join build side,
-/// sort input, materialized CTE, etc.). Bound directly to an [`ExecCtx`]'s meter so reserve,
-/// release, and drop perform zero thread-local lookups.
-pub(crate) struct BudgetGuard {
-    meter: Option<Rc<RefCell<Meter>>>,
-    cancel_token: CancelToken,
-    reserved: usize,
-    charged: usize,
-}
-
-impl Default for BudgetGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BudgetGuard {
-    /// Captures the active thread-local meter and cancel token (prefer [`ExecCtx::budget_guard`]
-    /// when an explicit [`ExecCtx`] is in scope).
-    pub(crate) fn new() -> Self {
-        ExecCtx::current().budget_guard()
-    }
-
-    /// Total bytes currently held by this guard.
-    #[inline]
-    pub(crate) fn reserved(&self) -> usize {
-        self.reserved
-    }
-
-    /// Charges `bytes` and checks the pool + cancellation; tracks `bytes` for refund on drop.
-    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<()> {
-        self.cancel_token.check()?;
-        if bytes > 0 {
-            let mut from_pool = 0usize;
-            if let Some(m) = &self.meter {
-                let mut m = m.borrow_mut();
-                from_pool = m.charge(bytes);
-                m.check()?;
-            }
-            self.reserved = self.reserved.saturating_add(bytes);
-            self.charged = self.charged.saturating_add(from_pool);
-        }
-        Ok(())
-    }
-
-    /// Releases up to `bytes` of this guard's tracked reservation immediately.
-    pub(crate) fn release(&mut self, bytes: usize) {
-        let dec = bytes.min(self.reserved);
-        if dec > 0 {
-            let pool_dec = dec.min(self.charged);
-            if pool_dec > 0
-                && let Some(m) = &self.meter
-            {
-                m.borrow_mut().release(pool_dec);
-            }
-            self.reserved -= dec;
-            self.charged -= pool_dec;
-        }
-    }
-
-    /// Releases all currently reserved bytes immediately.
-    pub(crate) fn clear(&mut self) {
-        if self.charged > 0
-            && let Some(m) = &self.meter
-        {
-            m.borrow_mut().release(self.charged);
-        }
-        self.reserved = 0;
-        self.charged = 0;
-    }
-}
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
-/// `MemoryBudgetExceeded` when a charge of the running query took its pool past the limit,
-/// or `QueryCancelled` when the statement deadline/cancellation fired.
-///
-/// # Errors
-///
-/// As above.
-pub(crate) fn check() -> Result<()> {
-    check_cancel()?;
-    CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(m) => m.borrow().check(),
-        None => Ok(()),
-    })
-}
-
-/// [`charge`] then [`check`].
-///
-/// # Errors
-///
-/// As [`check`].
-pub(crate) fn charge_checked(bytes: usize) -> Result<()> {
-    charge(bytes);
-    check()
-}
-
-/// Whether a pool meters this thread (callers skip the size estimate otherwise).
-pub(crate) fn metered() -> bool {
-    CURRENT.with(|c| c.borrow().is_some())
-}
-
-/// Remaining bytes available to the running metered query (its remaining `free` allowance plus
-/// remaining headroom in the shared pool), or `None` when running outside a [`QueryMemoryPool`].
-pub(crate) fn remaining_bytes() -> Option<usize> {
-    CURRENT.with(|c| c.borrow().as_ref().map(|m| m.borrow().remaining_bytes()))
-}
-
-/// Approximate heap + inline bytes of a single [`rizzdb_core::Value`].
-pub(crate) fn value_bytes(v: &rizzdb_core::Value) -> usize {
-    rizzdb_core::query_memory::value_bytes(v)
-}
-
-/// Approximate heap + inline bytes of a materialized row (`Vec<Value>` or [`rizzdb_core::Row`]).
-pub(crate) fn row_values_bytes(vals: &[rizzdb_core::Value]) -> usize {
-    rizzdb_core::query_memory::values_bytes(vals)
-}
-
-/// About the heap and inline bytes of `rows` rows of `cols`.
-pub(crate) fn columns_bytes(cols: &[Column], rows: usize) -> usize {
-    rizzdb_core::query_memory::columns_bytes(cols, rows)
-}
-
-/// [`charge`] a batch kept whole (no-op outside a pool).
-/// Byte estimate for a fetched columnar [`Batch`] (columns + row-id vector).
-pub(crate) fn batch_bytes(batch: &Batch) -> usize {
-    rizzdb_core::query_memory::batch_bytes(batch)
-}
-
-pub(crate) fn charge_batch(batch: &Batch) {
-    if metered() {
-        charge(batch_bytes(batch));
-    }
-}
-
-/// Estimates the heap + inline byte footprint of a materialized [`crate::ResultSet`].
-pub fn estimate_result_set_bytes(rs: &crate::ResultSet) -> usize {
-    rs.batches()
-        .iter()
-        .map(|b| columns_bytes(b.columns(), b.len()))
-        .sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn statement(pool: &Arc<QueryMemoryPool>) -> Arc<Statement> {
+        Arc::new(Statement::new().metered(Some(pool)))
+    }
+
     #[test]
     fn charges_fail_past_the_limit_and_return_at_the_end() {
         let pool = QueryMemoryPool::new(1000);
-        assert!(
-            pool.run(|| {
-                charge(FREE_BYTES);
-                charge_checked(600)
-            })
-            .is_ok()
-        );
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES + 600).unwrap();
+        assert_eq!(pool.used(), 600);
+        drop(st);
         assert_eq!(pool.used(), 0, "returned at the end");
-        let err = pool.run(|| {
-            charge(FREE_BYTES);
-            charge_checked(600)?;
-            charge_checked(600)
-        });
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES + 600).unwrap();
         assert!(matches!(
-            err,
+            st.reserve(600),
             Err(Error::MemoryBudgetExceeded { budget: 1000, .. })
         ));
+        assert!(st.check_cancel().is_err(), "a refusal is latched");
+        drop(st);
         assert_eq!(pool.used(), 0, "returned after a failure");
-        // Outside a pool, charges are free.
-        assert!(charge_checked(usize::MAX / 2).is_ok());
+        let free = Statement::new();
+        assert!(
+            free.reserve(usize::MAX / 2).is_ok(),
+            "unmetered charges are free"
+        );
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // OS thread to test cross-thread pool isolation
-    fn oversized_charge_does_not_poison_concurrent_queries() {
+    fn an_oversized_charge_does_not_poison_concurrent_statements() {
         let pool = QueryMemoryPool::new(1000);
-        let p2 = Arc::clone(&pool);
-        pool.run(|| {
-            charge(FREE_BYTES);
-            charge_checked(600)?;
-            // A concurrent runaway query tries to reserve 500 bytes (would exceed 1000),
-            // fails without incrementing pool.used, and leaves our query unharmed.
-            let other = std::thread::spawn(move || {
-                p2.run(|| {
-                    charge(FREE_BYTES);
-                    charge(500);
-                    check()
-                })
-            })
-            .join()
-            .expect("join");
-            assert!(matches!(
-                other,
-                Err(Error::MemoryBudgetExceeded {
-                    used: 1100,
-                    budget: 1000
-                })
-            ));
-            assert_eq!(pool.used(), 600);
-            charge_checked(300)?;
-            assert_eq!(pool.used(), 900);
-            Ok(())
-        })
-        .expect("innocent query must succeed");
+        let a = statement(&pool);
+        a.reserve(FREE_BYTES + 600).unwrap();
+        let b = statement(&pool);
+        assert!(b.reserve(FREE_BYTES + 500).is_err());
+        assert_eq!(pool.used(), 600, "the refused charge took nothing");
+        a.reserve(300).unwrap();
+        assert_eq!(pool.used(), 900);
+        drop((a, b));
         assert_eq!(pool.used(), 0);
     }
 
     #[test]
-    fn a_small_query_runs_while_the_pool_is_full() {
-        let pool = QueryMemoryPool::new(1000);
-        pool.run(|| {
-            charge(FREE_BYTES);
-            charge_checked(1000)?;
-            assert_eq!(pool.used(), 1000);
-            Ok(())
-        })
-        .expect("fills the pool");
-        // Held by another query: emulate with a pool already at its limit.
-        pool.used.store(1000, Ordering::Relaxed);
-        assert!(pool.run(|| charge_checked(FREE_BYTES)).is_ok());
-        assert!(pool.run(|| charge_checked(FREE_BYTES + 1)).is_err());
-        pool.used.store(0, Ordering::Relaxed);
+    fn try_reserve_does_not_latch() {
+        let pool = QueryMemoryPool::new(100);
+        let st = statement(&pool);
+        assert!(!st.try_reserve(FREE_BYTES + 200).unwrap());
+        assert!(st.check_cancel().is_ok());
+        assert!(st.try_reserve(FREE_BYTES + 50).unwrap());
+        assert_eq!(pool.used(), 50);
     }
 
     #[test]
-    fn run_keeping_transfers_reservation_atomically_without_gap_or_double_count() {
+    fn keep_moves_charges_without_gap_or_double_count() {
         let pool = QueryMemoryPool::new(1_000);
-
-        // 1. keep <= m.charged: transfers directly from active meter without exceeding limit.
-        let (val, res) = pool
-            .run_keeping(
-                || {
-                    charge(FREE_BYTES);
-                    charge_checked(800)?;
-                    assert_eq!(pool.used(), 800);
-                    Ok(42usize)
-                },
-                |_| 600,
-            )
-            .expect("transfer within limit must succeed without double counting");
-        assert_eq!(val, 42);
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES + 800).unwrap();
+        let kept = st.keep(600).unwrap().unwrap();
+        drop(st);
         assert_eq!(pool.used(), 600, "excess 200 refunded, 600 kept");
-        drop(res);
-        assert_eq!(pool.used(), 0, "dropping reservation returns kept bytes");
-
-        // 2. keep > m.charged: keeps transferred bytes and reserves only the delta.
-        let (_, res2) = pool
-            .run_keeping(
-                || {
-                    charge(FREE_BYTES);
-                    charge_checked(300)?;
-                    Ok(())
-                },
-                |_| 700,
-            )
-            .expect("delta reservation fits within 1000");
-        assert_eq!(pool.used(), 700);
-        drop(res2);
+        drop(kept);
         assert_eq!(pool.used(), 0);
 
-        // 3. keep exceeding pool limit fails with MemoryBudgetExceeded and leaks zero bytes.
-        let err = pool
-            .run_keeping(
-                || {
-                    charge(FREE_BYTES);
-                    charge_checked(400)?;
-                    Ok(())
-                },
-                |_| 1_200,
-            )
-            .unwrap_err();
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES + 300).unwrap();
+        let kept = st.keep(700).unwrap().unwrap();
+        drop(st);
+        assert_eq!(pool.used(), 700, "only the difference is reserved anew");
+        drop(kept);
+
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES + 400).unwrap();
         assert!(matches!(
-            err,
-            Error::MemoryBudgetExceeded {
+            st.keep(1_200),
+            Err(Error::MemoryBudgetExceeded {
                 used: 1_200,
                 budget: 1_000
-            }
+            })
         ));
-        assert_eq!(pool.used(), 0, "failed run_keeping must release all bytes");
+        drop(st);
+        assert_eq!(pool.used(), 0, "a failed keep leaks nothing");
     }
 
     #[test]
-    fn exec_ctx_standalone_meters_and_cancels_without_thread_locals() {
-        let pool = QueryMemoryPool::new(1_024);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (ctx, guard) = ExecCtx::new(
-            Some(Arc::clone(&pool)),
-            CancelToken::new(None, Some(Arc::clone(&cancel_flag))),
-        );
-        assert!(ctx.metered());
-        assert!(ctx.cancel_token().is_active());
-        assert!(
-            !metered(),
-            "standalone ExecCtx must not touch thread-local CURRENT"
-        );
-
-        ctx.charge(FREE_BYTES);
-        ctx.charge_checked(512).unwrap();
-        assert_eq!(pool.used(), 512);
-
-        // BudgetGuard bound to ExecCtx charges and refunds directly without thread-locals.
-        {
-            let mut bg = ctx.budget_guard();
-            bg.reserve(256).unwrap();
-            assert_eq!(pool.used(), 768);
-            assert!(matches!(
-                bg.reserve(512),
-                Err(Error::MemoryBudgetExceeded { budget: 1_024, .. })
-            ));
-        }
-        assert_eq!(pool.used(), 512, "BudgetGuard drop must refund its bytes");
-
-        // Cancellation latches immediately.
-        cancel_flag.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            ctx.check_cancel(),
-            Err(Error::QueryCancelled { .. })
-        ));
-        cancel_flag.store(false, Ordering::Relaxed);
-        assert!(
-            matches!(ctx.check_cancel(), Err(Error::QueryCancelled { .. })),
-            "cancellation reason must stay latched"
-        );
-
-        drop(guard);
-        assert_eq!(
-            pool.used(),
-            0,
-            "ExecCtxGuard drop must refund all pool bytes"
-        );
+    fn cancellation_latches_and_is_seen_across_threads() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let st = Arc::new(Statement::new().with_cancel_flag(Arc::clone(&flag)));
+        assert!(st.check_cancel().is_ok());
+        let other = Arc::clone(&st);
+        flag.store(true, Ordering::Relaxed);
+        #[allow(clippy::disallowed_methods)] // a thread reading the statement another set
+        let seen = std::thread::spawn(move || other.check_cancel())
+            .join()
+            .expect("join");
+        assert!(matches!(seen, Err(Error::QueryCancelled { .. })));
+        flag.store(false, Ordering::Relaxed);
+        assert!(st.check_cancel().is_err(), "cancellation is latched");
     }
 
     #[test]
-    fn budget_guard_from_free_allowance_never_refunds_pool_used() {
-        let pool = QueryMemoryPool::new(1_000);
-        let (ctx, ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), CancelToken::none());
-
-        // g1's 1,000-byte reservation comes entirely out of `FREE_BYTES` (`pool.used() == 0`).
-        let mut g1 = ctx.budget_guard();
-        g1.reserve(1_000).unwrap();
-        assert_eq!(pool.used(), 0);
-
-        // Drain the rest of `FREE_BYTES`, then reserve 1,000 bytes from `pool.used`.
-        ctx.charge(FREE_BYTES - 1_000);
-        let mut g2 = ctx.budget_guard();
-        g2.reserve(1_000).unwrap();
-        assert_eq!(pool.used(), 1_000);
-
-        // Dropping g1 must NOT refund g2's live pool bytes!
-        drop(g1);
-        assert_eq!(
-            pool.used(),
-            1_000,
-            "dropping a FREE_BYTES-backed BudgetGuard must never refund pool.used"
-        );
-        let mut g3 = ctx.budget_guard();
-        assert!(matches!(
-            g3.reserve(1),
-            Err(Error::MemoryBudgetExceeded { budget: 1_000, .. })
-        ));
-
-        drop(g3);
-        drop(g2);
-        assert_eq!(pool.used(), 0);
-        drop(ctx_guard);
+    fn the_statement_time_is_read_once() {
+        let st = Statement::new();
+        assert_eq!(st.statement_micros(), st.statement_micros());
     }
 
     #[test]
-    fn exec_ctx_enter_binds_thread_locals_and_guard_drop_prevents_pool_leak() {
-        let pool = QueryMemoryPool::new(2_048);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let token = CancelToken::new(None, Some(Arc::clone(&cancel_flag)));
-        let (ctx, ctx_guard) = ExecCtx::new(Some(Arc::clone(&pool)), token);
-
-        ctx.enter(|| {
-            // Internal thread-local helpers (`charge`, `check_cancel`, and `rizzdb_core` hook)
-            // must observe the standalone `ExecCtx` inside `enter`.
-            charge(FREE_BYTES + 512);
-            assert_eq!(pool.used(), 512);
-            assert!(rizzdb_core::check_query_cancel().is_ok());
-            cancel_flag.store(true, Ordering::Relaxed);
-            assert!(matches!(
-                rizzdb_core::check_query_cancel(),
-                Err(Error::QueryCancelled { .. })
-            ));
-        });
-
-        // Exiting `enter` must restore the outer (empty) thread-local scope.
-        assert!(rizzdb_core::check_query_cancel().is_ok());
-
-        // Dropping `ctx_guard` while `ctx` is still alive must release all pool bytes and prevent
-        // subsequent charges on the stale `ctx` from leaking into `pool.used()`.
-        drop(ctx_guard);
-        assert_eq!(pool.used(), 0);
-        ctx.charge(4_096);
-        assert_eq!(
-            pool.used(),
-            0,
-            "charging a finished ExecCtx must not re-add bytes to pool.used()"
-        );
-        drop(ctx);
+    fn budget_guard_returns_what_it_reserved() {
+        let pool = QueryMemoryPool::new(10_000);
+        let st = statement(&pool);
+        st.reserve(FREE_BYTES).unwrap();
+        let shared = st.shared();
+        let mut g = BudgetGuard::new(&shared);
+        g.reserve(4_000).unwrap();
+        assert_eq!(pool.used(), 4_000);
+        g.release(1_000);
+        assert_eq!(pool.used(), 3_000);
+        drop(g);
         assert_eq!(pool.used(), 0);
     }
 }

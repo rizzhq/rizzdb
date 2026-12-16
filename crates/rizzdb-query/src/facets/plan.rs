@@ -45,6 +45,7 @@ impl FacetPlan {
 }
 
 pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
+    let st = reader.statement();
     let table = reader.table_id(&q.table)?;
     let def = reader.table_def(table)?;
     let indexes = reader.indexes_of(table);
@@ -54,7 +55,7 @@ pub(super) fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetP
         .bind(&def)?
         .filter
         .map(crate::facets::support::simplify_expr);
-    crate::budget::check_cancel()?;
+    st.check_cancel()?;
     let column = |name: &str| {
         def.live_column_named(name)
             .ok_or_else(|| Error::UnknownColumnName {
@@ -522,6 +523,7 @@ pub(super) fn banded_ranges(
     taken: &BTreeSet<ColumnId>,
     rest: &mut Vec<BoundExpr>,
 ) -> Result<(Vec<BitmapCond>, Option<Candidates>)> {
+    let st = reader.statement();
     let mut conds = Vec::new();
     let mut out: Option<Candidates> = None;
     for c in ranged_columns(def, rest) {
@@ -604,9 +606,9 @@ pub(super) fn banded_ranges(
                             crate::facets::support::tighter(lower.clone(), lo, true).as_ref(),
                             crate::facets::support::tighter(upper.clone(), hi, false).as_ref(),
                         )?;
-                        crate::budget::check_cancel()?;
-                        let mut range_guard = crate::budget::BudgetGuard::new();
-                        if crate::budget::metered() {
+                        st.check_cancel()?;
+                        let mut range_guard = crate::budget::BudgetGuard::new(&st);
+                        if st.get().metered() {
                             let est = reader.index_range_count(ordered.id, &range)?;
                             let est_bytes = usize::try_from(est)
                                 .unwrap_or(usize::MAX)
@@ -621,7 +623,7 @@ pub(super) fn banded_ranges(
                             &rizzdb_txn::IndexKeep::All,
                             &[],
                         )?;
-                        if crate::budget::metered() {
+                        if st.get().metered() {
                             let actual = crate::budget::batch_bytes(&batch);
                             if actual > range_guard.reserved() {
                                 range_guard.reserve(actual - range_guard.reserved())?;
@@ -639,8 +641,8 @@ pub(super) fn banded_ranges(
                         lower: lower.clone(),
                         upper: upper.clone(),
                     };
-                    let metered = crate::budget::metered();
-                    let mut seqs_guard = crate::budget::BudgetGuard::new();
+                    let metered = st.get().metered();
+                    let mut seqs_guard = crate::budget::BudgetGuard::new(&st);
                     let mut seqs: Vec<u64> = Vec::new();
                     let mut chunk = Vec::with_capacity(4_096);
                     let mut iter = edge_rows.iter().map(RowId::new);
@@ -650,10 +652,10 @@ pub(super) fn banded_ranges(
                         if chunk.is_empty() {
                             break;
                         }
-                        crate::budget::check_cancel()?;
+                        st.check_cancel()?;
                         // whole-read: a chunk of at most 4,096 ids, cancellation polled per chunk.
                         let batch = reader.fetch_rows_columns(def.id, &chunk, &[c])?;
-                        let mut chunk_guard = crate::budget::BudgetGuard::new();
+                        let mut chunk_guard = crate::budget::BudgetGuard::new(&st);
                         if metered {
                             chunk_guard.reserve(crate::budget::batch_bytes(&batch))?;
                         }
@@ -711,6 +713,7 @@ pub(super) fn ordered_ranges(
     conds: &[BitmapCond],
     rest: &mut Vec<BoundExpr>,
 ) -> Result<RangeRows> {
+    let st = reader.statement();
     use std::ops::Bound;
     let eq_of = |c: ColumnId| {
         conds.iter().find_map(|cond| match cond.values.as_slice() {
@@ -720,9 +723,9 @@ pub(super) fn ordered_ranges(
     };
     let ranged = ranged_columns(def, rest);
     let read = |index: &IndexDef, range: &rizzdb_core::KeyRange| -> Result<Candidates> {
-        crate::budget::check_cancel()?;
-        let mut range_guard = crate::budget::BudgetGuard::new();
-        if crate::budget::metered() {
+        st.check_cancel()?;
+        let mut range_guard = crate::budget::BudgetGuard::new(&st);
+        if st.get().metered() {
             let est = reader.index_range_count(index.id, range)?;
             let est_bytes = usize::try_from(est)
                 .unwrap_or(usize::MAX)
@@ -737,7 +740,7 @@ pub(super) fn ordered_ranges(
             &rizzdb_txn::IndexKeep::All,
             &[],
         )?;
-        if crate::budget::metered() {
+        if st.get().metered() {
             let actual = crate::budget::batch_bytes(&batch);
             if actual > range_guard.reserved() {
                 range_guard.reserve(actual - range_guard.reserved())?;
@@ -802,11 +805,11 @@ pub(super) fn ordered_ranges(
             };
             let columns: [ColumnId; 0] = [];
             let mut seqs: Vec<u64> = Vec::new();
-            let mut seqs_guard = crate::budget::BudgetGuard::new();
-            let metered = crate::budget::metered();
+            let mut seqs_guard = crate::budget::BudgetGuard::new(&st);
+            let metered = st.get().metered();
             for batch in reader.table_columns(def.id, &columns, std::slice::from_ref(&filter))? {
                 let batch = batch?;
-                crate::budget::check_cancel()?;
+                st.check_cancel()?;
                 if metered {
                     seqs_guard.reserve(
                         batch
@@ -816,7 +819,7 @@ pub(super) fn ordered_ranges(
                     )?;
                 }
                 seqs.extend(batch.row_ids.iter().map(|id| id.sequence));
-                crate::budget::check()?;
+                st.check_cancel()?;
             }
             let set = profile::timed(Phase::SetBuild, || Candidates::from_sorted(seqs));
             out.rows = Some(match out.rows.take() {

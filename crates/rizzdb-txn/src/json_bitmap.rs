@@ -884,7 +884,7 @@ impl crate::Txn<'_> {
                         if chunk.is_empty() {
                             break;
                         }
-                        rizzdb_core::check_query_cancel()?;
+                        self.check_cancel()?;
                         let batch = authority
                             .multi_get(
                                 read_ts,
@@ -1120,7 +1120,7 @@ impl crate::Txn<'_> {
                         if chunk.is_empty() {
                             break;
                         }
-                        rizzdb_core::check_query_cancel()?;
+                        self.check_cancel()?;
                         let batch = authority
                             .multi_get(
                                 read_ts,

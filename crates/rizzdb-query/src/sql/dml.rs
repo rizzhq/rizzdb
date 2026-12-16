@@ -53,7 +53,12 @@ impl CompiledTableConstraints {
     }
 
     /// Evaluates the default value for column `cid` (or `Value::Null` for dropped columns).
-    pub fn eval_default(&self, def: &TableDef, cid: ColumnId) -> Result<Value> {
+    pub fn eval_default(
+        &self,
+        def: &TableDef,
+        cid: ColumnId,
+        res: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Value> {
         if def.is_dropped(cid) {
             return Ok(Value::Null);
         }
@@ -62,7 +67,7 @@ impl CompiledTableConstraints {
             let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
                 v
             } else {
-                let val = check_finite_float(expr.eval_constant()?)?;
+                let val = check_finite_float(expr.eval_constant(res)?)?;
                 if let Value::Text(s) = &val
                     && dt != rizzdb_core::DataType::Text
                 {
@@ -89,12 +94,17 @@ impl CompiledTableConstraints {
 
     /// Validates all table `CHECK` constraints against `row` using SQL three-valued logic
     /// (`TRUE` and `UNKNOWN`/`NULL` pass; `FALSE` fails with [`Error::CheckViolation`]).
-    pub fn check_row(&self, def: &TableDef, row: &Row) -> Result<()> {
+    pub fn check_row(
+        &self,
+        def: &TableDef,
+        row: &Row,
+        res: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<()> {
         if self.checks.is_empty() {
             return Ok(());
         }
         for (name, expr) in &self.checks {
-            let val = expr.eval_row(def, row, None)?;
+            let val = expr.eval_row(res, def, row, None)?;
             match val {
                 Value::Bool(true) | Value::Null => {}
                 Value::Bool(false) => {
@@ -121,11 +131,16 @@ impl CompiledTableConstraints {
     /// Enforces column type bounds (`SMALLINT`/`INT`/`VARCHAR`/`CHAR`), `NOT NULL` and column-type
     /// invariants (`TableDef::check_row`), and table `CHECK` constraints in one shared step used
     /// by both SQL `INSERT` and `COPY FROM STDIN`.
-    pub fn finalize_insert_row(&self, def: &TableDef, mut values: Vec<Value>) -> Result<Row> {
+    pub fn finalize_insert_row(
+        &self,
+        def: &TableDef,
+        mut values: Vec<Value>,
+        res: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Row> {
         def.apply_type_bounds(&mut values)?;
         let row = Row::new(values);
         def.check_row(&row)?;
-        self.check_row(def, &row)?;
+        self.check_row(def, &row, res)?;
         Ok(row)
     }
 }
@@ -171,11 +186,12 @@ impl InsertFkValidator {
     }
 
     /// Records `row_id` for end-of-statement foreign-key verification, metering buffered IDs
-    /// against `pool` (when supplied explicitly) or the active query budget otherwise.
+    /// against `pool` (when supplied explicitly) or the statement of `txn` otherwise.
     pub fn defer_row_id(
         &mut self,
         row_id: rizzdb_core::RowId,
         pool: Option<&std::sync::Arc<crate::QueryMemoryPool>>,
+        txn: &Txn<'_>,
     ) -> Result<()> {
         if !self.has_fks {
             return Ok(());
@@ -188,7 +204,7 @@ impl InsertFkValidator {
                 self.pending_bytes = 0;
             }
         } else {
-            crate::budget::charge_checked(step)?;
+            txn.statement().get().reserve(step)?;
         }
         self.deferred_row_ids.push(row_id);
         Ok(())
@@ -209,7 +225,7 @@ impl InsertFkValidator {
         }
         let rid = txn.insert(table_id, row)?;
         if self.has_self_ref_fk {
-            self.defer_row_id(rid, pool)?;
+            self.defer_row_id(rid, pool, txn)?;
         }
         Ok(rid)
     }
@@ -228,8 +244,9 @@ impl InsertFkValidator {
             self.reservations.push(pool.reserve(self.pending_bytes)?);
             self.pending_bytes = 0;
         }
+        let statement = txn.statement();
         for rid in self.deferred_row_ids {
-            crate::budget::check_cancel()?;
+            statement.check_cancel()?;
             if let Some(row) = txn.get(table_id, rid)? {
                 fk::check_row_foreign_keys(txn, def, &row)?;
             }
@@ -246,7 +263,7 @@ pub(super) fn build_table_constraints(
     foreign_keys: Vec<ForeignKeyConstraint>,
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<TableConstraints> {
-    let _clock = expr_eval::StatementClockGuard::enter();
+    let statement = crate::Statement::new();
     let mut bounds_map = BTreeMap::new();
     for (col_name, bound) in type_bounds {
         let pos = columns
@@ -276,7 +293,7 @@ pub(super) fn build_table_constraints(
         let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
             v
         } else {
-            let v = check_finite_float(bound.eval_constant()?)?;
+            let v = check_finite_float(bound.eval_constant(&statement)?)?;
             if let Value::Text(s) = &v
                 && col.data_type != rizzdb_core::DataType::Text
             {

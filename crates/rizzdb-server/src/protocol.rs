@@ -2437,7 +2437,10 @@ fn execute_simple_statement(
         _ => None,
     };
     let prepared = match &state.query_pool {
-        Some(pool) => pool.run(|| rizzdb_query::prepare_sql(trimmed))?,
+        Some(pool) => rizzdb_query::prepare_sql_with(
+            trimmed,
+            &rizzdb_query::Statement::new().metered(Some(pool)),
+        )?,
         None => rizzdb_query::prepare_sql(trimmed)?,
     };
     let ast_extra_bytes = prepared
@@ -2463,7 +2466,22 @@ fn execute_simple_statement(
     .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
-fn build_disconnect_hook(state: &SessionState) -> Option<Box<dyn Fn() -> bool>> {
+/// The context of one statement of the session (ADR-0080): its memory pool, the session's
+/// cancel flag, the statement deadline and the client's disconnect.
+fn session_statement(
+    state: &SessionState,
+    deadline: Option<Instant>,
+) -> Arc<rizzdb_query::Statement> {
+    Arc::new(
+        rizzdb_query::Statement::new()
+            .metered(state.query_pool.as_ref())
+            .with_deadline(deadline)
+            .with_cancel_flag(Arc::clone(&state.cancel_flag))
+            .with_disconnect_check(build_disconnect_hook(state)),
+    )
+}
+
+fn build_disconnect_hook(state: &SessionState) -> Option<rizzdb_query::DisconnectCheck> {
     let shutdown = Arc::clone(&state.shutdown);
     let disconnect_tcp = state
         .disconnect_tcp
@@ -2541,10 +2559,9 @@ fn stream_prepared_select(
     described: Option<&[DataType]>,
 ) -> Result<()> {
     check_not_aborted(state, false)?;
-    let pool = state.query_pool.clone();
     let deadline = state.statement_timeout.map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
-    let disconnect_hook = build_disconnect_hook(state);
+    let statement = session_statement(state, deadline);
 
     let SessionState {
         engine,
@@ -2557,40 +2574,31 @@ fn stream_prepared_select(
     let run_res = {
         let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
         let stream: &mut ClientStream = &mut guarded;
-        let run = || {
-            let mut exec = || {
-                let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
-                    match item {
-                        rizzdb_query::StreamItem::Columns(cols) => {
-                            check_described_shape(described, cols)?;
-                            formats = resolve_result_formats(cols, result_formats);
-                            if send_row_description {
-                                write_row_description(stream, cols, &formats)
-                                    .map_err(|e| crate::io_err("pgwire_write", e))?;
-                            }
-                        }
-                        rizzdb_query::StreamItem::Batch(batch) => {
-                            for row in batch.rows() {
-                                write_row_view(stream, row, &formats, row_scratch)
-                                    .map_err(|e| crate::io_err("pgwire_write", e))?;
-                            }
-                        }
+        let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+            match item {
+                rizzdb_query::StreamItem::Columns(cols) => {
+                    check_described_shape(described, cols)?;
+                    formats = resolve_result_formats(cols, result_formats);
+                    if send_row_description {
+                        write_row_description(stream, cols, &formats)
+                            .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
-                    Ok(())
-                };
-                if let Some(tx) = txn.as_ref() {
-                    prepared.stream_query(tx, params, sink)
-                } else {
-                    let ro = engine.begin_read_only();
-                    prepared.stream_query(&ro, params, sink)
                 }
-            };
-            match &pool {
-                Some(p) => p.run(exec),
-                None => exec(),
+                rizzdb_query::StreamItem::Batch(batch) => {
+                    for row in batch.rows() {
+                        write_row_view(stream, row, &formats, row_scratch)
+                            .map_err(|e| crate::io_err("pgwire_write", e))?;
+                    }
+                }
             }
+            Ok(())
         };
-        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)
+        if let Some(tx) = txn.as_ref() {
+            statement.run(tx, || prepared.stream_query(tx, params, sink))
+        } else {
+            let ro = engine.begin_read_only();
+            statement.run(&ro, || prepared.stream_query(&ro, params, sink))
+        }
     };
     let row_count = run_res?;
     write_command_complete(stream, &prepared.command_tag(Some(row_count)))
@@ -2606,7 +2614,7 @@ fn run_copy_from_stdin(
 ) -> Result<()> {
     let pool = state.query_pool.clone();
     let cancel_flag = Arc::clone(&state.cancel_flag);
-    let disconnect_hook = build_disconnect_hook(state);
+    let statement = session_statement(state, deadline);
     let shutdown = Arc::clone(&state.shutdown);
     let frame_timeout = state.frame_timeout;
     let statement_timeout = state.statement_timeout;
@@ -2616,30 +2624,24 @@ fn run_copy_from_stdin(
         txn,
         ..
     } = state;
-    let cancel_for_hook = Arc::clone(&cancel_flag);
     let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
     let stream: &mut ClientStream = &mut guarded;
-    let run = || {
-        let mut exec = || {
-            crate::copy::handle_copy_from_stdin(
-                stream,
-                engine,
-                session,
-                txn,
-                spec,
-                &shutdown,
-                frame_timeout,
-                pool.as_ref(),
-                statement_timeout,
-                &cancel_flag,
-            )
-        };
-        match &pool {
-            Some(p) => p.run(exec),
-            None => exec(),
-        }
-    };
-    rizzdb_query::with_query_control_hook(deadline, Some(cancel_for_hook), disconnect_hook, run)
+    statement.check_now()?;
+    crate::copy::handle_copy_from_stdin(
+        stream,
+        engine,
+        session,
+        txn,
+        spec,
+        &shutdown,
+        frame_timeout,
+        pool.as_ref(),
+        statement_timeout,
+        &cancel_flag,
+        &statement,
+    )?;
+    statement.finish()?;
+    Ok(())
 }
 
 /// RAII guard that attaches a query cancel flag and statement deadline to `ClientStream` and
@@ -2710,26 +2712,16 @@ fn execute_prepared_sql(
     {
         state.begin_implicit_txn()?;
     }
-    let pool = state.query_pool.clone();
-    let cancel_flag = Arc::clone(&state.cancel_flag);
-    let disconnect_hook = build_disconnect_hook(state);
-    let run = || {
-        let mut exec = || {
-            if let Some(tx) = state.txn.as_mut() {
-                prepared.execute_in_txn(tx, params)
-            } else {
-                prepared.execute(&state.engine, params)
-            }
-        };
-        match &pool {
-            Some(p) => p
-                .run_keeping(exec, sql_result_keep_bytes)
-                .map(|(res, mem)| (res, Some(mem))),
-            None => exec().map(|res| (res, None)),
-        }
+    let statement = session_statement(state, deadline);
+    let sql_res = if let Some(tx) = state.txn.as_mut() {
+        let _entered = statement.enter(tx)?;
+        let res = prepared.execute_in_txn(tx, params)?;
+        statement.finish()?;
+        res
+    } else {
+        prepared.execute_with(&state.engine, params, &statement)?
     };
-    let (sql_res, result_mem) =
-        rizzdb_query::with_query_control_hook(deadline, Some(cancel_flag), disconnect_hook, run)?;
+    let result_mem = statement.keep(sql_result_keep_bytes(&sql_res))?;
     Ok(match sql_res {
         SqlResult::Query(rs) => {
             let fmts = resolve_result_formats(rs.columns(), result_formats);
@@ -2873,7 +2865,10 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         StatementKind::Control(cmd)
     } else {
         let prepared = match &state.query_pool {
-            Some(pool) => pool.run(|| rizzdb_query::prepare_sql(trimmed))?,
+            Some(pool) => rizzdb_query::prepare_sql_with(
+                trimmed,
+                &rizzdb_query::Statement::new().metered(Some(pool)),
+            )?,
             None => rizzdb_query::prepare_sql(trimmed)?,
         };
         let param_bytes = prepared
@@ -3595,7 +3590,7 @@ fn handle_execute(
                         });
                     }
                     // SQL results already retain their `QueryMemoryPool` reservation in `mem` via
-                    // `run_keeping`; reserve here only for non-SQL control results that suspend.
+                    // `Statement::keep`; reserve here only for non-SQL control results that suspend.
                     if mem.is_none()
                         && let Some(pool) = &state.query_pool
                     {

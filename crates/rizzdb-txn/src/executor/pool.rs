@@ -526,6 +526,7 @@ impl std::fmt::Debug for WorkerPool {
 }
 
 #[cfg(not(loom))]
+// thread-local: whether this thread is a pool worker (a property of the thread).
 thread_local! {
     static IN_WORKER_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

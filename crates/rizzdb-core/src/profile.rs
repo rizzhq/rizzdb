@@ -139,6 +139,8 @@ struct State {
     child_nanos: Cell<u64>,
 }
 
+// Opt-in diagnostic counters and timers of `capture`, never read to cancel or refuse a statement.
+// thread-local: diagnostics only; they never change a result.
 thread_local! {
     static STATE: State = const {
         State {

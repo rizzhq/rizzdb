@@ -20,6 +20,14 @@ mod pk_pushdown;
 mod scope_limits;
 mod scope_table;
 
+/// `f` as the statement `st` (ADR-0080).
+fn under<T>(
+    st: std::sync::Arc<rizzdb_query::Statement>,
+    f: impl FnOnce(&std::sync::Arc<rizzdb_query::Statement>) -> rizzdb_core::Result<T>,
+) -> rizzdb_core::Result<T> {
+    f(&st)
+}
+
 fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
     match execute_sql(engine, sql).unwrap_or_else(|e| panic!("SQL failed: {sql}\nerror: {e}")) {
         SqlResult::Query(rs) => rs.to_rows(),

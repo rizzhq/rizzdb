@@ -10,20 +10,32 @@ use super::expr_eval::eval_typed_expr;
 /// Evaluation of a [`RowExpr`].
 pub(super) trait RowEval {
     /// Evaluates a constant expression.
-    fn eval_constant(&self) -> Result<Value>;
+    fn eval_constant(&self, res: &dyn rizzdb_core::ctx::Resources) -> Result<Value>;
     /// Evaluates over `row` of `def` (and `excluded` for an `ON CONFLICT` scope).
-    fn eval_row(&self, def: &TableDef, row: &Row, excluded: Option<&Row>) -> Result<Value>;
+    fn eval_row(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        def: &TableDef,
+        row: &Row,
+        excluded: Option<&Row>,
+    ) -> Result<Value>;
 }
 
 impl RowEval for RowExpr {
-    fn eval_constant(&self) -> Result<Value> {
+    fn eval_constant(&self, res: &dyn rizzdb_core::ctx::Resources) -> Result<Value> {
         debug_assert!(self.inputs.is_empty());
-        eval_typed_expr(&self.expr, &[], &[])
+        eval_typed_expr(res, &self.expr, &[], &[])
     }
 
-    fn eval_row(&self, def: &TableDef, row: &Row, excluded: Option<&Row>) -> Result<Value> {
+    fn eval_row(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        def: &TableDef,
+        row: &Row,
+        excluded: Option<&Row>,
+    ) -> Result<Value> {
         if self.inputs.is_empty() {
-            return eval_typed_expr(&self.expr, &[], &[]);
+            return eval_typed_expr(res, &self.expr, &[], &[]);
         }
         let mut vals = Vec::with_capacity(self.inputs.len());
         for &(is_excluded, cid) in &self.inputs {
@@ -36,7 +48,7 @@ impl RowEval for RowExpr {
             };
             vals.push(src.slot(def, cid).clone());
         }
-        eval_typed_expr(&self.expr, &vals, &[])
+        eval_typed_expr(res, &self.expr, &vals, &[])
     }
 }
 

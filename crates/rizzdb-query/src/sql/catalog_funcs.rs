@@ -7,12 +7,12 @@ use super::expr_eval::invalid;
 
 use super::pg_catalog::CatalogFnSnapshot;
 
-/// The catalog-reading functions over the snapshot the executing statement installed; `None`
-/// for any other name.
+/// The catalog-reading functions without a catalog snapshot (in `DEFAULT` and `CHECK`
+/// expressions); `None` for any other name.
 pub(super) fn eval_catalog_func(name: &str, args: &[Value]) -> Option<Result<Value>> {
     rizzdb_exec::funcs::CATALOG_FUNCTIONS
         .contains(&name)
-        .then(|| super::pg_catalog::with_snapshot(|snap| catalog_func(name, args, snap)))
+        .then(|| catalog_func(name, args, None))
 }
 
 /// The catalog-reading functions over `snap`, for the new engine's query context.
@@ -140,38 +140,5 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             }
         }
         _ => Err(invalid(format!("unknown scalar function {name:?}"))),
-    }
-}
-
-/// The thread-local budget of the old engine seen as [`rizzdb_core::ctx::Resources`], so it
-/// calls the shared evaluator and functions. The guard is taken at the first reservation.
-pub(crate) struct BudgetResources(std::cell::RefCell<Option<crate::budget::BudgetGuard>>);
-
-impl BudgetResources {
-    pub(crate) fn current() -> Self {
-        Self(std::cell::RefCell::new(None))
-    }
-}
-
-impl rizzdb_core::ctx::Resources for BudgetResources {
-    fn check_cancel(&self) -> Result<()> {
-        crate::budget::check_cancel()
-    }
-    fn reserve(&self, bytes: usize) -> Result<()> {
-        self.0
-            .borrow_mut()
-            .get_or_insert_with(crate::budget::BudgetGuard::new)
-            .reserve(bytes)
-    }
-    fn release(&self, bytes: usize) {
-        if let Some(g) = self.0.borrow_mut().as_mut() {
-            g.release(bytes);
-        }
-    }
-    fn metered(&self) -> bool {
-        crate::budget::metered()
-    }
-    fn statement_micros(&self) -> i64 {
-        super::expr_eval::current_stmt_utc_micros()
     }
 }

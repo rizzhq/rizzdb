@@ -32,10 +32,12 @@ use rizzdb_sync::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, wri
 type Depths = Vec<(usize, u32)>;
 
 #[cfg(not(loom))]
+// thread-local: the engine gates this thread holds (a property of the thread).
 std::thread_local! {
     static GATE_DEPTH: RefCell<Depths> = const { RefCell::new(Vec::new()) };
 }
 #[cfg(loom)]
+// thread-local: the engine gates this thread holds (a property of the thread).
 loom::thread_local! {
     static GATE_DEPTH: RefCell<Depths> = RefCell::new(Vec::new());
 }

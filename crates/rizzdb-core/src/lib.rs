@@ -40,7 +40,7 @@ pub use json::{
 };
 pub use key::{IndexColumn, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};
 pub use like::{LikePattern, LikeToken, TextFilter};
-pub use query_memory::{QueryMemoryHooks, ReadBudget};
+pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
@@ -57,31 +57,3 @@ pub use types::{
     AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
 };
 pub use value::{F64, Json, Value};
-
-/// Thread-local cooperative query cancellation callback signature.
-#[doc(hidden)]
-pub type QueryCancelHook = fn() -> Result<()>;
-
-std::thread_local! {
-    static QUERY_CANCEL_HOOK: std::cell::Cell<Option<QueryCancelHook>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Installs a thread-local cooperative query cancellation callback, returning the previous hook.
-///
-/// Called by `rizzdb-query`'s `with_query_control_hook` so lower layers (`LikePattern`, columnar
-/// scans, row filters) can poll cancellation without introducing crate cycles or wall-clock calls.
-#[doc(hidden)]
-#[inline]
-pub fn set_query_cancel_hook(hook: Option<QueryCancelHook>) -> Option<QueryCancelHook> {
-    QUERY_CANCEL_HOOK.with(|slot| slot.replace(hook))
-}
-
-/// Polls the active thread-local query cancellation hook, if any (`Ok(())` outside query control).
-#[inline]
-pub fn check_query_cancel() -> Result<()> {
-    match QUERY_CANCEL_HOOK.with(std::cell::Cell::get) {
-        Some(hook) => hook(),
-        None => Ok(()),
-    }
-}

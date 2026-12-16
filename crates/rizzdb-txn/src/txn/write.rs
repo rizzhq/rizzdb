@@ -761,7 +761,7 @@ impl<'e> Txn<'e> {
         while pos < ids.len() {
             let chunk = &ids[pos..(pos + len).min(ids.len())];
             pos += chunk.len();
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             committed_ids.clear();
             for &id in chunk {
                 if !self.writes.contains_key(&(t, id)) {
@@ -847,7 +847,7 @@ impl<'e> Txn<'e> {
         while pos < ids.len() {
             let chunk = &ids[pos..(pos + len).min(ids.len())];
             pos += chunk.len();
-            rizzdb_core::check_query_cancel()?;
+            self.check_cancel()?;
             committed_ids.clear();
             for &id in chunk {
                 if !self.writes.contains_key(&(t, id)) {

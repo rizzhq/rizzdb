@@ -115,6 +115,7 @@ impl Txn<'_> {
             self.snapshot.read_ts,
             &own,
             &|| Ok(self.reader_of(r.table)),
+            self.statement().get(),
         )?;
         // After the recheck read, as before: a failed read counts nothing.
         self.count_index_scan(0, counts.rows_fetched, 0);
@@ -221,6 +222,7 @@ impl Txn<'_> {
             self.snapshot.read_ts,
             &own,
             &|| Ok(self.reader_of(s.table)),
+            self.statement().get(),
         )?;
         // The columns, from the table's store.
         let authority = self.reader_of(s.table);
@@ -423,6 +425,7 @@ impl Txn<'_> {
                 &table,
                 self.snapshot.read_ts,
                 &|| Ok(self.reader_of(r.table)),
+                self.statement().get(),
             )?
             else {
                 return Ok(None);

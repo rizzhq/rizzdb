@@ -27,8 +27,8 @@ use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{DataType, Error, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_query::{
-    QueryMemoryPool, ResultSet, execute_sql, execute_sql_in_txn, execute_sql_query, prepare_sql,
-    with_query_control,
+    QueryMemoryPool, ResultSet, Statement, execute_sql, execute_sql_in_txn, execute_sql_query,
+    execute_sql_with, prepare_sql, prepare_sql_with,
 };
 use rizzdb_txn::{Engine, EngineConfig, Maintenance, RowStorage};
 
@@ -2031,22 +2031,23 @@ pub fn run_adversarial_never_panics_seed(seed: u64, cases: usize) {
             let started = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 let deadline = Some(Instant::now() + Duration::from_millis(250));
-                with_query_control(deadline, None, || {
-                    pool.run(|| {
-                        if let Ok(prep) = prepare_sql(&sql) {
-                            let ro = engine.begin_read_only();
-                            let _ = prep.describe(&ro);
-                            let _ = prep.query(&ro, &[]);
-                        }
-                        // Run against a read-only snapshot or discarded transaction so random
-                        // generated `DROP TABLE t` / `TRUNCATE t` mutations cannot destroy the
-                        // fixture table for subsequent cases, while still exercising full binder +
-                        // DML/tx execution paths.
-                        let mut tx = engine.begin();
-                        let _ = execute_sql_in_txn(&mut tx, &sql);
-                        Ok::<(), Error>(())
-                    })
-                })
+                let st = Arc::new(
+                    Statement::new()
+                        .metered(Some(&pool))
+                        .with_deadline(deadline),
+                );
+                if let Ok(prep) = prepare_sql_with(&sql, &st) {
+                    let ro = engine.begin_read_only();
+                    let _ = prep.describe(&ro);
+                    let _ = st.run(&ro, || prep.query(&ro, &[]));
+                }
+                // Run against a read-only snapshot or discarded transaction so random
+                // generated `DROP TABLE t` / `TRUNCATE t` mutations cannot destroy the
+                // fixture table for subsequent cases, while still exercising full binder +
+                // DML/tx execution paths.
+                let mut tx = engine.begin();
+                let _entered = tx.enter_statement(st.shared());
+                let _ = execute_sql_in_txn(&mut tx, &sql);
             }));
             assert!(
                 outcome.is_ok(),
@@ -2084,7 +2085,7 @@ pub fn run_adversarial_never_panics_seed(seed: u64, cases: usize) {
                         FROM t a CROSS JOIN t b CROSS JOIN t c CROSS JOIN t d \
                         ORDER BY a.txt DESC";
         let mem_err = catch_unwind(AssertUnwindSafe(|| {
-            pool.run(|| execute_sql(&engine, mem_bomb))
+            execute_sql_with(&engine, mem_bomb, &pool.statement())
         }))
         .expect("memory bomb must not panic")
         .expect_err("memory bomb must fail under 192 KiB QueryMemoryPool");
@@ -2101,7 +2102,8 @@ pub fn run_adversarial_never_panics_seed(seed: u64, cases: usize) {
         let t0 = Instant::now();
         let time_err = catch_unwind(AssertUnwindSafe(|| {
             let deadline = Some(Instant::now() + Duration::from_millis(15));
-            with_query_control(deadline, None, || execute_sql(&engine, time_bomb))
+            let st = Arc::new(Statement::new().with_deadline(deadline));
+            execute_sql_with(&engine, time_bomb, &st)
         }))
         .expect("time bomb must not panic")
         .expect_err("time bomb must fail under 15 ms deadline");

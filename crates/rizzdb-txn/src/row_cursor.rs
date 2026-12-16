@@ -53,7 +53,7 @@ impl<'t> RowCursor<'t> {
         mut ids: Vec<RowId>,
         mut own: Vec<(RowId, Row)>,
     ) -> Result<Self> {
-        let mut budget = ReadBudget::new();
+        let mut budget = ReadBudget::new(txn.statement());
         budget.grow(
             ids.len().saturating_mul(16)
                 + own
@@ -102,7 +102,7 @@ impl<'t> RowCursor<'t> {
         if self.pos >= self.ids.len() {
             return Ok(None);
         }
-        rizzdb_core::check_query_cancel()?;
+        self.txn.check_cancel()?;
         if self.columns.is_empty() {
             // Row ids only: as wide as the rows' count allows.
             self.next_rows = self.txn.engine.stream_batch_rows();
@@ -169,7 +169,7 @@ impl<'t> RowCursor<'t> {
     ///
     /// As [`RowCursor::next_batch`]; `MemoryBudgetExceeded`.
     pub fn collect_batch(mut self) -> Result<Batch> {
-        let mut budget = ReadBudget::new();
+        let mut budget = ReadBudget::new(self.txn.statement());
         let mut out: Option<Batch> = None;
         while let Some(batch) = self.next_batch()? {
             match &mut out {

@@ -1,6 +1,6 @@
-//! Whole-range reads poll cooperative cancellation between chunks and charge the buffers they
-//! fill to the running query's memory pool (`rizzdb_core::ReadBudget`), refunding them when
-//! they return: primary-key ranges (rows and projected columns), ordered-index ranges (all
+//! Whole-range reads poll the running statement's cancellation between chunks and count the
+//! buffers they fill against its memory account (`rizzdb_core::ReadBudget`), returning them
+//! when they return: primary-key ranges (rows and projected columns), ordered-index ranges (all
 //! entries and a first-`n` read whose tie group spans the range), and the projected row fetch.
 
 #![allow(clippy::unwrap_used)]
@@ -137,6 +137,7 @@ fn whole_range_reads_poll_cancellation_between_chunks() {
     for (name, storage, column) in cases() {
         let (e, t, ix) = engine("items", storage, column);
         let tx = e.begin_read_only();
+        let _statement = tx.enter_statement(account());
         for (read, run) in READS {
             assert_eq!(
                 run(&tx, t, ix).unwrap(),
@@ -144,9 +145,8 @@ fn whole_range_reads_poll_cancellation_between_chunks() {
                 "{name} {read}"
             );
             POLLS_LEFT.with(|p| p.set(4));
-            let prev = rizzdb_core::set_query_cancel_hook(Some(cancel_after_polls));
             let out = run(&tx, t, ix);
-            rizzdb_core::set_query_cancel_hook(prev);
+            POLLS_LEFT.with(|p| p.set(usize::MAX));
             assert!(
                 matches!(out, Err(Error::QueryCancelled { .. })),
                 "{name} {read}: a read of {ROWS} rows in chunks of 64 polls cancellation \
@@ -190,16 +190,37 @@ fn release(bytes: usize) {
     HELD.with(|h| h.set(h.get() - bytes));
 }
 
+/// The statement's resources: the test's account and cancel polls above.
+struct Account;
+
+impl rizzdb_core::ctx::Resources for Account {
+    fn check_cancel(&self) -> Result<()> {
+        cancel_after_polls()
+    }
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        reserve(bytes).map(|_| ())
+    }
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        Ok(try_reserve(bytes).is_some())
+    }
+    fn release(&self, bytes: usize) {
+        release(bytes);
+    }
+    fn statement_micros(&self) -> i64 {
+        0
+    }
+}
+
+fn account() -> rizzdb_core::ctx::SharedResources {
+    rizzdb_core::ctx::SharedResources::new(Arc::new(Account))
+}
+
 #[test]
 fn whole_range_reads_charge_the_query_pool_and_refund_on_return() {
-    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
-        reserve,
-        try_reserve,
-        release,
-    });
     for (name, storage, column) in cases() {
         let (e, t, ix) = engine("items", storage, column);
         let tx = e.begin_read_only();
+        let _statement = tx.enter_statement(account());
         for (read, run) in READS {
             // Unbounded: the read charges while it fills its buffer and refunds on return.
             CAP.with(|c| c.set(usize::MAX));
@@ -228,14 +249,10 @@ fn whole_range_reads_charge_the_query_pool_and_refund_on_return() {
 
 #[test]
 fn an_index_walk_whose_tie_group_outgrows_the_pool_falls_back() {
-    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
-        reserve,
-        try_reserve,
-        release,
-    });
     for (name, storage, column) in cases() {
         let (e, t, ix) = engine("items", storage, column);
         let tx = e.begin_read_only();
+        let _statement = tx.enter_statement(account());
         let ids: Vec<u64> = tx
             .scan(t)
             .unwrap()
@@ -270,11 +287,6 @@ fn an_index_walk_whose_tie_group_outgrows_the_pool_falls_back() {
 /// batch once the query is cancelled.
 #[test]
 fn range_cursors_stream_bounded_batches_in_row_id_order() {
-    rizzdb_core::query_memory::install_query_memory_hooks(rizzdb_core::QueryMemoryHooks {
-        reserve,
-        try_reserve,
-        release,
-    });
     for (name, storage, column) in cases() {
         let (e, t, ix) = engine("items", storage, column);
         let mut tx = e.begin();
@@ -302,6 +314,7 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
             ]),
         )
         .unwrap();
+        let _statement = tx.enter_statement(account());
         let all = IndexKeep::All;
         type Open = for<'a> fn(&'a Txn<'a>, TableId, IndexId) -> Result<rizzdb_txn::RowCursor<'a>>;
         let opens: [(&str, Open); 2] = [
@@ -362,9 +375,8 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
             let mut cursor = open(&tx, t, ix).unwrap();
             assert!(cursor.next_batch().unwrap().is_some());
             POLLS_LEFT.with(|p| p.set(0));
-            let prev = rizzdb_core::set_query_cancel_hook(Some(cancel_after_polls));
             let out = cursor.next_batch();
-            rizzdb_core::set_query_cancel_hook(prev);
+            POLLS_LEFT.with(|p| p.set(usize::MAX));
             assert!(
                 matches!(out, Err(Error::QueryCancelled { .. })),
                 "{name} {read}: {out:?}"

@@ -96,32 +96,20 @@ pub(crate) trait ChunkSource: Send + Sync {
 /// the caller charges the query's memory pool (ADR-0067).
 pub(crate) const CHUNK_BYTES: usize = 4 << 20;
 
-/// Bytes of decoded rows between two cancellation polls of a chunk read, so a statement timeout
-/// or cancel lands within one such stretch of reading.
-const POLL_BYTES: usize = 1 << 20;
-
-/// The byte bound of one chunk read ([`CHUNK_BYTES`]), with its cancellation polls.
+/// The byte bound of one chunk read ([`CHUNK_BYTES`]); the chunk's reader polls the
+/// statement's cancellation between chunks.
 #[derive(Default)]
 pub(crate) struct ChunkBytes {
     held: usize,
-    polled: usize,
 }
 
 impl ChunkBytes {
     /// Counts `row`; `true` once the chunk holds [`CHUNK_BYTES`].
-    ///
-    /// # Errors
-    ///
-    /// The query's cancellation or statement timeout, polled every [`POLL_BYTES`].
-    pub(crate) fn add(&mut self, row: &rizzdb_core::Row) -> Result<bool> {
+    pub(crate) fn add(&mut self, row: &rizzdb_core::Row) -> bool {
         self.held = self
             .held
             .saturating_add(rizzdb_core::query_memory::row_entry_bytes(row));
-        if self.held - self.polled >= POLL_BYTES {
-            self.polled = self.held;
-            rizzdb_core::check_query_cancel()?;
-        }
-        Ok(self.held >= CHUNK_BYTES)
+        self.held >= CHUNK_BYTES
     }
 }
 
