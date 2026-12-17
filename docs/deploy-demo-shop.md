@@ -32,8 +32,12 @@ deploys every commit of `main` that passed `CI`:
 1. It is started by `workflow_run` when a `CI` run of a push to `main` succeeds (CI runs only on
    code changes, so a docs-only push does not deploy), or by hand:
    `gh workflow run deploy-demo.yml`. A commit that is no longer the head of `main` is skipped.
-2. It builds the image on the runner (Docker layer cache in the GitHub Actions cache), runs it and
-   checks `/api/health` and `/` before anything reaches GCP.
+2. It compiles the two binaries on the runner (`rust-cache`, with the workspace crates: files
+   unchanged since the cached build's commit are dated back, so only the crates that changed
+   recompile), builds the image around them (`--build-arg BINS=prebuilt`; seeding and the web
+   assets in the image, Docker layer cache in the GitHub Actions cache), runs it and checks
+   `/api/health` and `/` before anything reaches GCP. The runtime image is Debian trixie, whose
+   glibc is not older than the runner's.
 3. It pushes `europe-west1-docker.pkg.dev/jsedlacek-nexdb-bench/rizzdb-demo/rizzdb-demo-shop:<commit>`
    and deploys it with `gcloud run deploy` (the revision is labelled with the commit), then checks
    `/api/health` on the live URL. The run shows the URL as the `demo` environment.

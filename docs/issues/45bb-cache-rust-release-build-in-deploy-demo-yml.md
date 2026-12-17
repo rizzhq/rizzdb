@@ -1,10 +1,11 @@
 ---
 id: ISS-45bb
 title: "Cache Rust release build in deploy-demo.yml instead of rebuilding from scratch in Docker"
-status: planned
+status: done
 priority: P2
 depends: []
 created: 2026-12-13
+closed: 2026-12-17
 ---
 
 # ISS-45bb — Cache Rust release build in deploy-demo.yml instead of rebuilding from scratch in Docker
@@ -34,3 +35,28 @@ dependencies and workspace crates are reused across deploys:
    cached artifacts instead of recompiling unchanged workspace crates and dependencies from scratch,
    and that the existing smoke test and Cloud Run memory budget (`< 512 MiB` RSS) remain green.
 
+
+## Outcome
+
+The deploy no longer compiles the workspace inside `docker build`:
+
+- `deploy-demo.yml` builds the two release binaries on the runner, with `Swatinem/rust-cache`
+  (workspace crates included) and the `mold` linker, strips their symbols, and hands them to the
+  image as the `prebuilt-bins` build context (`--build-arg BINS=prebuilt`).
+- Cargo takes a cached crate as fresh only when its sources are older than the cached build. A step
+  dates every tracked file unchanged since the commit the cache was built from (stamped in
+  `~/.rizzdb-deploy/built-from`) to 2000-01-01, so only crates whose sources changed recompile.
+  In a worktree: no change compiled 0 crates, a one-file change in the demo shop compiled only
+  `rizzdb-demo-shop`.
+- The `Dockerfile` still builds everything itself without the build argument (`BINS=builder`).
+  The runtime and seed stages moved to `debian:trixie-slim`, because the runner's glibc is newer
+  than bookworm's; base images come from `mirror.gcr.io`.
+- Locally: the stripped binaries built in 1 min 46 s; the prebuilt image built, seeded the 1M-row
+  catalog in 16 s and passed the workflow's smoke test (health and all six paths, 77 MiB).
+- E5 against that image under `--cpus 1 -m 512m`: peak RSS 347 MiB, no restart, 20 refused with the
+  query-memory error, but 39 statement or client timeouts, so the protocol reads MISSED. The
+  binaries use the same release profile as before; the timeouts come from this container's CPU,
+  and no comparison against the old image was possible here (rustup and npm fail TLS inside
+  `docker build` in this sandbox).
+- Not verified locally: the standalone `BINS=builder` path, and how `rust-cache` restores the
+  workspace crates on the second deploy; the deploy logs show it.

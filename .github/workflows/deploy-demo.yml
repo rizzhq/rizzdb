@@ -104,6 +104,71 @@ jobs:
           PY
           rm -f ci_runs.json
 
+      # The binaries are built here, not in the image: the runner's build cache keeps the
+      # dependencies and the workspace crates that did not change since the cached build.
+      - name: Install toolchain from rust-toolchain.toml
+        if: steps.latest.outputs.skip != 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          cache-workspace-crates: true
+          # The stamp of the cached build (below), saved with `target/` in the same entry.
+          cache-directories: ~/.rizzdb-deploy
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        if: steps.latest.outputs.skip != 'true'
+        with:
+          tool: mold
+
+      # Cargo takes a workspace crate's cached build as fresh only if its sources are older than
+      # it, and a checkout makes every file new. The cache holds the commit it was built from
+      # (`~/.rizzdb-deploy/built-from`, saved with `target/`): the files unchanged since
+      # that commit get an old time, the changed ones keep the checkout's. Without the stamp, or
+      # without that commit, nothing is touched and every workspace crate is rebuilt.
+      - name: Date the sources unchanged since the cached build
+        if: steps.latest.outputs.skip != 'true'
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+
+          stamp = pathlib.Path.home() / ".rizzdb-deploy/built-from"
+          if not stamp.is_file():
+              raise SystemExit("no cached build stamp: building every workspace crate")
+          built = stamp.read_text().strip()
+          git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True)
+          if git("fetch", "--quiet", "--depth=1", "origin", built).returncode != 0:
+              raise SystemExit(f"cannot fetch the cached build's commit {built}: building all")
+          diff = git("diff", "--name-only", built, "HEAD")
+          if diff.returncode != 0:
+              raise SystemExit(f"cannot diff against {built}: building every workspace crate")
+          changed = set(diff.stdout.split("\n"))
+          old = 946684800  # 2000-01-01: older than any cached build
+          tracked = git("ls-files", "-z").stdout.split("\0")
+          kept = [f for f in tracked if f and f not in changed and os.path.isfile(f)]
+          for f in kept:
+              os.utime(f, (old, old))
+          print(f"cached build of {built[:7]}: {len(kept)} files unchanged, "
+                f"{len(changed - {''})} changed")
+          PY
+
+      - name: Build the binaries
+        if: steps.latest.outputs.skip != 'true'
+        env:
+          # Stripped binaries (~2.8 MB smaller); both disable `rizzdb`'s default `tls` feature
+          # (ADR-0050) and share one unified build.
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo build --release --locked \
+            -p rizzdb-demo-shop --bin rizzdb-demo-shop \
+            -p rizzdb-bench --bin rizzdb-sqlbench
+          mkdir -p target/demo-bin
+          cp target/release/rizzdb-demo-shop target/release/rizzdb-sqlbench target/demo-bin/
+          mkdir -p ~/.rizzdb-deploy
+          git rev-parse HEAD >~/.rizzdb-deploy/built-from
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.latest.outputs.skip != 'true'
         with:
@@ -116,6 +181,9 @@ jobs:
         with:
           context: .
           file: crates/rizzdb-demo-shop/Dockerfile
+          # The binaries built above (the Dockerfile's default compiles them in the image).
+          build-args: BINS=prebuilt
+          build-contexts: prebuilt-bins=target/demo-bin
           load: true
           tags: ${{ env.IMAGE }}:${{ steps.latest.outputs.sha }}
           cache-from: type=gha

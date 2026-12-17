@@ -4,17 +4,28 @@
 # 50k orders, ~125k items, ~155k events; ~399 MiB on disk) during image build so
 # cold starts take a few seconds inside a 512 MiB Cloud Run container with $0 persistent disk cost.
 #
-# Build from repository root:
+# Build from repository root (compiles the binaries in the image):
 #   docker build -f crates/rizzdb-demo-shop/Dockerfile -t rizzdb-demo-shop .
+# With binaries built outside (`.github/workflows/deploy-demo.yml` builds them on the runner,
+# with its build cache), named as the build context `prebuilt-bins`:
+#   docker build -f crates/rizzdb-demo-shop/Dockerfile --build-arg BINS=prebuilt \
+#     --build-context prebuilt-bins=DIR -t rizzdb-demo-shop .
+# DIR holds `rizzdb-demo-shop` and `rizzdb-sqlbench`, release builds for a glibc no newer than
+# the runtime's (Debian trixie: 2.41; an Ubuntu 24.04 runner has 2.39).
+# Base images come from Google's Docker Hub mirror: anonymous Docker Hub pulls have failed
+# with `authentication required`.
 
-FROM node:26-slim AS web-builder
+# `builder` (compile here) or `prebuilt` (the `prebuilt-bins` context).
+ARG BINS=builder
+
+FROM mirror.gcr.io/library/node:26-slim AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM rust:slim-bookworm AS builder
+FROM mirror.gcr.io/library/rust:slim-trixie AS builder
 # Use the pinned toolchain from rust-toolchain.toml via rustup.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
@@ -26,18 +37,27 @@ COPY . .
 RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked \
         -p rizzdb-demo-shop --bin rizzdb-demo-shop \
         -p rizzdb-bench --bin rizzdb-sqlbench \
-    && mkdir -p /data \
-    && target/release/rizzdb-demo-shop --dir /data --scale 1m --seed-only
+    && mkdir -p /out && cp target/release/rizzdb-demo-shop target/release/rizzdb-sqlbench /out/
+
+FROM scratch AS prebuilt
+COPY --from=prebuilt-bins rizzdb-demo-shop rizzdb-sqlbench /out/
+
+FROM ${BINS} AS bins
+
+# The pre-seeded dataset, written by the image's own binary.
+FROM mirror.gcr.io/library/debian:trixie-slim AS seed
+COPY --from=bins /out/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
+RUN mkdir -p /data && rizzdb-demo-shop --dir /data --scale 1m --seed-only
 
 # No extra packages: the only outbound TLS (OTLP export, `otel.rs`) is rustls with root
 # certificates compiled in (webpki-roots), so neither `ca-certificates` nor `curl` is needed.
-FROM debian:bookworm-slim AS runtime
+FROM mirror.gcr.io/library/debian:trixie-slim AS runtime
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin rizzdb
-COPY --from=builder /app/target/release/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
+COPY --from=bins /out/rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
 # The embedded database driven by SQL from files, for the measurement jobs that build on this
 # image (scripts/bench/compare); the service does not run it.
-COPY --from=builder /app/target/release/rizzdb-sqlbench /usr/local/bin/rizzdb-sqlbench
-COPY --from=builder --chown=rizzdb:rizzdb /data /data
+COPY --from=bins /out/rizzdb-sqlbench /usr/local/bin/rizzdb-sqlbench
+COPY --from=seed --chown=rizzdb:rizzdb /data /data
 COPY --from=web-builder /web/dist /usr/share/rizzdb/assets
 ENV PORT=8080
 ENV RIZZDB_DEMO_DIR=/data
