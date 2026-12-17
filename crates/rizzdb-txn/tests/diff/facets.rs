@@ -957,6 +957,7 @@ fn hooked(seed: u64) -> (Arc<Engine>, Arc<rizzdb_txn::testing::FacetCaptureHook>
         EngineConfig {
             test: rizzdb_txn::TestHooks {
                 facet_capture: Some(hook.clone()),
+                skip_dml_row_locks: true,
                 ..rizzdb_txn::TestHooks::default()
             },
             ..config()
