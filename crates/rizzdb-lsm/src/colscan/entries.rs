@@ -46,6 +46,31 @@ impl EntriesSource {
         }
     }
 
+    /// This source's head sequence, `None` at its end. When no block of `runs[run]` is loaded
+    /// yet (`block == 0`), reads the exact first key from `RunProps::min_key` without reading or
+    /// decompressing the run's first block.
+    #[inline]
+    pub(super) fn head_seq(&self) -> Result<Option<u64>> {
+        if let Some(seqs) = self.current_seqs() {
+            return Ok(Some(seqs[self.pos]));
+        }
+        let Some(run) = self.runs.get(self.run) else {
+            return Ok(None);
+        };
+        debug_assert_eq!(self.block, 0, "unloaded entries run starts at block 0");
+        crate::key::row_sequence(&run.props().min_key)
+            .ok_or_else(|| run.corrupt_block(0, "non-row min_key".into()))
+            .map(Some)
+    }
+
+    /// Drops span and decoded scratch buffers once a run finishes so exhausted L0 sources do not
+    /// pin wide-row buffers for the remainder of the scan.
+    pub(super) fn release_buffers(&mut self) {
+        self.ahead.clear();
+        self.span = Vec::new();
+        self.scratch.release_buffers();
+    }
+
     /// Whether the current block's `last_seq` is proven not to continue into the next block of
     /// this source (either the next block is already in `span` with a strictly larger first
     /// sequence, or this is the last block of the last run).
@@ -103,6 +128,38 @@ pub(super) const ENTRIES_SPAN: usize = 256 << 10;
 impl LsmColumnScan {
     // ----- entries sources --------------------------------------------------------------
 
+    /// Advances entries source `i` after its current block is consumed: loads the next block of
+    /// the same run if one remains, or moves lazily to the next run and releases buffers without
+    /// decompressing the next run until it wins the merge.
+    pub(super) fn advance_entries_block(&mut self, i: usize) -> Result<()> {
+        let need_next_block = {
+            let Source::Entries(e) = &mut self.sources[i] else {
+                return Ok(());
+            };
+            if e.current_seqs().is_some_and(|s| e.pos < s.len()) {
+                return Ok(());
+            }
+            e.current = None;
+            e.pos = 0;
+            let more_in_run = e
+                .runs
+                .get(e.run)
+                .is_some_and(|handle| e.block < handle.block_count());
+            if !more_in_run {
+                if e.run < e.runs.len() {
+                    e.run += 1;
+                }
+                e.block = 0;
+                e.release_buffers();
+            }
+            more_in_run
+        };
+        if need_next_block {
+            self.fill_entries(i)?;
+        }
+        Ok(())
+    }
+
     /// Makes entries source `i` hold its next entry (loading its next block or run); a no-op
     /// for other sources or at the end.
     pub(super) fn fill_entries(&mut self, i: usize) -> Result<()> {
@@ -116,12 +173,13 @@ impl LsmColumnScan {
             e.current = None;
             e.pos = 0;
             let Some(handle) = e.runs.get(e.run).cloned() else {
+                e.release_buffers();
                 return Ok(());
             };
             if e.block >= handle.block_count() {
                 e.run += 1;
                 e.block = 0;
-                e.ahead.clear();
+                e.release_buffers();
                 continue;
             }
             let b = e.block;
@@ -200,6 +258,7 @@ impl LsmColumnScan {
         units: usize,
         out: &mut Out,
     ) -> Result<(usize, Option<u64>)> {
+        self.fill_entries(i)?;
         let Source::Entries(e) = &mut self.sources[i] else {
             return Ok((0, None));
         };
@@ -444,7 +503,7 @@ impl LsmColumnScan {
             e.current_seqs().is_some_and(|s| e.pos >= s.len())
         };
         if result.is_ok() && exhausted {
-            result = self.fill_entries(i);
+            result = self.advance_entries_block(i);
         }
         result.map(|()| (done, last))
     }
