@@ -923,6 +923,9 @@ impl TxnLocks {
         for &r in &rows {
             self.rows.remove(&(table, r));
         }
+        if self.rows.is_empty() && self.rows.capacity() > 64 {
+            self.rows.shrink_to(0);
+        }
         self.release_reserved_bytes(freed_bytes);
         rows
     }

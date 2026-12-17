@@ -338,6 +338,22 @@ pub trait TableReader: Send + Sync {
         projection: Projection<'_>,
     ) -> Result<Fetched>;
 
+    /// Like [`TableReader::multi_get`], avoiding inserting newly-read cold blocks into caches
+    /// (still serving warm cache hits). Used by bulk DML (`UPDATE`/`DELETE`) touching rows that
+    /// are immediately superseded so bulk mutations do not evict hot OLTP working sets.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::multi_get`].
+    fn multi_get_uncached(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        self.multi_get(ts, ids, projection)
+    }
+
     /// A chunked scan of `range` in `RowId` order: rows passing `filter` (NULL never matches;
     /// the filter column is read even if not projected). A filter needs
     /// `Projection::Columns` (whose definition reads the filter column of rows of any

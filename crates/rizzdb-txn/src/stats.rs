@@ -190,6 +190,7 @@ impl EngineInner {
                 ordered_entries_asked: idx.ordered_entries_asked.load(relaxed) as u64,
                 representation_bytes: rep_bytes.total() as u64,
             },
+            memory: self.lsm_env.memory.snapshot(),
         }
     }
 }
@@ -271,4 +272,6 @@ pub struct EngineMetrics {
     pub block_cache: BlockCacheMetrics,
     /// Secondary index counters and resident memory.
     pub indexes: IndexMetrics,
+    /// Unified engine memory-manager accounting across all memory classes.
+    pub memory: rizzdb_core::MemorySnapshot,
 }

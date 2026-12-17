@@ -645,8 +645,10 @@ impl MergeCursor {
                 }
             }
         }
+        let open_runs = levels.level(0).len().saturating_add(1);
+        let per_run_span = ((2 << 20) / open_runs).clamp(32 << 10, 256 << 10);
         for run in levels.level(0) {
-            let c = RunCursor::seek_lazy(run.clone(), Seek::First)?;
+            let c = RunCursor::seek_lazy_capped(run.clone(), Seek::First, per_run_span)?;
             if c.entry().is_some() {
                 sources.push(Source::Run(c));
             }
@@ -657,7 +659,7 @@ impl MergeCursor {
                 continue;
             }
             if level.len() == 1 {
-                let c = RunCursor::seek_lazy(level[0].clone(), Seek::First)?;
+                let c = RunCursor::seek_lazy_capped(level[0].clone(), Seek::First, per_run_span)?;
                 if c.entry().is_some() {
                     sources.push(Source::Run(c));
                 }
@@ -1071,6 +1073,25 @@ pub fn multi_point_read_projected(
     slots: Option<&[usize]>,
     out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
 ) -> Result<()> {
+    multi_point_read_projected_with_cache(mems, levels, keys, at, slots, true, out)
+}
+
+/// Like [`multi_point_read_projected`], skipping `BlockCache` insertion on misses when
+/// `fill_cache` is `false` (still reading warm cached blocks).
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+#[allow(clippy::type_complexity)]
+pub fn multi_point_read_projected_with_cache(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    keys: &[&[u8]],
+    at: Timestamp,
+    slots: Option<&[usize]>,
+    fill_cache: bool,
+    out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
+) -> Result<()> {
     // Always assert ordering: one pass is cheaper than sorting, and a batched read of unsorted
     // keys would return wrong results silently.
     assert!(
@@ -1094,7 +1115,7 @@ pub fn multi_point_read_projected(
         return Ok(());
     }
     let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
-    levels.get_sorted(keys, &hashes, at, slots, out)
+    levels.get_sorted_with_cache(keys, &hashes, at, slots, fill_cache, out)
 }
 
 /// The answer of [`multi_point_read_columns`].

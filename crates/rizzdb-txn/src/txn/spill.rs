@@ -786,6 +786,7 @@ pub struct IdSpillBuffer {
     mem: Vec<RowId>,
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
     spilled_count: u64,
+    mem_guard: rizzdb_core::MemoryGuard,
 }
 
 impl std::fmt::Debug for IdSpillBuffer {
@@ -807,7 +808,13 @@ impl Drop for IdSpillBuffer {
 }
 
 impl IdSpillBuffer {
-    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId, seq: u32, threshold_bytes: usize) -> Self {
+    pub(crate) fn new(
+        vfs: Arc<dyn Vfs>,
+        txn_id: TxnId,
+        seq: u32,
+        threshold_bytes: usize,
+        memory: Arc<rizzdb_core::MemoryManager>,
+    ) -> Self {
         let threshold_ids = (threshold_bytes / std::mem::size_of::<RowId>()).max(1024);
         Self {
             vfs,
@@ -816,6 +823,7 @@ impl IdSpillBuffer {
             mem: Vec::new(),
             spilled_file: None,
             spilled_count: 0,
+            mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
         }
     }
 
@@ -827,6 +835,11 @@ impl IdSpillBuffer {
     /// Appends `ids` to the buffer, spilling to disk when the threshold is reached.
     pub fn push_slice(&mut self, ids: &[RowId]) -> Result<()> {
         self.mem.extend_from_slice(ids);
+        let held = self
+            .mem
+            .capacity()
+            .saturating_mul(std::mem::size_of::<RowId>()) as u64;
+        self.mem_guard.resize_tracked(held);
         if self.mem.len() >= self.threshold_ids {
             self.flush_to_disk()?;
         }
@@ -846,6 +859,11 @@ impl IdSpillBuffer {
             self.spilled_count += 1;
         }
         self.spilled_file.as_mut().expect("created").append(&buf)?;
+        let held = self
+            .mem
+            .capacity()
+            .saturating_mul(std::mem::size_of::<RowId>()) as u64;
+        self.mem_guard.resize_tracked(held);
         Ok(())
     }
 
@@ -863,6 +881,10 @@ impl IdSpillBuffer {
             return Ok(());
         }
         self.flush_to_disk()?;
+        // Release the in-memory ID buffer before streaming updates so it does not overlap with
+        // the transaction write set.
+        self.mem = Vec::new();
+        self.mem_guard.clear();
         self.spilled_file.take();
         let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_count;
@@ -895,6 +917,7 @@ pub struct RowSpillBuffer {
     spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
     spilled_len: u64,
     first_len: Option<usize>,
+    mem_guard: rizzdb_core::MemoryGuard,
 }
 
 impl std::fmt::Debug for RowSpillBuffer {
@@ -916,7 +939,13 @@ impl Drop for RowSpillBuffer {
 }
 
 impl RowSpillBuffer {
-    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId, seq: u32, threshold_bytes: usize) -> Self {
+    pub(crate) fn new(
+        vfs: Arc<dyn Vfs>,
+        txn_id: TxnId,
+        seq: u32,
+        threshold_bytes: usize,
+        memory: Arc<rizzdb_core::MemoryManager>,
+    ) -> Self {
         Self {
             vfs,
             file_name: spill_filename(txn_id, seq),
@@ -926,6 +955,7 @@ impl RowSpillBuffer {
             spilled_file: None,
             spilled_len: 0,
             first_len: None,
+            mem_guard: rizzdb_core::MemoryGuard::empty(memory, rizzdb_core::MemoryClass::TxnSpill),
         }
     }
 
@@ -946,6 +976,9 @@ impl RowSpillBuffer {
             .saturating_add(24);
         self.mem.push(row);
         self.mem_bytes = self.mem_bytes.saturating_add(est);
+        if self.mem_bytes.abs_diff(self.mem_guard.bytes() as usize) >= 16 * 1024 {
+            self.mem_guard.resize_tracked(self.mem_bytes as u64);
+        }
         if self.mem_bytes >= self.threshold_bytes {
             self.flush_to_disk()?;
         }
@@ -971,6 +1004,7 @@ impl RowSpillBuffer {
             .append(&bytes)?;
         self.spilled_len += bytes.len() as u64;
         self.mem_bytes = 0;
+        self.mem_guard.clear();
         Ok(())
     }
 
@@ -986,6 +1020,7 @@ impl RowSpillBuffer {
             return Ok(());
         }
         self.flush_to_disk()?;
+        self.mem = Vec::new();
         self.spilled_file.take();
         let rf = self.vfs.open_read(&self.file_name)?;
         let total = self.spilled_len;

@@ -499,10 +499,11 @@ impl Server {
             );
         }
 
-        let query_pool = db
-            .query_memory_pool()
-            .cloned()
-            .or_else(|| config.query_memory_limit.map(QueryMemoryPool::new));
+        let query_pool = db.query_memory_pool().cloned().or_else(|| {
+            config
+                .query_memory_limit
+                .map(|limit| QueryMemoryPool::with_manager(limit, db.engine_arc().memory_manager()))
+        });
         let statement_timeout = match (config.statement_timeout, db.statement_timeout()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -1020,10 +1021,12 @@ pub fn fuzz_pgwire_bytes(
     if data.len() > MAX_FUZZ_WIRE_BYTES {
         return Vec::new();
     }
-    let query_pool = db
-        .query_memory_pool()
-        .cloned()
-        .or_else(|| Some(QueryMemoryPool::new(4 * 1024 * 1024)));
+    let query_pool = db.query_memory_pool().cloned().or_else(|| {
+        Some(QueryMemoryPool::with_manager(
+            4 * 1024 * 1024,
+            db.engine_arc().memory_manager(),
+        ))
+    });
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,

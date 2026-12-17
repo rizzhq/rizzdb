@@ -509,6 +509,12 @@ impl LsmColumnScan {
             }
         }
         let mut stats = ColumnScanStats::default();
+        let entries_count = if specs.is_none() {
+            run_sources.len().max(1)
+        } else {
+            1
+        };
+        let span_cap = ((2 << 20) / entries_count).clamp(ENTRIES_SPAN_FIRST, entries::ENTRIES_SPAN);
         for runs in run_sources {
             if specs.is_some() {
                 debug_assert!(
@@ -541,6 +547,7 @@ impl LsmColumnScan {
                     ahead: std::collections::VecDeque::new(),
                     span: Vec::new(),
                     span_max: ENTRIES_SPAN_FIRST,
+                    span_cap,
                     keep: false,
                 }));
             }
@@ -594,12 +601,22 @@ impl LsmColumnScan {
             stats,
             sink,
         };
-        // The table's entry runs against the cache, once for the scan.
+        // The table's entry runs against the cache, once for the scan. Use the larger of on-disk
+        // bytes and estimated uncompressed block bytes so highly compressible LZ4 full-table scans
+        // do not flood the block cache with decoded rows.
         let table_bytes: u64 = scan
             .sources
             .iter()
             .filter_map(|s| match s {
-                Source::Entries(e) => Some(e.runs.iter().map(|r| r.data_bytes()).sum::<u64>()),
+                Source::Entries(e) => Some(
+                    e.runs
+                        .iter()
+                        .map(|r| {
+                            r.data_bytes()
+                                .max((r.block_count() as u64).saturating_mul(16 << 10))
+                        })
+                        .sum::<u64>(),
+                ),
                 _ => None,
             })
             .sum();

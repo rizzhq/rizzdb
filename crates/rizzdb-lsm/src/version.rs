@@ -471,6 +471,25 @@ impl Levels {
         slots: Option<&[usize]>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        self.get_sorted_with_cache(keys, hashes, at, slots, true, out)
+    }
+
+    /// Like [`Levels::get_sorted`], skipping `BlockCache` insertion on misses when `fill_cache`
+    /// is `false`.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::type_complexity)]
+    pub fn get_sorted_with_cache(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        fill_cache: bool,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
         let pending = |out: &[Option<_>]| -> Vec<usize> {
             (0..keys.len()).filter(|k| out[*k].is_none()).collect()
         };
@@ -479,7 +498,7 @@ impl Levels {
             if p.is_empty() {
                 return Ok(());
             }
-            run.get_sorted(keys, hashes, &p, at, slots, out)?;
+            run.get_sorted_with_cache(keys, hashes, &p, at, slots, fill_cache, out)?;
         }
         for l in 1..LEVELS {
             let runs = &self.levels[l];
@@ -519,10 +538,18 @@ impl Levels {
                     .iter()
                     .any(|(run, _)| !run.grouped() && run.supports_parallel_reads());
             if parallel_entries {
-                RunHandle::get_sorted_multi_run(&run_groups, keys, hashes, at, slots, out)?;
+                RunHandle::get_sorted_multi_run_with_cache(
+                    &run_groups,
+                    keys,
+                    hashes,
+                    at,
+                    slots,
+                    fill_cache,
+                    out,
+                )?;
             } else {
                 for (run, group) in &run_groups {
-                    run.get_sorted(keys, hashes, group, at, slots, out)?;
+                    run.get_sorted_with_cache(keys, hashes, group, at, slots, fill_cache, out)?;
                 }
             }
         }

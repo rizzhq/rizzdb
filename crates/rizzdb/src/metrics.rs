@@ -285,6 +285,46 @@ impl DatabaseMetrics {
             );
         }
 
+        // Unified memory manager
+        let m = &e.memory;
+        metric(
+            "rizzdb_memory_budget_bytes",
+            "gauge",
+            "Configured unified engine memory budget in bytes.",
+            m.total_budget,
+        );
+        metric(
+            "rizzdb_memory_used_bytes",
+            "gauge",
+            "Total bytes currently accounted by the unified memory manager.",
+            m.total_used(),
+        );
+        metric(
+            "rizzdb_memory_peak_bytes",
+            "gauge",
+            "Peak simultaneous bytes accounted by the unified memory manager.",
+            m.peak_total,
+        );
+        metric(
+            "rizzdb_memory_reclaims_total",
+            "counter",
+            "Cache reclamation passes triggered by unified memory pressure.",
+            m.reclaims,
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rizzdb_memory_class_bytes Live bytes accounted per memory class."
+        );
+        let _ = writeln!(out, "# TYPE rizzdb_memory_class_bytes gauge");
+        for class in rizzdb_core::MemoryClass::ALL {
+            let _ = writeln!(
+                out,
+                "rizzdb_memory_class_bytes{{class=\"{}\"}} {}",
+                class.as_str(),
+                m.used(class)
+            );
+        }
+
         out
     }
 

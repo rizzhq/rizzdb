@@ -312,6 +312,10 @@ pub struct BlockCache {
     forbidden: Option<fn() -> bool>,
     /// Whether a columnar scan may leave its chunks here ([`BlockCache::scan_chunk_room`]).
     scan_chunks: bool,
+    /// O(1) live charged bytes across all shards.
+    used_bytes: AtomicU64,
+    /// Optional unified memory manager slot (`MemoryClass::Cache`).
+    memory_slot: Option<rizzdb_core::MemorySlot>,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -356,6 +360,41 @@ impl BlockCache {
             chunks_read: AtomicU64::new(0),
             forbidden: None,
             scan_chunks: true,
+            used_bytes: AtomicU64::new(0),
+            memory_slot: None,
+        }
+    }
+
+    /// Attaches a unified [`rizzdb_core::MemorySlot`] (`MemoryClass::Cache`) updated in O(1) as
+    /// blocks are inserted, reconciled, or evicted.
+    #[must_use]
+    pub fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
+        self.memory_slot = Some(slot);
+        self
+    }
+
+    /// O(1) live charged bytes currently held across all shards.
+    #[must_use]
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn adjust_used_bytes(&self, before: u64, after: u64) {
+        if after == before {
+            return;
+        }
+        let now = if after > before {
+            self.used_bytes
+                .fetch_add(after - before, Ordering::Relaxed)
+                .saturating_add(after - before)
+        } else {
+            self.used_bytes
+                .fetch_sub(before - after, Ordering::Relaxed)
+                .saturating_sub(before - after)
+        };
+        if let Some(slot) = &self.memory_slot {
+            slot.set(now);
         }
     }
 
@@ -429,8 +468,9 @@ impl BlockCache {
 
     fn get_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
-        let (found, evicted) = {
+        let (found, evicted, before, after) = {
             let mut s = self.shard(&key);
+            let before = s.bytes;
             let shard_cap = self.shard_capacity();
             let found = s.touch(key);
             let evicted = if s.bytes > shard_cap {
@@ -438,8 +478,9 @@ impl BlockCache {
             } else {
                 Vec::new()
             };
-            (found, evicted)
+            (found, evicted, before, s.bytes)
         };
+        self.adjust_used_bytes(before, after);
         let (counter, profiled) = if found.is_some() {
             (&self.hits, rizzdb_core::profile::Counter::BlockCacheHits)
         } else {
@@ -499,8 +540,11 @@ impl BlockCache {
         let c = entry.charge();
         let evicted;
         let replaced;
+        let before;
+        let after;
         {
             let mut s = self.shard(&key);
+            before = s.bytes;
             let shard_cap = self.shard_capacity();
             if c > shard_cap {
                 return;
@@ -521,7 +565,9 @@ impl BlockCache {
             }
             replaced = s.insert(key, entry, c);
             evicted = s.evict_to(shard_cap);
+            after = s.bytes;
         }
+        self.adjust_used_bytes(before, after);
         self.inserts.fetch_add(1, Ordering::Relaxed);
         if !evicted.is_empty() {
             self.evictions
@@ -536,7 +582,13 @@ impl BlockCache {
         for (offset, part) in keys {
             let key = (file, offset, part);
             // Dropped after the shard lock is released.
-            let removed = self.shard(&key).remove(&key);
+            let (removed, before, after) = {
+                let mut s = self.shard(&key);
+                let before = s.bytes;
+                let removed = s.remove(&key);
+                (removed, before, s.bytes)
+            };
+            self.adjust_used_bytes(before, after);
             drop(removed);
         }
     }
@@ -557,15 +609,18 @@ impl BlockCache {
             .swap(target_shard, Ordering::AcqRel);
         if target_shard < prev {
             for shard in &self.shards {
-                let evicted = {
+                let (evicted, before, after) = {
                     let mut s = lock(shard);
+                    let before = s.bytes;
                     let cap = self.shard_capacity();
-                    if s.bytes > cap {
+                    let evicted = if s.bytes > cap {
                         s.evict_to(cap)
                     } else {
                         Vec::new()
-                    }
+                    };
+                    (evicted, before, s.bytes)
                 };
+                self.adjust_used_bytes(before, after);
                 if !evicted.is_empty() {
                     self.evictions
                         .fetch_add(evicted.len() as u64, Ordering::Relaxed);

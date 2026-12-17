@@ -182,6 +182,17 @@ pub(crate) struct StorageCounters {
     pub help_failures: StdAtomicU64,
     /// The checkpoint task panicked: the storage tasks run due checkpoints instead.
     pub checkpoint_task_dead: StdAtomicBool,
+    /// Optional unified memory manager slots attached by `LsmEnv::with_engine`.
+    memory_slots: std::sync::OnceLock<StorageMemorySlots>,
+}
+
+#[derive(Debug)]
+struct StorageMemorySlots {
+    memtable: rizzdb_core::MemorySlot,
+    backfill: rizzdb_core::MemorySlot,
+    metadata: rizzdb_core::MemorySlot,
+    conflict: rizzdb_core::MemorySlot,
+    index: rizzdb_core::MemorySlot,
 }
 
 fn signed_delta(added: usize, removed: usize) -> i64 {
@@ -189,6 +200,27 @@ fn signed_delta(added: usize, removed: usize) -> i64 {
 }
 
 impl StorageCounters {
+    /// Connects these counters to the engine's unified [`rizzdb_core::MemoryManager`] and syncs
+    /// any values recorded before attachment.
+    pub(crate) fn attach_memory(&self, memory: &std::sync::Arc<rizzdb_core::MemoryManager>) {
+        let slots = StorageMemorySlots {
+            memtable: memory.slot(rizzdb_core::MemoryClass::WriteBuffer),
+            backfill: memory.slot(rizzdb_core::MemoryClass::WriteBuffer),
+            metadata: memory.slot(rizzdb_core::MemoryClass::ResidentMeta),
+            conflict: memory.slot(rizzdb_core::MemoryClass::ResidentMeta),
+            index: memory.slot(rizzdb_core::MemoryClass::ResidentMeta),
+        };
+        if self.memory_slots.set(slots).is_ok()
+            && let Some(s) = self.memory_slots.get()
+        {
+            s.memtable.set(self.memtable_total());
+            s.backfill.set(self.backfill_bytes());
+            s.metadata.set(self.metadata_bytes());
+            s.conflict.set(self.conflict_bytes());
+            s.index.set(self.index_bytes());
+        }
+    }
+
     /// The counters the engine's `CheckedVfs` adds to.
     pub(crate) fn vfs_counters(&self) -> crate::checked_vfs::VfsCounters {
         crate::checked_vfs::VfsCounters {
@@ -214,6 +246,9 @@ impl StorageCounters {
     pub(crate) fn memtable_delta(&self, added: usize, removed: usize) {
         self.memtable_total
             .fetch_add(signed_delta(added, removed), RELAXED);
+        if let Some(s) = self.memory_slots.get() {
+            s.memtable.set(self.memtable_total());
+        }
     }
 
     /// The memtable bytes of every LSM table (the fast check's value).
@@ -236,6 +271,9 @@ impl StorageCounters {
     pub(crate) fn backfill_delta(&self, added: usize, removed: usize) {
         self.backfill_total
             .fetch_add(signed_delta(added, removed), RELAXED);
+        if let Some(s) = self.memory_slots.get() {
+            s.backfill.set(self.backfill_bytes());
+        }
     }
 
     /// Total active online-backfill sort-buffer bytes.
@@ -247,6 +285,9 @@ impl StorageCounters {
     pub(crate) fn metadata_delta(&self, added: usize, removed: usize) {
         self.metadata_total
             .fetch_add(signed_delta(added, removed), RELAXED);
+        if let Some(s) = self.memory_slots.get() {
+            s.metadata.set(self.metadata_bytes());
+        }
     }
 
     /// Total published `Version` metadata bytes across live LSM tables.
@@ -256,7 +297,11 @@ impl StorageCounters {
 
     /// Mirrors `ConflictTable::heap_bytes()` into atomic storage counters.
     pub(crate) fn set_conflict_bytes(&self, bytes: usize) {
-        self.conflict_bytes.store(bytes as u64, RELAXED);
+        let bytes = bytes as u64;
+        self.conflict_bytes.store(bytes, RELAXED);
+        if let Some(s) = self.memory_slots.get() {
+            s.conflict.set(bytes);
+        }
     }
 
     /// Current `ConflictTable` heap footprint in bytes.
@@ -267,28 +312,14 @@ impl StorageCounters {
     /// Updates cached resident index footprint (`IndexRoot` + writer tables + FTS + JsonBitmap).
     pub(crate) fn set_index_bytes(&self, bytes: u64) {
         self.index_bytes.store(bytes, RELAXED);
+        if let Some(s) = self.memory_slots.get() {
+            s.index.set(bytes);
+        }
     }
 
     /// Current cached resident index footprint in bytes.
     pub(crate) fn index_bytes(&self) -> u64 {
         self.index_bytes.load(RELAXED)
-    }
-
-    /// Total resident non-cache, non-memtable structures tracked under `memory_budget` (`ADR-0014`).
-    pub(crate) fn resident_bytes(&self) -> u64 {
-        self.conflict_bytes()
-            .saturating_add(self.index_bytes())
-            .saturating_add(self.metadata_bytes())
-    }
-
-    /// Bytes by which resident structures (`conflict_bytes + index_bytes + metadata_bytes`) exceed
-    /// their `memory_budget / 4` share (`ADR-0014`).
-    pub(crate) fn resident_overage(&self, config: &crate::LsmConfig) -> u64 {
-        let resident_share = config
-            .memory_budget
-            .saturating_sub(config.cache_bytes())
-            .saturating_sub(config.write_buffer_bytes());
-        self.resident_bytes().saturating_sub(resident_share)
     }
 }
 
@@ -517,20 +548,21 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl EngineInner {
-    /// Effective LSM write-buffer threshold for `config` after resident non-cache structures
-    /// (`conflict_bytes + index_bytes + metadata_bytes`) spill past both their `memory_budget / 4`
-    /// share and `BlockCache` capacity (`ADR-0014`). Always floored at `config.memtable_bytes()` so
-    /// a write-buffer stall is clearable by flushing non-empty memtables.
+    /// Effective LSM write-buffer threshold for `config` after non-cache pressure (`ResidentMeta +
+    /// TxnSpill + Query + MaintenanceRecovery`) spills past both its `memory_budget / 4` share and
+    /// `cache_bytes` (`ADR-0014`). Always floored at `config.memtable_bytes()` so a write-buffer
+    /// stall is clearable by flushing non-empty memtables.
     pub(crate) fn effective_write_buffer_bytes(&self, config: &crate::LsmConfig) -> u64 {
-        let overage = self.lsm_env.counters.resident_overage(config);
-        let spill = overage.saturating_sub(config.cache_bytes());
         let floor = (config.memtable_bytes() as u64).min(config.write_buffer_bytes());
-        config.write_buffer_bytes().saturating_sub(spill).max(floor)
+        self.lsm_env.memory.effective_write_buffer(
+            config.cache_bytes(),
+            config.write_buffer_bytes(),
+            floor,
+        )
     }
 
-    /// Refreshes cached resident index bytes and adjusts both the shared primary-key `RowCache`
-    /// and `BlockCache` effective capacities when resident structures (`conflict_bytes +
-    /// index_bytes + metadata_bytes`) exceed their `memory_budget / 4` share (`ADR-0014`). Must
+    /// Refreshes cached resident index bytes and reconciles both the shared primary-key `RowCache`
+    /// and `BlockCache` effective capacities against the engine's unified [`MemoryManager`]. Must
     /// run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
     pub(crate) fn reconcile_memory_budget(&self) {
         debug_assert!(
@@ -542,20 +574,14 @@ impl EngineInner {
             .saturating_add(self.fts.cached_memory_bytes())
             .saturating_add(self.json_bitmaps.cached_memory_bytes());
         self.lsm_env.counters.set_index_bytes(idx_bytes);
-        let overage = self.lsm_env.counters.resident_overage(&self.config.lsm);
-        let total_cache = self.config.lsm.cache_bytes().saturating_sub(overage);
-        let target_row_cache = self
-            .config
-            .lsm
-            .effective_row_cache_bytes()
-            .min(total_cache / 2);
-        let target_block_cache = total_cache.saturating_sub(target_row_cache);
-        self.lsm_env
-            .row_cache
-            .set_effective_capacity(target_row_cache);
-        self.lsm_env
-            .cache
-            .set_effective_capacity(target_block_cache);
+        self.lsm_env.reconcile_caches();
+    }
+
+    /// The engine's unified memory manager shared across storage, transactions, recovery, and
+    /// query pools.
+    #[must_use]
+    pub fn memory_manager(&self) -> std::sync::Arc<rizzdb_core::MemoryManager> {
+        std::sync::Arc::clone(&self.lsm_env.memory)
     }
 
     /// Bytes currently held by the engine-wide shared primary-key row cache (`ADR-0014`).

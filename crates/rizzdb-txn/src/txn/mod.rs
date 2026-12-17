@@ -194,6 +194,8 @@ pub struct Txn<'e> {
     pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
     /// Per-statement / per-session `lock_timeout` (`None`: wait indefinitely; ADR-0082).
     lock_timeout: Option<std::time::Duration>,
+    /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
+    pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -312,6 +314,10 @@ impl<'e> Txn<'e> {
         // `read_ts` (DDL swaps the cell before it publishes `visible_ts`).
         let catalog = engine.catalog_snapshot();
         let catalog_version = catalog.catalog.catalog_version_at(read_ts);
+        let write_mem_guard = rizzdb_core::MemoryGuard::empty(
+            engine.lsm_env.memory.clone(),
+            rizzdb_core::MemoryClass::TxnSpill,
+        );
         Self {
             engine,
             pin,
@@ -338,6 +344,7 @@ impl<'e> Txn<'e> {
             undo_bytes: 0,
             row_locks: rizzdb_sync::sync::EngineMutex::new(None),
             lock_timeout: None,
+            write_mem_guard,
         }
     }
 
@@ -535,6 +542,15 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
+    /// Effective write-set / auxiliary spill threshold scaled to `MemoryManager`.
+    fn effective_spill_bytes(&self) -> usize {
+        self.engine.lsm_env.memory.scaled_buffer_cap(
+            self.engine.config.write_set_spill_bytes,
+            32,
+            64 << 10,
+        )
+    }
+
     /// Creates a bounded-memory [`RowId`] spill buffer backed by this engine's VFS (`ADR-0081`).
     pub fn id_spill_buffer(&self) -> spill::IdSpillBuffer {
         static AUX_SEQ: std::sync::atomic::AtomicU32 =
@@ -544,7 +560,8 @@ impl<'e> Txn<'e> {
             self.engine.vfs.clone(),
             self.txn_id,
             seq,
-            self.engine.config.write_set_spill_bytes,
+            self.effective_spill_bytes(),
+            self.engine.lsm_env.memory.clone(),
         )
     }
 
@@ -557,7 +574,8 @@ impl<'e> Txn<'e> {
             self.engine.vfs.clone(),
             self.txn_id,
             seq,
-            self.engine.config.write_set_spill_bytes,
+            self.effective_spill_bytes(),
+            self.engine.lsm_env.memory.clone(),
         )
     }
 
@@ -623,7 +641,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Spills the in-memory write set and `own_keys` to private disk runs when approximate
-    /// in-memory heap bytes reach `write_set_spill_bytes` and no staged DDL or savepoint is
+    /// in-memory heap bytes reach the effective spill budget and no staged DDL or savepoint is
     /// active (`ADR-0081`).
     pub(super) fn maybe_spill(&mut self) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
@@ -631,12 +649,16 @@ impl<'e> Txn<'e> {
         // without over-splitting into tiny runs.
         const WRITE_ENTRY_OVERHEAD: usize = 96;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
+        const CHARGE_QUANTUM: usize = 16 * 1024;
         let own_key_entries: usize = self.own_keys.values().map(HashMap::len).sum();
         let approx_heap = self
             .writes_bytes
             .saturating_add(self.writes.len().saturating_mul(WRITE_ENTRY_OVERHEAD))
             .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD));
-        if approx_heap < self.engine.config.write_set_spill_bytes {
+        if approx_heap.abs_diff(self.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
+            self.write_mem_guard.resize_tracked(approx_heap as u64);
+        }
+        if approx_heap < self.effective_spill_bytes() {
             return Ok(());
         }
         if self.has_staged_ddl() || !self.savepoints.is_empty() {
@@ -649,6 +671,7 @@ impl<'e> Txn<'e> {
             .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
         spilled.spill(&mut self.writes, &mut self.own_keys)?;
         self.writes_bytes = 31;
+        self.write_mem_guard.clear();
         Ok(())
     }
 

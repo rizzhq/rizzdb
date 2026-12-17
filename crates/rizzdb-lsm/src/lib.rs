@@ -39,8 +39,9 @@ pub use files::{DEFAULT_MAX_OPEN_RUNS, RunFiles, RunFilesStats};
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{
     ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, RevMergeCursor,
-    multi_point_read, multi_point_read_columns, multi_point_read_projected, point_read,
-    point_read_value, point_read_value_projected, versions,
+    multi_point_read, multi_point_read_columns, multi_point_read_projected,
+    multi_point_read_projected_with_cache, point_read, point_read_value,
+    point_read_value_projected, versions,
 };
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{

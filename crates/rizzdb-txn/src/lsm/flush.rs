@@ -34,7 +34,7 @@ impl Uninstalled {
 /// continues it.
 #[derive(Debug, Default)]
 pub(super) struct FlushState {
-    job: Option<(u64, FlushJob)>,
+    job: Option<(u64, FlushJob, rizzdb_core::MemoryGuard)>,
     /// Consecutive failed attempts: the storage task and helpers back off
     /// (`backoff × 2^(k−1)`).
     failures: u32,
@@ -77,6 +77,13 @@ pub(crate) enum FlushStep {
 }
 
 impl LsmAuthority {
+    /// Effective cluster buffer size scaled to the engine's unified `MemoryManager` budget.
+    pub(super) fn effective_cluster_bytes(&self) -> usize {
+        self.env
+            .memory
+            .scaled_buffer_cap(self.config.cluster_bytes, 16, 16 << 10)
+    }
+
     /// After recovery's re-persist (or at creation): flush installs of a table with an entry
     /// are durable from now on. Before it (replay spills, the re-persist's own flushes) every
     /// flush is installed in memory and named by the re-persist (no manifest mid-replay).
@@ -98,7 +105,7 @@ impl LsmAuthority {
             group_bytes: shallow.group_bytes,
             max_group_entries: shallow.max_group_entries,
             max_group_bytes: shallow.max_group_bytes,
-            cluster_bytes: self.config.cluster_bytes,
+            cluster_bytes: self.effective_cluster_bytes(),
         }
     }
 
@@ -251,10 +258,10 @@ impl LsmAuthority {
             return Ok(FlushStep::Nothing);
         };
         drop(root);
-        if state.job.as_ref().is_some_and(|(t, _)| *t != f.token) {
+        if state.job.as_ref().is_some_and(|(t, _, _)| *t != f.token) {
             // Engine bug: the in-progress flush is not of the oldest frozen memtable.
             debug_assert!(false, "engine bug: a flush of a memtable no longer frozen");
-            if let Some((_, job)) = state.job.take() {
+            if let Some((_, job, _guard)) = state.job.take() {
                 self.retire(job.files().iter().copied());
             }
         }
@@ -281,6 +288,15 @@ impl LsmAuthority {
                 .filter(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t))
                 .map(|(t, l)| (*t, l))
                 .collect();
+            let opts = self.tuning_options(origin, &f.schema.format);
+            let reserve_bytes = match opts.format {
+                BlockFormat::Columns(_) => opts.cluster_bytes as u64,
+                BlockFormat::Entries => (opts.block_bytes as u64).saturating_mul(4),
+            };
+            let guard = self
+                .env
+                .memory
+                .reserve_tracked(rizzdb_core::MemoryClass::MaintenanceRecovery, reserve_bytes);
             let job = FlushJob::of_trees(
                 self.def.id,
                 f.schema.slot_count(),
@@ -288,14 +304,14 @@ impl LsmAuthority {
                 &logs,
                 f.freeze_ts,
                 h,
-                self.tuning_options(origin, &f.schema.format),
+                opts,
             );
-            state.job = Some((f.token, job));
+            state.job = Some((f.token, job, guard));
         }
-        let (_, job) = state.job.as_mut().expect("set above");
+        let (_, job, _) = state.job.as_mut().expect("set above");
         if !job.is_done() {
             if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
-                let (_, job) = state.job.take().expect("in progress");
+                let (_, job, _guard) = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
                 self.flush_failed(state);
                 return Err(e);
@@ -304,7 +320,7 @@ impl LsmAuthority {
                 return Ok(FlushStep::Stepped);
             }
         }
-        let (_, job) = state.job.take().expect("done");
+        let (_, job, _guard) = state.job.take().expect("done");
         let files = job.files().to_vec();
         let out = job.finish();
         #[cfg(feature = "testing")]
