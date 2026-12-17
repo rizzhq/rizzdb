@@ -36,6 +36,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -875,7 +876,7 @@ def run_isolation(
     else:
         res.fail("G1b", f"saw intermediate val={v}, expected 10")
 
-    # P4: Lost Update prevented with SQLSTATE 40001
+    # P4: Lost Update prevented with SQLSTATE 40001 (ADR-0082: c2 blocks on c1's row lock)
     reset_kv()
     with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
         rizz_dsn, autocommit=False
@@ -883,14 +884,22 @@ def run_isolation(
         _ = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()
         _ = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()
         c1.execute("UPDATE herm SET val = 11 WHERE id = 1")
-        c2.execute("UPDATE herm SET val = 12 WHERE id = 1")
-        c1.commit()
         c2_state = None
-        try:
-            c2.commit()
-        except psycopg_mod.Error as exc:
-            c2_state = exc.sqlstate
-            c2.rollback()
+
+        def _c2_update() -> None:
+            nonlocal c2_state
+            try:
+                c2.execute("UPDATE herm SET val = 12 WHERE id = 1")
+                c2.commit()
+            except psycopg_mod.Error as exc:
+                c2_state = exc.sqlstate
+                c2.rollback()
+
+        t_c2 = threading.Thread(target=_c2_update)
+        t_c2.start()
+        time.sleep(0.05)
+        c1.commit()
+        t_c2.join(timeout=10.0)
     if c2_state == "40001":
         res.ok()
     else:
