@@ -102,6 +102,12 @@ impl Parsed {
         }
     }
 
+    /// Whether this statement is a `SELECT` with a `FOR UPDATE | FOR SHARE` locking clause.
+    #[must_use]
+    pub fn is_locking_select(&self) -> bool {
+        matches!(&self.stmt, Statement::Select(s) if !s.locking.is_empty())
+    }
+
     pub(crate) fn stmt(&self) -> &Statement {
         &self.stmt
     }
@@ -444,6 +450,7 @@ fn target_select(
         limit_expr: None,
         offset_expr: None,
         unions: Vec::new(),
+        locking: Vec::new(),
     }
 }
 

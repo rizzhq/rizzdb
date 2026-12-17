@@ -208,13 +208,12 @@ fn read_write_limit_on_reads_writes_and_commit() {
 /// reports `SnapshotTooOld` (not counted as a conflict).
 #[test]
 fn expired_commit_that_would_conflict_reports_too_old() {
-    let (e, t, clock, ids) = sim_engine(
-        2,
-        EngineConfig {
-            maintenance: rizzdb_txn::Maintenance::Manual,
-            ..EngineConfig::default()
-        },
-    );
+    let mut cfg = EngineConfig {
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    cfg.test.skip_dml_row_locks = true;
+    let (e, t, clock, ids) = sim_engine(2, cfg);
     let mut old = e.begin();
     old.update(t, ids[0], row(0, 1)).unwrap();
     update(&e, t, ids[0], 0, 2); // conflicts with `old`

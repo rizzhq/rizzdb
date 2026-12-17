@@ -202,4 +202,18 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
     ) -> Result<Vec<(RowId, f32)>> {
         self.txn.fts_ranked(index, query, within, limit, ties)
     }
+
+    fn lock_row(
+        &self,
+        t: TableId,
+        id: RowId,
+        mode: rizzdb_core::LockMode,
+        wait: rizzdb_core::LockWait,
+    ) -> Result<rizzdb_core::LockOutcome> {
+        self.txn.lock_row(t, id, mode, wait)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.txn.is_read_only()
+    }
 }

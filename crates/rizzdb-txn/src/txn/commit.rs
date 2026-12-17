@@ -295,6 +295,7 @@ impl<'e> Txn<'e> {
                     own_sync: times.get().1,
                 });
         }
+        self.release_row_locks();
         drop(self.pin);
         if visible {
             // Outside the commit section and every tree lock (the pool's lock is a leaf).
@@ -826,7 +827,7 @@ impl<'e> Txn<'e> {
     /// `KIND_TXN_CHUNK` frames outside the commit lock, validates against `ConflictTable` in
     /// `O(concurrent commits)` under the lock, appends `KIND_TXN_COMMIT`, and queues streaming
     /// publication with bounded-memory L0 flushes.
-    fn commit_chunked(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+    fn commit_chunked(mut self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
         // Target encoded payload size per WAL chunk (3 MiB, safely below `MAX_CHUNK = 4 MiB`).
         const CHUNK_TARGET_BYTES: usize = 3 * 1024 * 1024;
 
@@ -1226,9 +1227,9 @@ impl<'e> Txn<'e> {
                 commit_ts,
                 txn_id: self.txn_id,
                 catalog_version,
-                spilled: self.spilled,
-                writes: self.writes,
-                indexes: self.indexes,
+                spilled: self.spilled.take(),
+                writes: std::mem::take(&mut self.writes),
+                indexes: std::mem::take(&mut self.indexes),
                 defs,
                 ordered_ixs,
                 wal_hold: Some(wal_hold),
@@ -1239,6 +1240,7 @@ impl<'e> Txn<'e> {
         drop(section);
 
         let visible = engine.await_visible(commit_ts, None);
+        self.release_row_locks();
         drop(self.pin);
         if visible {
             engine.reconcile_memory_budget();

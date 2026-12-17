@@ -655,11 +655,9 @@ fn keyless_tables_crud_concurrency_and_recovery() {
         let mut u2 = e.begin();
         u1.update_columns(t, id1, &[(ColumnId::ZERO, Value::Int64(11))])
             .unwrap();
-        u2.update_columns(t, id1, &[(ColumnId::ZERO, Value::Int64(12))])
-            .unwrap();
         u1.commit().unwrap();
         assert!(matches!(
-            u2.commit(),
+            u2.update_columns(t, id1, &[(ColumnId::ZERO, Value::Int64(12))]),
             Err(Error::WriteConflict {
                 table,
                 target: ConflictTarget::Row(r),

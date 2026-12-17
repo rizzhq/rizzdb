@@ -2242,6 +2242,7 @@ impl<'e> Txn<'e> {
         // `reap_dropped_tables()` sees the updated version horizon immediately (mirroring
         // `Txn::commit_traced`). FTS/JBM backfills hold `build_pin` at `final_ts`, and ordered
         // builds hold their own maintenance pins.
+        self.release_row_locks();
         drop(self.pin);
 
         #[cfg(feature = "testing")]

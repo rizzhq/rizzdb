@@ -46,6 +46,9 @@ const MAX_SAVEPOINTS_PER_TXN: usize = 256;
 /// Maximum byte length of a savepoint identifier.
 const MAX_SAVEPOINT_NAME_BYTES: usize = 256;
 const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum snapshot-refresh retries for a first statement / autocommit statement after waiting on
+/// a row lock (`ADR-0082`).
+const MAX_LOCK_WAIT_RETRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiscardKind {
@@ -98,6 +101,7 @@ struct GucValues {
     extra_float_digits: String,
     client_min_messages: String,
     bytea_output: String,
+    lock_timeout: Option<Duration>,
 }
 
 impl Default for GucValues {
@@ -112,6 +116,7 @@ impl Default for GucValues {
             extra_float_digits: "1".to_owned(),
             client_min_messages: "notice".to_owned(),
             bytea_output: "hex".to_owned(),
+            lock_timeout: None,
         }
     }
 }
@@ -252,9 +257,40 @@ impl SessionGucs {
                 }
                 Ok(None)
             }
+            "lock_timeout" => {
+                self.cur.lock_timeout = match value {
+                    None => def.lock_timeout,
+                    Some(v) => Self::parse_timeout(v)?,
+                };
+                Ok(None)
+            }
             _ => Err(Error::Unsupported {
                 message: format!("unsupported SET/RESET parameter {raw_param:?}"),
             }),
+        }
+    }
+
+    fn parse_timeout(raw: &str) -> Result<Option<Duration>> {
+        let s = raw.trim();
+        let lower = s.to_ascii_lowercase();
+        let (num_str, mult_ms): (&str, u64) = if let Some(p) = lower.strip_suffix("ms") {
+            (p.trim(), 1)
+        } else if let Some(p) = lower.strip_suffix("min") {
+            (p.trim(), 60_000)
+        } else if let Some(p) = lower.strip_suffix('s') {
+            (p.trim(), 1_000)
+        } else if let Some(p) = lower.strip_suffix('h') {
+            (p.trim(), 3_600_000)
+        } else {
+            (lower.as_str(), 1)
+        };
+        let n: u64 = num_str.parse().map_err(|_| Error::InvalidParameterValue {
+            message: format!("invalid value for parameter \"lock_timeout\": {raw:?}"),
+        })?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(Duration::from_millis(n.saturating_mul(mult_ms))))
         }
     }
 
@@ -317,6 +353,7 @@ impl SessionGucs {
             "client_min_messages" => self.cur.client_min_messages.clone(),
             "bytea_output" => self.cur.bytea_output.clone(),
             "statement_timeout" => Self::format_timeout(statement_timeout),
+            "lock_timeout" => Self::format_timeout(self.cur.lock_timeout),
             "max_identifier_length" => "63".to_owned(),
             "is_superuser" => "on".to_owned(),
             "in_hot_standby" => "off".to_owned(),
@@ -428,6 +465,11 @@ impl SessionGucs {
                 "statement_timeout",
                 Self::format_timeout(statement_timeout),
                 "Sets the maximum allowed duration of any statement.",
+            ),
+            (
+                "lock_timeout",
+                Self::format_timeout(self.cur.lock_timeout),
+                "Sets the maximum allowed duration of any wait for a lock.",
             ),
             (
                 "TimeZone",
@@ -596,6 +638,9 @@ struct SessionState {
     /// Inside an explicit `BEGIN` block where a statement failed: reject everything until
     /// `ROLLBACK`/`COMMIT` or `ROLLBACK TO SAVEPOINT`.
     txn_aborted: bool,
+    /// Whether any prior statement in the active transaction has already used its snapshot
+    /// (`ADR-0082`: first statement may refresh snapshot after a lock wait).
+    txn_snapshot_used: bool,
     /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
     cancel_flag: Arc<AtomicBool>,
     /// Server shutdown flag.
@@ -647,6 +692,7 @@ impl SessionState {
         debug_assert!(self.txn.is_none());
         self.txn = Some(self.session.begin()?);
         self.txn_mode = TxnMode::Implicit;
+        self.txn_snapshot_used = false;
         self.savepoints.clear();
         Ok(())
     }
@@ -655,6 +701,7 @@ impl SessionState {
         if self.txn_mode == TxnMode::Implicit {
             self.txn = None;
             self.txn_mode = TxnMode::None;
+            self.txn_snapshot_used = false;
             self.savepoints.clear();
             self.portals.clear();
         }
@@ -674,6 +721,7 @@ impl SessionState {
         }
         let tx = self.txn.take();
         self.txn_mode = TxnMode::None;
+        self.txn_snapshot_used = false;
         self.savepoints.clear();
         if self.cancel_flag.swap(false, Ordering::AcqRel) {
             drop(tx);
@@ -999,6 +1047,7 @@ fn handle_post_startup(
         row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
         txn_aborted: false,
+        txn_snapshot_used: false,
         cancel_flag,
         shutdown: Arc::clone(&runtime.shutdown),
         statement_timeout: runtime.statement_timeout,
@@ -2175,6 +2224,7 @@ fn execute_control(
             TxnMode::None => {
                 state.txn = Some(state.session.begin()?);
                 state.txn_mode = TxnMode::Explicit;
+                state.txn_snapshot_used = false;
                 state.savepoints.clear();
                 Ok(PortalResult::command("BEGIN"))
             }
@@ -2186,10 +2236,12 @@ fn execute_control(
                 state.txn = None;
                 state.txn_mode = TxnMode::None;
                 state.txn_aborted = false;
+                state.txn_snapshot_used = false;
                 return Ok(PortalResult::command("ROLLBACK"));
             }
             let tx = state.txn.take();
             state.txn_mode = TxnMode::None;
+            state.txn_snapshot_used = false;
             if let Some(tx) = tx {
                 tx.commit()?;
             }
@@ -2201,6 +2253,7 @@ fn execute_control(
             state.txn = None;
             state.txn_mode = TxnMode::None;
             state.txn_aborted = false;
+            state.txn_snapshot_used = false;
             Ok(PortalResult::command("ROLLBACK"))
         }
         ControlCommand::Savepoint(name) => {
@@ -2450,7 +2503,7 @@ fn execute_simple_statement(
         Some(pool) if ast_extra_bytes > 0 => Some(pool.reserve(ast_extra_bytes)?),
         _ => None,
     };
-    if prepared.is_select() {
+    if prepared.is_select() && !prepared.is_locking_select() {
         return stream_prepared_select(stream, state, &prepared, &[], &[], true, None);
     }
     #[allow(clippy::disallowed_methods)]
@@ -2601,6 +2654,9 @@ fn stream_prepared_select(
         }
     };
     let row_count = run_res?;
+    if state.txn.is_some() {
+        state.txn_snapshot_used = true;
+    }
     write_command_complete(stream, &prepared.command_tag(Some(row_count)))
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
@@ -2713,11 +2769,56 @@ fn execute_prepared_sql(
         state.begin_implicit_txn()?;
     }
     let statement = session_statement(state, deadline);
+    let lock_timeout = state.gucs.cur.lock_timeout;
     let sql_res = if let Some(tx) = state.txn.as_mut() {
-        let _entered = statement.enter(tx)?;
-        let res = prepared.execute_in_txn(tx, params)?;
-        statement.finish()?;
-        res
+        let mut attempt = 0usize;
+        loop {
+            tx.set_lock_timeout(lock_timeout);
+            let _entered = statement.enter(tx)?;
+            match prepared.execute_in_txn(tx, params) {
+                Ok(res) => {
+                    statement.finish()?;
+                    state.txn_snapshot_used = true;
+                    break res;
+                }
+                Err(Error::WriteConflict { .. })
+                    if !state.txn_snapshot_used && attempt < MAX_LOCK_WAIT_RETRIES =>
+                {
+                    drop(_entered);
+                    tx.rollback_to_fresh_snapshot()?;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else if prepared.is_locking_select() || prepared.is_dml() {
+        let mut attempt = 0usize;
+        loop {
+            let mut tx = state.session.begin()?;
+            tx.set_lock_timeout(lock_timeout);
+            let _entered = statement.enter(&tx)?;
+            match prepared.execute_in_txn(&mut tx, params) {
+                Ok(res) => {
+                    drop(_entered);
+                    match tx.commit() {
+                        Ok(_) => {
+                            statement.finish()?;
+                            break res;
+                        }
+                        Err(Error::WriteConflict { .. }) if attempt < MAX_LOCK_WAIT_RETRIES => {
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(Error::WriteConflict { .. }) if attempt < MAX_LOCK_WAIT_RETRIES => {
+                    drop(_entered);
+                    drop(tx);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     } else {
         prepared.execute_with(&state.engine, params, &statement)?
     };
@@ -3485,6 +3586,7 @@ fn handle_execute(
         if max_rows == usize::MAX
             && let BoundStatement::Sql { prepared, .. } = &portal.bound_stmt
             && prepared.is_select()
+            && !prepared.is_locking_select()
         {
             let prepared = Arc::clone(prepared);
             return stream_prepared_select(

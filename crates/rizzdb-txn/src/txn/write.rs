@@ -461,6 +461,14 @@ impl<'e> Txn<'e> {
         let checked = self.update_check(t, id, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let (prev_len, indexed, key) = checked?;
+        if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
+            self.lock_row(
+                t,
+                id,
+                rizzdb_core::LockMode::Exclusive,
+                rizzdb_core::LockWait::Wait,
+            )?;
+        }
         let op = match prev_len {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
@@ -502,6 +510,14 @@ impl<'e> Txn<'e> {
         let checked = self.update_columns_check(t, id, changes);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let ((after, prev_len, base_ts), indexed, key) = checked?;
+        if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
+            self.lock_row(
+                t,
+                id,
+                rizzdb_core::LockMode::Exclusive,
+                rizzdb_core::LockWait::Wait,
+            )?;
+        }
         let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
         changed.sort_unstable();
         let existing = self.get_write(t, id)?;
@@ -748,6 +764,14 @@ impl<'e> Txn<'e> {
             }
             (op, _, _) => unreachable!("engine bug: batch column update over {op:?}"),
         };
+        if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
+            self.lock_row(
+                plan.t,
+                id,
+                rizzdb_core::LockMode::Exclusive,
+                rizzdb_core::LockWait::Wait,
+            )?;
+        }
         self.insert_write(plan.t, id, op)?;
         if let Some(key) = key {
             self.add_own_key(plan.t, key, id);
@@ -783,6 +807,14 @@ impl<'e> Txn<'e> {
                     .forget_with_undo(t, id, !self.savepoints.is_empty());
             }
             Some(len) => {
+                if !self.engine.config.test_skip_dml_row_locks() {
+                    self.lock_row(
+                        t,
+                        id,
+                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockWait::Wait,
+                    )?;
+                }
                 let indexed = if !ixs.is_empty() && !self.indexes.has_old(t, id) {
                     IndexWrite {
                         old: Some(rizzdb_index::ordered::old_entries(ixs, def, current, id)),
@@ -1246,6 +1278,14 @@ impl<'e> Txn<'e> {
                     .forget_with_undo(t, id, !self.savepoints.is_empty());
             }
             (key, Some(len), indexed) => {
+                if !self.engine.config.test_skip_dml_row_locks() {
+                    self.lock_row(
+                        t,
+                        id,
+                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockWait::Wait,
+                    )?;
+                }
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
                 if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key

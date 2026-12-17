@@ -1058,6 +1058,19 @@ pub struct BoundUnionBranch {
     pub select: BoundSelect,
 }
 
+/// A bound row-locking target on a [`BoundSelect`] (`ADR-0082`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundRowLock {
+    /// Base table to lock.
+    pub table: TableId,
+    /// `0` for `FROM`, `1 + join_idx` for `joins[join_idx]`.
+    pub relation_index: usize,
+    /// Lock mode (`Shared` or `Exclusive`).
+    pub mode: rizzdb_core::LockMode,
+    /// Wait policy (`Wait`, `NoWait`, or `SkipLocked`).
+    pub wait: rizzdb_core::LockWait,
+}
+
 /// A bound and typed `SELECT` query produced by [`SqlBinder`] and refined by
 /// [`crate::coercion::TypeCoercer`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1092,6 +1105,8 @@ pub struct BoundSelect {
     pub offset_expr: Option<TypedExpr>,
     /// Bound `UNION [ALL]` branches.
     pub unions: Vec<BoundUnionBranch>,
+    /// Bound row-locking targets (`FOR UPDATE | FOR SHARE ...`; ADR-0082).
+    pub locking: Vec<BoundRowLock>,
     /// Unified output schema `(name, data_type)` shared by `DESCRIBE`, planning, and execution.
     pub output_schema: Vec<(String, DataType)>,
     /// Correlated outer [`ColumnBinding`]s referenced anywhere inside this query (`depth > 0`).
@@ -1679,6 +1694,90 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
             }
 
+            let mut locking: Vec<BoundRowLock> = Vec::new();
+            if !select.locking.is_empty() {
+                if select.distinct {
+                    return Err(Error::InvalidQuery {
+                        message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
+                    });
+                }
+                if !group_by.is_empty() {
+                    return Err(Error::InvalidQuery {
+                        message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
+                    });
+                }
+                if having.is_some() {
+                    return Err(Error::InvalidQuery {
+                        message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
+                    });
+                }
+                if !unions.is_empty() {
+                    return Err(Error::InvalidQuery {
+                        message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
+                    });
+                }
+                if crate::grouping::select_is_aggregate(select) {
+                    return Err(Error::InvalidQuery {
+                        message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
+                    });
+                }
+
+                // Collect base tables in FROM/JOIN order: `(relation_index, table_id, qualifier)`.
+                let mut base_tables: Vec<(usize, TableId, String)> = Vec::new();
+                if let Some(BoundFrom::Table { def, qualifier, .. }) = &bound_from {
+                    base_tables.push((0, def.id, qualifier.clone()));
+                }
+                for (i, j) in bound_joins.iter().enumerate() {
+                    if let BoundFrom::Table { def, qualifier, .. } = &j.right {
+                        base_tables.push((i + 1, def.id, qualifier.clone()));
+                    }
+                }
+
+                let mut push_lock = |entry: BoundRowLock| {
+                    if let Some(existing) = locking
+                        .iter_mut()
+                        .find(|l| l.relation_index == entry.relation_index)
+                    {
+                        existing.mode = existing.mode.max_mode(entry.mode);
+                        existing.wait = entry.wait;
+                    } else {
+                        locking.push(entry);
+                    }
+                };
+
+                for clause in &select.locking {
+                    if clause.of_tables.is_empty() {
+                        for &(relation_index, table, _) in &base_tables {
+                            push_lock(BoundRowLock {
+                                table,
+                                relation_index,
+                                mode: clause.mode,
+                                wait: clause.wait,
+                            });
+                        }
+                    } else {
+                        for target_name in &clause.of_tables {
+                            let found = base_tables
+                                .iter()
+                                .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
+                            let Some(&(relation_index, table, _)) = found else {
+                                return Err(Error::InvalidQuery {
+                                    message: format!(
+                                        "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
+                                    ),
+                                });
+                            };
+                            push_lock(BoundRowLock {
+                                table,
+                                relation_index,
+                                mode: clause.mode,
+                                wait: clause.wait,
+                            });
+                        }
+                    }
+                }
+            }
+
             let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
             if let Some(top) = self.scope_stack.last_mut() {
                 scope = std::mem::replace(top, BindScope::new(scope_id));
@@ -1700,6 +1799,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 limit_expr,
                 offset_expr,
                 unions,
+                locking,
                 output_schema,
                 outer_refs,
                 wildcard: select.items.iter().any(|it| {

@@ -424,11 +424,11 @@ fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
     assert_eq!(snap_sql.len(), 3);
     assert_eq!(snap_sql[0][0], Value::Int64(1));
 
-    // 3. Uncommitted own writes: insert a new doc, delete doc #1, update doc #3 -> verify own-write
+    // 3. Uncommitted own writes: insert a new doc, delete untouched doc #5 -> verify own-write
     //    visibility AND top-K refill inside `tx`!
     let tbl = tx.table("docs").unwrap();
-    let doc1_row_id = baseline.ids[0];
-    tx.delete(tbl, doc1_row_id).unwrap();
+    let doc5_row_id = tx.row_id_by_pk(tbl, &[Value::Int64(5)]).unwrap().unwrap();
+    tx.delete(tbl, doc5_row_id).unwrap();
     tx.insert(
         tbl,
         Row::new(vec![
@@ -441,7 +441,7 @@ fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
     )
     .unwrap();
     let after_own = tx.fts_search("idx_docs_fts", "laptop", None, 2).unwrap();
-    // Original 3 minus deleted #1 plus inserted #99 = 3 hits; top-K=2 refills with #99 and #2/#5!
+    // Original 3 minus deleted #5 plus inserted #99 = 3 hits; top-K=2 contains #1 and #99!
     assert_eq!(after_own.total_hits, 3);
     assert_eq!(after_own.rows.len(), 2);
     let own_ids: Vec<i64> = after_own
@@ -452,7 +452,7 @@ fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
             _ => panic!("expected Int64"),
         })
         .collect();
-    assert!(!own_ids.contains(&1), "uncommitted delete must be excluded");
+    assert!(!own_ids.contains(&5), "uncommitted delete must be excluded");
     assert!(own_ids.contains(&99), "uncommitted insert must be visible");
     let quantum = tx.fts_search("idx_docs_fts", "quantum", None, 5).unwrap();
     assert_eq!(quantum.total_hits, 1);

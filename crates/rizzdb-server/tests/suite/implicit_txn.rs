@@ -868,9 +868,9 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
         assert_eq!(rw_pins(), 0);
 
         // 5. Commit-time 40001 (WriteConflict) at Sync rolls back the entire implicit pipeline
-        // cleanly with ReadyForQuery('I') and releases the pin.
+        // cleanly with ReadyForQuery('I') and releases the pin (INSERT takes no row lock, ADR-0082).
         w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (20, 1)"));
-        w.send_exec_unnamed(&format!("UPDATE {t} SET qty = 11 WHERE id = 1"));
+        w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (21, 11)"));
         w.send_flush();
         let mut completes = 0;
         while completes < 2 {
@@ -879,8 +879,8 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
             }
         }
         assert_eq!(rw_pins(), 1);
-        // Concurrent session updates row 1 and commits first.
-        let (msgs, status) = w2.simple_query(&format!("UPDATE {t} SET qty = 12 WHERE id = 1"));
+        // Concurrent session inserts row 21 and commits first.
+        let (msgs, status) = w2.simple_query(&format!("INSERT INTO {t} VALUES (21, 12)"));
         assert_eq!(status, b'I');
         assert!(error_sqlstate(&msgs).is_none());
         // Now w sends Sync -> first-committer-wins returns 40001 and discards row 20 as well.
@@ -888,9 +888,11 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
         let (msgs, status) = w.read_until_ready();
         assert_eq!(status, b'I');
         assert_eq!(error_sqlstate(&msgs).as_deref(), Some("40001"));
-        assert_eq!(obs.query_ids(&t), vec![1, 2]);
-        let (q_msgs, _) = obs.simple_query(&format!("SELECT qty FROM {t} WHERE id = 1"));
+        assert_eq!(obs.query_ids(&t), vec![1, 2, 21]);
+        let (q_msgs, _) = obs.simple_query(&format!("SELECT qty FROM {t} WHERE id = 21"));
         assert_eq!(data_rows(&q_msgs), vec![vec![Some(b"12".to_vec())]]);
+        let (_, status) = w2.simple_query(&format!("DELETE FROM {t} WHERE id = 21"));
+        assert_eq!(status, b'I');
         assert_eq!(rw_pins(), 0);
 
         // 6. COPY FROM STDIN in an Extended Query pipeline rolls back when followed by a failing

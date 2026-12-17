@@ -369,6 +369,14 @@ pub enum Error {
         /// Human-readable description of the violated length bound.
         message: String,
     },
+    /// A row or table lock could not be acquired (`NOWAIT` or `lock_timeout`; ADR-0082, SQLSTATE
+    /// `55P03`).
+    LockNotAvailable {
+        /// The table whose row lock could not be acquired.
+        table: TableId,
+    },
+    /// Acquiring a row or table lock would close a wait-for cycle (ADR-0082, SQLSTATE `40P01`).
+    DeadlockDetected,
 }
 
 impl std::fmt::Display for Error {
@@ -544,6 +552,10 @@ impl std::fmt::Display for Error {
                 write!(f, "invalid argument for power function: {message}")
             }
             Self::StringDataRightTruncation { message } => f.write_str(message),
+            Self::LockNotAvailable { table } => {
+                write!(f, "could not obtain lock on row in table {table}")
+            }
+            Self::DeadlockDetected => f.write_str("deadlock detected"),
         }
     }
 }

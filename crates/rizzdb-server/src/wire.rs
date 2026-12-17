@@ -1181,6 +1181,8 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         }
         Error::PrimaryKeyChanged { .. } | Error::Unsupported { .. } => "0A000",
         Error::WriteConflict { .. } | Error::SchemaChanged { .. } => "40001",
+        Error::DeadlockDetected => "40P01",
+        Error::LockNotAvailable { .. } => "55P03",
         Error::MemoryBudgetExceeded { .. } => "53200",
         Error::TransactionTooLarge { .. } => "54000",
         Error::WriteStalled { .. } => "53000",

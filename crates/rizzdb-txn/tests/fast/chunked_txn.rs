@@ -142,7 +142,8 @@ fn write_set_spill_read_your_writes_run_merge_and_reopen() {
 #[test]
 fn chunked_commit_conflicts_and_interleaving() {
     let vfs = Arc::new(SimVfs::new(8102));
-    let cfg = spill_config(4 * 1024, 64 * 1024, 64 * 1024);
+    let mut cfg = spill_config(4 * 1024, 64 * 1024, 64 * 1024);
+    cfg.test.skip_dml_row_locks = true;
     let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
     let (tid, _) = e.create_table(kv_table("items")).unwrap();
 
