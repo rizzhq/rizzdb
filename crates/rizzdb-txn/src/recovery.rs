@@ -679,6 +679,11 @@ pub(crate) fn open(
         let (mut c, _rank) = lock_manifest(&manifest);
         extend_lease_before_replay(&plan, &mut c, spill_unit)?
     };
+    // Cap caches during WAL replay so sequential recovery reads do not occupy the full
+    // steady-state cache budget alongside the active WAL segment buffer and replay spills.
+    let replay_block_cap = (config.lsm.block_cache_bytes() / 4).min(16 << 20);
+    env.cache.set_effective_capacity(replay_block_cap);
+    env.row_cache.set_effective_capacity(0);
     let replayed = recovery::replay(
         vfs.as_ref(),
         &mut plan,
@@ -686,6 +691,12 @@ pub(crate) fn open(
         config.durable.invalid_record,
     )?;
     target.end_replay(replayed.visible_ts)?;
+    let overage = env.counters.resident_overage(&config.lsm);
+    let total_cache = config.lsm.cache_bytes().saturating_sub(overage);
+    let target_row_cache = config.lsm.effective_row_cache_bytes().min(total_cache / 2);
+    let target_block_cache = total_cache.saturating_sub(target_row_cache);
+    env.row_cache.set_effective_capacity(target_row_cache);
+    env.cache.set_effective_capacity(target_block_cache);
     // Recovery step 4, after the authorities: the after-replay sequence checks and the index
     // settles.
     let mut derived = std::mem::take(&mut target.derived);

@@ -622,11 +622,21 @@ impl<'e> Txn<'e> {
         Ok(spilled.get_own_key(t, key)?.filter(|(cnt, _)| *cnt > 0))
     }
 
-    /// Spills the in-memory write set and `own_keys` to private disk runs when
-    /// `writes_bytes >= write_set_spill_bytes` and no staged DDL or savepoint is active
-    /// (`ADR-0081`).
+    /// Spills the in-memory write set and `own_keys` to private disk runs when approximate
+    /// in-memory heap bytes reach `write_set_spill_bytes` and no staged DDL or savepoint is
+    /// active (`ADR-0081`).
     pub(super) fn maybe_spill(&mut self) -> Result<()> {
-        if self.writes_bytes < self.engine.config.write_set_spill_bytes {
+        // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
+        // bucket overhead alongside encoded payload bytes so the spill trigger reflects actual RAM
+        // without over-splitting into tiny runs.
+        const WRITE_ENTRY_OVERHEAD: usize = 96;
+        const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
+        let own_key_entries: usize = self.own_keys.values().map(HashMap::len).sum();
+        let approx_heap = self
+            .writes_bytes
+            .saturating_add(self.writes.len().saturating_mul(WRITE_ENTRY_OVERHEAD))
+            .saturating_add(own_key_entries.saturating_mul(OWN_KEY_ENTRY_OVERHEAD));
+        if approx_heap < self.engine.config.write_set_spill_bytes {
             return Ok(());
         }
         if self.has_staged_ddl() || !self.savepoints.is_empty() {
