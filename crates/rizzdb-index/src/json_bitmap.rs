@@ -188,6 +188,80 @@ fn value_in_range(val: &Value, lower: &Bound<Value>, upper: &Bound<Value>) -> bo
     }
 }
 
+/// One pre-flattened JSON index event computed during commit preparation outside the global
+/// commit lock.
+#[derive(Clone, Debug)]
+pub enum PreparedJsonEvent {
+    /// Indexable scalar `(dot_path, value)` passing path/text length caps.
+    Scalar(String, Value),
+    /// Path that exceeded per-path value/array caps or text length cap.
+    OverflowPath(String),
+    /// Document exceeded flatten depth or path length cap.
+    OverflowAny,
+}
+
+/// Pre-flattened JSON document delta ready to install into [`JsonBitmapIndex`] without parsing
+/// JSON under the global commit lock.
+#[derive(Clone, Debug, Default)]
+pub struct PreparedJsonDoc {
+    /// Flattened events extracted from the JSON column (empty for SQL `NULL`).
+    pub events: Vec<PreparedJsonEvent>,
+    /// Approximate heap bytes occupied by this prepared document.
+    pub approx_bytes: usize,
+}
+
+impl PreparedJsonDoc {
+    /// Flattens an optional `Json` value into a [`PreparedJsonDoc`].
+    pub fn from_json(json: Option<&Json>) -> Self {
+        let Some(j) = json else {
+            return Self::default();
+        };
+        let mut events = Vec::new();
+        let mut approx_bytes = 64usize;
+        let mut saw_overflow_any = false;
+        let _ = rizzdb_core::json_for_each_indexable(j, MAX_JSON_FLATTEN_DEPTH, |ev| match ev {
+            rizzdb_core::JsonIndexEvent::Scalar(path, sv) => {
+                if path.is_empty() || path.len() > MAX_JSON_BITMAP_PATH_LEN {
+                    if !saw_overflow_any {
+                        saw_overflow_any = true;
+                        events.push(PreparedJsonEvent::OverflowAny);
+                    }
+                    return;
+                }
+                if matches!(sv, JsonScalarRef::Text(s) if s.len() > MAX_JSON_BITMAP_TEXT_LEN) {
+                    approx_bytes = approx_bytes.saturating_add(32 + path.len());
+                    events.push(PreparedJsonEvent::OverflowPath(path.to_owned()));
+                    return;
+                }
+                let val = sv.to_value();
+                approx_bytes = approx_bytes.saturating_add(48 + path.len() + value_key_bytes(&val));
+                events.push(PreparedJsonEvent::Scalar(path.to_owned(), val));
+            }
+            rizzdb_core::JsonIndexEvent::OverflowPath(path) => {
+                if path.is_empty() || path.len() > MAX_JSON_BITMAP_PATH_LEN {
+                    if !saw_overflow_any {
+                        saw_overflow_any = true;
+                        events.push(PreparedJsonEvent::OverflowAny);
+                    }
+                    return;
+                }
+                approx_bytes = approx_bytes.saturating_add(32 + path.len());
+                events.push(PreparedJsonEvent::OverflowPath(path.to_owned()));
+            }
+            rizzdb_core::JsonIndexEvent::OverflowAny => {
+                if !saw_overflow_any {
+                    saw_overflow_any = true;
+                    events.push(PreparedJsonEvent::OverflowAny);
+                }
+            }
+        });
+        Self {
+            events,
+            approx_bytes,
+        }
+    }
+}
+
 /// In-memory dynamic JSON path roaring-bitmap index (`ADR-0049`).
 #[derive(Clone, Debug)]
 pub struct JsonBitmapIndex {
@@ -345,6 +419,34 @@ impl JsonBitmapIndex {
                 self.overflow_path_docs.insert(doc_id);
             }
         });
+    }
+
+    /// Installs a pre-flattened [`PreparedJsonDoc`] (built during commit preparation outside the
+    /// global commit lock) for `doc_id`.
+    pub fn insert_prepared_doc(&mut self, doc_id: u32, doc: PreparedJsonDoc) {
+        if self.live_docs.contains(doc_id) {
+            self.remove_doc(doc_id);
+        }
+        self.live_docs.insert(doc_id);
+        for ev in doc.events {
+            match ev {
+                PreparedJsonEvent::Scalar(path, val) => {
+                    self.insert_owned_scalar(
+                        doc_id,
+                        path,
+                        val,
+                        MAX_JSON_BITMAP_PATHS,
+                        MAX_JSON_BITMAP_VALUES_PER_PATH,
+                    );
+                }
+                PreparedJsonEvent::OverflowPath(path) => {
+                    self.mark_path_overflow(doc_id, &path, MAX_JSON_BITMAP_PATHS);
+                }
+                PreparedJsonEvent::OverflowAny => {
+                    self.overflow_path_docs.insert(doc_id);
+                }
+            }
+        }
     }
 
     /// Marks a batch of unique snapshot `doc_ids` as live in bulk (monotonic `push` fast path).
@@ -712,6 +814,40 @@ impl JsonBitmapIndex {
             if bm.insert(doc_id) { 2 } else { 0 }
         } else if pb.values.len() < max_values_per_path {
             pb.insert(val.to_value(), doc_id)
+        } else {
+            pb.overflow_docs.insert(doc_id);
+            2
+        };
+        if delta > 0 {
+            self.account_bytes(delta);
+        }
+    }
+
+    fn insert_owned_scalar(
+        &mut self,
+        doc_id: u32,
+        path: String,
+        val: Value,
+        max_paths: usize,
+        max_values_per_path: usize,
+    ) {
+        if path.is_empty()
+            || path.len() > MAX_JSON_BITMAP_PATH_LEN
+            || (!self.paths.contains_key(&path) && self.paths.len() >= max_paths)
+        {
+            self.overflow_path_docs.insert(doc_id);
+            return;
+        }
+        let pb = self.paths.entry(path).or_default();
+        if pb.budget_spilled {
+            pb.overflow_docs.insert(doc_id);
+            self.account_bytes(2);
+            return;
+        }
+        let delta = if let Some(bm) = pb.values.get_mut(&val) {
+            if bm.insert(doc_id) { 2 } else { 0 }
+        } else if pb.values.len() < max_values_per_path {
+            pb.insert(val, doc_id)
         } else {
             pb.overflow_docs.insert(doc_id);
             2

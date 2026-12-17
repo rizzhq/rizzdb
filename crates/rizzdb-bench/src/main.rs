@@ -94,6 +94,17 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         &["--dir", "--rows", "--reps", "--updates", "--json"],
     ),
     (
+        "fts-write",
+        &[
+            "--dir",
+            "--writers",
+            "--seconds",
+            "--small-bytes",
+            "--large-bytes",
+            "--json",
+        ],
+    ),
+    (
         "latency",
         &[
             "--rows",
@@ -701,6 +712,22 @@ fn main() {
                 println!("{}", report.render_json());
             } else {
                 print!("{}", report.render());
+            }
+        }
+        Some("fts-write") => {
+            let dir = str_arg("--dir").expect("--dir <directory for fts-write>");
+            let opts = rizzdb_bench::fts_write::FtsWriteOpts {
+                writers: usize::try_from(arg("--writers", 16)).expect("writers"),
+                seconds: arg("--seconds", 3),
+                small_bytes: usize::try_from(arg("--small-bytes", 100)).expect("small-bytes"),
+                large_bytes: usize::try_from(arg("--large-bytes", 100 * 1024))
+                    .expect("large-bytes"),
+            };
+            let report = rizzdb_bench::fts_write::run_fts_write(std::path::Path::new(&dir), &opts);
+            if flag("--json") {
+                println!("{}", report.render_json());
+            } else {
+                println!("{}", report.render());
             }
         }
         Some("otel-probe") => {

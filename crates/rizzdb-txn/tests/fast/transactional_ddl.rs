@@ -2235,3 +2235,187 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
         reopened.close().unwrap();
     }
 }
+
+#[test]
+fn prepared_fts_and_json_deltas_work_across_dml_and_run_in_prepare() {
+    let vfs = Arc::new(SimVfs::new(42));
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lock_stats = true;
+    let engine = Engine::create(vfs, cfg).unwrap();
+
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "articles".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("views", DataType::Int64, false),
+                col("title", DataType::Text, false),
+                col("body", DataType::Text, false),
+                col("meta", DataType::Json, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    engine
+        .create_fulltext_index("articles_fts", t, vec![ColumnId::new(2), ColumnId::new(3)])
+        .unwrap();
+    let (jbm_idx, _) = engine
+        .create_json_bitmap_index("articles_jbm", t, ColumnId::new(4))
+        .unwrap();
+
+    // Build a ~48 KiB body + nested JSON document so tokenization/flattening cost is clearly
+    // visible in `prepare` while publish stays light.
+    let mut big_body = String::with_capacity(48 * 1024);
+    for i in 0..3_000 {
+        if i > 0 {
+            big_body.push(' ');
+        }
+        big_body.push_str(if i == 1_500 {
+            "quantumneedle"
+        } else {
+            "ordinaryword"
+        });
+    }
+    let meta_v1 =
+        Json::parse(r#"{"category":"physics","tags":["quantum","optics"],"score":95}"#).unwrap();
+
+    // Clear prior DDL timings before measuring the large-document commit.
+    let _ = engine.take_slow_commits();
+    let _ = engine.take_anatomy_window();
+
+    let mut tx = engine.begin();
+    let r1 = tx
+        .insert(
+            t,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::Int64(0),
+                Value::text("Introductory Paper"),
+                Value::text(&big_body),
+                Value::Json(meta_v1),
+            ]),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+
+    let slow = engine.take_slow_commits();
+    assert!(
+        slow.slowest.expect("recorded commit").prepare > Duration::ZERO,
+        "prepare phase must run tokenization and JSON flattening outside the commit lock"
+    );
+
+    assert_eq!(
+        engine
+            .fts_search("articles_fts", "quantumneedle", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    let ro = engine.begin_read_only();
+    let jbm_hits = ro
+        .json_bitmap_eval(
+            jbm_idx,
+            &[rizzdb_txn::JsonBitmapPred::Values {
+                path: "category",
+                values: &[Value::text("physics")],
+            }],
+        )
+        .unwrap();
+    assert_eq!(jbm_hits.len(), 1);
+    drop(ro);
+
+    // Patching an unindexed column (`views`) must preserve both FTS and JSON bitmap entries.
+    let mut tx = engine.begin();
+    tx.update_columns(t, r1, &[(ColumnId::new(1), Value::Int64(42))])
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        engine
+            .fts_search("articles_fts", "quantumneedle", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+
+    // Patching indexed columns updates both FTS and JSON bitmap indexes cleanly.
+    let meta_v2 = Json::parse(r#"{"category":"chemistry","score":88}"#).unwrap();
+    let mut tx = engine.begin();
+    tx.update_columns(
+        t,
+        r1,
+        &[
+            (ColumnId::new(3), Value::text("updated synthesis body")),
+            (ColumnId::new(4), Value::Json(meta_v2)),
+        ],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        engine
+            .fts_search("articles_fts", "quantumneedle", 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    assert_eq!(
+        engine
+            .fts_search("articles_fts", "synthesis", 10)
+            .unwrap()
+            .total_hits,
+        1
+    );
+    let ro = engine.begin_read_only();
+    assert_eq!(
+        ro.json_bitmap_eval(
+            jbm_idx,
+            &[rizzdb_txn::JsonBitmapPred::Values {
+                path: "category",
+                values: &[Value::text("physics")],
+            }],
+        )
+        .unwrap()
+        .len(),
+        0
+    );
+    assert_eq!(
+        ro.json_bitmap_eval(
+            jbm_idx,
+            &[rizzdb_txn::JsonBitmapPred::Values {
+                path: "category",
+                values: &[Value::text("chemistry")],
+            }],
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    drop(ro);
+
+    // Deleting removes the row from both FTS and JSON bitmap indexes.
+    let mut tx = engine.begin();
+    tx.delete(t, r1).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        engine
+            .fts_search("articles_fts", "synthesis", 10)
+            .unwrap()
+            .total_hits,
+        0
+    );
+    let ro = engine.begin_read_only();
+    assert_eq!(
+        ro.json_bitmap_eval(
+            jbm_idx,
+            &[rizzdb_txn::JsonBitmapPred::Values {
+                path: "category",
+                values: &[Value::text("chemistry")],
+            }],
+        )
+        .unwrap()
+        .len(),
+        0
+    );
+    drop(ro);
+
+    engine.close().unwrap();
+}

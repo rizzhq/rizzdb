@@ -969,6 +969,8 @@ impl EngineInner {
             prevs,
             images,
             deltas,
+            fts_deltas,
+            jbm_deltas,
             tables,
             ..
         } = pending;
@@ -1000,8 +1002,9 @@ impl EngineInner {
                     .sync
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
                 if let Record::Commit(c) = &record {
-                    self.fts.apply_commit(c, &images);
-                    self.json_bitmaps.apply_commit(c, &images);
+                    self.fts.apply_prepared_commit(c, &images, fts_deltas);
+                    self.json_bitmaps
+                        .apply_prepared_commit(c, &images, jbm_deltas);
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);

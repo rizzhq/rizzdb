@@ -133,12 +133,12 @@ fn extract_title_body_into(row: &Row, columns: &[ColumnId], title: &mut String, 
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum BufferedFtsOp {
     Delete(u32),
     Put {
         doc_id: u32,
-        title: String,
-        body: String,
+        doc: rizzdb_index::fts::PreparedFtsDoc,
     },
 }
 
@@ -181,100 +181,48 @@ impl SidecarIndex for FtsIndex {
             MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
             MutationOp::Put(row) => {
                 extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                Some(BufferedFtsOp::Put {
-                    doc_id,
-                    title: std::mem::take(&mut scratch.title),
-                    body: std::mem::take(&mut scratch.body),
-                })
-            }
-            MutationOp::Patch { .. } => post_image.map(|row| {
-                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                BufferedFtsOp::Put {
-                    doc_id,
-                    title: std::mem::take(&mut scratch.title),
-                    body: std::mem::take(&mut scratch.body),
-                }
-            }),
-        }
-    }
-
-    fn apply_live_mutation(
-        &mut self,
-        columns: &Vec<ColumnId>,
-        doc_id: u32,
-        op: &MutationOp,
-        post_image: Option<&Row>,
-        scratch: &mut FtsApplyScratch,
-        persist_ops: Option<&mut Vec<BufferedFtsOp>>,
-    ) -> Option<usize> {
-        match op {
-            MutationOp::Delete => {
-                self.remove_doc(doc_id);
-                if let Some(ops) = persist_ops {
-                    ops.push(BufferedFtsOp::Delete(doc_id));
-                }
-                Some(32)
-            }
-            MutationOp::Put(row) => {
-                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                self.insert_doc_with_scratch(
-                    doc_id,
+                let doc = rizzdb_index::fts::PreparedFtsDoc::from_text(
                     &scratch.title,
                     &scratch.body,
                     &mut scratch.insert,
                 );
-                let hint = 64usize
-                    .saturating_add(scratch.title.len())
-                    .saturating_add(scratch.body.len());
-                if let Some(ops) = persist_ops {
-                    ops.push(BufferedFtsOp::Put {
-                        doc_id,
-                        title: scratch.title.clone(),
-                        body: scratch.body.clone(),
-                    });
-                }
-                Some(hint)
+                Some(BufferedFtsOp::Put { doc_id, doc })
             }
-            MutationOp::Patch { .. } => {
-                if let Some(row) = post_image {
-                    extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                    self.insert_doc_with_scratch(
-                        doc_id,
-                        &scratch.title,
-                        &scratch.body,
-                        &mut scratch.insert,
-                    );
-                    let hint = 64usize
-                        .saturating_add(scratch.title.len())
-                        .saturating_add(scratch.body.len());
-                    if let Some(ops) = persist_ops {
-                        ops.push(BufferedFtsOp::Put {
-                            doc_id,
-                            title: scratch.title.clone(),
-                            body: scratch.body.clone(),
-                        });
-                    }
-                    Some(hint)
-                } else {
-                    None
-                }
-            }
+            MutationOp::Patch { .. } => post_image.map(|row| {
+                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
+                let doc = rizzdb_index::fts::PreparedFtsDoc::from_text(
+                    &scratch.title,
+                    &scratch.body,
+                    &mut scratch.insert,
+                );
+                BufferedFtsOp::Put { doc_id, doc }
+            }),
         }
     }
 
-    fn replay_op(&mut self, op: BufferedFtsOp, scratch: &mut FtsApplyScratch) -> u32 {
+    fn apply_prepared_op(
+        &mut self,
+        op: BufferedFtsOp,
+        persist_ops: Option<&mut Vec<BufferedFtsOp>>,
+    ) -> (u32, usize) {
         match op {
             BufferedFtsOp::Delete(doc_id) => {
                 self.remove_doc(doc_id);
-                doc_id
+                if let Some(ops) = persist_ops {
+                    ops.push(BufferedFtsOp::Delete(doc_id));
+                }
+                (doc_id, 32)
             }
-            BufferedFtsOp::Put {
-                doc_id,
-                title,
-                body,
-            } => {
-                self.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch.insert);
-                doc_id
+            BufferedFtsOp::Put { doc_id, doc } => {
+                let hint = doc.approx_bytes;
+                if let Some(ops) = persist_ops {
+                    ops.push(BufferedFtsOp::Put {
+                        doc_id,
+                        doc: doc.clone(),
+                    });
+                }
+                self.insert_prepared_doc(doc_id, doc);
+                (doc_id, hint)
             }
         }
     }
@@ -284,7 +232,7 @@ impl SidecarIndex for FtsIndex {
             .iter()
             .map(|op| match op {
                 BufferedFtsOp::Delete(_) => 24,
-                BufferedFtsOp::Put { title, body, .. } => 56 + title.capacity() + body.capacity(),
+                BufferedFtsOp::Put { doc, .. } => 32 + doc.approx_bytes,
             })
             .sum::<usize>()
     }
@@ -294,7 +242,7 @@ impl SidecarIndex for FtsIndex {
     }
 
     fn eager_refresh_bytes(&self, touched_docs: usize) -> bool {
-        touched_docs >= 16 || self.vocab_size() <= 2_048
+        touched_docs >= 16 || (self.doc_count() <= 256 && self.vocab_size() <= 2_048)
     }
 
     fn snapshot_for_persist(&self) -> Self {

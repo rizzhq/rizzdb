@@ -15,6 +15,7 @@ pub mod eshop;
 pub mod events_cohort;
 pub mod experiments;
 pub mod fts_probe;
+pub mod fts_write;
 pub mod ltm;
 pub mod oltp_embedded;
 pub mod otel_probe;

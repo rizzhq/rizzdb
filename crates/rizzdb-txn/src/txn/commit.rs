@@ -62,6 +62,10 @@ struct Prepared {
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
     /// The unique-index tuples the commit takes and frees.
     tuples: rizzdb_index::ordered::WriteIndexes,
+    /// Precomputed full-text index deltas built outside the global commit lock.
+    fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
+    /// Precomputed JSON path bitmap index deltas built outside the global commit lock.
+    jbm_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::json_bitmap::JsonBitmapIndex>,
 }
 
 impl<'e> Txn<'e> {
@@ -263,6 +267,8 @@ impl<'e> Txn<'e> {
             prepared.tables,
             prepared.deltas,
             prepared.tuples,
+            prepared.fts_deltas,
+            prepared.jbm_deltas,
         ) {
             return (Err(e), Some(trace));
         }
@@ -376,7 +382,7 @@ impl<'e> Txn<'e> {
             .collect();
         // A patch's after-image goes to the publish step (`Applied::row`), built
         // here, outside the commit section.
-        let images = self
+        let images: Vec<Option<Row>> = self
             .writes
             .values()
             .map(|op| match op {
@@ -430,6 +436,8 @@ impl<'e> Txn<'e> {
             }
             deltas.push(row_deltas);
         }
+        let fts_deltas = self.engine.fts.prepare_commit(&mutations, &images);
+        let jbm_deltas = self.engine.json_bitmaps.prepare_commit(&mutations, &images);
         Ok(Prepared {
             keys,
             mutations,
@@ -438,6 +446,8 @@ impl<'e> Txn<'e> {
             tables,
             deltas,
             tuples,
+            fts_deltas,
+            jbm_deltas,
         })
     }
 
@@ -706,6 +716,10 @@ impl<'e> Txn<'e> {
         tables: Vec<Arc<Table>>,
         deltas: Vec<Vec<crate::authority::IndexDelta>>,
         tuples: rizzdb_index::ordered::WriteIndexes,
+        fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
+        jbm_deltas: crate::sidecar::PreparedSidecarCommit<
+            rizzdb_index::json_bitmap::JsonBitmapIndex,
+        >,
     ) -> Result<()> {
         let engine = &*self.engine;
         // Review of items 3–4c, finding 5: one handle per table the record mutates, in
@@ -792,6 +806,8 @@ impl<'e> Txn<'e> {
             prevs,
             images,
             deltas,
+            fts_deltas,
+            jbm_deltas,
             tables,
             durability: self.durability,
         });
