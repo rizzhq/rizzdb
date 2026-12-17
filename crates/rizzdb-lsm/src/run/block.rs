@@ -1372,8 +1372,22 @@ impl RowBlockScratch {
         if pos != src.len() {
             return Err("trailing bytes in block".to_owned());
         }
+        if self.lz4_buf.capacity() > 64 << 10 {
+            self.lz4_buf = Vec::new();
+        }
         self.encoded_len = bytes.len();
         Ok(())
+    }
+
+    /// Drops internal heap allocations when an uncached scan source finishes a run.
+    pub fn release_buffers(&mut self) {
+        self.seqs = Vec::new();
+        self.ts = Vec::new();
+        self.values = Vec::new();
+        self.lz4_buf = Vec::new();
+        self.decompressed = Vec::new();
+        self.use_decompressed = false;
+        self.encoded_len = 0;
     }
 
     /// Number of entries in the decoded block.

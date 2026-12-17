@@ -631,9 +631,6 @@ impl LsmColumnScan {
                 g.keep = keep;
             }
         }
-        for i in 0..scan.sources.len() {
-            scan.fill_entries(i)?;
-        }
         Ok(scan)
     }
 
@@ -661,7 +658,7 @@ impl LsmColumnScan {
     fn head(&self, i: usize) -> Result<Option<u64>> {
         Ok(match &self.sources[i] {
             Source::Mem(m) => m.current.map(|(s, _, _)| s),
-            Source::Entries(e) => e.current_seqs().map(|s| s[e.pos]),
+            Source::Entries(e) => return e.head_seq(),
             Source::Groups(g) => return g.head(),
         })
     }
@@ -766,6 +763,22 @@ impl LsmColumnScan {
             Source::Entries(_) => {
                 let mut found = None;
                 loop {
+                    let need_load = {
+                        let Source::Entries(e) = &self.sources[i] else {
+                            unreachable!()
+                        };
+                        if e.current.is_none() {
+                            if e.head_seq()? != Some(s) {
+                                break;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if need_load {
+                        self.fill_entries(i)?;
+                    }
                     let Source::Entries(e) = &mut self.sources[i] else {
                         unreachable!()
                     };
@@ -846,7 +859,7 @@ impl LsmColumnScan {
                         found = Some((t, w));
                     }
                     e.pos += 1;
-                    self.fill_entries(i)?;
+                    self.advance_entries_block(i)?;
                 }
                 Ok(found)
             }
