@@ -201,9 +201,12 @@ impl<'e> Txn<'e> {
         if self.has_staged_ddl() {
             return self.commit_with_ddl();
         }
-        if self.writes.is_empty() {
+        if !self.has_any_writes() {
             // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
+        }
+        if self.spilled.is_some() || self.writes_bytes > rizzdb_log::wal::MAX_RECORD {
+            return self.commit_chunked();
         }
         // The commit pipeline (ADR-0023): `prepare`
         // outside the commit section; the sequence step in it (validate, append unsynced,
@@ -343,6 +346,7 @@ impl<'e> Txn<'e> {
                         def.key_of(row)
                     }
                     WriteOp::Delete(key, _) => key.clone(),
+                    WriteOp::Cancelled => None,
                 })
                 .collect()
         };
@@ -363,6 +367,7 @@ impl<'e> Txn<'e> {
                             .collect(),
                     },
                     WriteOp::Delete(..) => MutationOp::Delete,
+                    WriteOp::Cancelled => unreachable!("Cancelled writes use commit_chunked"),
                 },
             })
             .collect();
@@ -417,7 +422,7 @@ impl<'e> Txn<'e> {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                     Some(row)
                 }
-                WriteOp::Delete(..) => None,
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
             let mut row_deltas =
                 self.indexes
@@ -810,9 +815,501 @@ impl<'e> Txn<'e> {
             jbm_deltas,
             tables,
             durability: self.durability,
+            chunked: None,
         });
         crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
         section.mark(crate::anatomy::CommitPhase::Sequence);
         Ok(())
     }
+
+    /// Commits a chunked transaction (`ADR-0081`): streams the merged write set into
+    /// `KIND_TXN_CHUNK` frames outside the commit lock, validates against `ConflictTable` in
+    /// `O(concurrent commits)` under the lock, appends `KIND_TXN_COMMIT`, and queues streaming
+    /// publication with bounded-memory L0 flushes.
+    fn commit_chunked(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+        // Target encoded payload size per WAL chunk (3 MiB, safely below `MAX_CHUNK = 4 MiB`).
+        const CHUNK_TARGET_BYTES: usize = 3 * 1024 * 1024;
+
+        let engine = &*self.engine;
+        if let Err(e) = self.enter() {
+            return (Err(e), None);
+        }
+
+        // Collect touched tables from both in-memory and spilled write sets.
+        let mut ids: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+        if let Some(spilled) = &self.spilled {
+            ids.extend(spilled.tables().iter().copied());
+        }
+
+        let mut tables: Vec<Arc<Table>> = Vec::with_capacity(ids.len());
+        let mut defs: BTreeMap<TableId, rizzdb_core::TableDef> = BTreeMap::new();
+        let mut ordered_ixs: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
+        for &t in &ids {
+            let def = match self.def_of(t) {
+                Ok(d) => d.clone(),
+                Err(e) => return (Err(e), None),
+            };
+            let ixs = match self.ordered_of(t) {
+                Ok(v) => v,
+                Err(e) => return (Err(e), None),
+            };
+            tables.push(self.authority_of(t));
+            defs.insert(t, def);
+            ordered_ixs.insert(t, ixs);
+        }
+
+        for table in &tables {
+            if let Err(e) = table.sink.admit_write() {
+                return (Err(e), None);
+            }
+        }
+        if let Err(e) = self.enter() {
+            return (Err(e), None);
+        }
+
+        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
+            tables.iter().filter_map(|t| t.storage().cloned()).collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pin WAL segments before appending the first chunk so checkpoint cleanup cannot delete
+        // segments holding chunks of this transaction (`ADR-0081`).
+        let wal_pin_ts = Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire));
+        let wal_hold = engine.commit.wal_holds.hold_wal(wal_pin_ts);
+
+        let mut conflict_summary = crate::conflict::ChunkedCommitConflict::new(Timestamp::ZERO);
+        let mut has_puts: BTreeSet<TableId> = BTreeSet::new();
+        let mut max_seqs: BTreeMap<TableId, u64> = BTreeMap::new();
+        let mut chunk_mutations: Vec<RowMutation> = Vec::new();
+        let mut chunk_bytes: usize = 32;
+        let mut chunk_index: u32 = 0;
+        let mut chunks_crc: u32 = 0;
+
+        let flush_chunk = |chunk_mutations: &mut Vec<RowMutation>,
+                           chunk_bytes: &mut usize,
+                           chunk_index: &mut u32,
+                           chunks_crc: &mut u32|
+         -> Result<()> {
+            if chunk_mutations.is_empty() {
+                return Ok(());
+            }
+            let chunk = rizzdb_log::TxnChunkRecord {
+                txn_id: self.txn_id,
+                chunk_no: *chunk_index,
+                mutations: std::mem::take(chunk_mutations),
+            };
+            let (crc, _seg_ts) = engine.commit.wal_appender.append_chunk(&chunk)?;
+            *chunks_crc = rizzdb_log::codec::accumulate_chunks_crc(*chunks_crc, crc);
+            *chunk_index = chunk_index
+                .checked_add(1)
+                .ok_or(Error::TransactionTooLarge { size: usize::MAX })?;
+            *chunk_bytes = 32;
+            Ok(())
+        };
+
+        let mut append_err: Option<Error> = None;
+        let mut feed_entry = |t: TableId, id: RowId, op: WriteOp| -> bool {
+            if matches!(op, WriteOp::Cancelled) {
+                return true;
+            }
+            let est = super::write::estimate_write_op_bytes(&op);
+            if !chunk_mutations.is_empty()
+                && chunk_bytes.saturating_add(est) > CHUNK_TARGET_BYTES
+                && let Err(e) = flush_chunk(
+                    &mut chunk_mutations,
+                    &mut chunk_bytes,
+                    &mut chunk_index,
+                    &mut chunks_crc,
+                )
+            {
+                append_err = Some(e);
+                return false;
+            }
+            let def = &defs[&t];
+            let ixs = ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
+            if !matches!(op, WriteOp::Delete(..)) {
+                has_puts.insert(t);
+            }
+            conflict_summary.note_row(t, id);
+            if def.has_primary_key() || ixs.iter().any(|ix| ix.unique) {
+                conflict_summary.note_key_table(t);
+            }
+            let next_seq = id.sequence.saturating_add(1);
+            max_seqs
+                .entry(t)
+                .and_modify(|s| *s = (*s).max(next_seq))
+                .or_insert(next_seq);
+            let (m, _, _, _) = build_chunk_mutation(t, id, op, def, &[], &self.indexes);
+            chunk_mutations.push(m);
+            chunk_bytes = chunk_bytes.saturating_add(est);
+            true
+        };
+
+        if let Some(spilled) = &self.spilled {
+            match spilled.merged_iter(&self.writes) {
+                Ok(mut iter) => loop {
+                    match iter.next_entry() {
+                        Ok(Some((t, id, op))) => {
+                            if !feed_entry(t, id, op) {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            append_err = Some(e);
+                            break;
+                        }
+                    }
+                },
+                Err(e) => append_err = Some(e),
+            }
+        } else {
+            for (&(t, id), op) in &self.writes {
+                if !feed_entry(t, id, op.clone()) {
+                    break;
+                }
+            }
+        }
+        if append_err.is_none()
+            && let Err(e) = flush_chunk(
+                &mut chunk_mutations,
+                &mut chunk_bytes,
+                &mut chunk_index,
+                &mut chunks_crc,
+            )
+        {
+            append_err = Some(e);
+        }
+
+        if let Some(e) = append_err {
+            if chunk_index > 0 {
+                let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+            }
+            drop(wal_hold);
+            return (Err(e), None);
+        }
+
+        // All buffered/spilled writes cancelled out (e.g. spilled inserts later deleted).
+        if chunk_index == 0 {
+            drop(wal_hold);
+            return (self.enter().map(|()| None), None);
+        }
+
+        conflict_summary.finalize_bytes();
+
+        // Sequence step: enter commit section, validate, append `KIND_TXN_COMMIT`, and queue.
+        let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
+            Ok(section) => section,
+            Err(e) => {
+                let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+                drop(wal_hold);
+                return (Err(e), None);
+            }
+        };
+        let trace = CommitTrace {
+            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
+        };
+
+        let abort_and_return = |section: crate::CommitGuard<'_>,
+                                wal_hold: rizzdb_log::checkpoint::WalHold,
+                                err: Error|
+         -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+            drop(section);
+            let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+            drop(wal_hold);
+            (Err(err), Some(trace))
+        };
+
+        let base_batch = engine.config.test_conflict_prune_batch();
+        let live_res = prune_then_check_liveness(
+            &mut section.conflicts,
+            &engine.snapshots.conflict_horizon,
+            base_batch,
+            || self.enter(),
+        );
+        engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
+        if let Err(e) = live_res {
+            return abort_and_return(section, wal_hold, e);
+        }
+
+        if let Some((table, target)) = section
+            .conflicts
+            .find_chunked_conflict(&conflict_summary, self.snapshot.read_ts)
+        {
+            section.mark(crate::anatomy::CommitPhase::Validate);
+            return abort_and_return(section, wal_hold, Error::WriteConflict { table, target });
+        }
+
+        for (table, space, key) in &self.key_refs {
+            match *space {
+                crate::conflict::KeyRefSpace::Primary => {
+                    if section
+                        .conflicts
+                        .pk_freed_after(*table, key, self.snapshot.read_ts)
+                    {
+                        section.mark(crate::anatomy::CommitPhase::Validate);
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::WriteConflict {
+                                table: *table,
+                                target: ConflictTarget::Key(key.clone()),
+                            },
+                        );
+                    }
+                }
+                crate::conflict::KeyRefSpace::Index(index) => {
+                    if section.conflicts.index_freed_after(
+                        *table,
+                        index,
+                        key,
+                        self.snapshot.read_ts,
+                    ) {
+                        section.mark(crate::anatomy::CommitPhase::Validate);
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::WriteConflict {
+                                table: *table,
+                                target: ConflictTarget::IndexKey {
+                                    index,
+                                    key: key.clone(),
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Schema checks against latest catalog.
+        let catalog_version = {
+            let store = &*section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            if latest != self.snapshot.catalog_version {
+                for &t in &ids {
+                    if let Err(e) = store.catalog.table_def(latest, t) {
+                        return abort_and_return(section, wal_hold, e);
+                    }
+                }
+                for &t in &has_puts {
+                    let def = match store.catalog.table_def(latest, t) {
+                        Ok(d) => d,
+                        Err(e) => return abort_and_return(section, wal_hold, e),
+                    };
+                    if def.evolution.shape_version > self.snapshot.catalog_version.get() {
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::SchemaChanged { table: t },
+                        );
+                    }
+                }
+                for &t in &ids {
+                    if store.catalog.index_version(latest, t)
+                        != store
+                            .catalog
+                            .index_version(self.snapshot.catalog_version, t)
+                    {
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::SchemaChanged { table: t },
+                        );
+                    }
+                }
+            }
+            if !section.staged_unique_building.is_empty() {
+                for &t in &ids {
+                    if section.staged_unique_building.contains_key(&t) {
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::SchemaChanged { table: t },
+                        );
+                    }
+                }
+            }
+            latest
+        };
+
+        section.mark(crate::anatomy::CommitPhase::Validate);
+        let commit_ts = section.durable.meta().visible_ts.next();
+        assert_eq!(
+            commit_ts,
+            trace.assigned.next(),
+            "the durable meta is appended through assigned_ts"
+        );
+
+        let txn_commit = rizzdb_log::TxnCommitRecord {
+            commit_ts,
+            txn_id: self.txn_id,
+            catalog_version,
+            chunk_count: chunk_index,
+            chunks_crc,
+            mutations: Vec::new(),
+        };
+        let max_seqs_slice: Vec<(TableId, u64)> = max_seqs.into_iter().collect();
+        match section
+            .durable
+            .append_txn_commit(&txn_commit, &max_seqs_slice)
+        {
+            Ok(()) => {}
+            Err(e @ Error::TransactionTooLarge { .. }) => {
+                return abort_and_return(section, wal_hold, e);
+            }
+            Err(Error::Poisoned) => {
+                engine.poison();
+                drop(section);
+                drop(wal_hold);
+                return (Err(Error::Poisoned), Some(trace));
+            }
+            Err(Error::CommitOutcomeUnknown) => {
+                engine.poison();
+                drop(section);
+                drop(wal_hold);
+                return (Err(Error::CommitOutcomeUnknown), Some(trace));
+            }
+            Err(e) => panic!("engine bug: durable layer rejected validated chunked commit: {e}"),
+        }
+        section.mark_wal();
+
+        conflict_summary.commit_ts = commit_ts;
+        section.conflicts.record_chunked(conflict_summary);
+        engine
+            .lsm_env
+            .counters
+            .set_conflict_bytes(section.conflicts.heap_bytes());
+        section.mark(crate::anatomy::CommitPhase::Record);
+
+        match section.durable.sync_point() {
+            Ok(point) => engine.commit.leader.set_point(&engine.locks, point),
+            Err(_) => {
+                engine.poison();
+                drop(section);
+                drop(wal_hold);
+                return (Err(Error::CommitOutcomeUnknown), Some(trace));
+            }
+        }
+        engine
+            .commit
+            .durable_ts
+            .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
+        engine
+            .commit
+            .assigned_ts
+            .store(commit_ts.get(), Ordering::Release);
+
+        // Placeholder commit record with `commit_ts` so `Pending::ts()` and queue ordering work
+        // identically; `Pending::chunked` carries the actual streaming write set.
+        let placeholder = Record::Commit(CommitRecord {
+            commit_ts,
+            txn_id: self.txn_id,
+            catalog_version,
+            mutations: Vec::new(),
+        });
+        section.queue.push_back(Pending {
+            record: placeholder,
+            prevs: Vec::new(),
+            images: Vec::new(),
+            deltas: Vec::new(),
+            fts_deltas: Default::default(),
+            jbm_deltas: Default::default(),
+            tables,
+            durability: self.durability,
+            chunked: Some(Box::new(crate::pipeline::PendingChunked {
+                commit_ts,
+                txn_id: self.txn_id,
+                catalog_version,
+                spilled: self.spilled,
+                writes: self.writes,
+                indexes: self.indexes,
+                defs,
+                ordered_ixs,
+                wal_hold: Some(wal_hold),
+            })),
+        });
+        crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
+        section.mark(crate::anatomy::CommitPhase::Sequence);
+        drop(section);
+
+        let visible = engine.await_visible(commit_ts, None);
+        drop(self.pin);
+        if visible {
+            engine.reconcile_memory_budget();
+            engine.wake_after_commit(&written);
+            (Ok(Some(commit_ts)), Some(trace))
+        } else {
+            (Err(Error::CommitOutcomeUnknown), Some(trace))
+        }
+    }
+}
+
+/// Converts one `(TableId, RowId, WriteOp)` into its WAL `RowMutation`, optional `OwnedPrev`,
+/// optional patch after-image, and ordered-index deltas (shared by chunked WAL prepare and
+/// chunked publish, `ADR-0081`).
+pub(crate) fn build_chunk_mutation(
+    t: TableId,
+    id: RowId,
+    op: WriteOp,
+    def: &rizzdb_core::TableDef,
+    ixs: &[OrderedIx],
+    indexes: &rizzdb_index::ordered::TxnIndexes,
+) -> (
+    RowMutation,
+    Option<OwnedPrev>,
+    Option<Row>,
+    Vec<crate::authority::IndexDelta>,
+) {
+    let deltas = if ixs.is_empty() {
+        Vec::new()
+    } else {
+        let new_row = match &op {
+            WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
+            WriteOp::Delete(..) | WriteOp::Cancelled => None,
+        };
+        let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
+        indexes.deltas(ixs, def, id, new_row, &mut tuples)
+    };
+    let prev = op.prev_len().map(|len| {
+        let key = match &op {
+            WriteOp::Delete(key, _) => key.clone(),
+            _ => None,
+        };
+        OwnedPrev {
+            len,
+            key,
+            ts: Timestamp::ZERO,
+            row: None,
+        }
+    });
+    let (wal_op, image) = match op {
+        WriteOp::Insert(row) | WriteOp::Update(row, _) => (MutationOp::Put(row), None),
+        WriteOp::Patch(row, changed, _, base_ts) => {
+            let slots = changed
+                .iter()
+                .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
+                .collect();
+            (MutationOp::Patch { base_ts, slots }, Some(row))
+        }
+        WriteOp::Delete(..) => (MutationOp::Delete, None),
+        WriteOp::Cancelled => {
+            unreachable!("Cancelled writes are filtered before build_chunk_mutation")
+        }
+    };
+    (
+        RowMutation {
+            table: t,
+            row_id: id,
+            op: wal_op,
+        },
+        prev,
+        image,
+        deltas,
+    )
 }

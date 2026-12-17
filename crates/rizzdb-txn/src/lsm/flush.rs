@@ -259,7 +259,7 @@ impl LsmAuthority {
             }
         }
         if state.job.is_none() {
-            let origin = if self.storage.load(Ordering::Acquire) {
+            let origin = if self.storage.load(Ordering::Acquire) && !f.spill_only {
                 // The install raises `replay_from` to `freeze_ts`, which an apply
                 // freeze may have taken at a not yet durable `Async` commit.
                 if let Err(e) = self.env.make_durable(f.freeze_ts) {

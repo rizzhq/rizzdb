@@ -4,6 +4,7 @@ mod backup;
 mod batch_stream;
 mod bulk_load;
 mod carry_forward;
+mod chunked_txn;
 #[path = "../common/mod.rs"]
 mod common;
 #[cfg(unix)]

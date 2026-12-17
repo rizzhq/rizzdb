@@ -796,13 +796,18 @@ pub fn replay(
             .current_segment_first_ts()
             .expect("an entry comes from an opened segment");
         let ts = entry.record.commit_ts();
-        match replay_record(
-            &entry.record,
-            &mut meta,
-            &mut plan.history,
-            checkpoint_ts,
-            target,
-        ) {
+        let replay_res = if entry.chunks.is_empty() {
+            replay_record(
+                &entry.record,
+                &mut meta,
+                &mut plan.history,
+                checkpoint_ts,
+                target,
+            )
+        } else {
+            replay_chunked_commit(vfs, &entry, &mut meta, &plan.history, checkpoint_ts, target)
+        };
+        match replay_res {
             Ok(()) => {
                 replayed += 1;
                 last = Some(ts);
@@ -894,6 +899,81 @@ pub fn replay(
         truncated,
         lost_segment,
     })
+}
+
+/// Replays one chunked commit (`KIND_TXN_COMMIT`, ADR-0081) by streaming each chunk from the WAL
+/// on demand so recovery memory stays bounded to one 4 MiB chunk at a time.
+fn replay_chunked_commit(
+    vfs: &dyn Vfs,
+    entry: &crate::wal::WalEntry,
+    meta: &mut DurableMeta,
+    history: &CatalogHistory,
+    checkpoint_ts: Timestamp,
+    target: &mut dyn ReplayTarget,
+) -> std::result::Result<(), RecordFailure> {
+    let Record::Commit(tail) = &entry.record else {
+        return Err(RecordFailure::Rule(
+            "chunked entry must carry a Commit record".to_owned(),
+        ));
+    };
+    let ts = tail.commit_ts;
+    meta.validate_chunked_header(ts, tail.txn_id, tail.catalog_version)
+        .map_err(RecordFailure::Rule)?;
+    if ts <= checkpoint_ts && history.record_at(ts).is_some() {
+        return Err(RecordFailure::Rule(
+            "commit record where the system component has a catalog record".to_owned(),
+        ));
+    }
+
+    let mut prev_last = None;
+    let mut apply_slice = |mutations: Vec<crate::record::RowMutation>,
+                           meta: &mut DurableMeta,
+                           target: &mut dyn ReplayTarget|
+     -> std::result::Result<(), RecordFailure> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        meta.validate_chunk_mutations(ts, &mutations, &mut prev_last)
+            .map_err(RecordFailure::Rule)?;
+        let any_needed = mutations
+            .iter()
+            .any(|m| target.replay_from(m.table).is_some_and(|r| r < ts));
+        if any_needed {
+            let chunk_rec = CommitRecord {
+                commit_ts: ts,
+                txn_id: tail.txn_id,
+                catalog_version: tail.catalog_version,
+                mutations,
+            };
+            let rows = target
+                .validate(ts, &chunk_rec)
+                .map_err(RecordFailure::Fatal)?
+                .map_err(RecordFailure::Rule)?;
+            target
+                .apply(&chunk_rec, &rows)
+                .map_err(RecordFailure::Fatal)?;
+            meta.apply_chunk_mutations(&chunk_rec.mutations);
+        } else {
+            meta.apply_chunk_mutations(&mutations);
+        }
+        Ok(())
+    };
+
+    for loc in &entry.chunks {
+        let chunk = crate::wal::read_chunk(vfs, loc).map_err(RecordFailure::Fatal)?;
+        if chunk.txn_id != tail.txn_id {
+            return Err(RecordFailure::Rule(format!(
+                "chunk txn_id {} differs from commit txn_id {}",
+                chunk.txn_id, tail.txn_id
+            )));
+        }
+        apply_slice(chunk.mutations, meta, target)?;
+    }
+    if !tail.mutations.is_empty() {
+        apply_slice(tail.mutations.clone(), meta, target)?;
+    }
+    meta.finish_chunked_commit(ts, tail.txn_id, &[]);
+    Ok(())
 }
 
 /// One record of [`replay`]: every check before any change, then the history, the target and

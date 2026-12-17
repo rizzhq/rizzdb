@@ -1,33 +1,41 @@
 //! WAL segments: writer and reader (ADR-0002, ADR-0018).
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use rizzdb_core::{Error, Result, Timestamp};
+use rizzdb_core::{Error, Result, Timestamp, TxnId};
 
 #[cfg(test)]
 use crate::codec::{CATALOG_KIND_VERSION_8, KIND_VERSION, decode_record};
 use crate::codec::{
-    FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, WalFrame, decode_wal_frame,
-    encode_catalog_and_commit, encode_record, is_known_kind_version,
+    FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT,
+    KIND_TXN_CHUNK, KIND_TXN_COMMIT, WalFrame, accumulate_chunks_crc, decode_txn_chunk,
+    decode_wal_frame, encode_catalog_and_commit, encode_record, encode_txn_abort, encode_txn_chunk,
+    encode_txn_commit, is_known_kind_version,
 };
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
-use crate::record::{CatalogRecord, CommitRecord, Record};
+use crate::record::{
+    CatalogRecord, CommitRecord, Record, TxnAbortRecord, TxnChunkRecord, TxnCommitRecord,
+};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 /// Maximum encoded record size.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
+/// Maximum encoded size of one chunked-transaction mutation chunk (ADR-0081).
+pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
 /// Segment magic; the format byte follows it (ADR-0053).
 pub const SEGMENT_MAGIC: [u8; 7] = *b"RZWAL\0\0";
 /// Pre-rename segment magic prefix (formats 1–6; ADR-0053): refused as `UnsupportedFormat`
 /// so older `NX*` WAL segments are never treated as empty or deleted by `bootstrap`.
 const LEGACY_NX_SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
 /// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`, ADR
-/// 0023 decision 5; ADR-0033; ADR-0053). A segment of any other format is refused with
-/// `Error::UnsupportedFormat`, never read (via one classifier, `segment_format_error`).
-pub const SEGMENT_FORMAT: u8 = 7;
+/// 0023 decision 5; ADR-0033; ADR-0053; ADR-0081 chunked transactions). A segment of any other
+/// format is refused with `Error::UnsupportedFormat`, never read (via one classifier,
+/// `segment_format_error`).
+pub const SEGMENT_FORMAT: u8 = 8;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
 /// Frame header: `len`, `crc`, `synced_through`.
@@ -580,13 +588,21 @@ fn plausible_frame_head(h: &[u8], remaining_from_pos: u64, last_ts: Timestamp) -
     }
     let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
     let p = &h[FRAME_HEADER..];
-    let mut ts = [0; 8];
-    ts.copy_from_slice(&p[3..11]);
-    (MIN_PLAUSIBLE_PAYLOAD..=MAX_RECORD).contains(&len)
-        && (FRAME_HEADER + len) as u64 <= remaining_from_pos
-        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG || p[1] == KIND_CATALOG_AND_COMMIT)
-        && is_known_kind_version(p[1], p[2])
-        && u64::from_le_bytes(ts) > last_ts.get()
+    if !(MIN_PLAUSIBLE_PAYLOAD..=MAX_RECORD).contains(&len)
+        || (FRAME_HEADER + len) as u64 > remaining_from_pos
+        || !is_known_kind_version(p[1], p[2])
+    {
+        return false;
+    }
+    match p[1] {
+        KIND_COMMIT | KIND_CATALOG | KIND_CATALOG_AND_COMMIT | KIND_TXN_COMMIT => {
+            let mut ts = [0; 8];
+            ts.copy_from_slice(&p[3..11]);
+            u64::from_le_bytes(ts) > last_ts.get()
+        }
+        KIND_TXN_CHUNK | KIND_TXN_ABORT => true,
+        _ => false,
+    }
 }
 
 /// Streaming check of whether `file` may hold acknowledged WAL data (`ADR-0018`), bounded to
@@ -735,7 +751,7 @@ fn torn_group_window(
         let Ok(frame) = decode_wal_frame(payload) else {
             return Ok(None);
         };
-        if frame.first_ts() <= torn || synced >= torn {
+        if synced >= torn || frame.first_ts().is_some_and(|ts| ts <= torn) {
             return Ok(None);
         }
         lost += 1;
@@ -772,15 +788,62 @@ fn corrupted_at(file: &str, offset: u64, reason: impl Into<String>) -> Error {
     }
 }
 
+/// On-disk location of one verified `KIND_TXN_CHUNK` payload (ADR-0081), stored in [`WalEntry`]
+/// so recovery can stream chunk mutations on demand with O(1) RAM per chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkLoc {
+    /// Segment file holding the chunk.
+    pub file: String,
+    /// Byte offset of the chunk's payload (after the 16-byte frame header).
+    pub payload_offset: u64,
+    /// Byte length of the chunk payload (`<= MAX_CHUNK`).
+    pub payload_len: u32,
+    /// CRC32C of the chunk payload.
+    pub payload_crc: u32,
+}
+
+/// Reads and decodes one chunk previously indexed by [`WalReader`], verifying its payload CRC.
+pub fn read_chunk(vfs: &dyn Vfs, loc: &ChunkLoc) -> Result<TxnChunkRecord> {
+    let rf = vfs.open_read(&loc.file)?;
+    let buf = rf.read_at(loc.payload_offset, loc.payload_len as usize)?;
+    if buf.len() != loc.payload_len as usize {
+        return Err(corrupted_at(
+            &loc.file,
+            loc.payload_offset,
+            format!(
+                "short read of txn chunk: got {}, expected {}",
+                buf.len(),
+                loc.payload_len
+            ),
+        ));
+    }
+    let crc = crate::crc32c(&buf);
+    if crc != loc.payload_crc {
+        return Err(corrupted_at(
+            &loc.file,
+            loc.payload_offset,
+            format!(
+                "txn chunk payload CRC mismatch: got {crc:#x}, expected {:#x}",
+                loc.payload_crc
+            ),
+        ));
+    }
+    decode_txn_chunk(&buf)
+        .map_err(|reason| corrupted_at(&loc.file, loc.payload_offset, format!("chunk: {reason}")))
+}
+
 /// A record read from the WAL and where it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalEntry {
-    /// The record.
+    /// The record (for a chunked commit, `Record::Commit` with any trailing mutations; the
+    /// preceding chunk mutations are referenced by `chunks`).
     pub record: Record,
     /// Segment file.
     pub file: String,
     /// Offset of the frame.
     pub offset: u64,
+    /// Verified preceding `KIND_TXN_CHUNK` locations in `chunk_no` order (empty for normal records).
+    pub chunks: Vec<ChunkLoc>,
 }
 
 /// Result of [`read_wal`].
@@ -871,6 +934,8 @@ pub struct WalReader<'a> {
     torn_tail: bool,
     lost_after_tear: u64,
     last_segment: Option<(Timestamp, String)>,
+    /// Indexed `KIND_TXN_CHUNK` locations by `(txn_id, chunk_no)` for in-flight chunked txns.
+    chunk_index: HashMap<TxnId, BTreeMap<u32, ChunkLoc>>,
 }
 
 impl<'a> WalReader<'a> {
@@ -911,6 +976,7 @@ impl<'a> WalReader<'a> {
             torn_tail: false,
             lost_after_tear: 0,
             last_segment: None,
+            chunk_index: HashMap::new(),
         })
     }
 
@@ -1103,6 +1169,115 @@ impl<'a> WalReader<'a> {
         }
     }
 
+    fn scan_covered_segment_for_chunks(&mut self, name: &str) -> Result<()> {
+        let Ok(file) = self.vfs.open_read(name) else {
+            return Ok(());
+        };
+        let mut win = OwnedSegmentWindow::open(file, self.window_size)?;
+        let head = win.with(|w| Ok(w.slice_at(0, HEADER_LEN)?.to_vec()))?;
+        let SegmentClass::Current(header) = classify(&head) else {
+            // Covered segments of other formats cannot carry format-8 chunks and stay unread.
+            return Ok(());
+        };
+        let mut pos = HEADER_LEN as u64;
+        while pos < win.file_len {
+            let starts_zero = win.with(|w| Ok(w.slice_at(pos, 1)?.first() == Some(&0)))?;
+            if starts_zero && win.with(|w| w.all_zero_from(pos))? {
+                break;
+            }
+            enum CoveredFrame {
+                Chunk {
+                    txn_id: TxnId,
+                    chunk_no: u32,
+                    loc: ChunkLoc,
+                    frame_len: u64,
+                },
+                Abort {
+                    txn_id: TxnId,
+                    frame_len: u64,
+                },
+                CommitDone {
+                    txn_id: TxnId,
+                    frame_len: u64,
+                },
+                Skip {
+                    frame_len: u64,
+                },
+                Stop,
+            }
+            let step = win.with(|w| {
+                let Some((plen, _)) = w.checked_frame_at(pos, &header)? else {
+                    return Ok(CoveredFrame::Stop);
+                };
+                let frame_len = (FRAME_HEADER + plen) as u64;
+                let payload = w.frame_payload(pos, plen);
+                if payload.first() != Some(&FORMAT_VERSION) {
+                    return Ok(CoveredFrame::Skip { frame_len });
+                }
+                match payload.get(1).copied() {
+                    Some(KIND_TXN_CHUNK) => {
+                        if let Ok(WalFrame::TxnChunk(c)) = decode_wal_frame(payload) {
+                            let payload_crc = crate::crc32c(payload);
+                            return Ok(CoveredFrame::Chunk {
+                                txn_id: c.txn_id,
+                                chunk_no: c.chunk_no,
+                                loc: ChunkLoc {
+                                    file: name.to_owned(),
+                                    payload_offset: pos + FRAME_HEADER as u64,
+                                    payload_len: plen as u32,
+                                    payload_crc,
+                                },
+                                frame_len,
+                            });
+                        }
+                        Ok(CoveredFrame::Skip { frame_len })
+                    }
+                    Some(KIND_TXN_ABORT) => {
+                        if let Ok(WalFrame::TxnAbort(a)) = decode_wal_frame(payload) {
+                            return Ok(CoveredFrame::Abort {
+                                txn_id: a.txn_id,
+                                frame_len,
+                            });
+                        }
+                        Ok(CoveredFrame::Skip { frame_len })
+                    }
+                    Some(KIND_TXN_COMMIT) => {
+                        if let Ok(WalFrame::TxnCommit(tc)) = decode_wal_frame(payload) {
+                            return Ok(CoveredFrame::CommitDone {
+                                txn_id: tc.txn_id,
+                                frame_len,
+                            });
+                        }
+                        Ok(CoveredFrame::Skip { frame_len })
+                    }
+                    _ => Ok(CoveredFrame::Skip { frame_len }),
+                }
+            })?;
+            match step {
+                CoveredFrame::Chunk {
+                    txn_id,
+                    chunk_no,
+                    loc,
+                    frame_len,
+                } => {
+                    self.chunk_index
+                        .entry(txn_id)
+                        .or_default()
+                        .insert(chunk_no, loc);
+                    pos += frame_len;
+                }
+                CoveredFrame::Abort { txn_id, frame_len }
+                | CoveredFrame::CommitDone { txn_id, frame_len } => {
+                    self.chunk_index.remove(&txn_id);
+                    pos += frame_len;
+                }
+                CoveredFrame::Skip { frame_len } => pos += frame_len,
+                CoveredFrame::Stop => break,
+            }
+        }
+        Ok(())
+    }
+
     fn open_next_segment(&mut self) -> Result<OpenSegmentOutcome> {
         let after = self.after;
         while self.next < self.segments.len() {
@@ -1110,7 +1285,9 @@ impl<'a> WalReader<'a> {
             self.next += 1;
             let last = i + 1 == self.segments.len();
             if !last && self.segments[i + 1].0 <= after.next() {
-                continue; // every record here is <= after
+                let name = self.segments[i].1.clone();
+                self.scan_covered_segment_for_chunks(&name)?;
+                continue; // every timestamped record here is <= after
             }
             let (name_ts, name) = self.segments[i].clone();
             let file = self.vfs.open_read(&name)?;
@@ -1215,6 +1392,8 @@ impl<'a> WalReader<'a> {
                 Valid {
                     frame: Box<WalFrame>,
                     frame_len: u64,
+                    payload_len: u32,
+                    payload_crc: u32,
                 },
                 Invalid,
             }
@@ -1227,16 +1406,28 @@ impl<'a> WalReader<'a> {
                 if let Some(e) = payload_format_error(&name, payload) {
                     return Err(e);
                 }
+                let payload_crc = if payload.get(1) == Some(&KIND_TXN_CHUNK) {
+                    crate::crc32c(payload)
+                } else {
+                    0
+                };
                 let frame = decode_wal_frame(payload)
                     .map_err(|reason| corrupted_at(&name, pos, format!("record: {reason}")))?;
                 Ok(DecodedFrame::Valid {
                     frame: Box::new(frame),
                     frame_len: (FRAME_HEADER + plen) as u64,
+                    payload_len: plen as u32,
+                    payload_crc,
                 })
             })?;
 
             match decoded {
-                DecodedFrame::Valid { frame, frame_len } => match *frame {
+                DecodedFrame::Valid {
+                    frame,
+                    frame_len,
+                    payload_len,
+                    payload_crc,
+                } => match *frame {
                     WalFrame::Single(record) => {
                         let ts = record.commit_ts();
                         if ts != seg.seg_next {
@@ -1257,6 +1448,7 @@ impl<'a> WalReader<'a> {
                                 record,
                                 file: name,
                                 offset: pos,
+                                chunks: Vec::new(),
                             })));
                         }
                     }
@@ -1283,6 +1475,7 @@ impl<'a> WalReader<'a> {
                             record: Record::Commit(commit),
                             file: name.clone(),
                             offset: pos,
+                            chunks: Vec::new(),
                         });
                         if cat_ts > after {
                             self.expected = commit_ts;
@@ -1291,11 +1484,102 @@ impl<'a> WalReader<'a> {
                                 record: Record::Catalog(cat),
                                 file: name,
                                 offset: pos,
+                                chunks: Vec::new(),
                             })));
                         }
                         if commit_ts > after {
                             self.expected = next_commit_ts;
                             return Ok(FrameStep::Entry(commit_entry));
+                        }
+                    }
+                    WalFrame::TxnChunk(chunk) => {
+                        // Outside the dense-timestamp rule (ADR-0081): index by `(txn_id, chunk_no)`
+                        // and advance file position without advancing `seg.seg_next`.
+                        let loc = ChunkLoc {
+                            file: name,
+                            payload_offset: pos + FRAME_HEADER as u64,
+                            payload_len,
+                            payload_crc,
+                        };
+                        self.chunk_index
+                            .entry(chunk.txn_id)
+                            .or_default()
+                            .insert(chunk.chunk_no, loc);
+                        seg.pos = pos + frame_len;
+                    }
+                    WalFrame::TxnAbort(abort) => {
+                        // Outside the dense-timestamp rule (ADR-0081): discard buffered chunks.
+                        self.chunk_index.remove(&abort.txn_id);
+                        seg.pos = pos + frame_len;
+                    }
+                    WalFrame::TxnCommit(tc) => {
+                        let ts = tc.commit_ts;
+                        if ts != seg.seg_next {
+                            return Err(corrupted_at(
+                                &name,
+                                pos,
+                                format!("record {ts}, expected {}", seg.seg_next),
+                            ));
+                        }
+                        let next_ts = ts.checked_next().ok_or_else(|| {
+                            corrupted_at(&name, pos, format!("record ts {ts} overflows u64::MAX"))
+                        })?;
+                        seg.seg_next = next_ts;
+                        seg.pos = pos + frame_len;
+                        let indexed = self.chunk_index.remove(&tc.txn_id).unwrap_or_default();
+                        if ts > after {
+                            // Verify exact chunk count `0..chunk_count` and running CRC (ADR-0081).
+                            if indexed.len() != tc.chunk_count as usize {
+                                return Err(corrupted_at(
+                                    &name,
+                                    pos,
+                                    format!(
+                                        "chunked commit {} (txn {}) expected {} chunks, found {}",
+                                        ts,
+                                        tc.txn_id,
+                                        tc.chunk_count,
+                                        indexed.len()
+                                    ),
+                                ));
+                            }
+                            let mut chunks = Vec::with_capacity(tc.chunk_count as usize);
+                            let mut running_crc = 0u32;
+                            for expected_no in 0..tc.chunk_count {
+                                let Some(loc) = indexed.get(&expected_no) else {
+                                    return Err(corrupted_at(
+                                        &name,
+                                        pos,
+                                        format!(
+                                            "chunked commit {} (txn {}) missing chunk {}",
+                                            ts, tc.txn_id, expected_no
+                                        ),
+                                    ));
+                                };
+                                running_crc = accumulate_chunks_crc(running_crc, loc.payload_crc);
+                                chunks.push(loc.clone());
+                            }
+                            if running_crc != tc.chunks_crc {
+                                return Err(corrupted_at(
+                                    &name,
+                                    pos,
+                                    format!(
+                                        "chunked commit {} (txn {}) chunks CRC mismatch: got {running_crc:#x}, expected {:#x}",
+                                        ts, tc.txn_id, tc.chunks_crc
+                                    ),
+                                ));
+                            }
+                            self.expected = next_ts;
+                            return Ok(FrameStep::Entry(Box::new(WalEntry {
+                                record: Record::Commit(CommitRecord {
+                                    commit_ts: tc.commit_ts,
+                                    txn_id: tc.txn_id,
+                                    catalog_version: tc.catalog_version,
+                                    mutations: tc.mutations,
+                                }),
+                                file: name,
+                                offset: pos,
+                                chunks,
+                            })));
                         }
                     }
                 },
@@ -1938,6 +2222,95 @@ impl WalWriter {
         Ok(())
     }
 
+    /// Appends one chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081) without
+    /// syncing or advancing `appended_through`. Returns `(payload_crc, segment_first_commit_ts)`
+    /// so the caller can fold `payload_crc` into `chunks_crc` and retain the segment until commit
+    /// or abort.
+    ///
+    /// # Errors
+    ///
+    /// `TransactionTooLarge` if the encoded chunk exceeds [`MAX_CHUNK`]; `Poisoned` after an
+    /// earlier WAL failure; `CommitOutcomeUnknown` if the write fails (poisons the writer).
+    pub fn append_chunk(&mut self, chunk: &TxnChunkRecord) -> Result<(u32, Timestamp)> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        let payload = encode_txn_chunk(chunk);
+        if payload.len() > MAX_CHUNK {
+            return Err(Error::TransactionTooLarge {
+                size: payload.len(),
+            });
+        }
+        let crc = crate::crc32c(&payload);
+        let seg_ts = self.write_untracked(&payload).map_err(|_| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })?;
+        Ok((crc, seg_ts))
+    }
+
+    /// Appends an optional abort marker (`KIND_TXN_ABORT`, ADR-0081) without syncing or advancing
+    /// `appended_through`.
+    pub fn append_abort(&mut self, txn_id: TxnId) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        let payload = encode_txn_abort(&TxnAbortRecord { txn_id });
+        self.write_untracked(&payload).map(|_| ()).map_err(|_| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })
+    }
+
+    /// Appends the final timestamped commit frame of a chunked transaction (`KIND_TXN_COMMIT`,
+    /// ADR-0081) without syncing it (group commit syncs it via [`WalWriter::sync_point`]).
+    pub fn append_txn_commit_unsynced(&mut self, commit: &TxnCommitRecord) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        let payload = encode_txn_commit(commit);
+        if payload.len() > MAX_RECORD {
+            return Err(Error::TransactionTooLarge {
+                size: payload.len(),
+            });
+        }
+        let ts = commit.commit_ts;
+        self.write(&payload, ts, ts).map_err(|_| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })
+    }
+
+    fn write_untracked(&mut self, payload: &[u8]) -> Result<Timestamp> {
+        let framed_len = (FRAME_HEADER + payload.len()) as u64;
+        let next_ts = self.appended_through.next();
+        let rollover = self.frames > 0
+            && next_ts > self.header.first_commit_ts
+            && self.len + framed_len > self.current_segment_size;
+        let mut synced = Duration::ZERO;
+        if rollover {
+            #[cfg(feature = "testing")]
+            self.mark(Phase::Rollover);
+            synced = self
+                .shared
+                .sync(self.handle.as_ref(), self.appended_through)?;
+            self.next_segment(next_ts)?;
+        }
+        let framed = self.header.frame(payload, self.synced_through());
+        #[cfg(feature = "testing")]
+        self.mark(Phase::Append);
+        self.file.append(&framed)?;
+        self.last = LastWrite {
+            sync: synced,
+            rollover,
+        };
+        self.len += framed.len() as u64;
+        self.frames += 1;
+        self.appended
+            .fetch_add(framed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.header.first_commit_ts)
+    }
+
     /// Advances the WAL past `synced_ts` (made durable directly in the manifest, e.g. by a bulk
     /// load): syncs the current segment if non-empty, opens a fresh segment starting at
     /// `synced_ts + 1`, and raises `appended_through` and `durable` to `synced_ts`.
@@ -2046,7 +2419,9 @@ impl WalWriter {
 
     fn write(&mut self, payload: &[u8], first_ts: Timestamp, last_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
-        let rollover = self.frames > 0 && self.len + framed_len > self.current_segment_size;
+        let rollover = self.frames > 0
+            && self.len + framed_len > self.current_segment_size
+            && first_ts > self.header.first_commit_ts;
         let mut synced = Duration::ZERO;
         if rollover {
             #[cfg(feature = "testing")]
@@ -3037,7 +3412,8 @@ mod tests {
             (false, 4),
             (false, 5),
             (false, 6),
-            (false, 8),
+            (false, 7),
+            (false, 9),
             (false, 255),
             (true, 1),
             (true, 2),
@@ -3087,14 +3463,14 @@ mod tests {
     }
 
     /// A segment of a newer
-    /// binary (a valid header CRC, format byte 8) and a CRC-valid frame of payload format 7 are
+    /// binary (a valid header CRC, format byte 9) and a CRC-valid frame of payload format 8 are
     /// `UnsupportedFormat`; a newer segment holds data, whatever follows; a torn last segment
     /// whose format byte is high but whose header CRC is invalid keeps the torn-header handling.
     #[test]
     fn newer_formats_are_refused_and_torn_headers_stay_torn() {
         let first = segment_name(Timestamp::new(1));
         let mut newer = SegmentHeader::new(Timestamp::new(1), 9).encode();
-        crate::testing::patch_segment_format(&mut newer, 8);
+        crate::testing::patch_segment_format(&mut newer, 9);
         for tail in [vec![0u8; 40], vec![1u8; 40]] {
             let vfs = SimVfs::new(1);
             let mut bytes = newer.clone();
@@ -3104,7 +3480,7 @@ mod tests {
             f.sync().unwrap();
             let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
             assert!(
-                unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, 8),
+                unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, 9),
                 "{e:?}"
             );
             // Review of items 2–3: a directory holding it holds data (no create deletes it).
@@ -3117,7 +3493,7 @@ mod tests {
         let vfs = SimVfs::new(2);
         crate::testing::write_segment(&vfs, &[rec(1, 10)], 0, None).unwrap();
         let mut torn = SegmentHeader::new(Timestamp::new(2), 9).encode();
-        crate::testing::patch_segment_format(&mut torn, 8);
+        crate::testing::patch_segment_format(&mut torn, 9);
         torn[24] ^= 1;
         torn.extend_from_slice(&[0; 40]);
         let mut f = vfs.create(&segment_name(Timestamp::new(2))).unwrap();
@@ -3128,7 +3504,7 @@ mod tests {
             timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
             vec![1]
         );
-        // Payload format 7 in a valid format 7 frame: refused.
+        // Payload format 8 in a valid format 8 frame: refused.
         let vfs = SimVfs::new(3);
         let header = SegmentHeader::new(Timestamp::new(1), 5);
         let mut payload = encode_record(&rec(1, 10));
@@ -3140,7 +3516,7 @@ mod tests {
         f.sync().unwrap();
         let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
         assert!(
-            unsupported(&e, &first, rizzdb_core::FormatKind::RecordPayload, 7),
+            unsupported(&e, &first, rizzdb_core::FormatKind::RecordPayload, 8),
             "{e:?}"
         );
     }
@@ -3557,7 +3933,7 @@ mod tests {
     fn segment_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
-        let mut expected = b"RZWAL\0\0\x07".to_vec();
+        let mut expected = b"RZWAL\0\0\x08".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let crc = crate::crc32c(&expected);
@@ -3575,7 +3951,7 @@ mod tests {
         }
         // A header of another format byte parses to nothing, its CRC valid or not
         // (the reader refuses it, `segments_of_another_format_are_refused`).
-        for format in [0u8, 1, 2, 6, 8, 255] {
+        for format in [0u8, 1, 2, 7, 9, 255] {
             let mut other = bytes.clone();
             crate::testing::patch_segment_format(&mut other, format);
             assert_eq!(SegmentHeader::parse(&other), None, "format {format}");
@@ -4223,7 +4599,7 @@ mod review_b4_tests {
             ("tag 1".to_owned(), catalog(4, 1), None),
             ("tag 7".to_owned(), catalog(4, 7), None),
         ];
-        for found in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
             cases.push((
                 format!("payload {found}"),
                 payload_as(4, found),
@@ -4243,7 +4619,7 @@ mod review_b4_tests {
                         file,
                         kind: rizzdb_core::FormatKind::RecordPayload,
                         found,
-                        expected: 6,
+                        expected: 7,
                     }),
                     Some(f),
                 ) => assert_eq!((file, found), (name, u32::from(f)), "{what}"),

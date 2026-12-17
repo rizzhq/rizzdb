@@ -507,6 +507,12 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
         self.budget
     }
 
+    /// Whether no sidecar indexes are registered (lock-free atomic load).
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+
     /// Exact resident heap estimate across all live sidecars (also refreshing cached byte
     /// estimates). `O(1)` when no sidecar exists.
     pub(crate) fn memory_bytes(&self) -> usize {

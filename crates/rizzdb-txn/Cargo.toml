@@ -14,6 +14,7 @@ rizzdb-core.workspace = true
 rizzdb-index.workspace = true
 rizzdb-log.workspace = true
 rizzdb-lsm.workspace = true
+roaring.workspace = true
 
 # Phase 29a (criterion 4): the loom models drive the loom switch (`rizzdb_sync::sync`), and the
 # dev-dependency on itself below builds the plain library under `--cfg loom` too.

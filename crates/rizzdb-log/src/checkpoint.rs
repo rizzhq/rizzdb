@@ -194,16 +194,18 @@ struct OpenLog {
     edits: u64,
 }
 
-/// One registered hold (ADR-0040): the held manifest's files
+/// One registered hold (ADR-0040, ADR-0081): the held manifest's files
 /// and the WAL it needs.
 #[derive(Clone, Debug)]
 struct Held {
     files: std::collections::HashSet<FileId>,
     min_replay_from: Timestamp,
+    /// When `Some(ts)`, this hold is automatically released once `current.min_replay_from() >= ts`.
+    release_at: Option<Timestamp>,
 }
 
-/// The holds of one checkpointer, shared with each [`FileHold`] (a leaf lock: O(1) per
-/// registration and release, O(holds) per cleanup read; nothing is locked under it).
+/// The holds of one checkpointer, shared with each [`FileHold`] and [`WalHold`] (a leaf lock:
+/// O(1) per registration and release, O(holds) per cleanup read; nothing is locked under it).
 #[derive(Clone, Debug)]
 struct Holds(Arc<Mutex<(u64, BTreeMap<u64, Held>)>>);
 
@@ -216,6 +218,64 @@ impl Default for Holds {
 impl Holds {
     fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Held>)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Cloneable handle to register WAL-only retention holds for in-flight and committed chunked
+/// transactions (`ADR-0081`) without acquiring the manifest mutex.
+#[derive(Clone, Debug)]
+pub struct WalHoldPool {
+    holds: Holds,
+}
+
+impl WalHoldPool {
+    /// Pins WAL segments needed to replay from `min_replay_from` until the returned [`WalHold`]
+    /// is dropped or converted via [`WalHold::retain_until_flushed`].
+    pub fn hold_wal(&self, min_replay_from: Timestamp) -> WalHold {
+        let mut holds = self.holds.lock();
+        holds.0 += 1;
+        let id = holds.0;
+        holds.1.insert(
+            id,
+            Held {
+                files: std::collections::HashSet::new(),
+                min_replay_from,
+                release_at: None,
+            },
+        );
+        drop(holds);
+        WalHold {
+            id: Some(id),
+            holds: self.holds.clone(),
+        }
+    }
+}
+
+/// RAII guard pinning WAL segments for an in-flight chunked transaction (`ADR-0081`).
+#[derive(Debug)]
+pub struct WalHold {
+    id: Option<u64>,
+    holds: Holds,
+}
+
+impl WalHold {
+    /// Converts this in-flight hold into a post-commit hold that stays active until the
+    /// checkpointer's `min_replay_from` reaches or exceeds `commit_ts`.
+    pub fn retain_until_flushed(mut self, commit_ts: Timestamp) {
+        if let Some(id) = self.id.take() {
+            let mut holds = self.holds.lock();
+            if let Some(h) = holds.1.get_mut(&id) {
+                h.release_at = Some(commit_ts);
+            }
+        }
+    }
+}
+
+impl Drop for WalHold {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.holds.lock().1.remove(&id);
+        }
     }
 }
 
@@ -574,6 +634,7 @@ impl Checkpointer {
             Held {
                 files,
                 min_replay_from,
+                release_at: None,
             },
         );
         drop(holds);
@@ -581,6 +642,14 @@ impl Checkpointer {
             id,
             manifest: self.current.clone(),
             min_replay_from,
+            holds: self.holds.clone(),
+        }
+    }
+
+    /// Returns a cloneable [`WalHoldPool`] for pinning WAL segments of chunked transactions
+    /// (`ADR-0081`) without taking the manifest mutex.
+    pub fn wal_hold_pool(&self) -> WalHoldPool {
+        WalHoldPool {
             holds: self.holds.clone(),
         }
     }
@@ -1155,8 +1224,12 @@ impl Checkpointer {
             self.stats.deleted += removed;
         }
 
+        let current_min_replay = self.current.min_replay_from();
         let (held, held_replay) = {
-            let holds = self.holds.lock();
+            let mut holds = self.holds.lock();
+            holds
+                .1
+                .retain(|_, h| h.release_at.is_none_or(|ts| current_min_replay < ts));
             let files: std::collections::HashSet<FileId> = holds
                 .1
                 .values()
@@ -1238,7 +1311,9 @@ impl Checkpointer {
         }
         let leftovers: Vec<&String> = names
             .iter()
-            .filter(|n| parse_checkpoint_name(n).is_some() || is_p0_temporary(n))
+            .filter(|n| {
+                parse_checkpoint_name(n).is_some() || is_p0_temporary(n) || is_txn_spill_name(n)
+            })
             .collect();
         if leftovers.is_empty() {
             return Ok(());
@@ -1351,6 +1426,23 @@ fn is_create_leftover(name: &str) -> bool {
 fn is_p0_temporary(name: &str) -> bool {
     name.strip_suffix(".tmp")
         .is_some_and(|base| parse_checkpoint_name(base).is_some())
+}
+
+/// Whether `name` is a private spilled write-set run (`txn-spill-<16hex>-<8hex>.tmp`, ADR-0081).
+pub fn is_txn_spill_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("txn-spill-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((txn_hex, seq_hex)) = rest.split_once('-') else {
+        return false;
+    };
+    txn_hex.len() == 16
+        && seq_hex.len() == 8
+        && txn_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && seq_hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Bootstrap in format 2 (ADR-0018): refuses a directory that holds a database

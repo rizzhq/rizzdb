@@ -45,6 +45,68 @@ enum Entry {
     BulkLoad(TableId),
 }
 
+/// Compact conflict summary recorded for one chunked transaction (`ADR-0081`).
+#[derive(Debug)]
+pub(crate) struct ChunkedCommitConflict {
+    pub commit_ts: Timestamp,
+    /// Per-table roaring bitmap of modified `RowId.sequence` values (`<= u32::MAX`).
+    pub rows: HashMap<TableId, roaring::RoaringBitmap>,
+    /// Tables with any modified `RowId.sequence > u32::MAX` (conservative row-conflict fallback).
+    pub overflow_tables: std::collections::HashSet<TableId>,
+    /// Tables where primary keys or unique-index tuples were touched (conservative key-conflict
+    /// filter; false positives are safe under FCW).
+    pub key_tables: std::collections::HashSet<TableId>,
+    /// Approximate heap bytes for O(1) `ConflictTable::heap_bytes` accounting.
+    pub approx_bytes: usize,
+}
+
+impl ChunkedCommitConflict {
+    pub(crate) fn new(commit_ts: Timestamp) -> Self {
+        Self {
+            commit_ts,
+            rows: HashMap::new(),
+            overflow_tables: std::collections::HashSet::new(),
+            key_tables: std::collections::HashSet::new(),
+            approx_bytes: 0,
+        }
+    }
+
+    pub(crate) fn note_row(&mut self, table: TableId, row: RowId) {
+        if let Ok(seq) = u32::try_from(row.sequence) {
+            self.rows.entry(table).or_default().insert(seq);
+        } else {
+            self.overflow_tables.insert(table);
+        }
+    }
+
+    pub(crate) fn note_key_table(&mut self, table: TableId) {
+        self.key_tables.insert(table);
+    }
+
+    pub(crate) fn finalize_bytes(&mut self) {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.rows.len() * 64
+            + self.overflow_tables.len() * 16
+            + self.key_tables.len() * 16;
+        for bm in self.rows.values() {
+            bytes = bytes.saturating_add(bm.serialized_size());
+        }
+        self.approx_bytes = bytes;
+    }
+
+    fn contains_row(&self, table: TableId, row: RowId) -> bool {
+        if self.overflow_tables.contains(&table) {
+            return true;
+        }
+        let Some(bm) = self.rows.get(&table) else {
+            return false;
+        };
+        u32::try_from(row.sequence)
+            .ok()
+            .is_some_and(|s| bm.contains(s))
+    }
+}
+
 /// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
 /// section (inside the commit mutex), so it has no lock of its own.
 #[derive(Debug, Default)]
@@ -62,6 +124,10 @@ pub(crate) struct ConflictTable {
     /// Last direct-run `bulk_load` timestamp per table (ADR-0051): any transaction with
     /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
     bulk_loaded: HashMap<TableId, Timestamp>,
+    /// Compact conflict summaries of chunked commits, in commit order (`ADR-0081`).
+    chunked: VecDeque<ChunkedCommitConflict>,
+    /// Approximate heap bytes across `chunked`.
+    chunked_bytes: usize,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
     /// Entries recorded and not yet pruned: `record` adds what it pushed, `prune` subtracts
@@ -104,6 +170,7 @@ impl ConflictTable {
             + self.key_entries * key_slot
             + self.key_payload_bytes
             + self.bulk_loaded.len() * bulk_slot
+            + self.chunked_bytes
             + self.by_ts.len() * bucket_slot
             + self.owed * std::mem::size_of::<Entry>()
     }
@@ -191,6 +258,111 @@ impl ConflictTable {
             .push_back((load_ts, vec![Entry::BulkLoad(table)]));
     }
 
+    /// Records a compact conflict summary for one chunked commit (`ADR-0081`), O(1) under the
+    /// commit lock.
+    pub fn record_chunked(&mut self, mut summary: ChunkedCommitConflict) {
+        debug_assert!(
+            self.chunked
+                .back()
+                .is_none_or(|c| c.commit_ts < summary.commit_ts),
+            "chunked commits are recorded in order"
+        );
+        if summary.approx_bytes == 0 {
+            summary.finalize_bytes();
+        }
+        self.chunked_bytes = self.chunked_bytes.saturating_add(summary.approx_bytes);
+        self.chunked.push_back(summary);
+    }
+
+    /// Validates a chunked transaction's compact conflict summary against all commits after
+    /// `read_ts` in `O(concurrent commits)` time (`ADR-0081`).
+    pub fn find_chunked_conflict(
+        &self,
+        summary: &ChunkedCommitConflict,
+        read_ts: Timestamp,
+    ) -> Option<(TableId, rizzdb_core::ConflictTarget)> {
+        for &t in summary
+            .rows
+            .keys()
+            .chain(&summary.overflow_tables)
+            .chain(&summary.key_tables)
+        {
+            if self.table_bulk_loaded_after(t, read_ts) {
+                return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+            }
+        }
+        // Row-level conflicts against small commits after `read_ts`.
+        // Newly inserted `RowId`s are unique and never appear in `self.rows`, so
+        // `summary.contains_row` matches only rewritten (updated/deleted) rows.
+        for (&(t, row), &ts) in &self.rows {
+            if ts > read_ts && summary.contains_row(t, row) {
+                return Some((t, rizzdb_core::ConflictTarget::Row(row)));
+            }
+        }
+        // Key-level conflicts against small commits after `read_ts` on tables where the chunked
+        // transaction touched primary or unique-index keys.
+        for (&(t, space), map) in &self.keys {
+            if !summary.key_tables.contains(&t) {
+                continue;
+            }
+            let _ = space;
+            for (k, &ts) in map {
+                if ts > read_ts {
+                    return Some((t, rizzdb_core::ConflictTarget::Key(k.clone())));
+                }
+            }
+        }
+        // Conflicts against earlier chunked commits after `read_ts`.
+        for earlier in self
+            .chunked
+            .iter()
+            .rev()
+            .take_while(|c| c.commit_ts > read_ts)
+        {
+            for (&t, bm) in &summary.rows {
+                if earlier.overflow_tables.contains(&t) {
+                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                }
+                if let Some(ebm) = earlier.rows.get(&t)
+                    && !bm.is_disjoint(ebm)
+                {
+                    let seq = bm.iter().find(|s| ebm.contains(*s)).unwrap_or(0);
+                    return Some((
+                        t,
+                        rizzdb_core::ConflictTarget::Row(RowId::new(u64::from(seq))),
+                    ));
+                }
+            }
+            for &t in &summary.overflow_tables {
+                if earlier.overflow_tables.contains(&t) || earlier.rows.contains_key(&t) {
+                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                }
+            }
+            for &t in &summary.key_tables {
+                if earlier.key_tables.contains(&t) {
+                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                }
+            }
+        }
+        None
+    }
+
+    fn chunked_row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
+        self.chunked
+            .iter()
+            .rev()
+            .take_while(|c| c.commit_ts > read_ts)
+            .any(|c| c.contains_row(table, row))
+    }
+
+    fn chunked_key_changed_after(&self, table: TableId, read_ts: Timestamp) -> bool {
+        self.chunked
+            .iter()
+            .rev()
+            .take_while(|c| c.commit_ts > read_ts)
+            .any(|c| c.key_tables.contains(&table))
+    }
+
     /// Whether `table` had a direct-run `bulk_load` after `read_ts`.
     pub fn table_bulk_loaded_after(&self, table: TableId, read_ts: Timestamp) -> bool {
         self.bulk_loaded.get(&table).is_some_and(|ts| *ts > read_ts)
@@ -220,18 +392,21 @@ impl ConflictTable {
     pub fn row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.rows.get(&(table, row)).is_some_and(|ts| *ts > read_ts)
+            || self.chunked_row_changed_after(table, row, read_ts)
     }
 
     /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
     pub fn key_changed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::Primary), key, read_ts)
+            || self.chunked_key_changed_after(table, read_ts)
     }
 
     /// Whether primary key `key` was freed (deleted) or `table` bulk-loaded after `read_ts`.
     pub fn pk_freed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::PrimaryFreed), key, read_ts)
+            || self.chunked_key_changed_after(table, read_ts)
     }
 
     /// Whether any commit asserted existence of primary key `key` after `read_ts`.
@@ -250,6 +425,7 @@ impl ConflictTable {
     ) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
+            || self.chunked_key_changed_after(table, read_ts)
     }
 
     /// Whether unique-index tuple `key` was freed (deleted or updated away from) or `table`
@@ -263,6 +439,7 @@ impl ConflictTable {
     ) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.space_changed_after((table, KeySpace::IndexFreed(index)), key, read_ts)
+            || self.chunked_key_changed_after(table, read_ts)
     }
 
     /// Whether any commit asserted existence of unique-index tuple `key` after `read_ts`.
@@ -298,6 +475,14 @@ impl ConflictTable {
             rizzdb_sync::locks::in_commit_section(),
             "the recent-change table is pruned only inside the commit section"
         );
+        while let Some(front) = self.chunked.front() {
+            if front.commit_ts > horizon {
+                break;
+            }
+            if let Some(removed) = self.chunked.pop_front() {
+                self.chunked_bytes = self.chunked_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
         let mut popped = 0;
         while popped < max {
             let Some((ts, entries)) = self.by_ts.front_mut() else {

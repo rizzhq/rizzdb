@@ -738,7 +738,7 @@ impl crate::Txn<'_> {
                                 .unwrap_or(Value::Null),
                         )
                     }
-                    WriteOp::Delete(..) => None,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
                 };
                 map.insert(doc_id, val);
             } else {

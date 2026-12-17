@@ -1,0 +1,979 @@
+//! Private disk-backed spilled write set for large transactions (`ADR-0081`).
+//!
+//! When a transaction's in-memory write set exceeds `EngineConfig::write_set_spill_bytes`, its
+//! sorted `(TableId, RowId) -> WriteOp` map and `own_keys` map are flushed to private sorted
+//! block files (`txn-spill-<txn_id:016x>-<seq:08x>.tmp`) on the engine's [`Vfs`]. Reads inside
+//! the transaction merge in-memory writes and private runs newest-first. More than
+//! [`MAX_SPILL_RUNS`] runs are merged into one. Dropping [`SpilledWriteSet`] deletes all private
+//! files, and crash recovery deletes any leftovers via `is_txn_spill_name`.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::Arc;
+
+use rizzdb_core::{ColumnId, Error, Key, Result, RowId, TableId, Timestamp, TxnId};
+use rizzdb_log::Vfs;
+use rizzdb_log::codec::{Reader, Writer, get_row, get_row_id, put_row, put_row_id};
+
+use super::WriteOp;
+
+/// Target uncompressed block size for private spill runs (64 KiB).
+const SPILL_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum private runs kept before merging into a single sorted run (`ADR-0081`).
+const MAX_SPILL_RUNS: usize = 8;
+
+fn spill_filename(txn_id: TxnId, seq: u32) -> String {
+    format!("txn-spill-{:016x}-{seq:08x}.tmp", txn_id.get())
+}
+
+fn spill_corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
+    Error::StorageCorrupted {
+        file: file.to_owned(),
+        offset,
+        reason: reason.into(),
+    }
+}
+
+fn encode_write_entry(w: &mut Writer, table: TableId, id: RowId, op: &WriteOp) {
+    w.u32(table.get());
+    put_row_id(w, id);
+    match op {
+        WriteOp::Insert(row) => {
+            w.u8(0);
+            put_row(w, row);
+        }
+        WriteOp::Update(row, prev_len) => {
+            w.u8(1);
+            w.u32(*prev_len);
+            put_row(w, row);
+        }
+        WriteOp::Delete(key, prev_len) => {
+            w.u8(2);
+            w.u32(*prev_len);
+            match key {
+                Some(k) => {
+                    w.u8(1);
+                    w.len(k.as_bytes().len());
+                    w.raw(k.as_bytes());
+                }
+                None => w.u8(0),
+            }
+        }
+        WriteOp::Patch(row, changed, prev_len, base_ts) => {
+            w.u8(3);
+            w.u32(*prev_len);
+            w.u64(base_ts.get());
+            w.len(changed.len());
+            for c in changed {
+                w.u16(c.get());
+            }
+            put_row(w, row);
+        }
+        WriteOp::Cancelled => {
+            w.u8(4);
+        }
+    }
+}
+
+fn decode_write_entry(
+    r: &mut Reader<'_>,
+) -> std::result::Result<(TableId, RowId, WriteOp), String> {
+    let table = TableId::new(r.u32()?);
+    let id = get_row_id(r)?;
+    let op = match r.u8()? {
+        0 => WriteOp::Insert(get_row(r)?),
+        1 => {
+            let prev_len = r.u32()?;
+            WriteOp::Update(get_row(r)?, prev_len)
+        }
+        2 => {
+            let prev_len = r.u32()?;
+            let key = match r.u8()? {
+                0 => None,
+                1 => {
+                    let len = r.u32()? as usize;
+                    Some(Key::from_bytes(r.bytes(len)?))
+                }
+                t => return Err(format!("invalid delete key tag {t}")),
+            };
+            WriteOp::Delete(key, prev_len)
+        }
+        3 => {
+            let prev_len = r.u32()?;
+            let base_ts = Timestamp::new(r.u64()?);
+            let n = r.count(2)?;
+            let mut changed = Vec::with_capacity(n);
+            for _ in 0..n {
+                changed.push(ColumnId::new(r.u16()?));
+            }
+            let row = get_row(r)?;
+            WriteOp::Patch(row, changed, prev_len, base_ts)
+        }
+        4 => WriteOp::Cancelled,
+        t => return Err(format!("invalid write-op tag {t}")),
+    };
+    Ok((table, id, op))
+}
+
+fn encode_key_entry(w: &mut Writer, table: TableId, key: &Key, count: u32, row_id: RowId) {
+    w.u32(table.get());
+    w.len(key.as_bytes().len());
+    w.raw(key.as_bytes());
+    w.u32(count);
+    put_row_id(w, row_id);
+}
+
+fn decode_key_entry(r: &mut Reader<'_>) -> std::result::Result<(TableId, Key, u32, RowId), String> {
+    let table = TableId::new(r.u32()?);
+    let len = r.u32()? as usize;
+    let key = Key::from_bytes(r.bytes(len)?);
+    let count = r.u32()?;
+    let row_id = get_row_id(r)?;
+    Ok((table, key, count, row_id))
+}
+
+/// One sorted private spill file of `(TableId, RowId) -> WriteOp` blocks.
+#[derive(Debug)]
+struct SpillRun {
+    file: String,
+    /// Sparse index: `(first_key_in_block, byte_offset, byte_len)`.
+    blocks: Vec<((TableId, RowId), u64, u32)>,
+}
+
+impl SpillRun {
+    fn write_from_iter(
+        vfs: &dyn Vfs,
+        file: String,
+        iter: impl Iterator<Item = Result<(TableId, RowId, WriteOp)>>,
+    ) -> Result<Self> {
+        let mut f = vfs.create(&file)?;
+        let mut blocks = Vec::new();
+        let mut offset = 0u64;
+        let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
+        let mut block_first: Option<(TableId, RowId)> = None;
+
+        let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+                           block: &mut Writer,
+                           block_first: &mut Option<(TableId, RowId)>,
+                           offset: &mut u64,
+                           blocks: &mut Vec<((TableId, RowId), u64, u32)>|
+         -> Result<()> {
+            let Some(first) = block_first.take() else {
+                return Ok(());
+            };
+            let bytes = std::mem::take(block).into_bytes();
+            let len = u32::try_from(bytes.len()).expect("spill block fits u32");
+            f.append(&bytes)?;
+            blocks.push((first, *offset, len));
+            *offset += u64::from(len);
+            Ok(())
+        };
+
+        for item in iter {
+            let (t, id, op) = item?;
+            if block_first.is_none() {
+                block_first = Some((t, id));
+            }
+            encode_write_entry(&mut block, t, id, &op);
+            if block.byte_len() >= SPILL_BLOCK_BYTES {
+                flush_block(
+                    &mut f,
+                    &mut block,
+                    &mut block_first,
+                    &mut offset,
+                    &mut blocks,
+                )?;
+            }
+        }
+        flush_block(
+            &mut f,
+            &mut block,
+            &mut block_first,
+            &mut offset,
+            &mut blocks,
+        )?;
+        drop(f);
+        Ok(Self { file, blocks })
+    }
+
+    fn get(&self, vfs: &dyn Vfs, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
+        if self.blocks.is_empty() {
+            return Ok(None);
+        }
+        let target = (t, id);
+        let idx = match self.blocks.binary_search_by_key(&target, |b| b.0) {
+            Ok(i) => i,
+            Err(0) => return Ok(None),
+            Err(i) => i - 1,
+        };
+        let (_, offset, len) = self.blocks[idx];
+        let rf = vfs.open_read(&self.file)?;
+        let bytes = rf.read_at(offset, len as usize)?;
+        let mut r = Reader::new(&bytes);
+        while r.remaining() > 0 {
+            let (et, eid, op) =
+                decode_write_entry(&mut r).map_err(|e| spill_corrupt(&self.file, offset, e))?;
+            if (et, eid) == target {
+                return Ok(Some(op));
+            }
+            if (et, eid) > target {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    fn cursor<'a>(&'a self, vfs: &'a dyn Vfs) -> Result<SpillRunCursor<'a>> {
+        let rf = if self.blocks.is_empty() {
+            None
+        } else {
+            Some(vfs.open_read(&self.file)?)
+        };
+        Ok(SpillRunCursor {
+            run: self,
+            rf,
+            next_block: 0,
+            buf: Vec::new(),
+            pos: 0,
+        })
+    }
+}
+
+struct SpillRunCursor<'a> {
+    run: &'a SpillRun,
+    rf: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    next_block: usize,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl SpillRunCursor<'_> {
+    fn next_item(&mut self) -> Result<Option<(TableId, RowId, WriteOp)>> {
+        loop {
+            if self.pos < self.buf.len() {
+                let slice = &self.buf[self.pos..];
+                let mut r = Reader::new(slice);
+                let item = decode_write_entry(&mut r)
+                    .map_err(|e| spill_corrupt(&self.run.file, self.pos as u64, e))?;
+                let consumed = slice.len() - r.remaining();
+                self.pos += consumed;
+                return Ok(Some(item));
+            }
+            if self.next_block >= self.run.blocks.len() {
+                return Ok(None);
+            }
+            let (_, offset, len) = self.run.blocks[self.next_block];
+            self.next_block += 1;
+            let rf = self.rf.as_ref().expect("open spill reader");
+            self.buf = rf.read_at(offset, len as usize)?;
+            self.pos = 0;
+        }
+    }
+}
+
+/// One sorted private spill file of `(TableId, Key) -> (u32, RowId)` blocks.
+#[derive(Debug)]
+struct KeySpillRun {
+    file: String,
+    blocks: Vec<((TableId, Key), u64, u32)>,
+}
+
+impl KeySpillRun {
+    fn write_from_sorted(
+        vfs: &dyn Vfs,
+        file: String,
+        iter: impl Iterator<Item = Result<(TableId, Key, u32, RowId)>>,
+    ) -> Result<Self> {
+        let mut f = vfs.create(&file)?;
+        let mut blocks = Vec::new();
+        let mut offset = 0u64;
+        let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
+        let mut block_first: Option<(TableId, Key)> = None;
+
+        let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+                           block: &mut Writer,
+                           block_first: &mut Option<(TableId, Key)>,
+                           offset: &mut u64,
+                           blocks: &mut Vec<((TableId, Key), u64, u32)>|
+         -> Result<()> {
+            let Some(first) = block_first.take() else {
+                return Ok(());
+            };
+            let bytes = std::mem::take(block).into_bytes();
+            let len = u32::try_from(bytes.len()).expect("key spill block fits u32");
+            f.append(&bytes)?;
+            blocks.push((first, *offset, len));
+            *offset += u64::from(len);
+            Ok(())
+        };
+
+        for item in iter {
+            let (t, key, count, row_id) = item?;
+            if block_first.is_none() {
+                block_first = Some((t, key.clone()));
+            }
+            encode_key_entry(&mut block, t, &key, count, row_id);
+            if block.byte_len() >= SPILL_BLOCK_BYTES {
+                flush_block(
+                    &mut f,
+                    &mut block,
+                    &mut block_first,
+                    &mut offset,
+                    &mut blocks,
+                )?;
+            }
+        }
+        flush_block(
+            &mut f,
+            &mut block,
+            &mut block_first,
+            &mut offset,
+            &mut blocks,
+        )?;
+        drop(f);
+        Ok(Self { file, blocks })
+    }
+
+    fn get(&self, vfs: &dyn Vfs, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
+        if self.blocks.is_empty() {
+            return Ok(None);
+        }
+        let idx = match self
+            .blocks
+            .binary_search_by(|(k, _, _)| k.0.cmp(&t).then_with(|| k.1.cmp(key)))
+        {
+            Ok(i) => i,
+            Err(0) => return Ok(None),
+            Err(i) => i - 1,
+        };
+        let (_, offset, len) = self.blocks[idx];
+        let rf = vfs.open_read(&self.file)?;
+        let bytes = rf.read_at(offset, len as usize)?;
+        let mut r = Reader::new(&bytes);
+        while r.remaining() > 0 {
+            let (et, ek, count, row_id) =
+                decode_key_entry(&mut r).map_err(|e| spill_corrupt(&self.file, offset, e))?;
+            match et.cmp(&t).then_with(|| ek.cmp(key)) {
+                std::cmp::Ordering::Equal => return Ok(Some((count, row_id))),
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn cursor<'a>(&'a self, vfs: &'a dyn Vfs) -> Result<KeySpillCursor<'a>> {
+        let rf = if self.blocks.is_empty() {
+            None
+        } else {
+            Some(vfs.open_read(&self.file)?)
+        };
+        Ok(KeySpillCursor {
+            run: self,
+            rf,
+            next_block: 0,
+            buf: Vec::new(),
+            pos: 0,
+        })
+    }
+}
+
+struct KeySpillCursor<'a> {
+    run: &'a KeySpillRun,
+    rf: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    next_block: usize,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl KeySpillCursor<'_> {
+    fn next_item(&mut self) -> Result<Option<(TableId, Key, u32, RowId)>> {
+        loop {
+            if self.pos < self.buf.len() {
+                let slice = &self.buf[self.pos..];
+                let mut r = Reader::new(slice);
+                let item = decode_key_entry(&mut r)
+                    .map_err(|e| spill_corrupt(&self.run.file, self.pos as u64, e))?;
+                let consumed = slice.len() - r.remaining();
+                self.pos += consumed;
+                return Ok(Some(item));
+            }
+            if self.next_block >= self.run.blocks.len() {
+                return Ok(None);
+            }
+            let (_, offset, len) = self.run.blocks[self.next_block];
+            self.next_block += 1;
+            let rf = self.rf.as_ref().expect("open key spill reader");
+            self.buf = rf.read_at(offset, len as usize)?;
+            self.pos = 0;
+        }
+    }
+}
+
+/// Heap item for k-way merge of write runs: smaller `(table, row_id)` first, then higher
+/// `priority` (newer run wins on tie).
+struct WriteMergeItem {
+    table: TableId,
+    row_id: RowId,
+    /// Higher = newer (`usize::MAX` for in-memory `writes`, `0..runs.len()` for spill runs).
+    priority: usize,
+    op: WriteOp,
+}
+
+impl PartialEq for WriteMergeItem {
+    fn eq(&self, other: &Self) -> bool {
+        (self.table, self.row_id, self.priority) == (other.table, other.row_id, other.priority)
+    }
+}
+impl Eq for WriteMergeItem {}
+
+impl Ord for WriteMergeItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order for BinaryHeap (min-heap on `(table, row_id)`, max-heap on `priority`).
+        other
+            .table
+            .cmp(&self.table)
+            .then_with(|| other.row_id.cmp(&self.row_id))
+            .then_with(|| self.priority.cmp(&other.priority))
+    }
+}
+
+impl PartialOrd for WriteMergeItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Streaming k-way merge over in-memory writes and spilled private runs, yielding each distinct
+/// `(TableId, RowId)` once with its newest [`WriteOp`] in strict ascending `(TableId, RowId)`
+/// order.
+pub(crate) struct MergedWriteIter<'a> {
+    mem: std::collections::btree_map::Iter<'a, (TableId, RowId), WriteOp>,
+    cursors: Vec<SpillRunCursor<'a>>,
+    heap: BinaryHeap<WriteMergeItem>,
+}
+
+impl<'a> MergedWriteIter<'a> {
+    fn new(
+        vfs: &'a dyn Vfs,
+        runs: &'a [SpillRun],
+        mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
+    ) -> Result<Self> {
+        let mut cursors = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
+        for (idx, run) in runs.iter().enumerate() {
+            let mut c = run.cursor(vfs)?;
+            if let Some((table, row_id, op)) = c.next_item()? {
+                heap.push(WriteMergeItem {
+                    table,
+                    row_id,
+                    priority: idx,
+                    op,
+                });
+            }
+            cursors.push(c);
+        }
+        let mut mem_iter = mem.iter();
+        if let Some((&(table, row_id), op)) = mem_iter.next() {
+            heap.push(WriteMergeItem {
+                table,
+                row_id,
+                priority: usize::MAX,
+                op: op.clone(),
+            });
+        }
+        Ok(Self {
+            mem: mem_iter,
+            cursors,
+            heap,
+        })
+    }
+
+    fn advance_source(&mut self, priority: usize) -> Result<()> {
+        if priority == usize::MAX {
+            if let Some((&(table, row_id), op)) = self.mem.next() {
+                self.heap.push(WriteMergeItem {
+                    table,
+                    row_id,
+                    priority: usize::MAX,
+                    op: op.clone(),
+                });
+            }
+        } else if let Some((table, row_id, op)) = self.cursors[priority].next_item()? {
+            self.heap.push(WriteMergeItem {
+                table,
+                row_id,
+                priority,
+                op,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_entry(&mut self) -> Result<Option<(TableId, RowId, WriteOp)>> {
+        let Some(top) = self.heap.pop() else {
+            return Ok(None);
+        };
+        let key = (top.table, top.row_id);
+        self.advance_source(top.priority)?;
+        // Discard any older versions of the same `(table, row_id)`.
+        while let Some(peek) = self.heap.peek() {
+            if (peek.table, peek.row_id) != key {
+                break;
+            }
+            let dup = self.heap.pop().expect("peeked");
+            self.advance_source(dup.priority)?;
+        }
+        Ok(Some((top.table, top.row_id, top.op)))
+    }
+}
+
+/// Private disk-backed spilled write set of one transaction (`ADR-0081`).
+pub(crate) struct SpilledWriteSet {
+    vfs: Arc<dyn Vfs>,
+    txn_id: TxnId,
+    next_seq: u32,
+    runs: Vec<SpillRun>,
+    key_runs: Vec<KeySpillRun>,
+    tables: std::collections::BTreeSet<TableId>,
+}
+
+impl std::fmt::Debug for SpilledWriteSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpilledWriteSet")
+            .field("txn_id", &self.txn_id)
+            .field("runs", &self.runs.len())
+            .field("key_runs", &self.key_runs.len())
+            .field("tables", &self.tables)
+            .finish()
+    }
+}
+
+impl Drop for SpilledWriteSet {
+    fn drop(&mut self) {
+        for r in &self.runs {
+            let _ = self.vfs.remove(&r.file);
+        }
+        for r in &self.key_runs {
+            let _ = self.vfs.remove(&r.file);
+        }
+    }
+}
+
+impl SpilledWriteSet {
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId) -> Self {
+        Self {
+            vfs,
+            txn_id,
+            next_seq: 0,
+            runs: Vec::new(),
+            key_runs: Vec::new(),
+            tables: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn has_table(&self, t: TableId) -> bool {
+        self.tables.contains(&t)
+    }
+
+    pub(crate) fn tables(&self) -> &std::collections::BTreeSet<TableId> {
+        &self.tables
+    }
+
+    fn alloc_name(&mut self) -> String {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        spill_filename(self.txn_id, seq)
+    }
+
+    /// Spills `writes` and `own_keys` to private sorted runs on disk and clears both maps.
+    /// Merges runs whenever the run count exceeds [`MAX_SPILL_RUNS`].
+    pub(crate) fn spill(
+        &mut self,
+        writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
+        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    ) -> Result<()> {
+        if !writes.is_empty() {
+            for &(t, _) in writes.keys() {
+                self.tables.insert(t);
+            }
+            let file = self.alloc_name();
+            let drained = std::mem::take(writes);
+            let run = SpillRun::write_from_iter(
+                self.vfs.as_ref(),
+                file,
+                drained.into_iter().map(|((t, id), op)| Ok((t, id, op))),
+            )?;
+            self.runs.push(run);
+            if self.runs.len() > MAX_SPILL_RUNS {
+                self.merge_write_runs()?;
+            }
+        }
+        if !own_keys.is_empty() {
+            let mut entries: Vec<(TableId, Key, u32, RowId)> = Vec::new();
+            for (t, map) in own_keys.drain() {
+                for (k, (cnt, id)) in map {
+                    entries.push((t, k, cnt, id));
+                }
+            }
+            if !entries.is_empty() {
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let file = self.alloc_name();
+                let run = KeySpillRun::write_from_sorted(
+                    self.vfs.as_ref(),
+                    file,
+                    entries.into_iter().map(Ok),
+                )?;
+                self.key_runs.push(run);
+                if self.key_runs.len() > MAX_SPILL_RUNS {
+                    self.merge_key_runs()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_write_runs(&mut self) -> Result<()> {
+        let empty = BTreeMap::new();
+        let file = self.alloc_name();
+        let merged = {
+            let mut iter = MergedWriteIter::new(self.vfs.as_ref(), &self.runs, &empty)?;
+            let mut items = std::iter::from_fn(move || iter.next_entry().transpose());
+            SpillRun::write_from_iter(self.vfs.as_ref(), file, &mut items)?
+        };
+        let old = std::mem::replace(&mut self.runs, vec![merged]);
+        for r in old {
+            let _ = self.vfs.remove(&r.file);
+        }
+        Ok(())
+    }
+
+    fn merge_key_runs(&mut self) -> Result<()> {
+        let file = self.alloc_name();
+        let merged = {
+            let mut cursors: Vec<KeySpillCursor<'_>> = Vec::with_capacity(self.key_runs.len());
+            type KeyHeapItem = Reverse<(TableId, Key, Reverse<usize>, u32, RowId)>;
+            let mut heap: BinaryHeap<KeyHeapItem> = BinaryHeap::with_capacity(self.key_runs.len());
+            for (idx, r) in self.key_runs.iter().enumerate() {
+                let mut c = r.cursor(self.vfs.as_ref())?;
+                if let Some((t, k, cnt, id)) = c.next_item()? {
+                    heap.push(Reverse((t, k, Reverse(idx), cnt, id)));
+                }
+                cursors.push(c);
+            }
+            let mut items = std::iter::from_fn(|| -> Option<Result<(TableId, Key, u32, RowId)>> {
+                let Reverse((t, k, Reverse(idx), cnt, id)) = heap.pop()?;
+                match cursors[idx].next_item() {
+                    Ok(Some((nt, nk, ncnt, nid))) => {
+                        heap.push(Reverse((nt, nk, Reverse(idx), ncnt, nid)));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Some(Err(e)),
+                }
+                // Keep newest entry on duplicate `(t, k)`.
+                while let Some(Reverse((pt, pk, _, _, _))) = heap.peek() {
+                    if (*pt, pk) != (t, &k) {
+                        break;
+                    }
+                    let Reverse((_, _, Reverse(didx), _, _)) = heap.pop().expect("peeked");
+                    match cursors[didx].next_item() {
+                        Ok(Some((nt, nk, ncnt, nid))) => {
+                            heap.push(Reverse((nt, nk, Reverse(didx), ncnt, nid)));
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Some(Ok((t, k, cnt, id)))
+            });
+            KeySpillRun::write_from_sorted(self.vfs.as_ref(), file, &mut items)?
+        };
+        let old = std::mem::replace(&mut self.key_runs, vec![merged]);
+        for r in old {
+            let _ = self.vfs.remove(&r.file);
+        }
+        Ok(())
+    }
+
+    /// Looks up `(t, id)` across private spill runs, newest first.
+    pub(crate) fn get_write(&self, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
+        for run in self.runs.iter().rev() {
+            if let Some(op) = run.get(self.vfs.as_ref(), t, id)? {
+                return Ok(Some(op));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Looks up `(t, key)` across spilled key runs, newest first.
+    pub(crate) fn get_own_key(&self, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
+        for run in self.key_runs.iter().rev() {
+            if let Some(found) = run.get(self.vfs.as_ref(), t, key)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns a streaming merged iterator over `mem` and all spilled runs in strict ascending
+    /// `(TableId, RowId)` order, keeping the newest version of each row.
+    pub(crate) fn merged_iter<'a>(
+        &'a self,
+        mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
+    ) -> Result<MergedWriteIter<'a>> {
+        MergedWriteIter::new(self.vfs.as_ref(), &self.runs, mem)
+    }
+}
+
+/// Bounded-memory buffer of [`RowId`]s that stays in memory up to `threshold_bytes` and spills
+/// to a private `txn-spill-*.tmp` file on the engine's [`Vfs`] above it (`ADR-0081`).
+pub struct IdSpillBuffer {
+    vfs: Arc<dyn Vfs>,
+    file_name: String,
+    threshold_ids: usize,
+    mem: Vec<RowId>,
+    spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    spilled_count: u64,
+}
+
+impl std::fmt::Debug for IdSpillBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdSpillBuffer")
+            .field("mem", &self.mem.len())
+            .field("spilled_count", &self.spilled_count)
+            .finish()
+    }
+}
+
+impl Drop for IdSpillBuffer {
+    fn drop(&mut self) {
+        self.spilled_file.take();
+        if self.spilled_count > 0 {
+            let _ = self.vfs.remove(&self.file_name);
+        }
+    }
+}
+
+impl IdSpillBuffer {
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId, seq: u32, threshold_bytes: usize) -> Self {
+        let threshold_ids = (threshold_bytes / std::mem::size_of::<RowId>()).max(1024);
+        Self {
+            vfs,
+            file_name: spill_filename(txn_id, seq),
+            threshold_ids,
+            mem: Vec::new(),
+            spilled_file: None,
+            spilled_count: 0,
+        }
+    }
+
+    /// Whether no [`RowId`]s have been buffered or spilled.
+    pub fn is_empty(&self) -> bool {
+        self.mem.is_empty() && self.spilled_count == 0
+    }
+
+    /// Appends `ids` to the buffer, spilling to disk when the threshold is reached.
+    pub fn push_slice(&mut self, ids: &[RowId]) -> Result<()> {
+        self.mem.extend_from_slice(ids);
+        if self.mem.len() >= self.threshold_ids {
+            self.flush_to_disk()?;
+        }
+        Ok(())
+    }
+
+    fn flush_to_disk(&mut self) -> Result<()> {
+        if self.mem.is_empty() {
+            return Ok(());
+        }
+        if self.spilled_file.is_none() {
+            self.spilled_file = Some(self.vfs.create(&self.file_name)?);
+        }
+        let mut buf = Vec::with_capacity(self.mem.len() * 8);
+        for id in self.mem.drain(..) {
+            buf.extend_from_slice(&id.sequence.to_le_bytes());
+            self.spilled_count += 1;
+        }
+        self.spilled_file.as_mut().expect("created").append(&buf)?;
+        Ok(())
+    }
+
+    /// Streams all buffered/spilled [`RowId`]s in chunks of at most `chunk_size`.
+    pub fn for_each_chunk(
+        mut self,
+        chunk_size: usize,
+        mut f: impl FnMut(&[RowId]) -> Result<()>,
+    ) -> Result<()> {
+        let chunk_size = chunk_size.max(1);
+        if self.spilled_count == 0 {
+            for chunk in self.mem.chunks(chunk_size) {
+                f(chunk)?;
+            }
+            return Ok(());
+        }
+        self.flush_to_disk()?;
+        self.spilled_file.take();
+        let rf = self.vfs.open_read(&self.file_name)?;
+        let total = self.spilled_count;
+        let mut read = 0u64;
+        let mut buf = Vec::with_capacity(chunk_size);
+        while read < total {
+            let take = (total - read).min(chunk_size as u64) as usize;
+            let bytes = rf.read_at(read * 8, take * 8)?;
+            buf.clear();
+            for b in bytes.as_chunks::<8>().0 {
+                let seq = u64::from_le_bytes(*b);
+                buf.push(RowId::new(seq));
+            }
+            f(&buf)?;
+            read += take as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Bounded-memory buffer of `Vec<Value>` rows that stays in memory up to `threshold_bytes` and
+/// spills length-prefixed rows to a private `txn-spill-*.tmp` file on the engine's [`Vfs`] above
+/// it (`ADR-0081`).
+pub struct RowSpillBuffer {
+    vfs: Arc<dyn Vfs>,
+    file_name: String,
+    threshold_bytes: usize,
+    mem: Vec<Vec<rizzdb_core::Value>>,
+    mem_bytes: usize,
+    spilled_file: Option<Box<dyn rizzdb_log::VfsFile>>,
+    spilled_len: u64,
+    first_len: Option<usize>,
+}
+
+impl std::fmt::Debug for RowSpillBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowSpillBuffer")
+            .field("mem", &self.mem.len())
+            .field("spilled_len", &self.spilled_len)
+            .finish()
+    }
+}
+
+impl Drop for RowSpillBuffer {
+    fn drop(&mut self) {
+        self.spilled_file.take();
+        if self.spilled_len > 0 {
+            let _ = self.vfs.remove(&self.file_name);
+        }
+    }
+}
+
+impl RowSpillBuffer {
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, txn_id: TxnId, seq: u32, threshold_bytes: usize) -> Self {
+        Self {
+            vfs,
+            file_name: spill_filename(txn_id, seq),
+            threshold_bytes: threshold_bytes.max(64 * 1024),
+            mem: Vec::new(),
+            mem_bytes: 0,
+            spilled_file: None,
+            spilled_len: 0,
+            first_len: None,
+        }
+    }
+
+    /// Column count of the first row pushed (`None` if empty).
+    pub fn first_arity(&self) -> Option<usize> {
+        self.first_len
+    }
+
+    /// Appends one row to the buffer, spilling to disk when the byte threshold is reached.
+    pub fn push(&mut self, row: Vec<rizzdb_core::Value>) -> Result<()> {
+        if self.first_len.is_none() {
+            self.first_len = Some(row.len());
+        }
+        let est: usize = row
+            .iter()
+            .map(rizzdb_core::query_memory::value_bytes)
+            .sum::<usize>()
+            .saturating_add(24);
+        self.mem.push(row);
+        self.mem_bytes = self.mem_bytes.saturating_add(est);
+        if self.mem_bytes >= self.threshold_bytes {
+            self.flush_to_disk()?;
+        }
+        Ok(())
+    }
+
+    fn flush_to_disk(&mut self) -> Result<()> {
+        if self.mem.is_empty() {
+            return Ok(());
+        }
+        if self.spilled_file.is_none() {
+            self.spilled_file = Some(self.vfs.create(&self.file_name)?);
+        }
+        let mut w = Writer::with_capacity(self.mem_bytes.min(SPILL_BLOCK_BYTES * 2));
+        for vals in self.mem.drain(..) {
+            let row = rizzdb_core::Row::new(vals);
+            put_row(&mut w, &row);
+        }
+        let bytes = w.into_bytes();
+        self.spilled_file
+            .as_mut()
+            .expect("created")
+            .append(&bytes)?;
+        self.spilled_len += bytes.len() as u64;
+        self.mem_bytes = 0;
+        Ok(())
+    }
+
+    /// Streams all buffered/spilled rows one by one to `f`.
+    pub fn for_each_row(
+        mut self,
+        mut f: impl FnMut(Vec<rizzdb_core::Value>) -> Result<()>,
+    ) -> Result<()> {
+        if self.spilled_len == 0 {
+            for row in self.mem.drain(..) {
+                f(row)?;
+            }
+            return Ok(());
+        }
+        self.flush_to_disk()?;
+        self.spilled_file.take();
+        let rf = self.vfs.open_read(&self.file_name)?;
+        let total = self.spilled_len;
+        let mut offset = 0u64;
+        let mut carry: Vec<u8> = Vec::new();
+        let mut buf = Vec::new();
+        while offset < total {
+            let take = (total - offset).min(SPILL_BLOCK_BYTES as u64) as usize;
+            let chunk = rf.read_at(offset, take)?;
+            offset += take as u64;
+            buf.clear();
+            buf.extend_from_slice(&carry);
+            buf.extend_from_slice(&chunk);
+            carry.clear();
+            let mut r = Reader::new(&buf);
+            loop {
+                let pos = buf.len() - r.remaining();
+                if r.remaining() == 0 {
+                    break;
+                }
+                match get_row(&mut r) {
+                    Ok(row) => f(row.values().to_vec())?,
+                    Err(_) if offset < total => {
+                        carry.extend_from_slice(&buf[pos..]);
+                        break;
+                    }
+                    Err(reason) => {
+                        return Err(spill_corrupt(&self.file_name, offset, reason));
+                    }
+                }
+            }
+        }
+        if !carry.is_empty() {
+            return Err(spill_corrupt(
+                &self.file_name,
+                total,
+                "truncated row in row spill buffer",
+            ));
+        }
+        Ok(())
+    }
+}

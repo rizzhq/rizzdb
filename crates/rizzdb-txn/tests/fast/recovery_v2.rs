@@ -1555,7 +1555,7 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, 1)),
         ),
     ];
-    for format in [2u8, 3, 4, 5, 6, 8, 255] {
+    for format in [2u8, 3, 4, 5, 6, 7, 9, 255] {
         cases.push((
             format!("a segment of format {format} with data"),
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, format)),
@@ -1572,7 +1572,7 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
         "a legacy NXWAL format 6 segment with data".to_owned(),
         wal_case(&|data| rizzdb_log::testing::patch_segment_legacy_nx(data, 6)),
     ));
-    for payload in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+    for payload in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
             wal_case(&|data| rizzdb_log::testing::patch_payload_format(data, None, payload)),
@@ -1633,7 +1633,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
         vfs
     };
     let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
-    for found in [2u8, 3, 4, 5, 6, 8, 255] {
+    for found in [2u8, 3, 4, 5, 6, 7, 9, 255] {
         let vfs = empty_database(7);
         let only = segment_names(&vfs)[0].clone();
         rewrite(&vfs, &only, |data| {
@@ -1745,7 +1745,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
         }
     };
     for covered in [1u64, 9, 13] {
-        for found in [2u8, 3, 4, 5, 6, 8, 1] {
+        for found in [2u8, 3, 4, 5, 6, 7, 9, 1] {
             let case = format!("segment {covered}, format {found}");
             for storage in STORAGES {
                 let vfs = fixture(&builder, 1);
@@ -1763,7 +1763,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
             }
         }
     }
-    for found in [2u8, 3, 4, 5, 6, 8, 1] {
+    for found in [2u8, 3, 4, 5, 6, 7, 9, 1] {
         let vfs = fixture(&builder, 1);
         let name = segment_name(Timestamp::new(17));
         rewrite(&vfs, &name, |data| patch(data, found));
@@ -1783,7 +1783,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
 /// changes (the open may extend the lease first).
 #[test]
 fn a_record_payload_of_another_format_is_refused_through_the_engine() {
-    for found in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
         for last in [false, true] {
             let vfs = current_database(7);
             // The first segment, or the last one that holds a frame.

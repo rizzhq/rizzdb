@@ -69,6 +69,8 @@ impl EngineInner {
         let recovery = durable.recovery_report().clone();
         let wal_appended = durable.appended_counter();
         let wal_segments = durable.wal_segment_list();
+        let wal_appender = durable.wal_appender();
+        let wal_holds = checkpointer.wal_hold_pool();
         // The LSM authorities measure the WAL they hold back on this open's counter (work
         // item 9); every open builds its own environment.
         // A reused environment would measure against another open's WAL positions (rule A's
@@ -360,6 +362,8 @@ impl EngineInner {
                 wal_spare,
                 wal_appended,
                 wal_segments,
+                wal_appender,
+                wal_holds,
             },
             checkpoint: crate::Checkpoints {
                 // lock: rank::CHECKPOINT_RUN

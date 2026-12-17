@@ -287,6 +287,12 @@ pub struct EngineConfig {
     /// The most rows a batch of a batch stream holds (`Txn::table_columns`, `Txn::rows`;
     /// default 8 192).
     pub stream_batch_rows: usize,
+    /// In-memory write-set byte threshold above which a transaction spills sorted runs to private
+    /// temporary files and commits via chunked WAL frames (default `4 MiB`; ADR-0081).
+    pub write_set_spill_bytes: usize,
+    /// Optional hard cap on total encoded write-set bytes of one transaction (`None`: bounded by
+    /// disk; ADR-0081). Exceeding it fails with `Error::TransactionTooLarge`.
+    pub max_transaction_bytes: Option<u64>,
     /// **Test only:** test hooks and fault injection, separate from tuning. Only with the
     /// `testing` feature: build an `EngineConfig` with `..Default::default()`; the engine
     /// reads it through the `test_*` accessors.
@@ -300,6 +306,9 @@ pub const DEFAULT_MAX_INDEX_CODES: u32 = 16_777_216;
 
 /// Default `EngineConfig::max_index_dirty_bytes` (`64 MiB`).
 pub const DEFAULT_MAX_INDEX_DIRTY_BYTES: u64 = 64 << 20;
+
+/// Default `EngineConfig::write_set_spill_bytes` (`4 MiB`; ADR-0081).
+pub const DEFAULT_WRITE_SET_SPILL_BYTES: usize = 4 << 20;
 
 /// **Test only:** the test-only and fault-injection settings of [`EngineConfig`];
 /// `rizzdb-bench` sets `work_batch` and `load_representations` for measurements. The default
@@ -425,6 +434,8 @@ impl Default for EngineConfig {
             max_index_codes: DEFAULT_MAX_INDEX_CODES,
             max_index_dirty_bytes: DEFAULT_MAX_INDEX_DIRTY_BYTES,
             stream_batch_rows: 8_192,
+            write_set_spill_bytes: DEFAULT_WRITE_SET_SPILL_BYTES,
+            max_transaction_bytes: None,
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
         }
@@ -453,7 +464,9 @@ impl std::fmt::Debug for EngineConfig {
             .field("lsm", &self.lsm)
             .field("max_index_codes", &self.max_index_codes)
             .field("max_index_dirty_bytes", &self.max_index_dirty_bytes)
-            .field("stream_batch_rows", &self.stream_batch_rows);
+            .field("stream_batch_rows", &self.stream_batch_rows)
+            .field("write_set_spill_bytes", &self.write_set_spill_bytes)
+            .field("max_transaction_bytes", &self.max_transaction_bytes);
         #[cfg(feature = "testing")]
         d.field("test", &self.test);
         d.finish()

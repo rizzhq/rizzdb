@@ -307,7 +307,10 @@ impl LsmAuthority {
         let mut d = std_lock(&self.durability);
         // A memtable whose schema is newer than the
         // durable system file installs in memory only; the next checkpoint names it.
-        if d.component.is_some() && self.storage.load(Ordering::Acquire) && self.durable(&f.schema)
+        if d.component.is_some()
+            && self.storage.load(Ordering::Acquire)
+            && self.durable(&f.schema)
+            && !f.spill_only
         {
             // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
             let indexes = self.index_list();

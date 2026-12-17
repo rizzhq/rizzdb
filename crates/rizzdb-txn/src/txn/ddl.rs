@@ -686,7 +686,7 @@ impl<'e> Txn<'e> {
                         WriteOp::Insert(row)
                         | WriteOp::Update(row, _)
                         | WriteOp::Patch(row, ..) => row,
-                        WriteOp::Delete(..) => continue,
+                        WriteOp::Delete(..) | WriteOp::Cancelled => continue,
                     };
                     ix.check_row_key_len(&table_def, row)?;
                     if !idx_def.is_unique() {
@@ -725,7 +725,7 @@ impl<'e> Txn<'e> {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                         Some((*rid, row.clone()))
                     }
-                    WriteOp::Delete(..) => None,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
                 })
                 .collect()
         } else {
@@ -975,7 +975,7 @@ impl<'e> Txn<'e> {
                         WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
                             def.key_of(r)
                         }
-                        WriteOp::Delete(..) => None,
+                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
                     };
                     (*rid, key)
                 })
@@ -1243,7 +1243,7 @@ impl<'e> Txn<'e> {
                         WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
                             def.key_of(r)
                         }
-                        WriteOp::Delete(..) => None,
+                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
                     };
                     (*rid, key)
                 })
@@ -1425,7 +1425,7 @@ impl<'e> Txn<'e> {
                         vals.push(normalized_default.clone());
                         WriteOp::Patch(Row::new(vals), changed.clone(), *prev_len, *base_ts)
                     }
-                    WriteOp::Delete(..) => return None,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => return None,
                 };
                 Some((*rid, next_op))
             })
@@ -1516,7 +1516,7 @@ impl<'e> Txn<'e> {
                             WriteOp::Patch(Row::new(vals), next_changed, *prev_len, *base_ts)
                         }
                     }
-                    WriteOp::Delete(..) => return None,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => return None,
                 };
                 Some((*rid, next_op))
             })
@@ -2346,6 +2346,7 @@ impl<'e> Txn<'e> {
                     def.key_of(row)
                 }
                 WriteOp::Delete(key, _) => key.clone(),
+                WriteOp::Cancelled => None,
             })
             .collect();
         let mutations: Vec<RowMutation> = self
@@ -2364,6 +2365,9 @@ impl<'e> Txn<'e> {
                             .collect(),
                     },
                     WriteOp::Delete(..) => MutationOp::Delete,
+                    WriteOp::Cancelled => {
+                        unreachable!("Cancelled writes do not occur with staged DDL")
+                    }
                 },
             })
             .collect();
@@ -2416,7 +2420,7 @@ impl<'e> Txn<'e> {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                     Some(row)
                 }
-                WriteOp::Delete(..) => None,
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
             let def = store.catalog.table_def(ver, *t)?;
             let row_deltas = self.indexes.deltas(ixs, def, *id, after, &mut tuples);

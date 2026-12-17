@@ -920,6 +920,12 @@ pub trait Writer: Storage {
         changed: &[ColumnId],
         compute: &mut dyn FnMut(&rizzdb_core::Row, &mut [Value]) -> Result<()>,
     ) -> Result<usize>;
+
+    /// Creates a bounded-memory `RowId` spill buffer (`ADR-0081`).
+    fn id_spill_buffer(&self) -> rizzdb_txn::IdSpillBuffer;
+
+    /// Creates a bounded-memory row spill buffer (`ADR-0081`).
+    fn row_spill_buffer(&self) -> rizzdb_txn::RowSpillBuffer;
 }
 
 impl Writer for Txn<'_> {
@@ -1032,5 +1038,13 @@ impl Writer for Txn<'_> {
         compute: &mut dyn FnMut(&rizzdb_core::Row, &mut [Value]) -> Result<()>,
     ) -> Result<usize> {
         Txn::update_batch_with(self, t, ids, changed, compute)
+    }
+
+    fn id_spill_buffer(&self) -> rizzdb_txn::IdSpillBuffer {
+        Txn::id_spill_buffer(self)
+    }
+
+    fn row_spill_buffer(&self) -> rizzdb_txn::RowSpillBuffer {
+        Txn::row_spill_buffer(self)
     }
 }

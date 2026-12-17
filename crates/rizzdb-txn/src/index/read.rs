@@ -460,7 +460,7 @@ impl Txn<'_> {
                         | crate::txn::WriteOp::Update(row, _)
                         | crate::txn::WriteOp::Patch(row, ..),
                     ) => own.push((id, row)),
-                    Some(crate::txn::WriteOp::Delete(..)) => {}
+                    Some(crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled) => {}
                     None => committed_ids.push(id),
                 }
             }

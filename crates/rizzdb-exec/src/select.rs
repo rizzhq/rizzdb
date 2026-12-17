@@ -775,6 +775,78 @@ impl SelectPlan {
         Some(self.ids_of_table(env, storage, held))
     }
 
+    /// Streams matching `RowId`s of a single-table scan/filter directly to `sink` without
+    /// buffering rows in memory (`ADR-0081`, used by bulk `UPDATE`).
+    pub(crate) fn for_each_id<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        mut sink: impl FnMut(&[RowId]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        let t = match &self.source {
+            Source::Table(t) if t.fts.is_none() => t,
+            _ => return None,
+        };
+        if self.distinct
+            || !self.sort.is_empty()
+            || !matches!(self.offset, Count::Const(0))
+            || self.limit.is_some()
+        {
+            return None;
+        }
+        if let Some(p) = &self.point {
+            return Some((|| {
+                let Some(keys) = p.points.values(p.dt, &env)? else {
+                    return self.stream_table_ids(env, storage, &mut sink);
+                };
+                env.rc.check_cancel()?;
+                let batch = storage.pk_points(t.table, &keys, &p.read)?;
+                if !batch.row_ids.is_empty() {
+                    sink(&batch.row_ids)?;
+                }
+                Ok(())
+            })());
+        }
+        Some(self.stream_table_ids(env, storage, &mut sink))
+    }
+
+    fn stream_table_ids<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        sink: &mut impl FnMut(&[RowId]) -> Result<()>,
+    ) -> Result<()> {
+        let (input, exact) = self.open(&env, storage, None, None)?;
+        let Input::Table(batches) = input else {
+            unreachable!("a table source opens its stored rows");
+        };
+        let compiled = self.compiled_for(&env, exact)?;
+        for batch in batches {
+            env.rc.check_cancel()?;
+            let Batch { row_ids, columns } = batch?;
+            if row_ids.is_empty() {
+                continue;
+            }
+            let input = if columns.is_empty() {
+                nulls(row_ids.len())
+            } else {
+                ResultBatch::new(columns)
+            };
+            let kept = match compiled.filter.as_deref() {
+                Some(f) => match crate::vector::filter_selection(&input, f, &env)? {
+                    None => row_ids,
+                    Some(sel) if sel.is_empty() => continue,
+                    Some(sel) => sel.iter().map(|&i| row_ids[i]).collect(),
+                },
+                None => row_ids,
+            };
+            if !kept.is_empty() {
+                sink(&kept)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The filtered, projected rows of a table source with the row id of each, their bytes
     /// reserved in `held` as each batch is kept.
     fn ids_of_table<'a>(
