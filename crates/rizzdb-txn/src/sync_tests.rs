@@ -16,7 +16,6 @@ mod synchronous {
     use rizzdb_index::sync_rep::SyncWriter;
     use rizzdb_index::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use rizzdb_sync::locks::in_commit_section;
-    use rizzdb_sync::sync::Ordering;
 
     const A: TableId = TableId::ZERO;
     const B: TableId = TableId::new(1);
@@ -255,10 +254,7 @@ mod synchronous {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| put(&e, A, 1)));
         assert!(caught.is_err());
         assert!(e.poisoned());
-        assert!(
-            e.poisoned.load(Ordering::Acquire),
-            "the flag, not only the mutex"
-        );
+        assert!(e.close.is_poisoned(), "the flag, not only the mutex");
         let mut tx = e.begin();
         tx.insert(A, Row::new(vec![Value::Int64(2)])).unwrap();
         assert_eq!(tx.commit(), Err(rizzdb_core::Error::Poisoned));

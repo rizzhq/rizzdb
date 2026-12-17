@@ -258,7 +258,7 @@ impl EngineInner {
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
-            if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+            if self.close.is_poisoned() || section.durable.poisoned() {
                 return Err(Error::Poisoned);
             }
             let meta = section.durable.meta();
@@ -399,7 +399,7 @@ impl EngineInner {
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
             };
-            if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+            if self.close.is_poisoned() || section.durable.poisoned() {
                 return Err(Error::Poisoned);
             }
             let meta = section.durable.meta();

@@ -19,7 +19,6 @@ use crate::{EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, a
 use crate::{SnapshotPin, Subscription};
 use rizzdb_index::persist::{CapturedRep, RepCapture};
 use rizzdb_sync::locks::ranked;
-use rizzdb_sync::sync::Ordering;
 
 /// Which checkpoint a capture belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +260,7 @@ impl EngineInner {
             return Err(Error::Poisoned);
         };
         section.set_kind(anatomy::SectionKind::Checkpoint);
-        if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+        if self.close.is_poisoned() || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
         #[cfg(feature = "testing")]
@@ -443,7 +442,7 @@ impl EngineInner {
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
-        if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+        if self.close.is_poisoned() || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
         let header = section.durable.meta().clone();
