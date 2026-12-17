@@ -138,6 +138,8 @@ jobs:
       - name: Ensure PostgreSQL 19 and the Python clients are installed
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
+            # The runner image's Microsoft source is not needed and has failed `apt-get update`.
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
             sudo apt-get update -qq
             sudo apt-get install -y -qq postgresql-common ca-certificates
             sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
