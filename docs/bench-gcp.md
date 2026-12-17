@@ -206,8 +206,9 @@ scripts reach it through the gateway, with sequential requests and one retry:
 - `scripts/bench/fetch-run.py RUN [DEST]`: downloads one run's files (default
   `docs/experiments/raw/<run>/`, ignored by git).
 - `scripts/bench/manifest.py`: rewrites `docs/experiments/runs.tsv`, one line per file of every
-  run the gateway lists (`run`, `file`, bytes, SHA-256); it writes nothing if a fetch fails.
-  Re-run after every launch, in the commit that adds the results document.
+  finished run the gateway lists (`run`, `file`, bytes, SHA-256); it skips and names a run that
+  an active VM is writing, and writes nothing if a fetch fails or a VM starts writing a fetched
+  run. Re-run after every launch, in the commit that adds the results document.
 - `scripts/bench/verify-raw.py [LIST]`: compares every file under `docs/experiments/raw/` with
   the bucket's copy by SHA-256 and prints `compared`, `equal`, `different`, `absent`.
 

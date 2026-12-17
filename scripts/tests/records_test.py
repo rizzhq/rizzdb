@@ -409,6 +409,19 @@ class RecordsTest(unittest.TestCase):
             p.write_text(text, encoding="utf-8")
         self.assertEqual(records.check_adr_placeholders(self.loaded()), [])
 
+    def test_a_proposed_adr_reserves_its_number_while_its_issue_is_open(self) -> None:
+        self.write(self.issues, "7p2c-b.md", issue("7p2c"))
+        path = self.issues / "7p2c-b.md"
+        reserved = records.new(
+            records.ADR, [], "Later decision", {"issue": "ISS-7p2c", "proposed": "1"}, self.adrs,
+            "2026-12-09", issues_records=records.load(records.ISSUE, self.issues),
+        )
+        self.assertIn("status: proposed\n", reserved.read_text(encoding="utf-8"))
+        self.assertEqual(records.check_adr_placeholders(self.loaded()), [])
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("status: planned", "status: done", 1), encoding="utf-8")
+        self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 1)
+
     def test_amend_adr_appends_section_and_cross_links(self) -> None:
         self.write(self.issues, "4k9m-a.md", issue("4k9m"))
         self.write(self.issues, "7p2c-b.md", issue("7p2c"))

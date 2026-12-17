@@ -22,9 +22,11 @@ is set, automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) if installe
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -264,6 +266,38 @@ def steps(
     return plan
 
 
+STATUS_FILE = ROOT / "target" / "check-closeout.status"
+
+
+def write_status(text: str, path: Path = STATUS_FILE) -> None:
+    """The run's state for a later run: one killed outright cannot print a last line."""
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text + "\n", encoding="utf-8")
+
+
+def previous_run_note(path: Path = STATUS_FILE) -> str | None:
+    """A note on a previous run that stopped mid-step: its status says `running` and its pid
+    is gone (on Linux, also a zombie or a pid reused by another program)."""
+    with contextlib.suppress(OSError, ValueError):
+        f = dict(x.split("=", 1) for x in path.read_text(encoding="utf-8").split() if "=" in x)
+        if f.get("state") != "running":
+            return None
+        proc = Path(f"/proc/{f['pid']}")
+        if Path("/proc/self").exists():
+            with contextlib.suppress(OSError, IndexError):
+                state = (proc / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+                if state != "Z" and b"check-closeout" in (proc / "cmdline").read_bytes():
+                    return None
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(f["pid"]), 0)
+                return None
+        return (f"note: the previous run (pid {f['pid']}) stopped during step {f.get('step')} "
+                f"{f.get('label')} without finishing (killed?)")
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run RizzDB verification gates fail-fast.")
     mode = parser.add_mutually_exclusive_group()
@@ -303,22 +337,50 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{i}/{len(plan)}] {label}: {line}")
         return 0
 
+    note = previous_run_note()
+    if note:
+        print(note, flush=True)
     t_start = time.monotonic()
-    for i, (label, cmd, extra_env) in enumerate(plan, 1):
-        print(f"\n=== [{i}/{len(plan)}] {label} ===", flush=True)
-        env = os.environ.copy()
-        if "RUSTFLAGS" not in extra_env:
-            env.update(linker_env)
-        env.update(extra_env)
-        t0 = time.monotonic()
-        res = subprocess.run(cmd, cwd=ROOT, env=env, check=False)
-        dt = time.monotonic() - t0
-        if res.returncode != 0:
-            print(f"FAILED [{i}/{len(plan)}] {label} (exit {res.returncode}, {dt:.1f}s)", file=sys.stderr)
-            return res.returncode
-        print(f"OK [{i}/{len(plan)}] {label} ({dt:.1f}s)", flush=True)
+    step = (0, "")
 
+    def interrupted(signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        for i, (label, cmd, extra_env) in enumerate(plan, 1):
+            step = (i, label)
+            write_status(f"state=running pid={os.getpid()} step={i}/{len(plan)} "
+                         f"label={label.replace(' ', '_')}")
+            code = run_step(i, len(plan), label, cmd, extra_env, linker_env)
+            if code:
+                write_status(f"state=failed step={i}/{len(plan)} label={label.replace(' ', '_')}")
+                return code
+    except KeyboardInterrupt as e:
+        why = str(e) or "SIGINT"
+        print(f"\nINTERRUPTED [{step[0]}/{len(plan)}] {step[1]} ({why}, "
+              f"{time.monotonic() - t_start:.1f}s into the run)", file=sys.stderr, flush=True)
+        write_status(f"state=interrupted step={step[0]}/{len(plan)}")
+        return 130
+    write_status("state=passed")
     print(f"\nAll {len(plan)} steps passed in {time.monotonic() - t_start:.1f}s.")
+    return 0
+
+
+def run_step(i: int, total: int, label: str, cmd: list[str], extra_env: Mapping[str, str],
+             linker_env: Mapping[str, str]) -> int:
+    print(f"\n=== [{i}/{total}] {label} ===", flush=True)
+    env = os.environ.copy()
+    if "RUSTFLAGS" not in extra_env:
+        env.update(linker_env)
+    env.update(extra_env)
+    t0 = time.monotonic()
+    res = subprocess.run(cmd, cwd=ROOT, env=env, check=False)
+    dt = time.monotonic() - t0
+    if res.returncode != 0:
+        print(f"FAILED [{i}/{total}] {label} (exit {res.returncode}, {dt:.1f}s)", file=sys.stderr)
+        return res.returncode
+    print(f"OK [{i}/{total}] {label} ({dt:.1f}s)", flush=True)
     return 0
 
 

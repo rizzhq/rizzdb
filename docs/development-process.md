@@ -124,9 +124,12 @@ existing design, bug fixes, and UI polish.
 The body of an accepted ADR is not rewritten. A reversed decision gets a new ADR
 (`superseded-by` in the old one's front matter); anything smaller is a dated amendment in the
 same commit as the change (`amended-by` when another ADR amends it). An ADR never promises what
-the code does not do. An ADR cites only ADRs that already exist: when several issues of one
-milestone each write an ADR, create them in citation order, or name the sibling's issue and
-add the ADR number when it exists. `scripts/records.py check` refuses ADRs with unfilled template placeholders
+the code does not do. An ADR or code comment cites only ADRs that already exist
+(`cargo xtask check-disallowed` refuses the others): run `adr new` before the first comment that
+cites the new ADR. When an issue must cite an ADR that a later issue writes, reserve it with
+`scripts/records.py adr new "Title" --issue ISS-later --proposed`; the reservation may keep the
+template's text while that issue is open, and the issue writes its body and sets it
+`accepted`. `scripts/records.py check` refuses ADRs with unfilled template placeholders
 and prints non-blocking notes when an active milestone has 0 open issues, an `in-review`
 milestone awaits sign-off (or gained open issues), or a planned milestone has all issues done.
 

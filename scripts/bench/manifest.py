@@ -3,10 +3,11 @@
 bucket: one line per file, `run<TAB>file<TAB>bytes<TAB>sha256`, sorted, for every run the
 gateway lists (`GET /runs`). Every file is downloaded (benchgw, as scripts/bench/fetch-run.py:
 sequential requests, one retry) into a temporary directory and hashed there. If any fetch
-fails the script fails and writes nothing; it also refuses (writes nothing) while `GET /runs`
-lists an active bench VM, before and after the fetches. Every line is checked (four non-empty
+fails the script fails and writes nothing. A run that an active bench VM is writing (`GET
+/runs`, before the fetches) is skipped and named; if a VM is writing a fetched run after the
+fetches, or a fetched run is gone, nothing is written. Every line is checked (four non-empty
 fields) before the manifest replaces OUT. Re-run after every launch, in the commit that adds
-the results document.
+the results document (a run still active then gets its lines on a later run).
 
 Usage: scripts/bench/manifest.py [OUT]   (default docs/experiments/runs.tsv)
   RIZZDB_BENCH_GW overrides the gateway URL (read by benchgw).
@@ -32,10 +33,10 @@ class ManifestError(Exception):
     """str(e) is printed on stderr; the exit status is 1."""
 
 
-def run_list(path: Path) -> list[str]:
-    """The gateway's run list into `path`, its runs returned; raises (nothing written) if the
-    request fails, the JSON is not the gateway's, or a bench VM is active (any instance not
-    TERMINATED, the gateway's own rule for "active"): a run may still be writing."""
+def run_list(path: Path) -> tuple[list[str], set[str]]:
+    """The gateway's run list into `path`: its runs, and the runs an active bench VM (any
+    instance not TERMINATED, the gateway's own rule for "active") may still be writing. Raises
+    if the request fails or the JSON is not the gateway's."""
     try:
         benchgw.fetch_runs(path)
     except benchgw.FetchError as e:
@@ -47,11 +48,9 @@ def run_list(path: Path) -> list[str]:
             print(f"manifest: VM {a['name']} ({a['status']}, run {a['run']}) is active",
                   file=sys.stderr)
         runs = [run for run in body["runs"]]
+        return runs, {str(a["run"]) for a in active}
     except (ValueError, KeyError, TypeError, OSError):
         raise ManifestError("manifest: the run list is not the gateway's JSON") from None
-    if active:
-        raise ManifestError("manifest: refused while a bench VM is active; nothing written")
-    return runs
 
 
 def hash_tree(root: Path) -> list[str]:
@@ -83,9 +82,13 @@ def bad_lines(lines: list[str]) -> list[str]:
 
 
 def build(out: Path, work: Path) -> int:
-    runs = run_list(work / "runs.json")
-    if not runs:
+    listed, active = run_list(work / "runs.json")
+    if not listed:
         raise ManifestError("manifest: the gateway lists no runs")
+    runs = [run for run in listed if run not in active]
+    skipped = sorted(set(listed) & active)
+    if not runs:
+        raise ManifestError("manifest: every listed run is active; nothing written")
     for run in runs:
         try:
             benchgw.fetch_run(run, work / "runs" / run)
@@ -103,9 +106,15 @@ def build(out: Path, work: Path) -> int:
         raise ManifestError(
             "manifest: malformed manifest lines (or none); nothing written:\n" + "\n".join(bad)
         )
-    # A VM started while the files were fetched may be writing a run: check again, and that
-    # the run list is unchanged.
-    if run_list(work / "runs-after.json") != runs:
+    # A VM started while the files were fetched may be writing a fetched run: check again, and
+    # that every fetched run is still listed.
+    after, active_after = run_list(work / "runs-after.json")
+    if active_after & set(runs):
+        raise ManifestError(
+            "manifest: a bench VM is writing a fetched run "
+            f"({', '.join(sorted(active_after & set(runs)))}); nothing written"
+        )
+    if not set(runs) <= set(after):
         raise ManifestError(
             "manifest: the gateway's run list changed while fetching; nothing written"
         )
@@ -116,7 +125,8 @@ def build(out: Path, work: Path) -> int:
         shown = Path(out).resolve().relative_to(ROOT)
     except ValueError:
         shown = out
-    print(f"manifest: {len(runs)} runs, {len(lines)} files into {shown}")
+    print(f"manifest: {len(runs)} runs, {len(lines)} files into {shown}"
+          + (f"; skipped the active run(s) {', '.join(skipped)}" if skipped else ""))
     return 0
 
 

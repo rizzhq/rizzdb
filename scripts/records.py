@@ -12,6 +12,8 @@ Usage:
                      [--split-from ISS-0044]
   scripts/records.py adr new TITLE [--issue ISS-XXXX[,...]] [--proposed]
       Write an accepted ADR (or `proposed` with `--proposed`) and link any `--issue` records.
+      A `proposed` ADR may keep the template's text while one of its issues is open: it
+      reserves the number for a later issue that writes it.
   scripts/records.py adr amend ADR-NNNN --issue ISS-XXXX[,...]
       Append a dated `### YYYY-MM-DD, ISS-XXXX` stub under `## Amendments` and cross-link front matter.
   scripts/records.py milestone new TITLE
@@ -294,11 +296,15 @@ def check_open_goals(records: list[Record]) -> list[str]:
 
 
 def check_adr_placeholders(records: list[Record]) -> list[str]:
-    """No ADR leaves template placeholder text unfilled."""
+    """No ADR leaves template placeholder text unfilled, except a reservation: a `proposed` ADR
+    (`adr new --proposed --issue ...`) while one of its issues is still open, so that an earlier
+    issue can cite the ADR a later one writes."""
+    open_issues = {r.id for r in records if r.kind is ISSUE and r.status != "done"}
     return [
         f"adr/{r.path.name}: still contains template placeholder text"
         for r in records
         if r.kind is ADR and any(p in r.body for p in ADR_PLACEHOLDERS)
+        and not (r.status == "proposed" and set(r.refs("issues")) & open_issues)
     ]
 
 
@@ -1221,6 +1227,10 @@ def main(argv: list[str]) -> int:
             path = new(kind, records, args[0], options, issues_records=issues_records,
                        extra_names=remote_names)
             print(path.relative_to(ROOT))
+            parent = options.get("split-from")
+            if parent and {r.id: r.status for r in records}.get(parent) == "planned":
+                print(f"note: {parent} is planned; run `scripts/records.py issue start {parent}` "
+                      f"before committing the split, whose subject ends ({parent})")
         else:
             raise ValueError(f"unknown command {cmd!r}")
     except ValueError as e:

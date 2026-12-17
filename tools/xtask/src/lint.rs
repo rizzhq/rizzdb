@@ -375,12 +375,25 @@ const WHOLE_READS: [&str; 7] = [
     "fetch_rows_columns",
 ];
 
+/// The first line of the statement holding token `i`: the line after the nearest `;`, `{` or `}`
+/// before it (a nested block of the statement itself ends the search early, so a marker is
+/// never taken from before the statement).
+fn statement_start(t: &[Tok], i: usize) -> usize {
+    (0..i)
+        .rev()
+        .find(|&k| t[k].is_punct(';') || t[k].opens('{').is_some() || t[k].kind == Kind::Close('}'))
+        .map_or(t[i].line, |k| t[k + 1].line)
+}
+
 /// ADR-0067 (row cursors): outside `rizzdb-txn`, a range is read through the streaming
 /// cursors (`scan_range_stream`, `index_ranges_stream`); a call of a whole-range read
-/// ([`WHOLE_READS`]) outside test code needs a `// whole-read: <why it is bounded>` marker.
+/// ([`WHOLE_READS`]) outside test code needs a `// whole-read: <why it is bounded>` marker, on
+/// its line, the line above it, or anywhere from the line above its statement (rustfmt keeps
+/// a comment above a method chain's first line).
 pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
     let mut calls = BTreeSet::new();
+    let mut starts = std::collections::BTreeMap::new();
     walk(t, src.all(), &(), &mut |item, ()| {
         if test_only(t, item) {
             return None;
@@ -392,14 +405,26 @@ pub(crate) fn whole_reads(src: &Source) -> BTreeSet<usize> {
                 && t[i + 2].opens('(').is_some()
             {
                 calls.insert(t[i + 1].line);
+                starts
+                    .entry(t[i + 1].line)
+                    .or_insert_with(|| statement_start(t, i));
             }
         }
         Some(())
     });
+    let marker = "// whole-read:";
     calls
         .iter()
         .copied()
-        .filter(|&l| !marked(src, l, "// whole-read:", &calls))
+        .filter(|&l| {
+            let start = starts.get(&l).copied().unwrap_or(l);
+            let in_statement = (start..l).any(|k| {
+                src.lines
+                    .get(k - 1)
+                    .is_some_and(|text| text.contains(marker))
+            });
+            !(marked(src, l, marker, &calls) || in_statement || marked(src, start, marker, &calls))
+        })
         .collect()
 }
 
@@ -2057,7 +2082,7 @@ mod tests {
     fn every_rule_reports_exactly_its_fixture_lines() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let lint = Lint::new(&root);
-        let cases: [(&str, &[&str], Rule<'_>); 17] = [
+        let cases: &[(&str, &[&str], Rule<'_>)] = &[
             ("slot", &["slot/reads.rs"], &slot_reads),
             ("std-locks", &["locks/std_locks.rs"], &std_locks),
             ("dispatch", &["dispatch/types.rs"], &|s| {
@@ -2086,7 +2111,7 @@ mod tests {
             ("edges", &["deps/edges.txt"], &edge_lines),
             ("hidden", &["deps/hidden_calls.rs"], &hidden_calls),
         ];
-        for (name, fixtures, rule) in cases {
+        for &(name, fixtures, rule) in cases {
             lint.fixture(name, fixtures, rule).unwrap();
         }
     }

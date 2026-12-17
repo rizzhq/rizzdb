@@ -14,6 +14,16 @@ fn bad_reads(reader: &dyn Reader, t: TableId, ids: &[RowId]) -> Result<()> {
     // whole-read: a page of at most `limit` ids.
     let page = reader.fetch_rows_columns(t, &ids[..limit], &cols)?;
     let one = reader.index_read(t, i, &key)?; // whole-read: one unique key
+    // whole-read: the chain's first line carries the marker, as rustfmt places it.
+    let chained = reader
+        .scan_range(t, &range)?
+        .into_iter()
+        .count();
+    let mut out = Vec::new();
+    // whole-read: a marker above another statement does not cover the next one.
+    out.push(1);
+    let next = reader
+        .scan_range(t, &range)?; // VIOLATION: marker belongs to the statement above
     let stream = reader.scan_range_stream(t, &range, &keep, &cols)?;
     Ok(())
 }

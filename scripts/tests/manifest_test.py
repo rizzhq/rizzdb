@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests of `scripts/bench/manifest.py` against a local HTTP server: the manifest of two
-runs, refusal while a bench VM is active (before and after the fetches), a changed run list,
+runs, the run an active bench VM writes skipped (and a refusal when a VM writes a fetched run
+after the fetches), a changed run list,
 no runs, a run list that is not the gateway's JSON, and the line check. Run by
 `scripts/check-scripts.py`; alone: `python3 scripts/tests/manifest_test.py [-v] [-k NAME]`.
 """
@@ -75,23 +76,45 @@ class Manifest(unittest.TestCase):
         )
         self.assertIn("manifest: 2 runs, 3 files into ", p.stdout)
 
-    def test_refuses_while_a_vm_is_active_and_keeps_old_output(self):
+    def test_skips_the_run_an_active_vm_writes(self):
         self.out.write_text("old\n")
         with FakeGateway(two_runs((200, runs_body(["r1", "r2"], [VM_DONE, VM_BUSY])))) as gw:
             p = self.cli(gw)
-            self.assertEqual([r for r, _ in gw.requests], ["/runs"])  # nothing fetched
-        self.assertEqual(p.returncode, 1)
+            fetched = {r for r, _ in gw.requests}
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse([r for r in fetched if r.startswith("/runs/r2")])  # r2 not fetched
         self.assertIn("manifest: VM vm2 (RUNNING, run r2) is active", p.stderr)
-        self.assertIn("manifest: refused while a bench VM is active; nothing written", p.stderr)
-        self.assertEqual(self.out.read_text(), "old\n")
+        self.assertEqual(
+            self.out.read_text(),
+            f"r1\ta/c.csv\t4\t{sha('x,y' + chr(10))}\nr1\tb.txt\t3\t{sha('bee')}\n",
+        )
+        self.assertIn("manifest: 1 runs, 2 files into ", p.stdout)
+        self.assertIn("skipped the active run(s) r2", p.stdout)
+
+    def test_every_run_active_writes_nothing(self):
+        busy = {"name": "vm3", "status": "RUNNING", "run": "r1"}
+        body = runs_body(["r1", "r2"], [busy, VM_BUSY])
+        with FakeGateway(two_runs((200, body))) as gw:
+            p = self.cli(gw)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("every listed run is active; nothing written", p.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_vm_started_during_the_fetches(self):
         answers = [(200, runs_body(["r1", "r2"])), (200, runs_body(["r1", "r2"], [VM_BUSY]))]
         with FakeGateway(two_runs(answers)) as gw:
             p = self.cli(gw)
         self.assertEqual(p.returncode, 1)
-        self.assertIn("refused while a bench VM is active; nothing written", p.stderr)
+        self.assertIn("a bench VM is writing a fetched run (r2); nothing written", p.stderr)
         self.assertFalse(self.out.exists())
+
+    def test_a_new_run_during_the_fetches_is_left_for_later(self):
+        new = {"name": "vm4", "status": "RUNNING", "run": "r3"}
+        answers = [(200, runs_body(["r1", "r2"])), (200, runs_body(["r1", "r2", "r3"], [new]))]
+        with FakeGateway(two_runs(answers)) as gw:
+            p = self.cli(gw)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("manifest: 2 runs, 3 files into ", p.stdout)
 
     def test_run_list_changed_while_fetching(self):
         answers = [(200, runs_body(["r1", "r2"])), (200, runs_body(["r1"]))]
