@@ -139,6 +139,10 @@ struct SpillRun {
     file: String,
     /// Sparse index: `(first_key_in_block, byte_offset, byte_len)`.
     blocks: Vec<((TableId, RowId), u64, u32)>,
+    /// Largest `(TableId, RowId)` in this run (`None` iff empty).
+    last_key: Option<(TableId, RowId)>,
+    /// Total file size in bytes.
+    bytes: u64,
 }
 
 impl SpillRun {
@@ -152,6 +156,7 @@ impl SpillRun {
         let mut offset = 0u64;
         let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
         let mut block_first: Option<(TableId, RowId)> = None;
+        let mut last_key: Option<(TableId, RowId)> = None;
 
         let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
                            block: &mut Writer,
@@ -175,6 +180,7 @@ impl SpillRun {
             if block_first.is_none() {
                 block_first = Some((t, id));
             }
+            last_key = Some((t, id));
             encode_write_entry(&mut block, t, id, &op);
             if block.byte_len() >= SPILL_BLOCK_BYTES {
                 flush_block(
@@ -194,14 +200,22 @@ impl SpillRun {
             &mut blocks,
         )?;
         drop(f);
-        Ok(Self { file, blocks })
+        Ok(Self {
+            file,
+            blocks,
+            last_key,
+            bytes: offset,
+        })
     }
 
     fn get(&self, vfs: &dyn Vfs, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
-        if self.blocks.is_empty() {
+        let Some(last) = self.last_key else {
+            return Ok(None);
+        };
+        let target = (t, id);
+        if target < self.blocks[0].0 || target > last {
             return Ok(None);
         }
-        let target = (t, id);
         let idx = match self.blocks.binary_search_by_key(&target, |b| b.0) {
             Ok(i) => i,
             Err(0) => return Ok(None),
@@ -277,6 +291,10 @@ impl SpillRunCursor<'_> {
 struct KeySpillRun {
     file: String,
     blocks: Vec<((TableId, Key), u64, u32)>,
+    /// Largest `(TableId, Key)` in this run (`None` iff empty).
+    last_key: Option<(TableId, Key)>,
+    /// Total file size in bytes.
+    bytes: u64,
 }
 
 impl KeySpillRun {
@@ -290,6 +308,7 @@ impl KeySpillRun {
         let mut offset = 0u64;
         let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
         let mut block_first: Option<(TableId, Key)> = None;
+        let mut last_key: Option<(TableId, Key)> = None;
 
         let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
                            block: &mut Writer,
@@ -314,6 +333,7 @@ impl KeySpillRun {
                 block_first = Some((t, key.clone()));
             }
             encode_key_entry(&mut block, t, &key, count, row_id);
+            last_key = Some((t, key));
             if block.byte_len() >= SPILL_BLOCK_BYTES {
                 flush_block(
                     &mut f,
@@ -332,11 +352,22 @@ impl KeySpillRun {
             &mut blocks,
         )?;
         drop(f);
-        Ok(Self { file, blocks })
+        Ok(Self {
+            file,
+            blocks,
+            last_key,
+            bytes: offset,
+        })
     }
 
     fn get(&self, vfs: &dyn Vfs, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
-        if self.blocks.is_empty() {
+        let Some((last_t, last_k)) = &self.last_key else {
+            return Ok(None);
+        };
+        let (first_t, first_k) = &self.blocks[0].0;
+        if t.cmp(first_t).then_with(|| key.cmp(first_k)).is_lt()
+            || t.cmp(last_t).then_with(|| key.cmp(last_k)).is_gt()
+        {
             return Ok(None);
         }
         let idx = match self
@@ -635,27 +666,47 @@ impl SpilledWriteSet {
     }
 
     fn merge_write_runs(&mut self) -> Result<()> {
+        if self.runs.len() < 2 {
+            return Ok(());
+        }
+        // Pick the adjacent pair with smallest combined size so recency order is preserved and
+        // total compaction I/O stays O(N log N) instead of O(N^2).
+        let idx = (0..self.runs.len() - 1)
+            .min_by_key(|&i| self.runs[i].bytes.saturating_add(self.runs[i + 1].bytes))
+            .expect("at least two runs");
         let empty = BTreeMap::new();
         let file = self.alloc_name();
         let merged = {
-            let mut iter = MergedWriteIter::new(self.vfs.as_ref(), &self.runs, &empty)?;
+            let mut iter =
+                MergedWriteIter::new(self.vfs.as_ref(), &self.runs[idx..=idx + 1], &empty)?;
             let mut items = std::iter::from_fn(move || iter.next_entry().transpose());
             SpillRun::write_from_iter(self.vfs.as_ref(), file, &mut items)?
         };
-        let old = std::mem::replace(&mut self.runs, vec![merged]);
-        for r in old {
-            let _ = self.vfs.remove(&r.file);
-        }
+        let old1 = self.runs.remove(idx + 1);
+        let old0 = std::mem::replace(&mut self.runs[idx], merged);
+        let _ = self.vfs.remove(&old0.file);
+        let _ = self.vfs.remove(&old1.file);
         Ok(())
     }
 
     fn merge_key_runs(&mut self) -> Result<()> {
+        if self.key_runs.len() < 2 {
+            return Ok(());
+        }
+        let pair_idx = (0..self.key_runs.len() - 1)
+            .min_by_key(|&i| {
+                self.key_runs[i]
+                    .bytes
+                    .saturating_add(self.key_runs[i + 1].bytes)
+            })
+            .expect("at least two key runs");
         let file = self.alloc_name();
         let merged = {
-            let mut cursors: Vec<KeySpillCursor<'_>> = Vec::with_capacity(self.key_runs.len());
+            let pair = &self.key_runs[pair_idx..=pair_idx + 1];
+            let mut cursors: Vec<KeySpillCursor<'_>> = Vec::with_capacity(pair.len());
             type KeyHeapItem = Reverse<(TableId, Key, Reverse<usize>, u32, RowId)>;
-            let mut heap: BinaryHeap<KeyHeapItem> = BinaryHeap::with_capacity(self.key_runs.len());
-            for (idx, r) in self.key_runs.iter().enumerate() {
+            let mut heap: BinaryHeap<KeyHeapItem> = BinaryHeap::with_capacity(pair.len());
+            for (idx, r) in pair.iter().enumerate() {
                 let mut c = r.cursor(self.vfs.as_ref())?;
                 if let Some((t, k, cnt, id)) = c.next_item()? {
                     heap.push(Reverse((t, k, Reverse(idx), cnt, id)));
@@ -689,10 +740,10 @@ impl SpilledWriteSet {
             });
             KeySpillRun::write_from_sorted(self.vfs.as_ref(), file, &mut items)?
         };
-        let old = std::mem::replace(&mut self.key_runs, vec![merged]);
-        for r in old {
-            let _ = self.vfs.remove(&r.file);
-        }
+        let old1 = self.key_runs.remove(pair_idx + 1);
+        let old0 = std::mem::replace(&mut self.key_runs[pair_idx], merged);
+        let _ = self.vfs.remove(&old0.file);
+        let _ = self.vfs.remove(&old1.file);
         Ok(())
     }
 

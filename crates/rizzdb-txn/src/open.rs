@@ -342,6 +342,11 @@ impl EngineInner {
                     rizzdb_sync::sync::EngineMutex::new(()),
                     rizzdb_sync::sync::EngineCondvar::new(),
                 ),
+                // lock: leaf (chunked unlocked publish completion condvar)
+                chunked_publish: (
+                    rizzdb_sync::sync::EngineMutex::new(false),
+                    rizzdb_sync::sync::EngineCondvar::new(),
+                ),
                 bulk_gate: RwLock::new(()),
                 // lock: rank::COMMIT (CommitSection)
                 section: rizzdb_sync::sync::EngineMutex::new(CommitSection {

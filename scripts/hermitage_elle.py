@@ -537,9 +537,9 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
             c2.execute(f"UPDATE {tbl} SET val = 21 WHERE id = 2")
             c2.commit()
             v2 = c1.execute(f"SELECT val FROM {tbl} WHERE id = 2").fetchone()[0]
-            c1.execute(f"UPDATE {tbl} SET val = 22 WHERE id = 2")
             sia_state = "OK"
             try:
+                c1.execute(f"UPDATE {tbl} SET val = 22 WHERE id = 2")
                 c1.commit()
             except psycopg_mod.Error as exc:
                 sia_state = exc.sqlstate or "ERR"
@@ -560,9 +560,9 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
             c2.execute(f"UPDATE {tbl} SET val = 11 WHERE id = 1")
             c2.execute(f"UPDATE {tbl} SET val = 21 WHERE id = 2")
             c2.commit()
-            c1.execute(f"UPDATE {tbl} SET val = 12 WHERE id = 1")
             sib_state = "OK"
             try:
+                c1.execute(f"UPDATE {tbl} SET val = 12 WHERE id = 1")
                 c1.commit()
             except psycopg_mod.Error as exc:
                 sib_state = exc.sqlstate or "ERR"
