@@ -204,10 +204,9 @@ fn patches_conflict_by_row() {
                     .update_columns(t, ids[0], &[(B, Value::text("y"))])
                     .unwrap();
             }
-            second.update_columns(t, ids[0], &[(C, int(1))]).unwrap();
             first.commit().unwrap();
             assert_eq!(
-                second.commit(),
+                second.update_columns(t, ids[0], &[(C, int(1))]),
                 Err(Error::WriteConflict {
                     table: t,
                     target: ConflictTarget::Row(ids[0])
@@ -320,23 +319,28 @@ fn patches_conflict_with_deletes() {
         // A delete commits first: the concurrent patch conflicts.
         let (mut del, mut pat) = (e.begin(), e.begin());
         del.delete(t, ids[0]).unwrap();
-        pat.update_columns(t, ids[0], &[(C, int(1))]).unwrap();
         del.commit().unwrap();
-        assert_eq!(pat.commit(), conflict(ids[0]), "{storage:?}");
+        assert_eq!(
+            pat.update_columns(t, ids[0], &[(C, int(1))]),
+            conflict(ids[0]),
+            "{storage:?}"
+        );
         // A patch commits first: the concurrent delete conflicts.
         let (mut pat, mut del) = (e.begin(), e.begin());
         pat.update_columns(t, ids[1], &[(C, int(2))]).unwrap();
-        del.delete(t, ids[1]).unwrap();
         pat.commit().unwrap();
-        assert_eq!(del.commit(), conflict(ids[1]), "{storage:?}");
+        assert_eq!(del.delete(t, ids[1]), conflict(ids[1]), "{storage:?}");
         assert_eq!(get(&e, t, ids[1]), Some(row(1, 1, Some("x"), 2)));
         // A stale snapshot: the row is deleted after it began, before the patch.
         let mut stale = e.begin();
         let mut del = e.begin();
         del.delete(t, ids[2]).unwrap();
         del.commit().unwrap();
-        stale.update_columns(t, ids[2], &[(A, int(9))]).unwrap();
-        assert_eq!(stale.commit(), conflict(ids[2]), "{storage:?}");
+        assert_eq!(
+            stale.update_columns(t, ids[2], &[(A, int(9))]),
+            conflict(ids[2]),
+            "{storage:?}"
+        );
         assert_eq!(get(&e, t, ids[2]), None);
     }
 }

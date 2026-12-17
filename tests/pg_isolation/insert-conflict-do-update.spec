@@ -30,8 +30,8 @@ step up2   { INSERT INTO iso_icdu VALUES (1, 'alpha', 7) ON CONFLICT (k) DO UPDA
 step ins2  { INSERT INTO iso_icdu VALUES (3, 'beta', 30) ON CONFLICT (code) DO UPDATE SET val = EXCLUDED.val; }
 step c2    { COMMIT; }
 
-# Concurrent upsert on existing PK: first committer wins, second gets 40001 (prevents lost update P4)
-# @expect c2=ERR:40001
+# Concurrent upsert on existing PK: up2 waits for c1 then gets 40001 (prevents lost update P4)
+# @expect up2=ERR:40001
 # @verify SELECT k, code, val FROM iso_icdu ORDER BY k == [[1, "alpha", 15]]
 permutation s1b s2b s1s s2s up1 up2 c1 c2
 

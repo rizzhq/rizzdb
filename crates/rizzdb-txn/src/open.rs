@@ -408,6 +408,7 @@ impl EngineInner {
             },
             fts: crate::fts::FtsStore::with_budget(memory_budget),
             json_bitmaps: crate::json_bitmap::JsonBitmapStore::with_budget(memory_budget),
+            row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }

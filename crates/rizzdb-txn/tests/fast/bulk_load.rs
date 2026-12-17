@@ -579,6 +579,7 @@ fn extended_model_history_smoke() {
             lsm: LsmConfig::tiny(),
             ..EngineConfig::default()
         };
+        cfg.test.skip_dml_row_locks = true;
         if storage == RowStorage::Column {
             crate::common::small_column_blocks(&mut cfg);
         }

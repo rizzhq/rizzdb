@@ -188,6 +188,38 @@ impl SharedResources {
             None => Ok(()),
         }
     }
+
+    /// Whether two `SharedResources` point to the same underlying statement account.
+    #[inline]
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// [`Resources::reserve`] of the resources (no-op when empty).
+    ///
+    /// # Errors
+    ///
+    /// The account's refusal or cancel reason.
+    #[inline]
+    pub fn reserve(&self, bytes: usize) -> Result<()> {
+        match &self.0 {
+            Some(r) => r.reserve(bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Resources::release`] of the resources (no-op when empty).
+    #[inline]
+    pub fn release(&self, bytes: usize) {
+        if let Some(r) = &self.0 {
+            r.release(bytes);
+        }
+    }
 }
 
 const NONE: Unmetered = Unmetered { micros: 0 };

@@ -40,7 +40,7 @@ permutation s1b s2b s1s s2s s1u2 s1svp s1d1 s1r s2u1 s1c s2c
 # @verify SELECT k, val FROM iso_sp_foo ORDER BY k == [[1, 101], [2, 200]]
 permutation s1b s2b s1s s2s s1u2 s1svp s1d1 s2u1 s1r s1c s2c
 
-# s1 keeps outer update on row 2 while rolling back inner savepoint delete on row 1; concurrent s2 update on row 2 conflicts (40001)
-# @expect s2c=ERR:40001
+# s1 keeps outer update on row 2 while rolling back inner savepoint delete on row 1; concurrent s2 update on row 2 waits for s1c then conflicts (40001)
+# @expect s2u2=ERR:40001
 # @verify SELECT k, val FROM iso_sp_foo ORDER BY k == [[1, 10], [2, 200]]
 permutation s1b s2b s1s s2s s1u2 s1svp s1d1 s1r s2u2 s1c s2c

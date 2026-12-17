@@ -46,6 +46,8 @@ pub(crate) struct SelectPlan {
     with_params: Vec<bool>,
     /// The point read that answers the whole statement, when it has that shape.
     point: Option<PointGet>,
+    /// Row-locking targets (`FOR UPDATE | FOR SHARE ...`; ADR-0082).
+    locking: Vec<rizzdb_sql::BoundRowLock>,
 }
 
 #[derive(Clone, Debug)]
@@ -473,6 +475,7 @@ fn finish(
         distinct: s.distinct,
         offset: count(s.offset, &s.offset_expr).unwrap_or(Count::Const(0)),
         limit: count(s.limit, &s.limit_expr),
+        locking: s.locking.clone(),
     })
 }
 
@@ -664,6 +667,9 @@ impl SelectPlan {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        if !self.locking.is_empty() {
+            return self.run_locking(env, storage);
+        }
         if let (Some(p), Source::Table(t)) = (&self.point, &self.source)
             && let Some(keys) = p.points.values(p.dt, &env)?
         {
@@ -697,6 +703,194 @@ impl SelectPlan {
             left: limit,
             types: &self.types[..self.visible],
         }))
+    }
+
+    /// Executes a `SELECT ... FOR UPDATE | FOR SHARE` statement (`ADR-0082`).
+    ///
+    /// Rejects read-only transactions immediately (`25006`), locks every surviving row after
+    /// filtering (and after sorting when `ORDER BY` is present), skips `SKIP LOCKED` rows before
+    /// counting `OFFSET`/`LIMIT`, and stops once `LIMIT` locked rows are collected.
+    fn run_locking<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        if storage.is_read_only() {
+            return Err(Error::ReadOnlyTransaction);
+        }
+        let offset = self.count(&self.offset, &env, "OFFSET")?.unwrap_or(0);
+        let limit = match &self.limit {
+            Some(c) => self.count(c, &env, "LIMIT")?,
+            None => None,
+        };
+        let Source::Table(t) = &self.source else {
+            return Err(Error::InvalidQuery {
+                message: "FOR UPDATE/SHARE is currently supported on base-table SELECT queries"
+                    .into(),
+            });
+        };
+        let lock = self
+            .locking
+            .iter()
+            .find(|l| l.table == t.table)
+            .copied()
+            .unwrap_or(self.locking[0]);
+
+        let (input, exact) = self.open(&env, storage, None, None)?;
+        let Input::Table(batches) = input else {
+            return Err(Error::InvalidQuery {
+                message: "FOR UPDATE/SHARE is currently supported on base-table SELECT queries"
+                    .into(),
+            });
+        };
+        let compiled = self.compiled_for(&env, exact)?;
+        let visible_types = &self.types[..self.visible];
+
+        if !self.sort.is_empty() {
+            let mut held = Reservation::new(env.rc);
+            let mut all: Vec<(RowId, Vec<Value>)> = Vec::new();
+            for batch in batches {
+                env.rc.check_cancel()?;
+                let Batch { row_ids, columns } = batch?;
+                if row_ids.is_empty() {
+                    continue;
+                }
+                let input_rb = if columns.is_empty() {
+                    nulls(row_ids.len())
+                } else {
+                    ResultBatch::new(columns)
+                };
+                let (filtered_rb, filtered_ids) = match compiled.filter.as_deref() {
+                    Some(f) => match crate::vector::filter_selection(&input_rb, f, &env)? {
+                        None => (input_rb, row_ids),
+                        Some(sel) if sel.is_empty() => continue,
+                        Some(sel) => (
+                            ResultBatch::new(
+                                input_rb.columns().iter().map(|c| c.gather(&sel)).collect(),
+                            ),
+                            sel.iter().map(|&i| row_ids[i]).collect(),
+                        ),
+                    },
+                    None => (input_rb, row_ids),
+                };
+                let proj = project(&compiled, filtered_rb, &env)?;
+                for (i, &row_id) in filtered_ids.iter().enumerate() {
+                    let row: Vec<Value> = proj.columns().iter().map(|c| c.get(i)).collect();
+                    held.grow(row_bytes(&row) + std::mem::size_of::<RowId>())?;
+                    all.push((row_id, row));
+                }
+            }
+            env.rc.check_cancel()?;
+            all.sort_by(|(_, a), (_, b)| {
+                for (pos, order) in &self.sort {
+                    let o = cmp_order(&a[*pos], &b[*pos], *order);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                Ordering::Equal
+            });
+            let mut cols: Vec<Column> = visible_types
+                .iter()
+                .map(|dt| Column::with_capacity(*dt, all.len().min(OUT_BATCH_ROWS)))
+                .collect();
+            let mut skipped_offset = 0usize;
+            let mut emitted = 0usize;
+            for (row_id, row) in all {
+                if limit.is_some_and(|l| emitted >= l) {
+                    break;
+                }
+                env.rc.check_cancel()?;
+                match storage.lock_row(lock.table, row_id, lock.mode, lock.wait)? {
+                    rizzdb_core::LockOutcome::Skipped => continue,
+                    rizzdb_core::LockOutcome::Acquired => {
+                        if skipped_offset < offset {
+                            skipped_offset += 1;
+                            continue;
+                        }
+                        for (c, v) in cols.iter_mut().zip(row.iter().take(self.visible)) {
+                            c.push(v);
+                        }
+                        emitted += 1;
+                    }
+                }
+            }
+            let out = if emitted == 0 {
+                None
+            } else {
+                Some(ResultBatch::new(cols))
+            };
+            return Ok(Box::new(out.map(Ok).into_iter()));
+        }
+
+        // Unsorted streaming locking scan: filter each batch, lock rows in scan order, apply
+        // SKIP LOCKED / OFFSET / LIMIT, and emit projected visible columns.
+        let mut out_batches: Vec<ResultBatch> = Vec::new();
+        let mut held = Reservation::new(env.rc);
+        let mut skipped_offset = 0usize;
+        let mut emitted = 0usize;
+        'batches: for batch in batches {
+            env.rc.check_cancel()?;
+            let Batch { row_ids, columns } = batch?;
+            if row_ids.is_empty() {
+                continue;
+            }
+            let input_rb = if columns.is_empty() {
+                nulls(row_ids.len())
+            } else {
+                ResultBatch::new(columns)
+            };
+            let (filtered_rb, filtered_ids) = match compiled.filter.as_deref() {
+                Some(f) => match crate::vector::filter_selection(&input_rb, f, &env)? {
+                    None => (input_rb, row_ids),
+                    Some(sel) if sel.is_empty() => continue,
+                    Some(sel) => (
+                        ResultBatch::new(
+                            input_rb.columns().iter().map(|c| c.gather(&sel)).collect(),
+                        ),
+                        sel.iter().map(|&i| row_ids[i]).collect(),
+                    ),
+                },
+                None => (input_rb, row_ids),
+            };
+            let mut keep_idx: Vec<usize> = Vec::with_capacity(filtered_ids.len());
+            for (i, &row_id) in filtered_ids.iter().enumerate() {
+                if limit.is_some_and(|l| emitted >= l) {
+                    break;
+                }
+                env.rc.check_cancel()?;
+                match storage.lock_row(lock.table, row_id, lock.mode, lock.wait)? {
+                    rizzdb_core::LockOutcome::Skipped => continue,
+                    rizzdb_core::LockOutcome::Acquired => {
+                        if skipped_offset < offset {
+                            skipped_offset += 1;
+                            continue;
+                        }
+                        keep_idx.push(i);
+                        emitted += 1;
+                    }
+                }
+            }
+            if !keep_idx.is_empty() {
+                let kept = ResultBatch::new(
+                    filtered_rb
+                        .columns()
+                        .iter()
+                        .map(|c| c.gather(&keep_idx))
+                        .collect(),
+                );
+                let proj = project(&compiled, kept, &env)?;
+                let mut cols: Vec<Column> = proj.into_columns();
+                cols.truncate(self.visible);
+                let rb = ResultBatch::new(cols);
+                held.grow(columns_bytes(rb.columns(), rb.len()))?;
+                out_batches.push(rb);
+            }
+            if limit.is_some_and(|l| emitted >= l) {
+                break 'batches;
+            }
+        }
+        Ok(Box::new(out_batches.into_iter().map(Ok)))
     }
 
     /// The filtered and projected rows of the source, before sort, offset and limit (in the

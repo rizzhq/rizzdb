@@ -176,6 +176,7 @@ pub fn run_si_concurrency_history_check(
                 let mut touched_keys: BTreeSet<i64> = BTreeSet::new();
                 let mut reads = Vec::new();
 
+                let mut early_conflict = false;
                 let n_ops = rng.random_range(2..=6);
                 for _ in 0..n_ops {
                     let action = if read_only {
@@ -256,17 +257,36 @@ pub fn run_si_concurrency_history_check(
                                     touched_keys.insert(key);
                                 }
                                 Some((rid, _)) if rng.random_bool(0.3) => {
-                                    tx.delete(table, rid).unwrap();
-                                    local_writes.insert(key, None);
-                                    local_row_ids.insert(key, None);
-                                    touched_keys.insert(key);
+                                    match tx.delete(table, rid) {
+                                        Ok(()) => {
+                                            local_writes.insert(key, None);
+                                            local_row_ids.insert(key, None);
+                                            touched_keys.insert(key);
+                                        }
+                                        Err(
+                                            Error::WriteConflict { .. } | Error::DeadlockDetected,
+                                        ) => {
+                                            early_conflict = true;
+                                            break;
+                                        }
+                                        Err(e) => panic!("unexpected delete error: {e:?}"),
+                                    }
                                 }
                                 Some((rid, _)) => {
-                                    tx.update(table, rid, make_row(ncols, key, new_val))
-                                        .unwrap();
-                                    local_writes.insert(key, Some(new_val));
-                                    local_row_ids.insert(key, Some(rid));
-                                    touched_keys.insert(key);
+                                    match tx.update(table, rid, make_row(ncols, key, new_val)) {
+                                        Ok(()) => {
+                                            local_writes.insert(key, Some(new_val));
+                                            local_row_ids.insert(key, Some(rid));
+                                            touched_keys.insert(key);
+                                        }
+                                        Err(
+                                            Error::WriteConflict { .. } | Error::DeadlockDetected,
+                                        ) => {
+                                            early_conflict = true;
+                                            break;
+                                        }
+                                        Err(e) => panic!("unexpected update error: {e:?}"),
+                                    }
                                 }
                             }
                             // Immediate read-your-writes check inside the same transaction.
@@ -289,7 +309,7 @@ pub fn run_si_concurrency_history_check(
                     }
                 }
 
-                let outcome = if !read_only && rng.random_bool(0.18) {
+                let outcome = if early_conflict || (!read_only && rng.random_bool(0.18)) {
                     tx.abort();
                     TxnOutcome::Aborted
                 } else {

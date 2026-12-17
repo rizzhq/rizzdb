@@ -194,6 +194,15 @@ pub(crate) struct CteDef {
     pub query: SelectStmt,
 }
 
+/// A row-locking clause on `SELECT`: `FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE
+/// [OF table, ...] [NOWAIT | SKIP LOCKED]` (`ADR-0082`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockClause {
+    pub mode: rizzdb_core::LockMode,
+    pub wait: rizzdb_core::LockWait,
+    pub of_tables: Vec<String>,
+}
+
 /// A parsed `SELECT` statement.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SelectStmt {
@@ -225,6 +234,8 @@ pub(crate) struct SelectStmt {
     pub offset_expr: Option<Box<SqlExpr>>,
     /// Zero or more chained `UNION [ALL]` branches (`(all, branch)`).
     pub unions: Vec<(bool, SelectStmt)>,
+    /// Zero or more `FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE` clauses.
+    pub locking: Vec<LockClause>,
 }
 
 /// A table reference `table [AS alias]`, derived table `(SELECT ...) [AS alias]`, or table-valued
@@ -1236,11 +1247,54 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let mut locking = Vec::new();
+        while self.eat_kw("FOR") {
+            let mode = if self.eat_kw("UPDATE") {
+                rizzdb_core::LockMode::Exclusive
+            } else if self.eat_kw("SHARE") {
+                rizzdb_core::LockMode::Shared
+            } else if self.eat_kw("NO") {
+                self.expect_kw("KEY")?;
+                self.expect_kw("UPDATE")?;
+                rizzdb_core::LockMode::Exclusive
+            } else if self.eat_kw("KEY") {
+                self.expect_kw("SHARE")?;
+                rizzdb_core::LockMode::Shared
+            } else {
+                return Err(
+                    self.err("expected UPDATE, NO KEY UPDATE, SHARE, or KEY SHARE after FOR")
+                );
+            };
+            let mut of_tables = Vec::new();
+            if self.eat_kw("OF") {
+                loop {
+                    of_tables.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            let wait = if self.eat_kw("NOWAIT") {
+                rizzdb_core::LockWait::NoWait
+            } else if self.eat_kw("SKIP") {
+                self.expect_kw("LOCKED")?;
+                rizzdb_core::LockWait::SkipLocked
+            } else {
+                rizzdb_core::LockWait::Wait
+            };
+            locking.push(LockClause {
+                mode,
+                wait,
+                of_tables,
+            });
+        }
+
         first.order_by = order_by;
         first.limit = limit;
         first.offset = offset;
         first.limit_expr = limit_expr;
         first.offset_expr = offset_expr;
+        first.locking = locking;
         Ok(first)
     }
 
@@ -1285,6 +1339,7 @@ impl<'a> Parser<'a> {
                 limit_expr: None,
                 offset_expr: None,
                 unions: Vec::new(),
+                locking: Vec::new(),
             };
             let mut iter = tuples.into_iter();
             let mut first = make_row_stmt(iter.next().expect("at least one VALUES tuple"));
@@ -1415,6 +1470,7 @@ impl<'a> Parser<'a> {
             limit_expr: None,
             offset_expr: None,
             unions: Vec::new(),
+            locking: Vec::new(),
         })
     }
 

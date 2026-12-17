@@ -188,6 +188,12 @@ pub struct Txn<'e> {
     undo: Vec<UndoEntry>,
     /// Approximate heap bytes held by `WriteOp` pre-images in `undo`.
     undo_bytes: usize,
+    /// Row and escalated table locks held by this transaction (`None` until first lock; ADR-0082).
+    /// Wrapped in an uncontended mutex so `SELECT ... FOR UPDATE/SHARE` can lock rows through
+    /// `&Txn` (`&dyn Storage`) while keeping `OwnedTxn: Send + 'static`.
+    pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
+    /// Per-statement / per-session `lock_timeout` (`None`: wait indefinitely; ADR-0082).
+    lock_timeout: Option<std::time::Duration>,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -330,7 +336,203 @@ impl<'e> Txn<'e> {
             statement: std::sync::OnceLock::new(),
             undo: Vec::new(),
             undo_bytes: 0,
+            row_locks: rizzdb_sync::sync::EngineMutex::new(None),
+            lock_timeout: None,
         }
+    }
+
+    /// Sets the `lock_timeout` used by subsequent row-lock waits in this transaction (`ADR-0082`).
+    pub fn set_lock_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.lock_timeout = timeout;
+    }
+
+    /// The current `lock_timeout` of this transaction (`ADR-0082`).
+    pub fn lock_timeout(&self) -> Option<std::time::Duration> {
+        self.lock_timeout
+    }
+
+    /// Releases all row and table locks currently held by this transaction (called after publish).
+    pub(crate) fn release_row_locks(&self) {
+        let taken = rizzdb_sync::sync::engine_lock(&self.row_locks).take();
+        drop(taken);
+    }
+
+    /// Acquires a row lock on `(table, id)` in `mode` with wait policy `wait` (`ADR-0082`).
+    ///
+    /// Rejects read-only transactions with `Error::ReadOnlyTransaction` (`25006`). After
+    /// acquiring the lock, checks whether `(table, id)` has a committed version newer than
+    /// `self.snapshot.read_ts`: for `SkipLocked`, releases the newly acquired lock and returns
+    /// `Ok(LockOutcome::Skipped)`; otherwise returns `Err(Error::WriteConflict)` (`40001`).
+    pub fn lock_row(
+        &self,
+        table: TableId,
+        id: RowId,
+        mode: rizzdb_core::LockMode,
+        wait: rizzdb_core::LockWait,
+    ) -> Result<rizzdb_core::LockOutcome> {
+        self.writable()?;
+        self.enter()?;
+
+        // Check if already held at >= mode (table-escalated or row-level), and read current
+        // per-table lock count without holding `self.row_locks` across any lock-table wait.
+        let (cur_table_rows, had_row) = {
+            let guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+            if let Some(locks) = guard.as_ref() {
+                if locks.table_mode(table).is_some_and(|m| m >= mode)
+                    || locks.row_mode(table, id).is_some_and(|m| m >= mode)
+                {
+                    return Ok(rizzdb_core::LockOutcome::Acquired);
+                }
+                (
+                    locks.table_row_count(table),
+                    locks.row_mode(table, id).is_some(),
+                )
+            } else {
+                (0, false)
+            }
+        };
+
+        let stmt = self.statement();
+        let clock = &*self.engine.config.clock;
+        let max_locks = self.engine.config.max_row_locks_per_transaction;
+
+        // Escalate to a table-level lock once `max_row_locks_per_transaction` is reached on this
+        // table (`ADR-0082`).
+        let (newly_acquired_row, acquire_res) = if cur_table_rows >= max_locks {
+            let res = self.engine.row_locks.acquire_table(
+                self.txn_id,
+                table,
+                mode,
+                wait,
+                self.lock_timeout,
+                &stmt,
+                clock,
+            )?;
+            if matches!(
+                res,
+                crate::lock_table::AcquireResult::Immediate
+                    | crate::lock_table::AcquireResult::AfterWait
+            ) {
+                let prev_rows = {
+                    let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+                    let locks = guard.get_or_insert_with(|| {
+                        Box::new(crate::lock_table::TxnLocks::new(
+                            self.txn_id,
+                            Arc::clone(&self.engine.row_locks),
+                        ))
+                    });
+                    locks.record_table_escalation(table, mode)
+                };
+                if !prev_rows.is_empty() {
+                    self.engine
+                        .row_locks
+                        .release_rows(self.txn_id, table, &prev_rows);
+                }
+            }
+            (false, res)
+        } else {
+            let res = self.engine.row_locks.acquire_row(
+                self.txn_id,
+                table,
+                id,
+                mode,
+                wait,
+                self.lock_timeout,
+                &stmt,
+                clock,
+            )?;
+            if matches!(
+                res,
+                crate::lock_table::AcquireResult::Immediate
+                    | crate::lock_table::AcquireResult::AfterWait
+            ) {
+                let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+                let locks = guard.get_or_insert_with(|| {
+                    Box::new(crate::lock_table::TxnLocks::new(
+                        self.txn_id,
+                        Arc::clone(&self.engine.row_locks),
+                    ))
+                });
+                if let Err(e) = locks.record_row(table, id, mode, &stmt) {
+                    drop(guard);
+                    if !had_row {
+                        self.engine.row_locks.release_row(self.txn_id, table, id);
+                    }
+                    return Err(e);
+                }
+            }
+            (!had_row, res)
+        };
+
+        if acquire_res == crate::lock_table::AcquireResult::Skipped {
+            return Ok(rizzdb_core::LockOutcome::Skipped);
+        }
+
+        // Post-acquire version check (`ADR-0082`): if any commit published after `read_ts`,
+        // check whether `(table, id)` has a committed version newer than our snapshot.
+        let visible = Timestamp::new(self.engine.commit.visible_ts.load(Ordering::Acquire));
+        if visible > self.snapshot.read_ts {
+            let changed = {
+                let section = rizzdb_sync::sync::engine_lock(&self.engine.commit.section);
+                section
+                    .conflicts
+                    .row_changed_after(table, id, self.snapshot.read_ts)
+            };
+            if changed {
+                if newly_acquired_row {
+                    self.engine.row_locks.release_row(self.txn_id, table, id);
+                    let mut guard = rizzdb_sync::sync::engine_lock(&self.row_locks);
+                    if let Some(locks) = guard.as_mut() {
+                        locks.remove_row(table, id);
+                    }
+                }
+                if wait == rizzdb_core::LockWait::SkipLocked {
+                    return Ok(rizzdb_core::LockOutcome::Skipped);
+                }
+                return Err(Error::WriteConflict {
+                    table,
+                    target: rizzdb_core::ConflictTarget::Row(id),
+                });
+            }
+        }
+
+        Ok(rizzdb_core::LockOutcome::Acquired)
+    }
+
+    /// Discards all uncommitted state and row locks of this transaction and re-pins it at the
+    /// latest published snapshot (`ADR-0082` first-statement retry after lock wait).
+    pub fn rollback_to_fresh_snapshot(&mut self) -> Result<()> {
+        self.writable()?;
+        self.release_row_locks();
+        self.writes.clear();
+        self.writes_bytes = 31;
+        self.total_write_bytes = 31;
+        self.spilled = None;
+        self.own_keys.clear();
+        self.indexes = rizzdb_index::ordered::TxnIndexes::default();
+        self.key_refs.clear();
+        self.staged_ddl = None;
+        self.savepoints.clear();
+        self.undo.clear();
+        self.undo_bytes = 0;
+
+        // Re-pin at the latest published `visible_ts`.
+        let new_pin = crate::registry::SnapshotRegistry::pin_current(
+            &self.engine.snapshots.registry,
+            &self.engine.commit.visible_ts,
+            PinKind::ReadWrite,
+            &*self.engine.config.clock,
+        );
+        let read_ts = new_pin.ts();
+        let catalog = self.engine.catalog_snapshot();
+        let catalog_version = catalog.catalog.catalog_version_at(read_ts);
+        self.pin = new_pin;
+        self.catalog = catalog;
+        self.snapshot = Snapshot {
+            read_ts,
+            catalog_version,
+        };
+        Ok(())
     }
 
     /// Creates a bounded-memory [`RowId`] spill buffer backed by this engine's VFS (`ADR-0081`).

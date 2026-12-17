@@ -338,11 +338,51 @@ def _run_permutation_on_dsn(
                         f"session {sname} setup failed on {spec.path.name}: {out} | SQL: {stmt}"
                     )
 
+        # Execute steps in permutation order. Like PostgreSQL `isolationtester`, a step that
+        # blocks on a row lock stays pending in a worker thread while steps on other sessions
+        # proceed (e.g. to COMMIT/ROLLBACK and unblock it or trigger a deadlock).
+        import threading
+
+        pending: dict[str, tuple[str, threading.Thread, list[tuple[str, Any]]]] = {}
+        outcomes_by_step: dict[str, tuple[str, Any]] = {}
+
+        def _finish_pending(sess_name: str) -> None:
+            entry = pending.pop(sess_name, None)
+            if entry is None:
+                return
+            p_step, th, box = entry
+            th.join(timeout=15.0)
+            if th.is_alive():
+                raise TimeoutError(
+                    f"pg_isolation step {p_step!r} (session {sess_name}) timed out waiting for lock"
+                )
+            outcomes_by_step[p_step] = box[0]
+
         for step_name in perm.steps:
             sname = spec.step_to_session[step_name]
+            # Wait for any previous pending step on this same session before running the next one.
+            _finish_pending(sname)
             sql = spec.sessions[sname].steps[step_name]
-            out = _exec_sql(conns[sname], psycopg_mod, sql)
-            step_outcomes.append((step_name, out))
+            box: list[tuple[str, Any]] = []
+
+            def _run_step(
+                c: Any = conns[sname], s: str = sql, out_box: list[tuple[str, Any]] = box
+            ) -> None:
+                out_box.append(_exec_sql(c, psycopg_mod, s))
+
+            th = threading.Thread(target=_run_step, daemon=True)
+            th.start()
+            th.join(timeout=0.15)
+            if th.is_alive():
+                pending[sname] = (step_name, th, box)
+            else:
+                outcomes_by_step[step_name] = box[0]
+
+        for sname in list(pending):
+            _finish_pending(sname)
+
+        for step_name in perm.steps:
+            step_outcomes.append((step_name, outcomes_by_step[step_name]))
 
         for sname, sess in spec.sessions.items():
             for stmt in sess.teardown:

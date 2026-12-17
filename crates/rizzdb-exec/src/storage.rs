@@ -256,6 +256,29 @@ pub trait Storage {
         limit: usize,
         ties: bool,
     ) -> Result<Vec<(RowId, f32)>>;
+
+    /// Acquires a row lock on `(t, id)` in `mode` with wait policy `wait` (`ADR-0082`).
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnlyTransaction` (`25006`), `LockNotAvailable` (`55P03`), `DeadlockDetected`
+    /// (`40P01`), `WriteConflict` (`40001`), or `QueryCancelled`.
+    fn lock_row(
+        &self,
+        t: TableId,
+        id: RowId,
+        mode: rizzdb_core::LockMode,
+        wait: rizzdb_core::LockWait,
+    ) -> Result<rizzdb_core::LockOutcome> {
+        let _ = (t, id, mode, wait);
+        Err(rizzdb_core::Error::ReadOnlyTransaction)
+    }
+
+    /// Whether the underlying transaction is read-only (`ADR-0082`: a locking `SELECT` in a
+    /// read-only transaction fails with `25006` even when zero rows match).
+    fn is_read_only(&self) -> bool {
+        true
+    }
 }
 
 /// The conjuncts a table scan applies: value ranges of columns, and `LIKE` tests of text
@@ -620,6 +643,20 @@ impl Storage for Txn<'_> {
         } else {
             Txn::fts_rank_scored(self, index, query, within, limit)
         }
+    }
+
+    fn lock_row(
+        &self,
+        t: TableId,
+        id: RowId,
+        mode: rizzdb_core::LockMode,
+        wait: rizzdb_core::LockWait,
+    ) -> Result<rizzdb_core::LockOutcome> {
+        Txn::lock_row(self, t, id, mode, wait)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.kind() == rizzdb_txn::TxnKind::ReadOnly
     }
 }
 

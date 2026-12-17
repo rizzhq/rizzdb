@@ -203,6 +203,11 @@ impl PreparedSql {
         self.stmt.kind() == StatementKind::Query
     }
 
+    /// Whether this prepared statement is a `SELECT ... FOR UPDATE | FOR SHARE` query.
+    pub fn is_locking_select(&self) -> bool {
+        self.stmt.is_locking_select()
+    }
+
     /// Executes a prepared `SELECT` against `reader` with `params`, delivering output column
     /// metadata via [`StreamItem::Columns`] followed by [`StreamItem::Batch`] chunks as the
     /// plan produces them.

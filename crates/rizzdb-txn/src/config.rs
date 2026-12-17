@@ -102,6 +102,17 @@ impl EngineConfig {
         false
     }
 
+    /// Whether `UPDATE` and `DELETE` skip automatic row locking (`TestHooks::skip_dml_row_locks`;
+    /// `false` in production). Used only by the single-threaded `rizzdb_model` differential
+    /// harness that interleaves multiple open transactions on one OS thread.
+    #[inline]
+    pub fn test_skip_dml_row_locks(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.test.skip_dml_row_locks;
+        #[cfg(not(feature = "testing"))]
+        false
+    }
+
     /// Whether a commit drops the tombstone of an updated row's old ordered-index entry
     /// (`TestHooks::skip_index_tombstones`; `false` in production).
     #[inline]
@@ -293,6 +304,9 @@ pub struct EngineConfig {
     /// Optional hard cap on total encoded write-set bytes of one transaction (`None`: bounded by
     /// disk; ADR-0081). Exceeding it fails with `Error::TransactionTooLarge`.
     pub max_transaction_bytes: Option<u64>,
+    /// Maximum individual row locks one transaction may hold on a single table before escalating
+    /// to one table-level lock of the same mode (default 64 000; ADR-0082).
+    pub max_row_locks_per_transaction: usize,
     /// **Test only:** test hooks and fault injection, separate from tuning. Only with the
     /// `testing` feature: build an `EngineConfig` with `..Default::default()`; the engine
     /// reads it through the `test_*` accessors.
@@ -309,6 +323,9 @@ pub const DEFAULT_MAX_INDEX_DIRTY_BYTES: u64 = 64 << 20;
 
 /// Default `EngineConfig::write_set_spill_bytes` (`4 MiB`; ADR-0081).
 pub const DEFAULT_WRITE_SET_SPILL_BYTES: usize = 4 << 20;
+
+/// Default `EngineConfig::max_row_locks_per_transaction` (ADR-0082).
+pub const DEFAULT_MAX_ROW_LOCKS_PER_TRANSACTION: usize = 64_000;
 
 /// **Test only:** the test-only and fault-injection settings of [`EngineConfig`];
 /// `rizzdb-bench` sets `work_batch` and `load_representations` for measurements. The default
@@ -328,6 +345,10 @@ pub struct TestHooks {
     /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
     /// validator test).
     pub break_uniqueness: bool,
+    /// **Test only:** skips automatic `UPDATE`/`DELETE` row locking so single-threaded
+    /// `rizzdb_model` differential harnesses can interleave multiple open transactions on one
+    /// thread without self-deadlocking.
+    pub skip_dml_row_locks: bool,
     /// **Test only:** a commit writes no tombstone for the old entry of a row it updates in an
     /// ordered index (the delta keeps its new entry only), so the old entry stays visible and
     /// names a row whose tuple moved: the engine bug that the ordered reads' debug recheck
@@ -378,6 +399,7 @@ impl Default for TestHooks {
             conflict_prune_batch: conflict::PRUNE_BATCH,
             work_batch: locks::WORK_BOUND,
             break_uniqueness: false,
+            skip_dml_row_locks: false,
             skip_index_tombstones: false,
             inject_rep_panic: None,
             inject_authority_panic: None,
@@ -436,6 +458,7 @@ impl Default for EngineConfig {
             stream_batch_rows: 8_192,
             write_set_spill_bytes: DEFAULT_WRITE_SET_SPILL_BYTES,
             max_transaction_bytes: None,
+            max_row_locks_per_transaction: DEFAULT_MAX_ROW_LOCKS_PER_TRANSACTION,
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
         }
@@ -466,7 +489,11 @@ impl std::fmt::Debug for EngineConfig {
             .field("max_index_dirty_bytes", &self.max_index_dirty_bytes)
             .field("stream_batch_rows", &self.stream_batch_rows)
             .field("write_set_spill_bytes", &self.write_set_spill_bytes)
-            .field("max_transaction_bytes", &self.max_transaction_bytes);
+            .field("max_transaction_bytes", &self.max_transaction_bytes)
+            .field(
+                "max_row_locks_per_transaction",
+                &self.max_row_locks_per_transaction,
+            );
         #[cfg(feature = "testing")]
         d.field("test", &self.test);
         d.finish()

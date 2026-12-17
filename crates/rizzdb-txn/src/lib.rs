@@ -33,6 +33,7 @@ pub mod fts;
 mod handover;
 mod index;
 pub mod json_bitmap;
+pub(crate) mod lock_table;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
@@ -574,6 +575,8 @@ pub struct EngineInner {
     pub(crate) fts: fts::FtsStore,
     /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
     pub(crate) json_bitmaps: json_bitmap::JsonBitmapStore,
+    /// Sharded in-memory row-lock table (`ADR-0082`).
+    pub(crate) row_locks: std::sync::Arc<lock_table::RowLockTable>,
     /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
     pub(crate) close: close::CloseState,
     /// The directory's lock (ADR-0038 and ADR-0039 decision 4), taken before any other file
@@ -1561,6 +1564,7 @@ impl EngineInner {
     /// `wait_index_ready`, forced queries waiting for a re-attach), which hold no gate, so they
     /// return `Closed`.
     fn close(&self) {
+        self.row_locks.close();
         self.close.close();
         self.lsm_env.progress.bump();
         for shared in self.index_states() {

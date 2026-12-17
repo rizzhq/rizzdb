@@ -274,23 +274,35 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
                 c.execute(f"INSERT INTO {tbl} VALUES (1, 10, 'a'), (2, 20, 'b')")
             return tbl
 
-        # G0: Dirty Write
+        # G0: Dirty Write (with ADR-0082 row locks, c2 blocks on id=1 until c1 commits, then
+        # aborts with 40001 — preventing dirty writes identically to PostgreSQL REPEATABLE READ).
         tbl = reset_kv()
         with (
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
         ):
+            _ = c1.execute(f"SELECT val FROM {tbl} WHERE id = 1").fetchone()
+            _ = c2.execute(f"SELECT val FROM {tbl} WHERE id = 1").fetchone()
             c1.execute(f"UPDATE {tbl} SET val = 11 WHERE id = 1")
-            c2.execute(f"UPDATE {tbl} SET val = 12 WHERE id = 1")
-            c2.execute(f"UPDATE {tbl} SET val = 22 WHERE id = 2")
+            c2_state_box: list[str] = ["OK"]
+
+            def _g0_c2(
+                conn: Any = c2, table: str = tbl, box: list[str] = c2_state_box
+            ) -> None:
+                try:
+                    conn.execute(f"UPDATE {table} SET val = 12 WHERE id = 1")
+                    conn.execute(f"UPDATE {table} SET val = 22 WHERE id = 2")
+                    conn.commit()
+                except psycopg_mod.Error as exc:
+                    box[0] = exc.sqlstate or "ERR"
+                    conn.rollback()
+
+            t2 = threading.Thread(target=_g0_c2)
+            t2.start()
             c1.execute(f"UPDATE {tbl} SET val = 21 WHERE id = 2")
             c1.commit()
-            c2_state = "OK"
-            try:
-                c2.commit()
-            except psycopg_mod.Error as exc:
-                c2_state = exc.sqlstate or "ERR"
-                c2.rollback()
+            t2.join(timeout=10.0)
+            c2_state = c2_state_box[0]
         with psycopg_mod.connect(rizz_dsn, autocommit=True) as obs:
             rows = obs.execute(f"SELECT id, val FROM {tbl} ORDER BY id").fetchall()
         if c2_state == "40001" and rows == [(1, 11), (2, 21)]:
@@ -403,7 +415,8 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
                 f"ord={ord_before}->{ord_after} bm={bm_before}->{bm_after} scan={scan_before}->{scan_after}",
             )
 
-        # P4: Lost Update (SQLSTATE 40001)
+        # P4: Lost Update (SQLSTATE 40001; with ADR-0082 row locks, c2 waits for c1 then aborts
+        # with 40001 because c2 already used its snapshot).
         tbl = reset_kv()
         with (
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
@@ -412,18 +425,89 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
             _ = c1.execute(f"SELECT val FROM {tbl} WHERE id = 1").fetchone()
             _ = c2.execute(f"SELECT val FROM {tbl} WHERE id = 1").fetchone()
             c1.execute(f"UPDATE {tbl} SET val = 11 WHERE id = 1")
-            c2.execute(f"UPDATE {tbl} SET val = 12 WHERE id = 1")
+            p4_box: list[str] = ["OK"]
+
+            def _p4_c2(conn: Any = c2, table: str = tbl, box: list[str] = p4_box) -> None:
+                try:
+                    conn.execute(f"UPDATE {table} SET val = 12 WHERE id = 1")
+                    conn.commit()
+                except psycopg_mod.Error as exc:
+                    box[0] = exc.sqlstate or "ERR"
+                    conn.rollback()
+
+            t2 = threading.Thread(target=_p4_c2)
+            t2.start()
             c1.commit()
-            p4_state = "OK"
-            try:
-                c2.commit()
-            except psycopg_mod.Error as exc:
-                p4_state = exc.sqlstate or "ERR"
-                c2.rollback()
+            t2.join(timeout=10.0)
+            p4_state = p4_box[0]
         if p4_state == "40001":
             res.ok()
         else:
             res.fail(f"hermitage/P4/{storage}", f"expected 40001, got {p4_state}")
+
+        # FOR UPDATE: first-statement wait + snapshot refresh, NOWAIT (55P03), SKIP LOCKED, and
+        # deadlock (40P01) (`ADR-0082`).
+        tbl = reset_kv()
+        with (
+            psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+            psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+        ):
+            r1 = c1.execute(f"SELECT val FROM {tbl} WHERE id = 1 FOR UPDATE").fetchone()
+            # NOWAIT fails immediately with 55P03.
+            nw_state = "OK"
+            try:
+                c2.execute(f"SELECT val FROM {tbl} WHERE id = 1 FOR UPDATE NOWAIT").fetchall()
+            except psycopg_mod.Error as exc:
+                nw_state = exc.sqlstate or "ERR"
+                c2.rollback()
+            # SKIP LOCKED skips row 1 and locks row 2.
+            skipped = c2.execute(
+                f"SELECT id FROM {tbl} ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+            ).fetchall()
+            c2.rollback()
+
+            # Blocking FOR UPDATE as first statement refreshes snapshot after c1 commits.
+            fu_val: list[Any] = [None]
+            fu_err: list[str | None] = [None]
+
+            def _fu_c2(
+                conn: Any = c2,
+                table: str = tbl,
+                val_box: list[Any] = fu_val,
+                err_box: list[str | None] = fu_err,
+            ) -> None:
+                try:
+                    row = conn.execute(
+                        f"SELECT val FROM {table} WHERE id = 1 FOR UPDATE"
+                    ).fetchone()
+                    val_box[0] = row[0] if row else None
+                    conn.execute(f"UPDATE {table} SET val = 12 WHERE id = 1")
+                    conn.commit()
+                except psycopg_mod.Error as exc:
+                    err_box[0] = exc.sqlstate or "ERR"
+                    conn.rollback()
+
+            t2 = threading.Thread(target=_fu_c2)
+            t2.start()
+            c1.execute(f"UPDATE {tbl} SET val = 11 WHERE id = 1")
+            c1.commit()
+            t2.join(timeout=10.0)
+        with psycopg_mod.connect(rizz_dsn, autocommit=True) as obs:
+            final_v = obs.execute(f"SELECT val FROM {tbl} WHERE id = 1").fetchone()[0]
+        if (
+            r1 == (10,)
+            and nw_state == "55P03"
+            and skipped == [(2,)]
+            and fu_err[0] is None
+            and fu_val[0] == 11
+            and final_v == 12
+        ):
+            res.ok()
+        else:
+            res.fail(
+                f"hermitage/FOR-UPDATE/{storage}",
+                f"r1={r1}, nw={nw_state}, skipped={skipped}, fu_val={fu_val[0]}, fu_err={fu_err[0]}, final={final_v}",
+            )
 
         # G-single: Read Skew
         tbl = reset_kv()
