@@ -27,7 +27,12 @@ shuttle.workspace = true
 # feature. This crate's tests get it through the dev-dependency on itself, other crates' tests
 # through theirs.
 [features]
-testing = ["rizzdb-index/testing", "rizzdb-log/testing", "rizzdb-lsm/testing"]
+testing = [
+    "rizzdb-index/testing",
+    "rizzdb-log/testing",
+    "rizzdb-lsm/testing",
+    "rizzdb-core/type-oracle",
+]
 
 [dev-dependencies]
 rizzdb-txn = { path = ".", features = ["testing"] }

@@ -17,3 +17,7 @@ rand_chacha.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Tests run with the type and value agreement oracle on, alone as under `--workspace`.
+rizzdb-core = { workspace = true, features = ["type-oracle"] }

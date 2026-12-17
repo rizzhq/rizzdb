@@ -26,7 +26,7 @@ shuttle.workspace = true
 # `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
 # dev-dependency on itself below, other crates' tests through their dev-dependencies.
 [features]
-testing = []
+testing = ["rizzdb-core/type-oracle"]
 
 [dev-dependencies]
 rizzdb-log = { path = ".", features = ["testing"] }

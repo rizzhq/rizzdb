@@ -27,7 +27,7 @@ serde_json.workspace = true
 # shadow validator, the crash and correctness harnesses and the checks that read test hooks
 # (spec, "Benchmarks and harnesses"); the bench's own tests always have it.
 [features]
-verify = ["rizzdb-txn/testing", "rizzdb-query/testing"]
+verify = ["rizzdb/testing", "rizzdb-txn/testing"]
 
 [dev-dependencies]
 rizzdb-bench = { path = ".", features = ["verify"] }
