@@ -518,6 +518,7 @@ dependencies = [
 name = "rizzdb"
 version = "0.1.0"
 dependencies = [
+ "rizzdb",
  "rizzdb-core",
  "rizzdb-log",
  "rizzdb-query",
@@ -590,6 +591,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rizzdb-core",
+ "rizzdb-exec",
  "rizzdb-log",
  "rizzdb-seed",
  "rizzdb-sql",

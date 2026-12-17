@@ -12,8 +12,9 @@ repository.workspace = true
 workspace = true
 
 [features]
-# Test-only counters of the column kernels.
-testing = []
+# Test-only counters of the column kernels; storage test hooks and the type oracle on
+# (through `rizzdb-txn/testing`).
+testing = ["rizzdb-txn/testing"]
 
 [dependencies]
 rizzdb-core.workspace = true
@@ -21,6 +22,8 @@ rizzdb-sql.workspace = true
 rizzdb-txn.workspace = true
 
 [dev-dependencies]
+# This crate's tests get `testing` through the dev-dependency on itself.
+rizzdb-exec = { path = ".", features = ["testing"] }
 rizzdb-log.workspace = true
 proptest.workspace = true
 rand.workspace = true

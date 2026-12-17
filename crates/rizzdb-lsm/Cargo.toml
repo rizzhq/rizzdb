@@ -23,7 +23,7 @@ loom.workspace = true
 # in Phase 29b) are compiled only with this feature; this crate's tests get it through the
 # dev-dependency on itself.
 [features]
-testing = []
+testing = ["rizzdb-log/testing", "rizzdb-core/type-oracle"]
 
 [dev-dependencies]
 rizzdb-lsm = { path = ".", features = ["testing"] }

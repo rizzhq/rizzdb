@@ -24,7 +24,7 @@ loom.workspace = true
 # and constructors) is compiled only with this feature; `rizzdb-txn/testing` enables it, and
 # this crate's own tests get it through the dev-dependency on itself.
 [features]
-testing = []
+testing = ["rizzdb-log/testing", "rizzdb-core/type-oracle"]
 
 [dev-dependencies]
 rizzdb-index = { path = ".", features = ["testing"] }

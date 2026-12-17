@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The type oracle and storage test hooks, for tests only (`rizzdb-query`'s `testing`).
+testing = ["rizzdb-query/testing"]
+
 [dependencies]
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
@@ -17,4 +21,6 @@ rizzdb-query.workspace = true
 rizzdb-txn.workspace = true
 
 [dev-dependencies]
+# This crate's tests get `testing` through the dev-dependency on itself.
+rizzdb = { path = ".", features = ["testing"] }
 tempfile.workspace = true

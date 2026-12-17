@@ -1461,6 +1461,7 @@ impl<'a> Lint<'a> {
                 found.join("\n")
             ));
         }
+        let unified = self.test_features_alone()?;
         let gate_fixture = self.fixture("testing-gate", &["testing/gates.rs"], &testing_gates)?;
         let paths = self.non_empty("testing-gate", files(&crate_srcs(self.root)?, &is_rust)?)?;
         self.scan(
@@ -1475,10 +1476,89 @@ impl<'a> Lint<'a> {
             &test_feature_cfgs,
         )?;
         println!(
-            "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; fixture: {tree_fixture} flagged; testing gates: {} files, fixture: {gate_fixture} flagged; test-and-feature cfgs: fixture: {cfg_fixture} flagged)",
+            "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; each of {unified} crates' tests alone enable their test features; fixture: {tree_fixture} flagged; testing gates: {} files, fixture: {gate_fixture} flagged; test-and-feature cfgs: fixture: {cfg_fixture} flagged)",
             paths.len()
         );
         Ok(())
+    }
+
+    /// Each workspace crate's tests, built alone (`cargo nextest run -p <crate>`), enable the test
+    /// feature of every workspace crate they build (`testing`, else `type-oracle`): a per-crate
+    /// reproduce runs the same oracles and hooks as a `--workspace` run, where features unify.
+    /// Returns how many crates were checked.
+    fn test_features_alone(&self) -> Res<usize> {
+        let (ok, meta) = self.cargo(
+            self.root,
+            &["metadata", "--quiet", "--format-version", "1", "--no-deps"],
+        )?;
+        let meta: serde_json::Value = serde_json::from_str(meta.trim())
+            .map_err(|e| format!("cargo metadata is not JSON (ok: {ok}): {e}"))?;
+        let packages = meta["packages"]
+            .as_array()
+            .ok_or("cargo metadata lists no packages")?;
+        let mut wanted = std::collections::BTreeMap::new();
+        let mut names = Vec::new();
+        for package in packages {
+            let name = package["name"].as_str().ok_or("a package without a name")?;
+            names.push(name.to_owned());
+            let features = &package["features"];
+            if let Some(feature) = ["testing", "type-oracle"]
+                .into_iter()
+                .find(|f| features.get(*f).is_some())
+            {
+                wanted.insert(name.to_owned(), feature);
+            }
+        }
+        if !wanted.contains_key("rizzdb-txn") {
+            return Err("cargo metadata: rizzdb-txn has no testing feature".into());
+        }
+        let mut missing = Vec::new();
+        for name in &names {
+            let args = [
+                "tree",
+                "--quiet",
+                "-p",
+                name,
+                "-e",
+                "normal,dev",
+                "--target",
+                "all",
+                "-f",
+                "{p} [{f}]",
+                "--prefix",
+                "none",
+            ];
+            let (ok, tree) = self.cargo(self.root, &args)?;
+            if !ok {
+                return Err(format!("cargo {} failed:\n{tree}", args.join(" ")));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for line in tree.lines() {
+                let Some((dep, rest)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Some(feature) = wanted.get(dep) else {
+                    continue;
+                };
+                if dep == name || !seen.insert(dep) {
+                    continue;
+                }
+                let features = rest
+                    .rsplit_once('[')
+                    .map_or("", |(_, f)| f.trim_end_matches(']'));
+                if !features.split(',').any(|f| f == *feature) {
+                    missing.push(format!("{name}: {dep}/{feature}"));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "a crate's tests built alone do not enable a dependency's test feature (enable it \
+                 in the crate's dev-dependencies or its own `testing` feature):\n{}",
+                missing.join("\n")
+            ));
+        }
+        Ok(names.len())
     }
 
     fn index_gates(&self) -> Res<()> {
