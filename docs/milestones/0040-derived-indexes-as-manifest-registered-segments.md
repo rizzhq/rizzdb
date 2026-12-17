@@ -1,7 +1,7 @@
 ---
 id: MS-0040
 title: "Derived indexes as manifest-registered segments"
-status: planned
+status: active
 created: 2026-12-15
 ---
 

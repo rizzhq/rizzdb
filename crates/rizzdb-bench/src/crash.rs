@@ -153,6 +153,9 @@ pub struct CrashStats {
     /// Attached bitmap indexes verified after ordinary commits via
     /// `EngineInner::check_bitmap_index_clean_rows` while `D` holds unpruned dirty rows.
     pub clean_row_index_checks: usize,
+    /// Index-versus-scan oracle totals across all four index families after crash recoveries
+    /// and backup restores.
+    pub index_oracle: rizzdb_txn::testing::IndexOracleStats,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -285,6 +288,12 @@ fn check_backup_restore(
                 .all(|i| restored.begin_read_only().index_readable(*i)),
         "the setup's ordered indexes are ready in the restore"
     );
+    stats
+        .index_oracle
+        .add(&rizzdb_txn::testing::check_engine_indexes_vs_scan(
+            &restored,
+            crash_seed ^ 0x5ca1_02ac,
+        ));
     stats.backups_restored += 1;
 }
 
@@ -1449,6 +1458,16 @@ fn crash_loop_inner(
         apply(&mut contents, &c.changes);
     }
     let items_id = setup_items_id_index(&engine, rows);
+    engine
+        .create_fulltext_index(
+            "items_fts",
+            ITEMS,
+            vec![rizzdb_core::ColumnId::new(1), rizzdb_core::ColumnId::new(3)],
+        )
+        .expect("items_fts index");
+    engine
+        .create_json_bitmap_index("items_jbm", ITEMS, rizzdb_core::ColumnId::new(3))
+        .expect("items_jbm index");
     let side_tables = setup_side_tables(&engine);
     let (lines, _) = engine.create_table(lines_table()).expect("lines table");
     // Two ordered indexes from the setup, and a run-time one created and dropped by a separate
@@ -1457,9 +1476,10 @@ fn crash_loop_inner(
     let ddl_tables = [ITEMS, side_tables.side, lines];
     let mut ddl_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x23_1dc0_ffee);
     let mut run_time: Option<rizzdb_core::IndexId> = None;
-    // Separate streams decide patches of `items` and the `lines` writes, so the driver's other
-    // choices stay independent.
+    // Separate streams decide patches of `items`, JSON payload mutations, and the `lines` writes,
+    // so the driver's other choices stay independent.
     let mut patch_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x22_0bad_cafe);
+    let mut payload_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x40_f750_0b1a);
     let mut line_writes: BTreeMap<i64, LineWrite> = BTreeMap::new();
     // Which driver commits also write the side table; a separate stream, so the driver's own
     // choices stay independent.
@@ -1805,6 +1825,29 @@ fn crash_loop_inner(
                             if named {
                                 values[1] = Value::Text(zipf.name(zipf.sample(&mut rng)).clone());
                             }
+                            let mutate_payload = payload_rng.random_bool(0.4);
+                            if mutate_payload {
+                                values[3] = if payload_rng.random_bool(0.25) {
+                                    Value::Null
+                                } else {
+                                    const PHRASES: [&str; 4] = [
+                                        "quantum ledger",
+                                        "cobalt falcon",
+                                        "alpine compass",
+                                        "velvet summit",
+                                    ];
+                                    let phrase =
+                                        PHRASES[payload_rng.random_range(0..PHRASES.len())];
+                                    let text = format!(
+                                        r#"{{"n":{},"tag":"t{}","note":"{phrase}"}}"#,
+                                        payload_rng.random_range(0..1000),
+                                        payload_rng.random_range(0..10),
+                                    );
+                                    Value::Json(
+                                        rizzdb_core::Json::parse(&text).expect("valid JSON"),
+                                    )
+                                };
+                            }
                             let row = rizzdb_core::Row::new(values);
                             changes.push(change_of(&row));
                             // Half of the updates are patches of the changed slots.
@@ -1818,6 +1861,12 @@ fn crash_loop_inner(
                                 }
                                 slots
                                     .push((rizzdb_core::ColumnId::new(2), row.values()[2].clone()));
+                                if mutate_payload {
+                                    slots.push((
+                                        rizzdb_core::ColumnId::new(3),
+                                        row.values()[3].clone(),
+                                    ));
+                                }
                                 item_patches += 1;
                                 tx.update_columns(ITEMS, rid, &slots)
                             } else {
@@ -2246,6 +2295,12 @@ fn crash_loop_inner(
         );
         stats.ordered_checked += n;
         stats.ordered_entries_checked += entries;
+        stats
+            .index_oracle
+            .add(&rizzdb_txn::testing::check_engine_indexes_vs_scan(
+                &engine,
+                seed ^ (iter as u64).wrapping_mul(0x517c_c1b7_2722_0a95),
+            ));
         stats.iterations += 1;
     }
     stats
@@ -2683,6 +2738,8 @@ pub struct MultiWriterCrashStats {
     pub fts_checked: usize,
     /// Dynamic JSON bitmap index recovery verifications completed.
     pub json_bitmap_checked: usize,
+    /// Full index-versus-scan oracle totals across all four index families after recovery.
+    pub index_oracle: rizzdb_txn::testing::IndexOracleStats,
 }
 
 fn mw_json_payload(word_idx: usize, tier_idx: usize, n: i64) -> rizzdb_core::Json {
@@ -3228,6 +3285,12 @@ pub fn multi_writer_crash_loop(
         engine
             .check_bitmap_index_fresh(INDEX)
             .expect("bitmap fresh after recovery");
+        stats
+            .index_oracle
+            .add(&rizzdb_txn::testing::check_engine_indexes_vs_scan(
+                &engine,
+                seed ^ (iter as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            ));
         {
             let _pin = engine.begin_read_only();
             let mut tx = engine.begin();

@@ -76,6 +76,15 @@ fn assert_runtime_ddl_and_side_paths(stats: &CrashStats) {
         stats.items_both_loaded >= 1,
         "items_category and items_id loaded at a recovery: {stats:?}"
     );
+    // Index-versus-scan oracle ran across all four index families on every recovery.
+    assert!(
+        stats.index_oracle.bitmap_checked >= 3 * stats.iterations
+            && stats.index_oracle.ordered_checked >= 2 * stats.iterations
+            && stats.index_oracle.json_bitmap_checked >= stats.iterations
+            && stats.index_oracle.fulltext_checked >= stats.iterations
+            && stats.index_oracle.queries_checked > 0,
+        "index-versus-scan oracle checked all four families on every recovery: {stats:?}"
+    );
 }
 
 /// The crash loop with an LSM table at CI scale (tiny settings: flushes, compactions, lease
@@ -474,6 +483,14 @@ fn multi_writer_crash_loop_recovers_every_time() {
             assert!(stats.ordered_checked >= 4);
             assert_eq!(stats.fts_checked, 4);
             assert_eq!(stats.json_bitmap_checked, 4);
+            assert!(
+                stats.index_oracle.bitmap_checked >= 4
+                    && stats.index_oracle.ordered_checked >= 4
+                    && stats.index_oracle.json_bitmap_checked >= 4
+                    && stats.index_oracle.fulltext_checked >= 4
+                    && stats.index_oracle.queries_checked > 0,
+                "{storage:?} seed {s}: index oracle coverage: {stats:?}"
+            );
         });
     }
 }

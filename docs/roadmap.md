@@ -13,16 +13,16 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-No active milestone (`MS-0039` closed; next up is `MS-0040` pending activation).
+- [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md)
+  (activation baseline `6ee6e78`): an index-versus-scan oracle (`ISS-11ja`), bitmap (`ISS-kjhz`),
+  JSON (`ISS-kbja`) and FTS (`ISS-wwe3`) segments, then deletion of the resident writer and
+  sidecar rebuild (`ISS-hxy9`).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
 
-- [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md):
-  an index-versus-scan oracle (`ISS-11ja`), bitmap (`ISS-kjhz`), JSON (`ISS-kbja`) and FTS
-  (`ISS-wwe3`) segments, then deletion of the resident writer and sidecar rebuild (`ISS-hxy9`).
 - [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md):
   one memory manager (`ISS-gb38`), evictable run metadata (`ISS-eb22`), out-of-row large
   values (`ISS-ysfa`), PK/ordered-index consolidation (`ISS-mbzj`), and storage/spill/oracle follow-ups (`ISS-49xd`, `ISS-bxvb`, `ISS-25bb`).
