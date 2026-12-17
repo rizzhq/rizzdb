@@ -698,12 +698,12 @@ enum Outcome {
 }
 
 fn is_conflict(e: &Error) -> bool {
-    matches!(e, Error::WriteConflict { .. })
+    matches!(e, Error::WriteConflict { .. } | Error::DeadlockDetected)
 }
 
 /// Checkout of cart `cart`: one transaction.
 fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
-    for attempt in 0..=RETRIES {
+    'retry: for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
         let Some((cart_id, current)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart")
         else {
@@ -722,8 +722,11 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
             }
             // Patch only the stock slot (36 bytes logged, not the whole row); the `stock`
             // facet position bands it directly.
-            tx.update_columns(s.products, pid, &stock_patch(stock - qty))
-                .expect("stock update");
+            match tx.update_columns(s.products, pid, &stock_patch(stock - qty)) {
+                Ok(()) => {}
+                Err(e) if is_conflict(&e) => continue 'retry,
+                Err(e) => panic!("stock update: {e}"),
+            }
             sold.push((
                 product,
                 int(&row, p::CATEGORY),
@@ -743,12 +746,15 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
             tx.insert(s.lines, line_row(order, line as i64, *item, now_ms))
                 .expect("line");
         }
-        tx.update(
+        match tx.update(
             s.carts,
             cart_id,
             cart_row(cart, Value::Json(Json::parse("[]").expect("json")), now_ms),
-        )
-        .expect("cart");
+        ) {
+            Ok(()) => {}
+            Err(e) if is_conflict(&e) => continue 'retry,
+            Err(e) => panic!("cart: {e}"),
+        }
         match tx.commit() {
             Ok(_) if attempt == 0 => return Outcome::Done,
             Ok(_) => return Outcome::Retried(attempt),
@@ -767,7 +773,11 @@ fn update_cart(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64, rng: &mut imp
             return Outcome::Skipped;
         };
         let row = cart_row(cart, cart_items(rng, &s.product_zipf), now_ms);
-        tx.update(s.carts, id, row).expect("cart");
+        match tx.update(s.carts, id, row) {
+            Ok(()) => {}
+            Err(e) if is_conflict(&e) => continue,
+            Err(e) => panic!("cart: {e}"),
+        }
         match tx.commit() {
             Ok(_) if attempt == 0 => return Outcome::Done,
             Ok(_) => return Outcome::Retried(attempt),
@@ -798,8 +808,11 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> (Outcome, bool
         } else {
             price_patch(price)
         };
-        tx.update_columns(s.products, id, &changes)
-            .expect("product");
+        match tx.update_columns(s.products, id, &changes) {
+            Ok(()) => {}
+            Err(e) if is_conflict(&e) => continue,
+            Err(e) => panic!("product: {e}"),
+        }
         match tx.commit() {
             Ok(_) => {
                 if restock {

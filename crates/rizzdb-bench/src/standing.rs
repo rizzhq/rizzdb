@@ -623,7 +623,8 @@ pub fn run_rizzdb_oltp(opts: &StandingOltpOpts) -> StandingOltpReport {
                             sink = sink.wrapping_add(*b);
                         }
                         if let Err(err) = tx.update(tid, rid, Row::new(vals)) {
-                            if matches!(err, Error::WriteConflict { .. }) {
+                            if matches!(err, Error::WriteConflict { .. } | Error::DeadlockDetected)
+                            {
                                 local_conflicts += 1;
                                 continue;
                             }

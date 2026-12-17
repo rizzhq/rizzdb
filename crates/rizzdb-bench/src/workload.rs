@@ -337,7 +337,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                         };
                         match result {
                             Ok(()) => {}
-                            Err(Error::WriteConflict { .. }) => {
+                            Err(Error::WriteConflict { .. } | Error::DeadlockDetected) => {
                                 failed = true;
                                 break;
                             }
