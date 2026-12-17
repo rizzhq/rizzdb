@@ -84,11 +84,14 @@ RIZZDB_SEED=<seed> cargo nextest run <test>   # exact reproduction of randomized
   `run_command` with `IsDaemon: false`, `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`
   — hosted non-daemon commands cap at 600 s, so resume watching for >10 min `nightly.yml` runs;
   Claude Code: `Monitor` or background Bash). It watches all push workflows for `HEAD` plus
-  downstream `Deploy demo` without polling in the model loop. In multi-issue sessions, continue
+  downstream `Deploy demo` (and, when `HEAD` ran no `CI`, the nearest commit that did), then the
+  latest completed `nightly.yml`, without polling in the model loop. In multi-issue sessions, continue
   optimistically with the next issue while `watch-ci.py` runs in the background; stop calling tools
   to wait for it only when no further local work remains (or if it exits `1`). Before pushing a
   follow-up commit from the same session, cancel any older `watch-ci.py` task (since `Deploy demo`
   has `cancel-in-progress: false`). On exit `1`, first check whether `origin/main` already advanced
   with a fix; otherwise this same session investigates the failure, fixes and verifies locally,
   pushes, and watches again (cap at 2 consecutive auto-fix attempts; if it still fails or needs a
-  human decision, stop and report). Exit `3` means a newer push superseded this run.
+  human decision, stop and report). Exit `3` means a newer push superseded this run. Exit `5`
+  means the latest `nightly.yml` failed: treat it like exit `1` unless a later commit already fixes
+  it (then rerun `nightly.yml` with `gh workflow run nightly.yml`).

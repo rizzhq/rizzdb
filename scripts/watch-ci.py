@@ -12,6 +12,13 @@ Exit codes:
   2  Timeout reached or `gh` CLI unavailable / failed repeatedly.
   3  No workflow failed, but at least one was cancelled/stale (typically superseded by a newer push).
   4  (`--once` only) Workflows are still in progress or awaiting a downstream `workflow_run`.
+  5  The push workflows passed, but the latest completed `nightly.yml` run on `main` has a
+     failed job (report printed). A job GitHub cancelled before any step ran (no runner) is
+     only a warning.
+
+A commit that triggers no `CI` run (docs, records or scripts only) also waits for the nearest
+ancestor commit that did, so a docs-only follow-up cannot report success while its parent's code
+checks are still running.
 """
 
 from __future__ import annotations
@@ -36,6 +43,11 @@ FOLLOW_UPS: dict[str, tuple[str, ...]] = {
 FOLLOW_UP_UPSTREAM: dict[str, str] = {
     down: up for up, downs in FOLLOW_UPS.items() for down in downs
 }
+
+CODE_WORKFLOW = "CI"
+NIGHTLY_WORKFLOW = "nightly.yml"
+# Ancestors searched for the nearest commit with a `CI` run.
+CODE_ANCESTOR_DEPTH = 20
 
 PASS_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 CANCEL_CONCLUSIONS = frozenset({"cancelled", "stale"})
@@ -218,6 +230,43 @@ def match_follow_up_run(
     return window[0][2]
 
 
+def nightly_verdict(jobs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Split a nightly run's jobs into failures and warnings.
+
+    A job GitHub cancelled before any step ran had no runner (e.g. no free macOS runner): that is a
+    warning, not a failure of the code. A job cancelled after it started (e.g. `timeout-minutes`)
+    is a failure.
+    """
+    failed: list[str] = []
+    warnings: list[str] = []
+    for job in jobs:
+        conclusion = str(job.get("conclusion") or "")
+        name = str(job.get("name") or "unknown")
+        if conclusion in FAIL_CONCLUSIONS:
+            failed.append(f"  job '{name}' ({conclusion})")
+        elif conclusion in CANCEL_CONCLUSIONS:
+            ran = [st for st in job.get("steps", []) if str(st.get("conclusion") or "") not in ("", "skipped")]
+            if ran:
+                failed.append(f"  job '{name}' ({conclusion} after it started)")
+            else:
+                warnings.append(f"  job '{name}' was cancelled before any step ran (no runner?)")
+    return failed, warnings
+
+
+def nearest_code_ancestor(sha: str, has_code_run: Callable[[str], bool], ancestors: list[str]) -> str | None:
+    """Return the nearest ancestor with a `CI` run when `sha` itself has none."""
+    if has_code_run(sha):
+        return None
+    return next((a for a in ancestors if has_code_run(a)), None)
+
+
+def ancestors_of(sha: str, depth: int = CODE_ANCESTOR_DEPTH) -> list[str]:
+    proc = subprocess.run(
+        ["git", "rev-list", f"--max-count={depth}", f"{sha}^"], check=False, capture_output=True, text=True
+    )
+    return proc.stdout.split() if proc.returncode == 0 else []
+
+
 def resolve_commit(ref: str) -> str:
     proc = subprocess.run(
         ["git", "rev-parse", ref],
@@ -293,7 +342,24 @@ class GhCli:
             return []
         return parse_runs(data)
 
-    def _run_jobs(self, run_id: int) -> list[dict[str, Any]]:
+    def latest_nightly(self) -> WorkflowRun | None:
+        cmd = self._base("run", "list", "--workflow", NIGHTLY_WORKFLOW, "--branch", "main", "--status", "completed")
+        proc = subprocess.run([*cmd, "--limit", "1", "--json", RUN_FIELDS], check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return None
+        try:
+            runs = parse_runs(json.loads(proc.stdout or "[]"))
+        except json.JSONDecodeError:
+            return None
+        return runs[0] if runs else None
+
+    def has_code_run(self, sha: str) -> bool:
+        try:
+            return any(r.workflow_name == CODE_WORKFLOW and r.event == "push" for r in self.list_runs(sha))
+        except RuntimeError:
+            return False
+
+    def run_jobs(self, run_id: int) -> list[dict[str, Any]]:
         cmd = self._base("run", "view", str(run_id), "--json", "jobs")
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -307,7 +373,7 @@ class GhCli:
 
     def failed_jobs_summary(self, run_id: int) -> list[str]:
         lines: list[str] = []
-        for job in self._run_jobs(run_id):
+        for job in self.run_jobs(run_id):
             conclusion = str(job.get("conclusion") or "")
             if conclusion in PASS_CONCLUSIONS or conclusion == "":
                 continue
@@ -332,7 +398,7 @@ class GhCli:
         """
         prefix = self._repo_api_prefix()
         collected: list[str] = []
-        for job in self._run_jobs(run_id):
+        for job in self.run_jobs(run_id):
             if str(job.get("status") or "") != "completed":
                 continue
             conclusion = str(job.get("conclusion") or "")
@@ -592,6 +658,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=120,
         help="Max failed log lines to print per failed run (default: 120; 0 disables).",
     )
+    p.add_argument(
+        "--no-nightly",
+        action="store_true",
+        help=f"Do not check the latest completed {NIGHTLY_WORKFLOW} run on main.",
+    )
     p.add_argument("--repo", default=None, help="Optional OWNER/REPO passed to `gh -R`.")
     return p
 
@@ -608,7 +679,40 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     gh = GhCli(repo=args.repo)
-    code, lines = watch(
+    code, lines = watch_commit(sha, gh, args)
+    if code == 0 and not args.once:
+        parent = nearest_code_ancestor(sha, gh.has_code_run, ancestors_of(sha))
+        if parent is not None:
+            lines.append(f"watch-ci: {sha[:7]} ran no {CODE_WORKFLOW}; watching code commit {parent[:7]}")
+            code, more = watch_commit(parent, gh, args)
+            lines.extend(more)
+    if code == 0 and not args.no_nightly:
+        code, more = check_nightly(gh, args.max_log_lines)
+        lines.extend(more)
+    stream = sys.stdout if code == 0 else sys.stderr
+    for line in lines:
+        print(line, file=stream)
+    return code
+
+
+def check_nightly(gh: GhCli, max_log_lines: int) -> tuple[int, list[str]]:
+    run = gh.latest_nightly()
+    if run is None:
+        return 0, []
+    failed, warnings = nightly_verdict(gh.run_jobs(run.database_id))
+    where = f"latest {NIGHTLY_WORKFLOW} (id={run.database_id}, {run.head_sha[:7]}) {run.url}"
+    lines = [f"watch-ci: WARNING {where}:", *warnings] if warnings else []
+    if not failed:
+        return 0, lines
+    lines += ["", f"NIGHTLY FAILED: {where}", *failed]
+    tail = gh.failed_log_tail(run.database_id, max_log_lines)
+    if tail:
+        lines += ["  --- failed log tail ---", *tail]
+    return 5, lines
+
+
+def watch_commit(sha: str, gh: GhCli, args: argparse.Namespace) -> tuple[int, list[str]]:
+    return watch(
         sha,
         list_runs=gh.list_runs,
         jobs_fn=gh.failed_jobs_summary,
@@ -623,10 +727,6 @@ def main(argv: list[str] | None = None) -> int:
         all_events=args.all_events,
         max_log_lines=args.max_log_lines,
     )
-    stream = sys.stdout if code == 0 else sys.stderr
-    for line in lines:
-        print(line, file=stream)
-    return code
 
 
 if __name__ == "__main__":

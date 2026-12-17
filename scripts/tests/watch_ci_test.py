@@ -489,5 +489,27 @@ class WatchCiTest(unittest.TestCase):
         self.assertEqual(mod.build_parser().parse_args([]).timeout, 1800.0)
 
 
+
+class NightlyAndCodeAncestorTests(unittest.TestCase):
+    def test_nightly_verdict_separates_runner_cancels_from_failures(self) -> None:
+        jobs = [
+            {"name": "full", "conclusion": "success", "steps": [{"conclusion": "success"}]},
+            {"name": "macos-smoke", "conclusion": "cancelled", "steps": []},
+            {"name": "lsm-tiny", "conclusion": "cancelled", "steps": [{"conclusion": "success"}, {"conclusion": "cancelled"}]},
+            {"name": "differentials", "conclusion": "failure", "steps": [{"conclusion": "failure"}]},
+        ]
+        failed, warnings = mod.nightly_verdict(jobs)
+        self.assertEqual(len(failed), 2)
+        self.assertIn("lsm-tiny", failed[0])
+        self.assertIn("differentials", failed[1])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("macos-smoke", warnings[0])
+
+    def test_nearest_code_ancestor(self) -> None:
+        with_ci = {"b", "d"}
+        self.assertIsNone(mod.nearest_code_ancestor("b", with_ci.__contains__, ["c", "d"]))
+        self.assertEqual(mod.nearest_code_ancestor("a", with_ci.__contains__, ["c", "d", "e"]), "d")
+        self.assertIsNone(mod.nearest_code_ancestor("a", with_ci.__contains__, ["c", "e"]))
+
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,9 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.latest.outputs.skip != 'true'
+        with:
+          # Google's Docker Hub mirror: anonymous Docker Hub pulls have failed with `authentication required`.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Build the image
         if: steps.latest.outputs.skip != 'true'
