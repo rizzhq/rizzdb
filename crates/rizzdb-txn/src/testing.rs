@@ -1,7 +1,9 @@
 //! Test and bench support. Not used by the engine itself.
 
 pub mod fuzz;
+pub mod index_oracle;
 pub use fuzz::*;
+pub use index_oracle::*;
 
 use std::collections::BTreeMap;
 
