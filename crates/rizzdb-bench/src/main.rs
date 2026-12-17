@@ -17,12 +17,170 @@ use rizzdb_log::SimVfs;
 #[cfg(feature = "verify")]
 use rizzdb_txn::{Engine, WorkerPool};
 
-fn arg(name: &str, default: u64) -> u64 {
-    let args: Vec<String> = std::env::args().collect();
+/// The flags every subcommand takes.
+const COMMON_FLAGS: &[&str] = &["--seed", "--lsm"];
+
+/// Each subcommand's own flags. `main` refuses a flag outside these and `COMMON_FLAGS` before the
+/// run starts, and a flag the run reads must be listed (checked at its end and by a unit test).
+const SUBCOMMANDS: &[(&str, &[&str])] = &[
+    (
+        "backup",
+        &["--dir", "--dest", "--rows", "--commit-rate", "--backups"],
+    ),
+    (
+        "commit-disk",
+        &[
+            "--dir",
+            "--seconds",
+            "--paced-seconds",
+            "--checkpoints",
+            "--fio-p50-us",
+            "--preallocate",
+        ],
+    ),
+    ("correctness", &["--rows", "--seconds", "--commit-rate"]),
+    (
+        "crash",
+        &[
+            "--rows",
+            "--iterations",
+            "--storage",
+            "--async-percent",
+            "--preallocate",
+            "--no-backups",
+            "--find-pin",
+        ],
+    ),
+    (
+        "eshop",
+        &[
+            "--dir",
+            "--products",
+            "--seconds",
+            "--clients",
+            "--rate",
+            "--analytics",
+            "--analytics-rate",
+        ],
+    ),
+    (
+        "eshop-analytics",
+        &[
+            "--dir",
+            "--lines",
+            "--csv",
+            "--results",
+            "--only-query",
+            "--reuse",
+            "--json",
+        ],
+    ),
+    (
+        "events-cohort",
+        &[
+            "--dir",
+            "--storage",
+            "--users",
+            "--cohorts",
+            "--window",
+            "--batch",
+            "--reps",
+        ],
+    ),
+    ("facet-plan", &["--products", "--ops", "--rounds"]),
+    ("facet-sel", &["--rows", "--iterations", "--multi"]),
+    (
+        "fts-probe",
+        &["--dir", "--rows", "--reps", "--updates", "--json"],
+    ),
+    (
+        "latency",
+        &[
+            "--rows",
+            "--seconds",
+            "--commit-rate",
+            "--lock-stats",
+            "--maintenance",
+            "--representations",
+            "--storage",
+            "--segment-size",
+            "--checkpoint-seconds",
+            "--l0-phase",
+            "--commits",
+            "--checkpoint-commits",
+            "--gc-commits",
+        ],
+    ),
+    (
+        "lsm-reads",
+        &["--rows", "--ops", "--unsettled", "--unsettled-updates"],
+    ),
+    (
+        "oltp-embedded",
+        &[
+            "--dir",
+            "--storage",
+            "--rows",
+            "--reads",
+            "--scans",
+            "--sync-ops",
+            "--async-ops",
+            "--json",
+        ],
+    ),
+    (
+        "otel-probe",
+        &[
+            "--dir",
+            "--spans",
+            "--logs",
+            "--metrics",
+            "--batch",
+            "--reps",
+        ],
+    ),
+    (
+        "recovery",
+        &["--rows", "--storage", "--dirty-updates", "--runs"],
+    ),
+];
+
+/// The flags read so far (`str_arg`, `flag`).
+static READ_FLAGS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+fn note_read(name: &'static str) {
+    READ_FLAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(name);
+}
+
+/// The flags `run` takes (`None`: no such subcommand).
+fn flags_of(run: &str) -> Option<Vec<&'static str>> {
+    let own = SUBCOMMANDS.iter().find(|(r, _)| *r == run)?.1;
+    Some(COMMON_FLAGS.iter().chain(own).copied().collect())
+}
+
+/// The first argument after the subcommand that is a flag it does not take.
+fn unknown_flag(args: &[String], takes: &[&str]) -> Option<String> {
     args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map_or(default, |v| v.parse().expect("number"))
+        .filter(|a| a.starts_with("--"))
+        .find(|a| !takes.contains(&a.as_str()))
+        .cloned()
+}
+
+fn usage() -> ! {
+    let runs: Vec<&str> = SUBCOMMANDS.iter().map(|(r, _)| *r).collect();
+    eprintln!(
+        "usage: rizzdb-experiment {} [flags]; every run takes {}",
+        runs.join("|"),
+        COMMON_FLAGS.join(" ")
+    );
+    std::process::exit(2);
+}
+
+fn arg(name: &'static str, default: u64) -> u64 {
+    str_arg(name).map_or(default, |v| v.parse().expect("number"))
 }
 
 /// Exits 2 with one line when the run needs the `verify` feature and this build lacks it.
@@ -84,13 +242,8 @@ fn correctness() {
 
 /// `--storage lsm|reference|column` (default: reference, the P0 harness's storage).
 fn storage() -> rizzdb_txn::RowStorage {
-    let args: Vec<String> = std::env::args().collect();
-    let value = args
-        .iter()
-        .position(|a| a == "--storage")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str);
-    rizzdb_bench::parse_storage(value, rizzdb_txn::RowStorage::Reference)
+    let value = str_arg("--storage");
+    rizzdb_bench::parse_storage(value.as_deref(), rizzdb_txn::RowStorage::Reference)
 }
 
 #[cfg(feature = "verify")]
@@ -172,12 +325,13 @@ fn recovery() {
 }
 
 /// Whether a flag without a value is given (`--preallocate`).
-fn flag(name: &str) -> bool {
+fn flag(name: &'static str) -> bool {
+    note_read(name);
     std::env::args().any(|a| a == name)
 }
 
 /// A positive count given as `name N` (`None` if absent).
-fn count_arg(name: &str) -> Option<usize> {
+fn count_arg(name: &'static str) -> Option<usize> {
     str_arg(name).map(|v| {
         let n: usize = v.parse().expect("a count");
         assert!(n > 0, "{name} must be positive");
@@ -185,7 +339,8 @@ fn count_arg(name: &str) -> Option<usize> {
     })
 }
 
-fn str_arg(name: &str) -> Option<String> {
+fn str_arg(name: &'static str) -> Option<String> {
+    note_read(name);
     let args: Vec<String> = std::env::args().collect();
     args.iter()
         .position(|a| a == name)
@@ -314,7 +469,7 @@ fn eshop_analytics(seed: u64) {
     }
 }
 
-fn seconds(name: &str, default: u64) -> Duration {
+fn seconds(name: &'static str, default: u64) -> Duration {
     Duration::from_secs(arg(name, default))
 }
 
@@ -325,13 +480,7 @@ fn rows() -> i64 {
 /// `--lsm standard|tiny` (default standard): the LSM settings of every engine of the run,
 /// printed with the results.
 fn lsm_settings() {
-    let args: Vec<String> = std::env::args().collect();
-    let config = match args
-        .iter()
-        .position(|a| a == "--lsm")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
+    let config = match str_arg("--lsm").as_deref() {
         None | Some("standard") => rizzdb_txn::LsmConfig::standard(),
         Some("tiny") => rizzdb_txn::LsmConfig::tiny(),
         Some(other) => panic!("--lsm standard|tiny, not {other}"),
@@ -344,25 +493,30 @@ fn main() {
     use rizzdb_bench::experiments;
     use rizzdb_bench::validation::VALIDATION;
     // The build and its effective settings head every run.
+    let args: Vec<String> = std::env::args().collect();
+    let run = args.get(1).map(String::as_str).unwrap_or_default();
+    let Some(takes) = flags_of(run) else { usage() };
+    if let Some(bad) = unknown_flag(&args[2..], &takes) {
+        eprintln!(
+            "rizzdb-experiment {run}: unknown flag {bad}; {run} takes {}",
+            takes.join(" ")
+        );
+        std::process::exit(2);
+    }
     println!("{}", rizzdb_bench::build_header());
     lsm_settings();
     let seed = arg("--seed", 1);
-    match std::env::args().nth(1).as_deref() {
+    match Some(run) {
         Some("latency") => {
             println!("{VALIDATION}");
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--commit-rate", 1_000) as f64;
             let lock_stats = arg("--lock-stats", 1) != 0;
-            let args: Vec<String> = std::env::args().collect();
-            let value = |name: &str| {
-                args.iter()
-                    .position(|a| a == name)
-                    .and_then(|i| args.get(i + 1))
-                    .map(String::as_str)
-            };
             // `--representations index`: the index alone; every mode with representations is
             // index-only.
-            let mode = match (value("--maintenance"), value("--representations")) {
+            let maintenance = str_arg("--maintenance");
+            let representations = str_arg("--representations");
+            let mode = match (maintenance.as_deref(), representations.as_deref()) {
                 (_, Some("0")) => experiments::LatencyMode::Control,
                 (_, Some("index")) => experiments::LatencyMode::IndexOnly,
                 (_, Some(other)) if other != "1" => {
@@ -374,7 +528,7 @@ fn main() {
             };
             let opts = experiments::LatencyOptions {
                 storage: storage(),
-                segment_size: value("--segment-size").map(|v| v.parse().expect("bytes")),
+                segment_size: str_arg("--segment-size").map(|v| v.parse().expect("bytes")),
                 checkpoint_every: seconds("--checkpoint-seconds", 10),
                 l0_phase: usize::try_from(arg("--l0-phase", 0)).expect("phase"),
                 // Equal work: the window ends after `--commits N` commits (`--seconds` is then
@@ -395,21 +549,14 @@ fn main() {
         }
         Some("commit-disk") => {
             println!("{VALIDATION}");
-            let args: Vec<String> = std::env::args().collect();
-            let dir = args
-                .iter()
-                .position(|a| a == "--dir")
-                .and_then(|i| args.get(i + 1))
-                .expect("--dir <empty directory on a real disk>");
+            let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
             let report = rizzdb_bench::disk::commit_disk(
-                std::path::Path::new(dir),
+                std::path::Path::new(&dir),
                 arg("--seconds", 20),
                 arg("--paced-seconds", 60),
                 arg("--checkpoints", 1) != 0,
                 // The device's raw fdatasync p50 from fio, for the validity gate.
-                args.iter()
-                    .position(|a| a == "--fio-p50-us")
-                    .and_then(|i| args.get(i + 1))
+                str_arg("--fio-p50-us")
                     .map(|v| std::time::Duration::from_micros(v.parse().expect("--fio-p50-us"))),
                 // Preallocated (zero-filled) WAL segments.
                 flag("--preallocate"),
@@ -503,19 +650,17 @@ fn main() {
         }
         Some("oltp-embedded") => {
             let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
-            let args: Vec<String> = std::env::args().collect();
-            let storage_val = args
-                .iter()
-                .position(|a| a == "--storage")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str);
+            let storage_val = str_arg("--storage");
             let opts = rizzdb_bench::oltp_embedded::OltpEmbeddedOpts {
                 rows: usize::try_from(arg("--rows", 100_000)).expect("rows"),
                 reads: usize::try_from(arg("--reads", 100_000)).expect("reads"),
                 scans: usize::try_from(arg("--scans", 10_000)).expect("scans"),
                 sync_ops: usize::try_from(arg("--sync-ops", 3_000)).expect("sync-ops"),
                 async_ops: usize::try_from(arg("--async-ops", 30_000)).expect("async-ops"),
-                storage: rizzdb_bench::parse_storage(storage_val, rizzdb_txn::RowStorage::Lsm),
+                storage: rizzdb_bench::parse_storage(
+                    storage_val.as_deref(),
+                    rizzdb_txn::RowStorage::Lsm,
+                ),
                 seed,
             };
             let report =
@@ -528,12 +673,7 @@ fn main() {
         }
         Some("events-cohort") => {
             let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
-            let args: Vec<String> = std::env::args().collect();
-            let storage_val = args
-                .iter()
-                .position(|a| a == "--storage")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str);
+            let storage_val = str_arg("--storage");
             let opts = rizzdb_bench::events_cohort::EventsCohortOpts {
                 dir: std::path::PathBuf::from(dir),
                 users: usize::try_from(arg("--users", 20_000)).expect("users"),
@@ -541,7 +681,10 @@ fn main() {
                 window: usize::try_from(arg("--window", 8)).expect("window"),
                 batch_size: usize::try_from(arg("--batch", 2_000)).expect("batch"),
                 reps: usize::try_from(arg("--reps", 200)).expect("reps"),
-                storage: rizzdb_bench::parse_storage(storage_val, rizzdb_txn::RowStorage::Lsm),
+                storage: rizzdb_bench::parse_storage(
+                    storage_val.as_deref(),
+                    rizzdb_txn::RowStorage::Lsm,
+                ),
             };
             let report = rizzdb_bench::events_cohort::run_events_cohort(&opts);
             print!("{}", report.render(&opts));
@@ -574,11 +717,72 @@ fn main() {
             print!("{}", report.render());
         }
         Some("recovery") => recovery(),
-        _ => {
-            eprintln!(
-                "usage: rizzdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|facet-plan|manifest-install|oltp-embedded [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--reads N] [--scans N] [--sync-ops N] [--async-ops N] [--json] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
-            );
-            std::process::exit(2);
+        _ => usage(),
+    }
+    // A flag the run read but `SUBCOMMANDS` does not list would be refused next time.
+    let read = READ_FLAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(missing) = read.iter().find(|f| !takes.contains(f)) {
+        panic!("{run} read {missing}, which SUBCOMMANDS does not list for it");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COMMON_FLAGS, SUBCOMMANDS, flags_of, unknown_flag};
+
+    #[test]
+    fn every_flag_in_the_source_is_listed_and_every_listed_flag_is_read() {
+        let source = include_str!("main.rs");
+        let code = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests")];
+        let table = &code[code.find("const COMMON_FLAGS").expect("table")
+            ..code.find("/// The flags read so far").expect("end")];
+        let body = code.replace(table, "");
+        let listed: Vec<&str> = SUBCOMMANDS
+            .iter()
+            .flat_map(|(_, f)| f.iter())
+            .chain(COMMON_FLAGS)
+            .copied()
+            .collect();
+        for (i, _) in body.match_indices("\"--") {
+            let rest = &body[i + 1..];
+            let name = &rest[..rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(rest.len())];
+            if name.len() > 2 && !body[..i].ends_with("expect(") {
+                assert!(
+                    listed.contains(&name),
+                    "{name} is read but no subcommand lists it"
+                );
+            }
         }
+        for name in &listed {
+            assert!(
+                body.contains(&format!("\"{name}\"")),
+                "{name} is listed but never read"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_flag_is_found() {
+        let takes = flags_of("eshop-analytics").expect("eshop-analytics");
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            unknown_flag(
+                &args(&["--dir", "d", "--lines", "5", "--seed", "1"]),
+                &takes
+            ),
+            None
+        );
+        assert_eq!(
+            unknown_flag(
+                &args(&["--dir", "d", "--storage", "column", "--reps", "7"]),
+                &takes
+            ),
+            Some("--storage".to_owned())
+        );
+        assert!(flags_of("v2").is_none());
     }
 }
