@@ -317,8 +317,8 @@ fn shuttle_sim_bank_history_reproduces_and_holds_its_oracles() {
     });
     let mut total = Tally::default();
     let mut progress = BTreeMap::new();
-    // A plain loop: a failing run prints its own reproduce command (with `--cfg shuttle`).
-    for seed in seeds {
+    let shuttle = |test: &str| rizzdb_seed::shuttle_command("rizzdb-txn", test);
+    rizzdb_seed::for_seeds_reproducing(seeds, shuttle, |seed| {
         let (first, tally) = history(seed);
         assert_eq!(
             first,
@@ -335,7 +335,7 @@ fn shuttle_sim_bank_history_reproduces_and_holds_its_oracles() {
         for (kind, n) in first.progress {
             *progress.entry(kind).or_insert(0) += n;
         }
-    }
+    });
     if rizzdb_seed::env_seed().is_some() {
         return;
     }
