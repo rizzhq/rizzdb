@@ -30,6 +30,18 @@ under the variable.
 
 `--scale full` (default) uses the protocol's arguments; `--scale quick` is a seconds-long run
 for checking the script itself.
+
+`--callgrind` measures the `sql` suite's queries in instructions instead of time, for
+sub-millisecond queries whose wall-clock A/B a shared host cannot decide: each query runs
+under `valgrind --tool=callgrind` per build on the loaded database (`dml_*` on fresh copies),
+once with its warmups only and once with its warmups and its measured runs (a read query: as
+many as reach `CALLGRIND_TARGET` instructions, sized by a short probe; a write query: each of
+its statements once, as in its suite), and its metric is the difference per measured run of
+the main thread's
+instructions (the statements run there; the background maintenance threads, whose work varies
+between identical processes, are left out), so opening the database and the warmups cancel out. The counts are deterministic, so one round is taken; `--queries`
+narrows the run to some queries (`explain_*` plans are not measured). The threshold, `--noise`
+and the row digests apply as to times.
 """
 
 from __future__ import annotations
@@ -49,6 +61,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "crates" / "rizzdb-bench" / "suites" / "items"
 SUITES = ("oltp", "fts", "eshop", "sql")
+# Under callgrind, the main thread's count varies by up to about 1M instructions between
+# identical processes (allocation patterns: `memcpy` and `malloc`), so a read query runs until
+# its measured runs reach about this many instructions (a probe of `CALLGRIND_PROBE_RUNS` runs
+# estimates its cost), at most `CALLGRIND_MAX_RUNS` times.
+CALLGRIND_TARGET = 100_000_000
+CALLGRIND_PROBE_RUNS = 8
+CALLGRIND_MAX_RUNS = 20_000
 SCALES = {
     "full": {
         "oltp": [
@@ -346,6 +365,140 @@ def round_once(
     return metrics
 
 
+def callgrind_total(text: str) -> int:
+    """The instruction count of a callgrind output file (its `summary:` or `totals:` line)."""
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key in ("summary", "totals") and value.split():
+            return int(value.split()[0])
+    raise RuntimeError("callgrind output without a summary line")
+
+
+def callgrind_runs(statements: int, per_run: float | None) -> int:
+    """Measured runs of a read query of `statements` statements: a multiple of their number (so
+    each weighs the same), at least `CALLGRIND_PROBE_RUNS`, and with `per_run` (a probe's
+    instructions per run) enough to reach `CALLGRIND_TARGET`, at most `CALLGRIND_MAX_RUNS`."""
+    want = CALLGRIND_PROBE_RUNS
+    if per_run is not None:
+        want = max(want, min(CALLGRIND_MAX_RUNS, int(CALLGRIND_TARGET / max(per_run, 1.0))))
+    return -(-want // statements) * statements
+
+
+def callgrind_plan(query: dict, writes: bool, runs: int | None = None) -> tuple[dict, int]:
+    """For one suite query: the plan of its warmups and `runs` measured runs (`0`: warmups
+    alone), and its number of measured runs. A read query warms up on each statement once; a
+    write query (`writes`) runs each statement once at most, as in its suite (an insert's key
+    must not repeat): 3 warmups, then the rest, whatever `runs` asks."""
+    statements = len(query["sql"])
+    if writes:
+        warmups = min(3, statements - 1)
+        runs = 0 if runs == 0 else statements - warmups
+    else:
+        warmups = statements
+        runs = callgrind_runs(statements, None) if runs is None else runs
+    one = {k: v for k, v in query.items() if k not in ("warmups", "repeats")}
+    return {"warmups": warmups, "budget_ms": 10**9, "repeats": runs, "queries": [one]}, runs
+
+
+def callgrind_queries(only: list[str] | None) -> list[tuple[str, dict]]:
+    """The `(prefix, query)` pairs `--callgrind` measures: every timed query of `read.json`
+    (`sql/`) and `dml.json` (`dml/`), or those named in `only`."""
+    found = []
+    for plan, prefix in (("read.json", "sql"), ("dml.json", "dml")):
+        for query in json.loads((SUITE / plan).read_text(encoding="utf-8"))["queries"]:
+            if query["name"].startswith("explain_") or "background" in query:
+                continue
+            if only is None or query["name"] in only or f"{prefix}/{query['name']}" in only:
+                found.append((prefix, query))
+    if only is not None:
+        named = {f"{p}/{q['name']}" for p, q in found} | {q["name"] for _, q in found}
+        missing = sorted(set(only) - named)
+        if missing:
+            raise RuntimeError(f"--queries: no timed suite query {', '.join(missing)}")
+    return found
+
+
+def callgrind_side(
+    bins: Path, work: Path, queries: list[tuple[str, dict]], env: dict[str, str]
+) -> dict:
+    """One build's instructions per measured run of each query, and its row digests."""
+    sqlbench = str(bins / "rizzdb-sqlbench")
+    result: dict = {"metrics": {}, "plans": {}, "digests": {}}
+    for prefix, query in queries:
+        name = f"{prefix}/{query['name']}"
+        writes = prefix == "dml"
+        warm, _ = callgrind_plan(query, writes, 0)
+        base, _ = callgrind_one(sqlbench, work, warm, writes, env)
+        probe, runs = callgrind_plan(query, writes)
+        count, out = callgrind_one(sqlbench, work, probe, writes, env)
+        if not writes:
+            per_run = (count - base) / runs
+            final, runs = callgrind_plan(query, writes, callgrind_runs(len(query["sql"]), per_run))
+            if runs != probe["repeats"]:
+                count, out = callgrind_one(sqlbench, work, final, writes, env)
+        for line in json_lines(out):
+            if "error" in line:
+                raise RuntimeError(f"{name}: {line['error']}")
+            if line.get("name") == query["name"]:
+                result["digests"][name] = rows_digest(line["rows"])
+        result["metrics"][name] = round((count - base) / runs, 1)
+    return result
+
+
+def callgrind_one(
+    sqlbench: str, work: Path, plan: dict, writes: bool, env: dict[str, str]
+) -> tuple[int, str]:
+    """One `rizzdb-sqlbench run` of `plan` under callgrind (a write plan on a fresh copy of the
+    database): the main thread's instructions and the run's output."""
+    plan_path = work / "callgrind-plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    target = work / "items-db"
+    if writes:
+        target = fresh(work / "items-dml")
+        shutil.copytree(work / "items-db", target)
+    out_file = work / "callgrind.out"
+    out = run(
+        [
+            "valgrind",
+            "--tool=callgrind",
+            "--separate-threads=yes",
+            f"--callgrind-out-file={out_file}",
+            sqlbench,
+            "run",
+            "--dir",
+            str(target),
+            "--storage",
+            "row",
+            "--plan",
+            str(plan_path),
+        ],
+        env,
+    )
+    # `--separate-threads` writes one file per thread; `-01` is the main thread's.
+    main_thread = out_file.with_name(out_file.name + "-01")
+    count = callgrind_total(main_thread.read_text(encoding="utf-8"))
+    for f in out_file.parent.glob(out_file.name + "-*"):
+        f.unlink()
+    return count, out
+
+
+def measure_callgrind(
+    sides: list[tuple[Path, Path, dict[str, str]]], scale_name: str, only: list[str] | None
+) -> list[dict]:
+    """`--callgrind`: each `(bin_dir, work_dir, env)` side's instructions per query run."""
+    queries = callgrind_queries(only)
+    results = []
+    for bins, work, env in sides:
+        work.mkdir(parents=True, exist_ok=True)
+        load_items(bins, work, SCALES[scale_name]["items"])
+        side = callgrind_side(bins, work, queries, env)
+        results.append(
+            {"scale": scale_name, "unit": "instructions", "rounds": 1, "bin_dir": str(bins)}
+            | side
+        )
+    return results
+
+
 def load_items(bins: Path, work: Path, rows: int) -> None:
     data = work / f"items-{rows}.tsv"
     if not data.exists():
@@ -497,6 +650,16 @@ def main(argv: list[str] | None = None) -> int:
         help="environment variable for the candidate's runs only (repeatable)",
     )
     p.add_argument("--scale", choices=sorted(SCALES), default="full")
+    p.add_argument(
+        "--callgrind",
+        action="store_true",
+        help="measure the sql suite's queries in instructions under callgrind (see above)",
+    )
+    p.add_argument(
+        "--queries",
+        metavar="NAME,...",
+        help="with --callgrind: only these queries (e.g. sql_pk_in_50 or dml/dml_insert_row)",
+    )
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--save-baseline", metavar="PATH")
     p.add_argument("--compare", metavar="PATH")
@@ -523,6 +686,11 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--rounds must be at least 1")
     if args.compare and args.baseline_bin_dir:
         p.error("--compare and --baseline-bin-dir exclude each other")
+    if args.queries and not args.callgrind:
+        p.error("--queries needs --callgrind")
+    if args.callgrind and args.suites != ",".join(SUITES) and suites != ["sql"]:
+        p.error("--callgrind measures the sql suite only")
+    only = [q for q in args.queries.split(",") if q] if args.queries else None
     env: dict[str, str] = {}
     for item in args.env:
         key, sep, value = item.partition("=")
@@ -540,7 +708,10 @@ def main(argv: list[str] | None = None) -> int:
         sides = [(bins, work / "candidate", env)]
         if args.baseline_bin_dir:
             sides.insert(0, (Path(args.baseline_bin_dir), work / "baseline", {}))
-        measured = measure(sides, suites, args.scale, args.rounds)
+        if args.callgrind:
+            measured = measure_callgrind(sides, args.scale, only)
+        else:
+            measured = measure(sides, suites, args.scale, args.rounds)
     except RuntimeError as e:
         print(f"bench-smoke: {e}", file=sys.stderr)
         return 2
@@ -556,6 +727,12 @@ def main(argv: list[str] | None = None) -> int:
         for k, v in result["metrics"].items():
             print(f"{k:<40} {v:>12.4f}")
         return 0
+    if base.get("unit", "ms") != result.get("unit", "ms"):
+        print(
+            f"bench-smoke: baseline unit {base.get('unit', 'ms')} != {result.get('unit', 'ms')}",
+            file=sys.stderr,
+        )
+        return 2
     if base.get("scale") != result["scale"]:
         print(
             f"bench-smoke: baseline scale {base.get('scale')} != {result['scale']}",

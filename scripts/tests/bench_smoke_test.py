@@ -156,6 +156,67 @@ class BenchSmokeTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mod.main(["--env", "NOEQUALS", "--bin-dir", "x"])
 
+    def test_callgrind_total_reads_the_summary_line(self) -> None:
+        self.assertEqual(mod.callgrind_total("events: Ir\nsummary: 1234\n"), 1234)
+        self.assertEqual(mod.callgrind_total("totals: 77\n"), 77)
+        with self.assertRaises(RuntimeError):
+            mod.callgrind_total("events: Ir\n")
+
+    def test_callgrind_runs_reach_the_target_in_whole_statement_cycles(self) -> None:
+        probe = mod.CALLGRIND_PROBE_RUNS
+        self.assertEqual(mod.callgrind_runs(4, None), probe)
+        self.assertEqual(mod.callgrind_runs(3, None), 9)
+        self.assertEqual(mod.callgrind_runs(1, mod.CALLGRIND_TARGET / 100), 100)
+        self.assertEqual(mod.callgrind_runs(8, mod.CALLGRIND_TARGET / 100), 104)
+        self.assertEqual(mod.callgrind_runs(1, 1.0), mod.CALLGRIND_MAX_RUNS)
+        self.assertEqual(mod.callgrind_runs(2, 10.0 * mod.CALLGRIND_TARGET), probe)
+
+    def test_callgrind_plans_reads_and_writes(self) -> None:
+        read = {"name": "q", "sql": ["a", "b"], "warmups": 9, "repeats": 9}
+        plan, runs = mod.callgrind_plan(read, writes=False, runs=0)
+        self.assertEqual((plan["warmups"], plan["repeats"], runs), (2, 0, 0))
+        self.assertEqual(plan["queries"], [{"name": "q", "sql": ["a", "b"]}])
+        plan, runs = mod.callgrind_plan(read, writes=False)
+        self.assertEqual((plan["repeats"], runs), (8, 8))
+        write = {"name": "w", "sql": [f"s{i}" for i in range(18)], "check": "c"}
+        plan, runs = mod.callgrind_plan(write, writes=True, runs=0)
+        self.assertEqual((plan["warmups"], plan["repeats"]), (3, 0))
+        plan, runs = mod.callgrind_plan(write, writes=True, runs=500)
+        self.assertEqual((plan["warmups"], plan["repeats"], runs), (3, 15, 15))
+        self.assertEqual(plan["queries"][0]["check"], "c")
+
+    def test_callgrind_queries_are_the_timed_suite_queries(self) -> None:
+        names = [f"{p}/{q['name']}" for p, q in mod.callgrind_queries(None)]
+        self.assertIn("sql/sql_pk_in_50", names)
+        self.assertIn("dml/dml_insert_row", names)
+        self.assertFalse([n for n in names if "/explain_" in n])
+        picked = mod.callgrind_queries(["sql_pk_point", "dml/dml_insert_row"])
+        self.assertEqual(
+            [f"{p}/{q['name']}" for p, q in picked], ["sql/sql_pk_point", "dml/dml_insert_row"]
+        )
+        with self.assertRaises(RuntimeError):
+            mod.callgrind_queries(["explain_pk_point"])
+        with self.assertRaises(SystemExit):
+            mod.main(["--queries", "sql_pk_point", "--bin-dir", "x"])
+        with self.assertRaises(SystemExit):
+            mod.main(["--callgrind", "--suites", "oltp", "--bin-dir", "x"])
+
+    def test_a_baseline_in_another_unit_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "base.json"
+            saved.write_text(json.dumps({"scale": "quick", "metrics": {}}), encoding="utf-8")
+            real = mod.measure_callgrind
+            mod.measure_callgrind = lambda sides, scale, only: [
+                {"scale": "quick", "unit": "instructions", "metrics": {}}
+            ]
+            try:
+                code = mod.main(
+                    ["--callgrind", "--scale", "quick", "--bin-dir", tmp, "--compare", str(saved)]
+                )
+            finally:
+                mod.measure_callgrind = real
+        self.assertEqual(code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,9 +210,12 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   A/A delta (`--save-comparison` / `--noise`). A change to a write path runs the local A/B first:
   `scripts/bench-smoke.py --suites sql --baseline-bin-dir B --bin-dir C` covers `dml.json`.
 - **Micro-latency A/B on a noisy host:** medians under ~50 µs on a 2-vCPU devbox swing by tens of
-  percent between alternations; compare callgrind instruction counts instead (`valgrind
-  --tool=callgrind`), taking the median of several interleaved runs per side (single runs vary
-  by a few percent). Collect only the call in question (`--toggle-collect='<rizzdb::Database>::facets'`)
+  percent between alternations; compare callgrind instruction counts instead. For a flagged
+  `items` query this is one command: `scripts/bench-smoke.py --callgrind --queries NAME,...
+  --baseline-bin-dir B --bin-dir C` counts each query's main-thread instructions per run (warmups
+  and opening subtracted) for both builds and applies the threshold to them. Elsewhere, run
+  `valgrind --tool=callgrind`, taking the median of several interleaved runs per side (single runs
+  vary by a few percent). Collect only the call in question (`--toggle-collect='<rizzdb::Database>::facets'`)
   and compare `callgrind_annotate` totals. Under valgrind the background maintenance falls
   behind, so a read that a background index serves can fall back to a scan; check that both
   sides took the same path before comparing them.
