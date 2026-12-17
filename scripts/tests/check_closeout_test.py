@@ -58,7 +58,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "rustdoc (default)",
                 "cargo check (experimental)",
                 "cargo check (loom)",
-                "cargo check (shuttle)",
+                "cargo test (shuttle)",
                 "nextest (ci)",
                 "nextest (rizzdb-bench bins)",
                 "compat smoke",
@@ -75,7 +75,7 @@ class CheckCloseoutTests(unittest.TestCase):
         for pkg in mod.LOOM_CRATES:
             self.assertIn(pkg, cmd)
         self.assertEqual(
-            by_label["cargo check (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
+            by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
         self.assertIn("--ignore-default-filter", by_label["nextest (rizzdb-bench bins)"][0])
 
@@ -220,6 +220,13 @@ class CheckCloseoutTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("Phase ", text, f"legacy phase comment in {path}")
             self.assertNotIn("decision log", text, f"legacy decision log comment in {path}")
+
+        nextest_toml = (ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            nextest_toml.count("terminate-after"),
+            4,
+            "expected terminate-after on default, ci, resource override, and differentials",
+        )
 
     def test_archive_file_mode_uses_direct_cargo_nextest(self) -> None:
         plan = mod.steps(lsm_tiny_only=True, archive_file="target/release-checked-tests.tar.zst")

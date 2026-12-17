@@ -156,8 +156,8 @@ def cfg_check_steps() -> list[Step]:
             {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
         ),
         (
-            "cargo check (shuttle)",
-            ["cargo", "check", "-p", "rizzdb-txn", "--lib", "--profile", "test"],
+            "cargo test (shuttle)",
+            ["cargo", "test", "-p", "rizzdb-txn", "--lib", "shuttle_"],
             {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
         ),
     ]
@@ -281,7 +281,7 @@ def steps(
     # The full matrix runs loom and shuttle tests and the whole workspace instead.
     superseded = {
         "cargo check (loom)",
-        "cargo check (shuttle)",
+        "cargo test (shuttle)",
         "nextest (ci)",
         "nextest (rizzdb-bench bins)",
     }
