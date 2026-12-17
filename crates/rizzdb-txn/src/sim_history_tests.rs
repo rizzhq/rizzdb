@@ -145,8 +145,14 @@ fn driver_op(sim: &SimExecutor, engine: &Engine, t: TableId, vfs: &SimVfs, log: 
             lock(log)
                 .reads
                 .extend([(ts, a, Some(va)), (ts, b, Some(vb))]);
-            tx.update(t, ra, row(a, va - amount)).unwrap();
-            tx.update(t, rb, row(b, vb + amount)).unwrap();
+            if let Err(e) = tx.update(t, ra, row(a, va - amount)) {
+                handle_write_err(sim, e, log);
+                return;
+            }
+            if let Err(e) = tx.update(t, rb, row(b, vb + amount)) {
+                handle_write_err(sim, e, log);
+                return;
+            }
             commit(
                 sim,
                 tx,
@@ -164,7 +170,10 @@ fn driver_op(sim: &SimExecutor, engine: &Engine, t: TableId, vfs: &SimVfs, log: 
                 .push((ts, k, found.as_ref().map(|(_, r)| int(&r.values()[1]))));
             let writes = match found {
                 Some((id, r)) if int(&r.values()[1]) == 0 => {
-                    tx.delete(t, id).unwrap();
+                    if let Err(e) = tx.delete(t, id) {
+                        handle_write_err(sim, e, log);
+                        return;
+                    }
                     vec![(k, None)]
                 }
                 Some(_) => return,
@@ -197,6 +206,16 @@ fn driver_op(sim: &SimExecutor, engine: &Engine, t: TableId, vfs: &SimVfs, log: 
             sim.record("image");
         }
         _ => sim.sleep(Duration::from_millis(sim.random() % 50)),
+    }
+}
+
+fn handle_write_err(sim: &SimExecutor, err: Error, log: &Mutex<Log>) {
+    match err {
+        Error::WriteConflict { .. } | Error::DeadlockDetected => {
+            sim.record("conflict");
+            lock(log).conflicts += 1;
+        }
+        other => panic!("write failed: {other:?}"),
     }
 }
 
