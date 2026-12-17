@@ -7,6 +7,7 @@ fail the cloud environment's setup script.
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,8 @@ def sync_repo(refs: Path, name: str, url: str) -> bool:
     return ok
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argparse.ArgumentParser(description=__doc__).parse_args(argv)
     refs = ROOT / "refs"
     refs.mkdir(exist_ok=True)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -97,4 +99,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
