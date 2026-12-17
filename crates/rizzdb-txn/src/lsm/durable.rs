@@ -802,7 +802,7 @@ impl LsmAuthority {
             group_bytes: deep.group_bytes,
             max_group_entries: deep.max_group_entries,
             max_group_bytes: deep.max_group_bytes,
-            cluster_bytes: self.config.cluster_bytes,
+            cluster_bytes: self.effective_cluster_bytes(),
         };
         let keys_opts = rizzdb_lsm::RunOptions {
             format: rizzdb_lsm::colblock::BlockFormat::Entries,
@@ -811,8 +811,16 @@ impl LsmAuthority {
         let target = self.config.compaction().run_target_bytes.max(1);
         let slot_count = schema.slot_count();
         let key_buf_cap = max_key_buf_bytes
-            .unwrap_or(16 * 1024 * 1024)
+            .unwrap_or_else(|| {
+                self.env
+                    .memory
+                    .scaled_buffer_cap(16 * 1024 * 1024, 16, 256 * 1024)
+            })
             .max(256 * 1024);
+        let _bulk_mem_guard = self.env.memory.reserve_tracked(
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+            key_buf_cap as u64,
+        );
 
         let mut row_runs = Vec::new();
         let mut row_writer: Option<rizzdb_lsm::RunWriter> = None;
@@ -1277,10 +1285,12 @@ impl<'a> BulkKeySorter<'a> {
     }
 
     fn push(&mut self, key: rizzdb_core::Key, seq: u64) -> Result<()> {
+        const KEY_HEAP_OVERHEAD: usize = 32;
         let entry_bytes = key
             .as_bytes()
             .len()
-            .saturating_add(std::mem::size_of::<(rizzdb_core::Key, u64)>());
+            .saturating_add(std::mem::size_of::<(rizzdb_core::Key, u64)>())
+            .saturating_add(KEY_HEAP_OVERHEAD);
         if entry_bytes > self.max_entry_bytes {
             self.max_entry_bytes = entry_bytes;
         }

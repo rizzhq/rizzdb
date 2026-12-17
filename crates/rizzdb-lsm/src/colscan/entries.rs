@@ -28,8 +28,10 @@ pub(super) struct EntriesSource {
     pub(super) ahead: std::collections::VecDeque<(usize, std::ops::Range<usize>)>,
     /// The read's buffer, kept between reads.
     pub(super) span: Vec<u8>,
-    /// The bytes the next read ahead may take (it doubles up to [`ENTRIES_SPAN`]).
+    /// The bytes the next read ahead may take (it doubles up to `span_cap`).
     pub(super) span_max: usize,
+    /// Upper bound on `span_max` for this source (scaled across concurrent L0 sources).
+    pub(super) span_cap: usize,
     /// Whether the blocks this scan reads stay in the block cache
     /// ([`crate::RunHandle::scan_keeps`]).
     pub(super) keep: bool,
@@ -96,7 +98,7 @@ pub(super) enum EntriesTextDict {
 /// The bytes of blocks an entries source reads ahead at once at first, and at most: a scan
 /// that goes on reads its blocks in a few large reads, one that stops early reads little.
 pub(super) const ENTRIES_SPAN_FIRST: usize = 16 << 10;
-const ENTRIES_SPAN: usize = 256 << 10;
+pub(super) const ENTRIES_SPAN: usize = 256 << 10;
 
 impl LsmColumnScan {
     // ----- entries sources --------------------------------------------------------------
@@ -143,7 +145,7 @@ impl LsmColumnScan {
                     if e.ahead.is_empty() {
                         // The blocks from `b` on in one read, kept in `e.span` without copying.
                         let ranges = handle.read_block_span(b, e.span_max, &mut e.span)?;
-                        e.span_max = (2 * e.span_max).min(ENTRIES_SPAN);
+                        e.span_max = (2 * e.span_max).min(e.span_cap);
                         for (k, r) in ranges.into_iter().enumerate() {
                             e.ahead.push_back((b + k, r));
                         }

@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-17 (ISS-yerh): crates/rizzdb-txn/src/close.rs uses std::thread_local! for GATE_DEPTH under cfg(shuttle), causing false debug_assert_eq! panics in debug shuttle runs because shuttle multiplexes tasks onto one OS thread (passes only under --release where debug_assert is compiled out).

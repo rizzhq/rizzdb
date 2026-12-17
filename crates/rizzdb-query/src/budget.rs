@@ -25,6 +25,7 @@ use rizzdb_core::{Batch, Column, Error, Result};
 pub struct QueryMemoryPool {
     limit: usize,
     used: AtomicUsize,
+    manager: Option<Arc<rizzdb_core::MemoryManager>>,
 }
 
 /// The first bytes of every statement are not charged to the pool: a point read, a checkout's
@@ -58,26 +59,13 @@ impl Account {
         }
         let from_free = bytes.min(self.free);
         let need = bytes - from_free;
-        let mut cur = self.pool.used.load(Ordering::Relaxed);
-        if need > 0 {
-            loop {
-                let next = cur.saturating_add(need);
-                if next > self.pool.limit {
-                    if latch {
-                        self.exceeded = Some(next);
-                    }
-                    return Err(self.exceeded_error(next));
-                }
-                match self.pool.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
+        if need > 0
+            && let Err(err) = self.pool.try_add_used(need)
+        {
+            if latch && let Error::MemoryBudgetExceeded { used, .. } = err {
+                self.exceeded = Some(used);
             }
+            return Err(err);
         }
         self.free -= from_free;
         self.charged += need;
@@ -88,7 +76,7 @@ impl Account {
     fn exceeded_error(&self, used: usize) -> Error {
         Error::MemoryBudgetExceeded {
             used,
-            budget: self.pool.limit,
+            budget: self.pool.effective_limit(),
         }
     }
 
@@ -96,16 +84,12 @@ impl Account {
         let refund = bytes.min(self.charged);
         if refund > 0 {
             self.charged -= refund;
-            self.pool.used.fetch_sub(refund, Ordering::Relaxed);
+            self.pool.sub_used(refund);
         }
     }
 
     fn remaining_bytes(&self) -> usize {
-        let pool_rem = self
-            .pool
-            .limit
-            .saturating_sub(self.pool.used.load(Ordering::Relaxed));
-        self.free.saturating_add(pool_rem)
+        self.free.saturating_add(self.pool.remaining_bytes())
     }
 }
 
@@ -565,7 +549,7 @@ impl MemoryReservation {
     pub fn shrink_to(&mut self, new_bytes: usize) {
         if new_bytes < self.bytes {
             let delta = self.bytes - new_bytes;
-            self.pool.used.fetch_sub(delta, Ordering::Relaxed);
+            self.pool.sub_used(delta);
             self.bytes = new_bytes;
         }
     }
@@ -583,35 +567,16 @@ impl MemoryReservation {
             return Ok(());
         }
         let delta = new_bytes - self.bytes;
-        let mut cur = self.pool.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(delta);
-            if next > self.pool.limit {
-                return Err(Error::MemoryBudgetExceeded {
-                    used: next,
-                    budget: self.pool.limit,
-                });
-            }
-            match self.pool.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.bytes = new_bytes;
-                    return Ok(());
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        self.pool.try_add_used(delta)?;
+        self.bytes = new_bytes;
+        Ok(())
     }
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.pool.used.fetch_sub(self.bytes, Ordering::Relaxed);
+            self.pool.sub_used(self.bytes);
         }
     }
 }
@@ -622,6 +587,17 @@ impl QueryMemoryPool {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
+            manager: None,
+        })
+    }
+
+    /// A pool of `limit` bytes coordinated under the engine's unified
+    /// [`rizzdb_core::MemoryManager`] (`MemoryClass::Query`).
+    pub fn with_manager(limit: usize, manager: Arc<rizzdb_core::MemoryManager>) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+            manager: Some(manager),
         })
     }
 
@@ -636,23 +612,35 @@ impl QueryMemoryPool {
         self.limit
     }
 
-    /// The bytes the running queries hold.
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+    /// Effective ceiling considering both `self.limit` and the attached `MemoryManager` budget.
+    fn effective_limit(&self) -> usize {
+        match &self.manager {
+            Some(mgr) if mgr.total_budget() != u64::MAX => {
+                let b = usize::try_from(mgr.total_budget()).unwrap_or(usize::MAX);
+                self.limit.min(b)
+            }
+            _ => self.limit,
+        }
     }
 
-    /// Reserves `bytes` directly against this pool until the returned [`MemoryReservation`] is
-    /// dropped.
-    ///
-    /// # Errors
-    ///
-    /// `MemoryBudgetExceeded` if adding `bytes` would exceed [`Self::limit`].
-    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation> {
+    /// Remaining bytes available before hitting either `self.limit` or the attached
+    /// `MemoryManager` ceiling.
+    fn remaining_bytes(&self) -> usize {
+        let pool_rem = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
+        match &self.manager {
+            Some(mgr) if mgr.total_budget() != u64::MAX => {
+                let mgr_rem =
+                    usize::try_from(mgr.total_budget().saturating_sub(mgr.non_cache_used()))
+                        .unwrap_or(usize::MAX);
+                pool_rem.min(mgr_rem)
+            }
+            _ => pool_rem,
+        }
+    }
+
+    fn try_add_used(&self, bytes: usize) -> Result<()> {
         if bytes == 0 {
-            return Ok(MemoryReservation {
-                pool: Arc::clone(self),
-                bytes: 0,
-            });
+            return Ok(());
         }
         let mut cur = self.used.load(Ordering::Relaxed);
         loop {
@@ -667,15 +655,53 @@ impl QueryMemoryPool {
                 .used
                 .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) => {
-                    return Ok(MemoryReservation {
-                        pool: Arc::clone(self),
-                        bytes,
-                    });
-                }
+                Ok(_) => break,
                 Err(actual) => cur = actual,
             }
         }
+        if let Some(mgr) = &self.manager {
+            let b = bytes as u64;
+            if !mgr.try_claim_bounded(rizzdb_core::MemoryClass::Query, b) {
+                mgr.reclaim();
+                if !mgr.try_claim_bounded(rizzdb_core::MemoryClass::Query, b) {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    let used = usize::try_from(mgr.non_cache_used().saturating_add(b))
+                        .unwrap_or(usize::MAX);
+                    let budget = usize::try_from(mgr.total_budget()).unwrap_or(usize::MAX);
+                    return Err(Error::MemoryBudgetExceeded { used, budget });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sub_used(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(mgr) = &self.manager {
+            mgr.sub_bytes(rizzdb_core::MemoryClass::Query, bytes as u64);
+        }
+    }
+
+    /// The bytes the running queries hold.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Reserves `bytes` directly against this pool until the returned [`MemoryReservation`] is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` if adding `bytes` would exceed [`Self::limit`].
+    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation> {
+        self.try_add_used(bytes)?;
+        Ok(MemoryReservation {
+            pool: Arc::clone(self),
+            bytes,
+        })
     }
 }
 
@@ -801,5 +827,50 @@ mod tests {
         assert_eq!(pool.used(), 3_000);
         drop(g);
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn with_manager_coordinates_reclaim_and_hard_budget() {
+        use rizzdb_core::{MemoryClass, MemoryManager};
+
+        let mgr = MemoryManager::new(10_000);
+        let cache = Arc::new(mgr.slot(MemoryClass::Cache));
+        cache.set(6_000);
+        let cache_for_hook = Arc::clone(&cache);
+        mgr.set_reclaim_hook(Arc::new(move || {
+            cache_for_hook.set(1_000);
+        }));
+
+        let pool = QueryMemoryPool::with_manager(8_000, Arc::clone(&mgr));
+        let st = statement(&pool);
+
+        // 6_000 (cache) + 5_000 (query) > 10_000 triggers reclaim, shrinking cache to 1_000 so
+        // 1_000 + 5_000 <= 10_000 succeeds.
+        st.reserve(FREE_BYTES + 5_000).unwrap();
+        assert_eq!(pool.used(), 5_000);
+        assert_eq!(mgr.used(MemoryClass::Query), 5_000);
+        assert_eq!(mgr.used(MemoryClass::Cache), 1_000);
+        assert_eq!(mgr.snapshot().reclaims, 1);
+
+        // Non-reclaimable bytes push total non-cache usage over the manager's 10_000 budget even
+        // though the query pool's own 8_000 cap would allow another 3_000.
+        let pinned = mgr.reserve_tracked(MemoryClass::WriteBuffer, 4_000);
+        assert!(matches!(
+            st.reserve(2_000),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(pool.used(), 5_000);
+        assert_eq!(mgr.used(MemoryClass::Query), 5_000);
+
+        // Keep transfers bytes out of statement into MemoryReservation without double-counting.
+        let kept = st.keep(3_000).unwrap().unwrap();
+        drop(st);
+        assert_eq!(pool.used(), 3_000);
+        assert_eq!(mgr.used(MemoryClass::Query), 3_000);
+
+        drop(kept);
+        drop(pinned);
+        assert_eq!(pool.used(), 0);
+        assert_eq!(mgr.used(MemoryClass::Query), 0);
     }
 }

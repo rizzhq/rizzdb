@@ -158,10 +158,11 @@ pub struct RunCursor {
     /// the block cache and left un-decoded on advance until projected or materialized via
     /// [`EntryRef::try_value`].
     lazy_values: bool,
-    /// Coalesced raw blocks prefetched ahead for `lazy_values` scans.
-    ahead: std::collections::VecDeque<(usize, Vec<u8>)>,
+    /// Coalesced raw block ranges prefetched into `span` for `lazy_values` scans.
+    ahead: std::collections::VecDeque<(usize, std::ops::Range<usize>)>,
     span: Vec<u8>,
     span_max: usize,
+    span_cap: usize,
     /// The block the cursor is in (`block_count` at the end).
     block_index: usize,
     block: Option<Arc<Block>>,
@@ -179,6 +180,8 @@ pub struct RunCursor {
 }
 
 impl RunCursor {
+    const DEFAULT_MAX_SPAN: usize = 256 * 1024;
+
     /// A cursor at the first entry that `to` selects (at the end if there is none).
     pub fn seek(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
         Self::seek_as(run, to, false)
@@ -205,12 +208,25 @@ impl RunCursor {
         Self::seek_mode(run, to, true, true)
     }
 
+    /// Like [`RunCursor::seek_lazy`], capping coalesced read-ahead spans at `span_cap` bytes
+    /// (used by multi-run merge cursors to bound aggregate read-ahead memory).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunCursor::seek`].
+    pub(crate) fn seek_lazy_capped(
+        run: Arc<RunHandle>,
+        to: Seek<'_>,
+        span_cap: usize,
+    ) -> Result<Self> {
+        Self::seek_mode_capped(run, to, true, true, span_cap)
+    }
+
     pub(crate) fn seek_as(run: Arc<RunHandle>, to: Seek<'_>, isolated: bool) -> Result<Self> {
         Self::seek_mode(run, to, isolated, false)
     }
 
     fn load_block(&mut self, b: usize) -> Result<Arc<Block>> {
-        const MAX_SPAN: usize = 1024 * 1024;
         if !self.lazy_values || self.run.grouped() {
             return self.run.block_for_cursor(b, self.isolated);
         }
@@ -223,13 +239,13 @@ impl RunCursor {
         }
         if self.ahead.is_empty() {
             let ranges = self.run.read_block_span(b, self.span_max, &mut self.span)?;
-            self.span_max = (2 * self.span_max).min(MAX_SPAN);
+            self.span_max = (2 * self.span_max).min(self.span_cap);
             for (k, r) in ranges.into_iter().enumerate() {
-                self.ahead.push_back((b + k, self.span[r].to_vec()));
+                self.ahead.push_back((b + k, r));
             }
         }
         match self.ahead.pop_front() {
-            Some((_, bytes)) => self.run.block_from(b, bytes, false),
+            Some((_, range)) => self.run.block_from(b, self.span[range].to_vec(), false),
             None => self.run.block(b),
         }
     }
@@ -240,13 +256,25 @@ impl RunCursor {
         isolated: bool,
         lazy_values: bool,
     ) -> Result<Self> {
+        Self::seek_mode_capped(run, to, isolated, lazy_values, Self::DEFAULT_MAX_SPAN)
+    }
+
+    fn seek_mode_capped(
+        run: Arc<RunHandle>,
+        to: Seek<'_>,
+        isolated: bool,
+        lazy_values: bool,
+        span_cap: usize,
+    ) -> Result<Self> {
         let before = to.before();
+        let span_cap = span_cap.max(16 * 1024);
         let mut c = Self {
             isolated,
             lazy_values,
             ahead: std::collections::VecDeque::new(),
             span: Vec::new(),
-            span_max: 64 * 1024,
+            span_max: (64 * 1024).min(span_cap),
+            span_cap,
             block_index: run.index.count,
             run,
             block: None,
@@ -383,6 +411,7 @@ impl RunCursor {
             ahead: std::collections::VecDeque::new(),
             span: Vec::new(),
             span_max: 64 * 1024,
+            span_cap: Self::DEFAULT_MAX_SPAN,
             block_index: run.index.count,
             run,
             block: None,

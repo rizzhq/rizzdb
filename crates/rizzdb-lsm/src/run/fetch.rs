@@ -128,12 +128,12 @@ impl RunHandle {
     /// shares with point reads.
     pub(super) fn block_for_cursor(&self, i: usize, isolated: bool) -> Result<Arc<Block>> {
         if !self.grouped() {
-            if isolated && self.tree == Tree::Rows {
-                // A compaction's input: a block read here keeps its puts' bytes, which the
-                // cursor checks when it moves onto each and the output copies without a
-                // decode (a block a scan decoded is in the cache as it is and is copied by
-                // its values).
-                return self.block_as(i, false);
+            if isolated {
+                // Compaction and GC inputs are read once before their runs are retired: bypass
+                // `BlockCache` (matching column-format isolated cursors) so compaction neither
+                // evicts hot point-read blocks nor inflates worker-thread allocator arenas, while
+                // keeping row-tree puts in raw encoded form for zero-decode copy.
+                return Ok(Arc::new(self.read_block_as(i, self.tree != Tree::Rows)?));
             }
             return self.block_for_scan(i);
         }
@@ -1494,9 +1494,13 @@ impl RunHandle {
     }
 
     /// Loads distinct entries-run `block_ids` in order: hits come straight from the cache, and
-    /// misses are read in one [`RunHandle::file_read_many`] call (decoded and inserted without
-    /// double-probing the cache).
-    fn prefetch_entry_blocks(&self, block_ids: &[usize]) -> Result<Vec<Arc<Block>>> {
+    /// misses are read in one [`RunHandle::file_read_many`] call (decoded and optionally inserted
+    /// into the cache when `fill_cache` is true, without double-probing).
+    fn prefetch_entry_blocks(
+        &self,
+        block_ids: &[usize],
+        fill_cache: bool,
+    ) -> Result<Vec<Arc<Block>>> {
         debug_assert!(!self.grouped(), "entries runs only");
         let mut out: Vec<Option<Arc<Block>>> = Vec::with_capacity(block_ids.len());
         let mut missed: Vec<(usize, usize, u64, usize)> = Vec::new();
@@ -1518,7 +1522,7 @@ impl RunHandle {
                     return Err(self.corrupt_block(b, "block truncated".into()));
                 }
                 let block = Arc::new(self.decode_block(b, bytes, false)?);
-                if let Some(cache) = &self.cache {
+                if fill_cache && let Some(cache) = &self.cache {
                     cache.insert(self.id(), offset, block.clone());
                 }
                 out[pos] = Some(block);
@@ -1537,12 +1541,13 @@ impl RunHandle {
     fn for_each_entry_block(
         &self,
         blocks: &[(usize, usize, usize)],
+        fill_cache: bool,
         mut visit: impl FnMut(usize, usize, usize, &Block) -> Result<()>,
     ) -> Result<()> {
         if self.supports_parallel_reads() && blocks.len() >= 2 {
             for window in blocks.chunks(PARALLEL_BLOCK_WINDOW) {
                 let ids: Vec<usize> = window.iter().map(|&(b, ..)| b).collect();
-                let loaded = self.prefetch_entry_blocks(&ids)?;
+                let loaded = self.prefetch_entry_blocks(&ids, fill_cache)?;
                 for (&(b, start, end), block) in window.iter().zip(&loaded) {
                     visit(b, start, end, block)?;
                 }
@@ -1560,7 +1565,13 @@ impl RunHandle {
             {
                 self.will_need_block(next_b);
             }
-            let block = self.block(b)?;
+            let block = if fill_cache {
+                self.block(b)?
+            } else if let Some(cached) = self.block_if_cached(b) {
+                cached
+            } else {
+                Arc::new(self.read_block_as(b, false)?)
+            };
             visit(b, start, end, &block)?;
         }
         Ok(())
@@ -1588,11 +1599,31 @@ impl RunHandle {
         slots: Option<&[usize]>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        self.get_sorted_with_cache(keys, hashes, pending, at, slots, true, out)
+    }
+
+    /// Like [`RunHandle::get_sorted`], skipping `BlockCache` insertion on misses when
+    /// `fill_cache` is `false` (still reading warm cached blocks).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn get_sorted_with_cache(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        fill_cache: bool,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
         if self.grouped() {
             return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
         }
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
-        self.for_each_entry_block(&blocks, |b, start, end, block| {
+        self.for_each_entry_block(&blocks, fill_cache, |b, start, end, block| {
             self.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
         })
     }
@@ -1641,6 +1672,7 @@ impl RunHandle {
             Vec<(usize, bool)>,
             Vec<(usize, usize, usize)>,
         )],
+        fill_cache: bool,
         mut visit: impl FnMut(usize, usize, usize, usize, &Block) -> Result<()>,
     ) -> Result<()> {
         let mut flat: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -1685,7 +1717,7 @@ impl RunHandle {
                         return Err(run.corrupt_block(b, "block truncated".into()));
                     }
                     let block = Arc::new(run.decode_block(b, bytes, false)?);
-                    if let Some(cache) = &run.cache {
+                    if fill_cache && let Some(cache) = &run.cache {
                         cache.insert(run.id(), offset, block.clone());
                     }
                     loaded[pos] = Some(block);
@@ -1704,15 +1736,16 @@ impl RunHandle {
         Ok(())
     }
 
-    /// Cross-run batched [`RunHandle::get_sorted`] over multiple disjoint entries runs of one
-    /// level, prefetching uncached entry blocks across runs in parallel waves.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn get_sorted_multi_run(
+    /// Cross-run batched [`RunHandle::get_sorted_with_cache`] over multiple disjoint entries runs
+    /// of one level, prefetching uncached entry blocks across runs in parallel waves.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn get_sorted_multi_run_with_cache(
         run_groups: &[(&Arc<RunHandle>, Vec<usize>)],
         keys: &[&[u8]],
         hashes: &[u64],
         at: Timestamp,
         slots: Option<&[usize]>,
+        fill_cache: bool,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
         let mut entry_plans = Vec::new();
@@ -1726,10 +1759,14 @@ impl RunHandle {
                 }
             }
         }
-        Self::for_each_multi_run_entry_block(&entry_plans, |run_idx, b, start, end, block| {
-            let (run, ref hit_keys, _) = entry_plans[run_idx];
-            run.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
-        })
+        Self::for_each_multi_run_entry_block(
+            &entry_plans,
+            fill_cache,
+            |run_idx, b, start, end, block| {
+                let (run, ref hit_keys, _) = entry_plans[run_idx];
+                run.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
+            },
+        )
     }
 
     /// Batched columnar point read over an entries run: appends projected columns directly
@@ -1758,7 +1795,7 @@ impl RunHandle {
         debug_assert!(!self.grouped(), "entries runs only");
         let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
         let mut missing = Vec::new();
-        self.for_each_entry_block(&blocks, |b, start, end, block| {
+        self.for_each_entry_block(&blocks, true, |b, start, end, block| {
             self.decode_entry_block_columns(
                 b,
                 block,
@@ -1802,7 +1839,7 @@ impl RunHandle {
             }
         }
         let mut missing = Vec::new();
-        Self::for_each_multi_run_entry_block(&entry_plans, |run_idx, b, start, end, block| {
+        Self::for_each_multi_run_entry_block(&entry_plans, true, |run_idx, b, start, end, block| {
             let (run, ref hit_keys, _) = entry_plans[run_idx];
             run.decode_entry_block_columns(
                 b,

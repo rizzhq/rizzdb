@@ -737,6 +737,52 @@ fn reads_use_the_block_cache_and_drops_evict() {
         0,
         "evicted when the last reference dropped"
     );
+    assert_eq!(cache.used_bytes(), 0);
+}
+
+#[test]
+fn isolated_cursor_and_uncached_get_sorted_bypass_block_cache_insert() {
+    let (entries, data, run) = fixture();
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let vfs = with_content(&data);
+    let h = Arc::new(
+        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(cache.clone()),
+    );
+
+    // 1. An isolated cursor (compaction / GC input) scans the entire entries-format run without
+    //    inserting blocks into `BlockCache`.
+    let c = RunCursor::seek_isolated(h.clone(), Seek::First).unwrap();
+    assert_eq!(collect(c), entries);
+    assert_eq!(cache.stats().blocks, 0);
+    assert_eq!(cache.used_bytes(), 0);
+
+    // 2. `get_sorted_with_cache(..., fill_cache = false)` reads cold blocks without caching them,
+    //    and still serves warm hits from blocks already present in `BlockCache`.
+    let keys: Vec<&[u8]> = vec![&entries[0].0, &entries[entries.len() - 1].0];
+    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    let pending = [0usize, 1usize];
+    let at = Timestamp::new(u64::MAX);
+    let mut out = vec![None; 2];
+    h.get_sorted_with_cache(&keys, &hashes, &pending, at, None, false, &mut out)
+        .unwrap();
+    assert!(out[0].is_some() && out[1].is_some());
+    assert_eq!(cache.stats().blocks, 0);
+    assert_eq!(cache.used_bytes(), 0);
+
+    // Warm the first block, then verify uncached `get_sorted_with_cache` hits it without caching
+    // the second block.
+    let (k0, t0, _) = &entries[0];
+    let _ = h.get(k0, key_hash(k0), Timestamp::new(*t0)).unwrap();
+    assert_eq!(cache.stats().blocks, 1);
+    let hits_before = cache.stats().hits;
+    out.fill(None);
+    h.get_sorted_with_cache(&keys, &hashes, &pending, at, None, false, &mut out)
+        .unwrap();
+    assert!(out[0].is_some() && out[1].is_some());
+    assert_eq!(cache.stats().hits, hits_before + 1);
+    assert_eq!(cache.stats().blocks, 1);
 }
 
 /// An index tree's run (ADR-0029): the header names the index (bytes 24–28), a run opened for

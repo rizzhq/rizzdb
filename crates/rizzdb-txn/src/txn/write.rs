@@ -885,15 +885,21 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let rows = plan
-                    .authority
-                    .reader
-                    .multi_get(
+                let bulk = self.spilled.is_some() || self.writes.len() >= 4096;
+                let fetched = if bulk {
+                    plan.authority.reader.multi_get_uncached(
                         self.snapshot.read_ts,
                         &committed_ids,
                         crate::table::Projection::Rows,
                     )?
-                    .into_rows();
+                } else {
+                    plan.authority.reader.multi_get(
+                        self.snapshot.read_ts,
+                        &committed_ids,
+                        crate::table::Projection::Rows,
+                    )?
+                };
+                let rows = fetched.into_rows();
                 self.pin.check_live()?;
                 rows
             };
@@ -969,14 +975,21 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let rows = authority
-                    .reader
-                    .multi_get(
+                let bulk = self.spilled.is_some() || self.writes.len() >= 4096;
+                let fetched = if bulk {
+                    authority.reader.multi_get_uncached(
                         self.snapshot.read_ts,
                         &committed_ids,
                         crate::table::Projection::Rows,
                     )?
-                    .into_rows();
+                } else {
+                    authority.reader.multi_get(
+                        self.snapshot.read_ts,
+                        &committed_ids,
+                        crate::table::Projection::Rows,
+                    )?
+                };
+                let rows = fetched.into_rows();
                 self.pin.check_live()?;
                 rows
             };

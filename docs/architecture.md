@@ -75,7 +75,7 @@ flowchart TB
 
 | Crate / Area | Responsibility | Boundary Rules |
 | --- | --- | --- |
-| `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, the `Resources` trait storage polls for cancellation and memory. | Zero internal crate dependencies. |
+| `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, the `Resources` trait storage polls for cancellation and memory, and the unified `MemoryManager` (`ADR-0088`). | Zero internal crate dependencies. |
 | `crates/rizzdb-log` | `Vfs` / `StdVfs` / `SimVfs`, CRC-32C checksums, logical WAL writer/reader, manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. | Depends only on `rizzdb-core`. |
 | `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
@@ -393,9 +393,13 @@ flowchart TD
 
 - **Vectorized batches ([ADR-0021](adr/0021-columnar-query-results.md)):** Operators exchange
   typed columnar `Batch` chunks rather than row-by-row `Vec<Value>` allocations.
-- **Bounded memory & cooperative cancellation:** Read queries reserve memory from a shared
-  `QueryMemoryPool` (`MemoryReservation`) and fail cleanly with `MemoryBudgetExceeded` instead of
-  OOMing. Each statement is an explicit `rizzdb_query::Statement` (memory account, deadline,
+- **Bounded memory & cooperative cancellation:** A single per-database `rizzdb_core::MemoryManager`
+  ([ADR-0088](adr/0088-unified-memorymanager-for-engine-query-txn-spill.md)) tracks all engine
+  caches (`BlockCache`, `RowCache`), write buffers, resident metadata, transaction spill buffers,
+  maintenance/recovery work, and query memory under `LsmConfig::memory_budget`, shrinking caches
+  under pressure before failing queries. Read queries reserve memory from a shared
+  `QueryMemoryPool` (`MemoryReservation`) attached to that `MemoryManager` and fail cleanly with
+  `MemoryBudgetExceeded` instead of OOMing. Each statement is an explicit `rizzdb_query::Statement` (memory account, deadline,
   cancel flag, disconnect check, statement time) passed to the entry points and entered on the
   transaction (`Txn::enter_statement`), where storage polls it across scans, filters and
   `LIKE` matching ([ADR-0080](adr/0080-explicit-query-context-one-memory-reservation.md)); no

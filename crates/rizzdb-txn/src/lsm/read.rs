@@ -15,7 +15,8 @@ use rizzdb_lsm::colscan::ColumnChunks;
 use rizzdb_lsm::key::row_key;
 use rizzdb_lsm::memtable::MemSchema;
 use rizzdb_lsm::{
-    Levels, MergeCursor, RevMergeCursor, RunValue, Tree, multi_point_read_projected, point_read,
+    Levels, MergeCursor, RevMergeCursor, RunValue, Tree, multi_point_read_projected_with_cache,
+    point_read,
 };
 
 use crate::authority::assert_outside_commit_section;
@@ -415,19 +416,38 @@ impl LsmAuthority {
         ts: Timestamp,
         slots: Option<&[usize]>,
     ) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        Self::rows_in_with_cache(root, ids, ts, slots, true)
+    }
+
+    fn rows_in_with_cache(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        slots: Option<&[usize]>,
+        fill_cache: bool,
+    ) -> Result<Vec<(RowId, Timestamp, Row)>> {
         let keys: Vec<[u8; 8]> = ids.iter().map(|id| row_key(id.sequence)).collect();
         let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
         let mut found = Vec::with_capacity(ids.len());
         if root.frozen.is_empty() {
             let mem = [rizzdb_lsm::Mem::Rows(&root.mem.rows)];
-            multi_point_read_projected(&mem, root.version.rows(), &refs, ts, slots, &mut found)?;
+            multi_point_read_projected_with_cache(
+                &mem,
+                root.version.rows(),
+                &refs,
+                ts,
+                slots,
+                fill_cache,
+                &mut found,
+            )?;
         } else {
-            multi_point_read_projected(
+            multi_point_read_projected_with_cache(
                 &root.row_mems(),
                 root.version.rows(),
                 &refs,
                 ts,
                 slots,
+                fill_cache,
                 &mut found,
             )?;
         }
@@ -1068,6 +1088,26 @@ impl TableReader for LsmAuthority {
             return Self::columns_in(&root, ids, ts, def, columns);
         }
         let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
+        Ok(crate::chunked::shape(rows, projection, &[]))
+    }
+
+    fn multi_get_uncached(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        assert_outside_commit_section();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "multi_get ids strictly ascending"
+        );
+        let slots = crate::chunked::projected_slots(projection)?;
+        let root = self.load();
+        if let Projection::Columns { def, columns } = projection {
+            return Self::columns_in(&root, ids, ts, def, columns);
+        }
+        let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), false)?;
         Ok(crate::chunked::shape(rows, projection, &[]))
     }
 

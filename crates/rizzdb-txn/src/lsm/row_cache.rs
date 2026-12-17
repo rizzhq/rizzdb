@@ -361,6 +361,7 @@ pub(crate) struct RowCache {
     max_capacity: u64,
     shard_capacity: AtomicU64,
     used_bytes: AtomicU64,
+    memory_slot: Option<rizzdb_core::MemorySlot>,
 }
 
 impl RowCache {
@@ -377,7 +378,15 @@ impl RowCache {
             max_capacity: shard_capacity.saturating_mul(SHARDS as u64),
             shard_capacity: AtomicU64::new(shard_capacity),
             used_bytes: AtomicU64::new(0),
+            memory_slot: None,
         }
+    }
+
+    /// Attaches a unified [`rizzdb_core::MemorySlot`] (`MemoryClass::Cache`) updated in O(1) as
+    /// rows are cached or evicted.
+    pub(crate) fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
+        self.memory_slot = Some(slot);
+        self
     }
 
     /// Creates a per-table view backed by this shared engine-wide cache.
@@ -416,21 +425,36 @@ impl RowCache {
         }
         let clamped = capacity_bytes.min(self.max_capacity);
         let new_shard_cap = clamped / (SHARDS as u64);
-        self.shard_capacity.store(new_shard_cap, Ordering::Release);
-        for shard in &self.shards {
-            let mut s = lock(shard);
-            let before = s.bytes;
-            s.evict_to(new_shard_cap);
-            self.adjust_used_bytes(before, s.bytes);
+        if self.shard_capacity.load(Ordering::Acquire) == new_shard_cap {
+            return;
+        }
+        let prev = self.shard_capacity.swap(new_shard_cap, Ordering::AcqRel);
+        if new_shard_cap < prev {
+            for shard in &self.shards {
+                let mut s = lock(shard);
+                let before = s.bytes;
+                s.evict_to(new_shard_cap);
+                self.adjust_used_bytes(before, s.bytes);
+            }
         }
     }
 
     #[inline]
     fn adjust_used_bytes(&self, before: u64, after: u64) {
-        if after > before {
-            self.used_bytes.fetch_add(after - before, Ordering::Relaxed);
-        } else if before > after {
-            self.used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+        if after == before {
+            return;
+        }
+        let now = if after > before {
+            self.used_bytes
+                .fetch_add(after - before, Ordering::Relaxed)
+                .saturating_add(after - before)
+        } else {
+            self.used_bytes
+                .fetch_sub(before - after, Ordering::Relaxed)
+                .saturating_sub(before - after)
+        };
+        if let Some(slot) = &self.memory_slot {
+            slot.set(now);
         }
     }
 

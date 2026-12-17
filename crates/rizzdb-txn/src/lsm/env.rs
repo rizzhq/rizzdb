@@ -21,9 +21,18 @@ use super::LsmConfig;
 pub(crate) struct LsmEnv {
     pub vfs: std::sync::Arc<dyn Vfs>,
     pub retire: RetireQueue,
+    /// Engine-wide unified memory manager accounting for caches, write buffers, resident metadata,
+    /// txn spill buffers, query pools, and maintenance/recovery buffers.
+    pub memory: std::sync::Arc<rizzdb_core::MemoryManager>,
     pub cache: std::sync::Arc<BlockCache>,
     /// Engine-wide primary-key row cache shared across all LSM tables (`ADR-0014`).
     pub row_cache: rizzdb_sync::sync::Arc<super::RowCache>,
+    /// Configured cache ceiling (`LsmConfig::cache_bytes`).
+    max_cache_bytes: u64,
+    /// Configured row-cache ceiling (`LsmConfig::effective_row_cache_bytes`).
+    max_row_cache_bytes: u64,
+    /// Configured write-buffer share (`LsmConfig::write_buffer_bytes`).
+    write_buffer_bytes: u64,
     /// Open run files, at most `LsmConfig::max_open_runs` (ADR-0043).
     pub files: std::sync::Arc<RunFiles>,
     pub clock: std::sync::Arc<dyn Clock>,
@@ -58,6 +67,7 @@ impl std::fmt::Debug for LsmEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LsmEnv")
             .field("cache", &self.cache)
+            .field("memory", &self.memory)
             .finish_non_exhaustive()
     }
 }
@@ -89,22 +99,33 @@ impl LsmEnv {
         config: &crate::EngineConfig,
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
+        let memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
+        counters.attach_memory(&memory);
+        let max_cache_bytes = config.lsm.cache_bytes();
+        let max_row_cache_bytes = config.lsm.effective_row_cache_bytes();
+        let write_buffer_bytes = config.lsm.write_buffer_bytes();
         let cache = BlockCache::new(config.lsm.block_cache_bytes())
-            .with_guard(rizzdb_sync::locks::in_commit_section);
+            .with_guard(rizzdb_sync::locks::in_commit_section)
+            .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache));
         let cache = if config.lsm.scan_chunks_cached() {
             cache
         } else {
             cache.without_scan_chunks()
         };
-        let row_cache = rizzdb_sync::sync::Arc::new(super::RowCache::new(
-            config.lsm.effective_row_cache_bytes(),
-        ));
-        std::sync::Arc::new(Self {
+        let row_cache = rizzdb_sync::sync::Arc::new(
+            super::RowCache::new(max_row_cache_bytes)
+                .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache)),
+        );
+        let env = std::sync::Arc::new(Self {
             files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
             vfs,
             retire,
+            memory,
             cache: std::sync::Arc::new(cache),
             row_cache,
+            max_cache_bytes,
+            max_row_cache_bytes,
+            write_buffer_bytes,
             clock: config.clock.clone(),
             backoff: config.rebuild_backoff,
             run_merge_policy: config.run_merge_policy,
@@ -112,7 +133,33 @@ impl LsmEnv {
             counters,
             wal: std::sync::OnceLock::new(),
             durable: std::sync::OnceLock::new(),
-        })
+        });
+        let weak_env = std::sync::Arc::downgrade(&env);
+        env.memory.set_reclaim_hook(std::sync::Arc::new(move || {
+            if rizzdb_sync::locks::in_commit_section() {
+                return;
+            }
+            if let Some(env) = weak_env.upgrade() {
+                env.reconcile_caches();
+            }
+        }));
+        env
+    }
+
+    /// Reconciles `RowCache` and `BlockCache` effective capacities against [`Self::memory`].
+    /// Must run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
+    pub(crate) fn reconcile_caches(&self) {
+        debug_assert!(
+            !rizzdb_sync::locks::in_commit_section(),
+            "reconcile_caches must run outside CommitSection"
+        );
+        let total_cache = self
+            .memory
+            .cache_target(self.max_cache_bytes, self.write_buffer_bytes);
+        let target_row_cache = self.max_row_cache_bytes.min(total_cache / 2);
+        let target_block_cache = total_cache.saturating_sub(target_row_cache);
+        self.row_cache.set_effective_capacity(target_row_cache);
+        self.cache.set_effective_capacity(target_block_cache);
     }
 
     /// Makes every commit up to `ts` durable before something persisted covers it

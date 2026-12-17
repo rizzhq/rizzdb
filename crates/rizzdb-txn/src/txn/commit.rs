@@ -1241,6 +1241,7 @@ impl<'e> Txn<'e> {
 
         let visible = engine.await_visible(commit_ts, None);
         self.release_row_locks();
+        self.write_mem_guard.clear();
         drop(self.pin);
         if visible {
             engine.reconcile_memory_budget();

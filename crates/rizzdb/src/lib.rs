@@ -240,9 +240,12 @@ impl Database {
     }
 
     fn with_engine(engine: Engine, config: &DatabaseConfig) -> Self {
+        let memory = engine.memory_manager();
         Self {
             engine: Arc::new(engine),
-            query_pool: config.query_memory_limit.map(QueryMemoryPool::new),
+            query_pool: config
+                .query_memory_limit
+                .map(|limit| QueryMemoryPool::with_manager(limit, memory)),
             statement_timeout: config.statement_timeout,
         }
     }
