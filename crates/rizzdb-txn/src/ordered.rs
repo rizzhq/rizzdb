@@ -276,7 +276,7 @@ impl crate::Txn<'_> {
                                 own_in_range += 1;
                             }
                         }
-                        crate::txn::WriteOp::Delete(..) => {}
+                        crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
                     }
                 }
                 shadowed = Some(set);
@@ -1165,7 +1165,7 @@ impl crate::Txn<'_> {
                         row_ids.push(*id);
                     }
                 }
-                crate::txn::WriteOp::Delete(..) => {}
+                crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
         }
         row_ids.sort_unstable();
@@ -1271,7 +1271,7 @@ impl crate::Txn<'_> {
                         committed.push((key, *id, Some(row.clone())));
                     }
                 }
-                crate::txn::WriteOp::Delete(..) => {}
+                crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
         }
         if committed.len() != before_own {
@@ -1375,7 +1375,7 @@ impl crate::Txn<'_> {
                         committed.push((key, *id, Some(row.clone())));
                     }
                 }
-                crate::txn::WriteOp::Delete(..) => {}
+                crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
         }
         if committed.len() != before_own {

@@ -77,6 +77,47 @@ pub struct CommitRecord {
     pub mutations: Vec<RowMutation>,
 }
 
+/// One mutation chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081).
+///
+/// Appended during commit preparation outside the commit lock; carries no commit timestamp and
+/// lies outside the WAL's dense-timestamp rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnChunkRecord {
+    /// Transaction id matching the final [`TxnCommitRecord`].
+    pub txn_id: TxnId,
+    /// Zero-based chunk sequence number (`0..chunk_count`).
+    pub chunk_no: u32,
+    /// Non-empty mutations in commit-payload encoding.
+    pub mutations: Vec<RowMutation>,
+}
+
+/// Final timestamped commit frame of a chunked transaction (`KIND_TXN_COMMIT`, ADR-0081).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnCommitRecord {
+    /// Commit timestamp.
+    pub commit_ts: Timestamp,
+    /// Transaction id matching its preceding [`TxnChunkRecord`]s.
+    pub txn_id: TxnId,
+    /// Catalog version current at `commit_ts`.
+    pub catalog_version: CatalogVersion,
+    /// Number of preceding [`TxnChunkRecord`] frames (`chunk_no = 0..chunk_count`).
+    pub chunk_count: u32,
+    /// Running CRC32C over the chunks' payload CRCs in `chunk_no` order.
+    pub chunks_crc: u32,
+    /// Optional trailing mutations (may be empty if all mutations were written in chunks).
+    pub mutations: Vec<RowMutation>,
+}
+
+/// Optional abort marker for an uncommitted chunked transaction (`KIND_TXN_ABORT`, ADR-0081).
+///
+/// Carries no commit timestamp and lets WAL readers discard the transaction's buffered chunks
+/// early.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnAbortRecord {
+    /// Transaction id whose preceding chunks are aborted.
+    pub txn_id: TxnId,
+}
+
 /// The net effect of a transaction on one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowMutation {

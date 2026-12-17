@@ -874,7 +874,11 @@ fn fts_and_jbm_open_rejects_future_persisted_ts_and_rebuilds() {
 #[test]
 fn txn_writes_bounded_early_before_commit_section() {
     let vfs = Arc::new(SimVfs::new(6610));
-    let e = Engine::create(vfs, EngineConfig::default()).unwrap();
+    let cfg = EngineConfig {
+        max_transaction_bytes: Some(16 * 1024 * 1024),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(vfs, cfg).unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
             name: "blobs".to_owned(),

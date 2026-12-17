@@ -1,8 +1,9 @@
 //! Transactions: net-effect write sets, overlaid reads, writes and commit.
 
-mod commit;
+pub(crate) mod commit;
 mod ddl;
 mod read;
+pub(crate) mod spill;
 mod write;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -35,13 +36,16 @@ pub(crate) enum WriteOp {
     /// changed slots (ascending, no key column), the superseded version's encoded length and
     /// its commit timestamp (the record's `base_ts`).
     Patch(Row, Vec<ColumnId>, u32, Timestamp),
+    /// Tombstone masking an earlier spilled `Insert` that was deleted later in the same
+    /// transaction (`ADR-0081`); omitted on commit.
+    Cancelled,
 }
 
 impl WriteOp {
     /// The encoded length of the committed version this write supersedes (`None`: an insert).
     fn prev_len(&self) -> Option<u32> {
         match self {
-            WriteOp::Insert(_) => None,
+            WriteOp::Insert(_) | WriteOp::Cancelled => None,
             WriteOp::Update(_, len) | WriteOp::Delete(_, len) | WriteOp::Patch(_, _, len, _) => {
                 Some(*len)
             }
@@ -50,7 +54,7 @@ impl WriteOp {
 
     /// Whether the write rewrites a committed row (conflicts by row, ADR-0005).
     fn rewrites(&self) -> bool {
-        !matches!(self, WriteOp::Insert(_))
+        !matches!(self, WriteOp::Insert(_) | WriteOp::Cancelled)
     }
 }
 
@@ -144,10 +148,14 @@ pub struct Txn<'e> {
     txn_id: TxnId,
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
     /// Conservative lower bound on the encoded WAL commit-record payload size of `writes`
-    /// (initialized to the 31-byte commit record header; checked against `MAX_RECORD` before
-    /// buffering a write so oversized transactions fail immediately instead of exhausting RAM
-    /// or waiting until `CommitSection`).
+    /// currently resident in memory (initialized to the 31-byte commit record header).
     pub(crate) writes_bytes: usize,
+    /// Cumulative estimated WAL payload bytes across both in-memory `writes` and `spilled` runs,
+    /// used to enforce `EngineConfig::max_transaction_bytes` (`ADR-0081`).
+    pub(crate) total_write_bytes: u64,
+    /// Private disk-backed write set spilled when `writes_bytes` exceeds
+    /// `EngineConfig::write_set_spill_bytes` (`ADR-0081`).
+    pub(crate) spilled: Option<Box<spill::SpilledWriteSet>>,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
     /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
@@ -309,6 +317,8 @@ impl<'e> Txn<'e> {
             txn_id,
             writes: BTreeMap::new(),
             writes_bytes: 31,
+            total_write_bytes: 31,
+            spilled: None,
             own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,
@@ -321,6 +331,145 @@ impl<'e> Txn<'e> {
             undo: Vec::new(),
             undo_bytes: 0,
         }
+    }
+
+    /// Creates a bounded-memory [`RowId`] spill buffer backed by this engine's VFS (`ADR-0081`).
+    pub fn id_spill_buffer(&self) -> spill::IdSpillBuffer {
+        static AUX_SEQ: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0x8000_0000);
+        let seq = AUX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        spill::IdSpillBuffer::new(
+            self.engine.vfs.clone(),
+            self.txn_id,
+            seq,
+            self.engine.config.write_set_spill_bytes,
+        )
+    }
+
+    /// Creates a bounded-memory row spill buffer backed by this engine's VFS (`ADR-0081`).
+    pub fn row_spill_buffer(&self) -> spill::RowSpillBuffer {
+        static AUX_SEQ: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0xC000_0000);
+        let seq = AUX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        spill::RowSpillBuffer::new(
+            self.engine.vfs.clone(),
+            self.txn_id,
+            seq,
+            self.engine.config.write_set_spill_bytes,
+        )
+    }
+
+    /// Whether this transaction has any buffered or spilled writes.
+    #[inline]
+    pub(super) fn has_any_writes(&self) -> bool {
+        !self.writes.is_empty() || self.spilled.is_some()
+    }
+
+    /// Whether this transaction has any buffered or spilled writes for `t`.
+    #[inline]
+    pub(super) fn has_writes_for_table(&self, t: TableId) -> bool {
+        self.writes.keys().any(|(wt, _)| *wt == t)
+            || self.spilled.as_ref().is_some_and(|s| s.has_table(t))
+    }
+
+    /// Looks up `(t, id)` in the in-memory write set first, then in private spill runs.
+    /// Returns `Ok(None)` if unwritten or masked by `WriteOp::Cancelled`.
+    pub(super) fn get_write(&self, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
+        if let Some(op) = self.writes.get(&(t, id)) {
+            return Ok((!matches!(op, WriteOp::Cancelled)).then(|| op.clone()));
+        }
+        let Some(spilled) = &self.spilled else {
+            return Ok(None);
+        };
+        if !spilled.has_table(t) {
+            return Ok(None);
+        }
+        Ok(spilled
+            .get_write(t, id)?
+            .filter(|op| !matches!(op, WriteOp::Cancelled)))
+    }
+
+    /// Whether `(t, id)` has an active (non-cancelled) write in memory or on disk.
+    pub(super) fn has_write(&self, t: TableId, id: RowId) -> Result<bool> {
+        if let Some(op) = self.writes.get(&(t, id)) {
+            return Ok(!matches!(op, WriteOp::Cancelled));
+        }
+        let Some(spilled) = &self.spilled else {
+            return Ok(false);
+        };
+        if !spilled.has_table(t) {
+            return Ok(false);
+        }
+        Ok(spilled
+            .get_write(t, id)?
+            .is_some_and(|op| !matches!(op, WriteOp::Cancelled)))
+    }
+
+    /// Looks up primary key `(t, key)` in `own_keys` first, then in spilled key runs.
+    /// Returns `Ok(None)` if absent or tombstoned (`count == 0`).
+    pub(super) fn get_own_key(&self, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
+        if let Some(&(cnt, id)) = self.own_keys.get(&t).and_then(|keys| keys.get(key)) {
+            return Ok((cnt > 0).then_some((cnt, id)));
+        }
+        let Some(spilled) = &self.spilled else {
+            return Ok(None);
+        };
+        if !spilled.has_table(t) {
+            return Ok(None);
+        }
+        Ok(spilled.get_own_key(t, key)?.filter(|(cnt, _)| *cnt > 0))
+    }
+
+    /// Spills the in-memory write set and `own_keys` to private disk runs when
+    /// `writes_bytes >= write_set_spill_bytes` and no staged DDL or savepoint is active
+    /// (`ADR-0081`).
+    pub(super) fn maybe_spill(&mut self) -> Result<()> {
+        if self.writes_bytes < self.engine.config.write_set_spill_bytes {
+            return Ok(());
+        }
+        if self.has_staged_ddl() || !self.savepoints.is_empty() {
+            return Ok(());
+        }
+        let vfs = self.engine.vfs.clone();
+        let txn_id = self.txn_id;
+        let spilled = self
+            .spilled
+            .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
+        spilled.spill(&mut self.writes, &mut self.own_keys)?;
+        self.writes_bytes = 31;
+        Ok(())
+    }
+
+    /// Overlays committed rows for `table` with both in-memory writes and any spilled runs.
+    pub(super) fn overlay_table(
+        &self,
+        committed: Vec<(RowId, Row)>,
+        table: TableId,
+        keep: impl Fn(&Row) -> bool,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let Some(spilled) = &self.spilled else {
+            return Ok(overlay(committed, &self.writes, table, keep));
+        };
+        if !spilled.has_table(table) {
+            return Ok(overlay(committed, &self.writes, table, keep));
+        }
+        let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
+        let mut iter = spilled.merged_iter(&self.writes)?;
+        while let Some((t, id, op)) = iter.next_entry()? {
+            if t < table {
+                continue;
+            }
+            if t > table {
+                break;
+            }
+            rows.remove(&id);
+            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
+                && keep(&row)
+            {
+                rows.insert(id, row);
+            }
+        }
+        Ok(rows.into_iter().collect())
     }
 
     /// The catalog snapshot visible to this transaction: its staged DDL overlay when present,

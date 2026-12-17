@@ -657,17 +657,10 @@ impl Delete {
 
 impl Update {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
-        let ids = {
-            let (rows, ids, _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
-            for row in &rows {
-                cap.key(|| {
-                    (!self.key.is_empty())
-                        .then(|| self.key.iter().map(|&i| row[i].clone()).collect())
-                });
-            }
-            ids
-        };
         let def = &*self.def;
+        let row_level = self.child_keys
+            || self.parent_keys
+            || self.changed.iter().any(|id| def.is_key_column(*id));
         let mut returned = Vec::new();
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut compute = |row: &Row, out: &mut [Value]| -> Result<()> {
@@ -712,9 +705,49 @@ impl Update {
             }
             Ok(())
         };
-        let row_level = self.child_keys
-            || self.parent_keys
-            || self.changed.iter().any(|id| def.is_key_column(*id));
+
+        // Fast bounded-memory path (`ADR-0081`): when no key capture is active and updates are
+        // non-row-level, stream matching `RowId`s through `IdSpillBuffer` without materializing
+        // target rows in memory.
+        if !row_level
+            && cap.0.is_none()
+            && let Statement::Plan(p) = &self.target
+        {
+            let mut id_buf = writer.id_spill_buffer();
+            let streamed = p.for_each_id(env, &*writer, |chunk| id_buf.push_slice(chunk));
+            if let Some(res) = streamed {
+                res?;
+                let mut affected = 0usize;
+                if !id_buf.is_empty() {
+                    id_buf.for_each_chunk(4096, |chunk| {
+                        affected +=
+                            writer.update_rows(self.table, chunk, &self.changed, &mut compute)?;
+                        Ok(())
+                    })?;
+                }
+                let returning = self
+                    .returning
+                    .as_ref()
+                    .map(|r| r.project(&returned, &env))
+                    .transpose()?;
+                return Ok(WriteResult {
+                    affected,
+                    returning,
+                    written_keys: None,
+                });
+            }
+        }
+
+        let ids = {
+            let (rows, ids, _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
+            for row in &rows {
+                cap.key(|| {
+                    (!self.key.is_empty())
+                        .then(|| self.key.iter().map(|&i| row[i].clone()).collect())
+                });
+            }
+            ids
+        };
         let affected = if ids.is_empty() {
             0
         } else if row_level {
@@ -897,29 +930,41 @@ impl Insert {
                 }
             }
             InsertSource::Select(plan) => {
-                // The source is read whole before the first write: a self-insert reads the
-                // table as it was.
-                let (rows, _src) = collect(plan, env, &*writer)?;
-                if let Some(first) = rows.first()
-                    && first.len() != self.slots.len()
+                // Stream the source through a bounded-memory `RowSpillBuffer` before the first
+                // write: preserves self-insert snapshot semantics while keeping memory bounded
+                // (`ADR-0081`).
+                let mut row_buf = writer.row_spill_buffer();
+                {
+                    let storage: &dyn crate::storage::Storage = &*writer;
+                    for b in plan.run(env, storage)? {
+                        let b = b?;
+                        for i in 0..b.len() {
+                            env.rc.check_cancel()?;
+                            let vals: Vec<Value> = b.columns().iter().map(|c| c.get(i)).collect();
+                            row_buf.push(vals)?;
+                        }
+                    }
+                }
+                if let Some(arity) = row_buf.first_arity()
+                    && arity != self.slots.len()
                 {
                     return Err(Error::InvalidQuery {
                         message: format!(
                             "INSERT ... SELECT expected {} columns, got {}",
                             self.slots.len(),
-                            first.len()
+                            arity
                         ),
                     });
                 }
-                for row in rows {
+                row_buf.for_each_row(|row| {
                     env.rc.check_cancel()?;
                     let mut values = self.defaults_row(&self.slots, &env)?;
                     for (id, v) in self.slots.iter().zip(row) {
                         values[id.index()] =
                             v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
                     }
-                    write(values, writer)?;
-                }
+                    write(values, writer)
+                })?;
             }
         }
         writer.parent_updated(def, &parent_changes, env.rc)?;

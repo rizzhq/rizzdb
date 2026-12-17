@@ -12,14 +12,18 @@ use rizzdb_core::{
     TimestampMicros, TxnId, Value, ValueRange,
 };
 
-use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+use crate::record::{
+    CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation, TxnAbortRecord,
+    TxnChunkRecord, TxnCommitRecord,
+};
 
 /// Record payload format version written by this binary (format 3: ADR-0025; format 4:
 /// ADR-0029/ADR-0030; format 5: ADR-0033, bitmap `CreateIndex` with positions and bands;
-/// format 6: ADR-0035, catalog change tags 1 and 7 for removed column projections are invalid).
-/// It is the payload format of WAL segment format 6; the WAL reader refuses a frame of any
-/// other payload format with `Error::UnsupportedFormat` before decoding it.
-pub const FORMAT_VERSION: u8 = 6;
+/// format 6: ADR-0035, catalog change tags 1 and 7 for removed column projections are invalid;
+/// format 7: ADR-0081, chunked multi-record transactions `KIND_TXN_CHUNK`/`KIND_TXN_COMMIT`/
+/// `KIND_TXN_ABORT`). It is the payload format of WAL segment format 8; the WAL reader refuses a
+/// frame of any other payload format with `Error::UnsupportedFormat` before decoding it.
+pub const FORMAT_VERSION: u8 = 7;
 /// Version of the record kinds' field layout, after the kind byte.
 pub const KIND_VERSION: u8 = 1;
 /// Version 2 of the catalog record kind: a `CreateTable` is followed by its storage kind
@@ -62,12 +66,21 @@ pub const KIND_COMMIT: u8 = 1;
 pub const KIND_CATALOG: u8 = 2;
 /// Record kind tag of an atomic mixed catalog + commit WAL frame (ADR-0060).
 pub const KIND_CATALOG_AND_COMMIT: u8 = 3;
+/// Record kind tag of a chunked transaction mutation chunk (ADR-0081).
+pub const KIND_TXN_CHUNK: u8 = 4;
+/// Record kind tag of a chunked transaction final commit frame (ADR-0081).
+pub const KIND_TXN_COMMIT: u8 = 5;
+/// Record kind tag of a chunked transaction abort marker (ADR-0081).
+pub const KIND_TXN_ABORT: u8 = 6;
 /// Version 1 of [`KIND_CATALOG_AND_COMMIT`].
 pub const MIXED_KIND_VERSION_1: u8 = 1;
 
 /// Whether `(kind, kind_version)` is a known WAL record kind and version.
 pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
-    (matches!(kind, KIND_COMMIT | KIND_CATALOG) && kind_version == KIND_VERSION)
+    (matches!(
+        kind,
+        KIND_COMMIT | KIND_CATALOG | KIND_TXN_CHUNK | KIND_TXN_COMMIT | KIND_TXN_ABORT
+    ) && kind_version == KIND_VERSION)
         || (kind == KIND_CATALOG
             && matches!(
                 kind_version,
@@ -80,6 +93,13 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_8
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
+}
+
+/// Folds one chunk's payload CRC into the running checksum carried by [`TxnCommitRecord::chunks_crc`]
+/// (ADR-0081).
+#[inline]
+pub fn accumulate_chunks_crc(running: u32, chunk_crc: u32) -> u32 {
+    crate::crc32c_append(running, &chunk_crc.to_le_bytes())
 }
 
 /// A decoding failure, with a short reason.
@@ -107,6 +127,11 @@ impl Writer {
     /// The encoded bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
+    }
+
+    /// Current encoded byte length.
+    pub fn byte_len(&self) -> usize {
+        self.buf.len()
     }
 
     /// Writes a byte.
@@ -1316,6 +1341,30 @@ fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<rizzdb_core::Bitma
         .collect()
 }
 
+fn put_mutations(w: &mut Writer, mutations: &[RowMutation]) {
+    w.len(mutations.len());
+    for m in mutations {
+        w.u32(m.table.get());
+        put_row_id(w, m.row_id);
+        match &m.op {
+            MutationOp::Put(row) => {
+                w.u8(0);
+                put_row(w, row);
+            }
+            MutationOp::Delete => w.u8(1),
+            MutationOp::Patch { base_ts, slots } => {
+                w.u8(2);
+                w.u64(base_ts.get());
+                w.len(slots.len());
+                for (c, v) in slots {
+                    w.u16(c.get());
+                    put_value(w, v);
+                }
+            }
+        }
+    }
+}
+
 /// Encodes a record payload (without framing) in [`FORMAT_VERSION`].
 pub fn encode_record(record: &Record) -> Vec<u8> {
     let mut w = Writer::new();
@@ -1327,27 +1376,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             w.u64(c.commit_ts.get());
             w.u64(c.txn_id.get());
             w.u64(c.catalog_version.get());
-            w.len(c.mutations.len());
-            for m in &c.mutations {
-                w.u32(m.table.get());
-                put_row_id(&mut w, m.row_id);
-                match &m.op {
-                    MutationOp::Put(row) => {
-                        w.u8(0);
-                        put_row(&mut w, row);
-                    }
-                    MutationOp::Delete => w.u8(1),
-                    MutationOp::Patch { base_ts, slots } => {
-                        w.u8(2);
-                        w.u64(base_ts.get());
-                        w.len(slots.len());
-                        for (c, v) in slots {
-                            w.u16(c.get());
-                            put_value(&mut w, v);
-                        }
-                    }
-                }
-            }
+            put_mutations(&mut w, &c.mutations);
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
@@ -1895,7 +1924,27 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     Ok(record)
 }
 
-/// Decoded contents of one WAL frame payload (`ADR-0060`).
+fn get_mutations(
+    r: &mut Reader<'_>,
+    commit_ts: Option<Timestamp>,
+) -> DecodeResult<Vec<RowMutation>> {
+    let n = r.count(13)?;
+    let mut mutations = Vec::with_capacity(n);
+    for _ in 0..n {
+        let table = TableId::new(r.u32()?);
+        let row_id = get_row_id(r)?;
+        let op = match r.u8()? {
+            0 => MutationOp::Put(get_row(r)?),
+            1 => MutationOp::Delete,
+            2 => get_patch(r, commit_ts.unwrap_or(Timestamp::new(u64::MAX)))?,
+            t => return Err(format!("invalid mutation tag {t}")),
+        };
+        mutations.push(RowMutation { table, row_id, op });
+    }
+    Ok(mutations)
+}
+
+/// Decoded contents of one WAL frame payload (`ADR-0060`, `ADR-0081`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalFrame {
     /// A single `Commit` or `Catalog` WAL record.
@@ -1904,14 +1953,22 @@ pub enum WalFrame {
     /// `cat` at `commit_ts = T`, followed by `commit` at `commit_ts = T + 1` with
     /// `commit.catalog_version == cat.catalog_version`.
     Pair(CatalogRecord, CommitRecord),
+    /// One mutation chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081).
+    TxnChunk(TxnChunkRecord),
+    /// Final timestamped commit frame of a chunked transaction (`KIND_TXN_COMMIT`, ADR-0081).
+    TxnCommit(TxnCommitRecord),
+    /// Optional abort marker for an uncommitted chunked transaction (`KIND_TXN_ABORT`, ADR-0081).
+    TxnAbort(TxnAbortRecord),
 }
 
 impl WalFrame {
-    /// First commit timestamp carried by this frame.
-    pub fn first_ts(&self) -> Timestamp {
+    /// First commit timestamp carried by this frame (`None` for non-timestamped chunk/abort frames).
+    pub fn first_ts(&self) -> Option<Timestamp> {
         match self {
-            WalFrame::Single(r) => r.commit_ts(),
-            WalFrame::Pair(cat, _) => cat.commit_ts,
+            WalFrame::Single(r) => Some(r.commit_ts()),
+            WalFrame::Pair(cat, _) => Some(cat.commit_ts),
+            WalFrame::TxnCommit(tc) => Some(tc.commit_ts),
+            WalFrame::TxnChunk(_) | WalFrame::TxnAbort(_) => None,
         }
     }
 }
@@ -1933,10 +1990,131 @@ pub fn encode_catalog_and_commit(cat: &CatalogRecord, commit: &CommitRecord) -> 
     w.into_bytes()
 }
 
-/// Decodes one WAL frame payload into either a single record or an atomic catalog+commit pair.
+/// Encodes one chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081).
+pub fn encode_txn_chunk(chunk: &TxnChunkRecord) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(FORMAT_VERSION);
+    w.u8(KIND_TXN_CHUNK);
+    w.u8(KIND_VERSION);
+    w.u64(chunk.txn_id.get());
+    w.u32(chunk.chunk_no);
+    put_mutations(&mut w, &chunk.mutations);
+    w.into_bytes()
+}
+
+/// Encodes the final commit frame of a chunked transaction (`KIND_TXN_COMMIT`, ADR-0081).
+pub fn encode_txn_commit(commit: &TxnCommitRecord) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(FORMAT_VERSION);
+    w.u8(KIND_TXN_COMMIT);
+    w.u8(KIND_VERSION);
+    w.u64(commit.commit_ts.get());
+    w.u64(commit.txn_id.get());
+    w.u64(commit.catalog_version.get());
+    w.u32(commit.chunk_count);
+    w.u32(commit.chunks_crc);
+    put_mutations(&mut w, &commit.mutations);
+    w.into_bytes()
+}
+
+/// Encodes an abort marker for an uncommitted chunked transaction (`KIND_TXN_ABORT`, ADR-0081).
+pub fn encode_txn_abort(abort: &TxnAbortRecord) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(FORMAT_VERSION);
+    w.u8(KIND_TXN_ABORT);
+    w.u8(KIND_VERSION);
+    w.u64(abort.txn_id.get());
+    w.into_bytes()
+}
+
+/// Decodes a `KIND_TXN_CHUNK` payload (used when streaming chunked commits during recovery).
+pub fn decode_txn_chunk(data: &[u8]) -> DecodeResult<TxnChunkRecord> {
+    match decode_wal_frame(data)? {
+        WalFrame::TxnChunk(c) => Ok(c),
+        other => Err(format!("expected txn chunk frame, got {other:?}")),
+    }
+}
+
+/// Decodes one WAL frame payload into a single record, catalog+commit pair, or chunked-txn frame.
 pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
-    if data.get(1) != Some(&KIND_CATALOG_AND_COMMIT) {
-        return decode_record(data).map(WalFrame::Single);
+    match data.get(1).copied() {
+        Some(KIND_CATALOG_AND_COMMIT) => {}
+        Some(KIND_TXN_CHUNK) => {
+            let mut r = Reader::new(data);
+            let version = r.u8()?;
+            if version != FORMAT_VERSION {
+                return Err(format!("unknown format version {version}"));
+            }
+            let kind = r.u8()?;
+            let kind_version = r.u8()?;
+            if !is_known_kind_version(kind, kind_version) {
+                return Err(format!(
+                    "unknown version {kind_version} of record kind {kind}"
+                ));
+            }
+            let txn_id = TxnId::new(r.u64()?);
+            let chunk_no = r.u32()?;
+            let mutations = get_mutations(&mut r, None)?;
+            r.finish()?;
+            if mutations.is_empty() {
+                return Err("txn chunk must carry at least one mutation".to_owned());
+            }
+            return Ok(WalFrame::TxnChunk(TxnChunkRecord {
+                txn_id,
+                chunk_no,
+                mutations,
+            }));
+        }
+        Some(KIND_TXN_COMMIT) => {
+            let mut r = Reader::new(data);
+            let version = r.u8()?;
+            if version != FORMAT_VERSION {
+                return Err(format!("unknown format version {version}"));
+            }
+            let kind = r.u8()?;
+            let kind_version = r.u8()?;
+            if !is_known_kind_version(kind, kind_version) {
+                return Err(format!(
+                    "unknown version {kind_version} of record kind {kind}"
+                ));
+            }
+            let commit_ts = Timestamp::new(r.u64()?);
+            let txn_id = TxnId::new(r.u64()?);
+            let catalog_version = CatalogVersion::new(r.u64()?);
+            let chunk_count = r.u32()?;
+            let chunks_crc = r.u32()?;
+            let mutations = get_mutations(&mut r, Some(commit_ts))?;
+            r.finish()?;
+            if chunk_count == 0 && mutations.is_empty() {
+                return Err("chunked commit must carry chunks or mutations".to_owned());
+            }
+            return Ok(WalFrame::TxnCommit(TxnCommitRecord {
+                commit_ts,
+                txn_id,
+                catalog_version,
+                chunk_count,
+                chunks_crc,
+                mutations,
+            }));
+        }
+        Some(KIND_TXN_ABORT) => {
+            let mut r = Reader::new(data);
+            let version = r.u8()?;
+            if version != FORMAT_VERSION {
+                return Err(format!("unknown format version {version}"));
+            }
+            let kind = r.u8()?;
+            let kind_version = r.u8()?;
+            if !is_known_kind_version(kind, kind_version) {
+                return Err(format!(
+                    "unknown version {kind_version} of record kind {kind}"
+                ));
+            }
+            let txn_id = TxnId::new(r.u64()?);
+            r.finish()?;
+            return Ok(WalFrame::TxnAbort(TxnAbortRecord { txn_id }));
+        }
+        _ => return decode_record(data).map(WalFrame::Single),
     }
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -2407,7 +2585,7 @@ mod tests {
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
             prop_assert_eq!(decode_record(&bytes).unwrap(), rec.clone());
             // Any other payload format byte is rejected.
-            for other in [0u8, 1, 5, 7, 255] {
+            for other in [0u8, 1, 6, 8, 255] {
                 let mut bytes = bytes.clone();
                 bytes[0] = other;
                 prop_assert!(decode_record(&bytes).is_err());
@@ -2592,7 +2770,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![6, 1, 1];
+        let mut expected = vec![FORMAT_VERSION, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -2619,7 +2797,7 @@ mod tests {
                 constraints: Default::default(),
             }),
         });
-        let mut expected = vec![6, 2, 1];
+        let mut expected = vec![FORMAT_VERSION, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -2658,7 +2836,7 @@ mod tests {
             catalog_version: CatalogVersion::new(2),
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let mut expected = vec![6, 2, 1];
+        let mut expected = vec![FORMAT_VERSION, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.push(0);
@@ -2705,7 +2883,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![stock],
         });
-        let mut head = vec![6, 1, 1];
+        let mut head = vec![FORMAT_VERSION, 1, 1];
         for n in [7u64, 8, 1] {
             head.extend_from_slice(&n.to_le_bytes());
         }
@@ -2762,7 +2940,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![6, 2, 1];
+            let mut v = vec![FORMAT_VERSION, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -2847,7 +3025,7 @@ mod tests {
             })
         };
         let head = || {
-            let mut v = vec![6, 2, 1];
+            let mut v = vec![FORMAT_VERSION, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(2); // CreateIndex
@@ -2939,7 +3117,7 @@ mod tests {
     fn invalid_band_bounds_fail_at_decode() {
         let bytes = |bounds: &[Value]| {
             let mut w = Writer::new();
-            w.u8(6); // format
+            w.u8(FORMAT_VERSION); // format
             w.u8(2); // catalog
             w.u8(1); // kind version
             w.u64(2);
@@ -2986,7 +3164,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![6, 2, 1];
+            let mut v = vec![FORMAT_VERSION, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -3108,7 +3286,7 @@ mod tests {
         });
         let mut v2 = encode_record(&commit);
         assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
-        for other in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+        for other in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
             let mut bytes = v2.clone();
             bytes[0] = other;
             assert_eq!(

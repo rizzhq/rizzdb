@@ -6,7 +6,7 @@ use rizzdb_core::{
     Batch, ColumnId, Error, IndexId, Key, KeyRange, Result, Row, RowId, TableId, Value, ValueRange,
 };
 
-use super::{Conformer, Overlaid, ProjectedRow, Txn, WriteOp, encoded_len, overlay, sorted_ids};
+use super::{Conformer, Overlaid, ProjectedRow, Txn, WriteOp, encoded_len, sorted_ids};
 use crate::table::{Projection, Table, TableReader};
 
 fn require_pk(def: &rizzdb_core::TableDef) -> Result<()> {
@@ -38,11 +38,12 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || {
             let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
             let ids = sorted_ids(ids);
-            let committed: Vec<RowId> = ids
-                .iter()
-                .copied()
-                .filter(|id| !self.writes.contains_key(&(t, *id)))
-                .collect();
+            let mut committed = Vec::new();
+            for &id in &ids {
+                if !self.has_write(t, id)? {
+                    committed.push(id);
+                }
+            }
             let fetched = authority
                 .reader
                 .multi_get(self.snapshot.read_ts, &committed, Projection::Rows)?
@@ -50,14 +51,14 @@ impl<'e> Txn<'e> {
             let mut committed = fetched.into_iter().peekable();
             let mut out = Vec::new();
             for id in ids {
-                match self.writes.get(&(t, id)) {
+                match self.get_write(t, id)? {
                     Some(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
                     ) => {
-                        out.push((id, row.clone()));
+                        out.push((id, row));
                     }
                     Some(WriteOp::Delete(..)) => {}
-                    None => {
+                    Some(WriteOp::Cancelled) | None => {
                         if let Some((_, _, row)) = committed.next_if(|(c, _, _)| *c == id) {
                             out.push((id, conform.row(row)));
                         }
@@ -84,7 +85,7 @@ impl<'e> Txn<'e> {
     ) -> Result<Batch> {
         self.guarded(Some(t), || {
             let ids = sorted_ids(ids);
-            if self.writes.is_empty() {
+            if !self.has_any_writes() {
                 let store = self.catalog_view();
                 let def = store
                     .catalog
@@ -101,11 +102,12 @@ impl<'e> Txn<'e> {
                     .expect("a projected read"));
             }
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            let committed: Vec<RowId> = ids
-                .iter()
-                .copied()
-                .filter(|id| !self.writes.contains_key(&(t, *id)))
-                .collect();
+            let mut committed = Vec::new();
+            for &id in &ids {
+                if !self.has_write(t, id)? {
+                    committed.push(id);
+                }
+            }
             let fetched = authority
                 .reader
                 .multi_get(
@@ -124,7 +126,7 @@ impl<'e> Txn<'e> {
             };
             let mut j = 0;
             for id in ids {
-                match self.writes.get(&(t, id)) {
+                match self.get_write(t, id)? {
                     Some(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
                     ) => {
@@ -134,7 +136,7 @@ impl<'e> Txn<'e> {
                         }
                     }
                     Some(WriteOp::Delete(..)) => {}
-                    None => {
+                    Some(WriteOp::Cancelled) | None => {
                         if fetched.row_ids.get(j) == Some(&id) {
                             out.row_ids.push(id);
                             for (col, src) in out.columns.iter_mut().zip(&fetched.columns) {
@@ -179,17 +181,14 @@ impl<'e> Txn<'e> {
                 .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
             let reader = &*store.table(t).reader;
-            if self.writes.is_empty() {
+            if !self.has_any_writes() {
                 return reader.key_owner(self.snapshot.read_ts, &encoded);
             }
-            let committed = reader
-                .key_owner(self.snapshot.read_ts, &encoded)?
-                .filter(|id| !self.writes.contains_key(&(t, *id)));
-            let own = self
-                .own_keys
-                .get(&t)
-                .and_then(|keys| keys.get(&encoded))
-                .map(|(_, id)| *id);
+            let committed = match reader.key_owner(self.snapshot.read_ts, &encoded)? {
+                Some(id) if !self.has_write(t, id)? => Some(id),
+                _ => None,
+            };
+            let own = self.get_own_key(t, &encoded)?.map(|(_, id)| id);
             Ok(match (committed, own) {
                 (Some(c), Some(o)) => Some(c.min(o)),
                 (c, o) => c.or(o),
@@ -238,7 +237,10 @@ impl<'e> Txn<'e> {
                     .index_probe(self.snapshot.read_ts, ix.id, &prefix)
                 {
                     Ok(probed) => {
-                        return Ok(probed.filter(|owner| !self.writes.contains_key(&(t, *owner))));
+                        return Ok(match probed {
+                            Some(owner) if !self.has_write(t, owner)? => Some(owner),
+                            _ => None,
+                        });
                     }
                     Err(Error::UnknownIndex { .. }) => {
                         // A concurrent `DROP INDEX` or `TRUNCATE TABLE` detached the index tree
@@ -276,17 +278,14 @@ impl<'e> Txn<'e> {
                 .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
             let reader = &*store.table(t).reader;
-            let exists = if self.writes.is_empty() {
+            let exists = if !self.has_any_writes() {
                 reader.key_owner(self.snapshot.read_ts, &encoded)?.is_some()
             } else {
-                let committed = reader
-                    .key_owner(self.snapshot.read_ts, &encoded)?
-                    .filter(|id| !self.writes.contains_key(&(t, *id)));
-                let own = self
-                    .own_keys
-                    .get(&t)
-                    .and_then(|keys| keys.get(&encoded))
-                    .map(|(_, id)| *id);
+                let committed = match reader.key_owner(self.snapshot.read_ts, &encoded)? {
+                    Some(id) if !self.has_write(t, id)? => Some(id),
+                    _ => None,
+                };
+                let own = self.get_own_key(t, &encoded)?;
                 committed.is_some() || own.is_some()
             };
             Ok(exists.then_some(encoded))
@@ -357,9 +356,10 @@ impl<'e> Txn<'e> {
                     .index_probe(self.snapshot.read_ts, ix.id, &prefix)
                 {
                     Ok(probed) => {
-                        let exists = probed
-                            .filter(|owner| !self.writes.contains_key(&(t, *owner)))
-                            .is_some();
+                        let exists = match probed {
+                            Some(owner) => !self.has_write(t, owner)?,
+                            None => false,
+                        };
                         return Ok(exists.then_some(prefix));
                     }
                     // Concurrent DROP INDEX / IndexFailed detached the tree between the ready
@@ -421,7 +421,7 @@ impl<'e> Txn<'e> {
                 }
             }
             let reader = &*store.table(t).reader;
-            if self.writes.is_empty() {
+            if !self.has_any_writes() {
                 let mut stack_slots = [0usize; 8];
                 let mut heap_slots = Vec::new();
                 let stored: &[usize] = if columns.len() <= stack_slots.len() {
@@ -489,7 +489,7 @@ impl<'e> Txn<'e> {
         keys: &[Value],
         columns: &[ColumnId],
     ) -> Result<Vec<Option<ProjectedRow>>> {
-        if !self.writes.is_empty() || keys.len() < 2 {
+        if self.has_any_writes() || keys.len() < 2 {
             return keys
                 .iter()
                 .map(|k| self.get_by_pk_projected(t, std::slice::from_ref(k), columns))
@@ -543,7 +543,7 @@ impl<'e> Txn<'e> {
         keys: &[Value],
         columns: &[ColumnId],
     ) -> Result<Batch> {
-        if self.writes.is_empty() && keys.len() >= 2 {
+        if !self.has_any_writes() && keys.len() >= 2 {
             return self.guarded(Some(t), || {
                 let store = self.catalog_view();
                 let def = store
@@ -687,7 +687,7 @@ impl<'e> Txn<'e> {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                         own_live.push((*id, row.clone()));
                     }
-                    WriteOp::Delete(..) => {}
+                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
                 }
             }
             let work_batch = self.engine.work_batch().max(1);
@@ -782,7 +782,7 @@ impl<'e> Txn<'e> {
                             own_puts.push((k, *id, row.clone()));
                         }
                     }
-                    WriteOp::Delete(..) => {}
+                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
                 }
             }
             if !own_puts.is_empty() {
@@ -893,11 +893,14 @@ impl<'e> Txn<'e> {
                         limit,
                     )?
                 };
-                if let Some((key, _)) = chunk
-                    .entries
-                    .into_iter()
-                    .find(|(_, id)| !self.writes.contains_key(&(t, *id)))
-                {
+                let mut found_committed = None;
+                for (key, id) in chunk.entries {
+                    if !self.has_write(t, id)? {
+                        found_committed = Some(key);
+                        break;
+                    }
+                }
+                if let Some(key) = found_committed {
                     best = Some(key);
                     break;
                 }
@@ -907,22 +910,16 @@ impl<'e> Txn<'e> {
                 cursor = chunk.last;
                 ask = ask.saturating_mul(2).min(batch);
             }
-            for ((_, _), op) in self
-                .writes
-                .range((t, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == t)
-            {
+            let mut consider_op = |op: &WriteOp| {
                 let row = match op {
-                    crate::txn::WriteOp::Insert(row)
-                    | crate::txn::WriteOp::Update(row, _)
-                    | crate::txn::WriteOp::Patch(row, ..) => row,
-                    crate::txn::WriteOp::Delete(..) => continue,
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => return,
                 };
                 let Some(key) = def.key_of(row) else {
-                    continue;
+                    return;
                 };
                 if !range.contains(&key) {
-                    continue;
+                    return;
                 }
                 let better = match &best {
                     None => true,
@@ -936,6 +933,28 @@ impl<'e> Txn<'e> {
                 };
                 if better {
                     best = Some(key);
+                }
+            };
+            if let Some(spilled) = &self.spilled
+                && spilled.has_table(t)
+            {
+                let mut iter = spilled.merged_iter(&self.writes)?;
+                while let Some((wt, _, op)) = iter.next_entry()? {
+                    if wt < t {
+                        continue;
+                    }
+                    if wt > t {
+                        break;
+                    }
+                    consider_op(&op);
+                }
+            } else {
+                for ((_, _), op) in self
+                    .writes
+                    .range((t, RowId::new(0))..)
+                    .take_while(|((wt, _), _)| *wt == t)
+                {
+                    consider_op(op);
                 }
             }
             let Some(key) = best else {
@@ -986,7 +1005,7 @@ impl<'e> Txn<'e> {
         allowed: &rizzdb_index::pbitmap::Candidates,
         max_entries: usize,
     ) -> Result<Option<Vec<RowId>>> {
-        if self.writes.keys().any(|(wt, _)| *wt == t) {
+        if self.has_writes_for_table(t) {
             return Ok(None);
         }
         if limit == 0 || allowed.is_empty() || range.is_empty() {
@@ -1084,13 +1103,11 @@ impl<'e> Txn<'e> {
                 0
             };
             let before = committed.len();
-            committed.extend(
-                chunk
-                    .entries
-                    .into_iter()
-                    .filter(|(_, id)| !self.writes.contains_key(&(t, *id)))
-                    .map(|(key, id)| (key, id, None)),
-            );
+            for (key, id) in chunk.entries {
+                if !self.has_write(t, id)? {
+                    committed.push((key, id, None));
+                }
+            }
             budget.grow(crate::chunked::key_entries_bytes(&committed[before..]))?;
             // Own writes only add live entries (shadowed committed rows are filtered above), so
             // the first `limit` unshadowed committed entries suffice.
@@ -1100,20 +1117,40 @@ impl<'e> Txn<'e> {
             cursor = chunk.last;
         }
         let before_own = committed.len();
-        for ((_, id), op) in self
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == t)
+        if let Some(spilled) = &self.spilled
+            && spilled.has_table(t)
         {
-            match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    if let Some(key) = def.key_of(row)
-                        && range.contains(&key)
-                    {
-                        committed.push((key, *id, Some(row.clone())));
-                    }
+            let mut iter = spilled.merged_iter(&self.writes)?;
+            while let Some((wt, id, op)) = iter.next_entry()? {
+                if wt < t {
+                    continue;
                 }
-                WriteOp::Delete(..) => {}
+                if wt > t {
+                    break;
+                }
+                if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
+                    && let Some(key) = def.key_of(&row)
+                    && range.contains(&key)
+                {
+                    committed.push((key, id, Some(row)));
+                }
+            }
+        } else {
+            for ((_, id), op) in self
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+            {
+                match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        if let Some(key) = def.key_of(row)
+                            && range.contains(&key)
+                        {
+                            committed.push((key, *id, Some(row.clone())));
+                        }
+                    }
+                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
+                }
             }
         }
         if committed.len() != before_own {
@@ -1260,10 +1297,7 @@ impl<'e> Txn<'e> {
 
     /// Whether this transaction wrote a row of table `t`.
     fn wrote_table(&self, t: TableId) -> bool {
-        self.writes
-            .range((t, RowId::new(0))..)
-            .next()
-            .is_some_and(|((wt, _), _)| *wt == t)
+        self.has_writes_for_table(t)
     }
 
     /// The committed row ids of a primary-key range at the snapshot, in key order, read in
@@ -1330,7 +1364,7 @@ impl<'e> Txn<'e> {
             let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
             if let Some(ref c) = allowed
                 && c.is_empty()
-                && !self.writes.keys().any(|(wt, _)| *wt == t)
+                && !self.has_writes_for_table(t)
             {
                 return Ok(Vec::new());
             }
@@ -1520,7 +1554,7 @@ impl<'e> Txn<'e> {
             let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
             if let Some((ref c, _)) = allowed
                 && c.is_empty()
-                && !self.writes.keys().any(|(wt, _)| *wt == t)
+                && !self.has_writes_for_table(t)
             {
                 return Ok(empty_batch());
             }
@@ -1997,12 +2031,14 @@ impl<'e> Txn<'e> {
         id: RowId,
         conform: &Conformer,
     ) -> Result<Option<Row>> {
-        match self.writes.get(&(t, id)) {
+        match self.get_write(t, id)? {
             Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
-                Ok(Some(row.clone()))
+                Ok(Some(row))
             }
             Some(WriteOp::Delete(..)) => Ok(None),
-            None => Ok(conform.opt(authority.get(self.snapshot.read_ts, id)?)),
+            Some(WriteOp::Cancelled) | None => {
+                Ok(conform.opt(authority.get(self.snapshot.read_ts, id)?))
+            }
         }
     }
 
@@ -2018,13 +2054,13 @@ impl<'e> Txn<'e> {
         t: TableId,
         id: RowId,
     ) -> Result<Option<Overlaid>> {
-        Ok(match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(row)) => Some((row.clone(), None, None)),
-            Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len), None)),
-            Some(WriteOp::Patch(row, _, len, base)) => Some((row.clone(), Some(*len), Some(*base))),
+        Ok(match self.get_write(t, id)? {
+            Some(WriteOp::Insert(row)) => Some((row, None, None)),
+            Some(WriteOp::Update(row, len)) => Some((row, Some(len), None)),
+            Some(WriteOp::Patch(row, _, len, base)) => Some((row, Some(len), Some(base))),
             Some(WriteOp::Delete(..)) => None,
             // `prev.len` is the stored row's (review 1 finding 4), the row the snapshot's.
-            None => {
+            Some(WriteOp::Cancelled) | None => {
                 let conform = self.conformer(t)?;
                 authority
                     .multi_get(self.snapshot.read_ts, &[id], crate::table::Projection::Rows)?
@@ -2054,22 +2090,21 @@ impl<'e> Txn<'e> {
         key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
-        let committed = authority
-            .get_by_key(self.snapshot.read_ts, key)?
-            .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
-            .map(|(id, row)| (id, conform.row(row)));
+        let committed = match authority.get_by_key(self.snapshot.read_ts, key)? {
+            Some((id, row)) if !self.has_write(t, id)? => Some((id, conform.row(row))),
+            _ => None,
+        };
         // The own row holding the key, through the key count (key bytes compare as the key
         // slots' values do: a key encoding is canonical).
-        let own = self
-            .own_keys
-            .get(&t)
-            .and_then(|keys| keys.get(key))
-            .map(|(_, id)| match self.writes.get(&(t, *id)) {
+        let own = match self.get_own_key(t, key)? {
+            Some((_, id)) => match self.get_write(t, id)? {
                 Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
-                    (*id, row.clone())
+                    Some((id, row))
                 }
                 op => unreachable!("engine bug: a counted key over {op:?}"),
-            });
+            },
+            None => None,
+        };
         Ok(match (committed, own) {
             (Some(c), Some(o)) => Some(if c.0 < o.0 { c } else { o }),
             (c, o) => c.or(o),
@@ -2103,7 +2138,7 @@ impl<'e> Txn<'e> {
             .table_def(self.effective_catalog_version(), t)?;
         let encoded = Key::encode(def, key)?;
         let reader = &*store.table(t).reader;
-        if self.writes.is_empty() {
+        if !self.has_any_writes() {
             let conform = Conformer::of(def);
             return Ok(reader
                 .get_by_key(self.snapshot.read_ts, &encoded)?
@@ -2116,7 +2151,7 @@ impl<'e> Txn<'e> {
     fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority.reader, t)?;
-        Ok(overlay(committed, &self.writes, t, |_| true))
+        self.overlay_table(committed, t, |_| true)
     }
 
     /// The overlaid rows with key in `range`, in key order: catalog check, bound types,
@@ -2161,18 +2196,13 @@ impl<'e> Txn<'e> {
         let committed = conform.rows(found);
         // `key_range` already emits rows in primary-key order; when the transaction
         // has no buffered writes to `t`, skip both overlay and re-sorting.
-        let has_table_writes = self
-            .writes
-            .range((t, RowId::new(0))..)
-            .next()
-            .is_some_and(|((wt, _), _)| *wt == t);
-        if !has_table_writes {
+        if !self.has_writes_for_table(t) {
             return Ok(committed);
         }
         let def = self.def_of(t)?;
-        let mut rows = overlay(committed, &self.writes, t, |row| {
+        let mut rows = self.overlay_table(committed, t, |row| {
             def.key_of(row).is_some_and(|k| range.contains(&k))
-        });
+        })?;
         // Key order is the order of the key columns' value tuples (ADR-0025's order
         // property): sort by them, without encoding a key per row.
         rows.sort_by(|a, b| {

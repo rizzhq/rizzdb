@@ -745,6 +745,7 @@ dependencies = [
  "rizzdb-seed",
  "rizzdb-sync",
  "rizzdb-txn",
+ "roaring",
  "shuttle",
  "stats_alloc",
 ]

@@ -1043,7 +1043,7 @@ impl crate::Txn<'_> {
         {
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
-                WriteOp::Delete(..) => None,
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
             if let Ok(doc_id) = u32::try_from(id.sequence) {
                 bm.insert(doc_id);
@@ -1152,7 +1152,7 @@ impl crate::Txn<'_> {
             }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
-                WriteOp::Delete(..) => continue,
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
             let Ok(doc_id) = u32::try_from(id.sequence) else {
                 return self.fts_scan_fallback_u64(
@@ -1319,7 +1319,7 @@ impl crate::Txn<'_> {
             }
             let row = match op {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
-                WriteOp::Delete(..) => continue,
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
             extract_title_body_into(row, columns, &mut title, &mut body);
             push_doc(*row_id, &title, &body)?;
@@ -1727,7 +1727,7 @@ impl crate::Txn<'_> {
                             hits.rows.push((score, row.clone()));
                             hits.ids.push(id);
                         }
-                        WriteOp::Delete(..) => {}
+                        WriteOp::Delete(..) | WriteOp::Cancelled => {}
                     }
                 } else if let Some(row) = by_id.get(&id) {
                     hits.rows.push((score, row.clone()));

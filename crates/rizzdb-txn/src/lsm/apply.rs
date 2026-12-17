@@ -165,6 +165,61 @@ impl ApplySink for LsmAuthority {
     }
 
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        self.apply_chunk(commit_ts, mutations, true);
+    }
+
+    fn applied_through(&self) -> Timestamp {
+        Timestamp::new(self.applied.load(Ordering::Acquire))
+    }
+
+    /// Updates the table's definition from `ts` on (inside the commit section; replay). A
+    /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
+    /// the old schema and starts a new generation with the new types.
+    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
+        let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
+        let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+        self.row_cache.clear();
+        let w: &mut MemWriter = &mut guard;
+        let old = self.schema();
+        let new_types = old.mem_schema.types() != next.mem_schema.types();
+        if new_types && !w.is_empty() {
+            // At the DDL's own timestamp (P7): the table's last commit may lie below it.
+            self.freeze_locked(w, ts);
+        }
+        // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
+        // finding 4).
+        self.schema_changed_at.store(ts.get(), Ordering::Release);
+        *std_lock(&self.schema) = next;
+        if new_types {
+            *w = self.fresh_writer(&w.trees());
+            self.publish_mem(Self::mem_root(w), None);
+        }
+        self.write_gen.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl LsmAuthority {
+    /// Applies one batch of mutations for `commit_ts`. When `is_final` is `false` (an
+    /// intermediate batch of a chunked commit, `ADR-0081`), any memtable freeze is marked
+    /// `spill_only` so flushing it writes L0 runs without advancing the durable manifest
+    /// `replay_from`, and `self.applied` is not advanced until the final batch.
+    pub(crate) fn apply_chunk(
+        &self,
+        commit_ts: Timestamp,
+        mutations: &[Applied<'_>],
+        is_final: bool,
+    ) {
+        if mutations.is_empty() && is_final {
+            let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+            self.write_gen.fetch_add(1, Ordering::SeqCst);
+            if !w.is_empty() && self.load().uninstalled > 0 {
+                self.freeze_locked_with(&mut w, commit_ts, false);
+            }
+            self.applied.store(commit_ts.get(), Ordering::Release);
+            self.write_gen.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         debug_assert!(
             !mutations.is_empty(),
             "an apply carries the table's mutations"
@@ -175,7 +230,7 @@ impl ApplySink for LsmAuthority {
         self.write_gen.fetch_add(1, Ordering::SeqCst);
         let cache_active = self.row_cache.has_entries_for_writer();
         debug_assert!(
-            commit_ts.get() > self.applied.load(Ordering::Relaxed),
+            commit_ts.get() >= self.applied.load(Ordering::Relaxed),
             "commits apply in order"
         );
         let mut retained = None;
@@ -262,44 +317,17 @@ impl ApplySink for LsmAuthority {
         }
         let mem = Self::mem_root(&w);
         if mem.bytes >= self.config.memtable_bytes() {
-            // One large transaction lands in one memtable; the freeze follows its apply.
-            self.freeze_locked(&mut w, commit_ts);
+            // One large transaction lands in one memtable; intermediate chunked freezes are
+            // spill-only so manifest `replay_from` advances only on the final chunk (`ADR-0081`).
+            self.freeze_locked_with(&mut w, commit_ts, !is_final);
         } else {
             self.publish_mem(mem, None);
         }
-        self.applied.store(commit_ts.get(), Ordering::Release);
+        if is_final {
+            self.applied.store(commit_ts.get(), Ordering::Release);
+        }
         // Mark write complete (even gen) before releasing the writer lock.
         self.write_gen.fetch_add(1, Ordering::SeqCst);
         drop(w);
-    }
-
-    fn applied_through(&self) -> Timestamp {
-        Timestamp::new(self.applied.load(Ordering::Acquire))
-    }
-
-    /// Updates the table's definition from `ts` on (inside the commit section; replay). A
-    /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
-    /// the old schema and starts a new generation with the new types.
-    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
-        let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
-        let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
-        self.write_gen.fetch_add(1, Ordering::SeqCst);
-        self.row_cache.clear();
-        let w: &mut MemWriter = &mut guard;
-        let old = self.schema();
-        let new_types = old.mem_schema.types() != next.mem_schema.types();
-        if new_types && !w.is_empty() {
-            // At the DDL's own timestamp (P7): the table's last commit may lie below it.
-            self.freeze_locked(w, ts);
-        }
-        // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
-        // finding 4).
-        self.schema_changed_at.store(ts.get(), Ordering::Release);
-        *std_lock(&self.schema) = next;
-        if new_types {
-            *w = self.fresh_writer(&w.trees());
-            self.publish_mem(Self::mem_root(w), None);
-        }
-        self.write_gen.fetch_add(1, Ordering::SeqCst);
     }
 }

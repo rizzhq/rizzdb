@@ -327,6 +327,12 @@ impl SyncReps {
         }
     }
 
+    /// Whether no synchronous representations are attached.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.writers.is_empty()
+    }
+
     /// Step 3 of `Txn::publish`: applies `record` to every writer whose table it touches,
     /// each under `catch_unwind` (an unwind disconnects only that representation), and raises
     /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not

@@ -125,6 +125,7 @@ pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
     TableProbe, TableReader,
 };
+pub use txn::spill::{IdSpillBuffer, RowSpillBuffer};
 pub use txn::{
     CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, StatementGuard, Txn, TxnKind, TxnSavepoint,
 };
@@ -625,6 +626,12 @@ struct CommitPipeline {
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The WAL's segment list (`Durable::wal_segment_list`; WAL retained).
     pub(crate) wal_segments: rizzdb_log::wal::SegmentList,
+    /// Cloneable WAL appender for writing `KIND_TXN_CHUNK` and `KIND_TXN_ABORT` frames outside
+    /// the global commit lock (`ADR-0081`).
+    pub(crate) wal_appender: rizzdb_log::WalAppender,
+    /// Cloneable WAL retention hold pool for keeping segments that hold in-flight or unflushed
+    /// chunked transactions (`ADR-0081`).
+    pub(crate) wal_holds: rizzdb_log::checkpoint::WalHoldPool,
 }
 
 /// [`EngineInner`]'s representations.
@@ -948,9 +955,14 @@ impl EngineInner {
     /// 2.4), in `commit_ts` order, then refreshes `lowest_pending_sync`. In the commit section.
     pub(crate) fn publish_ready(&self, section: &mut CommitGuard<'_>) {
         let mut published = false;
-        while let Some(pending) =
-            pipeline::next_publishable(&mut section.queue, &self.commit.durable_ts)
-        {
+        while section.queue.front().is_some_and(|h| {
+            h.record.commit_ts().get() == self.commit.visible_ts.load(Ordering::Acquire) + 1
+        }) {
+            let Some(pending) =
+                pipeline::next_publishable(&mut section.queue, &self.commit.durable_ts)
+            else {
+                break;
+            };
             self.publish_one(section, pending);
             published = true;
         }
@@ -960,10 +972,359 @@ impl EngineInner {
         }
     }
 
+    /// Like [`Self::publish_ready`], but stops and returns the first publishable chunked commit
+    /// (`ADR-0081`) together with whether any sync representation, sidecar, or subscription is
+    /// attached, so the caller can drop `CommitGuard` before streaming batches and flushing
+    /// frozen memtables without violating lock order (`MAINTENANCE < COMMIT`) or `CheckedVfs`.
+    fn publish_ready_or_chunked(
+        &self,
+        section: &mut CommitGuard<'_>,
+    ) -> Option<(pipeline::Pending, bool)> {
+        let mut published = false;
+        let mut deferred_chunked = None;
+        while section.queue.front().is_some_and(|h| {
+            h.record.commit_ts().get() == self.commit.visible_ts.load(Ordering::Acquire) + 1
+        }) {
+            let Some(pending) =
+                pipeline::next_publishable(&mut section.queue, &self.commit.durable_ts)
+            else {
+                break;
+            };
+            if pending.chunked.is_some() {
+                let has_consumers = !section.sync.is_empty()
+                    || !section.subscriptions.is_empty()
+                    || !self.fts.is_empty()
+                    || !self.json_bitmaps.is_empty();
+                deferred_chunked = Some((pending, has_consumers));
+                break;
+            }
+            self.publish_one(section, pending);
+            published = true;
+        }
+        pipeline::refresh_pending_sync(&section.queue, &self.commit.lowest_pending_sync);
+        if published {
+            section.mark(anatomy::CommitPhase::Publish);
+        }
+        deferred_chunked
+    }
+
+    /// Publishes a chunked commit (`ADR-0081`) with `CommitGuard` NOT held during the streaming
+    /// authority apply + `flush_oldest` passes, then re-acquires `CommitGuard` to apply
+    /// synchronous representations, sidecars, subscriptions, and advance `visible_ts`.
+    fn publish_chunked_unlocked(&self, pending: pipeline::Pending, has_consumers: bool) {
+        let pipeline::Pending {
+            tables, chunked, ..
+        } = pending;
+        let ch = chunked.expect("publish_chunked_unlocked called for non-chunked pending");
+        let commit_ts = ch.commit_ts;
+        debug_assert_eq!(
+            commit_ts.get(),
+            self.commit.visible_ts.load(Ordering::Acquire) + 1,
+            "published in commit_ts order"
+        );
+        let _poison = PoisonOnUnwind(&self.poisoned);
+        assert!(
+            self.config.test_inject_authority_panic() != Some(commit_ts),
+            "injected authority panic"
+        );
+
+        // 1. Stream mutations in bounded batches into each table's LSM authority, flushing frozen
+        //    memtables as `spill_only` L0 runs so RAM stays bounded by `memtable_bytes` and
+        //    durable `replay_from` does not advance until the final chunk.
+        if self
+            .apply_chunked_to_authorities(&tables, &ch, true)
+            .is_err()
+        {
+            self.poison();
+            return;
+        }
+
+        // 2. If any sync representation, sidecar, or subscription is attached, read the consumer
+        //    batches BEFORE entering `CommitGuard` so no spill-file disk I/O happens inside the
+        //    commit section (`CheckedVfs` invariant).
+        let consumer_batches = if has_consumers {
+            match Self::collect_chunked_consumer_batches(&ch) {
+                Ok(b) => b,
+                Err(_) => {
+                    self.poison();
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        // 3. Re-acquire the commit section to update sync representations, sidecars,
+        //    subscriptions, and atomically publish `visible_ts`.
+        let Some(mut section) = self.sequence_section() else {
+            return;
+        };
+        section.set_kind(anatomy::SectionKind::Commit);
+        self.finish_chunked_publish(&mut section, commit_ts, consumer_batches);
+        if let Some(hold) = ch.wal_hold {
+            hold.retain_until_flushed(commit_ts);
+        }
+        drop(section);
+    }
+
+    /// Reads `ch`'s mutations in bounded batches outside the commit section for downstream
+    /// synchronous representations, sidecars, and subscriptions.
+    fn collect_chunked_consumer_batches(
+        ch: &pipeline::PendingChunked,
+    ) -> Result<Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>> {
+        const REP_BATCH_ROWS: usize = 4096;
+        let mut out = Vec::new();
+        let mut mutations: Vec<rizzdb_log::RowMutation> = Vec::new();
+        let mut images: Vec<Option<rizzdb_core::Row>> = Vec::new();
+        let flush_batch = |out: &mut Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
+                           mutations: &mut Vec<rizzdb_log::RowMutation>,
+                           images: &mut Vec<Option<rizzdb_core::Row>>| {
+            if mutations.is_empty() {
+                return;
+            }
+            let rec = rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
+                commit_ts: ch.commit_ts,
+                txn_id: ch.txn_id,
+                catalog_version: ch.catalog_version,
+                mutations: std::mem::take(mutations),
+            });
+            out.push((rec, std::mem::take(images)));
+        };
+        let mut push_consumer = |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| {
+            if matches!(op, crate::txn::WriteOp::Cancelled) {
+                return;
+            }
+            let def = &ch.defs[&t];
+            let (m, _, image, _) =
+                crate::txn::commit::build_chunk_mutation(t, id, op, def, &[], &ch.indexes);
+            mutations.push(m);
+            images.push(image);
+            if mutations.len() >= REP_BATCH_ROWS {
+                flush_batch(&mut out, &mut mutations, &mut images);
+            }
+        };
+        if let Some(spilled) = &ch.spilled {
+            let mut iter = spilled.merged_iter(&ch.writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                push_consumer(t, id, op);
+            }
+        } else {
+            for (&(t, id), op) in &ch.writes {
+                push_consumer(t, id, op.clone());
+            }
+        }
+        flush_batch(&mut out, &mut mutations, &mut images);
+        Ok(out)
+    }
+
+    /// Streams `ch`'s write set into `tables` in bounded batches. When `allow_flush` is `true`
+    /// (`CommitGuard` not held), flushes frozen memtables after every batch and performs one
+    /// final manifest-installing flush per touched LSM table at the end (`ADR-0081`).
+    fn apply_chunked_to_authorities(
+        &self,
+        tables: &[std::sync::Arc<Table>],
+        ch: &pipeline::PendingChunked,
+        allow_flush: bool,
+    ) -> Result<()> {
+        const APPLY_BATCH_ROWS: usize = 4096;
+        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+            tables.iter().map(|t| (t.id, t)).collect();
+        let mut cur_table: Option<TableId> = None;
+        let mut mutations: Vec<rizzdb_log::RowMutation> = Vec::new();
+        let mut prevs: Vec<Option<rizzdb_log::recovery::OwnedPrev>> = Vec::new();
+        let mut images: Vec<Option<rizzdb_core::Row>> = Vec::new();
+        let mut deltas: Vec<Vec<crate::authority::IndexDelta>> = Vec::new();
+        let mut touched_lsm: std::collections::BTreeSet<TableId> =
+            std::collections::BTreeSet::new();
+
+        let flush_batch =
+            |table_id: TableId,
+             mutations: &mut Vec<rizzdb_log::RowMutation>,
+             prevs: &mut Vec<Option<rizzdb_log::recovery::OwnedPrev>>,
+             images: &mut Vec<Option<rizzdb_core::Row>>,
+             deltas: &mut Vec<Vec<crate::authority::IndexDelta>>,
+             touched_lsm: &mut std::collections::BTreeSet<TableId>| {
+                if mutations.is_empty() {
+                    return;
+                }
+                let table = table_map
+                    .get(&table_id)
+                    .expect("engine bug: chunked commit table missing handle");
+                let applied: Vec<crate::authority::Applied<'_>> = mutations
+                    .iter()
+                    .zip(prevs.iter())
+                    .zip(images.iter())
+                    .zip(deltas.iter())
+                    .map(|(((m, p), image), index)| {
+                        let prev = p.as_ref().map(|p| crate::authority::Prev {
+                            len: p.len,
+                            key: p.key.as_ref(),
+                        });
+                        crate::authority::Applied::new(m, image.as_ref(), prev).with_index(index)
+                    })
+                    .collect();
+                if let Some(lsm) = table.storage() {
+                    lsm.apply_chunk(ch.commit_ts, &applied, false);
+                    touched_lsm.insert(table_id);
+                    if allow_flush && lsm.has_frozen() {
+                        while lsm.flush_oldest(&self.checkpoint.manifest).unwrap_or(false) {}
+                    }
+                } else {
+                    table.sink.apply(ch.commit_ts, &applied);
+                }
+                mutations.clear();
+                prevs.clear();
+                images.clear();
+                deltas.clear();
+            };
+
+        let mut push_entry = |t: TableId, id: rizzdb_core::RowId, op: crate::txn::WriteOp| {
+            if matches!(op, crate::txn::WriteOp::Cancelled) {
+                return;
+            }
+            if cur_table.is_some_and(|ct| ct != t) {
+                let prev_t = cur_table.expect("checked Some");
+                flush_batch(
+                    prev_t,
+                    &mut mutations,
+                    &mut prevs,
+                    &mut images,
+                    &mut deltas,
+                    &mut touched_lsm,
+                );
+            }
+            cur_table = Some(t);
+            let def = ch
+                .defs
+                .get(&t)
+                .expect("engine bug: chunked commit missing TableDef");
+            let ixs = ch.ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
+            let (m, prev, image, delta) =
+                crate::txn::commit::build_chunk_mutation(t, id, op, def, ixs, &ch.indexes);
+            mutations.push(m);
+            prevs.push(prev);
+            images.push(image);
+            deltas.push(delta);
+            if mutations.len() >= APPLY_BATCH_ROWS {
+                flush_batch(
+                    t,
+                    &mut mutations,
+                    &mut prevs,
+                    &mut images,
+                    &mut deltas,
+                    &mut touched_lsm,
+                );
+            }
+        };
+
+        if let Some(spilled) = &ch.spilled {
+            let mut iter = spilled.merged_iter(&ch.writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                push_entry(t, id, op);
+            }
+        } else {
+            for (&(t, id), op) in &ch.writes {
+                push_entry(t, id, op.clone());
+            }
+        }
+        if let Some(last_t) = cur_table {
+            flush_batch(
+                last_t,
+                &mut mutations,
+                &mut prevs,
+                &mut images,
+                &mut deltas,
+                &mut touched_lsm,
+            );
+        }
+        // Finalize every touched LSM table: advance `applied` to `commit_ts`, freeze if any
+        // intermediate chunks spilled, and install all L0 runs in one atomic manifest edit.
+        for t in touched_lsm {
+            let table = table_map[&t];
+            if let Some(lsm) = table.storage() {
+                lsm.apply_chunk(ch.commit_ts, &[], true);
+                if allow_flush {
+                    while lsm.flush_oldest(&self.checkpoint.manifest).unwrap_or(false) {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Completes a chunked commit inside `CommitGuard`: applies pre-read consumer batches
+    /// (zero spill-file disk I/O inside the commit section) and publishes `visible_ts`.
+    fn finish_chunked_publish(
+        &self,
+        section: &mut CommitGuard<'_>,
+        commit_ts: Timestamp,
+        consumer_batches: Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
+    ) {
+        catalog::publish(
+            &self.commit.visible_ts,
+            commit_ts,
+            || {},
+            || {
+                section.mark(anatomy::CommitPhase::Authority);
+                for (rec, images) in &consumer_batches {
+                    section
+                        .sync
+                        .apply(rec, images, &self.locks, &self.reps.sync_stats);
+                    if let rizzdb_log::Record::Commit(c) = rec {
+                        self.fts.apply_commit(c, images);
+                        self.json_bitmaps.apply_commit(c, images);
+                    }
+                    section.publish(rec, images);
+                }
+                section.mark(anatomy::CommitPhase::SyncApply);
+                section.mark(anatomy::CommitPhase::Subscription);
+            },
+        );
+    }
+
     /// Publishes one sequenced commit: apply to the authorities (an unwind poisons), apply to
     /// the attached synchronous representations (an unwind disconnects only that one) and
     /// advance their coverage, push to the commit stream, publish `visible_ts`.
     fn publish_one(&self, section: &mut CommitGuard<'_>, pending: pipeline::Pending) {
+        if let Some(ch) = pending.chunked {
+            let commit_ts = ch.commit_ts;
+            debug_assert_eq!(
+                commit_ts.get(),
+                self.commit.visible_ts.load(Ordering::Acquire) + 1,
+                "published in commit_ts order"
+            );
+            let _poison = PoisonOnUnwind(&self.poisoned);
+            assert!(
+                self.config.test_inject_authority_panic() != Some(commit_ts),
+                "injected authority panic"
+            );
+            if self
+                .apply_chunked_to_authorities(&pending.tables, &ch, false)
+                .is_err()
+            {
+                self.poison();
+                return;
+            }
+            let has_consumers = !section.sync.is_empty()
+                || !section.subscriptions.is_empty()
+                || !self.fts.is_empty()
+                || !self.json_bitmaps.is_empty();
+            let batches = if has_consumers {
+                match Self::collect_chunked_consumer_batches(&ch) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        self.poison();
+                        return;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            self.finish_chunked_publish(section, commit_ts, batches);
+            if let Some(hold) = ch.wal_hold {
+                hold.retain_until_flushed(commit_ts);
+            }
+            return;
+        }
         let pipeline::Pending {
             record,
             prevs,
@@ -1070,12 +1431,22 @@ impl EngineInner {
             },
             || {
                 let started = times.map(|_| std::time::Instant::now());
-                let Some(mut section) = self.sequence_section() else {
-                    return false;
-                };
-                section.set_kind(anatomy::SectionKind::Commit);
-                self.publish_ready(&mut section);
-                drop(section);
+                loop {
+                    let Some(mut section) = self.sequence_section() else {
+                        return false;
+                    };
+                    section.set_kind(anatomy::SectionKind::Commit);
+                    match self.publish_ready_or_chunked(&mut section) {
+                        None => {
+                            drop(section);
+                            break;
+                        }
+                        Some((chunked_pending, has_consumers)) => {
+                            drop(section);
+                            self.publish_chunked_unlocked(chunked_pending, has_consumers);
+                        }
+                    }
+                }
                 if let (Some(t), Some(started)) = (times, started) {
                     let (p, s) = t.get();
                     t.set((p + started.elapsed(), s));

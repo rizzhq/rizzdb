@@ -1016,6 +1016,21 @@ impl LsmStorage {
         self.0.table()
     }
 
+    /// Applies one batch of a chunked commit (`ADR-0081`).
+    pub(crate) fn apply_chunk(
+        &self,
+        commit_ts: Timestamp,
+        mutations: &[Applied<'_>],
+        is_final: bool,
+    ) {
+        self.0.apply_chunk(commit_ts, mutations, is_final);
+    }
+
+    /// Whether this LSM table has any frozen memtables awaiting flush.
+    pub(crate) fn has_frozen(&self) -> bool {
+        !self.0.load().frozen.is_empty()
+    }
+
     /// The table's LSM configuration.
     pub fn config(&self) -> &LsmConfig {
         self.0.config()

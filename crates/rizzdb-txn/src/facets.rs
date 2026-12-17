@@ -165,7 +165,7 @@ impl Txn<'_> {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                         Some(row)
                     }
-                    WriteOp::Delete(..) => None,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
                 },
             })
             .collect()

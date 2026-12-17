@@ -29,7 +29,10 @@ pub use history::CatalogHistory;
 pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
 #[cfg(feature = "testing")]
 pub use probe::{Phase, PhaseProbe};
-pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+pub use record::{
+    CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation, TxnAbortRecord,
+    TxnChunkRecord, TxnCommitRecord,
+};
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::{SimHold, SimHolds, SimVfs};
 #[cfg(feature = "testing")]
@@ -84,13 +87,54 @@ impl Default for DurableConfig {
 /// [`Durable::commit`] checks only the meta rules ([`DurableMeta::validate`]); the row-level
 /// rules are the caller's (ADR-0017 amendment 8) and are checked again by recovery, which fails
 /// hard on a violating record.
+/// Cloneable handle to append chunked-transaction WAL frames (`KIND_TXN_CHUNK`, `KIND_TXN_ABORT`,
+/// ADR-0081) under the WAL append lock only, outside the engine's global commit lock.
+#[derive(Clone)]
+pub struct WalAppender {
+    wal: Arc<crate::sync::Mutex<WalWriter>>,
+}
+
+impl std::fmt::Debug for WalAppender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalAppender").finish_non_exhaustive()
+    }
+}
+
+impl WalAppender {
+    /// Appends one chunk (`KIND_TXN_CHUNK`) without syncing or advancing `appended_through`.
+    /// Returns `(payload_crc, segment_first_commit_ts)`.
+    pub fn append_chunk(&self, chunk: &TxnChunkRecord) -> Result<(u32, Timestamp)> {
+        self.wal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append_chunk(chunk)
+    }
+
+    /// Appends an optional abort marker (`KIND_TXN_ABORT`) without syncing.
+    pub fn append_abort(&self, txn_id: rizzdb_core::TxnId) -> Result<()> {
+        self.wal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append_abort(txn_id)
+    }
+}
+
+/// The durable layer: the meta state (catalog and counters at the last applied record) and the
+/// WAL writer. Recovery opens the authorities from the components and replays into them; the
+/// live rows live in the authorities, not here.
 pub struct Durable {
     meta: DurableMeta,
-    wal: WalWriter,
+    wal: Arc<crate::sync::Mutex<WalWriter>>,
     report: RecoveryReport,
 }
 
 impl Durable {
+    fn lock_wal(&self) -> crate::sync::MutexGuard<'_, WalWriter> {
+        self.wal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Creates a database in an empty directory (or one holding only leftovers of an
     /// interrupted `create`; any other file, a sub-directory or a link fails it with
     /// `DirectoryNotEmpty`): `<1>.sys` and `MANIFEST-1` in format 2 and the first WAL segment.
@@ -112,7 +156,7 @@ impl Durable {
         checkpointer.set_segments(wal.segment_list());
         let durable = Self {
             meta: DurableMeta::default(),
-            wal,
+            wal: Arc::new(crate::sync::Mutex::new(wal)),
             report: RecoveryReport::default(),
         };
         Ok((durable, checkpointer))
@@ -123,7 +167,18 @@ impl Durable {
     /// Recovery itself is driven by the caller (the engine opens its authorities from the
     /// components; the test support's `MirroredDurable` uses a `recovery::FullStateTarget`).
     pub fn from_recovered(meta: DurableMeta, wal: WalWriter, report: RecoveryReport) -> Self {
-        Self { meta, wal, report }
+        Self {
+            meta,
+            wal: Arc::new(crate::sync::Mutex::new(wal)),
+            report,
+        }
+    }
+
+    /// Cloneable handle for off-commit-lock chunk appends (`ADR-0081`).
+    pub fn wal_appender(&self) -> WalAppender {
+        WalAppender {
+            wal: Arc::clone(&self.wal),
+        }
     }
 
     /// The meta state at the last committed record; also the header of a checkpoint at its
@@ -142,7 +197,8 @@ impl Durable {
     /// `TransactionTooLarge`, or `CommitOutcomeUnknown` if the write or its sync failed.
     pub fn commit(&mut self, record: &Record) -> Result<()> {
         self.append(record)?;
-        self.wal.sync_point()?.sync()?;
+        let sp = self.lock_wal().sync_point()?;
+        sp.sync()?;
         Ok(())
     }
 
@@ -157,7 +213,7 @@ impl Durable {
     /// violated meta rule, `TransactionTooLarge` (nothing changed in both cases), or
     /// `CommitOutcomeUnknown` if the write failed (the WAL is then permanently failed).
     pub fn append(&mut self, record: &Record) -> Result<()> {
-        if self.wal.poisoned() {
+        if self.lock_wal().poisoned() {
             return Err(Error::Poisoned);
         }
         self.meta
@@ -168,8 +224,28 @@ impl Durable {
 
     /// Validates a record that passed validation (unsynced) and applies it to the meta state.
     pub(crate) fn append_validated(&mut self, record: &Record) -> Result<()> {
-        self.wal.append_unsynced(record)?;
+        self.lock_wal().append_unsynced(record)?;
         self.meta.apply(record);
+        Ok(())
+    }
+
+    /// Validates the header of a chunked transaction commit (`KIND_TXN_COMMIT`, ADR-0081),
+    /// appends it unsynced, and advances `meta` (`visible_ts`, `next_txn_id`, and per-table
+    /// `next_sequence` via `max_seqs`).
+    pub fn append_txn_commit(
+        &mut self,
+        commit: &TxnCommitRecord,
+        max_seqs: &[(rizzdb_core::TableId, u64)],
+    ) -> Result<()> {
+        if self.lock_wal().poisoned() {
+            return Err(Error::Poisoned);
+        }
+        self.meta
+            .validate_chunked_header(commit.commit_ts, commit.txn_id, commit.catalog_version)
+            .map_err(|reason| Error::InvalidRecord { reason })?;
+        self.lock_wal().append_txn_commit_unsynced(commit)?;
+        self.meta
+            .finish_chunked_commit(commit.commit_ts, commit.txn_id, max_seqs);
         Ok(())
     }
 
@@ -187,7 +263,7 @@ impl Durable {
         cat: &record::CatalogRecord,
         commit: &record::CommitRecord,
     ) -> Result<()> {
-        if self.wal.poisoned() {
+        if self.lock_wal().poisoned() {
             return Err(Error::Poisoned);
         }
         let cat_rec = Record::Catalog(cat.clone());
@@ -200,7 +276,7 @@ impl Durable {
         scratch
             .validate(&commit_rec)
             .map_err(|reason| Error::InvalidRecord { reason })?;
-        self.wal.append_pair(cat, commit)?;
+        self.lock_wal().append_pair(cat, commit)?;
         self.meta.apply(&cat_rec);
         self.meta.apply(&commit_rec);
         Ok(())
@@ -225,7 +301,7 @@ impl Durable {
         if let Some(t) = self.meta.tables.get_mut(&table) {
             t.next_sequence = t.next_sequence.max(next_sequence);
         }
-        self.wal.advance_to(load_ts)
+        self.lock_wal().advance_to(load_ts)
     }
 
     /// The WAL's current sync point: every record appended so far and a handle that makes them
@@ -235,7 +311,7 @@ impl Durable {
     ///
     /// `CommitOutcomeUnknown` after a WAL failure.
     pub fn sync_point(&self) -> Result<wal::SyncPoint> {
-        self.wal.sync_point()
+        self.lock_wal().sync_point()
     }
 
     /// Syncs the WAL and starts a new empty segment if the current one holds frames
@@ -245,7 +321,7 @@ impl Durable {
     ///
     /// As [`wal::WalWriter::seal`].
     pub fn seal_wal(&mut self) -> Result<()> {
-        self.wal.seal()
+        self.lock_wal().seal()
     }
 
     /// [`Durable::seal_wal`], returning the WAL's `appended_through` (ADR-0040: a
@@ -256,33 +332,34 @@ impl Durable {
     ///
     /// As [`wal::WalWriter::seal`].
     pub fn seal_wal_through(&mut self) -> Result<Timestamp> {
-        self.wal.seal()?;
-        Ok(self.wal.appended_through())
+        let mut wal = self.lock_wal();
+        wal.seal()?;
+        Ok(wal.appended_through())
     }
 
     /// The maker of preallocated spare segments (`None` without preallocation).
     pub fn wal_spare_maker(&self) -> Option<wal::SpareMaker> {
-        self.wal.spare_maker()
+        self.lock_wal().spare_maker()
     }
 
     /// The WAL's segment list (the retained segments, measurement).
     pub fn wal_segment_list(&self) -> wal::SegmentList {
-        self.wal.segment_list()
+        self.lock_wal().segment_list()
     }
 
     /// Rollovers that used a prepared spare segment (measurement).
     pub fn wal_spares_used(&self) -> u64 {
-        self.wal.spares_used()
+        self.lock_wal().spares_used()
     }
 
     /// Every record at or below it is durable in the WAL (monotonic, frozen after a failure).
     pub fn synced_through(&self) -> Timestamp {
-        self.wal.synced_through()
+        self.lock_wal().synced_through()
     }
 
     /// Whether an earlier WAL failure poisoned the database (restart required).
     pub fn poisoned(&self) -> bool {
-        self.wal.poisoned()
+        self.lock_wal().poisoned()
     }
 
     /// What the last recovery found (default after `create`).
@@ -292,23 +369,23 @@ impl Durable {
 
     /// Durations of the WAL's `sync_data` calls since open (measurement).
     pub fn wal_sync_stats(&self) -> wal::SyncStats {
-        self.wal.sync_stats()
+        self.lock_wal().sync_stats()
     }
 
     /// The last WAL append's sync duration and rollover (measurement).
     pub fn wal_last_write(&self) -> wal::LastWrite {
-        self.wal.last_write()
+        self.lock_wal().last_write()
     }
 
     /// Encoded WAL frame bytes appended since open (ADR-0018: checkpoint frequency follows WAL
     /// volume).
     pub fn appended_bytes(&self) -> u64 {
-        self.wal.appended_bytes()
+        self.lock_wal().appended_bytes()
     }
 
     /// The shared counter behind [`Durable::appended_bytes`], readable without the commit
     /// section.
     pub fn appended_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        self.wal.appended_counter()
+        self.lock_wal().appended_counter()
     }
 }

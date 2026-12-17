@@ -101,6 +101,10 @@ pub(crate) struct Frozen {
     pub(super) freeze_wal: u64,
     /// The flush's identity check at install.
     pub(super) token: u64,
+    /// When true, flushing this frozen memtable writes its L0 runs to disk and attaches them
+    /// in memory (`d.uninstalled`) without advancing the durable manifest `replay_from` until
+    /// the final chunk of a chunked transaction flushes (`ADR-0081`).
+    pub(super) spill_only: bool,
 }
 
 impl Tokened for Frozen {
@@ -155,7 +159,7 @@ pub(crate) struct MemMerge {
 }
 
 impl LsmAuthority {
-    pub(super) fn load(&self) -> rizzdb_sync::sync::Arc<LsmRoot> {
+    pub(crate) fn load(&self) -> rizzdb_sync::sync::Arc<LsmRoot> {
         self.publisher.load(&self.locks)
     }
 
@@ -219,6 +223,17 @@ impl LsmAuthority {
     /// Freezes the writer's memtable at `freeze_ts` (writer held; commit section): empty
     /// writers replace it, and a root with the frozen memtable in front is published.
     pub(super) fn freeze_locked(&self, w: &mut MemWriter, freeze_ts: Timestamp) {
+        self.freeze_locked_with(w, freeze_ts, false);
+    }
+
+    /// Like [`Self::freeze_locked`], marking the frozen memtable as `spill_only` when an
+    /// intermediate chunk of a chunked transaction freezes mid-commit (`ADR-0081`).
+    pub(super) fn freeze_locked_with(
+        &self,
+        w: &mut MemWriter,
+        freeze_ts: Timestamp,
+        spill_only: bool,
+    ) {
         let mem = Self::mem_root(w);
         *w = self.fresh_writer(&w.trees());
         let frozen = std::sync::Arc::new(Frozen {
@@ -229,6 +244,7 @@ impl LsmAuthority {
             live_bytes: self.live_bytes.load(Ordering::Relaxed),
             freeze_wal: self.env.wal_position(),
             token: self.next_token.fetch_add(1, Ordering::Relaxed),
+            spill_only,
         });
         self.publish_mem(Self::mem_root(w), Some(frozen));
     }

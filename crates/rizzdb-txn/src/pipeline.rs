@@ -41,6 +41,22 @@ pub enum Durability {
 /// `lowest_pending_sync` when the queue holds no `Sync` commit.
 pub(crate) const NO_PENDING_SYNC: u64 = u64::MAX;
 
+/// Streaming payload carried by [`Pending`] for a chunked transaction (`ADR-0081`).
+#[derive(Debug)]
+pub(crate) struct PendingChunked {
+    pub commit_ts: rizzdb_core::Timestamp,
+    pub txn_id: rizzdb_core::TxnId,
+    pub catalog_version: rizzdb_core::CatalogVersion,
+    pub spilled: Option<Box<crate::txn::spill::SpilledWriteSet>>,
+    pub writes:
+        std::collections::BTreeMap<(rizzdb_core::TableId, rizzdb_core::RowId), crate::txn::WriteOp>,
+    pub indexes: rizzdb_index::ordered::TxnIndexes,
+    pub defs: std::collections::BTreeMap<rizzdb_core::TableId, rizzdb_core::TableDef>,
+    pub ordered_ixs:
+        std::collections::BTreeMap<rizzdb_core::TableId, Vec<rizzdb_index::ordered::OrderedIx>>,
+    pub wal_hold: Option<rizzdb_log::checkpoint::WalHold>,
+}
+
 /// A sequenced commit waiting in the publish queue (commit section state).
 #[derive(Debug)]
 pub(crate) struct Pending {
@@ -64,6 +80,8 @@ pub(crate) struct Pending {
     pub tables: Vec<std::sync::Arc<crate::Table>>,
     /// The transaction's durability.
     pub durability: Durability,
+    /// `Some` for a chunked transaction (`ADR-0081`), `None` for a single-record commit.
+    pub chunked: Option<Box<PendingChunked>>,
 }
 
 /// What the publish queue needs of an entry.

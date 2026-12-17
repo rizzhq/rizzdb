@@ -159,6 +159,102 @@ impl DurableMeta {
         self.visible_ts = record.commit_ts();
     }
 
+    /// Validates the header fields of a chunked transaction commit (`KIND_TXN_COMMIT`, ADR-0081).
+    pub fn validate_chunked_header(
+        &self,
+        ts: Timestamp,
+        txn_id: TxnId,
+        catalog_version: CatalogVersion,
+    ) -> Result<(), String> {
+        let Some(expected) = self.visible_ts.checked_next() else {
+            return Err("visible_ts u64::MAX overflows".to_owned());
+        };
+        if ts != expected {
+            return Err(format!("commit_ts {ts}, expected {expected}"));
+        }
+        if txn_id.get() == u64::MAX {
+            return Err("txn_id u64::MAX overflows next_txn_id".to_owned());
+        }
+        if catalog_version != self.catalog_version {
+            return Err(format!(
+                "catalog version {catalog_version}, current {}",
+                self.catalog_version
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates one slice of mutations belonging to a chunked commit, enforcing strict global
+    /// `(table, row_id)` ordering across chunks via `prev_last`.
+    pub fn validate_chunk_mutations(
+        &self,
+        ts: Timestamp,
+        mutations: &[crate::record::RowMutation],
+        prev_last: &mut Option<(TableId, rizzdb_core::RowId)>,
+    ) -> Result<(), String> {
+        for m in mutations {
+            if let Some(prev) = *prev_last
+                && prev >= (m.table, m.row_id)
+            {
+                return Err(format!(
+                    "mutations not strictly sorted by (table, row_id): table {} {:?} before table {} {:?}",
+                    prev.0, prev.1, m.table, m.row_id
+                ));
+            }
+            *prev_last = Some((m.table, m.row_id));
+            if m.row_id.sequence == u64::MAX {
+                return Err(format!(
+                    "table {}, {:?}: row_id sequence u64::MAX overflows next_sequence",
+                    m.table, m.row_id
+                ));
+            }
+            let (def, _) = self
+                .table(m.table)
+                .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
+            match &m.op {
+                MutationOp::Put(row) => def
+                    .check_row(row)
+                    .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                MutationOp::Patch { base_ts, slots } => {
+                    if *base_ts == Timestamp::ZERO || *base_ts >= ts {
+                        return Err(format!(
+                            "{}: patch base_ts {base_ts} out of range for commit_ts {ts}",
+                            mutation_at(def, m, None)
+                        ));
+                    }
+                    check_patch(def, slots)
+                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?;
+                }
+                MutationOp::Delete => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates per-table `next_sequence` from a validated slice of chunk mutations.
+    pub fn apply_chunk_mutations(&mut self, mutations: &[crate::record::RowMutation]) {
+        for m in mutations {
+            let table = self.tables.get_mut(&m.table).expect("validated table");
+            table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
+        }
+    }
+
+    /// Advances `visible_ts` and `next_txn_id` after a chunked commit finishes (ADR-0081).
+    pub fn finish_chunked_commit(
+        &mut self,
+        ts: Timestamp,
+        txn_id: TxnId,
+        max_seqs: &[(TableId, u64)],
+    ) {
+        self.next_txn_id = self.next_txn_id.max(TxnId::new(txn_id.get() + 1));
+        for &(t, seq) in max_seqs {
+            if let Some(table) = self.tables.get_mut(&t) {
+                table.next_sequence = table.next_sequence.max(seq);
+            }
+        }
+        self.visible_ts = ts;
+    }
+
     /// Applies one atomic (non-`Batch`) catalog change to this meta state.
     pub(crate) fn apply_single_catalog_change(
         &mut self,
