@@ -58,11 +58,12 @@ nothing has to be approved.
   `cloudbuild.yaml`, which reads the sources of a pushed commit from GitHub: `gcloud builds
   submit --no-source --config=cloudbuild.yaml --substitutions=_COMMIT=<40 hex>` (the one step
   that needs the gcloud MCP tool).
-- **Key:** each request carries the header `X-Bench-Key`. The key is held in two places: the
-  secret `bench-gw-key`, which the gateway reads, and the network secret of the Claude
-  environment **`rizzdb`**, which its proxy injects into every request to the host. Sessions
-  never see the key. Run sessions on the `rizzdb` environment; the Default environment has no
-  key.
+- **Key / launching from cloud sessions:** each direct HTTP request to the gateway carries the
+  header `X-Bench-Key` (read from secret `bench-gw-key`). In cloud sessions where saved network
+  secrets inject `Authorization: Bearer` instead of `X-Bench-Key` (causing HTTP 401 on direct
+  `curl`), launch measurements via GitHub Actions instead:
+  `gh workflow run bench.yml -f suite=<suite>` (authenticates via WIF and uploads all artifacts
+  for `gh run download <id>`).
 - **Limits enforced by the gateway:**
   - machines from `BENCH_MACHINES` only (`c3-standard-4-lssd`);
   - at most 1 VM at a time;
