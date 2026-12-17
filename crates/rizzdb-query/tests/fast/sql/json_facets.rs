@@ -1380,8 +1380,16 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
         .unwrap();
         wait_ordered_indexes_ready(&engine, "listings");
         engine.checkpoint_flushing().unwrap();
+        // The PK-walk bounds below follow from the row tree's row estimate: settle the
+        // background maintenance first, so a compaction in flight cannot change it mid-test.
+        assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
 
         let ro = engine.begin_read_only();
+        assert_eq!(
+            ro.table_rows_estimate(tid),
+            Some(n as u64),
+            "[{storage}] the settled row estimate the PK-walk bounds rely on"
+        );
 
         // 1. Multi-column `ORDER BY rating DESC, id ASC LIMIT 5` over dense `in_stock = true`:
         //    prunes to the `rating = 50` bucket and resolves `id ASC` via `key_entries_within`.
