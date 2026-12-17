@@ -100,6 +100,13 @@ jobs:
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
+      # Quick-scale A/A bench-smoke self-test against the real binaries (`--ignore-timing`):
+      # verifies JSON parsing, `EXPLAIN ANALYZE` plan extraction, and row-digest parity on push.
+      - run: >-
+          cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench
+          && python3 scripts/bench-smoke.py --scale quick --rounds 1 --ignore-timing
+          --bin-dir target/debug --baseline-bin-dir target/debug
+          --work target/bench-smoke-ci
 
   # Type checks of the `--cfg loom` and `--cfg shuttle` builds whose tests `nightly.yml` runs, in
   # their own target directories (as `scripts/check-closeout.py --pre-push` does).
