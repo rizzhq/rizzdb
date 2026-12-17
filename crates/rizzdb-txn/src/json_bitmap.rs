@@ -534,7 +534,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &create, "create_json_bitmap_index")?;
         section.push_history(&create);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
 
         let entry_def = def.clone();
         let previous = self.publish_ddl(

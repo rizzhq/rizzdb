@@ -83,10 +83,7 @@ impl EngineInner {
         const MAX_SNAPSHOT_RETRIES: usize = 8;
         let mut snapshot_retries = 0usize;
         loop {
-            if self.poisoned.load(Ordering::Acquire) {
-                return Err(Error::Poisoned);
-            }
-            self.close.check()?;
+            self.close.check_live()?;
             let mut tx = self.begin();
             let val = match stage(&mut tx) {
                 Ok(Some(v)) => v,
@@ -450,9 +447,9 @@ impl EngineInner {
         }
         self.ddl_append(&mut section, &create, "create_ordered_index")?;
         section.push_history(&create);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
         if let Err(e) = handle.sink.index_added(&def, &table_def, commit_ts) {
-            self.poisoned.store(true, Ordering::Release);
+            self.close.poison();
             return Err(e);
         }
         if empty {
@@ -512,7 +509,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &ready, "index_ready")?;
         section.push_history(&ready);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
         let previous = self.publish_ddl(
             &mut section,
             ready_ts,
@@ -559,7 +556,7 @@ impl EngineInner {
             if def.is_unique()
                 && unique_index_has_fk_dependent(&store.catalog, latest, def).is_some()
             {
-                self.poisoned.store(true, Ordering::Release);
+                self.close.poison();
                 return Err(Error::Poisoned);
             }
             let Some(table) = store.tables.get(&def.table).cloned() else {
@@ -579,7 +576,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &failed, "index_failed")?;
         section.push_history(&failed);
-        let _poison = crate::PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
         table.sink.index_dropped(i, fail_ts);
         let reason_arc: std::sync::Arc<str> = std::sync::Arc::from(reason.as_str());
         let previous = self.publish_ddl(
@@ -594,11 +591,7 @@ impl EngineInner {
             },
             |section| {
                 section.unfence_unique_build(table_id, i);
-                self.builds
-                    .build_failures
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(i, err);
+                self.builds.record_failure(i, err);
                 section.publish(&failed, &[]);
             },
         );
@@ -669,7 +662,7 @@ impl EngineInner {
         let Some(mut section) = self.committer_section() else {
             return;
         };
-        if self.poisoned.load(Ordering::Acquire) || self.close.is_closed() {
+        if self.close.is_poisoned() || self.close.is_closed() {
             return;
         }
         let horizon = self.horizons().version;
@@ -717,10 +710,7 @@ impl EngineInner {
     /// `UnknownTable` (also if dropped), `ForeignKeyViolation` (if another live table holds a
     /// foreign key referencing `table`), `InvalidSchema`, `Poisoned`, `CommitOutcomeUnknown`.
     pub fn truncate_table(&self, table: TableId) -> Result<(TableId, u64, Timestamp)> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        self.close.check()?;
+        self.close.check_live()?;
         // Estimate pre-truncate row count outside `CommitSection`: exact for small tables
         // (<= 4096 rows), O(1) metadata estimate for large tables.
         let approx_rows = {

@@ -206,47 +206,25 @@ impl EngineInner {
         let job = Arc::new(rizzdb_sync::sync::EngineMutex::new(BuildJob::new(
             def, table, t0,
         )));
-        self.builds
-            .builds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(def.id, job);
+        self.builds.insert_active(def.id, job);
         self.spawn_build_task(def.id);
     }
 
     /// The registered builds (a leaf map lock).
     pub(crate) fn build_ids(&self) -> Vec<IndexId> {
-        self.builds
-            .builds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .copied()
-            .collect()
+        self.builds.active_ids()
     }
 
     fn build_job(&self, i: IndexId) -> Option<Arc<rizzdb_sync::sync::EngineMutex<BuildJob>>> {
-        self.builds
-            .builds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&i)
-            .cloned()
+        self.builds.active_job(i)
     }
 
     fn end_build(&self, i: IndexId) {
-        self.builds
-            .builds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&i);
+        self.builds.finish_active(i);
     }
 
-    /// Ends index `i`'s build, if any, and retires its attempt's files (used on index drop).
-    pub(crate) fn end_dropped_build(&self, i: IndexId) {
-        let Some(job) = self.build_job(i) else {
-            return;
-        };
+    /// Resets a detached build job and retires any temporary spill files it owned.
+    pub(crate) fn retire_build_job(&self, job: Arc<rizzdb_sync::sync::EngineMutex<BuildJob>>) {
         let (table, files) = {
             let mut job = job
                 .lock()
@@ -257,7 +235,14 @@ impl EngineInner {
         if let Some(lsm) = self.storage_of(table) {
             lsm.retire_files(&files);
         }
-        self.end_build(i);
+    }
+
+    /// Ends index `i`'s build, if any, and retires its attempt's files (used on index drop).
+    pub(crate) fn end_dropped_build(&self, i: IndexId) {
+        if let Some(job) = self.build_job(i) {
+            self.retire_build_job(job);
+            self.end_build(i);
+        }
         let task = self
             .tasks
             .storage_tasks
@@ -484,11 +469,7 @@ impl EngineInner {
 
     /// Records the failure of index `i`'s build for `wait_index_ready` and wakes its waiters.
     pub(crate) fn record_build_failure(&self, i: IndexId, e: Error) {
-        self.builds
-            .build_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(i, e);
+        self.builds.record_failure(i, e);
         self.lsm_env.progress.bump();
     }
 
@@ -959,31 +940,19 @@ impl EngineInner {
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);
         loop {
-            if let Some(e) = self
-                .builds
-                .build_failures
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&i)
-            {
-                return Err(e.clone());
+            if let Some(e) = self.builds.failure(i) {
+                return Err(e);
             }
             let store = self.catalog_snapshot();
             let version = store.catalog.latest_catalog_version();
             let def = match store.catalog.index_def(version, i) {
                 Ok(def) => def,
                 Err(err @ Error::UnknownIndex { .. }) => {
-                    // Re-check `build_failures` in case the background builder recorded a
+                    // Re-check `IndexBuilds` in case the background builder recorded a
                     // failure (such as `UniqueViolation`) and dropped the index between our
                     // initial check and taking `catalog_snapshot()`.
-                    if let Some(e) = self
-                        .builds
-                        .build_failures
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&i)
-                    {
-                        return Err(e.clone());
+                    if let Some(e) = self.builds.failure(i) {
+                        return Err(e);
                     }
                     return Err(err);
                 }
@@ -997,14 +966,8 @@ impl EngineInner {
             if let Some(t1) = store.catalog.index_ready(version, i) {
                 return Ok(t1);
             }
-            if let Some(e) = self
-                .builds
-                .build_failures
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&i)
-            {
-                return Err(e.clone());
+            if let Some(e) = self.builds.failure(i) {
+                return Err(e);
             }
             if store.catalog.index_dropped(version, i) {
                 return Err(Error::UnknownIndex { index: i });

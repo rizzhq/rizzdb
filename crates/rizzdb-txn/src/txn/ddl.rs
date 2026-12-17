@@ -1827,7 +1827,7 @@ impl<'e> Txn<'e> {
         };
 
         // From here on, the WAL frame is durable: any unwind must poison the engine.
-        let _poison = crate::PoisonOnUnwind(&engine.poisoned);
+        let _poison = engine.poison_on_unwind();
         section.push_history(&cat_record);
 
         let mut next_snap = (*section.catalog).clone();
@@ -1899,7 +1899,7 @@ impl<'e> Txn<'e> {
                     }
                     for idx_def in indexes {
                         if let Err(e) = table.sink.index_added(idx_def, def, cat_ts) {
-                            engine.poisoned.store(true, Ordering::Release);
+                            engine.close.poison();
                             return (Err(e), Some(trace));
                         }
                         table.sink.index_backfilled(idx_def.id);
@@ -1939,7 +1939,7 @@ impl<'e> Txn<'e> {
                             if let Err(e) =
                                 table_handle.sink.index_added(idx_def, &table_def, cat_ts)
                             {
-                                engine.poisoned.store(true, Ordering::Release);
+                                engine.close.poison();
                                 return (Err(e), Some(trace));
                             }
                             if is_created {
@@ -2104,15 +2104,13 @@ impl<'e> Txn<'e> {
             &mut section.catalog,
             next_snap,
         );
-        {
-            let mut failures = engine
-                .builds
-                .build_failures
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retired_build_jobs = {
+            let retired_jobs = engine.builds.apply_ddl_drops(
+                dropped_indexes.iter().map(|idx| idx.id),
+                staged.drop_index_failure.as_ref(),
+            );
             let mut rep_map = write(&engine.reps.indexes);
             for old_idx in &dropped_indexes {
-                failures.remove(&old_idx.id);
                 let rep = RepId::Index(old_idx.id);
                 section.sync.retire(rep);
                 if let Some(s) = rep_map.get(&old_idx.id) {
@@ -2120,13 +2118,11 @@ impl<'e> Txn<'e> {
                     section.sync.retired.push(s.rep.reset(&locks));
                 }
             }
-            if let Some((failed_id, err)) = &staged.drop_index_failure {
-                failures.insert(*failed_id, err.clone());
-            }
             for (idx_id, shared) in &new_bitmap_reps {
                 rep_map.insert(*idx_id, rizzdb_sync::sync::Arc::clone(shared));
             }
-        }
+            retired_jobs
+        };
         section.publish(&cat_record, &[]);
 
         let mut mutated_lsm_tables: Vec<crate::table::LsmStorage> = Vec::new();
@@ -2259,6 +2255,9 @@ impl<'e> Txn<'e> {
         }
 
         // Clean up dropped index tasks, builds, reps, sidecars, and dropped tables outside section.
+        for job in retired_build_jobs {
+            engine.retire_build_job(job);
+        }
         for old_idx in &dropped_indexes {
             if let Some(shared) = write(&engine.reps.indexes).remove(&old_idx.id) {
                 shared.rep.control().notify();

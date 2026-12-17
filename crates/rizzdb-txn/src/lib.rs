@@ -2,11 +2,42 @@
 //! the [`TableReader`], [`ApplySink`], [`DurableComponent`] and [`Gc`] traits, the serialized
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
-//! Lock order: checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex →
-//! manifest mutex → authority lock → root cells → leaves (registry, subscription queues), as
-//! ranks checked in debug builds ([`locks::rank`]); the manifest mutex is never taken with a
-//! commit, store or authority lock held. An authority lock is never held together with an
-//! index lock; the pin keeps `read_ts` readable.
+//! Lock order: storage gate (rank 0) → checkpoint-run mutex → GC mutex → maintenance mutexes →
+//! bulk gate → commit mutex → manifest mutex → authority lock → root cells → leaves (registry,
+//! subscription queues, index builds, row locks), as ranks checked in debug builds
+//! ([`locks::rank`]); the manifest mutex is never taken with a commit, store or authority lock
+//! held. An authority lock is never held together with an index lock; the pin keeps `read_ts`
+//! readable.
+//!
+//! ## State Machines and Gates
+//!
+//! 1. **Engine lifecycle & storage gate (`crate::close::CloseState`):** `Open -> Poisoned | Closed`
+//!    (`poisoned` + `closed` flags + re-entrant per-thread `RwLock` barrier at rank 0). Guards
+//!    every storage/help/checkpoint/maintenance entry point and prevents WAL appends after poison
+//!    or close (`ADR-0039`).
+//! 2. **Commit fence & bulk gate (`crate::commit_fence::CommitFence`, `CommitPipeline::bulk_gate`):**
+//!    Shared `bulk_gate` (rank 4) for normal/DDL commits (`CommitSection`, rank 5); exclusive
+//!    `bulk_gate` + drained section for direct manifest installs (`bulk_load`, `ADR-0051`).
+//! 3. **Group-commit pipeline (`crate::pipeline::LeaderState` + `CommitPipeline`):**
+//!    `assigned_ts` → durability leader `fsync` (`durable_ts`) → flat-combining publish
+//!    (`visible_ts`, `ADR-0023`).
+//! 4. **Catalog & index lifecycle (`crate::catalog::Lifecycle`, `RootCell<CatalogSnapshot>`):**
+//!    `Created -> Ready | Failed | Dropped` published atomically on `CommitSection` (`ADR-0060`).
+//! 5. **Ordered-index online builds (`IndexBuilds`, `crate::build::Phase`):**
+//!    Single leaf-locked map `IndexId -> Active(BuildJob) | Failed(Error)` tracking
+//!    `Start -> Backfill -> MergeSpills -> CatchUp -> Install -> Ready` (`ADR-0030`).
+//! 6. **Sidecar lifecycle (`crate::sidecar::SidecarPhase<Op>`):**
+//!    Shared state machine for FTS and JSON-bitmap sidecars: `Empty -> Building -> Ready | Dropped`.
+//! 7. **Bitmap representation control (`rizzdb_index::Control`):**
+//!    Async/sync bitmap representation build, catch-up, and retirement lifecycle.
+//! 8. **LSM table memtable & flush (`crate::lsm::memtable`, `crate::lsm::flush`):**
+//!    `Active -> Frozen -> Flushing -> Installed` coordinated with `Manifest` (rank 6) and
+//!    `SnapshotRegistry` horizons.
+//! 9. **Row lock table (`crate::lock_table::RowLockTable`):**
+//!    Sharded per-row `Shared`/`Exclusive` locks with FIFO waiters, wait-for-graph deadlock
+//!    detection, timeout/cancel wakeup, and per-table lock escalation (`ADR-0082`).
+//! 10. **Background settle tracker (`crate::settle::SettleState`):**
+//!     Tracks maintenance task convergence for `Engine::settle`.
 
 mod accessors;
 pub mod anatomy;
@@ -557,7 +588,6 @@ pub struct EngineInner {
     /// **Test only:** the test hooks and probes (`Hooks`).
     #[cfg(feature = "testing")]
     hooks: Hooks,
-    pub(crate) poisoned: AtomicBool,
     /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
     pub(crate) snapshots: Snapshots,
     /// The catalog and every table's authority (a catalog lock, not held across row work).
@@ -725,18 +755,99 @@ struct Tasks {
     settle: settle::SettleState,
 }
 
-/// [`EngineInner`]'s ordered-index builds (`crate::build`).
+/// State of an ordered-index online build (`crate::build`): either actively building or failed
+/// with the terminal error `wait_index_ready` returns.
+enum IndexBuildEntry {
+    Active(std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>),
+    Failed(rizzdb_core::Error),
+}
+
+/// [`EngineInner`]'s ordered-index builds (`crate::build`): a single leaf-locked state map
+/// tracking active jobs and terminal build failures atomically.
+#[derive(Default)]
 struct IndexBuilds {
-    /// The ordered-index builds in progress (`crate::build`; a leaf map lock).
-    builds: std::sync::Mutex<
-        std::collections::BTreeMap<
-            rizzdb_core::IndexId,
-            std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>,
-        >,
-    >,
-    /// Builds that failed, with the reason `wait_index_ready` returns.
-    build_failures:
-        std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, rizzdb_core::Error>>,
+    // lock: leaf (ordered-index build state map)
+    entries: std::sync::Mutex<std::collections::BTreeMap<rizzdb_core::IndexId, IndexBuildEntry>>,
+}
+
+impl IndexBuilds {
+    fn lock_entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<rizzdb_core::IndexId, IndexBuildEntry>>
+    {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn insert_active(
+        &self,
+        id: rizzdb_core::IndexId,
+        job: std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>,
+    ) {
+        self.lock_entries().insert(id, IndexBuildEntry::Active(job));
+    }
+
+    pub(crate) fn active_ids(&self) -> Vec<rizzdb_core::IndexId> {
+        self.lock_entries()
+            .iter()
+            .filter_map(|(&id, entry)| matches!(entry, IndexBuildEntry::Active(_)).then_some(id))
+            .collect()
+    }
+
+    pub(crate) fn active_job(
+        &self,
+        id: rizzdb_core::IndexId,
+    ) -> Option<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
+        match self.lock_entries().get(&id) {
+            Some(IndexBuildEntry::Active(job)) => Some(job.clone()),
+            Some(IndexBuildEntry::Failed(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn failure(&self, id: rizzdb_core::IndexId) -> Option<rizzdb_core::Error> {
+        match self.lock_entries().get(&id) {
+            Some(IndexBuildEntry::Failed(err)) => Some(err.clone()),
+            Some(IndexBuildEntry::Active(_)) | None => None,
+        }
+    }
+
+    /// Removes `id` only if it is currently `Active`, leaving any recorded `Failed` state intact.
+    pub(crate) fn finish_active(&self, id: rizzdb_core::IndexId) {
+        let mut entries = self.lock_entries();
+        if matches!(entries.get(&id), Some(IndexBuildEntry::Active(_))) {
+            entries.remove(&id);
+        }
+    }
+
+    /// Atomically transitions `id` to `Failed(err)`, replacing any active build entry.
+    pub(crate) fn record_failure(&self, id: rizzdb_core::IndexId, err: rizzdb_core::Error) {
+        self.lock_entries().insert(id, IndexBuildEntry::Failed(err));
+    }
+
+    /// Applies DDL index drops atomically under the single state map: clears entries for dropped
+    /// indexes, optionally records `drop_failure` as `Failed`, and returns any active jobs whose
+    /// temporary files must be retired outside `CommitSection`.
+    pub(crate) fn apply_ddl_drops(
+        &self,
+        dropped: impl IntoIterator<Item = rizzdb_core::IndexId>,
+        drop_failure: Option<&(rizzdb_core::IndexId, rizzdb_core::Error)>,
+    ) -> Vec<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
+        let mut entries = self.lock_entries();
+        let mut retired_jobs = Vec::new();
+        for id in dropped {
+            if let Some(IndexBuildEntry::Active(job)) = entries.remove(&id) {
+                retired_jobs.push(job);
+            }
+        }
+        if let Some((failed_id, err)) = drop_failure
+            && let Some(IndexBuildEntry::Active(job)) =
+                entries.insert(*failed_id, IndexBuildEntry::Failed(err.clone()))
+        {
+            retired_jobs.push(job);
+        }
+        retired_jobs
+    }
 }
 
 /// [`EngineInner`]'s test hooks and probes.
@@ -912,7 +1023,7 @@ impl EngineInner {
                 && e.commit.durable_ts.load(Ordering::Acquire) >= assigned
         };
         if !quiescent(self) {
-            if self.poisoned.load(Ordering::Acquire) {
+            if self.close.is_poisoned() {
                 return false;
             }
             if self.commit.durable_ts.load(Ordering::Acquire) < assigned {
@@ -940,8 +1051,7 @@ impl EngineInner {
         debug_assert!(section.queue.is_empty(), "drained");
         // (A DDL whose sync failed appended without advancing `assigned_ts`; it poisoned.)
         debug_assert!(
-            self.poisoned.load(Ordering::Acquire)
-                || section.durable.meta().visible_ts.get() == assigned,
+            self.close.is_poisoned() || section.durable.meta().visible_ts.get() == assigned,
             "the durable meta is appended through assigned_ts"
         );
         true
@@ -950,8 +1060,13 @@ impl EngineInner {
     /// Poisons the engine and wakes every waiter of the durability leader (ADR-0023 decision
     /// 6).
     pub(crate) fn poison(&self) {
-        self.poisoned.store(true, Ordering::Release);
+        self.close.poison();
         self.commit.leader.wake_all(&self.locks);
+    }
+
+    /// Guard that poisons the engine lifecycle if the current scope unwinds.
+    pub(crate) fn poison_on_unwind(&self) -> PoisonOnUnwind<'_> {
+        PoisonOnUnwind(self.close.poison_flag())
     }
 
     /// Publishes the queue's head while it is publishable (flat combining, ADR-0023 decision
@@ -1025,7 +1140,7 @@ impl EngineInner {
             self.commit.visible_ts.load(Ordering::Acquire) + 1,
             "published in commit_ts order"
         );
-        let _poison = PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
         assert!(
             self.config.test_inject_authority_panic() != Some(commit_ts),
             "injected authority panic"
@@ -1295,7 +1410,7 @@ impl EngineInner {
                 self.commit.visible_ts.load(Ordering::Acquire) + 1,
                 "published in commit_ts order"
             );
-            let _poison = PoisonOnUnwind(&self.poisoned);
+            let _poison = self.poison_on_unwind();
             assert!(
                 self.config.test_inject_authority_panic() != Some(commit_ts),
                 "injected authority panic"
@@ -1346,7 +1461,7 @@ impl EngineInner {
         );
         // Only an authority (or publication) failure poisons; representation applies catch
         // their own unwinds (ADR-0016).
-        let _poison = PoisonOnUnwind(&self.poisoned);
+        let _poison = self.poison_on_unwind();
         // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         catalog::publish(
             &self.commit.visible_ts,
@@ -1407,7 +1522,7 @@ impl EngineInner {
             visible: &self.commit.visible_ts,
             durable: &self.commit.durable_ts,
             lowest_pending_sync: &self.commit.lowest_pending_sync,
-            poisoned: &self.poisoned,
+            poisoned: self.close.poison_flag(),
         };
         let measure = self.locks.enabled();
         pipeline::await_visible(
@@ -1428,7 +1543,7 @@ impl EngineInner {
                 }
                 if synced.is_none() {
                     // The guard poisons the flag; the waiters wake when it ends.
-                    self.poisoned.store(true, Ordering::Release);
+                    self.close.poison();
                 }
                 synced
             },
@@ -1478,7 +1593,7 @@ impl EngineInner {
         self.commit.leader.await_durable(
             &self.locks,
             &self.commit.durable_ts,
-            &self.poisoned,
+            self.close.poison_flag(),
             target,
             |point: &rizzdb_log::wal::SyncPoint| point.sync().ok().map(Timestamp::get),
         );
@@ -1929,7 +2044,7 @@ impl EngineInner {
 
     /// Whether a commit failure poisoned the engine.
     pub fn poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire) || self.commit.section.is_poisoned()
+        self.close.is_poisoned() || self.commit.section.is_poisoned()
     }
 
     /// The engine's clock (ADR-0017 clock seam).

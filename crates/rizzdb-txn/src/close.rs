@@ -77,8 +77,10 @@ fn pop(key: usize) {
     });
 }
 
-/// The close's state: the `closed` flag and the storage gate.
+/// The engine's lifecycle state: the `poisoned` flag, the `closed` flag, and the storage gate.
 pub(crate) struct CloseState {
+    /// Set once on an unrecoverable durability/commit failure (Release); read with Acquire.
+    poisoned: AtomicBool,
     /// Set once by `Engine::drop` (Release), before the barrier; read with Acquire.
     closed: AtomicBool,
     /// The storage gate: shared by entry points, exclusive only for the close's barrier.
@@ -108,6 +110,7 @@ impl Drop for GateGuard<'_> {
 impl Default for CloseState {
     fn default() -> Self {
         Self {
+            poisoned: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             gate: RwLock::new(()),
             #[cfg(test)]
@@ -119,12 +122,28 @@ impl Default for CloseState {
 impl std::fmt::Debug for CloseState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloseState")
+            .field("poisoned", &self.is_poisoned())
             .field("closed", &self.is_closed())
             .finish_non_exhaustive()
     }
 }
 
 impl CloseState {
+    /// Whether the engine was poisoned (Acquire).
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Marks the engine poisoned (Release).
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    /// Underlying poison flag for `PoisonOnUnwind` and `pipeline::Marks`.
+    pub(crate) fn poison_flag(&self) -> &AtomicBool {
+        &self.poisoned
+    }
+
     /// Whether the engine was closed (Acquire).
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -142,6 +161,15 @@ impl CloseState {
             Err(Error::Closed)
         } else {
             Ok(())
+        }
+    }
+
+    /// `Err(Poisoned)` if the engine was poisoned, `Err(Closed)` if it was closed.
+    pub(crate) fn check_live(&self) -> Result<()> {
+        if self.is_poisoned() {
+            Err(Error::Poisoned)
+        } else {
+            self.check()
         }
     }
 

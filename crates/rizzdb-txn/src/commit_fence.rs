@@ -29,10 +29,7 @@ impl CommitFence {
             return Err(Error::Poisoned);
         };
         section.set_kind(anatomy::SectionKind::Commit);
-        if engine.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        engine.close.check()?;
+        engine.close.check_live()?;
         Ok(section)
     }
 
@@ -44,10 +41,7 @@ impl CommitFence {
             return Err(Error::Poisoned);
         };
         section.set_kind(anatomy::SectionKind::Ddl);
-        if engine.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        engine.close.check()?;
+        engine.close.check_live()?;
         Ok(section)
     }
 
@@ -122,7 +116,7 @@ impl CommitFence {
             let Some(mut section) = engine.commit_section_under_bulk_gate() else {
                 return Err(Error::Poisoned);
             };
-            if engine.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+            if engine.close.is_poisoned() || section.durable.poisoned() {
                 return Err(Error::Poisoned);
             }
             engine.close.check()?;
@@ -190,7 +184,7 @@ impl<'a> ExclusiveCommitFence<'a> {
                 return Err(e);
             }
         };
-        let _poison = crate::PoisonOnUnwind(&self.engine.poisoned);
+        let _poison = self.engine.poison_on_unwind();
         let result = on_installed(&mut manifest, outcome);
         Ok(Some(result))
     }
@@ -213,7 +207,7 @@ impl<'a> ExclusiveCommitFence<'a> {
         published_record: Option<&Record>,
         install_in_memory: impl FnOnce(u64),
     ) {
-        let _poison = crate::PoisonOnUnwind(&self.engine.poisoned);
+        let _poison = self.engine.poison_on_unwind();
         let wal_now = self.engine.commit.wal_appended.load(Ordering::Relaxed);
         let Some(mut section) = self.engine.commit_section_under_bulk_gate() else {
             install_in_memory(wal_now);

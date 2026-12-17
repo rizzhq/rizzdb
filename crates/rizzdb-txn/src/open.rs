@@ -386,7 +386,6 @@ impl EngineInner {
                 backup_hook: std::sync::Mutex::new(None),
                 capture_probe: CaptureProbeCell::default(),
             },
-            poisoned: AtomicBool::new(false),
             snapshots: crate::Snapshots {
                 conflict_horizon: AtomicU64::new(0),
                 version_horizon: AtomicU64::new(0),
@@ -400,12 +399,7 @@ impl EngineInner {
             locks,
             recovery,
             lsm_env,
-            builds: crate::IndexBuilds {
-                // lock: leaf (active index builds map)
-                builds: std::sync::Mutex::default(),
-                // lock: leaf (failed index builds map)
-                build_failures: std::sync::Mutex::default(),
-            },
+            builds: crate::IndexBuilds::default(),
             fts: crate::fts::FtsStore::with_budget(memory_budget),
             json_bitmaps: crate::json_bitmap::JsonBitmapStore::with_budget(memory_budget),
             row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),
