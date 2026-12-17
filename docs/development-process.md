@@ -235,6 +235,10 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   `.claude/hooks/`, which an agent does not rewrite on its own.
 - **Before adding a tool or a rule, ask whether it is needed.** A check nobody would miss is
   deleted, not ported.
+- **Uncommitted work stays recoverable.** Set work aside with `git stash -u` (plain
+  `git stash` leaves new files behind for a later `git add` to pick up). Keep a temporary
+  diagnostic change as a patch file and drop it with `git apply -R`, not `git checkout <file>`,
+  which also discards real edits in that file.
 
 ## Conventions
 

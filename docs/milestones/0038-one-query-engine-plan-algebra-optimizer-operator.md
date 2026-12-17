@@ -1,8 +1,9 @@
 ---
 id: MS-0038
 title: "One query engine: plan algebra, optimizer, operator tree"
-status: in-review
+status: done
 created: 2026-12-15
+closed: 2026-12-17
 ---
 
 # MS-0038 — One query engine: plan algebra, optimizer, operator tree

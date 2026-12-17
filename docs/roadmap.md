@@ -13,20 +13,14 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-[MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md)
-is active.
+No milestone is active; the next one is
+[MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
 
-- [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
-  starts with a script that runs an oracle on any given commit (`ISS-6vzw`), then final types
-  after bind and a private AST (`ISS-zrk8`), an old-versus-new differential (`ISS-0brb`), the
-  new engine in vertical slices (`ISS-d0dh`, `ISS-kwcs`, `ISS-rsr8`, `ISS-b98m`, `ISS-k3xb`),
-  then the switch and deletion of the old routes (`ISS-zsh6`); its gates are the MS-0037
-  oracles and `scripts/bench-smoke.py`.
 - [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
   index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record
   transactions with spill (`ISS-d87v`), write-set bounds (`ISS-rphf`), row locks (`ISS-609p`).
@@ -229,6 +223,14 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+- [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
+  closed on 2026-12-17; six of seven criteria met, the performance criterion by user decision
+  (16 issues: every statement runs on `rizzdb-exec`, the old engine, the thread-local budget
+  and cancel plumbing, including storage's cancel hook, and `reconcile_*` deleted, the AST
+  private; production code 41,075 lines against 47,209; green `nightly.yml` `49995117281`).
+  `fts/pure_bitmap_facets` read +16.5% in engine-ab against +23.3% in its own old-versus-old
+  half; the user accepted callgrind's equal per-call cost. 39 suggestions triaged into
+  `ISS-j5js`, `ISS-t21d`, `ISS-k1f1`, `ISS-0jtj` and `ISS-ta1h`.
 - [MS-0037 — Oracles first: type agreement, resource bounds, benchmark baseline, deterministic executor](milestones/0037-oracles-first-type-agreement-resource-bounds.md):
   closed on 2026-12-15; all 4 criteria met (5 issues: the type and value agreement oracle
   ADR-0084, the resource oracle under an allocator cap and a deadline ADR-0085, the seeded
