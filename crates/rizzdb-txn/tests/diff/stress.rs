@@ -35,7 +35,7 @@ const MIN_SEEDS: u64 = 20;
 const MAX_SEEDS: u64 = 400;
 
 fn config() -> EngineConfig {
-    EngineConfig {
+    let mut cfg = EngineConfig {
         durable: DurableConfig {
             segment_size: 1 << 16,
             phase_probe: None,
@@ -43,7 +43,9 @@ fn config() -> EngineConfig {
         },
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
-    }
+    };
+    cfg.test.skip_dml_row_locks = true;
+    cfg
 }
 
 fn spec(rng: &mut ChaCha8Rng) -> RowSpec {

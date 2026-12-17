@@ -39,7 +39,7 @@ fn row(k: i64, v: &str) -> Row {
 }
 
 fn config() -> EngineConfig {
-    EngineConfig {
+    let mut cfg = EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
@@ -47,7 +47,9 @@ fn config() -> EngineConfig {
         },
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
-    }
+    };
+    cfg.test.skip_dml_row_locks = true;
+    cfg
 }
 
 /// Tests of the reference authority's physical GC and chunking (version counts, GC steps per

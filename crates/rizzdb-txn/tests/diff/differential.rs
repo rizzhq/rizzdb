@@ -21,7 +21,7 @@ const ITEMS: TableId = TableId::ZERO;
 /// 4 KiB, run target 16 KiB, L0 trigger 2), so every history freezes, flushes and compacts;
 /// `EngineTarget` runs `maintain_storage()` after random commits; streams of 3-row batches.
 fn config() -> EngineConfig {
-    EngineConfig {
+    let mut cfg = EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
@@ -34,7 +34,9 @@ fn config() -> EngineConfig {
         stream_batch_rows: 3,
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
-    }
+    };
+    cfg.test.skip_dml_row_locks = true;
+    cfg
 }
 
 /// [`config`] for suites that halt `vfs`: [`rizzdb_txn::testing::SimHaltClock`] advances

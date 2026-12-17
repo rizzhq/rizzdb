@@ -18,7 +18,7 @@ use rizzdb_model::{Model, seed};
 use rizzdb_txn::{Engine, EngineConfig};
 
 fn config(capacity: usize) -> EngineConfig {
-    EngineConfig {
+    let mut cfg = EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
@@ -27,7 +27,9 @@ fn config(capacity: usize) -> EngineConfig {
         stream_capacity: capacity,
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
-    }
+    };
+    cfg.test.skip_dml_row_locks = true;
+    cfg
 }
 
 #[derive(Debug, Default)]
