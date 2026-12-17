@@ -179,7 +179,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   crash campaign (`scripts/crash-campaign.py`) when touching durability or recovery.
 - **At milestone close:** a green full `nightly.yml` run on the milestone-closing commit (covering
   `build-artifacts`, `full`, `lsm-tiny`, `differentials`, `storage-column`, `fuzz-smoke`,
-  `pg-drivers`, `pg-compat`, `orm-compat`, and `macos-smoke`) before closing the milestone
+  `pg-drivers`, `blackbox`, `pg-compat`, `orm-compat`, and `macos-smoke`) before closing the milestone
   (`scripts/records.py milestone close MS-NNNN`).
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".

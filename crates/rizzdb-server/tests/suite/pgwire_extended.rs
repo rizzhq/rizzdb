@@ -31,6 +31,16 @@ enum TestStream {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
+impl TestStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(timeout),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.sock.set_read_timeout(timeout),
+        }
+    }
+}
+
 impl Read for TestStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -1740,6 +1750,7 @@ fn pgwire_decimal_avg_and_copy_rounding() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // wall-clock deadlines for bounded retries
 fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
     let db = Database::in_memory().expect("db");
     let handle = Server::start(
@@ -1762,13 +1773,13 @@ fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
     // Two silent unauthenticated TCP connections saturate max_pre_auth_connections = 2.
     let slow1 = TcpStream::connect(addr).expect("slow1");
     let slow2 = TcpStream::connect(addr).expect("slow2");
-    std::thread::sleep(Duration::from_millis(60));
 
     // A 3rd concurrent pre-auth handshake is rejected with SQLSTATE 53300 while authenticated
-    // sessions keep serving queries cleanly.
-    {
+    // sessions keep serving queries cleanly. The server takes the two silent sockets' slots
+    // when it accepts them, which a busy host can delay: retry the 3rd until it is rejected.
+    let pre_auth_attempt = || -> (u8, String) {
         let mut s3 = TcpStream::connect(addr).expect("s3");
-        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut body = Vec::new();
         body.extend_from_slice(&196_608_i32.to_be_bytes());
         body.extend_from_slice(b"user\0postgres\0\0");
@@ -1778,13 +1789,21 @@ fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
         s3.flush().unwrap();
         let mut hdr = [0u8; 5];
         s3.read_exact(&mut hdr).unwrap();
-        assert_eq!(hdr[0], b'E');
         let msg_len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-        let mut err_body = vec![0u8; msg_len - 4];
-        s3.read_exact(&mut err_body).unwrap();
-        let text = String::from_utf8_lossy(&err_body);
-        assert!(text.contains("53300"), "expected 53300, got {text:?}");
-    }
+        let mut msg_body = vec![0u8; msg_len - 4];
+        s3.read_exact(&mut msg_body).unwrap();
+        (hdr[0], String::from_utf8_lossy(&msg_body).into_owned())
+    };
+    let started = std::time::Instant::now();
+    let (tag, text) = loop {
+        let (tag, text) = pre_auth_attempt();
+        if tag == b'E' || started.elapsed() > Duration::from_secs(30) {
+            break (tag, text);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(tag, b'E', "the 3rd pre-auth handshake was never rejected");
+    assert!(text.contains("53300"), "expected 53300, got {text:?}");
 
     // Authenticated client 1 still works while pre-auth pool is saturated.
     let (msgs, status) = authed1.simple_query("SELECT 1");
@@ -1792,9 +1811,16 @@ fn pgwire_pre_auth_isolation_and_prepared_statement_memory_bound() {
     assert!(msgs.iter().any(|m| m.tag == b'D'));
 
     // Closing one silent pre-auth socket frees a slot so a new client can connect cleanly.
+    // The server frees the slot when it sees the close: retry until it has.
     drop(slow1);
-    std::thread::sleep(Duration::from_millis(150));
-    let mut authed3 = ExtClient::connect_plain(addr, "postgres", None).expect("authed3");
+    let started = std::time::Instant::now();
+    let mut authed3 = loop {
+        match ExtClient::connect_plain(addr, "postgres", None) {
+            Ok(c) => break c,
+            Err(e) if started.elapsed() > Duration::from_secs(30) => panic!("authed3: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
     let (msgs, status) = authed3.simple_query("SELECT 2");
     assert_eq!(status, b'I');
     assert!(msgs.iter().any(|m| m.tag == b'D'));
@@ -1948,6 +1974,7 @@ fn pgwire_rejects_simple_split_control_and_lexer_amplification_under_pool() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // wall-clock deadlines for bounded retries
 fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_ast() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Database::create_with(
@@ -2024,11 +2051,18 @@ fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_as
     );
 
     // Disconnecting c1 releases its StoredStatement reservations so c2 can parse the 48 KiB query.
+    // The server releases them when it sees the close, which a busy host can delay: retry.
     c1.terminate();
-    std::thread::sleep(Duration::from_millis(80));
-    c2.send_parse("now_fits_c2", &lit_48k, &[]);
-    c2.send_sync();
-    let (msgs, status) = c2.read_until_ready();
+    let started = std::time::Instant::now();
+    let (msgs, status) = loop {
+        c2.send_parse("now_fits_c2", &lit_48k, &[]);
+        c2.send_sync();
+        let (msgs, status) = c2.read_until_ready();
+        if msgs.iter().all(|m| m.tag != b'E') || started.elapsed() > Duration::from_secs(30) {
+            break (msgs, status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(status, b'I');
     assert!(
         msgs.iter().all(|m| m.tag != b'E'),
@@ -2501,24 +2535,40 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
         slow.flush();
 
         // Pause reading until after the 80ms statement_timeout elapses so the server hits the
-        // statement deadline mid-write and closes the connection rather than hanging 30s.
+        // statement deadline mid-write and closes the connection rather than hanging 30s. On a
+        // busy host the deadline can pass before the first row is written instead; the
+        // statement then ends with SQLSTATE 57014 on an open connection, which is as bounded.
         std::thread::sleep(Duration::from_millis(120));
-        let started = std::time::Instant::now();
-        let mut saw_eof_or_err = false;
+        slow.stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut ended = None;
+        let mut tail: Vec<u8> = Vec::new();
         let mut sink = [0u8; 64 * 1024];
-        while started.elapsed() < Duration::from_secs(2) {
+        while ended.is_none() {
             match slow.stream.read(&mut sink) {
-                Ok(0) | Err(_) => {
-                    saw_eof_or_err = true;
-                    break;
+                Ok(0) => ended = Some("closed"),
+                Ok(n) => {
+                    tail.extend_from_slice(&sink[..n]);
+                    if tail.windows(7).any(|w| w == b"C57014\0") {
+                        ended = Some("57014");
+                    }
+                    let keep = tail.len().saturating_sub(16);
+                    tail.drain(..keep);
                 }
-                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    panic!(
+                        "{label}: neither closed nor 57014 within 10 s of the 80 ms statement_timeout"
+                    );
+                }
+                Err(_) => ended = Some("closed"),
             }
         }
-        assert!(
-            saw_eof_or_err,
-            "{label}: server did not abort slow wire write after statement_timeout"
-        );
     }
 
     handle2.shutdown().expect("shutdown2");

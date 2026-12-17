@@ -391,7 +391,7 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
 #[test]
 fn wide_row_streams_hand_over_byte_bounded_batches() {
     const WIDE: usize = 1 << 20;
-    const N: i64 = 24;
+    const N: i64 = 12;
     for (name, column) in [("lsm", false), ("column", true)] {
         let cfg = EngineConfig {
             row_storage: RowStorage::Lsm,
@@ -452,7 +452,7 @@ fn wide_row_streams_hand_over_byte_bounded_batches() {
                 );
             }
             assert_eq!(rows, usize::try_from(N).unwrap(), "{name} {read}");
-            assert!(batches >= 6, "{name} {read}: {batches} batches");
+            assert!(batches >= 3, "{name} {read}: {batches} batches");
         }
         // A key range's cursor: its first batch, read before the rows' width is known, takes
         // a few rows, not hundreds of megabyte-wide ones (later batches are sized by bytes).

@@ -636,19 +636,20 @@ mod handover {
         e.restart_after_overflow(ctl, ctl.epoch());
         assert_eq!(ctl.rebuilds(), 0, "an overflow is not a failed attempt");
         assert!(clock.now() < ctl.retry_at(), "backing off");
-        // The backoff passes on the clock seam while the caller waits (10 000 ticks).
+        // The backoff passes on the clock seam while the caller waits: 100 ticks of 100 ms, so
+        // the test needs few scheduler slices and does not depend on how busy the host is.
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ticker = {
             let (clock, done) = (clock.clone(), done.clone());
             std::thread::spawn(move || {
                 while !done.load(Relaxed) {
-                    clock.advance(Duration::from_millis(1));
+                    clock.advance(Duration::from_millis(100));
                     std::thread::yield_now();
                 }
             })
         };
         // A deadline of 600 s on the clock seam (60 times the backoff): a regression that
-        // keeps backing off fails within about 600 000 ticks instead of spinning for a day's.
+        // keeps backing off fails within about 6 000 ticks instead of spinning for a day's.
         let covered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             e.wait_for_index(i, e.visible_ts(), Duration::from_secs(600))
         }));
