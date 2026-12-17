@@ -250,7 +250,10 @@ def sql_metrics(lines: list[dict], prefix: str = "sql") -> tuple[dict[str, float
         if "error" in line:
             raise RuntimeError(f"{prefix}/{name}: {line['error']}")
         if name.startswith("explain_"):
-            plans[f"{prefix}/{name}"] = plan_lines([r[0] for r in line["rows"]])
+            plan = plan_lines([r[0] for r in line["rows"]])
+            if not plan:
+                raise RuntimeError(f"{prefix}/{name}: empty EXPLAIN plan")
+            plans[f"{prefix}/{name}"] = plan
             continue
         metrics[f"{prefix}/{name}"] = statistics.median(line["ms"])
         digests[f"{prefix}/{name}"] = rows_digest(line["rows"])
@@ -560,10 +563,16 @@ def deltas(base: dict, cand: dict) -> dict[str, float]:
 
 
 def compare(
-    base: dict, cand: dict, threshold: float, noise: dict[str, float] | None = None
+    base: dict,
+    cand: dict,
+    threshold: float,
+    noise: dict[str, float] | None = None,
+    ignore_timing: bool = False,
 ) -> tuple[list[str], bool]:
     """The report lines of `cand` against `base`, and whether anything failed. `noise` holds
-    each metric's A/A delta: a metric fails only past `threshold` plus its A/A delta."""
+    each metric's A/A delta: a metric fails only past `threshold` plus its A/A delta. With
+    `ignore_timing`, timing deltas are reported without failing while metric/plan/digest sets
+    and values must still match (for A/A self-tests on noisy CI hosts)."""
     lines, failed = [], False
     bm, cm = base.get("metrics", {}), cand.get("metrics", {})
     noise = noise or {}
@@ -573,22 +582,32 @@ def compare(
             lines.append(
                 f"{name:<40} {'only in ' + ('baseline' if name in bm else 'candidate'):>34}"
             )
+            if ignore_timing:
+                failed = True
             continue
         b, c = bm[name], cm[name]
         delta = (c - b) / b * 100.0 if b else 0.0
         aa = abs(noise.get(name, 0.0))
-        flag = f"  NOISY (A/A {aa:.1f}%)" if aa > threshold else ""
-        if delta > threshold + aa:
+        flag = f"  NOISY (A/A {aa:.1f}%)" if not ignore_timing and aa > threshold else ""
+        if not ignore_timing and delta > threshold + aa:
             flag, failed = flag + "  REGRESSION", True
         lines.append(f"{name:<40} {b:>12.4f} {c:>12.4f} {delta:>+7.1f}%{flag}")
-    for name in sorted(set(base.get("plans", {})) & set(cand.get("plans", {}))):
-        if base["plans"][name] != cand["plans"][name]:
+    bp, cp = base.get("plans", {}), cand.get("plans", {})
+    if ignore_timing and set(bp) != set(cp):
+        failed = True
+        lines.append(f"PLAN KEYS DIFFER: {sorted(set(bp) ^ set(cp))}")
+    for name in sorted(set(bp) & set(cp)):
+        if bp[name] != cp[name]:
             failed = True
             lines.append(f"PLAN CHANGED {name}:")
-            lines += ["  - " + x for x in base["plans"][name]]
-            lines += ["  + " + x for x in cand["plans"][name]]
-    for name in sorted(set(base.get("digests", {})) & set(cand.get("digests", {}))):
-        if base["digests"][name] != cand["digests"][name]:
+            lines += ["  - " + x for x in bp[name]]
+            lines += ["  + " + x for x in cp[name]]
+    bd, cd = base.get("digests", {}), cand.get("digests", {})
+    if ignore_timing and set(bd) != set(cd):
+        failed = True
+        lines.append(f"DIGEST KEYS DIFFER: {sorted(set(bd) ^ set(cd))}")
+    for name in sorted(set(bd) & set(cd)):
+        if bd[name] != cd[name]:
             failed = True
             lines.append(f"ROWS CHANGED {name}")
     return lines, failed
@@ -663,6 +682,11 @@ def main(argv: list[str] | None = None) -> int:
         help="per-metric A/A deltas (--save-comparison of a build against itself): "
         "a metric fails only past the threshold plus its A/A delta",
     )
+    p.add_argument(
+        "--ignore-timing",
+        action="store_true",
+        help="verify metric/plan/row-digest parity without failing on timing jitter (for CI A/A self-tests)",
+    )
     args = p.parse_args(argv)
     suites = [s for s in args.suites.split(",") if s]
     unknown = sorted(set(suites) - set(SUITES))
@@ -724,12 +748,20 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(deltas(base, result), indent=1) + "\n", encoding="utf-8"
         )
     noise = json.loads(Path(args.noise).read_text(encoding="utf-8")) if args.noise else None
-    lines, failed = compare(base, result, args.threshold, noise)
+    lines, failed = compare(base, result, args.threshold, noise, ignore_timing=args.ignore_timing)
+    if args.ignore_timing and (
+        not result.get("metrics") or ("sql" in suites and not result.get("plans"))
+    ):
+        failed = True
+        lines.append("bench-smoke: self-test produced no metrics or plans")
     print("\n".join(lines))
-    print(
-        "bench-smoke: "
-        + ("REGRESSIONS (see above)" if failed else f"no regression over {args.threshold}%")
-    )
+    if failed:
+        status = "FAILED (see above)" if args.ignore_timing else "REGRESSIONS (see above)"
+    elif args.ignore_timing:
+        status = "self-test ok (metrics, plans, and row digests match)"
+    else:
+        status = f"no regression over {args.threshold}%"
+    print(f"bench-smoke: {status}")
     return 1 if failed else 0
 
 

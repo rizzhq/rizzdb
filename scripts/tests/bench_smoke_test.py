@@ -85,6 +85,8 @@ class BenchSmokeTests(unittest.TestCase):
         self.assertEqual(digests["sql/q"], mod.rows_digest([[1]]))
         with self.assertRaises(RuntimeError):
             mod.sql_metrics([{"name": "bad", "error": "no such column"}])
+        with self.assertRaises(RuntimeError):
+            mod.sql_metrics([{"name": "explain_empty", "ms": [0.1], "rows": [["Rows: 0"]]}])
 
     def test_compare_flags_regressions_plan_and_row_changes(self) -> None:
         base = {
@@ -113,6 +115,18 @@ class BenchSmokeTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("PLAN CHANGED p:", lines)
         self.assertIn("ROWS CHANGED d", lines)
+
+    def test_compare_ignore_timing_enforces_parity_without_timing_flakes(self) -> None:
+        base = {"metrics": {"a": 1.0}, "plans": {"p": ["Scan"]}, "digests": {"d": "abc"}}
+        slower = {"metrics": {"a": 5.0}, "plans": {"p": ["Scan"]}, "digests": {"d": "abc"}}
+        lines, failed = mod.compare(base, slower, 10.0, ignore_timing=True)
+        self.assertFalse(failed, "\n".join(lines))
+        missing_metric = {"metrics": {}, "plans": {"p": ["Scan"]}, "digests": {"d": "abc"}}
+        _, failed = mod.compare(base, missing_metric, 10.0, ignore_timing=True)
+        self.assertTrue(failed)
+        diff_plan = {"metrics": {"a": 1.0}, "plans": {"p": ["Index"]}, "digests": {"d": "abc"}}
+        _, failed = mod.compare(base, diff_plan, 10.0, ignore_timing=True)
+        self.assertTrue(failed)
 
     def test_noise_widens_the_bar_by_the_metrics_aa_delta(self) -> None:
         base = {"metrics": {"quiet": 1.0, "noisy": 1.0}}
