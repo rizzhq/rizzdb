@@ -69,3 +69,20 @@ Out: serializable isolation, index storage (`MS-0040`).
    (`bench-smoke: no regression over 10.0%`, `oltp/4a` `+2.6%`); Run 2 (`50103856088`) passed
    36/37 metrics with Spot NVMe `fdatasync` jitter on `oltp/4a` (`+21.9%`, unchanged OLTP path).
 
+## Retrospective
+
+- **What worked well:** Prepared index deltas (`ISS-e19y`), chunked WAL transactions with write-set
+  spill (`ISS-d87v`, `ADR-0081`), row locks (`ISS-rphf`, `ADR-0082`), and the `rizzdb-txn` state
+  machine cleanup (`ISS-609p`) all landed cleanly. Real 10M-row GCP runs immediately exposed three
+  genuine scalability/correctness bugs (`SpillRun` missing `last_key`, same-timestamp L0 chunks,
+  and `chunked_publish` gate), and `shuttle` caught a real `HashMap` iteration non-determinism in
+  `RowLockTable`.
+- **What hurt:** Enabling `ADR-0082` DML row locks required five `nightly.yml` round-trips because
+  push CI skips `rizzdb-bench::slow`, `rizzdb-txn::diff`, `verify-pg-compat.py`, and `--cfg shuttle`
+  execution, and `nextest` had no `terminate-after` timeout when a single-threaded diff hook
+  self-deadlocked. Exit criteria 2 (process RSS vs `memory_budget`) and 3 (100 B vs 100 KiB raw
+  `fts-write` throughput on 4 vCPUs) were underspecified relative to physical/allocator bounds.
+- **Process / tooling follow-ups:** Logged 4 entries in `docs/suggestions.md` (9 open total) for
+  triage before milestone close.
+
+
