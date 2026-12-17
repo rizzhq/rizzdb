@@ -130,7 +130,9 @@ class FetchRun(unittest.TestCase):
             self.assertEqual(p.returncode, 1)
             self.assertIn(
                 f"refused after the connection was made, so not by the egress proxy "
-                f"(HTTP {status}, body: {body})", p.stderr)
+                f"(HTTP {status}, body: {body})",
+                p.stderr,
+            )
 
     def test_proxy_refusing_connect(self):
         # A "proxy" that answers every CONNECT with 403.
@@ -154,20 +156,30 @@ class FetchRun(unittest.TestCase):
 
         threading.Thread(target=serve, daemon=True).start()
         try:
-            env = {"HTTPS_PROXY": f"http://127.0.0.1:{srv.getsockname()[1]}",
-                   "RIZZDB_BENCH_GW": "https://gateway.invalid"}
+            env = {
+                "HTTPS_PROXY": f"http://127.0.0.1:{srv.getsockname()[1]}",
+                "RIZZDB_BENCH_GW": "https://gateway.invalid",
+            }
             p = subprocess.run(
                 [sys.executable, "-I", str(SCRIPT), "--runs", str(self.tmp / "o")],
-                capture_output=True, text=True, timeout=60,
-                env={k: v for k, v in os.environ.items()
-                     if k.upper() not in ("HTTPS_PROXY", "NO_PROXY")} | env,
-            check=False)
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env={
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.upper() not in ("HTTPS_PROXY", "NO_PROXY")
+                }
+                | env,
+                check=False,
+            )
         finally:
             srv.close()
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertEqual(len(seen), 1)  # not retried
-        self.assertIn("the egress proxy refused the connection (CONNECT answered HTTP 403)",
-                      p.stderr)
+        self.assertIn(
+            "the egress proxy refused the connection (CONNECT answered HTTP 403)", p.stderr
+        )
 
     def test_bad_run_name(self):
         with FakeGateway({}) as gw:
@@ -178,12 +190,16 @@ class FetchRun(unittest.TestCase):
                     self.assertIn("usage: scripts/bench/fetch-run.py RUN [DEST]", p.stderr)
             self.assertEqual(gw.requests, [])
             p = self.cli(gw, "--runs")
-            self.assertEqual((p.returncode, p.stderr),
-                             (2, "usage: scripts/bench/fetch-run.py --runs OUT\n"))
+            self.assertEqual(
+                (p.returncode, p.stderr), (2, "usage: scripts/bench/fetch-run.py --runs OUT\n")
+            )
 
     def test_bad_file_name_downloads_nothing(self):
         for name in ("../escape", "a b", "a\nb", "x" * 201, ""):
-            with self.subTest(name=name), FakeGateway(dict([run_listing("r1", ["ok", name])])) as gw:
+            with (
+                self.subTest(name=name),
+                FakeGateway(dict([run_listing("r1", ["ok", name])])) as gw,
+            ):
                 dest = self.tmp / "out"
                 p = self.cli(gw, "r1", str(dest))
                 self.assertEqual(p.returncode, 1)
@@ -192,9 +208,11 @@ class FetchRun(unittest.TestCase):
                 self.assertFalse(dest.exists())
 
     def test_empty_and_malformed_listing(self):
-        cases = {"empty": ('{"files": []}', "run r1 lists no files"),
-                 "no files key": ("{}", "the listing is not the gateway's JSON"),
-                 "not json": ("<html>", "the listing is not the gateway's JSON")}
+        cases = {
+            "empty": ('{"files": []}', "run r1 lists no files"),
+            "no files key": ("{}", "the listing is not the gateway's JSON"),
+            "not json": ("<html>", "the listing is not the gateway's JSON"),
+        }
         for label, (body, msg) in cases.items():
             with self.subTest(label), FakeGateway({"/runs/r1": (200, body)}) as gw:
                 dest = self.tmp / "out"
@@ -210,8 +228,10 @@ class FetchRun(unittest.TestCase):
         with FakeGateway(routes) as gw:
             dest = self.tmp / "out"
             # Patched sleep: run in-process so the retry does not take 2 s.
-            with (self.assertRaises(benchgw.FetchError),
-                  mock.patch.object(benchgw.time, "sleep", lambda s: None)):
+            with (
+                self.assertRaises(benchgw.FetchError),
+                mock.patch.object(benchgw.time, "sleep", lambda s: None),
+            ):
                 benchgw.fetch_run("r1", dest, gw=gw.url)
         self.assertEqual((dest / "a").read_text(), "A")
         self.assertFalse((dest / "b").exists())

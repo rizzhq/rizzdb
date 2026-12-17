@@ -222,8 +222,10 @@ def _commit_disk(disk, suffix=""):
     base = (EXP, "commit-disk", "--dir", f"{{mnt}}/{disk}/commit-disk")
     return (
         Cmd(f"commit-disk-{disk}{suffix}", (*base, "--fio-p50-us", FioP50(disk))),
-        Cmd(f"commit-disk-prealloc-{disk}{suffix}",
-            (*base, "--preallocate", "--fio-p50-us", FioP50(f"{disk}-overwrite"))),
+        Cmd(
+            f"commit-disk-prealloc-{disk}{suffix}",
+            (*base, "--preallocate", "--fio-p50-us", FioP50(f"{disk}-overwrite")),
+        ),
     )
 
 
@@ -231,8 +233,10 @@ FIO_GATES = (Fio("nvme"), Fio("pd"), Fio("nvme", overwrite=True), Fio("pd", over
 # Phase 20 item 4: group commit on both disks, with and without WAL preallocation.
 COMMIT_DISKS = (*FIO_GATES, *_commit_disk("nvme"), *_commit_disk("pd"))
 ESHOP_NVME = Cmd("eshop-nvme", (EXP, "eshop", "--dir", "{nvme}/eshop"))
-ESHOP_PACED = Cmd("eshop-paced-nvme", (EXP, "eshop", "--dir", "{nvme}/eshop-paced",
-                                       "--rate", RATE, "--seconds", PACED_SECONDS))
+ESHOP_PACED = Cmd(
+    "eshop-paced-nvme",
+    (EXP, "eshop", "--dir", "{nvme}/eshop-paced", "--rate", RATE, "--seconds", PACED_SECONDS),
+)
 ESHOP_PACED_ANALYTICS = Cmd(ESHOP_PACED.name, (*ESHOP_PACED.argv, "--analytics-rate", "5"))
 LSM_READS = Cmd("lsm-reads", (EXP, "lsm-reads", "--rows", "1000000", "--ops", "20000"))
 LATENCY_REFERENCE = Cmd("latency-reference", (EXP, "latency", "--seconds", "60"))
@@ -240,12 +244,24 @@ LATENCY_LSM = Cmd("latency-lsm", (EXP, "latency", "--seconds", "60", "--storage"
 LATENCY_LSM_INDEX = Cmd(LATENCY_LSM.name, (*LATENCY_LSM.argv, "--representations", "index"))
 FACET_SEL = Cmd("facet-sel", (EXP, "facet-sel", "--rows", "1000000", "--iterations", "5"))
 RECOVERY_LSM = Cmd("recovery-lsm", (VEXP, "recovery", "--storage", "lsm", "--rows", "1000000"))
-RECOVERY_COLUMN = Cmd("recovery-column",
-                      (VEXP, "recovery", "--storage", "column", "--rows", "1000000"))
-WA_LSM_100 = Cmd("wa-lsm-100", (EXP, "latency", "--seconds", "600", "--storage", "lsm",
-                                "--commit-rate", "100"))
-EQUAL_WORK = (EXP, "latency", "--storage", "lsm", "--commits", "600000",
-              "--checkpoint-commits", "6000", "--gc-commits", "100")
+RECOVERY_COLUMN = Cmd(
+    "recovery-column", (VEXP, "recovery", "--storage", "column", "--rows", "1000000")
+)
+WA_LSM_100 = Cmd(
+    "wa-lsm-100", (EXP, "latency", "--seconds", "600", "--storage", "lsm", "--commit-rate", "100")
+)
+EQUAL_WORK = (
+    EXP,
+    "latency",
+    "--storage",
+    "lsm",
+    "--commits",
+    "600000",
+    "--checkpoint-commits",
+    "6000",
+    "--gc-commits",
+    "100",
+)
 # Criterion 6's equal-work runs and P1's 600-s run at 100 commits/s (the runs behind
 # p26-post-1..3; suite p2-wa, and the first three commands of ops-pre).
 WA_RUNS = (
@@ -261,8 +277,19 @@ READS = (
     LSM_READS,
     LATENCY_LSM,
     ESHOP_NVME,
-    Cmd("eshop-analytics", (EXP, "eshop-analytics", "--dir", "{nvme}/analytics",
-                            "--lines", LINES, "--csv", "{nvme}/lines.csv")),
+    Cmd(
+        "eshop-analytics",
+        (
+            EXP,
+            "eshop-analytics",
+            "--dir",
+            "{nvme}/analytics",
+            "--lines",
+            LINES,
+            "--csv",
+            "{nvme}/lines.csv",
+        ),
+    ),
 )
 
 # Phase 24 (exits 3, 4, 5, 7): the LSM reads, the LSM commit latency, the e-shop closed loop
@@ -276,29 +303,53 @@ FACETS = (LSM_READS, LATENCY_LSM, ESHOP_NVME, ESHOP_PACED, FACET_SEL)
 # SimVfs (row 4: a byte ratio).
 OPS_PRE = (
     *WA_RUNS,
-    Cmd("wa-lsm-30", (EXP, "latency", "--seconds", "600", "--storage", "lsm",
-                      "--commit-rate", "30")),
+    Cmd(
+        "wa-lsm-30", (EXP, "latency", "--seconds", "600", "--storage", "lsm", "--commit-rate", "30")
+    ),
     Cmd("lsm-reads-unsettled", (*LSM_READS.argv, "--unsettled")),
     # Exit 9's recovery gate needs a pre figure; the p25b-post runs (suite columns) have none.
     Cmd("recovery-lsm-pre", RECOVERY_LSM.argv),
 )
 
 # Phase 27 item 27a/1 (exit 1): Q3's eshop-analytics run of the profiling build.
-Q3 = ("{prof}", "eshop-analytics", "--dir", "{nvme}/analytics", "--lines", "10000000",
-      "--reuse", "--only-query", "3")
+Q3 = (
+    "{prof}",
+    "eshop-analytics",
+    "--dir",
+    "{nvme}/analytics",
+    "--lines",
+    "10000000",
+    "--reuse",
+    "--only-query",
+    "3",
+)
 
 
 def _q3_perf(k):
     data = f"{{nvme}}/perf/q3-{k}.data"
     return (
         Cmd(f"q3-perf-{k}", ("perf", "record", "-e", "cpu-clock", "-g", "-o", data, "--", *Q3)),
-        PerfText(f"q3-perf-{k}-report",
-                 ("report", "-i", data, "--no-children", "--stdio", "--percent-limit", "0.5")),
-        PerfText(f"q3-perf-{k}-report-flat",
-                 ("report", "-i", data, "--no-children", "--stdio", "-g", "none",
-                  "--sort", "dso,symbol")),
-        PerfText(f"q3-perf-{k}-annotate",
-                 ("annotate", "-i", data, "--stdio", "--percent-limit", "2")),
+        PerfText(
+            f"q3-perf-{k}-report",
+            ("report", "-i", data, "--no-children", "--stdio", "--percent-limit", "0.5"),
+        ),
+        PerfText(
+            f"q3-perf-{k}-report-flat",
+            (
+                "report",
+                "-i",
+                data,
+                "--no-children",
+                "--stdio",
+                "-g",
+                "none",
+                "--sort",
+                "dso,symbol",
+            ),
+        ),
+        PerfText(
+            f"q3-perf-{k}-annotate", ("annotate", "-i", data, "--stdio", "--percent-limit", "2")
+        ),
     )
 
 
@@ -311,8 +362,13 @@ def _close_seed(seed):
         *_commit_disk("nvme", f"-s{seed}"),
         *_commit_disk("pd", f"-s{seed}"),
         Cmd(f"eshop-nvme-s{seed}", (*ESHOP_NVME.argv, *tail)),
-        EshopHalf(f"eshop-half-nvme-s{seed}", "{nvme}/eshop-half", f"eshop-nvme-s{seed}",
-                  f"eshop-half-rate-s{seed}", tail),
+        EshopHalf(
+            f"eshop-half-nvme-s{seed}",
+            "{nvme}/eshop-half",
+            f"eshop-nvme-s{seed}",
+            f"eshop-half-rate-s{seed}",
+            tail,
+        ),
         Cmd(f"wa-lsm-100-s{seed}", (*WA_LSM_100.argv, "--seed", str(seed))),
     )
 
@@ -329,10 +385,25 @@ def _compare(disk, classes):
     """The comparison's databases built on `disk`, `classes` run there, the report."""
     db, lines = f"{{{disk}}}/compare/db", f"{{out}}/compare-{disk}.jsonl"
     return (
-        Cmd(f"compare-build-{disk}", (*COMPARE_ENV, "build", "--data", "{nvme}/compare/data",
-                                      "--db", db)),
-        Cmd(f"compare-run-{disk}", (*COMPARE_ENV, "run", "--data", "{nvme}/compare/data",
-                                    "--db", db, "--out", lines, "--classes", classes)),
+        Cmd(
+            f"compare-build-{disk}",
+            (*COMPARE_ENV, "build", "--data", "{nvme}/compare/data", "--db", db),
+        ),
+        Cmd(
+            f"compare-run-{disk}",
+            (
+                *COMPARE_ENV,
+                "run",
+                "--data",
+                "{nvme}/compare/data",
+                "--db",
+                db,
+                "--out",
+                lines,
+                "--classes",
+                classes,
+            ),
+        ),
         Cmd(f"compare-report-{disk}", ("python3", COMPARE, "report", lines)),
     )
 
@@ -341,8 +412,10 @@ COMPARE_WRITE = (
     Fio("nvme"),
     Fio("pd"),
     Cmd("compare-pip", ("apt-get", "install", "-y", "-qq", "python3-pip")),
-    Cmd("compare-engines", ("python3", "-m", "pip", "install", "-q", "--break-system-packages",
-                            "duckdb", "chdb")),
+    Cmd(
+        "compare-engines",
+        ("python3", "-m", "pip", "install", "-q", "--break-system-packages", "duckdb", "chdb"),
+    ),
     Cmd("compare-gen", ("python3", COMPARE, "gen", "--out", "{nvme}/compare/data")),
     *_compare("nvme", "scan,serving,write,mixed"),
     *_compare("pd", "write,mixed"),
@@ -354,15 +427,40 @@ COMPARE_WRITE = (
 PIPELINE_PROTO = "experimental/target/release/rizzdb-pipeline-proto"
 MS36_PIPELINE = (
     Cmd("compare-gen", ("python3", COMPARE, "gen", "--out", "{nvme}/compare/data")),
-    Cmd("compare-build-rizzdb", (*COMPARE_ENV, "build", "--data", "{nvme}/compare/data",
-                                 "--db", "{nvme}/compare/db",
-                                 "--engines", "rizzdb-row,rizzdb-column")),
-    Cmd("pipeline-proto-build", ("cargo", "build", "--release", "-q", "--manifest-path",
-                                 "experimental/Cargo.toml", "-p", "rizzdb-pipeline-proto")),
-    Cmd("pipeline-proto-column", (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-column",
-                                  "--rounds", "15")),
-    Cmd("pipeline-proto-row", (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-row",
-                               "--rounds", "7")),
+    Cmd(
+        "compare-build-rizzdb",
+        (
+            *COMPARE_ENV,
+            "build",
+            "--data",
+            "{nvme}/compare/data",
+            "--db",
+            "{nvme}/compare/db",
+            "--engines",
+            "rizzdb-row,rizzdb-column",
+        ),
+    ),
+    Cmd(
+        "pipeline-proto-build",
+        (
+            "cargo",
+            "build",
+            "--release",
+            "-q",
+            "--manifest-path",
+            "experimental/Cargo.toml",
+            "-p",
+            "rizzdb-pipeline-proto",
+        ),
+    ),
+    Cmd(
+        "pipeline-proto-column",
+        (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-column", "--rounds", "15"),
+    ),
+    Cmd(
+        "pipeline-proto-row",
+        (PIPELINE_PROTO, "--dir", "{nvme}/compare/db/rizzdb-row", "--rounds", "7"),
+    ),
 )
 
 # The engine switch (ADR-0079): scripts/bench-smoke.py's four suites at full scale, the build of
@@ -372,43 +470,135 @@ MS36_PIPELINE = (
 ENGINE_BASE = "507af1184415cd1de6a7744cb354e9afe15e2e8e"
 ENGINE_BASE_DIR = "{nvme}/engine-base"
 ENGINE_AB = (
-    Cmd("engine-base-worktree", ("git", "worktree", "add", "-f", "--detach", ENGINE_BASE_DIR,
-                                 ENGINE_BASE)),
-    Cmd("engine-base-build", ("cargo", "build", "--release", "-q", "--manifest-path",
-                              f"{ENGINE_BASE_DIR}/Cargo.toml", "-p", "rizzdb-bench",
-                              "--bin", "rizzdb-experiment", "--bin", "rizzdb-sqlbench")),
-    Cmd("engine-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                      "--baseline-bin-dir", "{bin}",
-                      "--rounds", "5", "--work", "{nvme}/bench-smoke-aa",
-                      "--save-comparison", "{out}/engine-aa-deltas.json")),
-    Cmd("engine-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                      "--baseline-bin-dir", f"{ENGINE_BASE_DIR}/target/release",
-                      "--rounds", "5", "--work", "{nvme}/bench-smoke",
-                      "--noise", "{out}/engine-aa-deltas.json")),
+    Cmd(
+        "engine-base-worktree",
+        ("git", "worktree", "add", "-f", "--detach", ENGINE_BASE_DIR, ENGINE_BASE),
+    ),
+    Cmd(
+        "engine-base-build",
+        (
+            "cargo",
+            "build",
+            "--release",
+            "-q",
+            "--manifest-path",
+            f"{ENGINE_BASE_DIR}/Cargo.toml",
+            "-p",
+            "rizzdb-bench",
+            "--bin",
+            "rizzdb-experiment",
+            "--bin",
+            "rizzdb-sqlbench",
+        ),
+    ),
+    Cmd(
+        "engine-aa",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            "{bin}",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke-aa",
+            "--save-comparison",
+            "{out}/engine-aa-deltas.json",
+        ),
+    ),
+    Cmd(
+        "engine-ab",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            f"{ENGINE_BASE_DIR}/target/release",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke",
+            "--noise",
+            "{out}/engine-aa-deltas.json",
+        ),
+    ),
 )
 
 # A profile of the engine-ab workloads at the gate's own scale: the profiling build runs
 # scripts/bench-smoke.py once (every suite, its full scale) under perf record, which follows
 # the script's child processes; the reports sort by command, so each binary reads apart.
-PROF_BUILD = Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
-                                "RUSTFLAGS=-Cforce-frame-pointers=yes",
-                                "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-                                "cargo", "build", "--release", "-q", "-p", "rizzdb-bench"))
+PROF_BUILD = Cmd(
+    "prof-build",
+    (
+        "env",
+        "CARGO_TARGET_DIR=target/prof",
+        "RUSTFLAGS=-Cforce-frame-pointers=yes",
+        "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+        "cargo",
+        "build",
+        "--release",
+        "-q",
+        "-p",
+        "rizzdb-bench",
+    ),
+)
 SMOKE_PERF = "{nvme}/perf/bench-smoke.data"
 ENGINE_PROFILE = (
     PerfInstall(),
     PROF_BUILD,
     ProfGate(),
-    Cmd("bench-smoke-perf", ("perf", "record", "-e", "cpu-clock", "-g", "-o", SMOKE_PERF, "--",
-                             "python3", "scripts/bench-smoke.py",
-                             "--bin-dir", "target/prof/release", "--rounds", "1",
-                             "--work", "{nvme}/bench-smoke-prof")),
-    PerfText("bench-smoke-perf-report",
-             ("report", "-i", SMOKE_PERF, "--no-children", "--stdio", "--percent-limit", "0.5",
-              "--sort", "comm,dso,symbol")),
-    PerfText("bench-smoke-perf-report-flat",
-             ("report", "-i", SMOKE_PERF, "--no-children", "--stdio", "-g", "none",
-              "--sort", "comm,dso,symbol")),
+    Cmd(
+        "bench-smoke-perf",
+        (
+            "perf",
+            "record",
+            "-e",
+            "cpu-clock",
+            "-g",
+            "-o",
+            SMOKE_PERF,
+            "--",
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "target/prof/release",
+            "--rounds",
+            "1",
+            "--work",
+            "{nvme}/bench-smoke-prof",
+        ),
+    ),
+    PerfText(
+        "bench-smoke-perf-report",
+        (
+            "report",
+            "-i",
+            SMOKE_PERF,
+            "--no-children",
+            "--stdio",
+            "--percent-limit",
+            "0.5",
+            "--sort",
+            "comm,dso,symbol",
+        ),
+    ),
+    PerfText(
+        "bench-smoke-perf-report-flat",
+        (
+            "report",
+            "-i",
+            SMOKE_PERF,
+            "--no-children",
+            "--stdio",
+            "-g",
+            "none",
+            "--sort",
+            "comm,dso,symbol",
+        ),
+    ),
 )
 
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
@@ -416,14 +606,31 @@ ENGINE_PROFILE = (
 # with a quarter, a twentieth and a hundredth of the rows rewritten by the newer pieces.
 BITMAP_PROTO = "experimental/target/release/rizzdb-bitmap-proto"
 MS36_BITMAP = (
-    Cmd("bitmap-proto-build", ("cargo", "build", "--release", "-q", "--manifest-path",
-                               "experimental/Cargo.toml", "-p", "rizzdb-bitmap-proto")),
-    Cmd("bitmap-proto-25", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-25", "--rounds", "15",
-                            "--rewritten", "25")),
-    Cmd("bitmap-proto-5", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-5", "--rounds", "15",
-                           "--rewritten", "5")),
-    Cmd("bitmap-proto-1", (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-1", "--rounds", "15",
-                           "--rewritten", "1")),
+    Cmd(
+        "bitmap-proto-build",
+        (
+            "cargo",
+            "build",
+            "--release",
+            "-q",
+            "--manifest-path",
+            "experimental/Cargo.toml",
+            "-p",
+            "rizzdb-bitmap-proto",
+        ),
+    ),
+    Cmd(
+        "bitmap-proto-25",
+        (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-25", "--rounds", "15", "--rewritten", "25"),
+    ),
+    Cmd(
+        "bitmap-proto-5",
+        (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-5", "--rounds", "15", "--rewritten", "5"),
+    ),
+    Cmd(
+        "bitmap-proto-1",
+        (BITMAP_PROTO, "--dir", "{nvme}/bitmap-proto-1", "--rounds", "15", "--rewritten", "1"),
+    ),
 )
 
 # Standing comparison table (docs/experiments/comparison-table.md): 4-thread OLTP vs PostgreSQL,
@@ -436,25 +643,59 @@ STANDING_TABLE = (
     *(
         Cmd(
             f"standing-oltp-pg-s{s}",
-            ("python3", STANDING, "oltp-pg", "--driver", STANDING_DRIVER, "--nvme", "{nvme}",
-             "--out", "{out}", "--seed", str(s)),
+            (
+                "python3",
+                STANDING,
+                "oltp-pg",
+                "--driver",
+                STANDING_DRIVER,
+                "--nvme",
+                "{nvme}",
+                "--out",
+                "{out}",
+                "--seed",
+                str(s),
+            ),
         )
         for s in (1, 2, 3)
     ),
     *(
         Cmd(
             f"standing-oltp-sqlite-s{s}",
-            ("python3", STANDING, "oltp-sqlite", "--driver", STANDING_DRIVER, "--nvme", "{nvme}",
-             "--out", "{out}", "--seed", str(s)),
+            (
+                "python3",
+                STANDING,
+                "oltp-sqlite",
+                "--driver",
+                STANDING_DRIVER,
+                "--nvme",
+                "{nvme}",
+                "--out",
+                "{out}",
+                "--seed",
+                str(s),
+            ),
         )
         for s in (1, 2, 3)
     ),
     *(
         Cmd(
             f"standing-analytics-r{r}",
-            ("python3", STANDING, "analytics", "--driver", STANDING_DRIVER,
-             "--compare", "scripts/bench/compare-results.py",
-             "--nvme", "{nvme}", "--out", "{out}", "--run-idx", str(r)),
+            (
+                "python3",
+                STANDING,
+                "analytics",
+                "--driver",
+                STANDING_DRIVER,
+                "--compare",
+                "scripts/bench/compare-results.py",
+                "--nvme",
+                "{nvme}",
+                "--out",
+                "{out}",
+                "--run-idx",
+                str(r),
+            ),
         )
         for r in (1, 2, 3)
     ),
@@ -467,23 +708,77 @@ STANDING_TABLE = (
 MS39_BASE = "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
 MS39_BASE_DIR = "{nvme}/ms39-base"
 MS39_CLOSE = (
-    Cmd("fts-write", (EXP, "fts-write", "--dir", "{nvme}/fts-write",
-                      "--writers", "16", "--seconds", "10")),
-    Cmd("chunked-dml-10m", (EXP, "chunked-dml", "--dir", "{nvme}/chunked-dml",
-                            "--rows", "10000000", "--memory-budget-mib", "256")),
-    Cmd("ms39-base-worktree", ("git", "worktree", "add", "-f", "--detach", MS39_BASE_DIR,
-                               MS39_BASE)),
-    Cmd("ms39-base-build", ("cargo", "build", "--release", "-q", "--manifest-path",
-                            f"{MS39_BASE_DIR}/Cargo.toml", "-p", "rizzdb-bench",
-                            "--bin", "rizzdb-experiment", "--bin", "rizzdb-sqlbench")),
-    Cmd("ms39-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                    "--baseline-bin-dir", "{bin}",
-                    "--rounds", "5", "--work", "{nvme}/bench-smoke-aa",
-                    "--save-comparison", "{out}/ms39-aa-deltas.json")),
-    Cmd("ms39-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
-                    "--baseline-bin-dir", f"{MS39_BASE_DIR}/target/release",
-                    "--rounds", "5", "--work", "{nvme}/bench-smoke",
-                    "--noise", "{out}/ms39-aa-deltas.json")),
+    Cmd(
+        "fts-write",
+        (EXP, "fts-write", "--dir", "{nvme}/fts-write", "--writers", "16", "--seconds", "10"),
+    ),
+    Cmd(
+        "chunked-dml-10m",
+        (
+            EXP,
+            "chunked-dml",
+            "--dir",
+            "{nvme}/chunked-dml",
+            "--rows",
+            "10000000",
+            "--memory-budget-mib",
+            "256",
+        ),
+    ),
+    Cmd(
+        "ms39-base-worktree", ("git", "worktree", "add", "-f", "--detach", MS39_BASE_DIR, MS39_BASE)
+    ),
+    Cmd(
+        "ms39-base-build",
+        (
+            "cargo",
+            "build",
+            "--release",
+            "-q",
+            "--manifest-path",
+            f"{MS39_BASE_DIR}/Cargo.toml",
+            "-p",
+            "rizzdb-bench",
+            "--bin",
+            "rizzdb-experiment",
+            "--bin",
+            "rizzdb-sqlbench",
+        ),
+    ),
+    Cmd(
+        "ms39-aa",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            "{bin}",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke-aa",
+            "--save-comparison",
+            "{out}/ms39-aa-deltas.json",
+        ),
+    ),
+    Cmd(
+        "ms39-ab",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            f"{MS39_BASE_DIR}/target/release",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke",
+            "--noise",
+            "{out}/ms39-aa-deltas.json",
+        ),
+    ),
 )
 
 SUITES = {
@@ -569,9 +864,23 @@ SUITES = {
         # Spec note 71 (reported, not gated): six flushed rounds of updates left in level 0.
         Cmd("lsm-reads-unsettled-updates", (*LSM_READS.argv, "--unsettled-updates", "6")),
         RECOVERY_LSM,
-        Cmd("backup-nvme", (EXP, "backup", "--dir", "{nvme}/backup", "--dest",
-                            "{nvme}/backup-dest", "--rows", "1000000", "--commit-rate", "100",
-                            "--backups", "20")),
+        Cmd(
+            "backup-nvme",
+            (
+                EXP,
+                "backup",
+                "--dir",
+                "{nvme}/backup",
+                "--dest",
+                "{nvme}/backup-dest",
+                "--rows",
+                "1000000",
+                "--commit-rate",
+                "100",
+                "--backups",
+                "20",
+            ),
+        ),
     ),
     # Phase 26 lsm-reads rerun (p26-reads-1..3): after the bench's settle fix (1422cae), only
     # exit 9's lsm-reads, with ops' arguments, compared with p25b-post-1..3.
@@ -592,9 +901,17 @@ SUITES = {
         ProfGate(),
         *_q3_perf(1),
         *_q3_perf(2),
-        Cmd("q3-perf-stat",
-            ("perf", "stat", "-e",
-             "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults", "--", *Q3)),
+        Cmd(
+            "q3-perf-stat",
+            (
+                "perf",
+                "stat",
+                "-e",
+                "cpu-clock,task-clock,context-switches,cpu-migrations,page-faults",
+                "--",
+                *Q3,
+            ),
+        ),
         Q3Summary(),
     ),
     # Phase 27 item 27b/0 (spec "Suites"): P2's criteria 1-4 and 7 (P1 2, 4, 6, 8) on one host
@@ -607,9 +924,11 @@ SUITES = {
         ESHOP_NVME,
         EshopHalf("eshop-half-nvme", "{nvme}/eshop-half", "eshop-nvme", "eshop-half-rate"),
         ANALYTICS_10M,
-        Remove("analytics-50m-cleanup: rm -rf {nvme}/analytics; "
-               "rm -f {nvme}/duck.db* {nvme}/lines.csv",
-               ("{nvme}/analytics", "{nvme}/duck.db*", "{nvme}/lines.csv")),
+        Remove(
+            "analytics-50m-cleanup: rm -rf {nvme}/analytics; "
+            "rm -f {nvme}/duck.db* {nvme}/lines.csv",
+            ("{nvme}/analytics", "{nvme}/duck.db*", "{nvme}/lines.csv"),
+        ),
         Analytics("50000000", "-50m"),
         LATENCY_REFERENCE,
         LATENCY_LSM_INDEX,
@@ -617,10 +936,37 @@ SUITES = {
         RECOVERY_COLUMN,
         Cmd("correctness", (VEXP, "correctness", "--seconds", "600")),
         # Decision 16: the big table with its bitmap and ordered indexes on the NVMe disk.
-        Cmd("ltm-lsm", (MEM, "larger-than-memory", "--dir", "{nvme}/ltm", "--budget-mib", "64",
-                        "--seconds", "300", "--representations", "--ordered")),
-        Cmd("ltm-column", (MEM, "larger-than-memory", "--dir", "{nvme}/ltm", "--budget-mib",
-                           "64", "--seconds", "300", "--storage", "column", "--ordered")),
+        Cmd(
+            "ltm-lsm",
+            (
+                MEM,
+                "larger-than-memory",
+                "--dir",
+                "{nvme}/ltm",
+                "--budget-mib",
+                "64",
+                "--seconds",
+                "300",
+                "--representations",
+                "--ordered",
+            ),
+        ),
+        Cmd(
+            "ltm-column",
+            (
+                MEM,
+                "larger-than-memory",
+                "--dir",
+                "{nvme}/ltm",
+                "--budget-mib",
+                "64",
+                "--seconds",
+                "300",
+                "--storage",
+                "column",
+                "--ordered",
+            ),
+        ),
     ),
     # Phase 27 item 27b/0: criterion 6's runs (decision 17), as in p26-post-1..3.
     "p2-wa": WA_RUNS,
@@ -663,8 +1009,9 @@ def run(argv, *, stdin=None, input=None, stdout=None, stderr=None, env=None):
     shell's: 128 + N for a death by signal N, 127 or 126 if the command cannot start."""
     argv = [str(a) for a in argv]
     try:
-        p = subprocess.run(argv, stdin=stdin, input=input, stdout=stdout, stderr=stderr,
-                           env=env, check=False)
+        p = subprocess.run(
+            argv, stdin=stdin, input=input, stdout=stdout, stderr=stderr, env=env, check=False
+        )
     except OSError as e:
         message = f"{argv[0]}: {e.strerror}\n"
         target = stdout if stderr == subprocess.STDOUT else stderr
@@ -779,8 +1126,18 @@ def finish(vm, status):
             say(f"final upload failed: status {status} is not in the bucket")
     except Exception as e:  # noqa: BLE001
         say(f"final upload failed: {e}")
-    return run(["gcloud", "compute", "instances", "delete", vm.name, f"--zone={vm.zone}",
-                f"--project={vm.project}", "--quiet"]).returncode
+    return run(
+        [
+            "gcloud",
+            "compute",
+            "instances",
+            "delete",
+            vm.name,
+            f"--zone={vm.zone}",
+            f"--project={vm.project}",
+            "--quiet",
+        ]
+    ).returncode
 
 
 def die(vm, message):
@@ -815,23 +1172,38 @@ def run_cmd(vm, name, argv):
         say(f"{name}: {' '.join(argv)}")
         return
     say(f"== {name}: {' '.join(argv)} ({now_iso()})")
-    for d in (f"{vm.nvme}/commit-disk", f"{vm.nvme}/eshop", f"{vm.nvme}/eshop-paced",
-              f"{vm.nvme}/analytics", f"{vm.pd}/commit-disk", f"{vm.pd}/eshop"):
+    for d in (
+        f"{vm.nvme}/commit-disk",
+        f"{vm.nvme}/eshop",
+        f"{vm.nvme}/eshop-paced",
+        f"{vm.nvme}/analytics",
+        f"{vm.pd}/commit-disk",
+        f"{vm.pd}/eshop",
+    ):
         try:
             os.makedirs(d, exist_ok=True)
         except OSError as e:
             say(f"mkdir {d}: {e.strerror}")
     t0 = int(time.time())
     with open(f"{vm.out}/{name}.txt", "wb", buffering=0) as f:
-        rc = run([vm.timer, "-v", "-o", f"{vm.out}/{name}.time", *argv],
-                 stdout=f, stderr=subprocess.STDOUT).returncode
+        rc = run(
+            [vm.timer, "-v", "-o", f"{vm.out}/{name}.time", *argv],
+            stdout=f,
+            stderr=subprocess.STDOUT,
+        ).returncode
     vm.last_rc = rc
     append(f"{vm.out}/{name}.time", f"wall_seconds: {int(time.time()) - t0}\n")
     if rc != 0:
         record_failure(vm, f"{name} exit {rc}")
     # Free the disk for the next command (each command uses its own directory).
-    remove(f"{vm.nvme}/commit-disk", f"{vm.pd}/commit-disk", f"{vm.nvme}/eshop*",
-           f"{vm.pd}/eshop*", f"{vm.nvme}/backup*", f"{vm.nvme}/ltm*")
+    remove(
+        f"{vm.nvme}/commit-disk",
+        f"{vm.pd}/commit-disk",
+        f"{vm.nvme}/eshop*",
+        f"{vm.pd}/eshop*",
+        f"{vm.nvme}/backup*",
+        f"{vm.nvme}/ltm*",
+    )
     upload(vm)
 
 
@@ -871,9 +1243,23 @@ def step_fio(vm, step):
         say(f"fio-{tag}: fio 4 KiB write + fdatasync 30 s on {directory} {' '.join(extra)}")
         return
     with open(f"{vm.out}/fio-{tag}.json", "wb", buffering=0) as f:
-        rc = run(["fio", f"--name=fsync-{tag}", f"--directory={directory}", "--rw=write",
-                  "--bs=4k", "--size=256m", "--fdatasync=1", "--ioengine=sync", "--runtime=30",
-                  "--time_based", *extra, "--output-format=json"], stdout=f).returncode
+        rc = run(
+            [
+                "fio",
+                f"--name=fsync-{tag}",
+                f"--directory={directory}",
+                "--rw=write",
+                "--bs=4k",
+                "--size=256m",
+                "--fdatasync=1",
+                "--ioengine=sync",
+                "--runtime=30",
+                "--time_based",
+                *extra,
+                "--output-format=json",
+            ],
+            stdout=f,
+        ).returncode
     remove(f"{glob.escape(directory)}/fsync-{tag}*")
     if rc != 0:
         die(vm, f"fio-{tag} exit {rc} (fio-{tag}.json)")
@@ -913,8 +1299,11 @@ def step_eshop_half(vm, step):
         else:
             with open(f"{vm.out}/{step.ratefile}.txt", "w", encoding="utf-8") as f:
                 f.write(f"rate: {rate} ops/s (half of {step.src})\n")
-    run_cmd(vm, step.name, [vm.expand(EXP), "eshop", "--dir", vm.expand(step.dir),
-                            "--rate", rate, *step.extra])
+    run_cmd(
+        vm,
+        step.name,
+        [vm.expand(EXP), "eshop", "--dir", vm.expand(step.dir), "--rate", rate, *step.extra],
+    )
 
 
 def step_analytics(vm, step):
@@ -924,9 +1313,22 @@ def step_analytics(vm, step):
     name = f"eshop-analytics{sfx}"
     # Phase 30b item 9: each query's full result to analytics-results$sfx/ (the cross-check's
     # input); each cold query after a page-cache drop on its own open, which must have worked.
-    run_cmd(vm, name, [vm.expand(EXP), "eshop-analytics", "--dir", f"{vm.nvme}/analytics",
-                       "--lines", resolve(vm, step.lines), "--csv", f"{vm.nvme}/lines.csv",
-                       "--results", f"{vm.out}/analytics-results{sfx}"])
+    run_cmd(
+        vm,
+        name,
+        [
+            vm.expand(EXP),
+            "eshop-analytics",
+            "--dir",
+            f"{vm.nvme}/analytics",
+            "--lines",
+            resolve(vm, step.lines),
+            "--csv",
+            f"{vm.nvme}/lines.csv",
+            "--results",
+            f"{vm.out}/analytics-results{sfx}",
+        ],
+    )
     if vm.dry:
         say(f"analytics-du{sfx}: du -sb {vm.nvme}/analytics")
     else:
@@ -961,8 +1363,7 @@ def step_perf_install(vm, step):
         if rc != 0:
             record_failure(vm, f"perf-install exit {rc}")
         # Kernel symbols in the reports (root reads them anyway; recorded in the file).
-        run(["sysctl", "-w", "kernel.kptr_restrict=0", "kernel.perf_event_paranoid=-1"],
-            **to_file)
+        run(["sysctl", "-w", "kernel.kptr_restrict=0", "kernel.perf_event_paranoid=-1"], **to_file)
         run(["perf", "--version"], **to_file)
     os.makedirs(f"{vm.nvme}/perf", exist_ok=True)
 
@@ -984,8 +1385,10 @@ def step_perf_text(vm, step):
     if vm.dry:
         say(f"{step.name}: {' '.join(argv)}")
         return
-    with open(f"{vm.out}/{step.name}.txt", "wb", buffering=0) as out, \
-            open(f"{vm.out}/{step.name}.err", "wb", buffering=0) as err:
+    with (
+        open(f"{vm.out}/{step.name}.txt", "wb", buffering=0) as out,
+        open(f"{vm.out}/{step.name}.err", "wb", buffering=0) as err,
+    ):
         rc = run(argv, stdout=out, stderr=err).returncode
     if rc != 0:
         record_failure(vm, f"{step.name} exit {rc}")
@@ -1062,14 +1465,19 @@ def duckdb_install(vm, version, sha, sfx="", tag=""):
         ok = (
             mkdir()
             and run(["curl", "-sSfL", "-o", archive, url], **to_file).returncode == 0
-            and run(["sha256sum", "-c", "-"], input=f"{sha}  {archive}\n".encode(),
-                    **to_file).returncode == 0
+            and run(
+                ["sha256sum", "-c", "-"], input=f"{sha}  {archive}\n".encode(), **to_file
+            ).returncode
+            == 0
             and run(["unzip", "-o", "-q", archive, "-d", directory], **to_file).returncode == 0
             and run(["sha256sum", archive, f"{directory}/duckdb"], **to_file).returncode == 0
         )
     if not ok:
-        die(vm, f"{name}: download, SHA-256 check (expected {sha}) or unzip of {version} "
-                f"failed ({name}.txt)")
+        die(
+            vm,
+            f"{name}: download, SHA-256 check (expected {sha}) or unzip of {version} "
+            f"failed ({name}.txt)",
+        )
     return f"{directory}/duckdb"
 
 
@@ -1137,12 +1545,16 @@ def duckdb_side(vm, sfx="", version=None, sha=None, tag=""):
     sha = sha or DUCKDB_SHA256
     name = f"duckdb{sfx}{tag}"
     if vm.dry:
-        say(f"{name}: {version} (duckdb-install{sfx}{tag}, SHA-256 checked), load lines.csv, "
+        say(
+            f"{name}: {version} (duckdb-install{sfx}{tag}, SHA-256 checked), load lines.csv, "
             "Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and "
             f"1, 5 extra warm rounds at threads 1, results to analytics-results{sfx}/"
-            f"q1-q3.duckdb{tag}.csv; every step -bail, its Run Time lines counted")
-        say(f"crosscheck{sfx}{tag}: compare-results.py --min-rows 1 analytics-results{sfx}/"
-            f"qN.rizzdb.csv against qN.duckdb{tag}.csv, N = 1..3 (a difference fails the run)")
+            f"q1-q3.duckdb{tag}.csv; every step -bail, its Run Time lines counted"
+        )
+        say(
+            f"crosscheck{sfx}{tag}: compare-results.py --min-rows 1 analytics-results{sfx}/"
+            f"qN.rizzdb.csv against qN.duckdb{tag}.csv, N = 1..3 (a difference fails the run)"
+        )
         return
     duck = Duck(name, duckdb_install(vm, version, sha, sfx, tag), f"{vm.nvme}/duck{tag}.db")
     analytics = f"{vm.nvme}/analytics"
@@ -1165,8 +1577,9 @@ def duckdb_side(vm, sfx="", version=None, sha=None, tag=""):
     # threads=1 and each query's mean real time over them.
     append(log, "== extra warm threads=1 (5 rounds, reported only)\n")
     output = duck_step(vm, duck, "extra warm", 15, b"SET threads = 1;\n.timer on\n" + queries * 5)
-    times = [leading_number(t.decode())
-             for t in re.findall(rb"Run Time \(s\): real ([0-9.]+)", output)]
+    times = [
+        leading_number(t.decode()) for t in re.findall(rb"Run Time \(s\): real ([0-9.]+)", output)
+    ]
     means = "== extra warm threads=1 mean of 5 rounds (real s)\n"
     for i in range(3):
         mine = times[i::3]
@@ -1177,23 +1590,41 @@ def duckdb_side(vm, sfx="", version=None, sha=None, tag=""):
     # results directory in it; a tag renames the files).
     append(log, "== results\n")
     export = read_bytes(f"{analytics}/duckdb-results.sql")
-    duck_step(vm, duck, "results export", 0,
-              export.replace(b".duckdb.csv'", f".duckdb{tag}.csv'".encode()))
+    duck_step(
+        vm,
+        duck,
+        "results export",
+        0,
+        export.replace(b".duckdb.csv'", f".duckdb{tag}.csv'".encode()),
+    )
     remove(f"{vm.out}/duckdb-step.tmp", f"{vm.out}/duckdb-sql.tmp")
     results = f"{vm.out}/analytics-results{sfx}"
     check = f"crosscheck{sfx}{tag}"
     with open(f"{vm.out}/{check}.txt", "w", encoding="utf-8") as f:
         f.write(f"duckdb {version}: compare-results.py --min-rows 1\n")
     for i in (1, 2, 3):
-        p = run(["python3", vm.compare, "--min-rows", "1", f"{results}/q{i}.rizzdb.csv",
-                 f"{results}/q{i}.duckdb{tag}.csv"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = run(
+            [
+                "python3",
+                vm.compare,
+                "--min-rows",
+                "1",
+                f"{results}/q{i}.rizzdb.csv",
+                f"{results}/q{i}.duckdb{tag}.csv",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
         with open(f"{vm.out}/{check}.txt", "ab") as f:
-            f.writelines(f"q{i}: ".encode() + line
-                         for line in (p.stdout or b"").splitlines(keepends=True))
+            f.writelines(
+                f"q{i}: ".encode() + line for line in (p.stdout or b"").splitlines(keepends=True)
+            )
         if p.returncode != 0:
-            die(vm, f"{check}: q{i} differs from DuckDB's or is missing "
-                    f"(exit {p.returncode}, {check}.txt)")
+            die(
+                vm,
+                f"{check}: q{i} differs from DuckDB's or is missing "
+                f"(exit {p.returncode}, {check}.txt)",
+            )
     upload(vm)
 
 
@@ -1202,8 +1633,9 @@ def duckdb_side(vm, sfx="", version=None, sha=None, tag=""):
 
 def md(path):
     """One value of the metadata server, None if the request fails."""
-    p = run(["curl", "-sf", "-H", "Metadata-Flavor: Google", f"{MD}/{path}"],
-            stdout=subprocess.PIPE)
+    p = run(
+        ["curl", "-sf", "-H", "Metadata-Flavor: Google", f"{MD}/{path}"], stdout=subprocess.PIPE
+    )
     if p.returncode != 0:
         return None
     return (p.stdout or b"").decode("utf-8", "replace").rstrip("\n")
@@ -1215,23 +1647,43 @@ def clone_repo(vm):
     (as the gateway's bootstrap, item 11): neither token is a command-line argument; curl
     reads the header from its standard input, git from its environment."""
     try:
-        p = must(run(["curl", "-sf", "-H", "Metadata-Flavor: Google",
-                      f"{MD}/instance/service-accounts/default/token"], stdout=subprocess.PIPE),
-                 "clone: the service account's token")
+        p = must(
+            run(
+                [
+                    "curl",
+                    "-sf",
+                    "-H",
+                    "Metadata-Flavor: Google",
+                    f"{MD}/instance/service-accounts/default/token",
+                ],
+                stdout=subprocess.PIPE,
+            ),
+            "clone: the service account's token",
+        )
         token = json.loads(p.stdout)["access_token"]
-        url = (f"https://secretmanager.googleapis.com/v1/projects/{vm.project}/secrets/"
-               f"{SECRET}/versions/latest:access")
-        p = must(run(["curl", "-sf", "-H", "@-", url],
-                     input=f"Authorization: Bearer {token}\n".encode(), stdout=subprocess.PIPE),
-                 "clone: the GitHub token of Secret Manager")
+        url = (
+            f"https://secretmanager.googleapis.com/v1/projects/{vm.project}/secrets/"
+            f"{SECRET}/versions/latest:access"
+        )
+        p = must(
+            run(
+                ["curl", "-sf", "-H", "@-", url],
+                input=f"Authorization: Bearer {token}\n".encode(),
+                stdout=subprocess.PIPE,
+            ),
+            "clone: the GitHub token of Secret Manager",
+        )
         github = base64.b64decode(json.loads(p.stdout)["payload"]["data"]).rstrip(b"\n")
     except (ValueError, LookupError, TypeError):
         # No detail: the answer may hold a token.
         raise SetupError("clone: an unexpected answer to a token request") from None
     basic = base64.b64encode(b"x-access-token:" + github).decode()
-    env = dict(os.environ, GIT_CONFIG_COUNT="1",
-               GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
-               GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}")
+    env = dict(
+        os.environ,
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
+    )
     must(run(["git", "clone", "-q", CLONE_URL, vm.repo], env=env), "git clone")
     must(run(["git", "-C", vm.repo, "checkout", "-q", vm.commit]), "git checkout")
 
@@ -1265,18 +1717,28 @@ def host_info(vm):
 
     machine = (md("instance/machine-type") or "").rsplit("/", 1)[-1]
     image = md("instance/image")
-    cpu = [line for line in output(["lscpu"]).splitlines()
-           if "Model name" in line or line.startswith("CPU(s)")]
+    cpu = [
+        line
+        for line in output(["lscpu"]).splitlines()
+        if "Model name" in line or line.startswith("CPU(s)")
+    ]
     if not cpu:
         raise SetupError("lscpu: no Model name or CPU(s) line")
     memory = output(["free", "-g"]).splitlines()[:2]
     disks = output(["lsblk", "-o", "NAME,MODEL,SIZE,ROTA,MOUNTPOINT"]).splitlines()
     mounts = run(["mount"], stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
     lines = [
-        f"commit: {vm.commit}", f"suite: {vm.suite}", f"machine: {machine}",
-        f"image: {'unknown' if image is None else image}", f"zone: {vm.zone}",
-        f"kernel: {os.uname().release}", f"ulimit_n: {open_files_limit()}",
-        *cpu, *memory, *disks, *(line for line in mounts.splitlines() if f"{vm.mnt}/" in line),
+        f"commit: {vm.commit}",
+        f"suite: {vm.suite}",
+        f"machine: {machine}",
+        f"image: {'unknown' if image is None else image}",
+        f"zone: {vm.zone}",
+        f"kernel: {os.uname().release}",
+        f"ulimit_n: {open_files_limit()}",
+        *cpu,
+        *memory,
+        *disks,
+        *(line for line in mounts.splitlines() if f"{vm.mnt}/" in line),
     ]
     with open(f"{vm.out}/host.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -1291,8 +1753,11 @@ def mount_disk(device, directory):
 def toolchain(path):
     """The channel of rust-toolchain.toml."""
     with open(path, encoding="utf-8") as f:
-        found = [m.group(1) + line[m.end():].rstrip("\n")
-                 for line in f if (m := re.match(r'channel = "(.*)"', line))]
+        found = [
+            m.group(1) + line[m.end() :].rstrip("\n")
+            for line in f
+            if (m := re.match(r'channel = "(.*)"', line))
+        ]
     return "\n".join(found)
 
 
@@ -1315,8 +1780,14 @@ def setup(vm):
         clone_repo(vm)
     os.chdir(vm.repo)
     script = must(run(["curl", "-sSf", "https://sh.rustup.rs"], stdout=subprocess.PIPE)).stdout
-    must(run(["sh", "-s", "--", "-y", "--profile", "minimal", "--default-toolchain", "none"],
-             input=script, stdout=subprocess.DEVNULL), "rustup's installer")
+    must(
+        run(
+            ["sh", "-s", "--", "-y", "--profile", "minimal", "--default-toolchain", "none"],
+            input=script,
+            stdout=subprocess.DEVNULL,
+        ),
+        "rustup's installer",
+    )
     # As `. $HOME/.cargo/env` (rustup writes it on the VM at run time): cargo on PATH.
     home = os.environ["HOME"]
     if not os.path.exists(f"{home}/.cargo/env"):
@@ -1324,13 +1795,28 @@ def setup(vm):
     path = os.environ.get("PATH", "")
     if f"{home}/.cargo/bin" not in path.split(":"):
         os.environ["PATH"] = f"{home}/.cargo/bin:{path}"
-    must(run(["rustup", "toolchain", "install", toolchain("rust-toolchain.toml"),
-              "--profile", "minimal"], stdout=subprocess.DEVNULL))
+    must(
+        run(
+            [
+                "rustup",
+                "toolchain",
+                "install",
+                toolchain("rust-toolchain.toml"),
+                "--profile",
+                "minimal",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+    )
     t0 = int(time.time())
     must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench"]))
     append(f"{vm.out}/host.txt", f"build_seconds: {int(time.time()) - t0}\n")
-    must(run(["cargo", "build", "--release", "-q", "-p", "rizzdb-bench", "--features", "verify"],
-             env=dict(os.environ, CARGO_TARGET_DIR="target/verify")))
+    must(
+        run(
+            ["cargo", "build", "--release", "-q", "-p", "rizzdb-bench", "--features", "verify"],
+            env=dict(os.environ, CARGO_TARGET_DIR="target/verify"),
+        )
+    )
     upload(vm)
 
 
@@ -1408,8 +1894,11 @@ def main(argv):
         run_suite(Vm(dry=True, out="/tmp/dry"), name)
         return 0
     if not on_compute_engine():
-        print("gce_startup: not a Compute Engine VM; refusing to format disks and delete the "
-              "instance (a dry run: RIZZDB_SUITE_DRY=1)", file=sys.stderr)
+        print(
+            "gce_startup: not a Compute Engine VM; refusing to format disks and delete the "
+            "instance (a dry run: RIZZDB_SUITE_DRY=1)",
+            file=sys.stderr,
+        )
         return 2
     os.environ["HOME"] = "/root"
     return vm_main(Vm())

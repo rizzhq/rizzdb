@@ -8,6 +8,7 @@ gateway: launches it for a deployed demo image and prints its results.
   cloudrun_job.py render --demo-image IMAGE --tag TAG   > cloudbuild.yaml   (by hand, gcloud)
   cloudrun_job.py summary < log.json                    (gcloud logging read ... --format=json)
 """
+
 import argparse
 import base64
 import gzip
@@ -37,8 +38,10 @@ def sources(here):
 def archive(here=HERE):
     """The job's sources as a tar.gz (the same bytes for the same sources)."""
     raw = io.BytesIO()
-    with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped, \
-            tarfile.open(fileobj=zipped, mode="w") as tar:
+    with (
+        gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped,
+        tarfile.open(fileobj=zipped, mode="w") as tar,
+    ):
         for name in sources(here):
             data = (here / name).read_bytes()
             info = tarfile.TarInfo(name)
@@ -84,12 +87,15 @@ def figure(line):
         return line["first_ms"], f"open {line['open_ms']}, warm {line['warm_ms']}"
     if mode == "probe-stride":
         widest = line["strides"][0]
-        note = "; ".join(f"{part['stride'] >> 10}K: {sorted(part['ms'])[len(part['ms']) // 2]}"
-                         for part in line["strides"])
+        note = "; ".join(
+            f"{part['stride'] >> 10}K: {sorted(part['ms'])[len(part['ms']) // 2]}"
+            for part in line["strides"]
+        )
         return round(sum(widest["ms"]), 1), f"median read ms by distance: {note}"
     if mode == "probe-touch":
-        note = "; ".join(f"{part['per_file']} per file ({part['reads']}): {part['ms']}"
-                         for part in line["touch"])
+        note = "; ".join(
+            f"{part['per_file']} per file ({part['reads']}): {part['ms']}" for part in line["touch"]
+        )
         return line["touch"][0]["ms"], f"ms by regions touched: {note}"
     first = line["first"]
     note = f"{first['reads']} reads in {first['files']} files, max {first['max_ms']}"
@@ -135,8 +141,12 @@ def gateway_call(path, body=None, opener=urllib.request.urlopen):
 
 def launch_body(run, commit, tasks, here=HERE):
     """The body of `POST /jobs`."""
-    return {"run": run, "commit": commit, "tasks": tasks,
-            "src": base64.b64encode(archive(here)).decode("ascii")}
+    return {
+        "run": run,
+        "commit": commit,
+        "tasks": tasks,
+        "src": base64.b64encode(archive(here)).decode("ascii"),
+    }
 
 
 def wait_for(run, call=gateway_call, sleep=time.sleep, tries=120):
@@ -148,8 +158,11 @@ def wait_for(run, call=gateway_call, sleep=time.sleep, tries=120):
             raise SystemExit(f"cloudrun_job: GET /jobs/{run}: HTTP {status} {answer}")
         if answer.get("done"):
             break
-        print(f"build {answer.get('build')}, execution {answer.get('execution')}, "
-              f"{len(answer.get('results', []))} results", file=sys.stderr)
+        print(
+            f"build {answer.get('build')}, execution {answer.get('execution')}, "
+            f"{len(answer.get('results', []))} results",
+            file=sys.stderr,
+        )
         sleep(15)
     return answer
 
@@ -162,8 +175,10 @@ def report(answer, as_json, as_lines=False):
     if as_json:
         print(json.dumps(answer, indent=1))
         return
-    print(f"run {answer['run']} (demo image {answer['commit'][:7]}): build {answer['build']}, "
-          f"execution {answer['execution']}, {len(answer['results'])} of {answer['tasks']} results\n")
+    print(
+        f"run {answer['run']} (demo image {answer['commit'][:7]}): build {answer['build']}, "
+        f"execution {answer['execution']}, {len(answer['results'])} of {answer['tasks']} results\n"
+    )
     print(summary([{"jsonPayload": line} for line in answer["results"]]))
 
 
@@ -173,8 +188,12 @@ def main(argv):
     launch = sub.add_parser("launch")
     launch.add_argument("--run", required=True)
     launch.add_argument("--commit", required=True, help="40 hex: a deployed demo image")
-    launch.add_argument("--job", choices=sorted(JOBS), default="cloudrun-job",
-                        help="cloudrun-job: first requests of the demo; compare: the engine comparison")
+    launch.add_argument(
+        "--job",
+        choices=sorted(JOBS),
+        default="cloudrun-job",
+        help="cloudrun-job: first requests of the demo; compare: the engine comparison",
+    )
     launch.add_argument("--tasks", type=int, help="default: the job's modes times its repeats")
     res = sub.add_parser("results")
     res.add_argument("--run", required=True)
@@ -194,7 +213,9 @@ def main(argv):
     else:
         if args.cmd == "launch":
             tasks = args.tasks or JOBS[args.job]
-            status, answer = gateway_call("/jobs", launch_body(args.run, args.commit, tasks, HERE.parent / args.job))
+            status, answer = gateway_call(
+                "/jobs", launch_body(args.run, args.commit, tasks, HERE.parent / args.job)
+            )
             if status != 202:
                 raise SystemExit(f"cloudrun_job: POST /jobs: HTTP {status} {answer}")
             print(f"launched: {answer}", file=sys.stderr)

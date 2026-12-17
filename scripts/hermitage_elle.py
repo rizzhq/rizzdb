@@ -138,7 +138,9 @@ def verify_elle_si_history(
         for idx, v in enumerate(lst):
             if v in aborted_vals:
                 wt, _ = aborted_vals[v]
-                violations.append(f"G1a(final): aborted/reverted value {v} (T{wt}) present in final[{k}]")
+                violations.append(
+                    f"G1a(final): aborted/reverted value {v} (T{wt}) present in final[{k}]"
+                )
             if v in pos_map:
                 violations.append(f"duplicate value {v} in final[{k}]={lst}")
             pos_map[v] = idx
@@ -229,7 +231,11 @@ def verify_elle_si_history(
             if next_idx < len(fin):
                 nxt_v = fin[next_idx]
                 w_nxt = committed_writer.get(nxt_v)
-                if w_nxt is not None and w_nxt[0] != t.txn_id and (t.txn_id, w_nxt[0]) not in seen_rw:
+                if (
+                    w_nxt is not None
+                    and w_nxt[0] != t.txn_id
+                    and (t.txn_id, w_nxt[0]) not in seen_rw
+                ):
                     seen_rw.add((t.txn_id, w_nxt[0]))
                     rw_edges.append((t.txn_id, w_nxt[0], f"rw(k={k})"))
 
@@ -286,9 +292,7 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
             c1.execute(f"UPDATE {tbl} SET val = 11 WHERE id = 1")
             c2_state_box: list[str] = ["OK"]
 
-            def _g0_c2(
-                conn: Any = c2, table: str = tbl, box: list[str] = c2_state_box
-            ) -> None:
+            def _g0_c2(conn: Any = c2, table: str = tbl, box: list[str] = c2_state_box) -> None:
                 try:
                     conn.execute(f"UPDATE {table} SET val = 12 WHERE id = 1")
                     conn.execute(f"UPDATE {table} SET val = 22 WHERE id = 2")
@@ -385,24 +389,16 @@ def run_hermitage_suite(psycopg_mod: Any, rizz_dsn: str, res: Any) -> None:
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
             psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
         ):
-            ord_before = c1.execute(
-                f"SELECT id FROM {tbl} WHERE val >= 15 ORDER BY id"
-            ).fetchall()
-            bm_before = c1.execute(
-                f"SELECT id FROM {tbl} WHERE tag = 'b' ORDER BY id"
-            ).fetchall()
+            ord_before = c1.execute(f"SELECT id FROM {tbl} WHERE val >= 15 ORDER BY id").fetchall()
+            bm_before = c1.execute(f"SELECT id FROM {tbl} WHERE tag = 'b' ORDER BY id").fetchall()
             scan_before = c1.execute(
                 f"SELECT id FROM {tbl} WHERE val % 10 = 0 ORDER BY id"
             ).fetchall()
             c2.execute(f"INSERT INTO {tbl} VALUES (3, 30, 'b')")
             c2.execute(f"UPDATE {tbl} SET val = 25, tag = 'b' WHERE id = 1")
             c2.commit()
-            ord_after = c1.execute(
-                f"SELECT id FROM {tbl} WHERE val >= 15 ORDER BY id"
-            ).fetchall()
-            bm_after = c1.execute(
-                f"SELECT id FROM {tbl} WHERE tag = 'b' ORDER BY id"
-            ).fetchall()
+            ord_after = c1.execute(f"SELECT id FROM {tbl} WHERE val >= 15 ORDER BY id").fetchall()
+            bm_after = c1.execute(f"SELECT id FROM {tbl} WHERE tag = 'b' ORDER BY id").fetchall()
             scan_after = c1.execute(
                 f"SELECT id FROM {tbl} WHERE val % 10 = 0 ORDER BY id"
             ).fetchall()

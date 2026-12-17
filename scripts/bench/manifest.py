@@ -45,8 +45,10 @@ def run_list(path: Path) -> tuple[list[str], set[str]]:
         body = json.loads(path.read_text(encoding="utf-8"))
         active = [a for a in body["active"] if a["status"] != "TERMINATED"]
         for a in active:
-            print(f"manifest: VM {a['name']} ({a['status']}, run {a['run']}) is active",
-                  file=sys.stderr)
+            print(
+                f"manifest: VM {a['name']} ({a['status']}, run {a['run']}) is active",
+                file=sys.stderr,
+            )
         runs = [run for run in body["runs"]]
         return runs, {str(a["run"]) for a in active}
     except (ValueError, KeyError, TypeError, OSError):
@@ -75,8 +77,13 @@ def bad_lines(lines: list[str]) -> list[str]:
     bad = []
     for n, line in enumerate(lines, 1):
         f = line.split("\t")
-        if (len(f) != 4 or not f[0] or not f[1] or not re.fullmatch(r"[0-9]+", f[2])
-                or not re.fullmatch(r"[0-9a-f]{64}", f[3])):
+        if (
+            len(f) != 4
+            or not f[0]
+            or not f[1]
+            or not re.fullmatch(r"[0-9]+", f[2])
+            or not re.fullmatch(r"[0-9a-f]{64}", f[3])
+        ):
             bad.append(f"{n}: {line}")
     return bad
 
@@ -125,8 +132,10 @@ def build(out: Path, work: Path) -> int:
         shown = Path(out).resolve().relative_to(ROOT)
     except ValueError:
         shown = out
-    print(f"manifest: {len(runs)} runs, {len(lines)} files into {shown}"
-          + (f"; skipped the active run(s) {', '.join(skipped)}" if skipped else ""))
+    print(
+        f"manifest: {len(runs)} runs, {len(lines)} files into {shown}"
+        + (f"; skipped the active run(s) {', '.join(skipped)}" if skipped else "")
+    )
     return 0
 
 

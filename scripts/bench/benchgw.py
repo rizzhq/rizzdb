@@ -55,7 +55,9 @@ def _ssl_context() -> ssl.SSLContext:
 
 def _opener() -> urllib.request.OpenerDirector:
     # The default handlers: HTTPS_PROXY / NO_PROXY from the environment, reusing the loaded CA bundle.
-    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_ssl_context()))
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=_ssl_context())
+    )
 
 
 def _request(url: str) -> urllib.request.Request:

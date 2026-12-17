@@ -123,15 +123,11 @@ class OracleAtTests(unittest.TestCase):
         found = mod.findings(mod.ORACLES["type"], log)
         self.assertEqual(
             found,
-            [
-                "column 0: described Numeric(4, 2), value 3.000\n  SQL: SELECT 1.25 * 2.40"
-            ],
+            ["column 0: described Numeric(4, 2), value 3.000\n  SQL: SELECT 1.25 * 2.40"],
         )
 
     def test_report_compares_consecutive_commits(self) -> None:
-        a = mod.Outcome(
-            "a" * 40, "ran", found=["X case 1: cap\n  SQL: s", "X case 2: cap"]
-        )
+        a = mod.Outcome("a" * 40, "ran", found=["X case 1: cap\n  SQL: s", "X case 2: cap"])
         b = mod.Outcome("b" * 40, "ran", found=["X case 2: cap", "Y case 9: crash"])
         c = mod.Outcome("c" * 40, "port failed", "the wiring does not apply")
         d = mod.Outcome("d" * 40, "ran", "no test matched: the run checked nothing")

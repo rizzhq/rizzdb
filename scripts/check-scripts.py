@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Lints the repository's scripts: `bash -n` and `shellcheck` on every `scripts/**/*.sh`
 (skipped when none is left), and no tracked shell file beyond the listed entry shims;
-`ruff check` and a byte-compile (into a temporary directory, nothing written beside the sources)
-on every `scripts/**/*.py`, the bench gateway's included; then every `*_test.py` unit test under
-`scripts/tests/`. A missing tool is an error, never a silent skip. Run it when `scripts/`
-changes (CI: `.github/workflows/scripts.yml`).
+`ruff check`, `ruff format --check`, and a byte-compile (into a temporary directory, nothing
+written beside the sources) on every `scripts/**/*.py`, the bench gateway's included; then every
+`*_test.py` unit test under `scripts/tests/`. A missing tool is an error, never a silent skip.
+Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
 
 CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
 `shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
@@ -56,7 +56,10 @@ def main() -> int:
 
     # docs/development-process.md, "Tooling": no shell beyond the listed entry shims.
     tracked = subprocess.run(
-        ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"], check=False, capture_output=True, text=True
+        ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"],
+        check=False,
+        capture_output=True,
+        text=True,
     )
     if tracked.returncode != 0:
         print("check-scripts: git ls-files failed", file=sys.stderr)
@@ -70,7 +73,9 @@ def main() -> int:
             )
             failed = True
         elif len((ROOT / name).read_text(encoding="utf-8").splitlines()) > SHIM_MAX_LINES:
-            print(f"check-scripts: {name}: a shim has at most {SHIM_MAX_LINES} lines", file=sys.stderr)
+            print(
+                f"check-scripts: {name}: a shim has at most {SHIM_MAX_LINES} lines", file=sys.stderr
+            )
             failed = True
     shell_files = sorted(p for p in (ROOT / "scripts").rglob("*.sh") if p.is_file())
     if shell_files:
@@ -97,9 +102,24 @@ def main() -> int:
         print("check-scripts: no Python files found under scripts/", file=sys.stderr)
         return 1
     python_files += own_python
-    if subprocess.run(["ruff", "check", "--no-cache", str(gateway),
-                       *map(str, own_python)], check=False).returncode != 0:
+    if (
+        subprocess.run(
+            ["ruff", "check", "--no-cache", str(gateway), *map(str, own_python)], check=False
+        ).returncode
+        != 0
+    ):
         print("check-scripts: ruff check failed", file=sys.stderr)
+        failed = True
+    if (
+        subprocess.run(
+            ["ruff", "format", "--check", "--no-cache", str(gateway), *map(str, own_python)],
+            check=False,
+        ).returncode
+        != 0
+    ):
+        print(
+            "check-scripts: ruff format --check failed (run: ruff format scripts/)", file=sys.stderr
+        )
         failed = True
     with tempfile.TemporaryDirectory() as cache:
         for i, f in enumerate(python_files):
@@ -109,14 +129,18 @@ def main() -> int:
                 print(e.msg, file=sys.stderr)
                 print(f"check-scripts: py_compile failed: {rel(f)}", file=sys.stderr)
                 failed = True
-        print(f"check-scripts: ruff and py_compile on {len(python_files)} Python files")
+        print(
+            f"check-scripts: ruff check, ruff format --check, and py_compile on {len(python_files)} Python files"
+        )
 
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         env.pop("PYTHONPYCACHEPREFIX", None)
 
         def run_test(script: Path) -> tuple[Path, int, float, str, str]:
             t0 = time.monotonic()
-            proc = subprocess.run([py, str(script)], env=env, capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                [py, str(script)], env=env, capture_output=True, text=True, check=False
+            )
             return script, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
 
         test_files = sorted((ROOT / "scripts" / "tests").glob("*_test.py"))
@@ -138,7 +162,9 @@ def main() -> int:
                 if elapsed >= SLOW_SCRIPT_TEST_SECONDS:
                     slow.append((script.name, elapsed))
         if slow:
-            items = ", ".join(f"{name} {sec:.2f}s" for name, sec in sorted(slow, key=lambda x: x[1], reverse=True))
+            items = ", ".join(
+                f"{name} {sec:.2f}s" for name, sec in sorted(slow, key=lambda x: x[1], reverse=True)
+            )
             print(
                 f"check-scripts: note: slow script test module(s) >= {SLOW_SCRIPT_TEST_SECONDS:.1f}s "
                 f"({items}) — prefer in-process unit tests (docs/testing.md)"
@@ -152,7 +178,10 @@ def main() -> int:
         print("check-scripts: ok")
         print("shellcheck: SKIPPED")
         return 0
-    if shell_files and subprocess.run(["shellcheck", *map(str, shell_files)], check=False).returncode != 0:
+    if (
+        shell_files
+        and subprocess.run(["shellcheck", *map(str, shell_files)], check=False).returncode != 0
+    ):
         print("check-scripts: shellcheck failed", file=sys.stderr)
         failed = True
     if failed:

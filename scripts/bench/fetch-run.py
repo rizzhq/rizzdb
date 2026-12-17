@@ -47,7 +47,9 @@ def main(argv: list[str]) -> int:
     if not benchgw.RUN_RE.fullmatch(run):
         print(benchgw.RUN_USAGE, file=sys.stderr)
         return 2
-    dest = argv[1] if len(argv) > 1 and argv[1] else str(benchgw.ROOT / "docs/experiments/raw" / run)
+    dest = (
+        argv[1] if len(argv) > 1 and argv[1] else str(benchgw.ROOT / "docs/experiments/raw" / run)
+    )
     try:
         files = benchgw.fetch_run(run, dest)
     except benchgw.FetchError as e:

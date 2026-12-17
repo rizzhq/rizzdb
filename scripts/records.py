@@ -188,8 +188,10 @@ def next_issue(records: list[Record]) -> Record | None:
     done = {r.id for r in issues if r.status == "done"}
     ms = active_milestone(records)
     ready = [
-        r for r in issues
-        if r.status == "planned" and all(d in done for d in r.refs("depends"))
+        r
+        for r in issues
+        if r.status == "planned"
+        and all(d in done for d in r.refs("depends"))
         and (r.priority == "P0" or (ms and r.fields.get("milestone") == ms))
     ]
     return min(ready, key=lambda r: (r.priority, *_issue_order_key(r)), default=None)
@@ -232,8 +234,12 @@ def check(records: list[Record]) -> list[str]:
             value = r.fields[key]
             listed = REF.sub("", value.strip("[]")).replace(",", "").strip()
             if key == "milestone":
-                if value.startswith("[") or len(r.refs(key)) != 1 or listed \
-                        or not r.refs(key)[0].startswith(prefix):
+                if (
+                    value.startswith("[")
+                    or len(r.refs(key)) != 1
+                    or listed
+                    or not r.refs(key)[0].startswith(prefix)
+                ):
                     errs.append(f"milestone is not one {prefix}-NNNN")
             elif listed or any(not x.startswith(prefix) for x in r.refs(key)):
                 form = "ISS-XXXX" if prefix == "ISS" else f"{prefix}-NNNN"
@@ -303,7 +309,8 @@ def check_adr_placeholders(records: list[Record]) -> list[str]:
     return [
         f"adr/{r.path.name}: still contains template placeholder text"
         for r in records
-        if r.kind is ADR and any(p in r.body for p in ADR_PLACEHOLDERS)
+        if r.kind is ADR
+        and any(p in r.body for p in ADR_PLACEHOLDERS)
         and not (r.status == "proposed" and set(r.refs("issues")) & open_issues)
     ]
 
@@ -356,10 +363,14 @@ def check_commits(records: list[Record], commits: list[tuple[str, list[str]]]) -
         if not m or status.get(m.group(1)) != "planned":
             continue
         own = f"docs/issues/{m.group(1)[4:]}-"
-        if any(p.startswith(own) for p in paths) and all(p.startswith("docs/issues/") for p in paths):
+        if any(p.startswith(own) for p in paths) and all(
+            p.startswith("docs/issues/") for p in paths
+        ):
             continue
-        errors.append(f"commit {subject!r} works on {m.group(1)}, which is planned: "
-                      f"scripts/records.py issue start {m.group(1)}")
+        errors.append(
+            f"commit {subject!r} works on {m.group(1)}, which is planned: "
+            f"scripts/records.py issue start {m.group(1)}"
+        )
     return errors
 
 
@@ -368,14 +379,20 @@ def unpushed_commits(root: Path = ROOT, fallback_head: bool = True) -> list[tupl
     `fallback_head` is True and that range is empty or unknown, e.g. on a shallow CI checkout).
     Shallow-boundary commits (parent truncated by e.g. `fetch-depth: 1`) are skipped because
     `git show` diffs them against the empty tree and lists every file in the repository."""
+
     def git(*args: str) -> list[str] | None:
-        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                           check=False)
+        p = subprocess.run(
+            ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
+        )
         return p.stdout.splitlines() if p.returncode == 0 else None
+
     shallow_lines = git("rev-parse", "--git-path", "shallow") or []
     shallow_file = (root / shallow_lines[0]) if shallow_lines else None
-    shallow = (set(shallow_file.read_text(encoding="utf-8").splitlines())
-               if shallow_file and shallow_file.is_file() else set())
+    shallow = (
+        set(shallow_file.read_text(encoding="utf-8").splitlines())
+        if shallow_file and shallow_file.is_file()
+        else set()
+    )
     shas = git("rev-list", "origin/main..HEAD")
     if not shas and fallback_head:
         shas = git("rev-parse", "HEAD")
@@ -398,8 +415,9 @@ def start(records: list[Record], rid: str) -> tuple[Path, list[str]]:
     if r.status != "planned":
         raise ValueError(f"{rid} is {r.status}, not planned")
     text = r.path.read_text(encoding="utf-8")
-    r.path.write_text(text.replace("\nstatus: planned\n", "\nstatus: in-progress\n", 1),
-                      encoding="utf-8")
+    r.path.write_text(
+        text.replace("\nstatus: planned\n", "\nstatus: in-progress\n", 1), encoding="utf-8"
+    )
     others = [x.id for x in records if x.kind is ISSUE and x.status == "in-progress"]
     return r.path, others
 
@@ -424,7 +442,8 @@ def close(records: list[Record], rid: str, today: str | None = None) -> Path:
 
 def _milestone_open_issues(records: list[Record], mid: str) -> list[str]:
     return [
-        x.id for x in records
+        x.id
+        for x in records
         if x.kind is ISSUE and x.fields.get("milestone") == mid and x.status != "done"
     ]
 
@@ -443,8 +462,9 @@ def review_milestone(records: list[Record], mid: str) -> Path:
         if f"\n{section}\n" not in r.body:
             raise ValueError(f"{mid} has no '{section}' section")
     text = r.path.read_text(encoding="utf-8")
-    r.path.write_text(text.replace("\nstatus: active\n", "\nstatus: in-review\n", 1),
-                      encoding="utf-8")
+    r.path.write_text(
+        text.replace("\nstatus: active\n", "\nstatus: in-review\n", 1), encoding="utf-8"
+    )
     return r.path
 
 
@@ -532,8 +552,9 @@ def check_suggestions(text: str, ids: set[str]) -> list[str]:
     return errors
 
 
-def add_suggestion(path: Path, context: str, text: str, ids: set[str],
-                   today: str | None = None) -> str:
+def add_suggestion(
+    path: Path, context: str, text: str, ids: set[str], today: str | None = None
+) -> str:
     """Append a dated entry under `## Open` in docs/suggestions.md and return the line written."""
     ctx = " ".join(context.split())
     body = " ".join(text.split())
@@ -628,14 +649,18 @@ def parse_review(path: Path) -> Review:
     if has_fm:
         status = fields.get("status", "")
         if not status:
-            errors.append(f"{path.name}: front matter missing 'status' ({'/'.join(REVIEW_STATUSES)})")
+            errors.append(
+                f"{path.name}: front matter missing 'status' ({'/'.join(REVIEW_STATUSES)})"
+            )
             status = "triaged" if has_triage else "open"
         elif status not in REVIEW_STATUSES:
             errors.append(
                 f"{path.name}: invalid review status {status!r} (expected {'/'.join(REVIEW_STATUSES)})"
             )
         if "date" in fields and not REVIEW_DATE.match(fields["date"]):
-            errors.append(f"{path.name}: invalid review date {fields['date']!r} (expected YYYY-MM-DD)")
+            errors.append(
+                f"{path.name}: invalid review date {fields['date']!r} (expected YYYY-MM-DD)"
+            )
         if status == "triaged" and not has_triage:
             errors.append(f"{path.name}: status is 'triaged' without a '## Triage' section")
         elif status == "open" and has_triage:
@@ -734,7 +759,9 @@ def link_issue_adr(issue_path: Path, adr_id: str) -> bool:
     return link_front_matter_list(issue_path, "adrs", adr_id)
 
 
-def _parse_issue_ids(raw: str, issues_records: list[Record] | None) -> tuple[list[str], list[Record]]:
+def _parse_issue_ids(
+    raw: str, issues_records: list[Record] | None
+) -> tuple[list[str], list[Record]]:
     issue_ids = REF.findall(raw)
     leftover = REF.sub("", raw).replace(",", "").strip()
     if not issue_ids or leftover or any(not i.startswith("ISS-") for i in issue_ids):
@@ -749,8 +776,13 @@ def _parse_issue_ids(raw: str, issues_records: list[Record] | None) -> tuple[lis
     return issue_ids, linked
 
 
-def amend_adr(records: list[Record], adr_id: str, raw_issues: str,
-              issues_records: list[Record], today: str | None = None) -> Path:
+def amend_adr(
+    records: list[Record],
+    adr_id: str,
+    raw_issues: str,
+    issues_records: list[Record],
+    today: str | None = None,
+) -> Path:
     """Append a dated amendment stub to `adr_id` and cross-link the ADR and issue front matters."""
     adr_rec = next((x for x in records if x.kind is ADR and x.id == adr_id), None)
     if adr_rec is None:
@@ -777,8 +809,12 @@ def working_paths(root: Path = ROOT) -> list[str]:
     Never falls back to `HEAD` when `origin/main..HEAD` is empty, avoiding false positives from
     the previous commit."""
     paths: set[str] = {p for _, ps in unpushed_commits(root, fallback_head=False) for p in ps}
-    p = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
-                       capture_output=True, text=True, check=False)
+    p = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if p.returncode == 0:
         for line in p.stdout.splitlines():
             if len(line) > 3:
@@ -791,9 +827,12 @@ def working_paths(root: Path = ROOT) -> list[str]:
 COMPAT_ADRS = {"ADR-0026", "ADR-0058", "ADR-0062"}
 
 
-def close_reminders(record: Record, open_suggestions: int,
-                    paths: list[str] | None = None,
-                    records: list[Record] | None = None) -> list[str]:
+def close_reminders(
+    record: Record,
+    open_suggestions: int,
+    paths: list[str] | None = None,
+    records: list[Record] | None = None,
+) -> list[str]:
     """Non-blocking closeout reminders for ADR coverage, suggestion box, and milestone hygiene."""
     notes: list[str] = []
     if not record.refs("adrs"):
@@ -834,7 +873,10 @@ def remote_record_files(kind: Kind, fetch: bool = True) -> tuple[list[str], str 
         try:
             p = subprocess.run(
                 ["git", "-C", str(ROOT), "fetch", "--quiet", "origin", "main"],
-                capture_output=True, text=True, check=False, timeout=10,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
             )
             if p.returncode != 0:
                 detail = p.stderr.strip() or f"exit {p.returncode}"
@@ -844,21 +886,29 @@ def remote_record_files(kind: Kind, fetch: bool = True) -> tuple[list[str], str 
     try:
         p = subprocess.run(
             ["git", "-C", str(ROOT), "ls-tree", "--name-only", "origin/main", f"{rel_dir}/"],
-            capture_output=True, text=True, check=False, timeout=5,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return [], warning
     if p.returncode != 0:
         return [], warning
     names = [
-        Path(line).name for line in p.stdout.splitlines()
+        Path(line).name
+        for line in p.stdout.splitlines()
         if line.endswith(".md") and Path(line).name not in IGNORED_FILES
     ]
     return names, warning
 
 
 def _seq_numbers(records: list[Record], extra_names: Iterable[str] = ()) -> list[int]:
-    nums = [int(r.id.split("-", 1)[1]) for r in records if "-" in r.id and r.id.split("-", 1)[1].isdigit()]
+    nums = [
+        int(r.id.split("-", 1)[1])
+        for r in records
+        if "-" in r.id and r.id.split("-", 1)[1].isdigit()
+    ]
     for name in extra_names:
         m = SEQ_NAME.fullmatch(name)
         if m:
@@ -879,8 +929,12 @@ def new_issue_code(existing_ids: set[str], rng: Callable[[str], str] = secrets.c
     raise RuntimeError("failed to generate a unique issue id")
 
 
-def next_id(kind: Kind, records: list[Record], extra_names: Iterable[str] = (),
-            rng: Callable[[str], str] = secrets.choice) -> str:
+def next_id(
+    kind: Kind,
+    records: list[Record],
+    extra_names: Iterable[str] = (),
+    rng: Callable[[str], str] = secrets.choice,
+) -> str:
     if kind.sequential:
         return f"{kind.prefix}-{next_seq_id(records, extra_names):04d}"
     existing = {r.id for r in records}
@@ -904,7 +958,13 @@ def table(records: list[Record]) -> str:
         )
         head = ("id", "status", "pri", "milestone", "depends")
         cols = [
-            (r.id, r.status, r.priority or "-", r.fields.get("milestone", "-"), ",".join(r.refs("depends")))
+            (
+                r.id,
+                r.status,
+                r.priority or "-",
+                r.fields.get("milestone", "-"),
+                ",".join(r.refs("depends")),
+            )
             for r in records
         ]
     elif records and records[0].kind is MILESTONE:
@@ -922,7 +982,9 @@ def table(records: list[Record]) -> str:
                 r.id,
                 r.status,
                 r.fields.get("created", ""),
-                ",".join(r.refs("superseded-by") + r.refs("superseded-in-part-by") + r.refs("amended-by")),
+                ",".join(
+                    r.refs("superseded-by") + r.refs("superseded-in-part-by") + r.refs("amended-by")
+                ),
             )
             for r in records
         ]
@@ -948,11 +1010,17 @@ def ref_list(items: list[str]) -> str:
     return "[" + ", ".join(items) + "]"
 
 
-def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
-        directory: Path | None = None, today: str | None = None,
-        issues_records: list[Record] | None = None,
-        extra_names: Iterable[str] = (),
-        rng: Callable[[str], str] = secrets.choice) -> Path:
+def new(
+    kind: Kind,
+    records: list[Record],
+    title: str,
+    options: dict[str, str],
+    directory: Path | None = None,
+    today: str | None = None,
+    issues_records: list[Record] | None = None,
+    extra_names: Iterable[str] = (),
+    rng: Callable[[str], str] = secrets.choice,
+) -> Path:
     if not title.strip() or title.startswith("-"):
         raise ValueError(f"invalid title {title!r} (empty or starts with '-')")
     rid = next_id(kind, records, extra_names=extra_names, rng=rng)
@@ -972,13 +1040,32 @@ def new(kind: Kind, records: list[Record], title: str, options: dict[str, str],
         lines.append("depends: " + ref_list(depends))
         if options.get("split-from"):
             lines.append(f"split-from: {options['split-from']}")
-        lines += [f"created: {date}", "---", "", f"# {rid} — {title}", "", "## Goal", "",
-                  "What is wrong or missing now, with the figure or case that shows it, and what",
-                  "will be true when the issue closes.", ""]
+        lines += [
+            f"created: {date}",
+            "---",
+            "",
+            f"# {rid} — {title}",
+            "",
+            "## Goal",
+            "",
+            "What is wrong or missing now, with the figure or case that shows it, and what",
+            "will be true when the issue closes.",
+            "",
+        ]
     elif kind is MILESTONE:
-        lines += ["status: planned", f"created: {date}", "---", "", f"# {rid} — {title}", "",
-                  "## Goal", "", "Why this milestone, and what will be true at its end. Exit criteria",
-                  "and a protocol are set with the user before it becomes active.", ""]
+        lines += [
+            "status: planned",
+            f"created: {date}",
+            "---",
+            "",
+            f"# {rid} — {title}",
+            "",
+            "## Goal",
+            "",
+            "Why this milestone, and what will be true at its end. Exit criteria",
+            "and a protocol are set with the user before it becomes active.",
+            "",
+        ]
     else:
         adr_status = "proposed" if options.get("proposed") else "accepted"
         lines += [f"status: {adr_status}", f"created: {date}"]
@@ -1105,7 +1192,8 @@ def main(argv: list[str]) -> int:
             if milestone == "active":
                 milestone = active_milestone(load(MILESTONE)) or "-"
             chosen = [
-                r for r in records
+                r
+                for r in records
                 if (everything or statuses or r.status not in CLOSED)
                 and (not statuses or r.status in statuses.split(","))
                 and (not priority or r.priority == priority)
@@ -1114,14 +1202,18 @@ def main(argv: list[str]) -> int:
             print(table(chosen) if chosen else "(none)")
         elif cmd == "next" and kind is ISSUE:
             r = next_issue(load(ISSUE) + load(MILESTONE))
-            print(f"{r.path.relative_to(ROOT)}  {r.id} — {r.title}" if r else "(none: ask the user)")
+            print(
+                f"{r.path.relative_to(ROOT)}  {r.id} — {r.title}" if r else "(none: ask the user)"
+            )
         elif cmd == "start" and kind is ISSUE:
             if len(args) != 1:
                 raise ValueError("start takes one ISS-XXXX")
             path, others = start(records, args[0])
             print(path.relative_to(ROOT))
             if others:
-                print(f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr)
+                print(
+                    f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr
+                )
         elif cmd == "close" and kind is ISSUE:
             if len(args) != 1:
                 raise ValueError("close takes one ISS-XXXX")
@@ -1215,7 +1307,9 @@ def main(argv: list[str]) -> int:
                 value = option(args, f"--{name}")
                 if value is not None:
                     options[name] = value
-            if options.get("milestone") and options["milestone"] not in {r.id for r in load(MILESTONE)}:
+            if options.get("milestone") and options["milestone"] not in {
+                r.id for r in load(MILESTONE)
+            }:
                 raise ValueError(f"milestone {options['milestone']!r} does not exist")
             unknown = [a for a in args if a.startswith("-")]
             if unknown:
@@ -1224,13 +1318,21 @@ def main(argv: list[str]) -> int:
                 raise ValueError("new takes one TITLE")
             issues_records = load(ISSUE) if kind is ADR and options.get("issue") else None
             remote_names = _remote_names_for_alloc(kind, records)
-            path = new(kind, records, args[0], options, issues_records=issues_records,
-                       extra_names=remote_names)
+            path = new(
+                kind,
+                records,
+                args[0],
+                options,
+                issues_records=issues_records,
+                extra_names=remote_names,
+            )
             print(path.relative_to(ROOT))
             parent = options.get("split-from")
             if parent and {r.id: r.status for r in records}.get(parent) == "planned":
-                print(f"note: {parent} is planned; run `scripts/records.py issue start {parent}` "
-                      f"before committing the split, whose subject ends ({parent})")
+                print(
+                    f"note: {parent} is planned; run `scripts/records.py issue start {parent}` "
+                    f"before committing the split, whose subject ends ({parent})"
+                )
         else:
             raise ValueError(f"unknown command {cmd!r}")
     except ValueError as e:
@@ -1241,4 +1343,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
-

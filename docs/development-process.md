@@ -241,7 +241,9 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **A check that reads Rust sources is Rust:** a rule in `tools/xtask`, over tokens
   (`cargo xtask ...`), with a fixture whose marked lines it must report exactly and a unit test.
 - **Everything else is Python:** standard library only, a unit test under `scripts/tests/` for
-  its logic, external commands through `subprocess` with their exit status checked.
+  its logic, external commands through `subprocess` with their exit status checked. Formatting and
+  lint rules live in `ruff.toml` (`line-length = 100`), enforced by `scripts/check-scripts.py`
+  (`ruff check` + `ruff format --check`, matching `cargo fmt --check` for Rust).
 - **Shell only as an entry shim:** when something outside the repository executes a path, that
   file starts the real program and does nothing else (at most 40 lines). One older exception
   is listed beside the shim in `scripts/check-scripts.py`: the permission hook under

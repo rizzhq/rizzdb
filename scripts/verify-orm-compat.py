@@ -221,9 +221,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         res.skipped = (int(m_skip.group(1)) if m_skip else 0) + (
             int(m_desel.group(1)) if m_desel else 0
         )
-        res.failed = (int(m_fail.group(1)) if m_fail else 0) + (
-            int(m_err.group(1)) if m_err else 0
-        )
+        res.failed = (int(m_fail.group(1)) if m_fail else 0) + (int(m_err.group(1)) if m_err else 0)
         if proc.returncode != 0 and res.failed == 0:
             res.failed = 1
         if res.failed > 0:
@@ -293,9 +291,7 @@ def run_sqlalchemy_orm(server_bin: Path) -> SuiteResult:
                 age = mapped_column(BigInteger, server_default="18", nullable=False)
                 balance = mapped_column(Numeric(12, 2), server_default="0.00", nullable=False)
                 joined = mapped_column(Date, nullable=False)
-                orders = relationship(
-                    "Order", back_populates="user", cascade="all, delete-orphan"
-                )
+                orders = relationship("Order", back_populates="user", cascade="all, delete-orphan")
 
             class Order(Base):
                 __tablename__ = "orders"
@@ -378,7 +374,9 @@ def run_sqlalchemy_orm(server_bin: Path) -> SuiteResult:
                     stmt = stmt.on_conflict_do_update(
                         index_elements=["id"],
                         set_={"name": stmt.excluded.name, "balance": stmt.excluded.balance},
-                    ).returning(User.__table__.c.id, User.__table__.c.name, User.__table__.c.balance)
+                    ).returning(
+                        User.__table__.c.id, User.__table__.c.name, User.__table__.c.balance
+                    )
                     row = conn.execute(stmt).one()
                     assert row == (1, "Alice Updated", Decimal("150.00"))
 
@@ -462,9 +460,7 @@ def run_sqlalchemy_orm(server_bin: Path) -> SuiteResult:
 
                 def worker(idx: int) -> int:
                     with engine.connect() as conn:
-                        val = conn.scalar(
-                            select(User.id).where(User.id == 2).limit(1).offset(0)
-                        )
+                        val = conn.scalar(select(User.id).where(User.id == 2).limit(1).offset(0))
                         assert val == 2
                         return idx
 
@@ -963,9 +959,14 @@ def run_sqlx(server_bin: Path) -> SuiteResult:
     (src_dir / "main.rs").write_text(SQLX_MAIN_RS, encoding="utf-8")
 
     env = dict(os.environ)
-    if shutil.which("mold") is not None and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env:
+    if (
+        shutil.which("mold") is not None
+        and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env
+    ):
         env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = "-C link-arg=-fuse-ld=mold"
-    elif shutil.which("mold") is None and "mold" in env.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", ""):
+    elif shutil.which("mold") is None and "mold" in env.get(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", ""
+    ):
         env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", None)
 
     build = subprocess.run(
@@ -1075,13 +1076,19 @@ SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' O
             ("dt_tables", "public | users" in proc.stdout and "public | orders" in proc.stdout),
             ("dn_schemas", "public | rizzdb" in proc.stdout),
             ("di_indexes", "idx_users_age" in proc.stdout and "users_email_key" in proc.stdout),
-            ("d_check_and_refby", "CHECK (age >= 0)" in proc.stdout and "Referenced by:" in proc.stdout),
+            (
+                "d_check_and_refby",
+                "CHECK (age >= 0)" in proc.stdout and "Referenced by:" in proc.stdout,
+            ),
             (
                 "d_fk_constraint",
                 "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in proc.stdout,
             ),
             ("copy_tsv_and_csv", "COPY 2" in proc.stdout),
-            ("savepoint_and_default", "3 |  18" in proc.stdout and "dave@ex.com" not in proc.stdout),
+            (
+                "savepoint_and_default",
+                "3 |  18" in proc.stdout and "dave@ex.com" not in proc.stdout,
+            ),
             ("union_values_and_generate_series", "99" in proc.stdout and "10" in proc.stdout),
         ]
         for label, ok in checks:
@@ -1145,9 +1152,7 @@ def run_psycopg(server_bin: Path) -> SuiteResult:
                     with conn.cursor().copy("COPY items FROM STDIN") as copy:
                         copy.write_row((1, "alpha", "12.34", "2026-01-01", "2026-01-01 10:00:00"))
                         copy.write_row((2, "beta", "56.78", "2026-01-02", "2026-01-02 11:00:00"))
-                    with conn.cursor().copy(
-                        "COPY items FROM STDIN WITH (FORMAT csv)"
-                    ) as copy:
+                    with conn.cursor().copy("COPY items FROM STDIN WITH (FORMAT csv)") as copy:
                         copy.write("3,gamma,99.95,2026-01-03,2026-01-03 12:00:00\n")
                     conn.commit()
                     rows = conn.execute(
@@ -1196,13 +1201,17 @@ def run_psycopg(server_bin: Path) -> SuiteResult:
                                 raise RuntimeError("rollback inner")
                         except RuntimeError:
                             pass
-                    ids = [r[0] for r in conn.execute("SELECT id FROM items ORDER BY id").fetchall()]
+                    ids = [
+                        r[0] for r in conn.execute("SELECT id FROM items ORDER BY id").fetchall()
+                    ]
                     assert ids == [1, 2, 3, 4]
 
             def t_pool_concurrency() -> None:
                 def worker(i: int) -> int:
                     with pool.connection() as conn:
-                        row = conn.execute("SELECT id FROM items WHERE id = %s", ((i % 4) + 1,)).fetchone()
+                        row = conn.execute(
+                            "SELECT id FROM items WHERE id = %s", ((i % 4) + 1,)
+                        ).fetchone()
                         assert row is not None and row[0] == (i % 4) + 1
                         return i
 
@@ -1270,9 +1279,7 @@ def main() -> int:
         return 2
 
     selected = (
-        [s.strip() for s in args.only.split(",") if s.strip()]
-        if args.only
-        else list(ALL_SUITES)
+        [s.strip() for s in args.only.split(",") if s.strip()] if args.only else list(ALL_SUITES)
     )
     unknown = [s for s in selected if s not in ALL_SUITES]
     if unknown:

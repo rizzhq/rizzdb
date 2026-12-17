@@ -22,26 +22,39 @@ sys.modules["records"] = records  # dataclasses resolve their module
 spec.loader.exec_module(records)
 
 
-def issue(n: int | str, status: str = "planned", priority: str = "P1", extra: str = "",
-          section: str | None = None) -> str:
+def issue(
+    n: int | str,
+    status: str = "planned",
+    priority: str = "P1",
+    extra: str = "",
+    section: str | None = None,
+) -> str:
     section = section or ("## Outcome" if status == "done" else "## Goal")
     pri = f"priority: {priority}\n" if priority else ""
     code = f"{n:04d}" if isinstance(n, int) else n
     rid = f"ISS-{code}"
-    return (f'---\nid: {rid}\ntitle: "Issue {n}"\nstatus: {status}\n{pri}depends: []\n{extra}'
-            f"---\n\n# {rid} — Issue {n}\n\n{section}\n\nText.\n")
+    return (
+        f'---\nid: {rid}\ntitle: "Issue {n}"\nstatus: {status}\n{pri}depends: []\n{extra}'
+        f"---\n\n# {rid} — Issue {n}\n\n{section}\n\nText.\n"
+    )
 
 
-def milestone(n: int, status: str = "active", sections: str = "## Goal\n\n## Exit criteria\n\n## Protocol\n") -> str:
+def milestone(
+    n: int, status: str = "active", sections: str = "## Goal\n\n## Exit criteria\n\n## Protocol\n"
+) -> str:
     rid = f"MS-{n:04d}"
-    return (f'---\nid: {rid}\ntitle: "Milestone {n}"\nstatus: {status}\ncreated: 2026-12-03\n---\n\n'
-            f"# {rid} — Milestone {n}\n\n{sections}")
+    return (
+        f'---\nid: {rid}\ntitle: "Milestone {n}"\nstatus: {status}\ncreated: 2026-12-03\n---\n\n'
+        f"# {rid} — Milestone {n}\n\n{sections}"
+    )
 
 
 def adr(n: int, status: str = "accepted", extra: str = "") -> str:
     rid = f"ADR-{n:04d}"
-    return (f'---\nid: {rid}\ntitle: "Decision {n}"\nstatus: {status}\ncreated: 2026-12-03\n'
-            f"{extra}---\n\n# {rid} — Decision {n}\n\n## Decision\n\nText.\n")
+    return (
+        f'---\nid: {rid}\ntitle: "Decision {n}"\nstatus: {status}\ncreated: 2026-12-03\n'
+        f"{extra}---\n\n# {rid} — Decision {n}\n\n## Decision\n\nText.\n"
+    )
 
 
 class RecordsTest(unittest.TestCase):
@@ -64,8 +77,11 @@ class RecordsTest(unittest.TestCase):
                 p.unlink()
 
     def loaded(self) -> list:
-        return (records.load(records.ISSUE, self.issues) + records.load(records.ADR, self.adrs)
-                + records.load(records.MILESTONE, self.ms))
+        return (
+            records.load(records.ISSUE, self.issues)
+            + records.load(records.ADR, self.adrs)
+            + records.load(records.MILESTONE, self.ms)
+        )
 
     def errors(self) -> list[str]:
         return records.check(self.loaded())
@@ -73,19 +89,32 @@ class RecordsTest(unittest.TestCase):
     def test_sound_records_pass(self) -> None:
         self.write(self.issues, "README.md", "# Ignored\n")
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
-        self.write(self.issues, "0002-b.md",
-                   issue(2, extra="milestone: MS-0001\nsplit-from: ISS-0001\nadrs: [ADR-0001]\n"))
-        self.write(self.issues, "4k9m-base32.md",
-                   issue("4k9m", extra="milestone: MS-0001\nsplit-from: ISS-0002\ncreated: 2026-12-08\n"))
+        self.write(
+            self.issues,
+            "0002-b.md",
+            issue(2, extra="milestone: MS-0001\nsplit-from: ISS-0001\nadrs: [ADR-0001]\n"),
+        )
+        self.write(
+            self.issues,
+            "4k9m-base32.md",
+            issue("4k9m", extra="milestone: MS-0001\nsplit-from: ISS-0002\ncreated: 2026-12-08\n"),
+        )
         self.write(self.ms, "0001-a.md", milestone(1))
         self.write(self.ms, "0002-b.md", milestone(2, "done", "## Goal\n\n## Outcome\n"))
         self.write(self.issues, "0003-c.md", issue(3, "in-progress", "P2"))
-        self.write(self.adrs, "0001-a.md",
-                   adr(1, extra="amended-by: [ADR-0002]\nissues: [ISS-0002, ISS-4k9m]\n"))
+        self.write(
+            self.adrs,
+            "0001-a.md",
+            adr(1, extra="amended-by: [ADR-0002]\nissues: [ISS-0002, ISS-4k9m]\n"),
+        )
         self.write(self.adrs, "0002-b.md", adr(2, "superseded", "superseded-by: [ADR-0001]\n"))
         self.assertEqual(self.errors(), [])
-        self.assertEqual(records.next_id(records.ADR, records.load(records.ADR, self.adrs)), "ADR-0003")
-        self.assertEqual(records.next_id(records.MILESTONE, records.load(records.MILESTONE, self.ms)), "MS-0003")
+        self.assertEqual(
+            records.next_id(records.ADR, records.load(records.ADR, self.adrs)), "ADR-0003"
+        )
+        self.assertEqual(
+            records.next_id(records.MILESTONE, records.load(records.MILESTONE, self.ms)), "MS-0003"
+        )
 
     def test_each_fault_is_reported(self) -> None:
         i, a = self.issues, self.adrs
@@ -102,8 +131,18 @@ class RecordsTest(unittest.TestCase):
             (i, "0001-a.md", issue(1, section="## Plan"), "no '## Goal'"),
             (i, "0001-a.md", issue(1, extra="split-from: ISS-0007\n"), "ISS-0007 does not exist"),
             (i, "0001-a.md", issue(1, extra="split-from: ISS-4k9m\n"), "ISS-4k9m does not exist"),
-            (i, "0001-a.md", issue(1).replace("depends: []", "depends: [44]"), "depends is not a list"),
-            (i, "0001-a.md", issue(1, extra="adrs: [ISS-0001]\n"), "adrs is not a list of ADR-NNNN"),
+            (
+                i,
+                "0001-a.md",
+                issue(1).replace("depends: []", "depends: [44]"),
+                "depends is not a list",
+            ),
+            (
+                i,
+                "0001-a.md",
+                issue(1, extra="adrs: [ISS-0001]\n"),
+                "adrs is not a list of ADR-NNNN",
+            ),
             (i, "0001-a.md", issue(1, extra="milestone: MS-0009\n"), "MS-0009 does not exist"),
             (i, "0001-a.md", issue(1, extra="milestone: [MS-0001]\n"), "milestone is not"),
             (i, "0001-a.md", issue(1, extra="milestone: ADR-0001\n"), "milestone is not"),
@@ -113,7 +152,12 @@ class RecordsTest(unittest.TestCase):
             (i, "1-a.md", issue(1), "not XXXX-<slug>.md"),
             (i, "0001-a.md", "no front matter", "no front matter"),
             (a, "0001-a.md", adr(1, "superseded"), "superseded-by is set exactly"),
-            (a, "0001-a.md", adr(1).replace("created: 2026-12-03", "created: soon"), "created is not a date"),
+            (
+                a,
+                "0001-a.md",
+                adr(1).replace("created: 2026-12-03", "created: soon"),
+                "created is not a date",
+            ),
             (a, "0001-a.md", adr(1, extra="amended-by: [ADR-0009]\n"), "ADR-0009 does not exist"),
             (a, "0001-a.md", adr(1).replace("## Decision", "## Choice"), "no '## Decision'"),
         ]
@@ -139,16 +183,28 @@ class RecordsTest(unittest.TestCase):
         self.write(self.ms, "0001-a.md", milestone(1, "in-review"))
         self.assertEqual(self.errors(), [])
         self.write(self.ms, "0001-a.md", milestone(1, "in-review", sections="## Goal\n"))
-        self.assertTrue(any("an in-review milestone has no '## Exit criteria'" in e for e in self.errors()))
+        self.assertTrue(
+            any("an in-review milestone has no '## Exit criteria'" in e for e in self.errors())
+        )
 
     def test_the_next_issue(self) -> None:
         self.write(self.ms, "0001-a.md", milestone(1))
         m = "milestone: MS-0001\n"
         self.write(self.issues, "0001-a.md", issue(1, "done", priority="", extra=m))
-        self.write(self.issues, "0002-b.md", issue(2, "planned", "P1", extra=m + "split-from: ISS-0004\n"))
+        self.write(
+            self.issues, "0002-b.md", issue(2, "planned", "P1", extra=m + "split-from: ISS-0004\n")
+        )
         self.write(self.issues, "0003-c.md", issue(3, "planned", "P2", extra=m))
-        self.write(self.issues, "0004-d.md", issue(4, "planned", "P1").replace("depends: []", "depends: [ISS-0003]"))
-        self.write(self.issues, "0005-e.md", issue(5, "planned", "P1", extra=m).replace("depends: []", "depends: [ISS-0003]"))
+        self.write(
+            self.issues,
+            "0004-d.md",
+            issue(4, "planned", "P1").replace("depends: []", "depends: [ISS-0003]"),
+        )
+        self.write(
+            self.issues,
+            "0005-e.md",
+            issue(5, "planned", "P1", extra=m).replace("depends: []", "depends: [ISS-0003]"),
+        )
 
         def nxt() -> str:
             return records.next_issue(self.loaded()).id
@@ -159,7 +215,9 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(nxt(), "ISS-0003")
         # A P0 issue of no milestone, or of another one, comes before the active milestone's.
         self.write(self.issues, "0006-f.md", issue(6, "planned", "P0"))
-        self.write(self.issues, "0007-g.md", issue(7, "planned", "P0", extra="milestone: MS-0002\n"))
+        self.write(
+            self.issues, "0007-g.md", issue(7, "planned", "P0", extra="milestone: MS-0002\n")
+        )
         self.assertEqual(nxt(), "ISS-0006")
         (self.issues / "0006-f.md").write_text(issue(6, "done", priority=""))
         self.assertEqual(nxt(), "ISS-0007")
@@ -170,10 +228,16 @@ class RecordsTest(unittest.TestCase):
     def test_issue_order_prefers_older_created_date_for_base32_ids(self) -> None:
         self.write(self.ms, "0001-a.md", milestone(1))
         m = "milestone: MS-0001\n"
-        self.write(self.issues, "zzzz-older.md",
-                   issue("zzzz", "planned", "P1", extra=m + "created: 2026-12-08\n"))
-        self.write(self.issues, "a000-newer.md",
-                   issue("a000", "planned", "P1", extra=m + "created: 2026-12-09\n"))
+        self.write(
+            self.issues,
+            "zzzz-older.md",
+            issue("zzzz", "planned", "P1", extra=m + "created: 2026-12-08\n"),
+        )
+        self.write(
+            self.issues,
+            "a000-newer.md",
+            issue("a000", "planned", "P1", extra=m + "created: 2026-12-09\n"),
+        )
         self.assertEqual(records.next_issue(self.loaded()).id, "ISS-zzzz")
         rows = records.table(records.load(records.ISSUE, self.issues)).splitlines()[1:]
         self.assertEqual([r.split()[0] for r in rows], ["ISS-zzzz", "ISS-a000"])
@@ -184,7 +248,9 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "0003-c.md", issue(3, priority="P1"))
         self.write(self.issues, "0004-d.md", issue(4, "in-progress", "P3"))
         rows = records.table(records.load(records.ISSUE, self.issues)).splitlines()[1:]
-        self.assertEqual([r.split()[0] for r in rows], ["ISS-0004", "ISS-0003", "ISS-0002", "ISS-0001"])
+        self.assertEqual(
+            [r.split()[0] for r in rows], ["ISS-0004", "ISS-0003", "ISS-0002", "ISS-0001"]
+        )
         self.assertTrue(rows[0].endswith("Issue 4"))
 
     def test_new_records_take_the_next_id_and_check(self) -> None:
@@ -196,18 +262,31 @@ class RecordsTest(unittest.TestCase):
             records.ISSUE,
             records.load(records.ISSUE, self.issues),
             'The "block" cache',
-            {"priority": "P1", "milestone": "MS-0001", "depends": "ISS-0001, ISS-4k9m",
-             "split-from": "ISS-4k9m"},
+            {
+                "priority": "P1",
+                "milestone": "MS-0001",
+                "depends": "ISS-0001, ISS-4k9m",
+                "split-from": "ISS-4k9m",
+            },
             self.issues,
             "2026-12-03",
             rng=lambda _alphabet: next(chars),
         )
         self.assertEqual(path.name, "7p2x-the-block-cache.md")
         self.assertIn("id: ISS-7p2x\n", path.read_text(encoding="utf-8"))
-        self.assertIn("depends: [ISS-0001, ISS-4k9m]\nsplit-from: ISS-4k9m", path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "depends: [ISS-0001, ISS-4k9m]\nsplit-from: ISS-4k9m", path.read_text(encoding="utf-8")
+        )
         # Sequential ADR and milestone skip numbers already present on origin/main (extra_names).
-        path = records.new(records.ADR, [], "Bound the cache", {}, self.adrs, "2026-12-03",
-                           extra_names=["0002-remote.md"])
+        path = records.new(
+            records.ADR,
+            [],
+            "Bound the cache",
+            {},
+            self.adrs,
+            "2026-12-03",
+            extra_names=["0002-remote.md"],
+        )
         self.assertEqual(path.name, "0003-bound-the-cache.md")
         ms_path = records.new(records.MILESTONE, [], "Clients", {}, self.ms, "2026-12-03")
         self.assertEqual(ms_path.name, "0001-clients.md")
@@ -220,24 +299,32 @@ class RecordsTest(unittest.TestCase):
         self.assertRegex(rid, r"^ISS-[0-9a-hjkmnp-tv-z]{4}$")
         self.assertFalse(rid[4:].isdigit())
         chars = iter("4k9m9x2v")
-        rid2 = records.next_id(records.ISSUE, [], extra_names=["4k9m-remote.md"],
-                               rng=lambda _alphabet: next(chars))
+        rid2 = records.next_id(
+            records.ISSUE, [], extra_names=["4k9m-remote.md"], rng=lambda _alphabet: next(chars)
+        )
         self.assertEqual(rid2, "ISS-9x2v")
 
     def test_the_suggestion_box_entries_have_their_form(self) -> None:
         box = "# Box\n\n```markdown\n- free form here\n```\n\n## Open\n\n"
-        good = (box + "- 2026-12-04 (ISS-0001): Text\n  that wraps.\n"
-                "- 2026-12-08 (ISS-4k9m): Base32 issue.\n- 2026-12-04 (user): More.\n")
+        good = (
+            box + "- 2026-12-04 (ISS-0001): Text\n  that wraps.\n"
+            "- 2026-12-08 (ISS-4k9m): Base32 issue.\n- 2026-12-04 (user): More.\n"
+        )
         self.assertEqual(records.check_suggestions(good, {"ISS-0001", "ISS-4k9m"}), [])
         self.assertEqual(len(records.check_suggestions(good, {"ISS-0001"})), 1)  # ISS-4k9m missing
         self.assertEqual(len(records.check_suggestions(good, set())), 2)
-        for bad in ("- 2026-12-04: no context.\n", "- 04.12.2026 (x): date.\n",
-                    "- 2026-12-04 (x): fine.\nnot indented\n"):
+        for bad in (
+            "- 2026-12-04: no context.\n",
+            "- 04.12.2026 (x): date.\n",
+            "- 2026-12-04 (x): fine.\nnot indented\n",
+        ):
             self.assertEqual(len(records.check_suggestions(box + bad, set())), 1, bad)
         self.assertEqual(len(records.check_suggestions("# Box\n", set())), 1)
 
     def test_an_open_issue_has_its_goal_written(self) -> None:
-        path = records.new(records.ISSUE, [], "Cache", {"priority": "P1"}, self.issues, "2026-12-03")
+        path = records.new(
+            records.ISSUE, [], "Cache", {"priority": "P1"}, self.issues, "2026-12-03"
+        )
         self.assertEqual(len(records.check_open_goals(self.loaded())), 1)
         code = path.name[:4]
         self.write(self.issues, path.name, issue(code))
@@ -248,17 +335,21 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "4k9m-b.md", issue("4k9m"))
         self.write(self.issues, "0002-b.md", issue(2, "in-progress"))
         probe = ["scripts/bench/probe.py", "docs/issues/0001-a.md"]
-        subjects = [("Probe the job (ISS-0001)", probe), ("Fix (ISS-0002)", ["x.rs"]),
-                    ("Docs (ISS-0001) only in text", ["x.rs"]),
-                    ("File it (ISS-0001)", ["docs/issues/0001-a.md"]),
-                    ("Plan them (ISS-0001)", ["docs/issues/0001-a.md", "docs/issues/0002-b.md"]),
-                    ("A doc for it (ISS-0001)", ["docs/x.md"]),
-                    ("File Base32 (ISS-4k9m)", ["docs/issues/4k9m-b.md"]),
-                    ("Work Base32 (ISS-4k9m)", ["crates/x.rs"])]
+        subjects = [
+            ("Probe the job (ISS-0001)", probe),
+            ("Fix (ISS-0002)", ["x.rs"]),
+            ("Docs (ISS-0001) only in text", ["x.rs"]),
+            ("File it (ISS-0001)", ["docs/issues/0001-a.md"]),
+            ("Plan them (ISS-0001)", ["docs/issues/0001-a.md", "docs/issues/0002-b.md"]),
+            ("A doc for it (ISS-0001)", ["docs/x.md"]),
+            ("File Base32 (ISS-4k9m)", ["docs/issues/4k9m-b.md"]),
+            ("Work Base32 (ISS-4k9m)", ["crates/x.rs"]),
+        ]
         reported = records.check_commits(self.loaded(), subjects)
-        self.assertEqual([e.split("'")[1] for e in reported],
-                         ["Probe the job (ISS-0001)", "A doc for it (ISS-0001)",
-                          "Work Base32 (ISS-4k9m)"])
+        self.assertEqual(
+            [e.split("'")[1] for e in reported],
+            ["Probe the job (ISS-0001)", "A doc for it (ISS-0001)", "Work Base32 (ISS-4k9m)"],
+        )
         path, others = records.start(self.loaded(), "ISS-0001")
         self.assertEqual(others, ["ISS-0002"])
         self.assertIn("status: in-progress", path.read_text())
@@ -272,8 +363,11 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "0001-a.md", issue(1, "in-progress"))
         with self.assertRaises(ValueError):
             records.close(self.loaded(), "ISS-0001", today="2026-12-06")
-        self.write(self.issues, "0001-a.md",
-                   issue(1, "in-progress", section="## Goal\n\nText.\n\n## Outcome"))
+        self.write(
+            self.issues,
+            "0001-a.md",
+            issue(1, "in-progress", section="## Goal\n\nText.\n\n## Outcome"),
+        )
         path = records.close(self.loaded(), "ISS-0001", today="2026-12-06")
         text = path.read_text(encoding="utf-8")
         self.assertIn("status: done\n", text)
@@ -284,8 +378,11 @@ class RecordsTest(unittest.TestCase):
 
     def test_adr_amends_requires_back_link(self) -> None:
         self.write(self.adrs, "0001-a.md", adr(1))
-        self.write(self.adrs, "0002-b.md",
-                   adr(2).replace("## Decision", "Related: amends ADR-0001.\n\n## Decision"))
+        self.write(
+            self.adrs,
+            "0002-b.md",
+            adr(2).replace("## Decision", "Related: amends ADR-0001.\n\n## Decision"),
+        )
         self.assertTrue(any("amended by ADR-0002" in e for e in self.errors()), self.errors())
         self.write(self.adrs, "0001-a.md", adr(1, extra="amended-by: [ADR-0002]\n"))
         self.assertEqual(self.errors(), [])
@@ -294,15 +391,18 @@ class RecordsTest(unittest.TestCase):
         box_path = Path(self.tmp.name) / "suggestions.md"
         box_path.write_text("# Suggestion box\n\n## Open\n\n", encoding="utf-8")
         self.assertEqual(records.count_suggestions(box_path.read_text(encoding="utf-8")), 0)
-        line1 = records.add_suggestion(box_path, "ISS-4k9m", "Slow test.\nNeeds a cap.",
-                                       {"ISS-4k9m"}, today="2026-12-07")
+        line1 = records.add_suggestion(
+            box_path, "ISS-4k9m", "Slow test.\nNeeds a cap.", {"ISS-4k9m"}, today="2026-12-07"
+        )
         self.assertEqual(line1, "- 2026-12-07 (ISS-4k9m): Slow test. Needs a cap.")
         records.add_suggestion(box_path, "user", "Second item.", {"ISS-4k9m"}, today="2026-12-07")
         text = box_path.read_text(encoding="utf-8")
         self.assertEqual(records.count_suggestions(text), 2)
         self.assertEqual(records.check_suggestions(text, {"ISS-4k9m"}), [])
         with self.assertRaises(ValueError):
-            records.add_suggestion(box_path, "ISS-9999", "Missing id.", {"ISS-4k9m"}, today="2026-12-07")
+            records.add_suggestion(
+                box_path, "ISS-9999", "Missing id.", {"ISS-4k9m"}, today="2026-12-07"
+            )
         with self.assertRaises(ValueError):
             records.add_suggestion(box_path, "bad)ctx", "Oops.", set(), today="2026-12-07")
 
@@ -321,14 +421,22 @@ class RecordsTest(unittest.TestCase):
         )
         self.assertIn("issues: [ISS-0001, ISS-4k9m]\n", path.read_text(encoding="utf-8"))
         self.assertIn("adrs: [ADR-0002]\n", (self.issues / "0001-a.md").read_text(encoding="utf-8"))
-        self.assertIn("adrs: [ADR-0001, ADR-0002]\n", (self.issues / "4k9m-b.md").read_text(encoding="utf-8"))
+        self.assertIn(
+            "adrs: [ADR-0001, ADR-0002]\n", (self.issues / "4k9m-b.md").read_text(encoding="utf-8")
+        )
         # Linking again is a no-op.
         self.assertFalse(records.link_issue_adr(self.issues / "0001-a.md", "ADR-0002"))
         self.assertEqual(self.errors(), [])
         with self.assertRaises(ValueError):
-            records.new(records.ADR, records.load(records.ADR, self.adrs), "Bad",
-                        {"issue": "ISS-9999"}, self.adrs, "2026-12-07",
-                        issues_records=records.load(records.ISSUE, self.issues))
+            records.new(
+                records.ADR,
+                records.load(records.ADR, self.adrs),
+                "Bad",
+                {"issue": "ISS-9999"},
+                self.adrs,
+                "2026-12-07",
+                issues_records=records.load(records.ISSUE, self.issues),
+            )
 
     def test_close_reminders_report_missing_adr_and_suggestions(self) -> None:
         self.write(self.issues, "0001-a.md", issue(1, "done", priority=""))
@@ -338,14 +446,18 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("fts/disk.rs", notes[0])
         self.assertIn("2 open", notes[1])
         self.assertIn("triage at milestone close", notes[1])
-        self.write(self.issues, "0002-b.md", issue(2, "done", priority="", extra="adrs: [ADR-0001]\n"))
+        self.write(
+            self.issues, "0002-b.md", issue(2, "done", priority="", extra="adrs: [ADR-0001]\n")
+        )
         rec2 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0002")
         notes2 = records.close_reminders(rec2, 5, ["Cargo.toml"])
         self.assertEqual(len(notes2), 1)
         self.assertIn("5 open", notes2[0])
         self.assertIn("triage at milestone close", notes2[0])
         self.assertNotIn("triage due", notes2[0])
-        self.write(self.issues, "0003-c.md", issue(3, "done", priority="", extra="adrs: [ADR-0026]\n"))
+        self.write(
+            self.issues, "0003-c.md", issue(3, "done", priority="", extra="adrs: [ADR-0026]\n")
+        )
         rec3 = next(r for r in records.load(records.ISSUE, self.issues) if r.id == "ISS-0003")
         notes3 = records.close_reminders(rec3, 0, [])
         self.assertEqual(len(notes3), 2)
@@ -372,15 +484,21 @@ class RecordsTest(unittest.TestCase):
         git(origin, "commit", "-m", "File bug (ISS-qdjz)")
 
         shallow1 = base / "shallow1"
-        subprocess.run(["git", "clone", "--depth=1", f"file://{origin}", str(shallow1)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            ["git", "clone", "--depth=1", f"file://{origin}", str(shallow1)],
+            check=True,
+            capture_output=True,
+        )
         # Depth-1 HEAD is a shallow boundary whose parent is missing: skipped rather than
         # diffing against the empty tree and falsely listing README.md as changed.
         self.assertEqual(records.unpushed_commits(shallow1), [])
 
         shallow2 = base / "shallow2"
-        subprocess.run(["git", "clone", "--depth=2", f"file://{origin}", str(shallow2)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            ["git", "clone", "--depth=2", f"file://{origin}", str(shallow2)],
+            check=True,
+            capture_output=True,
+        )
         commits = records.unpushed_commits(shallow2)
         self.assertEqual(commits, [("File bug (ISS-qdjz)", ["docs/issues/qdjz-bug.md"])])
         self.write(self.issues, "qdjz-bug.md", issue("qdjz"))
@@ -389,15 +507,24 @@ class RecordsTest(unittest.TestCase):
     def test_adr_new_defaults_accepted_and_placeholders_are_checked(self) -> None:
         self.write(self.issues, "4k9m-a.md", issue("4k9m"))
         accepted = records.new(
-            records.ADR, [], "Use thing", {"issue": "ISS-4k9m"}, self.adrs, "2026-12-09",
+            records.ADR,
+            [],
+            "Use thing",
+            {"issue": "ISS-4k9m"},
+            self.adrs,
+            "2026-12-09",
             issues_records=records.load(records.ISSUE, self.issues),
         )
         self.assertIn("status: accepted\n", accepted.read_text(encoding="utf-8"))
         self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 1)
 
         proposed = records.new(
-            records.ADR, records.load(records.ADR, self.adrs), "Draft idea", {"proposed": "1"},
-            self.adrs, "2026-12-09",
+            records.ADR,
+            records.load(records.ADR, self.adrs),
+            "Draft idea",
+            {"proposed": "1"},
+            self.adrs,
+            "2026-12-09",
         )
         self.assertIn("status: proposed\n", proposed.read_text(encoding="utf-8"))
         self.assertEqual(len(records.check_adr_placeholders(self.loaded())), 2)
@@ -413,8 +540,13 @@ class RecordsTest(unittest.TestCase):
         self.write(self.issues, "7p2c-b.md", issue("7p2c"))
         path = self.issues / "7p2c-b.md"
         reserved = records.new(
-            records.ADR, [], "Later decision", {"issue": "ISS-7p2c", "proposed": "1"}, self.adrs,
-            "2026-12-09", issues_records=records.load(records.ISSUE, self.issues),
+            records.ADR,
+            [],
+            "Later decision",
+            {"issue": "ISS-7p2c", "proposed": "1"},
+            self.adrs,
+            "2026-12-09",
+            issues_records=records.load(records.ISSUE, self.issues),
         )
         self.assertIn("status: proposed\n", reserved.read_text(encoding="utf-8"))
         self.assertEqual(records.check_adr_placeholders(self.loaded()), [])
@@ -454,8 +586,11 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("adrs: [ADR-0001]\n", (self.issues / "7p2c-b.md").read_text(encoding="utf-8"))
 
         # Older ADRs with `## Amendments (ADR audit, ...)` also reuse their heading.
-        self.write(self.adrs, "0002-old.md",
-                   adr(2) + "\n## Amendments (ADR audit, 2026-11-26)\n\n- Old note.\n")
+        self.write(
+            self.adrs,
+            "0002-old.md",
+            adr(2) + "\n## Amendments (ADR audit, 2026-11-26)\n\n- Old note.\n",
+        )
         old_path = records.amend_adr(
             records.load(records.ADR, self.adrs),
             "ADR-0002",
@@ -468,14 +603,25 @@ class RecordsTest(unittest.TestCase):
     def test_milestone_notes_detects_ready_active_in_review_and_done_planned(self) -> None:
         self.write(self.ms, "0001-act.md", milestone(1, "active"))
         self.write(self.ms, "0002-plan.md", milestone(2, "planned", sections="## Goal"))
-        self.write(self.issues, "0001-a.md",
-                   issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
-        self.write(self.issues, "0002-b.md",
-                   issue(2, "done", priority="", extra="milestone: MS-0002\n", section="## Outcome"))
+        self.write(
+            self.issues,
+            "0001-a.md",
+            issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"),
+        )
+        self.write(
+            self.issues,
+            "0002-b.md",
+            issue(2, "done", priority="", extra="milestone: MS-0002\n", section="## Outcome"),
+        )
         notes = records.milestone_notes(self.loaded())
         self.assertEqual(len(notes), 2)
-        self.assertTrue(any("active milestone MS-0001 has 0 open issues" in n
-                            and "milestone review MS-0001" in n for n in notes))
+        self.assertTrue(
+            any(
+                "active milestone MS-0001 has 0 open issues" in n
+                and "milestone review MS-0001" in n
+                for n in notes
+            )
+        )
         self.assertTrue(any("planned milestone MS-0002 has all 1 issues done" in n for n in notes))
 
         # Adding an open issue to MS-0001 clears its ready-to-review note.
@@ -487,21 +633,35 @@ class RecordsTest(unittest.TestCase):
         # An in-review milestone warns if open issues remain, else notes awaiting sign-off.
         self.write(self.ms, "0001-act.md", milestone(1, "in-review"))
         notes3 = records.milestone_notes(self.loaded())
-        self.assertTrue(any("in-review milestone MS-0001 still has 1 open issue(s)" in n for n in notes3))
-        self.write(self.issues, "0003-c.md",
-                   issue(3, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        self.assertTrue(
+            any("in-review milestone MS-0001 still has 1 open issue(s)" in n for n in notes3)
+        )
+        self.write(
+            self.issues,
+            "0003-c.md",
+            issue(3, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"),
+        )
         notes4 = records.milestone_notes(self.loaded())
-        self.assertTrue(any("in-review milestone MS-0001 awaits closeout gate & user sign-off" in n
-                            for n in notes4))
+        self.assertTrue(
+            any(
+                "in-review milestone MS-0001 awaits closeout gate & user sign-off" in n
+                for n in notes4
+            )
+        )
 
     def test_milestone_review_and_close_lifecycle(self) -> None:
         self.write(self.ms, "0001-a.md", milestone(1, "active"))
-        self.write(self.issues, "0001-a.md", issue(1, "planned", "P1", extra="milestone: MS-0001\n"))
+        self.write(
+            self.issues, "0001-a.md", issue(1, "planned", "P1", extra="milestone: MS-0001\n")
+        )
         # Cannot enter review while issues remain open.
         with self.assertRaises(ValueError):
             records.review_milestone(self.loaded(), "MS-0001")
-        self.write(self.issues, "0001-a.md",
-                   issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+        self.write(
+            self.issues,
+            "0001-a.md",
+            issue(1, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"),
+        )
         path = records.review_milestone(self.loaded(), "MS-0001")
         self.assertIn("status: in-review\n", path.read_text(encoding="utf-8"))
         self.assertEqual(self.errors(), [])
@@ -509,22 +669,33 @@ class RecordsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             records.review_milestone(self.loaded(), "MS-0001")
         # While in-review, issue next skips planned milestone issues, but still surfaces P0s.
-        self.write(self.issues, "0002-b.md", issue(2, "planned", "P1", extra="milestone: MS-0001\n"))
+        self.write(
+            self.issues, "0002-b.md", issue(2, "planned", "P1", extra="milestone: MS-0001\n")
+        )
         self.assertIsNone(records.next_issue(self.loaded()))
-        self.write(self.issues, "0003-p0.md", issue(3, "planned", "P0", extra="milestone: MS-0001\n"))
+        self.write(
+            self.issues, "0003-p0.md", issue(3, "planned", "P0", extra="milestone: MS-0001\n")
+        )
         self.assertEqual(records.next_issue(self.loaded()).id, "ISS-0003")
         # Close requires 0 open issues and ## Outcome.
         with self.assertRaises(ValueError):
             records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
         for n, slug in ((2, "b"), (3, "p0")):
-            self.write(self.issues, f"000{n}-{slug}.md",
-                       issue(n, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"))
+            self.write(
+                self.issues,
+                f"000{n}-{slug}.md",
+                issue(n, "done", priority="", extra="milestone: MS-0001\n", section="## Outcome"),
+            )
         with self.assertRaises(ValueError):
             records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
         self.write(
             self.ms,
             "0001-a.md",
-            milestone(1, "in-review", sections="## Goal\n\n## Exit criteria\n\n## Protocol\n\n## Outcome\n\nDone.\n"),
+            milestone(
+                1,
+                "in-review",
+                sections="## Goal\n\n## Exit criteria\n\n## Protocol\n\n## Outcome\n\nDone.\n",
+            ),
         )
         closed_path = records.close_milestone(self.loaded(), "MS-0001", today="2026-12-10")
         closed_text = closed_path.read_text(encoding="utf-8")
@@ -549,7 +720,9 @@ class RecordsTest(unittest.TestCase):
         (origin / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         git(origin, "add", "Cargo.toml")
         git(origin, "commit", "-m", "Touch Cargo.toml")
-        subprocess.run(["git", "clone", f"file://{origin}", str(clone)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(clone)], check=True, capture_output=True
+        )
         # No unpushed commits and clean working tree -> must NOT report pushed HEAD's Cargo.toml.
         self.assertEqual(records.working_paths(clone), [])
         # Uncommitted change IS reported.
@@ -649,12 +822,12 @@ class RecordsTest(unittest.TestCase):
 
         self.assertEqual(records.main(["review", "--help"]), 0)
         self.assertEqual(records.main(["review", "list"]), 0)
-        self.assertEqual(records.main(["review", "list", "--status", "triaged", "--reviewer", "astra"]), 0)
+        self.assertEqual(
+            records.main(["review", "list", "--status", "triaged", "--reviewer", "astra"]), 0
+        )
         self.assertEqual(records.main(["review", "list", "--status", "bogus"]), 2)
         self.assertEqual(records.main(["review", "bogus"]), 2)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-

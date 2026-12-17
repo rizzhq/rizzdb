@@ -85,12 +85,17 @@ def validate_layout(root: Path) -> None:
             raise RuntimeError(f"seed corpus directory is empty: {corpus_dir}")
 
 
-def build_env(base_env: dict[str, str], seconds_per_target: int, seed: str | None) -> dict[str, str]:
+def build_env(
+    base_env: dict[str, str], seconds_per_target: int, seed: str | None
+) -> dict[str, str]:
     env = dict(base_env)
     env["RIZZDB_FUZZ_SMOKE_SECS"] = str(seconds_per_target)
     if seed is not None:
         env["RIZZDB_SEED"] = seed
-    if sys.platform.startswith("linux") and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env:
+    if (
+        sys.platform.startswith("linux")
+        and "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" not in env
+    ):
         for linker in ("mold", "lld"):
             if shutil.which(linker):
                 env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = (

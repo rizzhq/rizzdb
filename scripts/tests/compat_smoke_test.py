@@ -29,8 +29,9 @@ class CompatSmokeTests(unittest.TestCase):
             self.assertEqual(mod.pg_bin_dir(d, 19), Path(d))
 
     def test_missing_prerequisites_name_what_is_missing(self) -> None:
-        with mock.patch.object(mod.importlib.util, "find_spec", return_value=None), mock.patch.object(
-            mod.os, "geteuid", return_value=0, create=True
+        with (
+            mock.patch.object(mod.importlib.util, "find_spec", return_value=None),
+            mock.patch.object(mod.os, "geteuid", return_value=0, create=True),
         ):
             missing = mod.missing_prerequisites(None, 19)
         self.assertEqual(len(missing), 5)
@@ -39,7 +40,9 @@ class CompatSmokeTests(unittest.TestCase):
         self.assertIn("non-root", missing[-1])
 
     def test_a_missing_prerequisite_skips_unless_required(self) -> None:
-        with mock.patch.object(mod, "missing_prerequisites", return_value=["PostgreSQL 19 binaries"]):
+        with mock.patch.object(
+            mod, "missing_prerequisites", return_value=["PostgreSQL 19 binaries"]
+        ):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(mod.main([]), 0)

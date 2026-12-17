@@ -145,7 +145,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
         ]
     )
     driver = target_dir / "release" / "rizzdb-standing-driver"
-    ver_out = subprocess.run([str(driver), "version"], check=True, capture_output=True, text=True).stdout
+    ver_out = subprocess.run(
+        [str(driver), "version"], check=True, capture_output=True, text=True
+    ).stdout
     if "rizzdb_testing=false" not in ver_out:
         raise RuntimeError(f"standing-driver was built with testing enabled:\n{ver_out}")
 
@@ -244,7 +246,14 @@ def cmd_oltp_pg(args: argparse.Namespace) -> int:
 
     pg_log = pg_dir / "postmaster.log"
     run_as_postgres(
-        [str(pg_bin / "initdb"), "-D", str(pg_dir), "--encoding=UTF8", "--no-locale", "--auth=trust"]
+        [
+            str(pg_bin / "initdb"),
+            "-D",
+            str(pg_dir),
+            "--encoding=UTF8",
+            "--no-locale",
+            "--auth=trust",
+        ]
     )
     with open(pg_dir / "postgresql.conf", "a", encoding="utf-8") as conf:
         conf.write(
@@ -295,7 +304,9 @@ def cmd_oltp_pg(args: argparse.Namespace) -> int:
         pg_data["du_non_wal_bytes"] = pg_non_wal
         pg_json.write_text(json.dumps(pg_data, indent=2) + "\n", encoding="utf-8")
     finally:
-        run_as_postgres([str(pg_bin / "pg_ctl"), "-D", str(pg_dir), "-m", "immediate", "stop"], check=False)
+        run_as_postgres(
+            [str(pg_bin / "pg_ctl"), "-D", str(pg_dir), "-m", "immediate", "stop"], check=False
+        )
         if pg_log.is_file():
             shutil.copy2(pg_log, out / f"standing-pg-server-s{seed}.log")
         shutil.rmtree(pg_dir, ignore_errors=True)
@@ -386,9 +397,14 @@ def cmd_oltp_sqlite(args: argparse.Namespace) -> int:
 
 def parse_duckdb_six_rounds(output: str) -> tuple[dict[str, list[float]], dict[str, float]]:
     """Parses 18 `Run Time (s): real X` lines (6 rounds of Q1, Q2, Q3); discards round 1, median of 5."""
-    times_ms = [float(m) * 1000.0 for m in re.findall(r"^Run Time \(s\): real ([0-9.]+)", output, re.MULTILINE)]
+    times_ms = [
+        float(m) * 1000.0
+        for m in re.findall(r"^Run Time \(s\): real ([0-9.]+)", output, re.MULTILINE)
+    ]
     if len(times_ms) != 18:
-        raise RuntimeError(f"expected 18 DuckDB Run Time lines (6 rounds x 3 queries), got {len(times_ms)}")
+        raise RuntimeError(
+            f"expected 18 DuckDB Run Time lines (6 rounds x 3 queries), got {len(times_ms)}"
+        )
     rounds = {
         "q1": times_ms[0::3],
         "q2": times_ms[1::3],
@@ -468,11 +484,15 @@ def run_duckdb_config(
         "load_secs": load_secs,
     }
     if run_default_threads:
-        out_def, _ = run_duckdb_sql(cli, db_path, ".timer on\n" + queries * 6, f"{tag} default threads")
+        out_def, _ = run_duckdb_sql(
+            cli, db_path, ".timer on\n" + queries * 6, f"{tag} default threads"
+        )
         r_def, m_def = parse_duckdb_six_rounds(out_def)
         result["default_threads"] = {"rounds_ms": r_def, "median_ms": m_def}
 
-    out_1t, _ = run_duckdb_sql(cli, db_path, "SET threads = 1;\n.timer on\n" + queries * 6, f"{tag} 1 thread")
+    out_1t, _ = run_duckdb_sql(
+        cli, db_path, "SET threads = 1;\n.timer on\n" + queries * 6, f"{tag} 1 thread"
+    )
     r_1t, m_1t = parse_duckdb_six_rounds(out_1t)
     result["one_thread"] = {"rounds_ms": r_1t, "median_ms": m_1t}
 
@@ -622,7 +642,9 @@ def parse_wall_times(out_dir: Path) -> list[tuple[str, int, str, str]]:
 
 def summarize_dir(out_dir: Path) -> str:
     def load_three(pattern: str) -> list[dict]:
-        return [json.loads((out_dir / pattern.format(i)).read_text(encoding="utf-8")) for i in (1, 2, 3)]
+        return [
+            json.loads((out_dir / pattern.format(i)).read_text(encoding="utf-8")) for i in (1, 2, 3)
+        ]
 
     lines = ["# Standing comparison table summary", ""]
 

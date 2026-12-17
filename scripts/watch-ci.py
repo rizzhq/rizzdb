@@ -53,7 +53,9 @@ PASS_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 CANCEL_CONCLUSIONS = frozenset({"cancelled", "stale"})
 FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
 
-RUN_FIELDS = "databaseId,workflowName,event,status,conclusion,url,createdAt,updatedAt,displayTitle,headSha"
+RUN_FIELDS = (
+    "databaseId,workflowName,event,status,conclusion,url,createdAt,updatedAt,displayTitle,headSha"
+)
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 EMBEDDED_SHA_RE = re.compile(r"\b[0-9a-fA-F]{40}\b")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -245,7 +247,11 @@ def nightly_verdict(jobs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
         if conclusion in FAIL_CONCLUSIONS:
             failed.append(f"  job '{name}' ({conclusion})")
         elif conclusion in CANCEL_CONCLUSIONS:
-            ran = [st for st in job.get("steps", []) if str(st.get("conclusion") or "") not in ("", "skipped")]
+            ran = [
+                st
+                for st in job.get("steps", [])
+                if str(st.get("conclusion") or "") not in ("", "skipped")
+            ]
             if ran:
                 failed.append(f"  job '{name}' ({conclusion} after it started)")
             else:
@@ -253,7 +259,9 @@ def nightly_verdict(jobs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     return failed, warnings
 
 
-def nearest_code_ancestor(sha: str, has_code_run: Callable[[str], bool], ancestors: list[str]) -> str | None:
+def nearest_code_ancestor(
+    sha: str, has_code_run: Callable[[str], bool], ancestors: list[str]
+) -> str | None:
     """Return the nearest ancestor with a `CI` run when `sha` itself has none."""
     if has_code_run(sha):
         return None
@@ -262,7 +270,10 @@ def nearest_code_ancestor(sha: str, has_code_run: Callable[[str], bool], ancesto
 
 def ancestors_of(sha: str, depth: int = CODE_ANCESTOR_DEPTH) -> list[str]:
     proc = subprocess.run(
-        ["git", "rev-list", f"--max-count={depth}", f"{sha}^"], check=False, capture_output=True, text=True
+        ["git", "rev-list", f"--max-count={depth}", f"{sha}^"],
+        check=False,
+        capture_output=True,
+        text=True,
     )
     return proc.stdout.split() if proc.returncode == 0 else []
 
@@ -296,7 +307,9 @@ def tail_lines(lines: list[str], max_lines: int, run_id: int) -> list[str]:
 
 
 class GhCli:
-    def __init__(self, repo: str | None = None, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(
+        self, repo: str | None = None, *, sleep: Callable[[float], None] = time.sleep
+    ) -> None:
         self._repo = repo
         self._sleep = sleep
 
@@ -343,8 +356,22 @@ class GhCli:
         return parse_runs(data)
 
     def latest_nightly(self) -> WorkflowRun | None:
-        cmd = self._base("run", "list", "--workflow", NIGHTLY_WORKFLOW, "--branch", "main", "--status", "completed")
-        proc = subprocess.run([*cmd, "--limit", "1", "--json", RUN_FIELDS], check=False, capture_output=True, text=True)
+        cmd = self._base(
+            "run",
+            "list",
+            "--workflow",
+            NIGHTLY_WORKFLOW,
+            "--branch",
+            "main",
+            "--status",
+            "completed",
+        )
+        proc = subprocess.run(
+            [*cmd, "--limit", "1", "--json", RUN_FIELDS],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
         if proc.returncode != 0:
             return None
         try:
@@ -355,7 +382,9 @@ class GhCli:
 
     def has_code_run(self, sha: str) -> bool:
         try:
-            return any(r.workflow_name == CODE_WORKFLOW and r.event == "push" for r in self.list_runs(sha))
+            return any(
+                r.workflow_name == CODE_WORKFLOW and r.event == "push" for r in self.list_runs(sha)
+            )
         except RuntimeError:
             return False
 
@@ -385,7 +414,9 @@ class GhCli:
                 and str(step.get("conclusion") or "") != ""
             ]
             if failed_steps:
-                lines.append(f"  job '{job_name}' ({conclusion}): failed steps: {', '.join(failed_steps)}")
+                lines.append(
+                    f"  job '{job_name}' ({conclusion}): failed steps: {', '.join(failed_steps)}"
+                )
             else:
                 lines.append(f"  job '{job_name}' ({conclusion})")
         return lines
@@ -402,7 +433,11 @@ class GhCli:
             if str(job.get("status") or "") != "completed":
                 continue
             conclusion = str(job.get("conclusion") or "")
-            if conclusion in PASS_CONCLUSIONS or conclusion in CANCEL_CONCLUSIONS or conclusion == "":
+            if (
+                conclusion in PASS_CONCLUSIONS
+                or conclusion in CANCEL_CONCLUSIONS
+                or conclusion == ""
+            ):
                 continue
             job_id = job.get("databaseId")
             if job_id is None:
@@ -568,7 +603,9 @@ def watch(
             if missing_down:
                 if once:
                     lines = format_summary(sha, runs)
-                    lines.append(f"watch-ci: waiting for downstream workflow(s): {', '.join(missing_down)}")
+                    lines.append(
+                        f"watch-ci: waiting for downstream workflow(s): {', '.join(missing_down)}"
+                    )
                     return 4, lines
                 if follow_up_since is None:
                     follow_up_since = now
@@ -595,7 +632,9 @@ def watch(
                 follow_up_since = None
             if once:
                 lines = format_summary(sha, runs)
-                lines.append(f"watch-ci: {len(in_progress)} workflow(s) still running for {sha[:7]}")
+                lines.append(
+                    f"watch-ci: {len(in_progress)} workflow(s) still running for {sha[:7]}"
+                )
                 return 4, lines
 
         elapsed = clock() - start
@@ -617,8 +656,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Wait for push-triggered GitHub Actions workflows (including Deploy demo) for a commit."
     )
-    p.add_argument("commit", nargs="?", default="HEAD", help="Git ref or 40-char SHA to watch (default: HEAD).")
-    p.add_argument("--interval", type=float, default=20.0, help="Poll interval in seconds (default: 20).")
+    p.add_argument(
+        "commit", nargs="?", default="HEAD", help="Git ref or 40-char SHA to watch (default: HEAD)."
+    )
+    p.add_argument(
+        "--interval", type=float, default=20.0, help="Poll interval in seconds (default: 20)."
+    )
     p.add_argument(
         "--appear-timeout",
         type=float,
@@ -683,7 +726,9 @@ def main(argv: list[str] | None = None) -> int:
     if code == 0 and not args.once:
         parent = nearest_code_ancestor(sha, gh.has_code_run, ancestors_of(sha))
         if parent is not None:
-            lines.append(f"watch-ci: {sha[:7]} ran no {CODE_WORKFLOW}; watching code commit {parent[:7]}")
+            lines.append(
+                f"watch-ci: {sha[:7]} ran no {CODE_WORKFLOW}; watching code commit {parent[:7]}"
+            )
             code, more = watch_commit(parent, gh, args)
             lines.extend(more)
     if code == 0 and not args.no_nightly:

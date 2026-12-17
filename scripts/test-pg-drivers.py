@@ -336,7 +336,7 @@ def run_psycopg_tests(
                     "COPY copy_e2e (id, name, qty, active) FROM STDIN "
                     "WITH (FORMAT csv, HEADER true)"
                 ) as copy:
-                    copy.write("id,name,qty,active\n3,\"beta, \"\"quoted\"\"\",30,true\n4,,40,false\n")
+                    copy.write('id,name,qty,active\n3,"beta, ""quoted""",30,true\n4,,40,false\n')
                 cur.execute("SELECT id, name, qty, active FROM copy_e2e ORDER BY id")
                 assert cur.fetchall() == [
                     (1, "alpha\tline\n2", 10, True),

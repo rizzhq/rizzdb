@@ -74,7 +74,9 @@ def _split_sql_block(block: str) -> list[str]:
     return [stmt for _, stmt in pg_regress_runner._split_top_level_statements(block.splitlines())]
 
 
-def _consume_braced_block(lines: list[str], idx: int, first_line_rest: str, filename: str) -> tuple[str, int]:
+def _consume_braced_block(
+    lines: list[str], idx: int, first_line_rest: str, filename: str
+) -> tuple[str, int]:
     """Read a `{ ... }` block starting on `lines[idx]` (with `first_line_rest` after keyword)."""
     buf: list[str] = []
     depth = 0
@@ -157,7 +159,9 @@ def parse_isolation_spec_text(text: str, filename: str = "<memory>") -> Isolatio
             elif stripped.startswith("# @expect"):
                 m = EXPECT_RE.match(stripped)
                 if not m:
-                    raise ValueError(f"{filename}:{lineno}: malformed @expect directive: {stripped}")
+                    raise ValueError(
+                        f"{filename}:{lineno}: malformed @expect directive: {stripped}"
+                    )
                 step_name = m.group(1)
                 allowed = [tok.strip() for tok in m.group(2).split("|") if tok.strip()]
                 if not allowed:
@@ -166,7 +170,9 @@ def parse_isolation_spec_text(text: str, filename: str = "<memory>") -> Isolatio
             elif stripped.startswith("# @verify"):
                 m = VERIFY_RE.match(stripped)
                 if not m:
-                    raise ValueError(f"{filename}:{lineno}: malformed @verify directive: {stripped}")
+                    raise ValueError(
+                        f"{filename}:{lineno}: malformed @verify directive: {stripped}"
+                    )
                 sql_q = m.group(1).strip()
                 expected_rows = json.loads(m.group(2))
                 pending_verifies.append((sql_q, expected_rows))
@@ -492,7 +498,9 @@ def run_pg_isolation_suite(
                             so.failed += 1
                             perm_ok = False
 
-                for (vsql, expected_rows), (_, rz_v) in zip(perm.verifies, rz_verifies, strict=True):
+                for (vsql, expected_rows), (_, rz_v) in zip(
+                    perm.verifies, rz_verifies, strict=True
+                ):
                     if rz_v[0] != "OK":
                         suite_result.fail(
                             f"{label}/verify",
@@ -502,9 +510,7 @@ def run_pg_isolation_suite(
                         so.failed += 1
                         perm_ok = False
                     else:
-                        want_norm = norm_rows_fn(
-                            [tuple(r) for r in expected_rows], ordered=True
-                        )
+                        want_norm = norm_rows_fn([tuple(r) for r in expected_rows], ordered=True)
                         got_norm = norm_rows_fn(rz_v[1] or [], ordered=True)
                         if got_norm != want_norm:
                             suite_result.fail(

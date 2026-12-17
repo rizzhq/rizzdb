@@ -79,7 +79,9 @@ class StandingTableTests(unittest.TestCase):
     def test_summarize_dir_formats_medians_ratios_and_wall_times(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
-            for i, (rz_t, pg_t, sq_t) in enumerate(((1000.0, 500.0, 2000.0), (1200.0, 600.0, 2400.0), (1100.0, 550.0, 2200.0)), start=1):
+            for i, (rz_t, pg_t, sq_t) in enumerate(
+                ((1000.0, 500.0, 2000.0), (1200.0, 600.0, 2400.0), (1100.0, 550.0, 2200.0)), start=1
+            ):
                 for name, tps, total_b, non_wal_b in (
                     (f"standing-oltp-pg-rizzdb-s{i}.json", rz_t, 200 << 20, 150 << 20),
                     (f"standing-oltp-pg-postgres-s{i}.json", pg_t, 250 << 20, 180 << 20),
@@ -90,7 +92,11 @@ class StandingTableTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "tx_per_sec": tps,
-                                "pooled": {"p50_us": 100.0 + i, "p99_us": 500.0 + i, "p999_us": 900.0 + i},
+                                "pooled": {
+                                    "p50_us": 100.0 + i,
+                                    "p99_us": 500.0 + i,
+                                    "p999_us": 900.0 + i,
+                                },
                                 "du_total_bytes": total_b,
                                 "du_non_wal_bytes": non_wal_b,
                             }

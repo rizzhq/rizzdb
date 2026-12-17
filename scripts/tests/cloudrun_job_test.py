@@ -63,36 +63,63 @@ class Gateway(unittest.TestCase):
 class Summary(unittest.TestCase):
     def test_median_per_mode_from_text_and_json_payloads(self):
         def rizz(ms):
-            return {"bench": "rizz-stats", "engine_ms": ms, "warm_engine_ms": 40.0,
-                    "counters": {"file_reads": 826}}
+            return {
+                "bench": "rizz-stats",
+                "engine_ms": ms,
+                "warm_engine_ms": 40.0,
+                "counters": {"file_reads": 826},
+            }
 
         entries = [
             {"textPayload": json.dumps(rizz(300.0))},
             {"jsonPayload": rizz(200.0)},
             {"textPayload": json.dumps(rizz(250.0))},
             {"textPayload": "rizzdb-demo-shop listening"},
-            {"jsonPayload": {"bench": "duck-stats", "first_ms": 30.0, "open_ms": 60.0, "warm_ms": 8.0}},
-            {"jsonPayload": {"bench": "probe-scatter",
-                             "first": {"ms": 500.0, "reads": 800, "files": 100, "max_ms": 9.0},
-                             "again": {"ms": 2.0}}},
+            {
+                "jsonPayload": {
+                    "bench": "duck-stats",
+                    "first_ms": 30.0,
+                    "open_ms": 60.0,
+                    "warm_ms": 8.0,
+                }
+            },
+            {
+                "jsonPayload": {
+                    "bench": "probe-scatter",
+                    "first": {"ms": 500.0, "reads": 800, "files": 100, "max_ms": 9.0},
+                    "again": {"ms": 2.0},
+                }
+            },
         ]
-        stride = {"bench": "probe-stride", "strides": [{"stride": 4 << 20, "ms": [20.0, 1.0, 18.0]},
-                                                       {"stride": 16 << 10, "ms": [20.0, 0.1, 0.1]}]}
-        self.assertEqual(job.figure(stride),
-                         (39.0, "median read ms by distance: 4096K: 18.0; 16K: 0.1"))
+        stride = {
+            "bench": "probe-stride",
+            "strides": [
+                {"stride": 4 << 20, "ms": [20.0, 1.0, 18.0]},
+                {"stride": 16 << 10, "ms": [20.0, 0.1, 0.1]},
+            ],
+        }
+        self.assertEqual(
+            job.figure(stride), (39.0, "median read ms by distance: 4096K: 18.0; 16K: 0.1")
+        )
         failed = {"bench": "probe-touch", "error": "Traceback\n  x\nOSError: no\n"}
         self.assertEqual(job.figure(failed), (-1.0, "failed: OSError: no"))
         table = job.summary(entries).splitlines()
         self.assertEqual(table[2], "| duck-stats | 30.0 | 30.0 | open 60.0, warm 8.0 |")
-        self.assertEqual(table[3], "| probe-scatter | 500.0 | 500.0 | 800 reads in 100 files, "
-                                   "max 9.0, again 2.0 |")
-        self.assertEqual(table[4], "| rizz-stats | 200.0, 250.0, 300.0 | 250.0 | 826 reads, warm 40.0 |")
+        self.assertEqual(
+            table[3],
+            "| probe-scatter | 500.0 | 500.0 | 800 reads in 100 files, max 9.0, again 2.0 |",
+        )
+        self.assertEqual(
+            table[4], "| rizz-stats | 200.0, 250.0, 300.0 | 250.0 | 826 reads, warm 40.0 |"
+        )
 
 
 class Bench(unittest.TestCase):
     def test_a_comparison_line_is_summed_over_its_queries(self):
-        line = {"bench": "duckdb/scan", "queries": [{"name": "a", "ms": [3.0, 1.0, 2.0]},
-                                                    {"name": "b", "error": "no"}]}
+        line = {
+            "bench": "duckdb/scan",
+            "queries": [{"name": "a", "ms": [3.0, 1.0, 2.0]}, {"name": "b", "error": "no"}],
+        }
         ms, note = job.figure(line)
         self.assertEqual(ms, 2.0)
         self.assertIn("1 queries", note)
@@ -121,8 +148,19 @@ class Bench(unittest.TestCase):
     def test_scatter_plan_spreads_reads_over_the_files_bytes(self):
         files = [("a", 1000), ("b", 3000)]
         plan = bench.scatter_plan(files, 8, 100)
-        self.assertEqual(plan, [("a", 0), ("a", 500), ("b", 0), ("b", 500), ("b", 1000),
-                                ("b", 1500), ("b", 2000), ("b", 2500)])
+        self.assertEqual(
+            plan,
+            [
+                ("a", 0),
+                ("a", 500),
+                ("b", 0),
+                ("b", 500),
+                ("b", 1000),
+                ("b", 1500),
+                ("b", 2000),
+                ("b", 2500),
+            ],
+        )
         # A read never runs past its file's end.
         self.assertEqual(bench.scatter_plan([("a", 150)], 2, 100), [("a", 0), ("a", 50)])
 
@@ -130,27 +168,41 @@ class Bench(unittest.TestCase):
         files = [("big", 1000), ("small", 250)]
         plans = bench.stride_plans(files, strides=(10, 100), reads=4, chunk=50)
         self.assertEqual(plans, [(100, "big", [0, 100, 200, 300]), (10, "small", [0, 10, 20, 30])])
-        self.assertEqual(bench.stride_plans([("a", 120)], strides=(100,), reads=4, chunk=50),
-                         [(100, "a", [0])])
+        self.assertEqual(
+            bench.stride_plans([("a", 120)], strides=(100,), reads=4, chunk=50), [(100, "a", [0])]
+        )
 
     def test_touch_plans_take_other_files_for_each_count(self):
         files = [(name, 3000) for name in "abcd"]
         plans = bench.touch_plans(files, counts=(1, 2), per=2, step=1000, chunk=100)
-        self.assertEqual(plans, [(1, [("a", 0), ("b", 0)]),
-                                 (2, [("c", 0), ("c", 1000), ("d", 0), ("d", 1000)])])
+        self.assertEqual(
+            plans, [(1, [("a", 0), ("b", 0)]), (2, [("c", 0), ("c", 1000), ("d", 0), ("d", 1000)])]
+        )
 
     def test_profile_sums_the_queries(self):
-        answer = {"queries": [
-            {"ms": 1.5, "profile": {"counters": {"file_reads": 2}, "phases": [["scan", 1.0, 1]]}},
-            {"ms": 2.0, "profile": {"counters": {"file_reads": 3}, "phases": [["scan", 0.5, 2]]}},
-            {"ms": 0.25},
-        ]}
-        self.assertEqual(bench.profile_of(answer), {
-            "engine_ms": 3.75, "counters": {"file_reads": 5}, "phases": {"scan": 1.5}})
+        answer = {
+            "queries": [
+                {
+                    "ms": 1.5,
+                    "profile": {"counters": {"file_reads": 2}, "phases": [["scan", 1.0, 1]]},
+                },
+                {
+                    "ms": 2.0,
+                    "profile": {"counters": {"file_reads": 3}, "phases": [["scan", 0.5, 2]]},
+                },
+                {"ms": 0.25},
+            ]
+        }
+        self.assertEqual(
+            bench.profile_of(answer),
+            {"engine_ms": 3.75, "counters": {"file_reads": 5}, "phases": {"scan": 1.5}},
+        )
 
     def test_tsv_fields(self):
-        self.assertEqual([bench.tsv_field(v) for v in (True, False, 7, "a\tb\nc")],
-                         ["true", "false", "7", "a b c"])
+        self.assertEqual(
+            [bench.tsv_field(v) for v in (True, False, 7, "a\tb\nc")],
+            ["true", "false", "7", "a b c"],
+        )
 
 
 if __name__ == "__main__":

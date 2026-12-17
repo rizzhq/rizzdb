@@ -149,10 +149,7 @@ def build_join_having_cases(
         op = rng.choice(("AND", "OR"))
         return f"({rand_jpred(depth + 1)} {op} {rand_jpred(depth + 1)})"
 
-    join_cases = [
-        (rng.choice(("INNER", "LEFT")), rand_jpred())
-        for _ in range(count)
-    ]
+    join_cases = [(rng.choice(("INNER", "LEFT")), rand_jpred()) for _ in range(count)]
 
     having_atoms = [
         "COUNT(*) >= 2",
@@ -217,11 +214,19 @@ def run_norec_oracle(
         ):
             conn.execute(f"DROP TABLE IF EXISTS {tbl}")
             conn.execute(f"CREATE TABLE {tbl} ({cols_ddl}) WITH (storage = '{storage}')")
-        conn.execute("CREATE INDEX idx_nr_row_ac ON norec_row_idx USING ORDERED (a ASC, c DESC, id ASC)")
-        conn.execute("CREATE INDEX idx_nr_row_bm ON norec_row_idx USING BITMAP (tag, k BANDS (0, 10, 50))")
+        conn.execute(
+            "CREATE INDEX idx_nr_row_ac ON norec_row_idx USING ORDERED (a ASC, c DESC, id ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_nr_row_bm ON norec_row_idx USING BITMAP (tag, k BANDS (0, 10, 50))"
+        )
         conn.execute("CREATE INDEX idx_nr_row_jb ON norec_row_idx USING BITMAP (doc)")
-        conn.execute("CREATE INDEX idx_nr_col_ac ON norec_col_idx USING ORDERED (a ASC, c DESC, id ASC)")
-        conn.execute("CREATE INDEX idx_nr_col_bm ON norec_col_idx USING BITMAP (tag, k BANDS (0, 10, 50))")
+        conn.execute(
+            "CREATE INDEX idx_nr_col_ac ON norec_col_idx USING ORDERED (a ASC, c DESC, id ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_nr_col_bm ON norec_col_idx USING BITMAP (tag, k BANDS (0, 10, 50))"
+        )
         conn.execute("CREATE INDEX idx_nr_col_jb ON norec_col_idx USING BITMAP (doc)")
 
     a_pool = [None, -50, -1, 0, 1, 10, 25, 50, 100]
@@ -354,7 +359,9 @@ def run_dqe_oracle(
                 conn.execute(f"DROP TABLE IF EXISTS {tbl}")
                 conn.execute(f"CREATE TABLE {tbl} ({cols_ddl}) WITH (storage = '{storage}')")
                 conn.execute(f"CREATE INDEX idx_{tbl}_a ON {tbl} USING ORDERED (a ASC, id ASC)")
-                conn.execute(f"CREATE INDEX idx_{tbl}_bm ON {tbl} USING BITMAP (tag, k BANDS (0, 10, 25))")
+                conn.execute(
+                    f"CREATE INDEX idx_{tbl}_bm ON {tbl} USING BITMAP (tag, k BANDS (0, 10, 25))"
+                )
                 with conn.cursor() as cur:
                     for row in base_rows:
                         cur.execute(f"INSERT INTO {tbl} VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", row)
@@ -368,14 +375,22 @@ def run_dqe_oracle(
             psycopg_mod.connect(pg_dsn, autocommit=True, row_factory=tuple_row) as pg_c,
             psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as rz_c,
         ):
-            pg_sel_u = [r[0] for r in pg_c.execute(f"SELECT id FROM dqe_pg WHERE {p_upd} ORDER BY id").fetchall()]
+            pg_sel_u = [
+                r[0]
+                for r in pg_c.execute(f"SELECT id FROM dqe_pg WHERE {p_upd} ORDER BY id").fetchall()
+            ]
             pg_c.execute(f"UPDATE dqe_pg SET hits = hits + 1 WHERE {p_upd}")
             pg_after_u = pg_c.execute(
                 "SELECT id, a, b, c, d, k, tag, hits FROM dqe_pg ORDER BY id"
             ).fetchall()
 
             for tbl in ("dqe_row", "dqe_col"):
-                rz_sel_u = [r[0] for r in rz_c.execute(f"SELECT id FROM {tbl} WHERE {p_upd} ORDER BY id").fetchall()]
+                rz_sel_u = [
+                    r[0]
+                    for r in rz_c.execute(
+                        f"SELECT id FROM {tbl} WHERE {p_upd} ORDER BY id"
+                    ).fetchall()
+                ]
                 rz_c.execute(f"UPDATE {tbl} SET hits = hits + 1 WHERE {p_upd}")
                 with psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as ind:
                     rz_after_u = ind.execute(
@@ -395,7 +410,10 @@ def run_dqe_oracle(
                 else:
                     res.ok()
 
-            pg_sel_d = [r[0] for r in pg_c.execute(f"SELECT id FROM dqe_pg WHERE {p_del} ORDER BY id").fetchall()]
+            pg_sel_d = [
+                r[0]
+                for r in pg_c.execute(f"SELECT id FROM dqe_pg WHERE {p_del} ORDER BY id").fetchall()
+            ]
             pg_c.execute(f"DELETE FROM dqe_pg WHERE {p_del}")
             pg_after_d = pg_c.execute(
                 "SELECT id, a, b, c, d, k, tag, hits FROM dqe_pg ORDER BY id"
@@ -403,7 +421,12 @@ def run_dqe_oracle(
 
             for tbl in ("dqe_row", "dqe_col"):
                 before_ids = {r[0] for r in rz_c.execute(f"SELECT id FROM {tbl}").fetchall()}
-                rz_sel_d = [r[0] for r in rz_c.execute(f"SELECT id FROM {tbl} WHERE {p_del} ORDER BY id").fetchall()]
+                rz_sel_d = [
+                    r[0]
+                    for r in rz_c.execute(
+                        f"SELECT id FROM {tbl} WHERE {p_del} ORDER BY id"
+                    ).fetchall()
+                ]
                 rz_c.execute(f"DELETE FROM {tbl} WHERE {p_del}")
                 with psycopg_mod.connect(rizz_dsn, autocommit=True, row_factory=tuple_row) as ind:
                     rz_after_d = ind.execute(
@@ -459,7 +482,9 @@ def run_join_having_distinct_tlp(
         for t in ("jh_extra", "jh_child", "jh_parent"):
             conn.execute(f"DROP TABLE IF EXISTS {t}")
         conn.execute("CREATE TABLE jh_parent (id BIGINT PRIMARY KEY, a BIGINT, tag TEXT)")
-        conn.execute("CREATE TABLE jh_child (id BIGINT PRIMARY KEY, pid BIGINT, score BIGINT, amt NUMERIC(10,2))")
+        conn.execute(
+            "CREATE TABLE jh_child (id BIGINT PRIMARY KEY, pid BIGINT, score BIGINT, amt NUMERIC(10,2))"
+        )
         conn.execute("CREATE TABLE jh_extra (id BIGINT PRIMARY KEY, cid BIGINT, flag BOOLEAN)")
         with conn.cursor() as cur:
             for r in p_rows:
@@ -527,7 +552,9 @@ def run_join_having_distinct_tlp(
                 c_all = rz_c.execute(f"SELECT COUNT(*) FROM {fc}").fetchone()[0]
                 c_t = rz_c.execute(f"SELECT COUNT(*) FROM {fc} WHERE {pred}").fetchone()[0]
                 c_f = rz_c.execute(f"SELECT COUNT(*) FROM {fc} WHERE NOT ({pred})").fetchone()[0]
-                c_n = rz_c.execute(f"SELECT COUNT(*) FROM {fc} WHERE ({pred}) IS NULL").fetchone()[0]
+                c_n = rz_c.execute(f"SELECT COUNT(*) FROM {fc} WHERE ({pred}) IS NULL").fetchone()[
+                    0
+                ]
                 rz_rows = norm_rows_fn(
                     rz_c.execute(
                         f"SELECT p.id, c.id, e.id FROM {fc} WHERE {pred} "
@@ -556,9 +583,19 @@ def run_join_having_distinct_tlp(
             for pfx, _, _ in variants:
                 fc = from_clause("LEFT", pfx)
                 g_all = len(rz_c.execute(f"SELECT p.tag FROM {fc} GROUP BY p.tag").fetchall())
-                g_t = len(rz_c.execute(f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING {hpred}").fetchall())
-                g_f = len(rz_c.execute(f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING NOT ({hpred})").fetchall())
-                g_n = len(rz_c.execute(f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING ({hpred}) IS NULL").fetchall())
+                g_t = len(
+                    rz_c.execute(f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING {hpred}").fetchall()
+                )
+                g_f = len(
+                    rz_c.execute(
+                        f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING NOT ({hpred})"
+                    ).fetchall()
+                )
+                g_n = len(
+                    rz_c.execute(
+                        f"SELECT p.tag FROM {fc} GROUP BY p.tag HAVING ({hpred}) IS NULL"
+                    ).fetchall()
+                )
                 rz_rows = norm_rows_fn(
                     rz_c.execute(
                         "SELECT p.tag, COUNT(*), SUM(c.score), AVG(c.amt) "
@@ -667,7 +704,9 @@ def generate_sqlsmith_queries(
             return f"({gen_int_expr(scope, depth + 1)} * {rng.choice([-2, 1, 2, 3])})"
         if kind == "div":
             # Include occasional runtime division-by-zero to test clean SQLSTATE 22012 parity.
-            denom = rng.choice(["2", "3", "NULLIF(0, 0)", f"NULLIF({gen_int_expr(scope, depth + 1)}, 0)"])
+            denom = rng.choice(
+                ["2", "3", "NULLIF(0, 0)", f"NULLIF({gen_int_expr(scope, depth + 1)}, 0)"]
+            )
             return f"({gen_int_expr(scope, depth + 1)} / {denom})"
         if kind == "coalesce":
             return f"COALESCE({gen_int_expr(scope, depth + 1)}, {rng.choice([0, 1, -1])})"
@@ -707,34 +746,42 @@ def generate_sqlsmith_queries(
             choices: list[str] = []
             if int_cols:
                 c = rng.choice(int_cols)
-                choices.extend([
-                    f"{c} {rng.choice(['=', '<>', '<', '<=', '>', '>='])} {rng.choice([-5, 0, 5, 10])}",
-                    f"{c} IS NULL",
-                    f"{c} IS NOT NULL",
-                    f"{c} IS DISTINCT FROM {rng.choice([0, 5, 'NULL'])}",
-                    f"{c} BETWEEN -5 AND 15",
-                    f"{c} IN (0, 5, 10, NULL)",
-                ])
+                choices.extend(
+                    [
+                        f"{c} {rng.choice(['=', '<>', '<', '<=', '>', '>='])} {rng.choice([-5, 0, 5, 10])}",
+                        f"{c} IS NULL",
+                        f"{c} IS NOT NULL",
+                        f"{c} IS DISTINCT FROM {rng.choice([0, 5, 'NULL'])}",
+                        f"{c} BETWEEN -5 AND 15",
+                        f"{c} IN (0, 5, 10, NULL)",
+                    ]
+                )
             if text_cols:
                 c = rng.choice(text_cols)
-                choices.extend([
-                    f"{c} LIKE '{rng.choice(['a%', '%e%', 'r%'])}'",
-                    f"{c} ILIKE '{rng.choice(['A%', '%B%'])}'",
-                    f"{c} IS NOT NULL",
-                ])
+                choices.extend(
+                    [
+                        f"{c} LIKE '{rng.choice(['a%', '%e%', 'r%'])}'",
+                        f"{c} ILIKE '{rng.choice(['A%', '%B%'])}'",
+                        f"{c} IS NOT NULL",
+                    ]
+                )
             if num_cols:
                 c = rng.choice(num_cols)
-                choices.extend([
-                    f"{c} >= 0.00",
-                    f"{c} IS DISTINCT FROM 10.00",
-                ])
+                choices.extend(
+                    [
+                        f"{c} >= 0.00",
+                        f"{c} IS DISTINCT FROM 10.00",
+                    ]
+                )
             if bool_cols:
                 c = rng.choice(bool_cols)
-                choices.extend([
-                    f"{c} IS TRUE",
-                    f"{c} IS NOT FALSE",
-                    f"{c} IS UNKNOWN",
-                ])
+                choices.extend(
+                    [
+                        f"{c} IS TRUE",
+                        f"{c} IS NOT FALSE",
+                        f"{c} IS UNKNOWN",
+                    ]
+                )
             return rng.choice(choices) if choices else "1 = 1"
         op = rng.choice(("AND", "OR", "NOT"))
         if op == "NOT":

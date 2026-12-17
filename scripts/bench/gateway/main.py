@@ -49,12 +49,15 @@ MAX_JOBS_PER_DAY = int(os.environ.get("BENCH_MAX_JOBS_PER_DAY", "20"))
 MAX_JOB_TASKS = 60
 MAX_JOB_SRC = 256 * 1024
 SRC_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
-CLOUDBUILD = f"https://cloudbuild.googleapis.com/v1/projects/{PROJECT}/locations/{JOB_REGION}/builds"
-RUN_JOB = (f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{JOB_REGION}/jobs/"
-           f"{JOB_NAME}")
+CLOUDBUILD = (
+    f"https://cloudbuild.googleapis.com/v1/projects/{PROJECT}/locations/{JOB_REGION}/builds"
+)
+RUN_JOB = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{JOB_REGION}/jobs/{JOB_NAME}"
 # The `slim` tag as resolved on 2026-11-28 (as cloudbuild.yaml).
-SDK_IMAGE = ("gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:"
-             "58661d3e1ea51bdf05fb4cb536467f186dd14304eb128ea0a2184653b2dce548")
+SDK_IMAGE = (
+    "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:"
+    "58661d3e1ea51bdf05fb4cb536467f186dd14304eb128ea0a2184653b2dce548"
+)
 
 # (connect, read) seconds for every outbound request; the session's own token refresh is
 # bounded by the read part. Below gunicorn's 120 s worker timeout.
@@ -80,6 +83,7 @@ def session():
 def call(method, url, **kwargs):
     """One outbound request on this thread's session, with `TIMEOUT`."""
     return session().request(method, url, timeout=TIMEOUT, **kwargs)
+
 
 # The VM's startup script: clone the commit, then run that commit's own runner script.
 BOOTSTRAP = r"""#!/bin/bash
@@ -193,8 +197,12 @@ def list_runs():
             for i in bench_instances()
         ],
         runs=sorted(p.split("/")[1] for p in prefixes),
-        limits={"machines": MACHINES, "max_active": MAX_ACTIVE, "max_per_day": MAX_PER_DAY,
-                "max_hours": MAX_HOURS},
+        limits={
+            "machines": MACHINES,
+            "max_active": MAX_ACTIVE,
+            "max_per_day": MAX_PER_DAY,
+            "max_hours": MAX_HOURS,
+        },
     )
 
 
@@ -235,25 +243,44 @@ def create_run():
                 "automaticRestart": False,
             },
             "disks": [
-                {"boot": True, "autoDelete": True, "initializeParams": {
-                    "sourceImage": "projects/debian-cloud/global/images/family/debian-12",
-                    "diskSizeGb": "50", "diskType": disk}},
-                {"autoDelete": True, "deviceName": "nexdb-pd", "initializeParams": {
-                    "diskName": f"{name}-pd", "diskSizeGb": "100", "diskType": disk}},
+                {
+                    "boot": True,
+                    "autoDelete": True,
+                    "initializeParams": {
+                        "sourceImage": "projects/debian-cloud/global/images/family/debian-12",
+                        "diskSizeGb": "50",
+                        "diskType": disk,
+                    },
+                },
+                {
+                    "autoDelete": True,
+                    "deviceName": "nexdb-pd",
+                    "initializeParams": {
+                        "diskName": f"{name}-pd",
+                        "diskSizeGb": "100",
+                        "diskType": disk,
+                    },
+                },
             ],
-            "networkInterfaces": [{"network": "global/networks/default",
-                                   "accessConfigs": [{"type": "ONE_TO_ONE_NAT",
-                                                      "name": "External NAT"}]}],
-            "serviceAccounts": [{"email": "default",
-                                 "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}],
-            "metadata": {"items": [
-                {"key": "startup-script", "value": BOOTSTRAP},
-                {"key": "nexdb-commit", "value": commit},
-                {"key": "nexdb-suite", "value": suite},
-                {"key": "nexdb-run", "value": run},
-                {"key": "nexdb-bucket", "value": BUCKET},
-                {"key": "nexdb-repo", "value": REPO},
-            ]},
+            "networkInterfaces": [
+                {
+                    "network": "global/networks/default",
+                    "accessConfigs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}],
+                }
+            ],
+            "serviceAccounts": [
+                {"email": "default", "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}
+            ],
+            "metadata": {
+                "items": [
+                    {"key": "startup-script", "value": BOOTSTRAP},
+                    {"key": "nexdb-commit", "value": commit},
+                    {"key": "nexdb-suite", "value": suite},
+                    {"key": "nexdb-run", "value": run},
+                    {"key": "nexdb-bucket", "value": BUCKET},
+                    {"key": "nexdb-repo", "value": REPO},
+                ]
+            },
         }
         r = call("POST", f"{COMPUTE}/instances", json=instance)
         if r.status_code >= 300:
@@ -274,7 +301,7 @@ def get_run(run):
         run=run,
         instance=inst[0]["status"] if inst else None,
         status=status.decode().strip() if code == 200 else None,
-        files=[n[len(f"runs/{run}/"):] for n in names],
+        files=[n[len(f"runs/{run}/") :] for n in names],
     )
 
 
@@ -292,8 +319,11 @@ def get_file(run, name):
 def serial(run):
     if not RUN_RE.match(run):
         return jsonify(error="bad run id"), 400
-    r = call("GET", f"{COMPUTE}/instances/nexdb-run-{run}/serialPort",
-             params={"start": request.args.get("start", "0")})
+    r = call(
+        "GET",
+        f"{COMPUTE}/instances/nexdb-run-{run}/serialPort",
+        params={"start": request.args.get("start", "0")},
+    )
     if r.status_code != 200:
         return jsonify(error="no such running instance"), 404
     body = r.json()
@@ -306,18 +336,38 @@ def job_build(run, commit, src, tasks):
     the job with it and execute it once (`tasks` tasks, one at a time, each a fresh instance
     of 1 vCPU and 512 MiB; the tasks see BENCH_RUN)."""
     tag = f"{JOB_REPO}/{JOB_NAME}:{run}"
-    build = (f"set -e; mkdir job && cd job && echo \"$$SRC\" | base64 -d | tar xzf - && "
-             f"docker build --build-arg DEMO_IMAGE={JOB_REPO}/rizzdb-demo-shop:{commit} "
-             f"-t {tag} . && docker push {tag}")
-    deploy = ["run", "jobs", "deploy", JOB_NAME, f"--image={tag}", f"--region={JOB_REGION}",
-              f"--project={PROJECT}", "--cpu=1", "--memory=512Mi", f"--tasks={tasks}",
-              "--parallelism=1", "--max-retries=0", "--task-timeout=300s",
-              f"--set-env-vars=BENCH_RUN={run}", "--labels=purpose=nexdb-bench",
-              "--execute-now", "--quiet"]
+    build = (
+        f'set -e; mkdir job && cd job && echo "$$SRC" | base64 -d | tar xzf - && '
+        f"docker build --build-arg DEMO_IMAGE={JOB_REPO}/rizzdb-demo-shop:{commit} "
+        f"-t {tag} . && docker push {tag}"
+    )
+    deploy = [
+        "run",
+        "jobs",
+        "deploy",
+        JOB_NAME,
+        f"--image={tag}",
+        f"--region={JOB_REGION}",
+        f"--project={PROJECT}",
+        "--cpu=1",
+        "--memory=512Mi",
+        f"--tasks={tasks}",
+        "--parallelism=1",
+        "--max-retries=0",
+        "--task-timeout=300s",
+        f"--set-env-vars=BENCH_RUN={run}",
+        "--labels=purpose=nexdb-bench",
+        "--execute-now",
+        "--quiet",
+    ]
     return {
         "steps": [
-            {"name": "gcr.io/cloud-builders/docker", "entrypoint": "bash",
-             "args": ["-c", build], "env": [f"SRC={src}"]},
+            {
+                "name": "gcr.io/cloud-builders/docker",
+                "entrypoint": "bash",
+                "args": ["-c", build],
+                "env": [f"SRC={src}"],
+            },
             {"name": SDK_IMAGE, "entrypoint": "gcloud", "args": deploy},
         ],
         "options": {"logging": "CLOUD_LOGGING_ONLY", "machineType": "E2_HIGHCPU_8"},
@@ -355,8 +405,10 @@ def job_results(run, since=""):
     (the execution's creation time; without a bound the search covers the whole retention)."""
     body = {
         "resourceNames": [f"projects/{PROJECT}"],
-        "filter": (f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB_NAME}" '
-                   f'AND jsonPayload.run="{run}"' + (f' AND timestamp>="{since}"' if since else "")),
+        "filter": (
+            f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB_NAME}" '
+            f'AND jsonPayload.run="{run}"' + (f' AND timestamp>="{since}"' if since else "")
+        ),
         "orderBy": "timestamp asc",
         "pageSize": 1000,
     }
@@ -419,8 +471,13 @@ def get_job(run):
     results = job_results(run, (execution or {}).get("createTime", ""))
     failed = build_status in ("FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED")
     return jsonify(
-        run=run, commit=commit, tasks=int(tasks), build=build_status,
-        execution=None if execution is None else {
+        run=run,
+        commit=commit,
+        tasks=int(tasks),
+        build=build_status,
+        execution=None
+        if execution is None
+        else {
             "name": execution.get("name", "").rsplit("/", 1)[-1],
             "succeeded": execution.get("succeededCount", 0),
             "failed": execution.get("failedCount", 0),

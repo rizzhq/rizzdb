@@ -34,8 +34,14 @@ STORAGES = ["reference", "lsm", "column"]
 ASYNCS = [0, 50]
 ARGS = ["--rows", "300", "--iterations", "2"]
 KILL_GRACE = 10
-DIRTY_PATHS = ["crates", "tests/model", "tests/seed", "Cargo.toml", "Cargo.lock",
-               "rust-toolchain.toml"]
+DIRTY_PATHS = [
+    "crates",
+    "tests/model",
+    "tests/seed",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+]
 
 
 def run_one(cmd: list[str], out: Path, limit: float, kill_grace: float = KILL_GRACE):
@@ -44,8 +50,7 @@ def run_one(cmd: list[str], out: Path, limit: float, kill_grace: float = KILL_GR
     after `kill_grace` seconds if it is still alive)."""
     with open(out, "wb") as f:
         try:
-            proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
+            proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as e:
             f.write(f"{e}\n".encode())
             return 127, False
@@ -75,9 +80,21 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 
 
 def build(target: Path) -> tuple[int, str]:
-    cmd = ["cargo", "build", "--quiet", "--profile", "release-checked", "--target-dir",
-           str(target), "-p", "rizzdb-bench", "--bin", "rizzdb-experiment", "--features",
-           "verify"]
+    cmd = [
+        "cargo",
+        "build",
+        "--quiet",
+        "--profile",
+        "release-checked",
+        "--target-dir",
+        str(target),
+        "-p",
+        "rizzdb-bench",
+        "--bin",
+        "rizzdb-experiment",
+        "--features",
+        "verify",
+    ]
     try:
         status = subprocess.run(cmd, cwd=ROOT, check=False).returncode
     except OSError:
@@ -87,7 +104,9 @@ def build(target: Path) -> tuple[int, str]:
 
 def git_out(*args: str) -> str | None:
     try:
-        p = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False)
+        p = subprocess.run(
+            ["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False
+        )
     except OSError:
         return None
     return p.stdout.strip() if p.returncode == 0 else None
@@ -107,14 +126,15 @@ def main(argv: list[str], env=None) -> int:
     limit_s = env.get("CRASH_CAMPAIGN_TIMEOUT", "600")
 
     if not re.fullmatch(r"[0-9]{1,18}", first_s):
-        print(f"crash-campaign: FIRST_SEED must be a non-negative integer, got '{first_s}'",
-              file=sys.stderr)
+        print(
+            f"crash-campaign: FIRST_SEED must be a non-negative integer, got '{first_s}'",
+            file=sys.stderr,
+        )
         return 2
     first = int(first_s, 10)  # a leading zero is decimal
     for var, val in (("CRASH_CAMPAIGN_SEEDS", seeds_s), ("CRASH_CAMPAIGN_TIMEOUT", limit_s)):
         if not re.fullmatch(r"[1-9][0-9]{0,5}", val):
-            print(f"crash-campaign: {var} must be a positive integer, got '{val}'",
-                  file=sys.stderr)
+            print(f"crash-campaign: {var} must be a positive integer, got '{val}'", file=sys.stderr)
             return 2
     seeds, limit = int(seeds_s), int(limit_s)
     last = first + seeds - 1
@@ -136,21 +156,27 @@ def main(argv: list[str], env=None) -> int:
     commit = git_out("rev-parse", "HEAD") or "unknown"
     dirty = ""
     if git_out("status", "--porcelain", "--untracked-files=no", "--", *DIRTY_PATHS):
-        dirty = (" (with uncommitted changes under crates/, tests/model, tests/seed, "
-                 "Cargo.toml, Cargo.lock or rust-toolchain.toml)")
+        dirty = (
+            " (with uncommitted changes under crates/, tests/model, tests/seed, "
+            "Cargo.toml, Cargo.lock or rust-toolchain.toml)"
+        )
     start = time.time()
     passed = failed = 0
     failures: list[str] = []
 
     def summary(status: str) -> None:
         lines = [
-            (f"crash campaign: seeds {first}-{last} x storage {{{' '.join(STORAGES)}}} x async "
-             f"{{{' '.join(map(str, ASYNCS))}}} %, {' '.join(ARGS)}, backups on, per-run limit "
-             f"{limit} s"),
+            (
+                f"crash campaign: seeds {first}-{last} x storage {{{' '.join(STORAGES)}}} x async "
+                f"{{{' '.join(map(str, ASYNCS))}}} %, {' '.join(ARGS)}, backups on, per-run limit "
+                f"{limit} s"
+            ),
             f"binary: rizzdb-experiment, profile release-checked, commit {commit}{dirty}",
             f"status: {status}",
-            (f"runs: {passed + failed}, passed: {passed}, failed: {failed}, elapsed: "
-             f"{int(time.time() - start)} s"),
+            (
+                f"runs: {passed + failed}, passed: {passed}, failed: {failed}, elapsed: "
+                f"{int(time.time() - start)} s"
+            ),
             *failures,
         ]
         (out / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -173,8 +199,16 @@ def main(argv: list[str], env=None) -> int:
         for storage in STORAGES:
             for pct in ASYNCS:
                 name = f"run-{storage}-async{pct}-seed{seed}.txt"
-                cmd = ["crash", "--storage", storage, "--seed", str(seed), "--async-percent",
-                       str(pct), *ARGS]
+                cmd = [
+                    "crash",
+                    "--storage",
+                    storage,
+                    "--seed",
+                    str(seed),
+                    "--async-percent",
+                    str(pct),
+                    *ARGS,
+                ]
                 code, timed_out = run_one([str(binary), *cmd], out / name, limit)
                 if code == 0 and not timed_out:
                     passed += 1
@@ -184,8 +218,10 @@ def main(argv: list[str], env=None) -> int:
                 failures.append(
                     f"FAILED seed {seed}: rizzdb-experiment {' '.join(cmd)} ({why}; output {name})"
                 )
-                print(f"crash-campaign: FAILED seed {seed}, {storage}, async {pct} % ({why})",
-                      file=sys.stderr)
+                print(
+                    f"crash-campaign: FAILED seed {seed}, {storage}, async {pct} % ({why})",
+                    file=sys.stderr,
+                )
         summary(f"in progress (seed {seed} of {first}-{last} done)")
         print(f"crash-campaign: seed {seed} done ({passed} passed, {failed} failed)")
 

@@ -80,25 +80,35 @@ REQUESTS = (
     _get("product", "/api/products/123457?user_id=7"),
     _get("orders", "/api/orders?user_id=7&limit=30"),
     _get("analytics", "/api/analytics", "analytics"),
-    _sql("preset-category-price-stats",
-         "SELECT c.name AS category, COUNT(*) AS products, MIN(p.price_cents)/100 AS min_usd, "
-         "MAX(p.price_cents)/100 AS max_usd\nFROM products p\nJOIN categories c ON c.id = "
-         "p.category_id\nGROUP BY c.name\nORDER BY products DESC"),
-    _sql("preset-laptops-cpu-ram",
-         "SELECT specs->>'processor' AS processor, specs->>'ram' AS ram, COUNT(*) AS models, "
-         "AVG(price_cents) / 100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock "
-         "= true\nGROUP BY specs->>'processor', specs->>'ram'\nORDER BY models DESC\nLIMIT 20"),
-    _sql("preset-explain-bitmap",
-         "EXPLAIN SELECT id, name, price_cents FROM products WHERE category_id = 1 AND brand = "
-         "'NordTech' AND specs->>'ram' = '64 GB'"),
-    _sql("preset-explain-analyze-join",
-         "EXPLAIN ANALYZE SELECT c.name AS category, SUM(oi.qty) AS units, "
-         "SUM(oi.line_total_cents)/100 AS revenue_usd\nFROM order_items oi\nJOIN categories c "
-         "ON c.id = oi.category_id\nGROUP BY c.name\nORDER BY revenue_usd DESC"),
-    _sql("preset-top-cities",
-         "SELECT u.city, COUNT(*) AS orders, SUM(o.total_cents)/100 AS revenue_usd\nFROM orders "
-         "o\nJOIN users u ON u.id = o.user_id\nWHERE o.status != 'cancelled'\nGROUP BY "
-         "u.city\nORDER BY revenue_usd DESC"),
+    _sql(
+        "preset-category-price-stats",
+        "SELECT c.name AS category, COUNT(*) AS products, MIN(p.price_cents)/100 AS min_usd, "
+        "MAX(p.price_cents)/100 AS max_usd\nFROM products p\nJOIN categories c ON c.id = "
+        "p.category_id\nGROUP BY c.name\nORDER BY products DESC",
+    ),
+    _sql(
+        "preset-laptops-cpu-ram",
+        "SELECT specs->>'processor' AS processor, specs->>'ram' AS ram, COUNT(*) AS models, "
+        "AVG(price_cents) / 100.0 AS avg_usd\nFROM products\nWHERE category_id = 1 AND in_stock "
+        "= true\nGROUP BY specs->>'processor', specs->>'ram'\nORDER BY models DESC\nLIMIT 20",
+    ),
+    _sql(
+        "preset-explain-bitmap",
+        "EXPLAIN SELECT id, name, price_cents FROM products WHERE category_id = 1 AND brand = "
+        "'NordTech' AND specs->>'ram' = '64 GB'",
+    ),
+    _sql(
+        "preset-explain-analyze-join",
+        "EXPLAIN ANALYZE SELECT c.name AS category, SUM(oi.qty) AS units, "
+        "SUM(oi.line_total_cents)/100 AS revenue_usd\nFROM order_items oi\nJOIN categories c "
+        "ON c.id = oi.category_id\nGROUP BY c.name\nORDER BY revenue_usd DESC",
+    ),
+    _sql(
+        "preset-top-cities",
+        "SELECT u.city, COUNT(*) AS orders, SUM(o.total_cents)/100 AS revenue_usd\nFROM orders "
+        "o\nJOIN users u ON u.id = o.user_id\nWHERE o.status != 'cancelled'\nGROUP BY "
+        "u.city\nORDER BY revenue_usd DESC",
+    ),
 )
 
 # E5: Phase 64's burst of 26 concurrent heavy requests (4 analytics, 4 "Category Price
@@ -112,8 +122,14 @@ BURST = (
     *[_sql("select-all", "SELECT * FROM products")] * 2,
     *[_sql("order-by-name", "SELECT id, name, price_cents FROM products ORDER BY name")] * 2,
     *[_sql("group-by-name", "SELECT name, COUNT(*) AS n FROM products GROUP BY name")] * 2,
-    *[_sql("join-1m", "SELECT p.id, p.name, c.name AS category FROM products p JOIN categories "
-                      "c ON c.id = p.category_id")] * 2,
+    *[
+        _sql(
+            "join-1m",
+            "SELECT p.id, p.name, c.name AS category FROM products p JOIN categories "
+            "c ON c.id = p.category_id",
+        )
+    ]
+    * 2,
     _get("burst-search-1", "/api/products?q=headphones&limit=24"),
     _get("burst-search-2", "/api/products?q=wireless&sort=-price&limit=24"),
     _get("burst-search-3", "/api/products?q=laptop&sort=price&limit=24"),
@@ -132,7 +148,7 @@ TARGETS = {
     "E3": "<= 1.3 x its warm time",
     "E4": "storefront <= 40 ms, presets <= 150 ms (medians)",
     "E5": "peak RSS <= 480 MiB, every query answers or fails with the query-memory error, "
-          "no restart",
+    "no restart",
 }
 E1_MEDIAN_MS, E1_MAX_MS, E1_STARTS = 3000.0, 6000.0, 10
 E2_MS = 300.0
@@ -161,8 +177,9 @@ class Http:
         if req.sql is not None:
             data = json.dumps({"sql": req.sql}).encode()
             headers["Content-Type"] = "application/json"
-        r = urllib.request.Request(url, data=data, headers=headers,
-                                   method="POST" if data else "GET")
+        r = urllib.request.Request(
+            url, data=data, headers=headers, method="POST" if data else "GET"
+        )
         t0 = time.perf_counter()
         try:
             with urllib.request.urlopen(r, timeout=self.timeout) as resp:
@@ -244,8 +261,11 @@ class LocalTarget:
 
     fresh = True
     # The deployed image's malloc settings (crates/rizzdb-demo-shop/Dockerfile).
-    ENV = (("MALLOC_ARENA_MAX", "2"), ("MALLOC_MMAP_THRESHOLD_", "131072"),
-           ("MALLOC_TRIM_THRESHOLD_", "1048576"))
+    ENV = (
+        ("MALLOC_ARENA_MAX", "2"),
+        ("MALLOC_MMAP_THRESHOLD_", "131072"),
+        ("MALLOC_TRIM_THRESHOLD_", "1048576"),
+    )
 
     def __init__(self, binary, directory, port, drop_caches, limit, log, cpus=None):
         self.binary, self.dir, self.port = binary, directory, port
@@ -268,14 +288,26 @@ class LocalTarget:
         argv = [self.binary, "--dir", self.dir, "--addr", f"127.0.0.1:{self.port}"]
         if self.limit:
             unit = f"demo-measure-{os.getpid()}-{self.n}"
-            argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", "-p", "MemoryMax=512M", "-p", "MemorySwapMax=0",
-                    "-p", "CPUQuota=100%", *argv]
+            argv = [
+                "systemd-run",
+                "--scope",
+                "--quiet",
+                f"--unit={unit}",
+                "-p",
+                "MemoryMax=512M",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "CPUQuota=100%",
+                *argv,
+            ]
         if self.cpus:
             argv = ["taskset", "-c", f"0-{self.cpus - 1}", *argv]
         env = dict(os.environ, **dict(self.ENV))
         t0 = time.time()
-        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     env=env, text=True)
+        self.proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True
+        )
         open_ms = None
         for line in self.proc.stdout:
             if self.log:
@@ -290,8 +322,11 @@ class LocalTarget:
         # Keep draining its output so it never blocks on a full pipe.
         threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
         mem = self.http.memory()
-        return {"instance": mem["instance"], "open_ms": open_ms,
-                "process_ms": round((time.time() - t0) * 1000.0, 1)}
+        return {
+            "instance": mem["instance"],
+            "open_ms": open_ms,
+            "process_ms": round((time.time() - t0) * 1000.0, 1),
+        }
 
     def _drain(self, proc):
         for line in proc.stdout:
@@ -339,21 +374,41 @@ class CloudRunTarget:
         nonce = f"{int(time.time())}-{os.getpid()}"
         # `run deploy` of the service's own image, as the deploy workflow does: its identity may
         # deploy the service but not list the project's revisions, which `services update` needs.
-        image = self._gcloud("run", "services", "describe", self.service,
-                             f"--region={self.region}",
-                             "--format=value(spec.template.spec.containers[0].image)").strip()
-        self._gcloud("run", "deploy", self.service, f"--region={self.region}", f"--image={image}",
-                     f"--update-env-vars=RIZZDB_MEASURE_START={nonce}", "--quiet")
-        rev = self._gcloud("run", "services", "describe", self.service,
-                           f"--region={self.region}",
-                           "--format=value(status.latestReadyRevisionName)").strip()
+        image = self._gcloud(
+            "run",
+            "services",
+            "describe",
+            self.service,
+            f"--region={self.region}",
+            "--format=value(spec.template.spec.containers[0].image)",
+        ).strip()
+        self._gcloud(
+            "run",
+            "deploy",
+            self.service,
+            f"--region={self.region}",
+            f"--image={image}",
+            f"--update-env-vars=RIZZDB_MEASURE_START={nonce}",
+            "--quiet",
+        )
+        rev = self._gcloud(
+            "run",
+            "services",
+            "describe",
+            self.service,
+            f"--region={self.region}",
+            "--format=value(status.latestReadyRevisionName)",
+        ).strip()
         deadline = time.time() + 300
         while True:
             try:
                 mem = self.http.memory()
                 if mem.get("instance") != before:
-                    return {"instance": mem["instance"], "revision": rev,
-                            "open_ms": mem.get("open_ms")}
+                    return {
+                        "instance": mem["instance"],
+                        "revision": rev,
+                        "open_ms": mem.get("open_ms"),
+                    }
             except (OSError, RuntimeError):
                 pass
             if time.time() > deadline:
@@ -393,8 +448,7 @@ def run_e2(target, reqs, starts_per, res):
             s["first"] = req.name
             res["starts"].append(s)
             res["E2"].setdefault(req.name, []).append(r)
-            say(f"E2 start {i + 1} {req.name}: {r['engine_ms']} ms "
-                f"(open {s.get('open_ms')} ms)")
+            say(f"E2 start {i + 1} {req.name}: {r['engine_ms']} ms (open {s.get('open_ms')} ms)")
 
 
 def run_e1_extra(target, res):
@@ -440,9 +494,15 @@ def run_e5(target, res):
             try:
                 m = target.http.memory()
                 cg = m.get("cgroup") or {}
-                samples.append({"t": round(time.time() - t0, 2), "instance": m.get("instance"),
-                                "rss": m.get("rss_bytes"), "cgroup": cg.get("current"),
-                                "stat": cg.get("stat")})
+                samples.append(
+                    {
+                        "t": round(time.time() - t0, 2),
+                        "instance": m.get("instance"),
+                        "rss": m.get("rss_bytes"),
+                        "cgroup": cg.get("current"),
+                        "stat": cg.get("stat"),
+                    }
+                )
             except (OSError, RuntimeError, ValueError):
                 samples.append({"t": round(time.time() - t0, 2), "error": True})
             stop.wait(SAMPLE_S)
@@ -459,24 +519,43 @@ def run_e5(target, res):
                 except OSError as e:
                     st, err, wall = None, f"{type(e).__name__}: {e}", None
                 ok = st == 200 or (st == 503 and "memory" in err)
-                outcomes.append({"burst": b + 1, "request": req.name, "status": st, "ok": ok,
-                                 "error": err[:200] if st != 200 else "",
-                                 "wall_ms": round(wall, 1) if wall else None})
-        say(f"E5 burst {b + 1}: {sum(o['status'] == 200 for o in outcomes[-len(BURST):])} "
-            f"answered, {sum(o['status'] == 503 for o in outcomes[-len(BURST):])} refused")
+                outcomes.append(
+                    {
+                        "burst": b + 1,
+                        "request": req.name,
+                        "status": st,
+                        "ok": ok,
+                        "error": err[:200] if st != 200 else "",
+                        "wall_ms": round(wall, 1) if wall else None,
+                    }
+                )
+        say(
+            f"E5 burst {b + 1}: {sum(o['status'] == 200 for o in outcomes[-len(BURST) :])} "
+            f"answered, {sum(o['status'] == 503 for o in outcomes[-len(BURST) :])} refused"
+        )
     stop.set()
     sampler.join()
     after = target.http.memory()
     cg = [x for x in samples if x.get("cgroup") is not None]
     top = max(cg, key=lambda x: x["cgroup"]) if cg else None
-    res["E5"] = {"instance_before": before["instance"], "instance_after": after["instance"],
-                 "rss_before": before.get("rss_bytes"), "rss_after": after.get("rss_bytes"),
-                 "peak_rss": after.get("peak_rss_bytes"), "cpus": before.get("cpus"),
-                 "cgroup_before": before.get("cgroup"), "cgroup_after": after.get("cgroup"),
-                 "cgroup_peak_sampled": top, "samples": samples, "requests": outcomes}
+    res["E5"] = {
+        "instance_before": before["instance"],
+        "instance_after": after["instance"],
+        "rss_before": before.get("rss_bytes"),
+        "rss_after": after.get("rss_bytes"),
+        "peak_rss": after.get("peak_rss_bytes"),
+        "cpus": before.get("cpus"),
+        "cgroup_before": before.get("cgroup"),
+        "cgroup_after": after.get("cgroup"),
+        "cgroup_peak_sampled": top,
+        "samples": samples,
+        "requests": outcomes,
+    }
     if top:
-        say(f"E5 sampled cgroup peak {top['cgroup'] / MIB:.1f} MiB at {top['t']} s: "
-            f"{top.get('stat')}")
+        say(
+            f"E5 sampled cgroup peak {top['cgroup'] / MIB:.1f} MiB at {top['t']} s: "
+            f"{top.get('stat')}"
+        )
 
 
 # ---- tables --------------------------------------------------------------------------------
@@ -492,8 +571,11 @@ def verdict(ok):
 
 
 def table(title, head, rows):
-    out = [f"\n## {title}\n", "| " + " | ".join(head) + " |",
-           "| " + " | ".join("---" for _ in head) + " |"]
+    out = [
+        f"\n## {title}\n",
+        "| " + " | ".join(head) + " |",
+        "| " + " | ".join("---" for _ in head) + " |",
+    ]
     out += ["| " + " | ".join("" if c is None else str(c) for c in r) + " |" for r in rows]
     return "\n".join(out)
 
@@ -508,18 +590,33 @@ def criteria(res):
     out = {}
     opens = [s["open_ms"] for s in res.get("starts", []) if s.get("open_ms") is not None]
     if opens:
-        ok = (len(opens) >= E1_STARTS and statistics.median(opens) <= E1_MEDIAN_MS
-              and max(opens) <= E1_MAX_MS)
-        out["E1"] = (verdict(ok), [["open (ms)", len(opens), med(opens), round(min(opens), 1),
-                                    round(max(opens), 1), verdict(ok)]])
+        ok = (
+            len(opens) >= E1_STARTS
+            and statistics.median(opens) <= E1_MEDIAN_MS
+            and max(opens) <= E1_MAX_MS
+        )
+        out["E1"] = (
+            verdict(ok),
+            [
+                [
+                    "open (ms)",
+                    len(opens),
+                    med(opens),
+                    round(min(opens), 1),
+                    round(max(opens), 1),
+                    verdict(ok),
+                ]
+            ],
+        )
     if res.get("E2"):
         rows, oks = [], []
         for name, rs in res["E2"].items():
             m = med([x["engine_ms"] for x in rs])
             ok = m <= E2_MS
             oks.append(ok)
-            rows.append([name, kinds.get(name), ", ".join(str(x["engine_ms"]) for x in rs), m,
-                         verdict(ok)])
+            rows.append(
+                [name, kinds.get(name), ", ".join(str(x["engine_ms"]) for x in rs), m, verdict(ok)]
+            )
         out["E2"] = (verdict(all(oks)), rows)
     warm = e4_medians(res)
     if res.get("E3"):
@@ -530,8 +627,9 @@ def criteria(res):
             ratio = round(m / w, 2) if w else None
             ok = None if ratio is None else ratio <= E3_RATIO
             oks.append(ok)
-            rows.append([name, ", ".join(str(x["engine_ms"]) for x in rs), m, w, ratio,
-                         verdict(ok)])
+            rows.append(
+                [name, ", ".join(str(x["engine_ms"]) for x in rs), m, w, ratio, verdict(ok)]
+            )
         out["E3"] = (verdict(None if None in oks else all(oks)), rows)
     if res.get("E4"):
         rows, oks = [], []
@@ -541,8 +639,16 @@ def criteria(res):
             ok = None if limit is None else m <= limit
             if ok is not None:
                 oks.append(ok)
-            rows.append([name, kinds.get(name), ", ".join(str(x["engine_ms"]) for x in rs), m,
-                         limit, verdict(ok)])
+            rows.append(
+                [
+                    name,
+                    kinds.get(name),
+                    ", ".join(str(x["engine_ms"]) for x in rs),
+                    m,
+                    limit,
+                    verdict(ok),
+                ]
+            )
         out["E4"] = (verdict(all(oks)), rows)
     e5 = res.get("E5")
     if e5:
@@ -551,13 +657,23 @@ def criteria(res):
         restarted = e5["instance_before"] != e5["instance_after"]
         peak = e5.get("peak_rss")
         ok = peak is not None and peak <= E5_PEAK and not bad and not restarted
-        out["E5"] = (verdict(ok), [[
-            len(reqs), sum(r["status"] == 200 for r in reqs),
-            sum(r["status"] == 503 and r["ok"] for r in reqs), len(bad),
-            "yes" if restarted else "no",
-            None if peak is None else round(peak / MIB, 1),
-            round(cgp["cgroup"] / MIB, 1) if (cgp := e5.get("cgroup_peak_sampled")) else None,
-            verdict(ok)]])
+        out["E5"] = (
+            verdict(ok),
+            [
+                [
+                    len(reqs),
+                    sum(r["status"] == 200 for r in reqs),
+                    sum(r["status"] == 503 and r["ok"] for r in reqs),
+                    len(bad),
+                    "yes" if restarted else "no",
+                    None if peak is None else round(peak / MIB, 1),
+                    round(cgp["cgroup"] / MIB, 1)
+                    if (cgp := e5.get("cgroup_peak_sampled"))
+                    else None,
+                    verdict(ok),
+                ]
+            ],
+        )
     return out
 
 
@@ -566,24 +682,45 @@ HEADS = {
     "E2": ["request", "kind", "readings (ms)", "median", "verdict"],
     "E3": ["preset", "readings (ms)", "median", "warm median (E4)", "ratio", "verdict"],
     "E4": ["request", "kind", "readings (ms)", "median", "target", "verdict"],
-    "E5": ["requests", "answered", "refused (memory)", "other", "restart", "peak RSS (MiB)",
-           "cgroup peak, sampled (MiB)", "verdict"],
+    "E5": [
+        "requests",
+        "answered",
+        "refused (memory)",
+        "other",
+        "restart",
+        "peak RSS (MiB)",
+        "cgroup peak, sampled (MiB)",
+        "verdict",
+    ],
 }
 
 
 def report(res, before=None):
-    lines = [f"# Demo measurement: {res.get('meta', {}).get('label', '')}",
-             "", json.dumps(res.get("meta", {}), sort_keys=True)]
+    lines = [
+        f"# Demo measurement: {res.get('meta', {}).get('label', '')}",
+        "",
+        json.dumps(res.get("meta", {}), sort_keys=True),
+    ]
     cur = criteria(res)
     old = criteria(before) if before else {}
     for c in ("E1", "E2", "E3", "E4", "E5"):
         if c in cur:
             lines.append(table(f"{c}: {TARGETS[c]} -- {cur[c][0]}", HEADS[c], cur[c][1]))
     if before:
-        lines.append(table("Before and after (medians, ms; E5 peak RSS in MiB)",
-                           ["criterion", "item", "before", "after"], compare(old, cur)))
-    lines.append(table("Summary", ["criterion", "verdict"],
-                       [[c, cur[c][0]] for c in ("E1", "E2", "E3", "E4", "E5") if c in cur]))
+        lines.append(
+            table(
+                "Before and after (medians, ms; E5 peak RSS in MiB)",
+                ["criterion", "item", "before", "after"],
+                compare(old, cur),
+            )
+        )
+    lines.append(
+        table(
+            "Summary",
+            ["criterion", "verdict"],
+            [[c, cur[c][0]] for c in ("E1", "E2", "E3", "E4", "E5") if c in cur],
+        )
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -619,10 +756,20 @@ def cmd_run(a):
     if not target.fresh and only & {"E1", "E2"}:
         raise SystemExit("E1 and E2 need fresh instances: --target local or cloudrun")
     reqs = selected(a.requests)
-    res = {"meta": {"label": a.label, "target": a.target, "base": target.http.base,
-                    "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "only": sorted(only), "starts_per_request": a.starts},
-           "starts": [], "E2": {}, "E3": {}, "E4": {}}
+    res = {
+        "meta": {
+            "label": a.label,
+            "target": a.target,
+            "base": target.http.base,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "only": sorted(only),
+            "starts_per_request": a.starts,
+        },
+        "starts": [],
+        "E2": {},
+        "E3": {},
+        "E4": {},
+    }
     try:
         if "E2" in only:
             run_e2(target, reqs, a.starts, res)
@@ -692,8 +839,11 @@ def parse(argv):
     r.add_argument("--drop-caches", action="store_true", help="local: before each start")
     r.add_argument("--limit", action="store_true", help="local: 1 CPU, 512 MiB (systemd-run)")
     r.add_argument("--server-log", help="local: append the server's output here")
-    r.add_argument("--cpus", type=int, help="local: pin the server to this many CPUs (taskset), "
-                   "where --limit has no cgroup")
+    r.add_argument(
+        "--cpus",
+        type=int,
+        help="local: pin the server to this many CPUs (taskset), where --limit has no cgroup",
+    )
     r.add_argument("--service", default="rizzdb-demo-shop")
     r.add_argument("--region", default="europe-west1")
     r.add_argument("--project", default="jsedlacek-nexdb-bench")

@@ -23,7 +23,9 @@ HERE = Path(__file__).resolve().parent
 
 
 def _load_base():
-    spec = importlib.util.spec_from_file_location("gce_startup_test_base", HERE / "gce_startup_test.py")
+    spec = importlib.util.spec_from_file_location(
+        "gce_startup_test_base", HERE / "gce_startup_test.py"
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -50,7 +52,7 @@ class TraceFake(_base.Fake):
         return 0 if self.mode in ("ok", "noprof") else 1
 
     def tool_time(self, argv, data, env):
-        name = os.path.basename(argv[3])[:-len(".time")]
+        name = os.path.basename(argv[3])[: -len(".time")]
         self.events.append(["cmd", name, *argv[4:]])
         Path(argv[3]).write_text("Maximum resident set size (kbytes): 1\n", encoding="utf-8")
         if self.mode == "failing":
@@ -86,8 +88,13 @@ class Suites(_base.Case):
     """The suites against the bash script's (the fixture)."""
 
     fake_class = TraceFake
-    FILES_WITH_TEXT = ("fio-gate.txt", "failures.txt", "status", "q3-profile-summary.txt",
-                       "perf-install.txt")
+    FILES_WITH_TEXT = (
+        "fio-gate.txt",
+        "failures.txt",
+        "status",
+        "q3-profile-summary.txt",
+        "perf-install.txt",
+    )
 
     @classmethod
     def setUpClass(cls):
@@ -122,13 +129,30 @@ class Suites(_base.Case):
         for d in ("out", "mnt/nvme", "mnt/pd", "opt"):
             (root / d).mkdir(parents=True)
         fake = TraceFake(root)
-        fake.mode = {"run": "ok", "run_failing": "failing", "run_noprof": "noprof",
-                     "run_perffail": "perffail"}[key]
-        vm = gs.Vm(repo=f"{root}/repo", mnt=f"{root}/mnt", out=str(out), duckdb_dir=f"{root}/opt",
-                   drop_caches=f"{root}/drop_caches", timer=f"{root}/time", bin=f"{root}/bin",
-                   vbin=f"{root}/vbin", bucket="test-bucket", run="test-run", name="test-vm",
-                   zone="test-zone", project="test-project", commit="test-commit",
-                   suite=case["suite"], env=dict(case["env"]))
+        fake.mode = {
+            "run": "ok",
+            "run_failing": "failing",
+            "run_noprof": "noprof",
+            "run_perffail": "perffail",
+        }[key]
+        vm = gs.Vm(
+            repo=f"{root}/repo",
+            mnt=f"{root}/mnt",
+            out=str(out),
+            duckdb_dir=f"{root}/opt",
+            drop_caches=f"{root}/drop_caches",
+            timer=f"{root}/time",
+            bin=f"{root}/bin",
+            vbin=f"{root}/vbin",
+            bucket="test-bucket",
+            run="test-run",
+            name="test-vm",
+            zone="test-zone",
+            project="test-project",
+            commit="test-commit",
+            suite=case["suite"],
+            env=dict(case["env"]),
+        )
         if fake.mode in ("ok", "perffail"):
             Path(vm.prof).parent.mkdir(parents=True)
             Path(vm.prof).write_text("#!/bin/sh\n", encoding="utf-8")
@@ -140,8 +164,14 @@ class Suites(_base.Case):
         real_remove = gs.remove
         real_makedirs = os.makedirs
         mnt_prefix = f"{root}/mnt/"
-        for sub in ("nvme/commit-disk", "nvme/eshop", "nvme/eshop-paced", "nvme/analytics",
-                    "pd/commit-disk", "pd/eshop"):
+        for sub in (
+            "nvme/commit-disk",
+            "nvme/eshop",
+            "nvme/eshop-paced",
+            "nvme/analytics",
+            "pd/commit-disk",
+            "pd/eshop",
+        ):
             real_makedirs(root / "mnt" / sub, exist_ok=True)
 
         def keep_mnt_remove(*patterns):
@@ -155,11 +185,14 @@ class Suites(_base.Case):
             real_makedirs(name, mode=mode, exist_ok=exist_ok)
 
         self.stdout = ""
-        with mock.patch.object(gs, "run", fake), mock.patch.object(gs, "duckdb_side", side), \
-                mock.patch.object(gs, "remove", keep_mnt_remove), \
-                mock.patch.object(gs, "_upload_argv", lambda _vm: ["gcloud", "storage", "cp"]), \
-                mock.patch.object(gs.os, "makedirs", fast_makedirs), \
-                mock.patch.object(gs, "DUCKDB_CURRENT_SHA256", PINNED[1]):
+        with (
+            mock.patch.object(gs, "run", fake),
+            mock.patch.object(gs, "duckdb_side", side),
+            mock.patch.object(gs, "remove", keep_mnt_remove),
+            mock.patch.object(gs, "_upload_argv", lambda _vm: ["gcloud", "storage", "cp"]),
+            mock.patch.object(gs.os, "makedirs", fast_makedirs),
+            mock.patch.object(gs, "DUCKDB_CURRENT_SHA256", PINNED[1]),
+        ):
             self.step(gs.run_suite, vm, case["suite"])
         if self.rc == 0:
             fake.events.append(["returned", "0"])
@@ -171,13 +204,23 @@ class Suites(_base.Case):
         for path in sorted(out.rglob("*")):
             if path.is_file():
                 name = str(path.relative_to(out))
-                keep = (name in self.FILES_WITH_TEXT or name.endswith(("-rate.txt", ".err"))
-                        or name.startswith("analytics-du"))
+                keep = (
+                    name in self.FILES_WITH_TEXT
+                    or name.endswith(("-rate.txt", ".err"))
+                    or name.startswith("analytics-du")
+                )
                 files[name] = norm(path.read_text(encoding="utf-8")) if keep else None
-        stdout = [line for line in norm(self.stdout).splitlines()
-                  if not line.startswith(("== ", "finished: "))]
-        return {"exit": self.rc, "events": [[norm(a) for a in e] for e in fake.events],
-                "files": files, "stdout": stdout}
+        stdout = [
+            line
+            for line in norm(self.stdout).splitlines()
+            if not line.startswith(("== ", "finished: "))
+        ]
+        return {
+            "exit": self.rc,
+            "events": [[norm(a) for a in e] for e in fake.events],
+            "files": files,
+            "stdout": stdout,
+        }
 
     def test_runs_start_the_commands_the_shell_script_started(self):
         ran = 0
@@ -214,15 +257,22 @@ class Suites(_base.Case):
         exe = "/opt/nexdb/target/release/rizzdb-experiment"
         for seed in (1, 2, 3):
             for name in ("eshop-nvme", "eshop-half-nvme", "wa-lsm-100"):
-                found = [line for line in dry
-                         if re.match(rf"{name}-s{seed}: .* --seed {seed}( |$)", line)]
+                found = [
+                    line
+                    for line in dry
+                    if re.match(rf"{name}-s{seed}: .* --seed {seed}( |$)", line)
+                ]
                 self.assertEqual(len(found), 1, (name, seed))
         names = [line.split(":")[0] for line in dry]
         self.assertEqual(len(names), len(set(names)))
         work = "latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100"
-        self.assertEqual([line for line in dry if line.startswith("wa-eq")], [
-            f"wa-eq-s1: {exe} {work} --seed 1",
-            f"wa-eq-100-s1: {exe} {work} --commit-rate 100 --seed 1"])
+        self.assertEqual(
+            [line for line in dry if line.startswith("wa-eq")],
+            [
+                f"wa-eq-s1: {exe} {work} --seed 1",
+                f"wa-eq-100-s1: {exe} {work} --commit-rate 100 --seed 1",
+            ],
+        )
         self.assertIn(f"wa-eq-100: {exe} {work} --commit-rate 100", self.dry("p2-wa"))
         self.assertTrue(any(line.startswith("duckdb: v1.1.3 ") for line in dry))
         self.assertTrue(any(line.startswith("crosscheck: ") for line in dry))
@@ -230,8 +280,11 @@ class Suites(_base.Case):
         self.assertEqual(len([line for line in dry if re.match(r"eshop.*--seconds 240", line)]), 6)
         p2 = self.dry("p2")
         self.assertFalse(any("current" in line for line in p2))
-        self.assertIn(f"eshop-half-nvme: {exe} eshop --dir /mnt/nvme/eshop-half "
-                      "--rate <50 % of eshop-nvme ops/s>", p2)
+        self.assertIn(
+            f"eshop-half-nvme: {exe} eshop --dir /mnt/nvme/eshop-half "
+            "--rate <50 % of eshop-nvme ops/s>",
+            p2,
+        )
 
 
 RUN_KEYS = ("run", "run_failing", "run_noprof", "run_perffail")
@@ -247,8 +300,10 @@ def record(suite):
     cases = [c for c in fixture["cases"] if c["suite"] == suite]
     if not cases:
         env = next(c["env"] for c in fixture["cases"] if c["env"])
-        cases = [{"suite": suite, "env": {}, "run": None, "run_failing": None},
-                 {"suite": suite, "env": dict(env), "run": None, "run_failing": None}]
+        cases = [
+            {"suite": suite, "env": {}, "run": None, "run_failing": None},
+            {"suite": suite, "env": dict(env), "run": None, "run_failing": None},
+        ]
         at = next(i for i, c in enumerate(fixture["cases"]) if c["suite"] == "list")
         fixture["cases"][at:at] = cases
     Suites.setUpClass()

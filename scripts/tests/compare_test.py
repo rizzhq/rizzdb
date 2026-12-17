@@ -72,12 +72,16 @@ class Data(unittest.TestCase):
             self.assertEqual(compare.meta(data), {"rows": 400, "seed": 1})
             compare.Sqlite().build(data, db)
             con = sqlite3.connect(db)
-            self.assertEqual(con.execute("SELECT COUNT(*), SUM(flag) > 0 FROM facts").fetchone(), (400, 1))
+            self.assertEqual(
+                con.execute("SELECT COUNT(*), SUM(flag) > 0 FROM facts").fetchone(), (400, 1)
+            )
             for cls in compare.JOB_CLASSES:
                 p = compare.plan(400, cls)
                 p.update(warmups=0, repeats=2)
                 out = compare.Sqlite().run(db, p, 0)
-                self.assertEqual([q["name"] for q in out["queries"]], [n for n, _ in compare.queries(400, cls)])
+                self.assertEqual(
+                    [q["name"] for q in out["queries"]], [n for n, _ in compare.queries(400, cls)]
+                )
                 for q in out["queries"]:
                     self.assertNotIn("error", q, q)
                     self.assertEqual(len(q["ms"]), 2)
@@ -105,8 +109,15 @@ class Data(unittest.TestCase):
             pathlib.Path(db).mkdir()
             path = compare.db_path(db, "sqlite")
             compare.Sqlite().build(data, path)
-            before = sqlite3.connect(path).execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
-            work, other = f"{tmp}/work", f"{tmp}/mixed"  # each class starts from the loaded database
+            before = (
+                sqlite3.connect(path)
+                .execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts")
+                .fetchone()
+            )
+            work, other = (
+                f"{tmp}/work",
+                f"{tmp}/mixed",
+            )  # each class starts from the loaded database
             shutil.copyfile(path, work)
             shutil.copyfile(path, other)
             p = compare.plan(400, "write")
@@ -159,7 +170,11 @@ class Data(unittest.TestCase):
                     self.assertEqual(len(got["ms"]), len(q["sql"]) or 1)
             con = sqlite3.connect(work)
             after = con.execute("SELECT COUNT(*), SUM(amount), SUM(qty) FROM facts").fetchone()
-            conc_done = sum(by_name[q["name"]]["concurrent"]["done"] for q in p["queries"] if q.get("concurrent"))
+            conc_done = sum(
+                by_name[q["name"]]["concurrent"]["done"]
+                for q in p["queries"]
+                if q.get("concurrent")
+            )
             self.assertGreater(conc_done, 0)
             deleted = before[0] + inserted_fixed + conc_done - after[0]
             self.assertGreater(deleted, deleted_by_key)
@@ -201,7 +216,9 @@ class Data(unittest.TestCase):
                 mock.patch.object(compare, "plan", return_value=fresh_plan),
                 mock.patch.object(compare.subprocess, "run", side_effect=_run_fresh_in_process),
             ):
-                res = compare.run_fresh("sqlite", db, "write", 400, 0, names=["insert a row, a commit each"])
+                res = compare.run_fresh(
+                    "sqlite", db, "write", 400, 0, names=["insert a row, a commit each"]
+                )
             self.assertEqual([q["name"] for q in res["queries"]], ["insert a row, a commit each"])
             self.assertNotIn("error", res["queries"][0])
             self.assertEqual(pathlib.Path(path).stat().st_size, size)
@@ -227,8 +244,10 @@ class Data(unittest.TestCase):
         # The same statements whenever they are asked for (checked via deterministic serving + fact_sql).
         self.assertEqual(compare.queries(1000, "serving")[0], compare.queries(1000, "serving")[0])
         update = "UPDATE facts SET qty = qty + 1 WHERE amount <= 10"
-        self.assertEqual(compare.clickhouse_write(update),
-                         "ALTER TABLE facts UPDATE qty = qty + 1 WHERE amount <= 10 SETTINGS mutations_sync = 2")
+        self.assertEqual(
+            compare.clickhouse_write(update),
+            "ALTER TABLE facts UPDATE qty = qty + 1 WHERE amount <= 10 SETTINGS mutations_sync = 2",
+        )
         for sql in ("DELETE FROM facts WHERE id = 3", "INSERT INTO facts VALUES (1, 'a')"):
             self.assertEqual(compare.clickhouse_write(sql), sql)
         self.assertTrue(compare.is_read("  select 1"))
@@ -261,8 +280,11 @@ class Results(unittest.TestCase):
                 raise ValueError("no such thing")
             return [[len(calls)]]
 
-        p = {"warmups": 1, "repeats": 3, "queries": [{"name": "a", "sql": ["s0", "s1"]},
-                                                     {"name": "b", "sql": ["bad"]}]}
+        p = {
+            "warmups": 1,
+            "repeats": 3,
+            "queries": [{"name": "a", "sql": ["s0", "s1"]}, {"name": "b", "sql": ["bad"]}],
+        }
         out = compare.run_queries(execute, p, clock=lambda: clock() / 1000)
         self.assertEqual(calls, ["s0", "s1", "s0", "s1", "bad"])
         self.assertEqual(len(out[0]["ms"]), 3)
@@ -283,13 +305,26 @@ class Results(unittest.TestCase):
                 behind.append(sql)
                 if sql == "bad":
                     raise ValueError("refused")
+
             return write
 
-        p = {"warmups": 2, "repeats": 5, "queries": [
-            {"name": "w", "sql": ["u1", "u2", "u3"], "warmups": 0, "repeats": 3, "check": "c"},
-            {"name": "m", "sql": ["r"], "warmups": 0, "repeats": 4, "background": ["b1"], "pace_ms": 0},
-            {"name": "x", "sql": ["r"], "background": ["bad", "never"]},
-            {"name": "load", "sql": [], "build": True}]}
+        p = {
+            "warmups": 2,
+            "repeats": 5,
+            "queries": [
+                {"name": "w", "sql": ["u1", "u2", "u3"], "warmups": 0, "repeats": 3, "check": "c"},
+                {
+                    "name": "m",
+                    "sql": ["r"],
+                    "warmups": 0,
+                    "repeats": 4,
+                    "background": ["b1"],
+                    "pace_ms": 0,
+                },
+                {"name": "x", "sql": ["r"], "background": ["bad", "never"]},
+                {"name": "load", "sql": [], "build": True},
+            ],
+        }
         out = compare.run_queries(execute, p, beside=beside)
         self.assertEqual(calls[:4], ["u1", "u2", "u3", "c"])
         self.assertEqual(len(out[0]["ms"]), 3)
@@ -312,7 +347,12 @@ class Results(unittest.TestCase):
             now[0] += 3.0
             return []
 
-        p = {"warmups": 2, "repeats": 9, "budget_ms": 8000, "queries": [{"name": "a", "sql": ["s"]}]}
+        p = {
+            "warmups": 2,
+            "repeats": 9,
+            "budget_ms": 8000,
+            "queries": [{"name": "a", "sql": ["s"]}],
+        }
         out = compare.run_queries(execute, p, clock=lambda: now[0])
         # One warm-up (3 s is past a quarter of the budget), then readings until 9 s are spent.
         self.assertEqual(out[0]["ms"], [3000.0, 3000.0])
@@ -322,14 +362,28 @@ class Results(unittest.TestCase):
 
     def test_the_report_has_medians_ratios_and_disagreements(self):
         def result(engine, ms, digest, **extra):
-            return {"engine": engine, "class": "scan", "open_ms": 5.0, "peak_rss_kb": 2048, "disk_bytes": 3 << 20,
-                    "queries": [{"name": "q", "ms": ms, "nrows": 1, "digest": digest}], **extra}
+            return {
+                "engine": engine,
+                "class": "scan",
+                "open_ms": 5.0,
+                "peak_rss_kb": 2048,
+                "disk_bytes": 3 << 20,
+                "queries": [{"name": "q", "ms": ms, "nrows": 1, "digest": digest}],
+                **extra,
+            }
 
-        results = [result("duckdb", [2.0, 4.0, 3.0], "d1"), result("duckdb", [5.0], "d1"),
-                   result("sqlite", [40.0], "d1"), result("rizzdb-row", [8.0], "d2"),
-                   {"engine": "clickhouse", "class": "scan", "error": "exit 137", "queries": []},
-                   {"engine": "rizzdb-column", "class": "scan",
-                    "queries": [{"name": "q", "error": "unsupported"}]}]
+        results = [
+            result("duckdb", [2.0, 4.0, 3.0], "d1"),
+            result("duckdb", [5.0], "d1"),
+            result("sqlite", [40.0], "d1"),
+            result("rizzdb-row", [8.0], "d2"),
+            {"engine": "clickhouse", "class": "scan", "error": "exit 137", "queries": []},
+            {
+                "engine": "rizzdb-column",
+                "class": "scan",
+                "queries": [{"name": "q", "error": "unsupported"}],
+            },
+        ]
         text = compare.report(results)
         row = next(line for line in text.splitlines() if line.startswith("| q |"))
         # duckdb: the median of its tasks' medians (3 and 5) is the best.
@@ -344,10 +398,17 @@ class Results(unittest.TestCase):
 
     def test_the_report_of_a_mixed_class_has_the_tail_and_the_writes_a_second(self):
         def result(engine, ms, done, seconds):
-            return {"engine": engine, "class": "mixed",
-                    "queries": [{"name": "q", "ms": ms, "nrows": 1, "background": {"done": done, "s": seconds}}]}
+            return {
+                "engine": engine,
+                "class": "mixed",
+                "queries": [
+                    {"name": "q", "ms": ms, "nrows": 1, "background": {"done": done, "s": seconds}}
+                ],
+            }
 
-        text = compare.report([result("sqlite", [1.0] * 99 + [50.0], 300, 2.0), result("duckdb", [2.0, 4.0], 90, 1.0)])
+        text = compare.report(
+            [result("sqlite", [1.0] * 99 + [50.0], 300, 2.0), result("duckdb", [2.0, 4.0], 90, 1.0)]
+        )
         lines = text.splitlines()
         self.assertIn("| q | 3.00 (3.0x) | **1.00** |  |", lines)
         at = lines.index("### mixed: the reads' 99th percentile (ms) and the writes done a second")
@@ -355,14 +416,25 @@ class Results(unittest.TestCase):
 
     def test_the_report_of_concurrent_writes_has_rates_and_p99(self):
         def result(engine, ms, writers, done, seconds):
-            return {"engine": engine, "class": "write",
-                    "queries": [{"name": "insert a row, 8 writers at once", "ms": ms, "nrows": 0,
-                                 "concurrent": {"writers": writers, "done": done, "s": seconds}}]}
+            return {
+                "engine": engine,
+                "class": "write",
+                "queries": [
+                    {
+                        "name": "insert a row, 8 writers at once",
+                        "ms": ms,
+                        "nrows": 0,
+                        "concurrent": {"writers": writers, "done": done, "s": seconds},
+                    }
+                ],
+            }
 
-        text = compare.report([
-            result("rizzdb-row", [0.8] * 99 + [2.5], 8, 512, 0.1),
-            result("sqlite", [4.0] * 99 + [25.0], 8, 512, 1.0),
-        ])
+        text = compare.report(
+            [
+                result("rizzdb-row", [0.8] * 99 + [2.5], 8, 512, 0.1),
+                result("sqlite", [4.0] * 99 + [25.0], 8, 512, 1.0),
+            ]
+        )
         lines = text.splitlines()
         at = lines.index("### write: concurrent commits (rows/s; p99 ms)")
         self.assertEqual(
@@ -377,18 +449,46 @@ class Results(unittest.TestCase):
         dspec.loader.exec_module(diff_mod)
 
         before = [
-            {"engine": "rizzdb-row", "class": "serving", "open_ms": 10.0, "peak_rss_kb": 137216, "disk_bytes": 10 << 20,
-             "queries": [{"name": "indexed equality", "ms": [24.0]}]},
-            {"engine": "rizzdb-row", "class": "write",
-             "queries": [{"name": "insert a row, 8 writers at once", "ms": [2.0] * 99 + [4.0],
-                          "concurrent": {"writers": 8, "done": 1000, "s": 0.1}}]},
+            {
+                "engine": "rizzdb-row",
+                "class": "serving",
+                "open_ms": 10.0,
+                "peak_rss_kb": 137216,
+                "disk_bytes": 10 << 20,
+                "queries": [{"name": "indexed equality", "ms": [24.0]}],
+            },
+            {
+                "engine": "rizzdb-row",
+                "class": "write",
+                "queries": [
+                    {
+                        "name": "insert a row, 8 writers at once",
+                        "ms": [2.0] * 99 + [4.0],
+                        "concurrent": {"writers": 8, "done": 1000, "s": 0.1},
+                    }
+                ],
+            },
         ]
         after = [
-            {"engine": "rizzdb-row", "class": "serving", "open_ms": 8.0, "peak_rss_kb": 117760, "disk_bytes": 10 << 20,
-             "queries": [{"name": "indexed equality", "ms": [4.8]}]},
-            {"engine": "rizzdb-row", "class": "write",
-             "queries": [{"name": "insert a row, 8 writers at once", "ms": [1.0] * 99 + [2.0],
-                          "concurrent": {"writers": 8, "done": 2000, "s": 0.1}}]},
+            {
+                "engine": "rizzdb-row",
+                "class": "serving",
+                "open_ms": 8.0,
+                "peak_rss_kb": 117760,
+                "disk_bytes": 10 << 20,
+                "queries": [{"name": "indexed equality", "ms": [4.8]}],
+            },
+            {
+                "engine": "rizzdb-row",
+                "class": "write",
+                "queries": [
+                    {
+                        "name": "insert a row, 8 writers at once",
+                        "ms": [1.0] * 99 + [2.0],
+                        "concurrent": {"writers": 8, "done": 2000, "s": 0.1},
+                    }
+                ],
+            },
         ]
         text = diff_mod.diff_reports(before, after)
         self.assertIn("24.00 -> 4.80 (**5.00x faster**)", text)
@@ -404,7 +504,7 @@ class Job(unittest.TestCase):
         self.assertEqual(len(modes), len(compare.ENGINES) * len(compare.JOB_CLASSES) * 3)
         self.assertEqual(len(set(modes)), len(compare.ENGINES) * len(compare.JOB_CLASSES))
         self.assertEqual(modes[0], ("rizzdb-row", "scan"))
-        self.assertEqual(modes[: len(modes) // 3], modes[len(modes) // 3: 2 * len(modes) // 3])
+        self.assertEqual(modes[: len(modes) // 3], modes[len(modes) // 3 : 2 * len(modes) // 3])
 
     def test_a_task_logs_its_results_with_the_run(self):
         with (
@@ -423,7 +523,10 @@ class Job(unittest.TestCase):
             lines = [json.loads(line) for line in out.getvalue().splitlines()]
             self.assertEqual(len(lines), len(compare.queries(400, "cold")))
             for line in lines:
-                self.assertEqual((line["bench"], line["engine"], line["class"]), ("sqlite/cold", "sqlite", "cold"))
+                self.assertEqual(
+                    (line["bench"], line["engine"], line["class"]),
+                    ("sqlite/cold", "sqlite", "cold"),
+                )
                 self.assertEqual(len(line["queries"]), 1)
                 self.assertGreater(line["disk_bytes"], 0)
             with self.assertRaises(SystemExit):
@@ -433,7 +536,12 @@ class Job(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = f"{tmp}/rizz"
             plan = {"warmups": 0, "repeats": 1, "queries": [{"name": "q", "sql": ["SELECT 1"]}]}
-            fake_out = json.dumps({"open_ms": 1.0}) + "\n" + json.dumps({"name": "q", "ms": [0.2], "rows": [[1]]}) + "\n"
+            fake_out = (
+                json.dumps({"open_ms": 1.0})
+                + "\n"
+                + json.dumps({"name": "q", "ms": [0.2], "rows": [[1]]})
+                + "\n"
+            )
             calls = []
 
             def fake_run(cmd, **kwargs):
@@ -451,5 +559,3 @@ class Job(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-

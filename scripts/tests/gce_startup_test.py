@@ -214,16 +214,23 @@ class Fake:
                     self.headers.append(header)
             elif a.startswith("http"):
                 url = a
-        if "/computeMetadata/v1/" in url and url.rsplit("/", 1)[-1] in self.flags.get("md-missing", ()):
+        if "/computeMetadata/v1/" in url and url.rsplit("/", 1)[-1] in self.flags.get(
+            "md-missing", ()
+        ):
             return 22, b"", b""
         if url.endswith("/instance/service-accounts/default/token"):
             return 0, b'{"access_token": "tok-SEKRET-1"}\n', b""
         if url.endswith("/instance/image"):
             return 0, b"projects/debian-cloud/global/images/debian-12-bookworm-v20261120\n", b""
         if "/computeMetadata/v1/" in url:
-            return 0, self.flags.get("md", {}).get(
-                url.split("/computeMetadata/v1/")[1],
-                "md-" + url.rsplit("/", 1)[-1]).encode() + b"\n", b""
+            return (
+                0,
+                self.flags.get("md", {})
+                .get(url.split("/computeMetadata/v1/")[1], "md-" + url.rsplit("/", 1)[-1])
+                .encode()
+                + b"\n",
+                b"",
+            )
         if url.startswith("https://secretmanager.googleapis.com/"):
             if header != "Authorization: Bearer tok-SEKRET-1\n":
                 return 22, b"", b"curl: (22) 401\n"
@@ -262,8 +269,12 @@ class Fake:
     # git: records the GIT_CONFIG_* it got; `clone URL DIR` creates DIR/.git.
     def tool_git(self, argv, data, env):
         env = env or {}
-        self.git_env.append("|".join(env.get(k, "") for k in (
-            "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")))
+        self.git_env.append(
+            "|".join(
+                env.get(k, "")
+                for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+            )
+        )
         if argv[1] == "clone":
             os.makedirs(os.path.join(argv[-1], ".git"))
         return 0, b"", b""
@@ -294,7 +305,8 @@ class Fake:
                 source = self.tmp / "duckdb-results" / os.path.basename(target)
                 if not source.exists():
                     source = source.with_name(
-                        re.sub(r"\.duckdb-[^.]*\.csv$", ".duckdb.csv", source.name))
+                        re.sub(r"\.duckdb-[^.]*\.csv$", ".duckdb.csv", source.name)
+                    )
                 shutil.copy(source, target)
             return 0, b"", b""
         if flags.get("duck-fails-query") and flags["duck-fails-query"] in text:
@@ -314,7 +326,11 @@ class Fake:
     def tool_rizzdb_experiment(self, argv, data, env):
         if argv[1] == "eshop-analytics":
             dropped = b"false" if self.flags.get("analytics-no-drop") else b"true"
-            return self.flags.get("analytics-exit", 0), b"    caches_dropped: " + dropped + b",\n", b""
+            return (
+                self.flags.get("analytics-exit", 0),
+                b"    caches_dropped: " + dropped + b",\n",
+                b"",
+            )
         return self.flags.get("cmd-exit", 0), f"ran: {' '.join(argv[1:])}\n".encode(), b""
 
     def tool_du(self, argv, data, env):
@@ -333,20 +349,25 @@ class Case(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.out = self.tmp / "out"
-        for d in ("out/analytics-results", "mnt/nvme/analytics", "mnt/pd", "opt",
-                  "duckdb-results"):
+        for d in ("out/analytics-results", "mnt/nvme/analytics", "mnt/pd", "opt", "duckdb-results"):
             (self.tmp / d).mkdir(parents=True)
         (self.tmp / "drop_caches").write_text("", encoding="utf-8")
         if self.needs_analytics:
             analytics = self.tmp / "mnt/nvme/analytics"
             (analytics / "duckdb-load.sql").write_text(
-                "CREATE TABLE order_lines AS SELECT 1;\nCHECKPOINT;\n", encoding="utf-8")
+                "CREATE TABLE order_lines AS SELECT 1;\nCHECKPOINT;\n", encoding="utf-8"
+            )
             (analytics / "duckdb-queries.sql").write_text(
-                "SELECT 1 AS q1;\nSELECT 2 AS q2;\nSELECT 3 AS q3;\n", encoding="utf-8")
+                "SELECT 1 AS q1;\nSELECT 2 AS q2;\nSELECT 3 AS q3;\n", encoding="utf-8"
+            )
             results = self.out / "analytics-results"
-            (analytics / "duckdb-results.sql").write_text("".join(
-                f"COPY (SELECT {q}) TO '{results}/q{q}.duckdb.csv' (HEADER, DELIMITER ',');\n"
-                for q in (1, 2, 3)), encoding="utf-8")
+            (analytics / "duckdb-results.sql").write_text(
+                "".join(
+                    f"COPY (SELECT {q}) TO '{results}/q{q}.duckdb.csv' (HEADER, DELIMITER ',');\n"
+                    for q in (1, 2, 3)
+                ),
+                encoding="utf-8",
+            )
             self.rizzdb = {q: results / f"q{q}.rizzdb.csv" for q in (1, 2, 3)}
             self.duckdb = {q: self.tmp / "duckdb-results" / f"q{q}.duckdb.csv" for q in (1, 2, 3)}
             self.rizzdb[1].write_text("sum\n42\n", encoding="utf-8")
@@ -359,13 +380,25 @@ class Case(unittest.TestCase):
         self.fake = self.fake_class(self.tmp)
         self.flags = self.fake.flags
         self.vm = gs.Vm(
-            repo=f"{self.tmp}/repo", mnt=f"{self.tmp}/mnt", out=str(self.out),
-            duckdb_dir=f"{self.tmp}/opt", drop_caches=f"{self.tmp}/drop_caches",
-            timer=f"{self.tmp}/stubs/time", bin=f"{self.tmp}/bin", vbin=f"{self.tmp}/vbin",
+            repo=f"{self.tmp}/repo",
+            mnt=f"{self.tmp}/mnt",
+            out=str(self.out),
+            duckdb_dir=f"{self.tmp}/opt",
+            drop_caches=f"{self.tmp}/drop_caches",
+            timer=f"{self.tmp}/stubs/time",
+            bin=f"{self.tmp}/bin",
+            vbin=f"{self.tmp}/vbin",
             compare=str(ROOT / "scripts/bench/compare-results.py"),
-            bucket="test-bucket", run="test-run", name="test-vm", zone="test-zone",
-            project="test-project", commit="test-commit", suite="test-suite", env={},
-            sleep=lambda seconds: self.fake.log.append(f"sleep {seconds}"))
+            bucket="test-bucket",
+            run="test-run",
+            name="test-vm",
+            zone="test-zone",
+            project="test-project",
+            commit="test-commit",
+            suite="test-suite",
+            env={},
+            sleep=lambda seconds: self.fake.log.append(f"sleep {seconds}"),
+        )
         self.patch(gs, "run", self.fake)
         self.patch(gs, "DUCKDB_SHA256", ZIP_SHA)
         self.patch(gs, "DUCKDB_CURRENT_SHA256", ZIP_SHA)
@@ -403,7 +436,8 @@ class Case(unittest.TestCase):
         self.assertIn(needle, self.text("failures.txt"))
         self.assertEqual(
             self.fake.log[-1],
-            "gcloud compute instances delete test-vm --zone=test-zone --project=test-project --quiet")
+            "gcloud compute instances delete test-vm --zone=test-zone --project=test-project --quiet",
+        )
         final = self.fake.log[-2]
         self.assertTrue(final.startswith("gcloud storage cp -r "), final)
         self.assertIn(f"{self.out}/status", final.split())
@@ -452,8 +486,9 @@ class Upload(Case):
         self.assertEqual(len(self.fake.logged("gcloud storage cp")), 6)
         self.assertEqual(self.fake.logged("sleep"), ["sleep 5", "sleep 10", "sleep 20", "sleep 40"])
         self.assertIn("final upload failed", self.stdout)
-        self.assertIn("upload attempt 5 failed: ERROR: (gcloud.storage.cp) stubbed failure",
-                      self.stdout)
+        self.assertIn(
+            "upload attempt 5 failed: ERROR: (gcloud.storage.cp) stubbed failure", self.stdout
+        )
 
     def test_upload_recovers(self):
         self.flags["upload-fails-n"] = 2
@@ -465,9 +500,15 @@ class Upload(Case):
     def test_upload_names_the_run_directory_and_the_bucket(self):
         (self.out / "a.txt").write_text("a", encoding="utf-8")
         self.step(gs.upload, self.vm)
-        self.assertEqual(self.fake.log, [
-            (f"gcloud storage cp -r {self.out}/a.txt {self.out}/analytics-results "
-             "gs://test-bucket/runs/test-run/")])
+        self.assertEqual(
+            self.fake.log,
+            [
+                (
+                    f"gcloud storage cp -r {self.out}/a.txt {self.out}/analytics-results "
+                    "gs://test-bucket/runs/test-run/"
+                )
+            ],
+        )
 
 
 class DuckDb(Case):
@@ -512,8 +553,10 @@ class DuckDb(Case):
         self.assertEqual(log[0], "== duckdb v1.1.3 (duckdb-install.txt)")
         # Item 9: each cold query in its own process after its own drop (2 thread counts x 3
         # queries), and all three results equal.
-        self.assertEqual([line for line in log if re.fullmatch(r"== cold threads=[41] q[123]", line)],
-                         [f"== cold threads={t} q{q}" for t in (4, 1) for q in (1, 2, 3)])
+        self.assertEqual(
+            [line for line in log if re.fullmatch(r"== cold threads=[41] q[123]", line)],
+            [f"== cold threads={t} q{q}" for t in (4, 1) for q in (1, 2, 3)],
+        )
         self.assertEqual(len(self.fake.logged("sync")), 6)
         self.assertEqual((self.tmp / "drop_caches").read_text(encoding="utf-8"), "3\n")
         check = self.lines("crosscheck.txt")
@@ -525,15 +568,31 @@ class DuckDb(Case):
         duck = [argv for argv, _ in self.fake.calls if os.path.basename(argv[0]) == "duckdb"]
         timed = [argv for argv, _ in self.fake.calls if argv[0] == self.vm.timer]
         self.assertEqual(len(duck), 10)
-        self.assertEqual(timed, [[self.vm.timer, "-v", f"{self.tmp}/opt/duckdb", "-bail",
-                                  f"{self.tmp}/mnt/nvme/duck.db"]])
+        self.assertEqual(
+            timed,
+            [
+                [
+                    self.vm.timer,
+                    "-v",
+                    f"{self.tmp}/opt/duckdb",
+                    "-bail",
+                    f"{self.tmp}/mnt/nvme/duck.db",
+                ]
+            ],
+        )
         for argv in duck:
             self.assertEqual(argv, timed[0][2:])
-        self.assertEqual(self.fake.urls, [
-            "https://github.com/duckdb/duckdb/releases/download/v1.1.3/duckdb_cli-linux-amd64.zip"])
+        self.assertEqual(
+            self.fake.urls,
+            [
+                "https://github.com/duckdb/duckdb/releases/download/v1.1.3/duckdb_cli-linux-amd64.zip"
+            ],
+        )
         # The steps' scratch files are gone, and the results were uploaded.
-        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [
-            "analytics-results", "crosscheck.txt", "duckdb-install.txt", "duckdb.txt"])
+        self.assertEqual(
+            sorted(p.name for p in self.out.iterdir()),
+            ["analytics-results", "crosscheck.txt", "duckdb-install.txt", "duckdb.txt"],
+        )
         self.assertTrue(self.fake.log[-1].startswith("gcloud storage cp -r "))
 
     def test_each_step_gets_its_sql(self):
@@ -541,8 +600,11 @@ class DuckDb(Case):
         queries three times a warm step and five times the extra one; the export."""
         seen = []
         real = self.fake.tool_duckdb
-        self.patch(self.fake, "tool_duckdb",
-                   lambda argv, data, env: (seen.append(data.decode()), real(argv, data, env))[1])
+        self.patch(
+            self.fake,
+            "tool_duckdb",
+            lambda argv, data, env: (seen.append(data.decode()), real(argv, data, env))[1],
+        )
         self.side()
         self.expect_ok()
         queries = ["SELECT 1 AS q1;\n", "SELECT 2 AS q2;\n", "SELECT 3 AS q3;\n"]
@@ -636,16 +698,25 @@ class DuckDb(Case):
         files, its own install directory and database, and its own cross-check."""
         self.side("", "v9.9.9", ZIP_SHA, "-current")
         self.expect_ok()
-        self.assertEqual(self.fake.urls, [
-            "https://github.com/duckdb/duckdb/releases/download/v9.9.9/duckdb_cli-linux-amd64.zip"])
-        self.assertIn(f"{self.tmp}/opt/duckdb-current.zip: OK",
-                      self.lines("duckdb-install-current.txt"))
+        self.assertEqual(
+            self.fake.urls,
+            [
+                "https://github.com/duckdb/duckdb/releases/download/v9.9.9/duckdb_cli-linux-amd64.zip"
+            ],
+        )
+        self.assertIn(
+            f"{self.tmp}/opt/duckdb-current.zip: OK", self.lines("duckdb-install-current.txt")
+        )
         self.assertTrue(os.access(self.tmp / "opt/duckdb-current.d/duckdb", os.X_OK))
         self.assertFalse((self.tmp / "opt/duckdb").exists())
-        self.assertEqual(self.lines("duckdb-current.txt")[0],
-                         "== duckdb v9.9.9 (duckdb-install-current.txt)")
-        equal = [line for line in self.lines("crosscheck-current.txt")
-                 if re.fullmatch(r"q[123]: equal: .*q[123]\.duckdb-current\.csv\)", line)]
+        self.assertEqual(
+            self.lines("duckdb-current.txt")[0], "== duckdb v9.9.9 (duckdb-install-current.txt)"
+        )
+        equal = [
+            line
+            for line in self.lines("crosscheck-current.txt")
+            if re.fullmatch(r"q[123]: equal: .*q[123]\.duckdb-current\.csv\)", line)
+        ]
         self.assertEqual(len(equal), 3)
         self.assertFalse((self.out / "duckdb.txt").exists())
         self.assertFalse((self.out / "analytics-results/q1.duckdb.csv").exists())
@@ -653,7 +724,8 @@ class DuckDb(Case):
 
     def test_current_differs(self):
         (self.tmp / "duckdb-results/q2.duckdb-current.csv").write_text(
-            "category,sum\n1,10\n2,21\n", encoding="utf-8")
+            "category,sum\n1,10\n2,21\n", encoding="utf-8"
+        )
         self.side("", "v9.9.9", ZIP_SHA, "-current")
         self.expect_fatal("crosscheck-current: q2 differs")
 
@@ -664,9 +736,13 @@ class DuckDb(Case):
 
     def test_the_pinned_versions(self):
         self.assertEqual((gs.DUCKDB_VERSION, gs.DUCKDB_CURRENT_VERSION), ("v1.1.3", "v1.5.6"))
-        self.assertEqual(PINNED, (
-            "efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43",
-            "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f"))
+        self.assertEqual(
+            PINNED,
+            (
+                "efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43",
+                "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f",
+            ),
+        )
 
 
 class Commands(Case):
@@ -676,13 +752,21 @@ class Commands(Case):
         """Review row 11: the program's paths are fields of `Vm`: /mnt and /usr/bin/time are
         named once, as their defaults, so no case here can write to this machine's."""
         tree = ast.parse(PROGRAM.read_text(encoding="utf-8"))
-        docstrings = {id(node.body[0].value) for node in ast.walk(tree)
-                      if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef))
-                      and node.body and isinstance(node.body[0], ast.Expr)}
-        found = sorted(node.value for node in ast.walk(tree)
-                       if isinstance(node, ast.Constant) and isinstance(node.value, str)
-                       and id(node) not in docstrings
-                       and re.search(r"/mnt\b|/usr/bin/time", node.value))
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+        }
+        found = sorted(
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstrings
+            and re.search(r"/mnt\b|/usr/bin/time", node.value)
+        )
         self.assertEqual(found, ["/mnt", "/usr/bin/time"])
         self.assertEqual((gs.Vm().mnt, gs.Vm().timer), ("/mnt", "/usr/bin/time"))
 
@@ -699,11 +783,13 @@ class Commands(Case):
         self.assertRegex(time_file[1], r"^wall_seconds: \d+$")
         self.assertTrue((self.tmp / "mnt/nvme/analytics").is_dir())
         self.assertFalse((self.tmp / "mnt/nvme/commit-disk").exists())
-        self.assertEqual(self.fake.log[0],
-                         f"time -v -o {self.out}/probe.time {exe} probe --x 1")
+        self.assertEqual(self.fake.log[0], f"time -v -o {self.out}/probe.time {exe} probe --x 1")
         self.assertTrue(self.fake.log[-1].startswith("gcloud storage cp -r "))
-        self.assertRegex(self.stdout, r"^== probe: \S+/rizzdb-experiment probe --x 1 "
-                                      r"\(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\)\n$")
+        self.assertRegex(
+            self.stdout,
+            r"^== probe: \S+/rizzdb-experiment probe --x 1 "
+            r"\(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\)\n$",
+        )
 
     def test_cmd_fails(self):
         self.flags["cmd-exit"] = 3
@@ -715,13 +801,20 @@ class Commands(Case):
 
     def test_cmd_frees_the_disk(self):
         nvme, pd = self.tmp / "mnt/nvme", self.tmp / "mnt/pd"
-        for d in (nvme / "eshop-half", nvme / "backup-dest", nvme / "ltm", nvme / "perf",
-                  pd / "eshop", nvme / "scan-costs"):
+        for d in (
+            nvme / "eshop-half",
+            nvme / "backup-dest",
+            nvme / "ltm",
+            nvme / "perf",
+            pd / "eshop",
+            nvme / "scan-costs",
+        ):
             d.mkdir()
         (nvme / "lines.csv").write_text("x", encoding="utf-8")
         self.step(gs.run_cmd, self.vm, "probe", [f"{self.tmp}/bin/rizzdb-experiment", "probe"])
-        self.assertEqual(sorted(p.name for p in nvme.iterdir()),
-                         ["analytics", "lines.csv", "perf", "scan-costs"])
+        self.assertEqual(
+            sorted(p.name for p in nvme.iterdir()), ["analytics", "lines.csv", "perf", "scan-costs"]
+        )
         self.assertEqual(list(pd.iterdir()), [])
 
     # Review row 5: a crashed eshop-analytics is reported as such; a run without the
@@ -741,7 +834,9 @@ class Commands(Case):
     def test_analytics_ok(self):
         self.step(gs.run_suite, self.vm, "analytics")
         self.expect_ok()
-        equal = [line for line in self.lines("crosscheck.txt") if re.match(r"q[123]: equal: ", line)]
+        equal = [
+            line for line in self.lines("crosscheck.txt") if re.match(r"q[123]: equal: ", line)
+        ]
         self.assertEqual(len(equal), 3)
         self.assertFalse((self.out / "crosscheck-current.txt").exists())
         self.assertEqual(self.text("analytics-du.txt"), f"4096\t{self.tmp}/mnt/nvme/analytics\n")
@@ -756,9 +851,14 @@ class Commands(Case):
         self.assertEqual([url.split("/")[-2] for url in self.fake.urls], ["v1.1.3", "v1.5.6"])
 
     def test_half_rate(self):
-        for text, rate in (("1234.5 ops/s", "617"), ("x 4 ops/s y\n9 ops/s", "2"),
-                           ("2 ops/s", "1"), ("1.9 ops/s", None), ("no figure", None),
-                           (". ops/s", None)):
+        for text, rate in (
+            ("1234.5 ops/s", "617"),
+            ("x 4 ops/s y\n9 ops/s", "2"),
+            ("2 ops/s", "1"),
+            ("1.9 ops/s", None),
+            ("no figure", None),
+            (". ops/s", None),
+        ):
             (self.out / "eshop-nvme.txt").write_text(text, encoding="utf-8")
             self.assertEqual(gs.half_rate(self.vm, "eshop-nvme"), rate, text)
         self.assertIsNone(gs.half_rate(self.vm, "missing"))
@@ -782,35 +882,57 @@ class Setup(Case):
                 self.assertNotIn(gh_basic, arg)
         self.assertNotIn("SEKRET", self.stdout)
         self.assertEqual(self.fake.headers, ["Authorization: Bearer tok-SEKRET-1\n"])
-        self.assertEqual(self.fake.calls[1][0], [
-            "curl", "-sf", "-H", "@-",
-            ("https://secretmanager.googleapis.com/v1/projects/test-project/secrets/"
-             "github-nexdb-read/versions/latest:access")])
-        self.assertEqual(self.fake.git_env[0],
-                         f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}")
-        self.assertEqual(self.fake.log[2:], [
-            f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
-            f"git -C {self.tmp}/repo checkout -q test-commit"])
+        self.assertEqual(
+            self.fake.calls[1][0],
+            [
+                "curl",
+                "-sf",
+                "-H",
+                "@-",
+                (
+                    "https://secretmanager.googleapis.com/v1/projects/test-project/secrets/"
+                    "github-nexdb-read/versions/latest:access"
+                ),
+            ],
+        )
+        self.assertEqual(
+            self.fake.git_env[0],
+            f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}",
+        )
+        self.assertEqual(
+            self.fake.log[2:],
+            [
+                f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
+                f"git -C {self.tmp}/repo checkout -q test-commit",
+            ],
+        )
         # The checkout needs no token and gets none.
         self.assertEqual(self.fake.git_env[1], "||")
 
     def test_clone_fails_without_a_token_in_the_message(self):
-        self.patch(self.fake, "tool_curl",
-                   lambda argv, data, env: (0, b'{"access_token": "tok-SEKRET-1"} trailing', b""))
+        self.patch(
+            self.fake,
+            "tool_curl",
+            lambda argv, data, env: (0, b'{"access_token": "tok-SEKRET-1"} trailing', b""),
+        )
         with self.assertRaises(gs.SetupError) as raised:
             gs.clone_repo(self.vm)
         self.assertNotIn("SEKRET", str(raised.exception))
         self.assertIsNone(raised.exception.__cause__)
 
     def host_tools(self):
-        lscpu = (b"Architecture: x86_64\nCPU(s): 4\nOn-line CPU(s) list: 0-3\n"
-                 b"Model name: Fake CPU\nNUMA node0 CPU(s): 0-3\n")
+        lscpu = (
+            b"Architecture: x86_64\nCPU(s): 4\nOn-line CPU(s) list: 0-3\n"
+            b"Model name: Fake CPU\nNUMA node0 CPU(s): 0-3\n"
+        )
         self.fake.tool_lscpu = lambda argv, data, env: (0, lscpu, b"")
         self.fake.tool_free = lambda argv, data, env: (0, b"head\nMem: 15\nSwap: 0\n", b"")
         self.fake.tool_lsblk = lambda argv, data, env: (0, b"NAME MODEL\nnvme0n1 x\n", b"")
         self.fake.tool_mount = lambda argv, data, env: (
-            0, f"/dev/sda1 on / type ext4\n/dev/nvme0n1 on {self.tmp}/mnt/nvme type ext4\n".encode(),
-            b"")
+            0,
+            f"/dev/sda1 on / type ext4\n/dev/nvme0n1 on {self.tmp}/mnt/nvme type ext4\n".encode(),
+            b"",
+        )
 
     def test_host(self):
         """Review row 10: host.txt records the boot image the VM resolved (not pinned)."""
@@ -818,12 +940,25 @@ class Setup(Case):
         self.patch(gs, "open_files_limit", lambda: "1048576")
         self.step(gs.host_info, self.vm)
         self.assertEqual(self.rc, 0)
-        self.assertEqual(self.lines("host.txt"), [
-            "commit: test-commit", "suite: test-suite", "machine: md-machine-type",
-            "image: projects/debian-cloud/global/images/debian-12-bookworm-v20261120",
-            "zone: test-zone", f"kernel: {os.uname().release}", "ulimit_n: 1048576",
-            "CPU(s): 4", "Model name: Fake CPU", "head", "Mem: 15", "NAME MODEL", "nvme0n1 x",
-            f"/dev/nvme0n1 on {self.tmp}/mnt/nvme type ext4"])
+        self.assertEqual(
+            self.lines("host.txt"),
+            [
+                "commit: test-commit",
+                "suite: test-suite",
+                "machine: md-machine-type",
+                "image: projects/debian-cloud/global/images/debian-12-bookworm-v20261120",
+                "zone: test-zone",
+                f"kernel: {os.uname().release}",
+                "ulimit_n: 1048576",
+                "CPU(s): 4",
+                "Model name: Fake CPU",
+                "head",
+                "Mem: 15",
+                "NAME MODEL",
+                "nvme0n1 x",
+                f"/dev/nvme0n1 on {self.tmp}/mnt/nvme type ext4",
+            ],
+        )
         self.assertIn("lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT", self.fake.log)
 
     def test_host_without_an_image(self):
@@ -845,9 +980,12 @@ class VmRun(Case):
     suite, and the status and VM delete on every way out."""
 
     METADATA: ClassVar[dict] = {
-        "instance/attributes/nexdb-commit": "c0ffee", "instance/attributes/nexdb-suite": "smoke",
-        "instance/attributes/nexdb-run": "run-7", "instance/attributes/nexdb-bucket": "bkt",
-        "project/project-id": "proj", "instance/zone": "projects/1/zones/zone-b",
+        "instance/attributes/nexdb-commit": "c0ffee",
+        "instance/attributes/nexdb-suite": "smoke",
+        "instance/attributes/nexdb-run": "run-7",
+        "instance/attributes/nexdb-bucket": "bkt",
+        "project/project-id": "proj",
+        "instance/zone": "projects/1/zones/zone-b",
         "instance/name": "vm-7",
     }
     DELETE = "gcloud compute instances delete vm-7 --zone=zone-b --project=proj --quiet"
@@ -878,7 +1016,9 @@ class VmRun(Case):
         `failing`."""
         self.fail_tool = failing
         Setup.host_tools(self)
-        host = {name: getattr(self.fake, "tool_" + name) for name in ("lscpu", "free", "lsblk", "mount")}
+        host = {
+            name: getattr(self.fake, "tool_" + name) for name in ("lscpu", "free", "lsblk", "mount")
+        }
 
         def host_tool(argv, data, env):
             rc, out, err = self.tool(argv, data, env)
@@ -904,44 +1044,68 @@ class VmRun(Case):
     def setup_log(self):
         """The commands up to the suite's first, without the metadata requests."""
         log = [line for line in self.fake.log if "/computeMetadata/v1/" not in line]
-        return log[:log.index(next(line for line in log if line.startswith("fio ")))]
+        return log[: log.index(next(line for line in log if line.startswith("fio ")))]
 
     def test_ok(self):
         self.main()
         self.assertEqual(self.rc, 0, self.stdout)
         vm = self.vm
-        self.assertEqual((vm.commit, vm.suite, vm.run, vm.bucket, vm.project, vm.zone, vm.name),
-                         ("c0ffee", "smoke", "run-7", "bkt", "proj", "zone-b", "vm-7"))
+        self.assertEqual(
+            (vm.commit, vm.suite, vm.run, vm.bucket, vm.project, vm.zone, vm.name),
+            ("c0ffee", "smoke", "run-7", "bkt", "proj", "zone-b", "vm-7"),
+        )
         self.assertEqual(self.redirected, [f"{self.out}/run.log"])
-        self.assertRegex(self.stdout.splitlines()[0],
-                         r"^run=run-7 commit=c0ffee suite=smoke start=\d{4}-\d\d-\d\dT")
+        self.assertRegex(
+            self.stdout.splitlines()[0],
+            r"^run=run-7 commit=c0ffee suite=smoke start=\d{4}-\d\d-\d\dT",
+        )
         nvme, pd = f"{self.tmp}/mnt/nvme", f"{self.tmp}/mnt/pd"
-        self.assertEqual(self.setup_log(), [
-            "apt-get update -qq",
-            "apt-get install -y -qq build-essential git fio jq pkg-config python3 time unzip",
-            "mkfs.ext4 -q -F /dev/disk/by-id/google-local-nvme-ssd-0",
-            f"mount -o noatime /dev/disk/by-id/google-local-nvme-ssd-0 {nvme}",
-            "mkfs.ext4 -q -F /dev/disk/by-id/google-nexdb-pd",
-            f"mount -o noatime /dev/disk/by-id/google-nexdb-pd {pd}",
-            "lscpu", "free -g", "lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT", "mount",
-            "curl -sSf https://sh.rustup.rs",
-            "sh -s -- -y --profile minimal --default-toolchain none",
-            f"rustup toolchain install {self.channel} --profile minimal",
-            "cargo build --release -q -p rizzdb-bench",
-            "cargo build --release -q -p rizzdb-bench --features verify",
-            (f"gcloud storage cp -r {self.out}/analytics-results {self.out}/host.txt "
-             "gs://bkt/runs/run-7/"),
-        ])
-        metadata = [line.split("/computeMetadata/v1/")[1] for line in self.fake.log
-                    if "/computeMetadata/v1/" in line]
+        self.assertEqual(
+            self.setup_log(),
+            [
+                "apt-get update -qq",
+                "apt-get install -y -qq build-essential git fio jq pkg-config python3 time unzip",
+                "mkfs.ext4 -q -F /dev/disk/by-id/google-local-nvme-ssd-0",
+                f"mount -o noatime /dev/disk/by-id/google-local-nvme-ssd-0 {nvme}",
+                "mkfs.ext4 -q -F /dev/disk/by-id/google-nexdb-pd",
+                f"mount -o noatime /dev/disk/by-id/google-nexdb-pd {pd}",
+                "lscpu",
+                "free -g",
+                "lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT",
+                "mount",
+                "curl -sSf https://sh.rustup.rs",
+                "sh -s -- -y --profile minimal --default-toolchain none",
+                f"rustup toolchain install {self.channel} --profile minimal",
+                "cargo build --release -q -p rizzdb-bench",
+                "cargo build --release -q -p rizzdb-bench --features verify",
+                (
+                    f"gcloud storage cp -r {self.out}/analytics-results {self.out}/host.txt "
+                    "gs://bkt/runs/run-7/"
+                ),
+            ],
+        )
+        metadata = [
+            line.split("/computeMetadata/v1/")[1]
+            for line in self.fake.log
+            if "/computeMetadata/v1/" in line
+        ]
         self.assertEqual(metadata[:7], list(self.METADATA))
-        self.assertEqual(self.fake.calls[0][0], [
-            "curl", "-sf", "-H", "Metadata-Flavor: Google",
-            "http://metadata.google.internal/computeMetadata/v1/instance/attributes/nexdb-commit"])
+        self.assertEqual(
+            self.fake.calls[0][0],
+            [
+                "curl",
+                "-sf",
+                "-H",
+                "Metadata-Flavor: Google",
+                "http://metadata.google.internal/computeMetadata/v1/instance/attributes/nexdb-commit",
+            ],
+        )
         # The installer read rustup's script; cargo ran in the repository with ~/.cargo/bin
         # first on PATH; only the second build has its own target directory.
         home = os.environ["HOME"]
-        env, data, cwd, path = self.seen_env["sh -s -- -y --profile minimal --default-toolchain none"]
+        env, data, cwd, path = self.seen_env[
+            "sh -s -- -y --profile minimal --default-toolchain none"
+        ]
         self.assertEqual(data, b"# rustup's installer\n")
         env, _, cwd, path = self.seen_env["cargo build --release -q -p rizzdb-bench"]
         self.assertEqual((env, os.path.realpath(cwd)), (None, os.path.realpath(self.tmp / "repo")))
@@ -973,22 +1137,38 @@ class VmRun(Case):
         self.main()
         self.assertEqual(self.rc, 0)
         self.assertEqual(self.text("status"), "partial\n")
-        self.assertEqual(self.text("failures.txt"),
-                         "commit-disk-nvme exit 3\ncommit-disk-pd exit 3\n")
+        self.assertEqual(
+            self.text("failures.txt"), "commit-disk-nvme exit 3\ncommit-disk-pd exit 3\n"
+        )
         self.assertEqual(self.fake.log[-1], self.DELETE)
 
     def test_the_exit_code_is_the_deletes(self):
         real = self.fake.tool_gcloud
-        self.patch(self.fake, "tool_gcloud", lambda argv, data, env: (
-            (7, b"", b"") if argv[1] == "compute" else real(argv, data, env)))
+        self.patch(
+            self.fake,
+            "tool_gcloud",
+            lambda argv, data, env: (
+                (7, b"", b"") if argv[1] == "compute" else real(argv, data, env)
+            ),
+        )
         self.main()
         self.assertEqual(self.rc, 7)
         self.assertEqual(self.text("status"), "ok\n")
 
     def test_every_setup_step_that_fails_ends_the_run(self):
-        for tool in ("apt-get update", "apt-get install", "mkfs.ext4", "mount -o", "lscpu",
-                     "free", "lsblk", "sh -s", "rustup", "cargo build --release -q -p rizzdb-bench",
-                     "cargo build --release -q -p rizzdb-bench --features"):
+        for tool in (
+            "apt-get update",
+            "apt-get install",
+            "mkfs.ext4",
+            "mount -o",
+            "lscpu",
+            "free",
+            "lsblk",
+            "sh -s",
+            "rustup",
+            "cargo build --release -q -p rizzdb-bench",
+            "cargo build --release -q -p rizzdb-bench --features",
+        ):
             with self.subTest(tool=tool):
                 self.reset()
                 self.install_tools(failing=tool)
@@ -1064,9 +1244,13 @@ class VmRun(Case):
         self.patch(self.fake, "tool_git", git)
         self.main()
         self.assertEqual(self.rc, 0, self.stdout)
-        self.assertEqual(self.fake.logged("git "), [
-            f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
-            f"git -C {self.tmp}/repo checkout -q c0ffee"])
+        self.assertEqual(
+            self.fake.logged("git "),
+            [
+                f"git clone -q https://github.com/rizzhq/rizzdb.git {self.tmp}/repo",
+                f"git -C {self.tmp}/repo checkout -q c0ffee",
+            ],
+        )
 
 
 if __name__ == "__main__":

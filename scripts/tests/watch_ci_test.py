@@ -65,42 +65,73 @@ class WatchCiTest(unittest.TestCase):
             make_run(50, "Bench", event="workflow_dispatch", conclusion="failure"),
         ]
         selected = mod.select_push_runs(runs)
-        self.assertEqual([(r.workflow_name, r.database_id) for r in selected], [("CI", 20), ("Deploy demo", 30)])
+        self.assertEqual(
+            [(r.workflow_name, r.database_id) for r in selected], [("CI", 20), ("Deploy demo", 30)]
+        )
 
         all_selected = mod.select_push_runs(runs, all_events=True)
         self.assertEqual(len(all_selected), 4)
 
     def test_missing_follow_ups_only_after_push_ci_success(self) -> None:
-        self.assertEqual(mod.missing_follow_ups([make_run(1, "CI", event="push", conclusion="success")]), ["Deploy demo"])
+        self.assertEqual(
+            mod.missing_follow_ups([make_run(1, "CI", event="push", conclusion="success")]),
+            ["Deploy demo"],
+        )
         self.assertEqual(
             mod.missing_follow_ups(
                 [
                     make_run(1, "CI", event="push", conclusion="success"),
-                    make_run(2, "Deploy demo", event="workflow_run", status="queued", conclusion=""),
+                    make_run(
+                        2, "Deploy demo", event="workflow_run", status="queued", conclusion=""
+                    ),
                 ]
             ),
             [],
         )
-        self.assertEqual(mod.missing_follow_ups([make_run(1, "CI", event="push", conclusion="failure")]), [])
-        self.assertEqual(mod.missing_follow_ups([make_run(1, "CI", event="push", status="in_progress", conclusion="")]), [])
-        self.assertEqual(mod.missing_follow_ups([make_run(1, "CI", event="workflow_dispatch", conclusion="success")]), [])
-        self.assertEqual(mod.missing_follow_ups([make_run(1, "Records", event="push", conclusion="success")]), [])
+        self.assertEqual(
+            mod.missing_follow_ups([make_run(1, "CI", event="push", conclusion="failure")]), []
+        )
+        self.assertEqual(
+            mod.missing_follow_ups(
+                [make_run(1, "CI", event="push", status="in_progress", conclusion="")]
+            ),
+            [],
+        )
+        self.assertEqual(
+            mod.missing_follow_ups(
+                [make_run(1, "CI", event="workflow_dispatch", conclusion="success")]
+            ),
+            [],
+        )
+        self.assertEqual(
+            mod.missing_follow_ups([make_run(1, "Records", event="push", conclusion="success")]), []
+        )
 
     def test_watch_waits_for_ci_then_downstream_deploy_handoff(self) -> None:
         fc = FakeClock()
         polls = [
             [],
-            [make_run(1, "CI", status="in_progress", conclusion=""), make_run(2, "Records", status="completed", conclusion="success")],
-            [make_run(1, "CI", status="completed", conclusion="success"), make_run(2, "Records", status="completed", conclusion="success")],
             [
-                make_run(1, "CI", status="completed", conclusion="success"),
+                make_run(1, "CI", status="in_progress", conclusion=""),
                 make_run(2, "Records", status="completed", conclusion="success"),
-                make_run(3, "Deploy demo", event="workflow_run", status="in_progress", conclusion=""),
             ],
             [
                 make_run(1, "CI", status="completed", conclusion="success"),
                 make_run(2, "Records", status="completed", conclusion="success"),
-                make_run(3, "Deploy demo", event="workflow_run", status="completed", conclusion="success"),
+            ],
+            [
+                make_run(1, "CI", status="completed", conclusion="success"),
+                make_run(2, "Records", status="completed", conclusion="success"),
+                make_run(
+                    3, "Deploy demo", event="workflow_run", status="in_progress", conclusion=""
+                ),
+            ],
+            [
+                make_run(1, "CI", status="completed", conclusion="success"),
+                make_run(2, "Records", status="completed", conclusion="success"),
+                make_run(
+                    3, "Deploy demo", event="workflow_run", status="completed", conclusion="success"
+                ),
             ],
         ]
         idx = 0
@@ -131,7 +162,9 @@ class WatchCiTest(unittest.TestCase):
         runs = [
             make_run(1, "CI", status="completed", conclusion="success"),
             make_run(2, "PG Drivers E2E", status="in_progress", conclusion=""),
-            make_run(3, "Deploy demo", event="workflow_run", status="completed", conclusion="failure"),
+            make_run(
+                3, "Deploy demo", event="workflow_run", status="completed", conclusion="failure"
+            ),
         ]
         code, lines = mod.watch(
             "b" * 40,
@@ -285,7 +318,14 @@ class WatchCiTest(unittest.TestCase):
         runs_b = [
             make_run(10, "Records", event="push", conclusion="success"),
             make_run(11, "Scripts", event="push", conclusion="success"),
-            make_run(12, "Deploy demo", event="workflow_run", status="in_progress", conclusion="", head_sha=sha_b),
+            make_run(
+                12,
+                "Deploy demo",
+                event="workflow_run",
+                status="in_progress",
+                conclusion="",
+                head_sha=sha_b,
+            ),
         ]
         selected_b = mod.select_push_runs(runs_b, sha=sha_b)
         self.assertEqual([r.workflow_name for r in selected_b], ["Records", "Scripts"])
@@ -474,7 +514,11 @@ class WatchCiTest(unittest.TestCase):
             tail = gh.failed_log_tail(99, 50)
         self.assertEqual(tail, ["  [job 'frontend' (id=555)]", "FAIL typecheck", "line 2"])
         self.assertTrue(
-            any(c[:3] == ["gh", "api", "--allow-escape-sequences"] and c[3].endswith("/actions/jobs/555/logs") for c in calls)
+            any(
+                c[:3] == ["gh", "api", "--allow-escape-sequences"]
+                and c[3].endswith("/actions/jobs/555/logs")
+                for c in calls
+            )
         )
 
     def test_follow_ups_match_repository_workflows(self) -> None:
@@ -489,14 +533,21 @@ class WatchCiTest(unittest.TestCase):
         self.assertEqual(mod.build_parser().parse_args([]).timeout, 1800.0)
 
 
-
 class NightlyAndCodeAncestorTests(unittest.TestCase):
     def test_nightly_verdict_separates_runner_cancels_from_failures(self) -> None:
         jobs = [
             {"name": "full", "conclusion": "success", "steps": [{"conclusion": "success"}]},
             {"name": "macos-smoke", "conclusion": "cancelled", "steps": []},
-            {"name": "lsm-tiny", "conclusion": "cancelled", "steps": [{"conclusion": "success"}, {"conclusion": "cancelled"}]},
-            {"name": "differentials", "conclusion": "failure", "steps": [{"conclusion": "failure"}]},
+            {
+                "name": "lsm-tiny",
+                "conclusion": "cancelled",
+                "steps": [{"conclusion": "success"}, {"conclusion": "cancelled"}],
+            },
+            {
+                "name": "differentials",
+                "conclusion": "failure",
+                "steps": [{"conclusion": "failure"}],
+            },
         ]
         failed, warnings = mod.nightly_verdict(jobs)
         self.assertEqual(len(failed), 2)
@@ -510,6 +561,7 @@ class NightlyAndCodeAncestorTests(unittest.TestCase):
         self.assertIsNone(mod.nearest_code_ancestor("b", with_ci.__contains__, ["c", "d"]))
         self.assertEqual(mod.nearest_code_ancestor("a", with_ci.__contains__, ["c", "d", "e"]), "d")
         self.assertIsNone(mod.nearest_code_ancestor("a", with_ci.__contains__, ["c", "e"]))
+
 
 if __name__ == "__main__":
     unittest.main()

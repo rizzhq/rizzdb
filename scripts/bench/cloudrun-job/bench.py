@@ -23,6 +23,7 @@ Modes:
 `bench.py build` (at image build): exports products and categories from the demo server
 through /api/sql and loads them into DuckDB.
 """
+
 import glob
 import http.client
 import json
@@ -65,9 +66,19 @@ GETS = {
 }
 
 MODES = (
-    "rizz-stats", "rizz-laptops", "rizz-point", "rizz-search-price-desc", "rizz-analytics",
-    "duck-stats", "duck-laptops", "duck-point",
-    "probe-scatter", "probe-contig", "probe-stream", "probe-stride", "probe-touch",
+    "rizz-stats",
+    "rizz-laptops",
+    "rizz-point",
+    "rizz-search-price-desc",
+    "rizz-analytics",
+    "duck-stats",
+    "duck-laptops",
+    "duck-point",
+    "probe-scatter",
+    "probe-contig",
+    "probe-stream",
+    "probe-stride",
+    "probe-touch",
 )
 
 
@@ -87,8 +98,12 @@ def ms(since):
 
 def start_server(data):
     """Starts the demo server on `data`; returns (process, its 'DB ready' line)."""
-    p = subprocess.Popen([BIN, "--addr", f"127.0.0.1:{PORT}", "--dir", data],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen(
+        [BIN, "--addr", f"127.0.0.1:{PORT}", "--dir", data],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
     ready = p.stdout.readline().strip()
     listening = p.stdout.readline().strip()
     if "listening" not in listening:
@@ -103,8 +118,12 @@ def request(path, sql=None):
     if sql is None:
         conn.request("GET", path, headers={"Connection": "close"})
     else:
-        conn.request("POST", "/api/sql", body=json.dumps({"sql": sql}),
-                     headers={"Content-Type": "application/json", "Connection": "close"})
+        conn.request(
+            "POST",
+            "/api/sql",
+            body=json.dumps({"sql": sql}),
+            headers={"Content-Type": "application/json", "Connection": "close"},
+        )
     body = conn.getresponse().read()
     wall = ms(t)
     conn.close()
@@ -121,8 +140,11 @@ def profile_of(answer):
             counters[k] = counters.get(k, 0) + v
         for name, t, _n in prof.get("phases") or []:
             phases[name] = round(phases.get(name, 0) + t, 3)
-    return {"engine_ms": round(sum(q.get("ms", 0) for q in queries), 3),
-            "counters": counters, "phases": phases}
+    return {
+        "engine_ms": round(sum(q.get("ms", 0) for q in queries), 3),
+        "counters": counters,
+        "phases": phases,
+    }
 
 
 def run_rizz(name):
@@ -156,8 +178,14 @@ def run_duck(name):
     t = time.perf_counter()
     con.execute(SQL[name]).fetchall()
     warm = ms(t)
-    return {"open_ms": opened, "first_ms": first, "warm_ms": warm, "rows": len(rows),
-            "file_bytes": os.path.getsize(DUCK), "version": duckdb.__version__}
+    return {
+        "open_ms": opened,
+        "first_ms": first,
+        "warm_ms": warm,
+        "rows": len(rows),
+        "file_bytes": os.path.getsize(DUCK),
+        "version": duckdb.__version__,
+    }
 
 
 # ---- the image's disk --------------------------------------------------------------------------
@@ -198,8 +226,13 @@ def timed_reads(plan, chunk):
     for fd in fds.values():
         os.close(fd)
     times.sort()
-    return {"ms": total, "reads": len(plan), "files": len(fds),
-            "p50_ms": times[len(times) // 2], "max_ms": times[-1]}
+    return {
+        "ms": total,
+        "reads": len(plan),
+        "files": len(fds),
+        "p50_ms": times[len(times) // 2],
+        "max_ms": times[-1],
+    }
 
 
 def stride_plans(files, strides=STRIDES, reads=STRIDE_READS, chunk=CHUNK):
@@ -217,8 +250,12 @@ def touch_plans(files, counts=TOUCH_COUNTS, per=TOUCH_FILES, step=1 << 20, chunk
     fit): [(count, [(path, offset)])]."""
     plans = []
     for i, count in enumerate(counts):
-        plan = [(path, k * step) for path, size in files[i * per:(i + 1) * per]
-                for k in range(count) if k * step + chunk <= size]
+        plan = [
+            (path, k * step)
+            for path, size in files[i * per : (i + 1) * per]
+            for k in range(count)
+            if k * step + chunk <= size
+        ]
         plans.append((count, plan))
     return plans
 
@@ -248,8 +285,9 @@ def run_probe(kind):
                 os.pread(fd, CHUNK, off)
                 times.append(round(ms(t), 2))
             os.close(fd)
-            out["strides"].append({"stride": stride, "file_bytes": os.path.getsize(path),
-                                   "ms": times})
+            out["strides"].append(
+                {"stride": stride, "file_bytes": os.path.getsize(path), "ms": times}
+            )
     elif kind == "touch":
         from concurrent.futures import ThreadPoolExecutor
 
@@ -284,10 +322,12 @@ def run_probe(kind):
 
 # ---- the image build ---------------------------------------------------------------------------
 
-COLUMNS = ("id INT PRIMARY KEY, sku TEXT NOT NULL, name TEXT NOT NULL, category_id INT NOT NULL, "
-           "brand TEXT NOT NULL, color TEXT NOT NULL, warranty_months INT NOT NULL, "
-           "price_cents INT NOT NULL, stock INT NOT NULL, in_stock BOOL NOT NULL, "
-           "rating_tenths INT NOT NULL, specs JSON NOT NULL, tags TEXT NOT NULL")
+COLUMNS = (
+    "id INT PRIMARY KEY, sku TEXT NOT NULL, name TEXT NOT NULL, category_id INT NOT NULL, "
+    "brand TEXT NOT NULL, color TEXT NOT NULL, warranty_months INT NOT NULL, "
+    "price_cents INT NOT NULL, stock INT NOT NULL, in_stock BOOL NOT NULL, "
+    "rating_tenths INT NOT NULL, specs JSON NOT NULL, tags TEXT NOT NULL"
+)
 PAGE = 200  # the playground shows at most 200 rows of a result
 
 
@@ -306,15 +346,19 @@ def build():
         count, top = total["rows"][0]
         with open(tsv, "w", encoding="utf-8") as out:
             for lo in range(0, top, PAGE):
-                page, _ = request("/api/sql", f"SELECT * FROM products WHERE id > {lo} AND id <= "
-                                              f"{lo + PAGE} ORDER BY id")
+                page, _ = request(
+                    "/api/sql",
+                    f"SELECT * FROM products WHERE id > {lo} AND id <= {lo + PAGE} ORDER BY id",
+                )
                 out.writelines("\t".join(tsv_field(v) for v in row) + "\n" for row in page["rows"])
     finally:
         p.terminate()
         p.wait()
     con = duckdb.connect(DUCK)
     con.execute(f"CREATE TABLE products ({COLUMNS})")
-    con.execute("CREATE TABLE categories (id INT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE categories (id INT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL)"
+    )
     con.executemany("INSERT INTO categories VALUES (?, ?, ?)", cats["rows"])
     con.execute(f"COPY products FROM '{tsv}' (DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '')")
     loaded = con.execute("SELECT COUNT(*) FROM products").fetchone()[0]
@@ -344,9 +388,19 @@ def main(argv):
         result = {"rizz": run_rizz, "duck": run_duck, "probe": run_probe}[engine](name)
     except Exception:  # noqa: BLE001 - the result line is the only thing a session reads back
         import traceback
+
         result = {"error": traceback.format_exc()[-1500:]}
-    print(json.dumps({"bench": mode, "run": os.environ.get("BENCH_RUN"),
-                      "task": os.environ.get("CLOUD_RUN_TASK_INDEX"), **result}), flush=True)
+    print(
+        json.dumps(
+            {
+                "bench": mode,
+                "run": os.environ.get("BENCH_RUN"),
+                "task": os.environ.get("CLOUD_RUN_TASK_INDEX"),
+                **result,
+            }
+        ),
+        flush=True,
+    )
     return 0
 
 

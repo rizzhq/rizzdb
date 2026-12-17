@@ -46,8 +46,12 @@ class VerifyRaw(unittest.TestCase):
 
     def verify(self, routes):
         out, err = io.StringIO(), io.StringIO()
-        with FakeGateway(routes) as gw, mock.patch.dict("os.environ", gw.gateway_env()), \
-                redirect_stdout(out), redirect_stderr(err):
+        with (
+            FakeGateway(routes) as gw,
+            mock.patch.dict("os.environ", gw.gateway_env()),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
             status = verify_raw.verify(self.raw, self.work, str(self.list))
         return status, out.getvalue(), err.getvalue()
 

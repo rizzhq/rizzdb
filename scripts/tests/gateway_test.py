@@ -161,13 +161,15 @@ def load_gateway():
     google.auth = auth
     auth.transport = transport
     transport.requests = requests_mod
-    sys.modules.update({
-        "flask": flask,
-        "google": google,
-        "google.auth": auth,
-        "google.auth.transport": transport,
-        "google.auth.transport.requests": requests_mod,
-    })
+    sys.modules.update(
+        {
+            "flask": flask,
+            "google": google,
+            "google.auth": auth,
+            "google.auth.transport": transport,
+            "google.auth.transport.requests": requests_mod,
+        }
+    )
     os.environ.setdefault("BENCH_PROJECT", "test-project")
     os.environ.setdefault("BENCH_BUCKET", "test-bucket")
     spec = importlib.util.spec_from_file_location("gateway_main", GATEWAY / "main.py")
@@ -245,8 +247,9 @@ class Gateway(unittest.TestCase):
             path.write_text(boot, encoding="utf-8")
             subprocess.run(["bash", "-n", str(path)], check=True)
             if shutil.which("shellcheck"):
-                p = subprocess.run(["shellcheck", str(path)], capture_output=True, text=True,
-                                   check=False)
+                p = subprocess.run(
+                    ["shellcheck", str(path)], capture_output=True, text=True, check=False
+                )
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_the_bootstrap_runs_with_no_token_in_any_argv(self):
@@ -269,17 +272,25 @@ class Gateway(unittest.TestCase):
                 self.assertIsNotNone(real, tool)
                 (stubs / tool).write_text(
                     f'#!{shutil.which("bash")}\necho "{tool} $*" >> "$ARGV_LOG"\nexec {real} "$@"\n',
-                    encoding="utf-8")
+                    encoding="utf-8",
+                )
                 (stubs / tool).chmod(0o755)
             self.assertIn("/opt/nexdb", self.gw.BOOTSTRAP)
             boot = tmp / "bootstrap.sh"
             boot.write_text(self.gw.BOOTSTRAP.replace("/opt/nexdb", str(clone)), encoding="utf-8")
-            absolute = re.search(r"(^|[|;&(`]|\$\()[ \t]*/(usr|bin|sbin)/", self.gw.BOOTSTRAP,
-                                 re.MULTILINE)
+            absolute = re.search(
+                r"(^|[|;&(`]|\$\()[ \t]*/(usr|bin|sbin)/", self.gw.BOOTSTRAP, re.MULTILINE
+            )
             self.assertIsNone(absolute, "a command by absolute path bypasses the stubs")
             env = dict(os.environ, PATH=str(stubs), STUB_DIR=str(tmp), ARGV_LOG=str(tmp / "argv"))
-            p = subprocess.run([shutil.which("bash"), str(boot)], capture_output=True, text=True,
-                               env=env, check=False, timeout=60)
+            p = subprocess.run(
+                [shutil.which("bash"), str(boot)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=60,
+            )
             out = p.stdout + p.stderr
             self.assertEqual(p.returncode, 0, out)
             self.assertIn("startup script ran", out)
@@ -288,10 +299,14 @@ class Gateway(unittest.TestCase):
             self.assertIn("jq -r .access_token", argv)
             for secret in ("SEKRET", gh_basic):
                 self.assertNotIn(secret, argv)
-            self.assertEqual((tmp / "headers").read_text(encoding="utf-8"),
-                             "Authorization: Bearer tok-SEKRET-1\n")
-            self.assertIn(f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}",
-                          (tmp / "git-env").read_text(encoding="utf-8").splitlines())
+            self.assertEqual(
+                (tmp / "headers").read_text(encoding="utf-8"),
+                "Authorization: Bearer tok-SEKRET-1\n",
+            )
+            self.assertIn(
+                f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}",
+                (tmp / "git-env").read_text(encoding="utf-8").splitlines(),
+            )
             self.assertIn(f"git checkout -q {'c' * 40}", argv)
 
     def test_the_build_image_is_pinned_by_digest(self):
@@ -300,7 +315,6 @@ class Gateway(unittest.TestCase):
         self.assertTrue(images, text)
         for image in images:
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
-
 
 
 class Jobs(unittest.TestCase):
@@ -321,16 +335,28 @@ class Jobs(unittest.TestCase):
         self.assertIn(f"DEMO_IMAGE={gw.JOB_REPO}/rizzdb-demo-shop:{'a' * 40} -t {tag} .", script)
         self.assertIn(f"docker push {tag}", script)
         self.assertRegex(deploy["name"], r"@sha256:[0-9a-f]{64}$")
-        for flag in (f"--image={tag}", "--tasks=30", "--parallelism=1", "--max-retries=0",
-                     "--cpu=1", "--memory=512Mi", "--set-env-vars=BENCH_RUN=r1", "--execute-now"):
+        for flag in (
+            f"--image={tag}",
+            "--tasks=30",
+            "--parallelism=1",
+            "--max-retries=0",
+            "--cpu=1",
+            "--memory=512Mi",
+            "--set-env-vars=BENCH_RUN=r1",
+            "--execute-now",
+        ):
             self.assertIn(flag, deploy["args"])
 
     def test_the_results_follow_the_log_pages_from_the_execution_start(self):
         gw = self.gw
-        pages = [{"nextPageToken": "t1"},
-                 {"entries": [{"jsonPayload": {"run": "r1", "n": 1}}, {"textPayload": "x"}],
-                  "nextPageToken": "t2"},
-                 {"entries": [{"jsonPayload": {"run": "r1", "n": 2}}]}]
+        pages = [
+            {"nextPageToken": "t1"},
+            {
+                "entries": [{"jsonPayload": {"run": "r1", "n": 1}}, {"textPayload": "x"}],
+                "nextPageToken": "t2",
+            },
+            {"entries": [{"jsonPayload": {"run": "r1", "n": 2}}]},
+        ]
         bodies = []
 
         def call(method, url, json=None):
@@ -349,9 +375,16 @@ class Jobs(unittest.TestCase):
     def test_a_launch_is_validated_before_anything_is_sent(self):
         gw, req = self.gw, self.request
         good = {"run": "r1", "commit": "a" * 40, "src": "QUJD", "tasks": 30}
-        for change in ({"run": "Bad Run"}, {"commit": "abc"}, {"tasks": 0},
-                       {"tasks": gw.MAX_JOB_TASKS + 1}, {"tasks": "many"}, {"src": ""},
-                       {"src": "not base64!"}, {"src": "A" * (gw.MAX_JOB_SRC + 4)}):
+        for change in (
+            {"run": "Bad Run"},
+            {"commit": "abc"},
+            {"tasks": 0},
+            {"tasks": gw.MAX_JOB_TASKS + 1},
+            {"tasks": "many"},
+            {"src": ""},
+            {"src": "not base64!"},
+            {"src": "A" * (gw.MAX_JOB_SRC + 4)},
+        ):
             FakeSession.calls.clear()
             req.body = {**good, **change}
             answer = gw.create_job()

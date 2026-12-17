@@ -156,10 +156,12 @@ class Manifest(unittest.TestCase):
     def test_malformed_line_writes_nothing(self):
         from unittest import mock
 
-        with (FakeGateway(two_runs((200, runs_body(["r1", "r2"])))) as gw,
-              mock.patch.dict("os.environ", gw.gateway_env()),
-              mock.patch.object(manifest, "hash_tree", lambda root: ["r1\tf\tnan\t" + "a" * 64]),
-              self.assertRaises(manifest.ManifestError) as cm):
+        with (
+            FakeGateway(two_runs((200, runs_body(["r1", "r2"])))) as gw,
+            mock.patch.dict("os.environ", gw.gateway_env()),
+            mock.patch.object(manifest, "hash_tree", lambda root: ["r1\tf\tnan\t" + "a" * 64]),
+            self.assertRaises(manifest.ManifestError) as cm,
+        ):
             manifest.build(self.out, self.tmp)
         self.assertEqual(
             str(cm.exception),

@@ -122,19 +122,25 @@ class FetchRefs(unittest.TestCase):
         self.assertFalse(stale.exists())
 
 
-
 class Usage(unittest.TestCase):
     def test_help_prints_usage_without_fetching(self):
         out = io.StringIO()
-        with mock.patch.object(fetch_refs, "sync_repo", side_effect=AssertionError("fetched")), \
-                redirect_stdout(out), self.assertRaises(SystemExit) as exit_:
+        with (
+            mock.patch.object(fetch_refs, "sync_repo", side_effect=AssertionError("fetched")),
+            redirect_stdout(out),
+            self.assertRaises(SystemExit) as exit_,
+        ):
             fetch_refs.main(["--help"])
         self.assertEqual(exit_.exception.code, 0)
         self.assertIn("usage:", out.getvalue())
-        with mock.patch.object(fetch_refs, "sync_repo", side_effect=AssertionError("fetched")), \
-                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_:
+        with (
+            mock.patch.object(fetch_refs, "sync_repo", side_effect=AssertionError("fetched")),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as exit_,
+        ):
             fetch_refs.main(["--bogus"])
         self.assertEqual(exit_.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,9 @@ class FakeGateway:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True)
+        self.thread = threading.Thread(
+            target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True
+        )
 
     def __enter__(self):
         self.thread.start()
@@ -52,8 +54,11 @@ class FakeGateway:
         self.server.server_close()
 
     def gateway_env(self, **extra):
-        env = {k: v for k, v in os.environ.items()
-               if k.upper() not in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "RIZZDB_BENCH_KEY")}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "RIZZDB_BENCH_KEY")
+        }
         env.update(RIZZDB_BENCH_GW=self.url, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         env.update(extra)
         return env

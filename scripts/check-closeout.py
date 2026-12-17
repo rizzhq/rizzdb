@@ -72,6 +72,7 @@ CI_NEXTEST_TARGETS = (
     "suite",
     "sim_pages",
     "block_charge",
+    "chunked_memory_bound",
 )
 
 CI_NEXTEST_DEFAULTS: dict[str, str] = {
@@ -94,24 +95,66 @@ def differentials_cmd() -> list[str]:
     cmd = ["cargo", "nextest", "run"]
     for pkg in DIFFERENTIAL_CRATES:
         cmd.extend(["-p", pkg])
-    cmd.extend(["--lib", "--test", "diff", "--test", "column_scan", "--release", "--profile", "differentials"])
+    cmd.extend(
+        [
+            "--lib",
+            "--test",
+            "diff",
+            "--test",
+            "column_scan",
+            "--release",
+            "--profile",
+            "differentials",
+        ]
+    )
     return cmd
 
 
-def storage_scoped_cmd(cargo_profile: str | None = None, archive_file: str | None = None) -> list[str]:
+def storage_scoped_cmd(
+    cargo_profile: str | None = None, archive_file: str | None = None
+) -> list[str]:
     """Return a nextest command scoped to `STORAGE_FILTER` (from source or a prebuilt archive)."""
     if archive_file:
-        return ["cargo-nextest", "nextest", "run", "--archive-file", archive_file, "--workspace-remap", ".",
-                "-E", STORAGE_FILTER]
+        return [
+            "cargo-nextest",
+            "nextest",
+            "run",
+            "--archive-file",
+            archive_file,
+            "--workspace-remap",
+            ".",
+            "-E",
+            STORAGE_FILTER,
+        ]
     profile = cargo_profile or STORAGE_PROFILE
-    return ["cargo", "nextest", "run", "--workspace", "-E", STORAGE_FILTER, "--cargo-profile", profile]
+    return [
+        "cargo",
+        "nextest",
+        "run",
+        "--workspace",
+        "-E",
+        STORAGE_FILTER,
+        "--cargo-profile",
+        profile,
+    ]
 
 
 def cfg_check_steps() -> list[Step]:
     """Return the `--cfg loom` / `--cfg shuttle` type checks of the crates `nightly.yml` tests under them."""
-    loom = ["cargo", "check", *(arg for pkg in LOOM_CRATES for arg in ("-p", pkg)), "--lib", "--profile", "test"]
+    loom = [
+        "cargo",
+        "check",
+        *(arg for pkg in LOOM_CRATES for arg in ("-p", pkg)),
+        "--lib",
+        "--profile",
+        "test",
+    ]
     return [
-        ("cargo check (loom)", loom, {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}),
+        (
+            "cargo check (loom)",
+            loom,
+            {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
+        ),
         (
             "cargo check (shuttle)",
             ["cargo", "check", "-p", "rizzdb-txn", "--lib", "--profile", "test"],
@@ -122,7 +165,17 @@ def cfg_check_steps() -> list[Step]:
 
 def bench_bins_cmd() -> list[str]:
     """Return the `rizzdb-bench` bin-target unit tests (outside `[profile.ci]`'s default filter)."""
-    return ["cargo", "nextest", "run", "-p", "rizzdb-bench", "--bins", "--profile", "ci", "--ignore-default-filter"]
+    return [
+        "cargo",
+        "nextest",
+        "run",
+        "-p",
+        "rizzdb-bench",
+        "--bins",
+        "--profile",
+        "ci",
+        "--ignore-default-filter",
+    ]
 
 
 def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
@@ -165,9 +218,21 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], xtask_env),
         ("xtask count-lines", ["cargo", "xtask", "count-lines"], {}),
-        ("clippy (all targets)", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], {}),
-        ("clippy (lib/bins)", ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"], {}),
-        ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
+        (
+            "clippy (all targets)",
+            ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            {},
+        ),
+        (
+            "clippy (lib/bins)",
+            ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"],
+            {},
+        ),
+        (
+            "rustdoc (default)",
+            ["cargo", "doc", "--workspace", "--no-deps"],
+            {"RUSTDOCFLAGS": "-D warnings"},
+        ),
         (
             "cargo check (experimental)",
             ["cargo", "check", "--manifest-path", "experimental/Cargo.toml", "--all-targets"],
@@ -198,7 +263,11 @@ def steps(
         return [("nextest (release differentials)", differentials_cmd(), {})]
     if lsm_tiny_only:
         return [
-            ("nextest (RIZZDB_LSM_TINY=1)", storage_scoped_cmd(cargo_profile, archive_file), {"RIZZDB_LSM_TINY": "1"})
+            (
+                "nextest (RIZZDB_LSM_TINY=1)",
+                storage_scoped_cmd(cargo_profile, archive_file),
+                {"RIZZDB_LSM_TINY": "1"},
+            )
         ]
     if storage_column_only:
         return [
@@ -210,8 +279,17 @@ def steps(
         ]
 
     # The full matrix runs loom and shuttle tests and the whole workspace instead.
-    superseded = {"cargo check (loom)", "cargo check (shuttle)", "nextest (ci)", "nextest (rizzdb-bench bins)"}
-    plan = [step for step in pre_push_steps(caller_env, uncached_xtask=True) if step[0] not in superseded]
+    superseded = {
+        "cargo check (loom)",
+        "cargo check (shuttle)",
+        "nextest (ci)",
+        "nextest (rizzdb-bench bins)",
+    }
+    plan = [
+        step
+        for step in pre_push_steps(caller_env, uncached_xtask=True)
+        if step[0] not in superseded
+    ]
     plan.extend(
         [
             (
@@ -223,7 +301,9 @@ def steps(
         ]
     )
     for crate in PER_CRATE_CHECKS:
-        plan.append((f"cargo check -p {crate}", ["cargo", "check", "-p", crate, "--all-targets"], {}))
+        plan.append(
+            (f"cargo check -p {crate}", ["cargo", "check", "-p", crate, "--all-targets"], {})
+        )
     plan.extend(
         [
             (
@@ -256,11 +336,32 @@ def steps(
                 {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
             ),
             ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),
-            ("clippy (release)", ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"], {}),
+            (
+                "clippy (release)",
+                [
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--release",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                {},
+            ),
             ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
             ("nextest (release differentials)", differentials_cmd(), {}),
-            ("nextest (RIZZDB_LSM_TINY=1)", storage_scoped_cmd(cargo_profile), {"RIZZDB_LSM_TINY": "1"}),
-            ("nextest (RIZZDB_STORAGE=column)", storage_scoped_cmd(cargo_profile), {"RIZZDB_STORAGE": "column"}),
+            (
+                "nextest (RIZZDB_LSM_TINY=1)",
+                storage_scoped_cmd(cargo_profile),
+                {"RIZZDB_LSM_TINY": "1"},
+            ),
+            (
+                "nextest (RIZZDB_STORAGE=column)",
+                storage_scoped_cmd(cargo_profile),
+                {"RIZZDB_STORAGE": "column"},
+            ),
         ]
     )
     return plan
@@ -293,18 +394,30 @@ def previous_run_note(path: Path = STATUS_FILE) -> str | None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(f["pid"]), 0)
                 return None
-        return (f"note: the previous run (pid {f['pid']}) stopped during step {f.get('step')} "
-                f"{f.get('label')} without finishing (killed?)")
+        return (
+            f"note: the previous run (pid {f['pid']}) stopped during step {f.get('step')} "
+            f"{f.get('label')} without finishing (killed?)"
+        )
     return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run RizzDB verification gates fail-fast.")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--pre-push", action="store_true", help="run fast local gate matching push ci.yml 1:1")
-    mode.add_argument("--differentials", action="store_true", help="run release [profile.differentials] suite")
-    mode.add_argument("--lsm-tiny", action="store_true", help="run RIZZDB_LSM_TINY=1 on storage-dependent crates")
-    mode.add_argument("--storage-column", action="store_true", help="run RIZZDB_STORAGE=column on storage-dependent crates")
+    mode.add_argument(
+        "--pre-push", action="store_true", help="run fast local gate matching push ci.yml 1:1"
+    )
+    mode.add_argument(
+        "--differentials", action="store_true", help="run release [profile.differentials] suite"
+    )
+    mode.add_argument(
+        "--lsm-tiny", action="store_true", help="run RIZZDB_LSM_TINY=1 on storage-dependent crates"
+    )
+    mode.add_argument(
+        "--storage-column",
+        action="store_true",
+        help="run RIZZDB_STORAGE=column on storage-dependent crates",
+    )
     parser.add_argument(
         "--cargo-profile",
         metavar="PROFILE",
@@ -315,7 +428,9 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH",
         help="prebuilt `cargo nextest archive` tarball for --lsm-tiny / --storage-column",
     )
-    parser.add_argument("--dry-run", action="store_true", help="print planned steps without executing them")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print planned steps without executing them"
+    )
     args = parser.parse_args(argv)
 
     plan = steps(
@@ -350,16 +465,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for i, (label, cmd, extra_env) in enumerate(plan, 1):
             step = (i, label)
-            write_status(f"state=running pid={os.getpid()} step={i}/{len(plan)} "
-                         f"label={label.replace(' ', '_')}")
+            write_status(
+                f"state=running pid={os.getpid()} step={i}/{len(plan)} "
+                f"label={label.replace(' ', '_')}"
+            )
             code = run_step(i, len(plan), label, cmd, extra_env, linker_env)
             if code:
                 write_status(f"state=failed step={i}/{len(plan)} label={label.replace(' ', '_')}")
                 return code
     except KeyboardInterrupt as e:
         why = str(e) or "SIGINT"
-        print(f"\nINTERRUPTED [{step[0]}/{len(plan)}] {step[1]} ({why}, "
-              f"{time.monotonic() - t_start:.1f}s into the run)", file=sys.stderr, flush=True)
+        print(
+            f"\nINTERRUPTED [{step[0]}/{len(plan)}] {step[1]} ({why}, "
+            f"{time.monotonic() - t_start:.1f}s into the run)",
+            file=sys.stderr,
+            flush=True,
+        )
         write_status(f"state=interrupted step={step[0]}/{len(plan)}")
         return 130
     write_status("state=passed")
@@ -367,8 +488,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def run_step(i: int, total: int, label: str, cmd: list[str], extra_env: Mapping[str, str],
-             linker_env: Mapping[str, str]) -> int:
+def run_step(
+    i: int,
+    total: int,
+    label: str,
+    cmd: list[str],
+    extra_env: Mapping[str, str],
+    linker_env: Mapping[str, str],
+) -> int:
     print(f"\n=== [{i}/{total}] {label} ===", flush=True)
     env = os.environ.copy()
     if "RUSTFLAGS" not in extra_env:

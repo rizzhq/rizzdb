@@ -22,9 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SKIP_TAG_RE = re.compile(
-    r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:ISS-[a-z0-9]{4})\]:\s+(\S.*)$"
-)
+SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:ISS-[a-z0-9]{4})\]:\s+(\S.*)$")
 CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
 HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE)
 
@@ -395,8 +393,7 @@ def run_pg_regress_suite(
             layouts=layouts,
             skipped=len(rf.skip_tags),
             skip_tags=[
-                {"line": t.line, "category": t.category, "detail": t.detail}
-                for t in rf.skip_tags
+                {"line": t.line, "category": t.category, "detail": t.detail} for t in rf.skip_tags
             ],
         )
         for layout in layouts:
@@ -411,9 +408,7 @@ def run_pg_regress_suite(
                 for step in rf.steps:
                     pg_sql = step.sql
                     rz_sql = (
-                        rewrite_create_table_column(step.sql)
-                        if layout == "column"
-                        else step.sql
+                        rewrite_create_table_column(step.sql) if layout == "column" else step.sql
                     )
                     pg_out = _exec_step_on_conn(pg_conn, psycopg_mod, pg_sql, step.copy_lines)
                     rz_out = _exec_step_on_conn(rz_conn, psycopg_mod, rz_sql, step.copy_lines)

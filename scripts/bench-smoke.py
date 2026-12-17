@@ -237,9 +237,7 @@ def plan_lines(rows: list[str]) -> list[str]:
     return out
 
 
-def sql_metrics(
-    lines: list[dict], prefix: str = "sql"
-) -> tuple[dict[str, float], dict, dict]:
+def sql_metrics(lines: list[dict], prefix: str = "sql") -> tuple[dict[str, float], dict, dict]:
     """A `rizzdb-sqlbench run`'s medians, `explain_*` plans and row digests.
 
     A query that failed raises: a broken suite must not pass as an empty one.
@@ -270,9 +268,7 @@ def run(cmd: list[str], env: dict[str, str] | None = None) -> str:
         env={**os.environ, **env} if env else None,
     )
     if done.returncode != 0:
-        raise RuntimeError(
-            f"{cmd[0]} failed ({done.returncode}):\n{done.stderr[-4000:]}"
-        )
+        raise RuntimeError(f"{cmd[0]} failed ({done.returncode}):\n{done.stderr[-4000:]}")
     return done.stdout
 
 
@@ -493,8 +489,7 @@ def measure_callgrind(
         load_items(bins, work, SCALES[scale_name]["items"])
         side = callgrind_side(bins, work, queries, env)
         results.append(
-            {"scale": scale_name, "unit": "instructions", "rounds": 1, "bin_dir": str(bins)}
-            | side
+            {"scale": scale_name, "unit": "instructions", "rounds": 1, "bin_dir": str(bins)} | side
         )
     return results
 
@@ -547,15 +542,11 @@ def measure(
             load_items(bins, work, scale["items"])
     per_round: list[dict[str, list[float]]] = [{} for _ in sides]
     for _ in range(rounds):
-        for (bins, work, env), result, acc in zip(
-            sides, results, per_round, strict=True
-        ):
+        for (bins, work, env), result, acc in zip(sides, results, per_round, strict=True):
             for k, v in round_once(bins, work, suites, scale, result, env).items():
                 acc.setdefault(k, []).append(v)
     for result, acc in zip(results, per_round, strict=True):
-        result["metrics"] = {
-            k: round(statistics.median(v), 6) for k, v in sorted(acc.items())
-        }
+        result["metrics"] = {k: round(statistics.median(v), 6) for k, v in sorted(acc.items())}
     return results
 
 
@@ -626,12 +617,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument(
         "--bin-dir",
-        help="directory with release rizzdb-experiment and rizzdb-sqlbench "
-        "(default: build them)",
+        help="directory with release rizzdb-experiment and rizzdb-sqlbench (default: build them)",
     )
-    p.add_argument(
-        "--work", default=str(ROOT / "target" / "bench-smoke"), help="scratch directory"
-    )
+    p.add_argument("--work", default=str(ROOT / "target" / "bench-smoke"), help="scratch directory")
     p.add_argument(
         "--suites",
         default=",".join(SUITES),
@@ -663,9 +651,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--save-baseline", metavar="PATH")
     p.add_argument("--compare", metavar="PATH")
-    p.add_argument(
-        "--threshold", type=float, default=10.0, help="regression threshold, percent"
-    )
+    p.add_argument("--threshold", type=float, default=10.0, help="regression threshold, percent")
     p.add_argument(
         "--save-comparison",
         metavar="PATH",
@@ -697,11 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         if not sep or not key:
             p.error(f"--env expects KEY=VALUE, got {item!r}")
         env[key] = value
-    base = (
-        json.loads(Path(args.compare).read_text(encoding="utf-8"))
-        if args.compare
-        else None
-    )
+    base = json.loads(Path(args.compare).read_text(encoding="utf-8")) if args.compare else None
     work = Path(args.work)
     try:
         bins = Path(args.bin_dir) if args.bin_dir else build()
@@ -719,9 +701,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.baseline_bin_dir:
         base = measured[0]
     if args.save_baseline:
-        Path(args.save_baseline).write_text(
-            json.dumps(result, indent=1) + "\n", encoding="utf-8"
-        )
+        Path(args.save_baseline).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
         print(f"baseline written: {args.save_baseline}")
     if base is None:
         for k, v in result["metrics"].items():
@@ -743,18 +723,12 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.save_comparison).write_text(
             json.dumps(deltas(base, result), indent=1) + "\n", encoding="utf-8"
         )
-    noise = (
-        json.loads(Path(args.noise).read_text(encoding="utf-8")) if args.noise else None
-    )
+    noise = json.loads(Path(args.noise).read_text(encoding="utf-8")) if args.noise else None
     lines, failed = compare(base, result, args.threshold, noise)
     print("\n".join(lines))
     print(
         "bench-smoke: "
-        + (
-            "REGRESSIONS (see above)"
-            if failed
-            else f"no regression over {args.threshold}%"
-        )
+        + ("REGRESSIONS (see above)" if failed else f"no regression over {args.threshold}%")
     )
     return 1 if failed else 0
 

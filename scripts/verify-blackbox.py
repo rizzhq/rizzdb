@@ -92,14 +92,25 @@ class Server:
         self.port = free_port()
         with open(self.log_path, "ab") as log:
             self.proc = subprocess.Popen(
-                [str(SERVER_BIN), "--data", str(self.data_dir), "--listen", f"127.0.0.1:{self.port}",
-                 *self.extra], stdout=log, stderr=subprocess.STDOUT)
+                [
+                    str(SERVER_BIN),
+                    "--data",
+                    str(self.data_dir),
+                    "--listen",
+                    f"127.0.0.1:{self.port}",
+                    *self.extra,
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
         if self.nofile is not None:  # before it listens: only startup files are open yet
             resource.prlimit(self.proc.pid, resource.RLIMIT_NOFILE, (self.nofile, self.nofile))
 
         def up() -> bool:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"server exited with status {self.proc.returncode}: {self.log_tail()}")
+                raise RuntimeError(
+                    f"server exited with status {self.proc.returncode}: {self.log_tail()}"
+                )
             return port_open(self.port)
 
         wait_until(up, 120, "the server to listen")
@@ -124,8 +135,15 @@ class Server:
         return 0.0
 
     def connect(self, **kw):
-        return psycopg.connect(host="127.0.0.1", port=self.port, user="postgres", dbname="postgres",
-                               autocommit=True, connect_timeout=30, **kw)
+        return psycopg.connect(
+            host="127.0.0.1",
+            port=self.port,
+            user="postgres",
+            dbname="postgres",
+            autocommit=True,
+            connect_timeout=30,
+            **kw,
+        )
 
     def log_tail(self, n: int = 5) -> str:
         try:
@@ -288,7 +306,9 @@ def bounded_statements():
     c = srv.connect()
     c.execute("CREATE TABLE h (id int PRIMARY KEY, v int, t text)")
     c.execute("CREATE TABLE h2 (id bigint PRIMARY KEY, t text)")
-    c.execute("INSERT INTO h SELECT g, g % 10, 'row text value number ' || g FROM generate_series(0, 19999) g")
+    c.execute(
+        "INSERT INTO h SELECT g, g % 10, 'row text value number ' || g FROM generate_series(0, 19999) g"
+    )
     base, bad, kinds = srv.rss_mb(), [], {}
     deep = "true"
     for _ in range(22):
@@ -310,11 +330,15 @@ def bounded_statements():
     ]:
         done: list = []
         with PeakRss(srv) as rss:
-            th = threading.Thread(target=lambda d=done, conn=c, sql=q: d.append(run_sql(conn, sql)), daemon=True)
+            th = threading.Thread(
+                target=lambda d=done, conn=c, sql=q: d.append(run_sql(conn, sql)), daemon=True
+            )
             th.start()
             th.join(120)  # 24x the statement timeout: only a hang gets here
         res = done[0] if done else ("hung",)
-        kinds[res[0] if res[0] != "err" else res[1]] = kinds.get(res[0] if res[0] != "err" else res[1], 0) + 1
+        kinds[res[0] if res[0] != "err" else res[1]] = (
+            kinds.get(res[0] if res[0] != "err" else res[1], 0) + 1
+        )
         if not done or not srv.alive() or rss.peak - base > 400:
             bad.append(f"{q[:60]}: {res[:2]} alive={srv.alive()} rss +{rss.peak - base:.0f} MiB")
             if not srv.alive():
@@ -341,7 +365,9 @@ def _ddl_crash(op: str, attempts: int = 12, indexes: int = 12):
             c.execute(f"CREATE UNIQUE INDEX {t}_u{i} ON {t} USING ORDERED (c{i} ASC)")
 
         def index_count(conn=c, table=t):
-            return conn.execute("SELECT count(*) FROM pg_indexes WHERE tablename = %s", (table,)).fetchone()[0]
+            return conn.execute(
+                "SELECT count(*) FROM pg_indexes WHERE tablename = %s", (table,)
+            ).fetchone()[0]
 
         wait_until(lambda: index_count() == indexes + 1, 60, f"{t}'s indexes")
         acked: list = []
@@ -364,7 +390,9 @@ def _ddl_crash(op: str, attempts: int = 12, indexes: int = 12):
             rows = v.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
             # An index build may still be finishing after restart: wait for it, bounded.
             try:
-                wait_until(lambda conn=v: index_count(conn) == indexes + 1, 30, "indexes after restart")
+                wait_until(
+                    lambda conn=v: index_count(conn) == indexes + 1, 30, "indexes after restart"
+                )
             except AssertionError:
                 pass
             k = index_count(v) - 1
@@ -405,7 +433,9 @@ def unique_index_backfill():
                     n += 1
                     c = srv.connect()
                     t = f"u{n}"
-                    c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, u int) WITH (storage = '{storage}')")
+                    c.execute(
+                        f"CREATE TABLE {t} (id int PRIMARY KEY, u int) WITH (storage = '{storage}')"
+                    )
                     c.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, {prefill}) g")
                     c.execute(f"CREATE UNIQUE INDEX {t}_u ON {t} {using}(u)")
                     if restart:
@@ -416,9 +446,13 @@ def unique_index_backfill():
                     run_sql(c, f"INSERT INTO {t} VALUES (1002, 1)")
                     if prefill > 1:
                         run_sql(c, f"UPDATE {t} SET u = 1 WHERE id = {prefill}")
-                    dups = c.execute(f"SELECT u, count(*) FROM {t} GROUP BY u HAVING count(*) > 1").fetchall()
+                    dups = c.execute(
+                        f"SELECT u, count(*) FROM {t} GROUP BY u HAVING count(*) > 1"
+                    ).fetchall()
                     if dups:
-                        bad.append(f"{storage} {using or 'default'} prefill={prefill} restart={restart}: {dups}")
+                        bad.append(
+                            f"{storage} {using or 'default'} prefill={prefill} restart={restart}: {dups}"
+                        )
     assert not bad, "; ".join(bad)
     return f"{n} variants, no duplicate accepted"
 
@@ -429,9 +463,13 @@ def truncate_beside_insert():
     out = []
     for purge in ("TRUNCATE tl", "DELETE FROM tl"):
         a = srv.connect()
-        for s in ("DROP TABLE IF EXISTS tl", "DROP TABLE IF EXISTS tl_archive",
-                  "CREATE TABLE tl (id int PRIMARY KEY, v text)",
-                  "CREATE TABLE tl_archive (id int PRIMARY KEY, v text)", "INSERT INTO tl VALUES (1, 'old')"):
+        for s in (
+            "DROP TABLE IF EXISTS tl",
+            "DROP TABLE IF EXISTS tl_archive",
+            "CREATE TABLE tl (id int PRIMARY KEY, v text)",
+            "CREATE TABLE tl_archive (id int PRIMARY KEY, v text)",
+            "INSERT INTO tl VALUES (1, 'old')",
+        ):
             a.execute(s)
         t = srv.connect()
         t.execute("BEGIN")
@@ -452,12 +490,20 @@ def truncate_beside_insert():
         live = {r[0] for r in a.execute("SELECT id FROM tl").fetchall()}
         archived = {r[0] for r in a.execute("SELECT id FROM tl_archive").fetchall()}
         if res["insert"] == "ok":
-            assert 2 in live | archived, f"{purge}: acknowledged row 2 lost (tl={live}, archive={archived})"
+            assert 2 in live | archived, (
+                f"{purge}: acknowledged row 2 lost (tl={live}, archive={archived})"
+            )
         if committed:
-            assert 1 in archived and 1 not in live, f"{purge}: committed archive wrong: tl={live} archive={archived}"
+            assert 1 in archived and 1 not in live, (
+                f"{purge}: committed archive wrong: tl={live} archive={archived}"
+            )
         else:
-            assert 1 in live and not archived, f"{purge}: rolled back archive wrong: tl={live} archive={archived}"
-        out.append(f"{purge}: insert {res['insert']}, archive {'committed' if committed else 'aborted'}")
+            assert 1 in live and not archived, (
+                f"{purge}: rolled back archive wrong: tl={live} archive={archived}"
+            )
+        out.append(
+            f"{purge}: insert {res['insert']}, archive {'committed' if committed else 'aborted'}"
+        )
     return "; ".join(out)
 
 
@@ -489,14 +535,21 @@ def _bitflip(storage: str):
     src.mkdir()
     srv = Server("--allow-maintenance", data_dir=src)
     c = srv.connect()
-    c.execute(f"CREATE TABLE k (id int PRIMARY KEY, v int, s text, d numeric(10,2), c int NOT NULL) "
-              f"WITH (storage = '{storage}')")
+    c.execute(
+        f"CREATE TABLE k (id int PRIMARY KEY, v int, s text, d numeric(10,2), c int NOT NULL) "
+        f"WITH (storage = '{storage}')"
+    )
     c.execute("CREATE INDEX k_v ON k USING ORDERED (v ASC)")
     c.execute("CREATE INDEX k_c ON k USING BITMAP (c)")
     c.execute("CREATE INDEX k_fts ON k USING FULLTEXT (s)")
     for lo in range(0, 6000, 500):
-        c.execute("INSERT INTO k VALUES " + ", ".join(
-            f"({i}, {rnd.randint(0, 999)}, 'text word{i % 13} item{i}', {i}.25, {i % 5})" for i in range(lo, lo + 500)))
+        c.execute(
+            "INSERT INTO k VALUES "
+            + ", ".join(
+                f"({i}, {rnd.randint(0, 999)}, 'text word{i % 13} item{i}', {i}.25, {i % 5})"
+                for i in range(lo, lo + 500)
+            )
+        )
     c.execute("CHECKPOINT")
     for i in range(6000, 6200):  # leave a WAL tail after the checkpoint
         c.execute(f"INSERT INTO k VALUES ({i}, {i % 999}, 'tail word{i % 13}', 1.00, {i % 5})")
@@ -551,7 +604,10 @@ def bitflip_column():
 def _privileged() -> list[str]:
     if os.geteuid() == 0:
         return []
-    if shutil.which("sudo") and subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode == 0:
+    if (
+        shutil.which("sudo")
+        and subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode == 0
+    ):
         return ["sudo", "-n"]
     raise Skip("needs root or passwordless sudo to mount a tmpfs")
 
@@ -662,7 +718,9 @@ def main(argv: list[str]) -> int:
             cleanup()
         print(f"{verdict:7} {name:28} {time.monotonic() - t0:6.1f}s  {detail}", flush=True)
     for name in failed:
-        print(f"rerun: scripts/verify-blackbox.py --server-bin {a.server_bin} --only {name} --seed {a.seed}")
+        print(
+            f"rerun: scripts/verify-blackbox.py --server-bin {a.server_bin} --only {name} --seed {a.seed}"
+        )
     print(f"{len(failed)} failed" if failed else "all passed")
     return 1 if failed else 0
 
