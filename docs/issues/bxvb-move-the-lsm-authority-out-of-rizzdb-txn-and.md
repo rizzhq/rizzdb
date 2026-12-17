@@ -4,7 +4,7 @@ title: "Move the LSM authority out of rizzdb-txn and make the reference store te
 status: planned
 priority: P2
 milestone: MS-0041
-depends: []
+depends: [ISS-mbzj]
 created: 2026-12-15
 ---
 

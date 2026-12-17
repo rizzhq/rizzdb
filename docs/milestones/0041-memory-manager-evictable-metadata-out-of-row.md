@@ -16,12 +16,12 @@ the memory-reservation interface of ADR-0080.
 - One memory manager with fixed shares (`ISS-gb38`); evictable run metadata (`ISS-eb22`).
 - Out-of-row large values (`ISS-ysfa`).
 - Spill in sort, aggregate, distinct and hash join (`ISS-49xd`).
-- LSM authority out of `rizzdb-txn`, reference store test-only (`ISS-bxvb`).
+- Consolidate primary keys onto ordered unique indexes (`ISS-mbzj`), then move the LSM authority out of `rizzdb-txn` with the reference store test-only (`ISS-bxvb`).
 - Larger-than-memory nightly oracle (`ISS-25bb`).
 
 ## Exit criteria
 
-1. All six issues `done`.
+1. All seven issues `done`.
 2. The larger-than-memory oracle passes nightly: data at least 10× the memory budget, no crash,
    peak resident size within a fixed multiple of the budget.
 3. A sort, an aggregate and a join whose state exceeds the query budget complete by spilling.
