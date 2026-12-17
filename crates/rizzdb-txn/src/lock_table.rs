@@ -1,7 +1,7 @@
 //! In-memory sharded row-lock table with FIFO waiters, wait-for deadlock detection,
 //! `lock_timeout` on the [`Clock`] seam, and per-table escalation (`ADR-0082`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -301,17 +301,25 @@ impl RowLockTable {
         self.closed.store(true, Ordering::Release);
         {
             let tl = engine_lock(&self.table_locks);
-            for entry in tl.values() {
-                for w in &entry.waiters {
-                    w.node.mark_closed();
+            let mut keys: Vec<TableId> = tl.keys().copied().collect();
+            keys.sort_unstable();
+            for k in keys {
+                if let Some(entry) = tl.get(&k) {
+                    for w in &entry.waiters {
+                        w.node.mark_closed();
+                    }
                 }
             }
         }
         for shard in self.shards.iter() {
             let map = engine_lock(shard);
-            for entry in map.values() {
-                for w in &entry.waiters {
-                    w.node.mark_closed();
+            let mut keys: Vec<(TableId, RowId)> = map.keys().copied().collect();
+            keys.sort_unstable();
+            for k in keys {
+                if let Some(entry) = map.get(&k) {
+                    for w in &entry.waiters {
+                        w.node.mark_closed();
+                    }
                 }
             }
         }
@@ -644,7 +652,7 @@ impl RowLockTable {
     pub(crate) fn release_all(&self, txn: TxnId, rows: &[(TableId, RowId)], tables: &[TableId]) {
         self.wait_graph.clear_waiter(txn);
 
-        let mut touched_tables: HashSet<TableId> = HashSet::new();
+        let mut touched_tables: BTreeSet<TableId> = BTreeSet::new();
         for &(table, row) in rows {
             let shard = &self.shards[shard_index(table, row)];
             let mut map = engine_lock(shard);
@@ -931,8 +939,10 @@ impl TxnLocks {
     /// Releases all locks from `self.lock_table` and returns all memory reservations.
     fn release_all_inner(&mut self) {
         if !self.is_empty() {
-            let rows: Vec<(TableId, RowId)> = self.rows.keys().copied().collect();
-            let tables: Vec<TableId> = self.tables.keys().copied().collect();
+            let mut rows: Vec<(TableId, RowId)> = self.rows.keys().copied().collect();
+            rows.sort_unstable();
+            let mut tables: Vec<TableId> = self.tables.keys().copied().collect();
+            tables.sort_unstable();
             self.lock_table.release_all(self.txn, &rows, &tables);
             self.rows.clear();
             self.per_table.clear();
