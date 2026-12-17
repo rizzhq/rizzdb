@@ -97,7 +97,12 @@ fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
         }
         for pair in level.windows(2) {
             if l == 0 {
-                if pair[0].min_ts <= pair[1].max_ts {
+                // Chunked commits (ADR-0081) can flush multiple L0 runs at the same single
+                // commit timestamp; every entry within one commit has a distinct key.
+                let same_single_ts = pair[0].min_ts == pair[0].max_ts
+                    && pair[1].min_ts == pair[1].max_ts
+                    && pair[0].min_ts == pair[1].max_ts;
+                if pair[0].min_ts <= pair[1].max_ts && !same_single_ts {
                     return Err((
                         pair[0].file.id,
                         "level 0: timestamps not newer than the next run's (source order)"

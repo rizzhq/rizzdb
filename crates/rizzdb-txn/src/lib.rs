@@ -633,6 +633,12 @@ struct CommitPipeline {
         rizzdb_sync::sync::EngineMutex<()>,
         rizzdb_sync::sync::EngineCondvar,
     ),
+    /// `true` while a chunked commit (`ADR-0081`) has been popped from `section.queue` and is
+    /// streaming into authorities outside `CommitSection`; notified when `visible_ts` advances.
+    chunked_publish: (
+        rizzdb_sync::sync::EngineMutex<bool>,
+        rizzdb_sync::sync::EngineCondvar,
+    ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
     /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
     pub(crate) bulk_gate: rizzdb_sync::sync::RwLock<()>,
@@ -1003,15 +1009,53 @@ impl EngineInner {
     /// timestamp above `durable_ts`. `None` if the mutex is poisoned, or if the engine is
     /// poisoned with commits in flight or not durable (the drain cannot finish).
     pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
-        let mut section = self.lock_section()?;
-        self.drain(&mut section).then_some(section)
+        self.commit_section_mode(true)
     }
 
     /// Like [`EngineInner::commit_section`] when the caller already holds `bulk_gate`'s write
     /// lock.
     pub(crate) fn commit_section_under_bulk_gate(&self) -> Option<CommitGuard<'_>> {
-        let mut section = self.lock_section_mode(false)?;
-        self.drain(&mut section).then_some(section)
+        self.commit_section_mode(false)
+    }
+
+    fn is_chunked_publishing(&self) -> bool {
+        *self
+            .commit
+            .chunked_publish
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait_chunked_publish_done(&self) {
+        let mut guard = self
+            .commit
+            .chunked_publish
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *guard && !self.close.is_poisoned() {
+            guard = self
+                .commit
+                .chunked_publish
+                .1
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn commit_section_mode(&self, take_bulk_read: bool) -> Option<CommitGuard<'_>> {
+        loop {
+            let mut section = self.lock_section_mode(take_bulk_read)?;
+            if self.drain(&mut section) {
+                return Some(section);
+            }
+            if self.close.is_poisoned() || !self.is_chunked_publishing() {
+                return None;
+            }
+            drop(section);
+            self.wait_chunked_publish_done();
+        }
     }
 
     /// The drain of [`EngineInner::commit_section`]; `false` if it could not finish (poisoned,
@@ -1062,6 +1106,13 @@ impl EngineInner {
     pub(crate) fn poison(&self) {
         self.close.poison();
         self.commit.leader.wake_all(&self.locks);
+        let _guard = self
+            .commit
+            .chunked_publish
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.commit.chunked_publish.1.notify_all();
     }
 
     /// Guard that poisons the engine lifecycle if the current scope unwinds.
@@ -1113,6 +1164,12 @@ impl EngineInner {
                     || !section.subscriptions.is_empty()
                     || !self.fts.is_empty()
                     || !self.json_bitmaps.is_empty();
+                *self
+                    .commit
+                    .chunked_publish
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
                 deferred_chunked = Some((pending, has_consumers));
                 break;
             }
@@ -1130,6 +1187,22 @@ impl EngineInner {
     /// authority apply + `flush_oldest` passes, then re-acquires `CommitGuard` to apply
     /// synchronous representations, sidecars, subscriptions, and advance `visible_ts`.
     fn publish_chunked_unlocked(&self, pending: pipeline::Pending, has_consumers: bool) {
+        struct ClearChunkedPublish<'a>(&'a EngineInner);
+        impl Drop for ClearChunkedPublish<'_> {
+            fn drop(&mut self) {
+                let mut g = self
+                    .0
+                    .commit
+                    .chunked_publish
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *g = false;
+                self.0.commit.chunked_publish.1.notify_all();
+            }
+        }
+        let _clear = ClearChunkedPublish(self);
+
         let pipeline::Pending {
             tables, chunked, ..
         } = pending;
@@ -1172,9 +1245,11 @@ impl EngineInner {
             Vec::new()
         };
 
-        // 3. Re-acquire the commit section to update sync representations, sidecars,
-        //    subscriptions, and atomically publish `visible_ts`.
-        let Some(mut section) = self.sequence_section() else {
+        // 3. Re-acquire the commit section (without `bulk_gate` so a concurrent
+        //    `commit_section_under_bulk_gate` waiting on `chunked_publish` cannot deadlock) to
+        //    update sync representations, sidecars, subscriptions, and atomically publish
+        //    `visible_ts`.
+        let Some(mut section) = self.lock_section_mode(false) else {
             return;
         };
         section.set_kind(anatomy::SectionKind::Commit);

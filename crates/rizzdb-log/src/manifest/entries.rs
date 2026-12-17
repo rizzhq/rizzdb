@@ -484,7 +484,10 @@ pub(super) fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
         let name = kind.to_string();
         if let Some(l0) = tree.levels.first() {
             for pair in l0.windows(2) {
-                if pair[0].min_ts <= pair[1].max_ts {
+                let same_single_ts = pair[0].min_ts == pair[0].max_ts
+                    && pair[1].min_ts == pair[1].max_ts
+                    && pair[0].min_ts == pair[1].max_ts;
+                if pair[0].min_ts <= pair[1].max_ts && !same_single_ts {
                     return Err(format!(
                         "LSM table {} {name} tree: level 0 run {} (min_ts {}) not above run {} \
                          (max_ts {})",
