@@ -113,11 +113,43 @@ fn slow_seed_threshold() -> Option<std::time::Duration> {
 }
 
 /// Runs `f` for each of `seeds` (including a [`fixed_seeds`] set). On a panic, prints how to
-/// reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic. If a single seed runs at
-/// or above the slow-history threshold (`5 s` by default, or [`SLOW_SEED_SECS_VAR`]), prints its
-/// seed and elapsed wall time so long-running histories remain reproducible even when they pass.
+/// reproduce the failing seed (`RIZZDB_SEED=<seed> cargo nextest run <test>`) and re-raises the
+/// panic. If a single seed runs at or above the slow-history threshold (`5 s` by default, or
+/// [`SLOW_SEED_SECS_VAR`]), prints its seed and elapsed wall time so long-running histories
+/// remain reproducible even when they pass.
+pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, f: impl FnMut(u64)) {
+    for_seeds_reproducing(seeds, nextest_command, f);
+}
+
+/// The default reproduce command of [`for_seeds`]: `cargo nextest run <test>`.
+pub fn nextest_command(test: &str) -> String {
+    format!("cargo nextest run {test}")
+}
+
+/// The reproduce command of a test compiled only under `--cfg shuttle` in `crate_name`'s
+/// library tests: `cargo nextest` cannot run it without the cfg.
+pub fn shuttle_command(crate_name: &str, test: &str) -> String {
+    let test = test.rsplit("::").next().unwrap_or(test);
+    format!(
+        "RUSTFLAGS=\"--cfg shuttle\" CARGO_TARGET_DIR=target/shuttle cargo test -p {crate_name} \
+         --release --lib {test}"
+    )
+}
+
+/// The reproduce line printed for a failing or slow `seed` of `test`.
+fn reproduce_line(seed: u64, test: &str, command: &impl Fn(&str) -> String) -> String {
+    format!("{SEED_VAR}={seed} {}", command(test))
+}
+
+/// [`for_seeds`] for tests that a plain `cargo nextest run` does not reproduce (a test behind
+/// `--cfg shuttle` or `--cfg loom`, a release-profile test): `command` maps the running test's
+/// name to the command that runs it, printed after `RIZZDB_SEED=<seed>`.
 #[allow(clippy::disallowed_methods)] // wall-clock diagnostic for slow test seeds (ADR-0011)
-pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
+pub fn for_seeds_reproducing(
+    seeds: impl IntoIterator<Item = u64>,
+    command: impl Fn(&str) -> String,
+    mut f: impl FnMut(u64),
+) {
     let slow = slow_seed_threshold();
     for seed in seeds {
         let started = std::time::Instant::now();
@@ -127,14 +159,16 @@ pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
                 if slow.is_some_and(|limit| elapsed >= limit) {
                     let test = std::thread::current().name().unwrap_or("<test>").to_owned();
                     eprintln!(
-                        "slow seed={seed} ({elapsed:.2?}) reproduce: {SEED_VAR}={seed} cargo nextest run {test}"
+                        "slow seed={seed} ({elapsed:.2?}) reproduce: {}",
+                        reproduce_line(seed, &test, &command)
                     );
                 }
             }
             Err(panic) => {
                 let test = std::thread::current().name().unwrap_or("<test>").to_owned();
                 eprintln!(
-                    "failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run {test}"
+                    "failing seed={seed} reproduce: {}",
+                    reproduce_line(seed, &test, &command)
                 );
                 resume_unwind(panic);
             }
@@ -154,6 +188,21 @@ pub fn proptest_config() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reproduce_lines_run_the_failing_seed() {
+        assert_eq!(
+            reproduce_line(7, "fast::t", &nextest_command),
+            "RIZZDB_SEED=7 cargo nextest run fast::t"
+        );
+        assert_eq!(
+            reproduce_line(7, "sim_history_tests::shuttle_t", &|t: &str| {
+                shuttle_command("rizzdb-txn", t)
+            }),
+            "RIZZDB_SEED=7 RUSTFLAGS=\"--cfg shuttle\" CARGO_TARGET_DIR=target/shuttle cargo test \
+             -p rizzdb-txn --release --lib shuttle_t"
+        );
+    }
 
     #[test]
     fn fixed_seeds_ignore_the_master_of_a_run() {
