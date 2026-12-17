@@ -131,18 +131,22 @@ jobs:
         if: steps.latest.outputs.skip != 'true'
         run: |
           python3 - <<'PY'
-          import os, pathlib, subprocess
+          import os, pathlib, subprocess, sys
+
+          def build_all(why):  # not an error: the build step then compiles every crate
+              print(f"{why}: building every workspace crate")
+              sys.exit(0)
 
           stamp = pathlib.Path.home() / ".rizzdb-deploy/built-from"
           if not stamp.is_file():
-              raise SystemExit("no cached build stamp: building every workspace crate")
+              build_all("no cached build stamp")
           built = stamp.read_text().strip()
           git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True)
           if git("fetch", "--quiet", "--depth=1", "origin", built).returncode != 0:
-              raise SystemExit(f"cannot fetch the cached build's commit {built}: building all")
+              build_all(f"cannot fetch the cached build's commit {built}")
           diff = git("diff", "--name-only", built, "HEAD")
           if diff.returncode != 0:
-              raise SystemExit(f"cannot diff against {built}: building every workspace crate")
+              build_all(f"cannot diff against {built}")
           changed = set(diff.stdout.split("\n"))
           old = 946684800  # 2000-01-01: older than any cached build
           tracked = git("ls-files", "-z").stdout.split("\0")

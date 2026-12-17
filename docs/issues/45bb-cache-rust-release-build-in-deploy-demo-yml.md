@@ -58,5 +58,8 @@ The deploy no longer compiles the workspace inside `docker build`:
   binaries use the same release profile as before; the timeouts come from this container's CPU,
   and no comparison against the old image was possible here (rustup and npm fail TLS inside
   `docker build` in this sandbox).
+- The first deploy failed: the dating step ended with `raise SystemExit("...")` when no cache
+  existed yet, which exits 1. A follow-up commit makes it print the reason and exit 0; both of
+  its paths (no stamp, stamp one commit back) were run before the push.
 - Not verified locally: the standalone `BINS=builder` path, and how `rust-cache` restores the
   workspace crates on the second deploy; the deploy logs show it.
