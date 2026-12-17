@@ -8,7 +8,7 @@ on:
     paths:
       - "ruff.toml"
       - "scripts/**"
-      - ".github/workflows/scripts.yml"
+      - ".github/workflows/**"
   workflow_dispatch:
 
 concurrency:
