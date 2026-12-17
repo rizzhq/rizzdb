@@ -959,6 +959,7 @@ fn replay_chunked_commit(
         Ok(())
     };
 
+    const REPLAY_SUB_BATCH: usize = 4096;
     for loc in &entry.chunks {
         let chunk = crate::wal::read_chunk(vfs, loc).map_err(RecordFailure::Fatal)?;
         if chunk.txn_id != tail.txn_id {
@@ -967,7 +968,15 @@ fn replay_chunked_commit(
                 chunk.txn_id, tail.txn_id
             )));
         }
-        apply_slice(chunk.mutations, meta, target)?;
+        let mut iter = chunk.mutations.into_iter();
+        loop {
+            let batch: Vec<crate::record::RowMutation> =
+                iter.by_ref().take(REPLAY_SUB_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            apply_slice(batch, meta, target)?;
+        }
     }
     if !tail.mutations.is_empty() {
         apply_slice(tail.mutations.clone(), meta, target)?;

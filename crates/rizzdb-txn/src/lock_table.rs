@@ -641,6 +641,9 @@ impl RowLockTable {
                     map.remove(&(table, row));
                 }
             }
+            if map.is_empty() && map.capacity() > 64 {
+                map.shrink_to(0);
+            }
         }
         if self.active_table_locks.load(Ordering::Acquire) > 0 {
             self.wake_table_row_waiters(table);
@@ -662,6 +665,9 @@ impl RowLockTable {
                 if entry.is_empty() {
                     map.remove(&(table, row));
                 }
+            }
+            if map.is_empty() && map.capacity() > 64 {
+                map.shrink_to(0);
             }
             if self.active_table_locks.load(Ordering::Acquire) > 0 {
                 touched_tables.insert(table);

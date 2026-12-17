@@ -505,6 +505,20 @@ impl BlockCache {
             if c > shard_cap {
                 return;
             }
+            // Reconcile the most recently cached block's charge in O(1): sequential scans decode
+            // lazy rows after `insert` without re-touching the block via `get`.
+            let tail_idx = s.tail;
+            if tail_idx != NONE {
+                let delta = {
+                    let tail = s.nodes[tail_idx].as_mut().expect("valid tail");
+                    let now = tail.entry.charge();
+                    debug_assert!(now >= tail.charged, "a block's charge never shrinks");
+                    let d = now - tail.charged;
+                    tail.charged = now;
+                    d
+                };
+                s.bytes += delta;
+            }
             replaced = s.insert(key, entry, c);
             evicted = s.evict_to(shard_cap);
         }
