@@ -4,6 +4,8 @@ and `scripts/bench/gce-startup.sh` (split from `gce_startup_test.py` so both tes
 run in parallel and stay under the 1 s script-test budget).
 
 Run by `scripts/check-scripts.py`; alone: `python3 scripts/tests/gce_startup_suites_test.py [-v]`.
+A new or changed suite records its fixture lines with
+`python3 scripts/tests/gce_startup_suites_test.py record SUITE`.
 """
 
 from __future__ import annotations
@@ -232,5 +234,45 @@ class Suites(_base.Case):
                       "--rate <50 % of eshop-nvme ops/s>", p2)
 
 
+RUN_KEYS = ("run", "run_failing", "run_noprof", "run_perffail")
+
+
+def record(suite):
+    """Rewrites the fixture's cases of `suite` from the current program, as the tests replay
+    them: its dry lines and its runs (the run modes its cases already have; a new suite gets
+    `run` and `run_failing`, without and with the fixture's environment). Also the suite list."""
+    if suite not in gs.SUITES:
+        raise SystemExit(f"unknown suite {suite}")
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    cases = [c for c in fixture["cases"] if c["suite"] == suite]
+    if not cases:
+        env = next(c["env"] for c in fixture["cases"] if c["env"])
+        cases = [{"suite": suite, "env": {}, "run": None, "run_failing": None},
+                 {"suite": suite, "env": dict(env), "run": None, "run_failing": None}]
+        at = next(i for i, c in enumerate(fixture["cases"]) if c["suite"] == "list")
+        fixture["cases"][at:at] = cases
+    Suites.setUpClass()
+    for case in cases:
+        test = Suites("test_the_suite_names")
+        test.setUp()
+        try:
+            test.stdout = ""
+            test.step(gs.run_suite, gs.Vm(dry=True, out="/tmp/dry", env=dict(case["env"])), suite)
+            case["dry"] = test.stdout.splitlines()
+            for key in [k for k in RUN_KEYS if k in case]:
+                case[key] = test.run_like_the_recording(case, key)
+        finally:
+            test.doCleanups()
+    fixture["suites"] = gs.suite_names()
+    for case in fixture["cases"]:
+        if case["suite"] == "list":
+            case["dry"] = gs.suite_names()
+    FIXTURE.write_text(json.dumps(fixture, indent=1) + "\n", encoding="utf-8")
+    print(f"recorded {len(cases)} case(s) of {suite} in {FIXTURE}")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["record"] and len(sys.argv) == 3:
+        record(sys.argv[2])
+    else:
+        unittest.main()

@@ -66,7 +66,7 @@ nothing has to be approved.
 - **Limits enforced by the gateway:**
   - machines from `BENCH_MACHINES` only (`c3-standard-4-lssd`);
   - at most 1 VM at a time;
-  - at most 12 launches a day;
+  - at most 16 launches a day (`BENCH_MAX_PER_DAY`);
   - at most 4 h per run;
   - one project and one bucket;
   - no deletes;
@@ -78,7 +78,7 @@ nothing has to be approved.
   | --- | --- |
   | `GET /runs` | Lists active VMs, the run ids so far and the limits |
   | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite"}` | Launches a VM; returns 202 |
-  | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `failed` or missing while running) and the file list |
+  | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `partial`, `failed`, or missing while running; the first three are final) and the file list |
   | `GET /runs/<run>/files/<name>` | Returns one result file |
   | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |
   | `POST /jobs` with `{"run", "commit", "src" (base64 tar.gz of the job's sources), "tasks"}` | Builds, deploys and executes the Cloud Run job (below); returns 202 |
@@ -88,9 +88,17 @@ nothing has to be approved.
   `scripts/bench/gce-startup.sh`, a shim that starts `scripts/bench/gce_startup.py` (Python 3,
   standard library only; the `debian-12` image has `python3`). A new suite therefore only needs
   a commit that adds it to `SUITES` in that program (a tuple of steps) and its commands to
-  `scripts/tests/fixtures/gce_startup_suites.json`.
-  `RIZZDB_SUITE_DRY=1 python3 scripts/bench/gce_startup.py <suite>` prints a suite's commands
-  (`list`: the suite names); the self-test is `python3 scripts/tests/gce_startup_test.py`.
+  `scripts/tests/fixtures/gce_startup_suites.json`, recorded with
+  `python3 scripts/tests/gce_startup_suites_test.py record <suite>` (also after changing a
+  suite). `RIZZDB_SUITE_DRY=1 python3 scripts/bench/gce_startup.py <suite>` prints a suite's
+  commands (`list`: the suite names); without `RIZZDB_SUITE_DRY` the program refuses to run
+  anywhere but a Compute Engine VM. The self-test is `python3 scripts/tests/gce_startup_test.py`.
+- **Engine suites:** `engine-ab` runs `scripts/bench-smoke.py` with this commit against itself
+  (A/A), then against `ENGINE_BASE` (A/B), and judges each A/B metric past its own A/A delta
+  (`--noise`; a metric whose A/A delta exceeds 10% is marked `NOISY`). `engine-profile` runs
+  the same script once on the profiling build (frame pointers, line tables) under
+  `perf record -e cpu-clock -g`, at the gate's scale, and writes `perf report` text sorted by
+  command, library and symbol.
 
 ```bash
 G=https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
@@ -235,7 +243,8 @@ Spot preemption deletes the VM: the run has no `status` file and is repeated.
 
 - **`status`:** `ok` (every command exited 0), `partial` (a measured command exited non-zero:
   it is recorded and the suite went on) or `failed` (a fatal step: the run stopped there, its
-  files so far uploaded, the VM deleted). No `status` file: preempted or lost.
+  files so far uploaded, the VM deleted). All three are final: the VM is gone. No `status`
+  file: still running, preempted or lost.
 - **`failures.txt`:** one line per problem. `NAME exit N` and `NAME skipped: …` make a run
   `partial`. A fatal line is the run's last: the DuckDB download, SHA-256 check or unzip
   (`duckdb-install…`), a DuckDB step (`duckdb…: load|cold qI threads=T|warm threads=T|extra

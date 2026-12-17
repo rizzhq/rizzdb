@@ -8,7 +8,8 @@ The deployed gateway's bootstrap runs `scripts/bench/gce-startup.sh`, a shim tha
 this file. Standard library only: the VM is a fresh Debian 12 image.
 
 Dry run (no VM, no setup): `RIZZDB_SUITE_DRY=1 python3 gce_startup.py <suite>` prints the
-suite's commands; `list` prints the suite names.
+suite's commands; `list` prints the suite names. Without it the program refuses to start
+anywhere but a Compute Engine VM: its setup formats disks and its end deletes the instance.
 
 Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query, the
 result export), of `fio`, of the upload or of the result cross-check fails the run at once
@@ -56,6 +57,8 @@ DUCKDB_CURRENT_VERSION = "v1.5.6"
 DUCKDB_CURRENT_SHA256 = "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f"
 
 MD = "http://metadata.google.internal/computeMetadata/v1"
+# The machine's product name: "Google Compute Engine" on a Compute Engine VM.
+DMI_PRODUCT = "/sys/class/dmi/id/product_name"
 SECRET = "github-nexdb-read"
 CLONE_URL = "https://github.com/rizzhq/rizzdb.git"
 PACKAGES = ("build-essential", "git", "fio", "jq", "pkg-config", "python3", "time", "unzip")
@@ -365,7 +368,7 @@ MS36_PIPELINE = (
 # The engine switch (ADR-0079): scripts/bench-smoke.py's four suites at full scale, the build of
 # ENGINE_BASE (the last commit that ran statements on the old engine) against this commit, five
 # interleaved rounds each. This commit against itself comes first: what the host's order and
-# directories alone make of each metric.
+# directories alone make of each metric; the A/B run judges each metric past that A/A delta.
 ENGINE_BASE = "507af1184415cd1de6a7744cb354e9afe15e2e8e"
 ENGINE_BASE_DIR = "{nvme}/engine-base"
 ENGINE_AB = (
@@ -376,10 +379,36 @@ ENGINE_AB = (
                               "--bin", "rizzdb-experiment", "--bin", "rizzdb-sqlbench")),
     Cmd("engine-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
                       "--baseline-bin-dir", "{bin}",
-                      "--rounds", "5", "--work", "{nvme}/bench-smoke-aa")),
+                      "--rounds", "5", "--work", "{nvme}/bench-smoke-aa",
+                      "--save-comparison", "{out}/engine-aa-deltas.json")),
     Cmd("engine-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
                       "--baseline-bin-dir", f"{ENGINE_BASE_DIR}/target/release",
-                      "--rounds", "5", "--work", "{nvme}/bench-smoke")),
+                      "--rounds", "5", "--work", "{nvme}/bench-smoke",
+                      "--noise", "{out}/engine-aa-deltas.json")),
+)
+
+# A profile of the engine-ab workloads at the gate's own scale: the profiling build runs
+# scripts/bench-smoke.py once (every suite, its full scale) under perf record, which follows
+# the script's child processes; the reports sort by command, so each binary reads apart.
+PROF_BUILD = Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
+                                "RUSTFLAGS=-Cforce-frame-pointers=yes",
+                                "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+                                "cargo", "build", "--release", "-q", "-p", "rizzdb-bench"))
+SMOKE_PERF = "{nvme}/perf/bench-smoke.data"
+ENGINE_PROFILE = (
+    PerfInstall(),
+    PROF_BUILD,
+    ProfGate(),
+    Cmd("bench-smoke-perf", ("perf", "record", "-e", "cpu-clock", "-g", "-o", SMOKE_PERF, "--",
+                             "python3", "scripts/bench-smoke.py",
+                             "--bin-dir", "target/prof/release", "--rounds", "1",
+                             "--work", "{nvme}/bench-smoke-prof")),
+    PerfText("bench-smoke-perf-report",
+             ("report", "-i", SMOKE_PERF, "--no-children", "--stdio", "--percent-limit", "0.5",
+              "--sort", "comm,dso,symbol")),
+    PerfText("bench-smoke-perf-report-flat",
+             ("report", "-i", SMOKE_PERF, "--no-children", "--stdio", "-g", "none",
+              "--sort", "comm,dso,symbol")),
 )
 
 # The bitmap-index prototype (ADR-0083, experimental/rizzdb-bitmap-proto): the e-shop's facet
@@ -437,6 +466,7 @@ SUITES = {
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "engine-ab": ENGINE_AB,
+    "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,
     "smoke": (
         Fio("nvme"),
@@ -532,10 +562,7 @@ SUITES = {
     "q3-profile": (
         ANALYTICS_10M,
         PerfInstall(),
-        Cmd("prof-build", ("env", "CARGO_TARGET_DIR=target/prof",
-                           "RUSTFLAGS=-Cforce-frame-pointers=yes",
-                           "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
-                           "cargo", "build", "--release", "-q", "-p", "rizzdb-bench")),
+        PROF_BUILD,
         ProfGate(),
         *_q3_perf(1),
         *_q3_perf(2),
@@ -1336,6 +1363,14 @@ def vm_main(vm):
         return 1
 
 
+def on_compute_engine(path=None):
+    try:
+        with open(path or DMI_PRODUCT, encoding="utf-8") as f:
+            return f.read().strip() == "Google Compute Engine"
+    except OSError:
+        return False
+
+
 def main(argv):
     with contextlib.suppress(AttributeError, ValueError):
         sys.stdout.reconfigure(line_buffering=True)
@@ -1346,6 +1381,10 @@ def main(argv):
             return 127
         run_suite(Vm(dry=True, out="/tmp/dry"), name)
         return 0
+    if not on_compute_engine():
+        print("gce_startup: not a Compute Engine VM; refusing to format disks and delete the "
+              "instance (a dry run: RIZZDB_SUITE_DRY=1)", file=sys.stderr)
+        return 2
     os.environ["HOME"] = "/root"
     return vm_main(Vm())
 

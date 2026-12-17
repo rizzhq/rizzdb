@@ -14,6 +14,7 @@
   "commit",
   "compare-write",
   "engine-ab",
+  "engine-profile",
   "facets",
   "facets-multi",
   "indexes",
@@ -2735,8 +2736,8 @@
    "dry": [
     "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
     "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke"
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
    ],
    "run": {
     "exit": 0,
@@ -2786,7 +2787,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -2803,7 +2806,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke"
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -2873,7 +2878,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -2890,7 +2897,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke"
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -2926,8 +2935,8 @@
    "dry": [
     "engine-base-worktree: git worktree add -f --detach /mnt/nvme/engine-base 507af1184415cd1de6a7744cb354e9afe15e2e8e",
     "engine-base-build: cargo build --release -q --manifest-path /mnt/nvme/engine-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
-    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa",
-    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke"
+    "engine-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/engine-aa-deltas.json",
+    "engine-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/engine-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/engine-aa-deltas.json"
    ],
    "run": {
     "exit": 0,
@@ -2977,7 +2986,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -2994,7 +3005,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke"
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -3064,7 +3077,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke-aa"
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -3081,7 +3096,9 @@
       "--rounds",
       "5",
       "--work",
-      "{root}/mnt/nvme/bench-smoke"
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/engine-aa-deltas.json"
      ],
      [
       "upload"
@@ -4049,6 +4066,356 @@
    }
   },
   {
+   "suite": "engine-profile",
+   "env": {},
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bench-smoke-perf",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "target/prof/release",
+      "--rounds",
+      "1",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-prof"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5",
+      "--sort",
+      "comm,dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "comm,dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bench-smoke-perf-report-flat.err": "perf err\n",
+     "bench-smoke-perf-report-flat.txt": null,
+     "bench-smoke-perf-report.err": "perf err\n",
+     "bench-smoke-perf-report.txt": null,
+     "bench-smoke-perf.time": null,
+     "bench-smoke-perf.txt": null,
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "perf-install exit 1\nprof-build exit 3\nq3-perf skipped: no profiling build\n",
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "perf-install: apt-get install -y linux-perf",
+    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
+    "bench-smoke-perf: perf record -e cpu-clock -g -o /mnt/nvme/perf/bench-smoke.data -- python3 scripts/bench-smoke.py --bin-dir target/prof/release --rounds 1 --work /mnt/nvme/bench-smoke-prof",
+    "bench-smoke-perf-report: perf report -i /mnt/nvme/perf/bench-smoke.data --no-children --stdio --percent-limit 0.5 --sort comm,dso,symbol",
+    "bench-smoke-perf-report-flat: perf report -i /mnt/nvme/perf/bench-smoke.data --no-children --stdio -g none --sort comm,dso,symbol"
+   ]
+  },
+  {
+   "suite": "engine-profile",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "bench-smoke-perf",
+      "perf",
+      "record",
+      "-e",
+      "cpu-clock",
+      "-g",
+      "-o",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "target/prof/release",
+      "--rounds",
+      "1",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-prof"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--no-children",
+      "--stdio",
+      "--percent-limit",
+      "0.5",
+      "--sort",
+      "comm,dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "perf",
+      "report",
+      "-i",
+      "{root}/mnt/nvme/perf/bench-smoke.data",
+      "--no-children",
+      "--stdio",
+      "-g",
+      "none",
+      "--sort",
+      "comm,dso,symbol"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "bench-smoke-perf-report-flat.err": "perf err\n",
+     "bench-smoke-perf-report-flat.txt": null,
+     "bench-smoke-perf-report.err": "perf err\n",
+     "bench-smoke-perf-report.txt": null,
+     "bench-smoke-perf.time": null,
+     "bench-smoke-perf.txt": null,
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "apt-get",
+      "install",
+      "-y",
+      "-qq",
+      "linux-perf"
+     ],
+     [
+      "sysctl",
+      "-w",
+      "kernel.kptr_restrict=0",
+      "kernel.perf_event_paranoid=-1"
+     ],
+     [
+      "perf",
+      "--version"
+     ],
+     [
+      "cmd",
+      "prof-build",
+      "env",
+      "CARGO_TARGET_DIR=target/prof",
+      "RUSTFLAGS=-Cforce-frame-pointers=yes",
+      "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "-p",
+      "rizzdb-bench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "perf-install exit 1\nprof-build exit 3\nq3-perf skipped: no profiling build\n",
+     "perf-install.txt": "apt-get out\nsysctl out\nperf out\nperf err\n",
+     "prof-build.time": null,
+     "prof-build.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "perf-install: apt-get install -y linux-perf",
+    "prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench",
+    "bench-smoke-perf: perf record -e cpu-clock -g -o /mnt/nvme/perf/bench-smoke.data -- python3 scripts/bench-smoke.py --bin-dir target/prof/release --rounds 1 --work /mnt/nvme/bench-smoke-prof",
+    "bench-smoke-perf-report: perf report -i /mnt/nvme/perf/bench-smoke.data --no-children --stdio --percent-limit 0.5 --sort comm,dso,symbol",
+    "bench-smoke-perf-report-flat: perf report -i /mnt/nvme/perf/bench-smoke.data --no-children --stdio -g none --sort comm,dso,symbol"
+   ]
+  },
+  {
    "suite": "list",
    "env": {},
    "dry": [
@@ -4059,6 +4426,7 @@
     "commit",
     "compare-write",
     "engine-ab",
+    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",
@@ -4093,6 +4461,7 @@
     "commit",
     "compare-write",
     "engine-ab",
+    "engine-profile",
     "facets",
     "facets-multi",
     "indexes",

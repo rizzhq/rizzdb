@@ -84,6 +84,8 @@ class BenchSmokeTests(unittest.TestCase):
         metrics, plans, digests = mod.sql_metrics(lines)
         self.assertEqual(metrics, {"sql/q": 2.0})
         self.assertEqual(plans, {"sql/explain_q": ["Scan items", "  Filter"]})
+        analyzed = ["Scan items", "Rows: 1", "Total: 0.360 ms", "  plan 0.052 ms"]
+        self.assertEqual(mod.plan_lines(analyzed), ["Scan items"])
         self.assertEqual(digests["sql/q"], mod.rows_digest([[1]]))
         with self.assertRaises(RuntimeError):
             mod.sql_metrics([{"name": "bad", "error": "no such column"}])
@@ -115,6 +117,21 @@ class BenchSmokeTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("PLAN CHANGED p:", lines)
         self.assertIn("ROWS CHANGED d", lines)
+
+    def test_noise_widens_the_bar_by_the_metrics_aa_delta(self) -> None:
+        base = {"metrics": {"quiet": 1.0, "noisy": 1.0}}
+        cand = {"metrics": {"quiet": 1.15, "noisy": 1.3}}
+        self.assertEqual(mod.deltas(base, cand), {"noisy": 30.0, "quiet": 15.0})
+        noise = {"quiet": 2.0, "noisy": -25.0}
+        lines, failed = mod.compare(base, cand, 10.0, noise)
+        self.assertTrue(failed)
+        self.assertTrue(any(x.startswith("quiet ") and "REGRESSION" in x for x in lines))
+        noisy = next(x for x in lines if x.startswith("noisy "))
+        self.assertIn("NOISY (A/A 25.0%)", noisy)
+        self.assertNotIn("REGRESSION", noisy)
+        lines, failed = mod.compare(base, {"metrics": {"quiet": 1.05, "noisy": 1.4}}, 10.0, noise)
+        self.assertTrue(failed)
+        self.assertIn("REGRESSION", next(x for x in lines if x.startswith("noisy ")))
 
     def test_env_reaches_only_the_candidate_runs(self) -> None:
         seen: list[tuple[str, dict | None]] = []

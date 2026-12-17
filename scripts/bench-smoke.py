@@ -13,7 +13,10 @@ Runs, `--rounds` times each, the suites of the performance protocol on release b
 
 A metric is the median over the rounds, lower is better. A comparison exits 1 when a metric
 is more than `--threshold` percent (default 10) slower, the plan of an `explain_*` query
-changed, or a query's rows differ. Two ways to compare, both on one host:
+changed, or a query's rows differ. With `--noise PATH` (the `--save-comparison` output of a run
+of one build against itself on the same host), a metric must also be slower by more than the
+threshold plus its own A/A delta: a metric whose A/A delta exceeds the threshold is marked
+`NOISY` and judged on that wider bar. Two ways to compare, both on one host:
 
 - `--baseline-bin-dir B --bin-dir C` (preferred): runs both builds in one invocation, their
   rounds interleaved, so that the drift of a shared or throttled host (whole runs minutes
@@ -36,6 +39,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -61,7 +65,8 @@ SCALES = {
             "--seed",
             "1",
         ],
-        "fts": ["--rows", "50000", "--reps", "15", "--updates", "50"],
+        # 1,000 updates: 50 (about 1.5 ms) moved by a third between rounds of one build.
+        "fts": ["--rows", "50000", "--reps", "15", "--updates", "1000"],
         "eshop": ["--lines", "200000"],
         "items": 50_000,
     },
@@ -203,11 +208,11 @@ def rows_digest(rows: object) -> str:
 
 
 def plan_lines(rows: list[str]) -> list[str]:
-    """The plan of an `EXPLAIN` or `EXPLAIN ANALYZE`: its lines before the first blank one
-    (`ANALYZE` appends the run's rows and timings after it)."""
+    """The plan of an `EXPLAIN` or `EXPLAIN ANALYZE`: its lines before the first blank one or
+    the `Rows: N` line (`ANALYZE` appends the run's rows and timings after the plan)."""
     out = []
     for r in rows:
-        if not r.strip():
+        if not r.strip() or re.fullmatch(r"Rows: \d+", r.strip()):
             break
         out.append(r)
     return out
@@ -401,10 +406,23 @@ def measure(
     return results
 
 
-def compare(base: dict, cand: dict, threshold: float) -> tuple[list[str], bool]:
-    """The report lines of `cand` against `base`, and whether anything failed."""
+def deltas(base: dict, cand: dict) -> dict[str, float]:
+    """Each shared metric's change from `base` to `cand`, in percent."""
+    bm, cm = base.get("metrics", {}), cand.get("metrics", {})
+    return {
+        name: round((cm[name] - bm[name]) / bm[name] * 100.0, 3) if bm[name] else 0.0
+        for name in sorted(set(bm) & set(cm))
+    }
+
+
+def compare(
+    base: dict, cand: dict, threshold: float, noise: dict[str, float] | None = None
+) -> tuple[list[str], bool]:
+    """The report lines of `cand` against `base`, and whether anything failed. `noise` holds
+    each metric's A/A delta: a metric fails only past `threshold` plus its A/A delta."""
     lines, failed = [], False
     bm, cm = base.get("metrics", {}), cand.get("metrics", {})
+    noise = noise or {}
     lines.append(f"{'metric':<40} {'baseline':>12} {'candidate':>12} {'delta':>8}")
     for name in sorted(set(bm) | set(cm)):
         if name not in bm or name not in cm:
@@ -414,9 +432,10 @@ def compare(base: dict, cand: dict, threshold: float) -> tuple[list[str], bool]:
             continue
         b, c = bm[name], cm[name]
         delta = (c - b) / b * 100.0 if b else 0.0
-        flag = ""
-        if delta > threshold:
-            flag, failed = "  REGRESSION", True
+        aa = abs(noise.get(name, 0.0))
+        flag = f"  NOISY (A/A {aa:.1f}%)" if aa > threshold else ""
+        if delta > threshold + aa:
+            flag, failed = flag + "  REGRESSION", True
         lines.append(f"{name:<40} {b:>12.4f} {c:>12.4f} {delta:>+7.1f}%{flag}")
     for name in sorted(set(base.get("plans", {})) & set(cand.get("plans", {}))):
         if base["plans"][name] != cand["plans"][name]:
@@ -484,6 +503,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--threshold", type=float, default=10.0, help="regression threshold, percent"
     )
+    p.add_argument(
+        "--save-comparison",
+        metavar="PATH",
+        help="write each metric's delta of this comparison as JSON (an A/A run's is --noise)",
+    )
+    p.add_argument(
+        "--noise",
+        metavar="PATH",
+        help="per-metric A/A deltas (--save-comparison of a build against itself): "
+        "a metric fails only past the threshold plus its A/A delta",
+    )
     args = p.parse_args(argv)
     suites = [s for s in args.suites.split(",") if s]
     unknown = sorted(set(suites) - set(SUITES))
@@ -532,7 +562,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    lines, failed = compare(base, result, args.threshold)
+    if args.save_comparison:
+        Path(args.save_comparison).write_text(
+            json.dumps(deltas(base, result), indent=1) + "\n", encoding="utf-8"
+        )
+    noise = (
+        json.loads(Path(args.noise).read_text(encoding="utf-8")) if args.noise else None
+    )
+    lines, failed = compare(base, result, args.threshold, noise)
     print("\n".join(lines))
     print(
         "bench-smoke: "

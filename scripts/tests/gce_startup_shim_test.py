@@ -166,6 +166,24 @@ class Program(unittest.TestCase):
             rc = gs.main(["nope"])
         self.assertEqual((rc, out2.getvalue()), (127, ""))
 
+    def test_refuses_to_run_outside_compute_engine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dmi = Path(tmp) / "product_name"
+            dmi.write_text("Standard PC (Q35 + ICH9, 2009)\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "RIZZDB_SUITE_DRY"}
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(gs, "DMI_PRODUCT", str(dmi)),
+                mock.patch.object(gs, "vm_main", side_effect=AssertionError("vm_main ran")),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(gs.main(["smoke"]), 2)
+            self.assertIn("not a Compute Engine VM", err.getvalue())
+            dmi.write_text("Google Compute Engine\n", encoding="utf-8")
+            self.assertTrue(gs.on_compute_engine(str(dmi)))
+            self.assertFalse(gs.on_compute_engine(str(Path(tmp) / "missing")))
+
     def shim(self, tmp, python, apt_installs, program=True):
         """Runs a copy of the shim with PATH holding only stubs (curl, gcloud, apt-get) and
         the tools it needs. Returns (CompletedProcess, the stubs' log)."""

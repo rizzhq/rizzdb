@@ -205,11 +205,17 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   `eshop-analytics` and the `items` suite of `rizzdb-sqlbench` (`crates/rizzdb-bench/suites/items/`;
   DML on a fresh copy of the loaded database each round), takes the median per metric, and fails
   on a metric more than 10% slower, a changed `explain_*` plan or changed query rows. A flagged
-  sub-millisecond query is confirmed with instruction counts (next rule) before it counts.
+  sub-millisecond query is confirmed with instruction counts (next rule) before it counts. On the
+  bench host, `engine-ab` also runs the build against itself and judges each metric past that
+  A/A delta (`--save-comparison` / `--noise`). A change to a write path runs the local A/B first:
+  `scripts/bench-smoke.py --suites sql --baseline-bin-dir B --bin-dir C` covers `dml.json`.
 - **Micro-latency A/B on a noisy host:** medians under ~50 µs on a 2-vCPU devbox swing by tens of
   percent between alternations; compare callgrind instruction counts instead (`valgrind
   --tool=callgrind`), taking the median of several interleaved runs per side (single runs vary
-  by a few percent).
+  by a few percent). Collect only the call in question (`--toggle-collect='<rizzdb::Database>::facets'`)
+  and compare `callgrind_annotate` totals. Under valgrind the background maintenance falls
+  behind, so a read that a background index serves can fall back to a scan; check that both
+  sides took the same path before comparing them.
 - **Compare with a reference first.** When a performance question is about a workload a
   reference database is built for (a column scan, an aggregate, a point read, a cold first
   query), run the same data and query on it (DuckDB, SQLite, ClickHouse, RocksDB: the released

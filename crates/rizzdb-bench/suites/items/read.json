@@ -73,6 +73,24 @@
    ]
   },
   {
+   "name": "sql_join_pk_lookup",
+   "sql": [
+    "SELECT a.id, b.title FROM items a JOIN items b ON b.id = a.qty WHERE a.cat = 3 AND a.price < 20000",
+    "SELECT a.id, b.title FROM items a JOIN items b ON b.id = a.qty WHERE a.cat = 11 AND a.price < 20000",
+    "SELECT a.id, b.title FROM items a JOIN items b ON b.id = a.qty WHERE a.cat = 19 AND a.price < 20000",
+    "SELECT a.id, b.title FROM items a JOIN items b ON b.id = a.qty WHERE a.cat = 27 AND a.price < 20000"
+   ]
+  },
+  {
+   "name": "sql_join_group",
+   "sql": [
+    "SELECT a.cat, count(*) AS n, sum(b.price) AS total FROM items a JOIN items b ON b.id = a.qty WHERE a.price < 5000 GROUP BY a.cat ORDER BY a.cat",
+    "SELECT a.cat, count(*) AS n, sum(b.price) AS total FROM items a JOIN items b ON b.id = a.qty WHERE a.price < 6000 GROUP BY a.cat ORDER BY a.cat",
+    "SELECT a.cat, count(*) AS n, sum(b.price) AS total FROM items a JOIN items b ON b.id = a.qty WHERE a.price < 7000 GROUP BY a.cat ORDER BY a.cat",
+    "SELECT a.cat, count(*) AS n, sum(b.price) AS total FROM items a JOIN items b ON b.id = a.qty WHERE a.price < 8000 GROUP BY a.cat ORDER BY a.cat"
+   ]
+  },
+  {
    "name": "explain_pk_point",
    "repeats": 1,
    "warmups": 0,
@@ -94,6 +112,22 @@
    "warmups": 0,
    "sql": [
     "EXPLAIN ANALYZE SELECT count(*) FROM items WHERE attrs->>'color' = 'red'"
+   ]
+  },
+  {
+   "name": "explain_join_pk_lookup",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT a.id, b.title FROM items a JOIN items b ON b.id = a.qty WHERE a.cat = 3 AND a.price < 20000"
+   ]
+  },
+  {
+   "name": "explain_join_group",
+   "repeats": 1,
+   "warmups": 0,
+   "sql": [
+    "EXPLAIN SELECT a.cat, count(*) AS n, sum(b.price) AS total FROM items a JOIN items b ON b.id = a.qty WHERE a.price < 5000 GROUP BY a.cat ORDER BY a.cat"
    ]
   }
  ]
