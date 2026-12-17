@@ -20,6 +20,7 @@
   "indexes",
   "ms36-bitmap",
   "ms36-pipeline",
+  "ms39-close",
   "ops",
   "ops-pre",
   "ops-reads",
@@ -4416,6 +4417,538 @@
    ]
   },
   {
+   "suite": "ms39-close",
+   "env": {},
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "fts-write",
+      "{root}/bin/rizzdb-experiment",
+      "fts-write",
+      "--dir",
+      "{root}/mnt/nvme/fts-write",
+      "--writers",
+      "16",
+      "--seconds",
+      "10"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "chunked-dml-10m",
+      "{root}/bin/rizzdb-experiment",
+      "chunked-dml",
+      "--dir",
+      "{root}/mnt/nvme/chunked-dml",
+      "--rows",
+      "10000000",
+      "--memory-budget-mib",
+      "256"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms39-base",
+      "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms39-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms39-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "chunked-dml-10m.time": null,
+     "chunked-dml-10m.txt": null,
+     "fts-write.time": null,
+     "fts-write.txt": null,
+     "ms39-aa.time": null,
+     "ms39-aa.txt": null,
+     "ms39-ab.time": null,
+     "ms39-ab.txt": null,
+     "ms39-base-build.time": null,
+     "ms39-base-build.txt": null,
+     "ms39-base-worktree.time": null,
+     "ms39-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "fts-write",
+      "{root}/bin/rizzdb-experiment",
+      "fts-write",
+      "--dir",
+      "{root}/mnt/nvme/fts-write",
+      "--writers",
+      "16",
+      "--seconds",
+      "10"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "chunked-dml-10m",
+      "{root}/bin/rizzdb-experiment",
+      "chunked-dml",
+      "--dir",
+      "{root}/mnt/nvme/chunked-dml",
+      "--rows",
+      "10000000",
+      "--memory-budget-mib",
+      "256"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms39-base",
+      "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms39-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms39-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "chunked-dml-10m.time": null,
+     "chunked-dml-10m.txt": null,
+     "failures.txt": "fts-write exit 3\nchunked-dml-10m exit 3\nms39-base-worktree exit 3\nms39-base-build exit 3\nms39-aa exit 3\nms39-ab exit 3\n",
+     "fts-write.time": null,
+     "fts-write.txt": null,
+     "ms39-aa.time": null,
+     "ms39-aa.txt": null,
+     "ms39-ab.time": null,
+     "ms39-ab.txt": null,
+     "ms39-base-build.time": null,
+     "ms39-base-build.txt": null,
+     "ms39-base-worktree.time": null,
+     "ms39-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "fts-write: /opt/nexdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
+    "chunked-dml-10m: /opt/nexdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
+    "ms39-base-worktree: git worktree add -f --detach /mnt/nvme/ms39-base f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a",
+    "ms39-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms39-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json",
+    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
+   ]
+  },
+  {
+   "suite": "ms39-close",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "fts-write",
+      "{root}/bin/rizzdb-experiment",
+      "fts-write",
+      "--dir",
+      "{root}/mnt/nvme/fts-write",
+      "--writers",
+      "16",
+      "--seconds",
+      "10"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "chunked-dml-10m",
+      "{root}/bin/rizzdb-experiment",
+      "chunked-dml",
+      "--dir",
+      "{root}/mnt/nvme/chunked-dml",
+      "--rows",
+      "10000000",
+      "--memory-budget-mib",
+      "256"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms39-base",
+      "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms39-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms39-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "chunked-dml-10m.time": null,
+     "chunked-dml-10m.txt": null,
+     "fts-write.time": null,
+     "fts-write.txt": null,
+     "ms39-aa.time": null,
+     "ms39-aa.txt": null,
+     "ms39-ab.time": null,
+     "ms39-ab.txt": null,
+     "ms39-base-build.time": null,
+     "ms39-base-build.txt": null,
+     "ms39-base-worktree.time": null,
+     "ms39-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "fts-write",
+      "{root}/bin/rizzdb-experiment",
+      "fts-write",
+      "--dir",
+      "{root}/mnt/nvme/fts-write",
+      "--writers",
+      "16",
+      "--seconds",
+      "10"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "chunked-dml-10m",
+      "{root}/bin/rizzdb-experiment",
+      "chunked-dml",
+      "--dir",
+      "{root}/mnt/nvme/chunked-dml",
+      "--rows",
+      "10000000",
+      "--memory-budget-mib",
+      "256"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms39-base",
+      "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms39-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms39-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms39-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms39-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "chunked-dml-10m.time": null,
+     "chunked-dml-10m.txt": null,
+     "failures.txt": "fts-write exit 3\nchunked-dml-10m exit 3\nms39-base-worktree exit 3\nms39-base-build exit 3\nms39-aa exit 3\nms39-ab exit 3\n",
+     "fts-write.time": null,
+     "fts-write.txt": null,
+     "ms39-aa.time": null,
+     "ms39-aa.txt": null,
+     "ms39-ab.time": null,
+     "ms39-ab.txt": null,
+     "ms39-base-build.time": null,
+     "ms39-base-build.txt": null,
+     "ms39-base-worktree.time": null,
+     "ms39-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "fts-write: /opt/nexdb/target/release/rizzdb-experiment fts-write --dir /mnt/nvme/fts-write --writers 16 --seconds 10",
+    "chunked-dml-10m: /opt/nexdb/target/release/rizzdb-experiment chunked-dml --dir /mnt/nvme/chunked-dml --rows 10000000 --memory-budget-mib 256",
+    "ms39-base-worktree: git worktree add -f --detach /mnt/nvme/ms39-base f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a",
+    "ms39-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms39-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms39-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms39-aa-deltas.json",
+    "ms39-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms39-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms39-aa-deltas.json"
+   ]
+  },
+  {
    "suite": "list",
    "env": {},
    "dry": [
@@ -4432,6 +4965,7 @@
     "indexes",
     "ms36-bitmap",
     "ms36-pipeline",
+    "ms39-close",
     "ops",
     "ops-pre",
     "ops-reads",
@@ -4467,6 +5001,7 @@
     "indexes",
     "ms36-bitmap",
     "ms36-pipeline",
+    "ms39-close",
     "ops",
     "ops-pre",
     "ops-reads",

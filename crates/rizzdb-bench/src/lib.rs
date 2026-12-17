@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod backup;
+pub mod chunked_dml;
 #[cfg(feature = "verify")]
 pub mod crash;
 pub mod data;

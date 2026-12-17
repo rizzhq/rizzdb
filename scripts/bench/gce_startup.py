@@ -461,10 +461,36 @@ STANDING_TABLE = (
     Cmd("standing-summary", ("python3", STANDING, "summarize", "--out", "{out}")),
 )
 
+# MS-0039 closeout measurements: exit criterion 3 (fts-write 100 B vs 100 KiB under 16 writers),
+# exit criterion 2 (10M-row INSERT ... SELECT and UPDATE within the 256 MiB memory budget), and
+# exit criterion 5 (four MS-0032 suites A/A + A/B against the pre-MS-0039 baseline commit).
+MS39_BASE = "f7bbaa5d61ed5899c74cc53d8b7afacc4e32ed1a"
+MS39_BASE_DIR = "{nvme}/ms39-base"
+MS39_CLOSE = (
+    Cmd("fts-write", (EXP, "fts-write", "--dir", "{nvme}/fts-write",
+                      "--writers", "16", "--seconds", "10")),
+    Cmd("chunked-dml-10m", (EXP, "chunked-dml", "--dir", "{nvme}/chunked-dml",
+                            "--rows", "10000000", "--memory-budget-mib", "256")),
+    Cmd("ms39-base-worktree", ("git", "worktree", "add", "-f", "--detach", MS39_BASE_DIR,
+                               MS39_BASE)),
+    Cmd("ms39-base-build", ("cargo", "build", "--release", "-q", "--manifest-path",
+                            f"{MS39_BASE_DIR}/Cargo.toml", "-p", "rizzdb-bench",
+                            "--bin", "rizzdb-experiment", "--bin", "rizzdb-sqlbench")),
+    Cmd("ms39-aa", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
+                    "--baseline-bin-dir", "{bin}",
+                    "--rounds", "5", "--work", "{nvme}/bench-smoke-aa",
+                    "--save-comparison", "{out}/ms39-aa-deltas.json")),
+    Cmd("ms39-ab", ("python3", "scripts/bench-smoke.py", "--bin-dir", "{bin}",
+                    "--baseline-bin-dir", f"{MS39_BASE_DIR}/target/release",
+                    "--rounds", "5", "--work", "{nvme}/bench-smoke",
+                    "--noise", "{out}/ms39-aa-deltas.json")),
+)
+
 SUITES = {
     "compare-write": COMPARE_WRITE,
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
+    "ms39-close": MS39_CLOSE,
     "engine-ab": ENGINE_AB,
     "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,
