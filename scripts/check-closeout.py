@@ -36,17 +36,11 @@ LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
 Step = tuple[str, list[str], dict[str, str]]
 
-# Crates depending (directly or transitively) on `rizzdb-txn`, the sole reader of
-# `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`.
-STORAGE_CRATES = (
-    "rizzdb",
-    "rizzdb-bench",
-    "rizzdb-demo-shop",
-    "rizzdb-exec",
-    "rizzdb-query",
-    "rizzdb-server",
-    "rizzdb-txn",
-)
+# Crates depending (directly or transitively, dev-dependencies included) on `rizzdb-txn`, the
+# sole reader of `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`; nextest derives the set from the graph.
+STORAGE_FILTER = "rdeps(rizzdb-txn)"
+# The storage modes default to nightly's profile: debug builds time out the resource oracle.
+STORAGE_PROFILE = "release-checked"
 
 # Crates containing `[profile.differentials]` targets (`tests/diff/`, `column_scan`, or `mod diff`).
 DIFFERENTIAL_CRATES = (
@@ -103,26 +97,12 @@ def differentials_cmd() -> list[str]:
 
 
 def storage_scoped_cmd(cargo_profile: str | None = None, archive_file: str | None = None) -> list[str]:
-    """Return a nextest command scoped to `STORAGE_CRATES` (from source or a prebuilt archive)."""
+    """Return a nextest command scoped to `STORAGE_FILTER` (from source or a prebuilt archive)."""
     if archive_file:
-        pkg_filter = " | ".join(f"package({pkg})" for pkg in STORAGE_CRATES)
-        return [
-            "cargo-nextest",
-            "nextest",
-            "run",
-            "--archive-file",
-            archive_file,
-            "--workspace-remap",
-            ".",
-            "-E",
-            pkg_filter,
-        ]
-    cmd = ["cargo", "nextest", "run"]
-    for pkg in STORAGE_CRATES:
-        cmd.extend(["-p", pkg])
-    if cargo_profile:
-        cmd.extend(["--cargo-profile", cargo_profile])
-    return cmd
+        return ["cargo-nextest", "nextest", "run", "--archive-file", archive_file, "--workspace-remap", ".",
+                "-E", STORAGE_FILTER]
+    profile = cargo_profile or STORAGE_PROFILE
+    return ["cargo", "nextest", "run", "--workspace", "-E", STORAGE_FILTER, "--cargo-profile", profile]
 
 
 def cfg_check_steps() -> list[Step]:
@@ -294,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cargo-profile",
         metavar="PROFILE",
-        help="Cargo build profile for --lsm-tiny / --storage-column (e.g. release-checked)",
+        help="Cargo build profile for --lsm-tiny / --storage-column (default release-checked)",
     )
     parser.add_argument(
         "--archive-file",

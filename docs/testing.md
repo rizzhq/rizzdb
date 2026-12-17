@@ -123,12 +123,12 @@ cargo xtask count-lines                              # production/support/test l
 
 # 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64; the
 #    compat smoke skips with a message without PostgreSQL 19, psycopg/sqlalchemy/pytest or as root)
-scripts/check-closeout.py --pre-push
+scripts/check-closeout.py --pre-push && git push origin HEAD:main   # a failing check stops the push
 
 # 3. Deeper local verification or full hosted matrix
 scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
-scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on storage-dependent crates
-scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on storage-dependent crates
+scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on rdeps(rizzdb-txn), release-checked
+scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on rdeps(rizzdb-txn), release-checked
 scripts/check-closeout.py                            # full local closeout matrix (incl. loom, shuttle, doctests, release)
 gh workflow run nightly.yml                          # hosted full matrix (recommended on 2-vCPU cloud devboxes)
 ```

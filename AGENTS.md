@@ -67,7 +67,7 @@ hardcoded in `.cargo/config.toml`); script lints: `pip install ruff==0.16.9 shel
 
 ```bash
 cargo nextest run -p <crate> --profile ci     # fast local iteration on one crate
-scripts/check-closeout.py --pre-push          # 1:1 with push ci.yml (fmt, records, xtask, clippy, rustdoc, experimental, loom/shuttle checks, ci nextest, bench bins, compat smoke)
+scripts/check-closeout.py --pre-push && git push origin HEAD:main   # gate the push; 1:1 with push ci.yml (fmt, records, xtask, clippy, rustdoc, experimental, loom/shuttle checks, ci nextest, bench bins, compat smoke)
 scripts/check-closeout.py --differentials     # release [profile.differentials] oracles
 scripts/check-closeout.py                     # full local closeout matrix (or run `gh workflow run nightly.yml` on 2-vCPU cloud devboxes)
 scripts/check-scripts.py                      # required when scripts/ changes (CI: scripts.yml)

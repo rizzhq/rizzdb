@@ -1,10 +1,11 @@
 ---
 id: ISS-t21d
 title: "Closeout checks: gate pushes, stale crate lists, script cap, release storage modes"
-status: planned
+status: done
 priority: P2
 depends: []
 created: 2026-12-17
+closed: 2026-12-17
 ---
 
 # ISS-t21d — Closeout checks: gate pushes, stale crate lists, script cap, release storage modes
@@ -24,3 +25,22 @@ Four gaps in `scripts/check-closeout.py`:
 
 When this closes, the local storage modes match nightly by default, and the other three gaps are
 closed.
+
+## Outcome
+
+- **Gated push.** `docs/development-process.md`, `docs/testing.md` and `AGENTS.md` give one
+  command, `scripts/check-closeout.py --pre-push && git push origin HEAD:main`, and say never to
+  chain with `;`.
+- **No crate list to go stale.** `STORAGE_CRATES` is gone. `--lsm-tiny` and `--storage-column`
+  select tests with the nextest filterset `rdeps(rizzdb-txn)`, which nextest derives from the
+  dependency graph, from source and from nightly's archive alike. Locally it selects the same
+  seven crates as the old list; on an archive it selects only the reverse dependencies inside the
+  archive. The metadata test that compared the list with the graph was deleted with the list, so
+  no test needs to run when a `Cargo.toml` changes.
+- **Line cap.** The script shrank from 346 to 326 lines; the 350 cap stays.
+- **Nightly profile by default.** The storage modes build with `release-checked` unless
+  `--cargo-profile` says otherwise, so a local run matches nightly. A test covers the default and
+  the override.
+
+Checks: `check-scripts` ok (shellcheck not run), pre-push 13/13. The source-mode storage runs
+were not run end to end under `release-checked` locally; nightly runs the archive mode.

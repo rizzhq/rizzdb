@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import importlib.util
 import io
@@ -150,28 +149,6 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(set(mod.CI_NEXTEST_TARGETS), ci_targets)
         self.assertEqual(set(mod.DIFFERENTIAL_CRATES), diff_pkgs)
 
-        # Verify STORAGE_CRATES equals the transitive reverse-dependency closure of `rizzdb-txn`.
-        normal_rdeps: dict[str, set[str]] = collections.defaultdict(set)
-        dev_rdeps: dict[str, set[str]] = collections.defaultdict(set)
-        for name, pkg in pkgs.items():
-            for dep in pkg.get("dependencies", []):
-                dep_name = dep["name"]
-                if dep_name not in pkgs or dep_name == name:
-                    continue
-                if dep.get("kind") == "dev":
-                    dev_rdeps[dep_name].add(name)
-                else:
-                    normal_rdeps[dep_name].add(name)
-        closure = {"rizzdb-txn"}
-        queue = collections.deque(["rizzdb-txn"])
-        while queue:
-            cur = queue.popleft()
-            for nxt in normal_rdeps[cur]:
-                if nxt not in closure:
-                    closure.add(nxt)
-                    queue.append(nxt)
-        closure.update({u for p in list(closure) for u in dev_rdeps[p]})
-        self.assertEqual(set(mod.STORAGE_CRATES), closure)
 
     def test_workflows_stay_aligned(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -213,9 +190,14 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(cmd[:5], ["cargo-nextest", "nextest", "run", "--archive-file", "target/release-checked-tests.tar.zst"])
         self.assertIn("--workspace-remap", cmd)
         self.assertIn("-E", cmd)
-        expr = cmd[cmd.index("-E") + 1]
-        for pkg in mod.STORAGE_CRATES:
-            self.assertIn(f"package({pkg})", expr)
+        self.assertEqual(cmd[cmd.index("-E") + 1], "rdeps(rizzdb-txn)")
+
+    def test_storage_modes_default_to_nightly_profile(self) -> None:
+        _, cmd, env = mod.steps(storage_column_only=True)[0]
+        self.assertEqual(env, {"RIZZDB_STORAGE": "column"})
+        self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "release-checked")
+        _, cmd, _ = mod.steps(lsm_tiny_only=True, cargo_profile="dev")[0]
+        self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
 
 
 if __name__ == "__main__":
