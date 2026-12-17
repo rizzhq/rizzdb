@@ -1006,12 +1006,14 @@ pub(crate) fn io_err(op: &'static str, err: io::Error) -> Error {
 
 /// Deterministic in-memory `pgwire` fuzz harness driving startup/SSL/Cancel framing,
 /// authentication, Simple Query, and Extended Query (`Parse`, `Bind`, `Describe`, `Execute`,
-/// `Close`, `Flush`, `Sync`, `Terminate`) over `data` without opening OS sockets.
+/// `Close`, `Flush`, `Sync`, `Terminate`) over `data` without opening OS sockets. Each statement
+/// times out after `statement_timeout` (wall clock).
 #[doc(hidden)]
 pub fn fuzz_pgwire_bytes(
     db: &Database,
     auth: Option<AuthConfig>,
     allow_maintenance: bool,
+    statement_timeout: Duration,
     data: &[u8],
 ) -> Vec<u8> {
     const MAX_FUZZ_WIRE_BYTES: usize = 256 * 1024;
@@ -1032,7 +1034,7 @@ pub fn fuzz_pgwire_bytes(
         require_tls: false,
         connection_timeout: Some(Duration::from_secs(1)),
         idle_in_transaction_timeout: Some(Duration::from_secs(1)),
-        statement_timeout: Some(Duration::from_millis(50)),
+        statement_timeout: Some(statement_timeout),
         max_connections: None,
         max_pre_auth_connections: None,
         backup_root: None,
@@ -1049,8 +1051,16 @@ pub fn fuzz_pgwire_bytes(
 /// with a bounded `4 MiB` [`QueryMemoryPool`], seeds a representative table, and runs
 /// [`fuzz_pgwire_bytes`] (selecting open vs. password-authenticated and maintenance-gated modes
 /// from a 1-byte mode header when prefixed with `0xFE`, or open mode directly on raw wire bytes).
+/// Each statement times out after 50 ms (wall clock), which keeps fuzz executions short.
 #[doc(hidden)]
 pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
+    fuzz_pgwire_standalone_with_timeout(data, Duration::from_millis(50))
+}
+
+/// [`fuzz_pgwire_standalone`] with another statement timeout: a test that asserts a transcript's
+/// responses passes a timeout a slow host cannot reach.
+#[doc(hidden)]
+pub fn fuzz_pgwire_standalone_with_timeout(data: &[u8], statement_timeout: Duration) -> Vec<u8> {
     const MAX_FUZZ_WIRE_BYTES: usize = 256 * 1024;
     if data.is_empty() || data.len() > MAX_FUZZ_WIRE_BYTES {
         return Vec::new();
@@ -1075,19 +1085,26 @@ pub fn fuzz_pgwire_standalone(data: &[u8]) -> Vec<u8> {
         workers: 0,
         wal_segment_size: Some(64 * 1024),
         query_memory_limit: Some(4 * 1024 * 1024),
-        statement_timeout: Some(Duration::from_millis(50)),
+        statement_timeout: Some(statement_timeout),
         ..rizzdb::DatabaseConfig::default()
     };
     let Ok(db) = Database::create_with_vfs(vfs, cfg) else {
         return Vec::new();
     };
-    db.execute(
-        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT NOT NULL, price DECIMAL(10, 2))",
-    )
-    .expect("seed fuzz table");
-    db.execute("INSERT INTO items VALUES (1, 'alpha', 10, 12.50), (2, 'beta', 20, 99.95)")
-        .expect("seed fuzz rows");
-    let out = fuzz_pgwire_bytes(&db, auth, allow_maintenance, wire_bytes);
+    // The seed statements obey the statement timeout too: on a loaded host they can time out, which
+    // is no finding. Callers that assert responses use a timeout no host reaches.
+    let seeded = db
+        .execute(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT, qty BIGINT NOT NULL, price DECIMAL(10, 2))",
+        )
+        .and_then(|_| {
+            db.execute("INSERT INTO items VALUES (1, 'alpha', 10, 12.50), (2, 'beta', 20, 99.95)")
+        });
+    if seeded.is_err() {
+        let _ = db.close();
+        return Vec::new();
+    }
+    let out = fuzz_pgwire_bytes(&db, auth, allow_maintenance, statement_timeout, wire_bytes);
     let _ = db.close();
     out
 }

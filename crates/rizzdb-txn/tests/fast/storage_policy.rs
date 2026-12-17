@@ -10,11 +10,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use rizzdb_log::{DurableConfig, SimVfs, Vfs};
-use rizzdb_txn::{Engine, EngineConfig, LockClass, LsmConfig, RowStorage, SimClock, TestHooks};
+use rizzdb_txn::{
+    Engine, EngineConfig, Executor, LockClass, LsmConfig, RowStorage, SimClock, Step, TaskHandle,
+    TaskName, TestHooks, WorkerPool,
+};
 
 /// `checkpoint_wal_bytes` of the idle tests: the WAL-retention rule, the idle interval and the
 /// cost limit's least WAL.
@@ -852,6 +856,38 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
     );
 }
 
+/// Forwards to a worker pool but keeps the checkpoint task idle while `hold` is set, so a test can
+/// build up state that a checkpoint would release (memtables, dirty full-text indexes).
+struct HoldCheckpoint {
+    pool: Arc<WorkerPool>,
+    hold: Arc<AtomicBool>,
+}
+
+impl Executor for HoldCheckpoint {
+    fn spawn(&self, name: TaskName, mut task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+        if name == TaskName::Checkpoint {
+            let hold = Arc::clone(&self.hold);
+            let gated = move || {
+                if hold.load(Ordering::Acquire) {
+                    Step::Idle
+                } else {
+                    task()
+                }
+            };
+            return self.pool.spawn(name, Box::new(gated));
+        }
+        self.pool.spawn(name, task)
+    }
+
+    fn shutdown(&self) {
+        self.pool.shutdown();
+    }
+
+    fn concurrent_workers(&self) -> usize {
+        self.pool.concurrent_workers()
+    }
+}
+
 #[test]
 fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_single_row() {
     let lsm = LsmConfig {
@@ -866,7 +902,14 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     .with_memtable_bytes(32 << 10);
     let vfs = SimVfs::new(4304);
     let mut cfg = config(RowStorage::Column, lsm);
-    cfg.maintenance = rizzdb_txn::Maintenance::Background { workers: 2 };
+    // The full-text inserts below make a checkpoint due (dirty index bytes), and a checkpoint
+    // would flush the two memtables and evict the index before the budget assertion: hold it.
+    let hold = Arc::new(AtomicBool::new(true));
+    let pool = WorkerPool::with_clock(2, cfg.clock.clone(), cfg.maintenance_tick);
+    cfg.maintenance = rizzdb_txn::Maintenance::Executor(Arc::new(HoldCheckpoint {
+        pool: Arc::clone(&pool),
+        hold: Arc::clone(&hold),
+    }));
     let e = Engine::create(shared(&vfs), cfg).unwrap();
 
     // Direct-run bulk_load on an empty column-primary table must reject a single > 16 MiB row with
@@ -939,6 +982,7 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         tx.commit().unwrap();
     }
     assert_eq!(e.lsm_stats().effective_write_buffer_bytes, 32 << 10);
+    hold.store(false, Ordering::Release);
 
     // Writing to `t2` while `t1 + t2` exceeds `effective_write_buffer_bytes` must wake `t1` and
     // `t2` in turn without timing out on `WriteStalled`.
@@ -958,6 +1002,7 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     assert_eq!(e.lsm_stats().stall_timeouts, 0);
     drop(pin);
     e.close().unwrap();
+    pool.shutdown();
 }
 
 #[test]

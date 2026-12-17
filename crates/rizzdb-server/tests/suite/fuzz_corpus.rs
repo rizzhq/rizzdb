@@ -131,21 +131,27 @@ fn fuzz_corpus_pgwire_protocol_replay_and_mutations() {
     }
 
     // Verify baseline transcripts actually complete handshake, execute queries, and emit ReadyForQuery ('Z').
-    let simple_out = rizzdb_server::fuzz_pgwire_standalone(&files["pgwire_simple_ssl"]);
+    // The baseline transcripts must not depend on host speed: the fuzz harness's 50 ms statement
+    // timeout can expire on a loaded host, so they run with a timeout no host reaches.
+    let baseline = |name: &str| {
+        rizzdb_server::fuzz_pgwire_standalone_with_timeout(&files[name], Duration::from_secs(60))
+    };
+    let simple_out = baseline("pgwire_simple_ssl");
+    let simple_dbg = String::from_utf8_lossy(&simple_out);
     assert!(
         simple_out.starts_with(b"NR"),
-        "expected SSL 'N' + AuthOk 'R'"
+        "expected SSL 'N' + AuthOk 'R': {simple_dbg}"
     );
     assert!(
         simple_out.contains(&b'Z'),
-        "missing ReadyForQuery in simple transcript"
+        "missing ReadyForQuery in simple transcript: {simple_dbg}"
     );
     assert!(
         simple_out.windows(5).any(|w| w == b"42501"),
-        "expected unprivileged CHECKPOINT to emit SQLSTATE 42501"
+        "expected unprivileged CHECKPOINT to emit SQLSTATE 42501: {simple_dbg}"
     );
 
-    let ext_out = rizzdb_server::fuzz_pgwire_standalone(&files["pgwire_extended_portal"]);
+    let ext_out = baseline("pgwire_extended_portal");
     let ext_dbg = String::from_utf8_lossy(&ext_out);
     assert!(
         ext_out.windows(5).any(|w| w == b"1\0\0\0\x04"),
@@ -164,10 +170,11 @@ fn fuzz_corpus_pgwire_protocol_replay_and_mutations() {
         "missing CloseComplete: {ext_dbg}"
     );
 
-    let auth_out = rizzdb_server::fuzz_pgwire_standalone(&files["pgwire_auth_maintenance"]);
+    let auth_out = baseline("pgwire_auth_maintenance");
+    let auth_dbg = String::from_utf8_lossy(&auth_out);
     assert!(
         auth_out.windows(10).any(|w| w == b"CHECKPOINT"),
-        "privileged CHECKPOINT must emit CommandComplete"
+        "privileged CHECKPOINT must emit CommandComplete: {auth_dbg}"
     );
 
     let pool: Vec<Vec<u8>> = files.into_values().collect();
@@ -176,6 +183,8 @@ fn fuzz_corpus_pgwire_protocol_replay_and_mutations() {
     }
 
     let seed = env_seed(0x5249_5A5A_5047_5733);
+    // Shown when a mutated input panics the harness: rerun with this seed.
+    eprintln!("pgwire mutations: RIZZDB_SEED={seed:#x}");
     let mut rng = SplitMix64::new(seed);
     let mut scratch = Vec::with_capacity(1024);
     let smoke_secs = std::env::var("RIZZDB_FUZZ_SMOKE_SECS")
