@@ -294,7 +294,9 @@ jobs:
   # GitHub cancels `macos-smoke` before any step when no macOS runner is free; try once more.
   macos-smoke-retry:
     needs: macos-smoke
-    if: ${{ !cancelled() && needs.macos-smoke.result == 'cancelled' }}
+    # `always()`, not `!cancelled()`: a dependency GitHub cancelled for want of a runner makes
+    # `cancelled()` true in this job too, which would skip the retry it exists for.
+    if: ${{ always() && needs.macos-smoke.result == 'cancelled' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:

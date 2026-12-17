@@ -46,3 +46,7 @@ external failures are retried or no longer reached.
 Checks: watch-ci unit tests (17) and a live run on `d245b2b` (it followed `4eb589a` and printed
 the nightly warning); `check-scripts` ok (shellcheck not run); pre-push 13/13. The workflow
 changes are verified by this push's CI and demo deploy and by the next nightly.
+
+Follow-up: the first nightly whose `macos-smoke` GitHub cancelled without a runner skipped
+`macos-smoke-retry`, because a cancelled dependency makes `cancelled()` true in the dependent
+job. The retry now runs on `always() && needs.macos-smoke.result == 'cancelled'`.
