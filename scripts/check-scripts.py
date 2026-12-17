@@ -16,10 +16,12 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from pathlib import Path
 
@@ -35,6 +37,74 @@ SHELL_SHIMS = {
 }
 SHIM_MAX_LINES = 40
 SLOW_SCRIPT_TEST_SECONDS = 1.0
+HEREDOC_START_RE = re.compile(r"\bpython3\b[^\n]*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*$")
+
+
+def extract_workflow_python_heredocs(workflows_dir: Path) -> list[tuple[Path, int, str]]:
+    """Return `(workflow_path, start_line, dedented_source)` for every inline `python3 <<MARKER`
+    heredoc under `workflows_dir` (`*.yml` / `*.yaml`)."""
+    blocks: list[tuple[Path, int, str]] = []
+    if not workflows_dir.is_dir():
+        return blocks
+    files = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+    )
+    for wf in files:
+        lines = wf.read_text(encoding="utf-8").splitlines()
+        i = 0
+        while i < len(lines):
+            m = HEREDOC_START_RE.search(lines[i])
+            if not m:
+                i += 1
+                continue
+            marker = m.group(2)
+            start_line = i + 2  # 1-indexed first line of the Python body
+            i += 1
+            body: list[str] = []
+            while i < len(lines) and lines[i].strip() != marker:
+                body.append(lines[i])
+                i += 1
+            if i < len(lines):
+                blocks.append((wf, start_line, textwrap.dedent("\n".join(body)) + "\n"))
+            i += 1
+    return blocks
+
+
+def check_workflow_python(workflows_dir: Path, cache_dir: str) -> tuple[int, bool]:
+    """Lint (`ruff check`) and byte-compile (`py_compile`) all inline Python heredocs under
+    `workflows_dir`. Returns `(block_count, ok)`."""
+    blocks = extract_workflow_python_heredocs(workflows_dir)
+    if not blocks:
+        return 0, True
+    ok = True
+    staged: list[Path] = []
+    stage_dir = Path(cache_dir) / "workflow_python"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (wf, start_line, src) in enumerate(blocks):
+        out = stage_dir / f"{wf.stem}_line{start_line}_{idx}.py"
+        out.write_text(src, encoding="utf-8")
+        staged.append(out)
+        try:
+            py_compile.compile(
+                str(out), cfile=os.path.join(cache_dir, f"wf_{idx}.pyc"), doraise=True
+            )
+        except py_compile.PyCompileError as e:
+            print(e.msg, file=sys.stderr)
+            print(
+                f"check-scripts: workflow inline Python py_compile failed: {wf.name}:{start_line}",
+                file=sys.stderr,
+            )
+            ok = False
+    if (
+        subprocess.run(
+            ["ruff", "check", "--no-cache", "--config", str(ROOT / "ruff.toml"), *map(str, staged)],
+            check=False,
+        ).returncode
+        != 0
+    ):
+        print("check-scripts: ruff check failed on workflow inline Python blocks", file=sys.stderr)
+        ok = False
+    return len(blocks), ok
 
 
 def need(tool: str, install: str = INSTALL) -> None:
@@ -131,6 +201,12 @@ def main() -> int:
                 failed = True
         print(
             f"check-scripts: ruff check, ruff format --check, and py_compile on {len(python_files)} Python files"
+        )
+        wf_count, wf_ok = check_workflow_python(ROOT / ".github" / "workflows", cache)
+        if not wf_ok:
+            failed = True
+        print(
+            f"check-scripts: ruff check and py_compile on {wf_count} workflow inline Python block(s)"
         )
 
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
