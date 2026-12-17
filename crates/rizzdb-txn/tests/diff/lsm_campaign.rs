@@ -62,6 +62,7 @@ fn config(storage: RowStorage) -> EngineConfig {
         .with_memtable_bytes(1 << 20),
         test: TestHooks {
             work_batch: 3,
+            skip_dml_row_locks: true,
             ..TestHooks::default()
         },
         maintenance: rizzdb_txn::Maintenance::Manual,

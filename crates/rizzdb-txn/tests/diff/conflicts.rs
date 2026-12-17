@@ -55,6 +55,7 @@ fn config(variant: Variant) -> EngineConfig {
             conflict_prune_batch: variant
                 .prune_batch
                 .unwrap_or(config.test.conflict_prune_batch),
+            skip_dml_row_locks: true,
             ..config.test
         },
         ..config
