@@ -76,6 +76,10 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "chunked-dml",
+        &["--dir", "--rows", "--memory-budget-mib", "--json"],
+    ),
+    (
         "events-cohort",
         &[
             "--dir",
@@ -724,6 +728,21 @@ fn main() {
                     .expect("large-bytes"),
             };
             let report = rizzdb_bench::fts_write::run_fts_write(std::path::Path::new(&dir), &opts);
+            if flag("--json") {
+                println!("{}", report.render_json());
+            } else {
+                println!("{}", report.render());
+            }
+        }
+        Some("chunked-dml") => {
+            let dir = str_arg("--dir").expect("--dir <directory for chunked-dml>");
+            let opts = rizzdb_bench::chunked_dml::ChunkedDmlOpts {
+                rows: arg("--rows", 10_000_000),
+                memory_budget_mib: usize::try_from(arg("--memory-budget-mib", 256))
+                    .expect("memory-budget-mib"),
+            };
+            let report =
+                rizzdb_bench::chunked_dml::run_chunked_dml(std::path::Path::new(&dir), &opts);
             if flag("--json") {
                 println!("{}", report.render_json());
             } else {
