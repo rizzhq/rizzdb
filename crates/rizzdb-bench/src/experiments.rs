@@ -1094,15 +1094,28 @@ pub fn latency_with(
                     } else if let Some((rid, old)) =
                         tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read")
                     {
-                        if kind < 3 {
+                        let write_res = if kind < 3 {
                             bytes += logical_bytes(None);
-                            tx.delete(ITEMS, rid).expect("delete");
+                            tx.delete(ITEMS, rid)
                         } else {
                             let mut values = old.values().to_vec();
                             values[2] = Value::Int64(rng.random_range(0..1_000_000));
                             let row = rizzdb_core::Row::new(values);
                             bytes += logical_bytes(Some(&row));
-                            tx.update(ITEMS, rid, row).expect("update");
+                            tx.update(ITEMS, rid, row)
+                        };
+                        match write_res {
+                            Ok(()) => {}
+                            Err(
+                                rizzdb_core::Error::WriteConflict { .. }
+                                | rizzdb_core::Error::DeadlockDetected,
+                            ) => {
+                                if opts.commits.is_some() {
+                                    issued.fetch_sub(1, Ordering::AcqRel);
+                                }
+                                continue;
+                            }
+                            Err(e) => panic!("write: {e}"),
                         }
                     }
                     let single_row = bytes > 0; // exactly one mutation
