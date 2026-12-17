@@ -315,10 +315,8 @@ fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
     }
 }
 
-/// Evaluates `expr` on each row of `batch` into a column typed by its values, as the row
-/// interpreter types a result column (`reconcile_result_columns`); `dt` types an all-`NULL`
-/// column. Batches of one query can differ in type, so a result with a per-row column is
-/// reconciled once it is complete.
+/// Evaluates `expr` on each row of `batch` into a column of its bound type `dt` (types are
+/// final after bind, ADR-0079): a value of another type is converted to `dt`.
 fn eval_row_column(
     expr: &rizzdb_sql::TypedExpr,
     dt: DataType,
@@ -328,7 +326,7 @@ fn eval_row_column(
     let n = batch.len();
     let cols = batch.columns();
     let mut row: Vec<Value> = Vec::with_capacity(cols.len());
-    let mut vals: Vec<Vec<Value>> = Vec::with_capacity(n);
+    let mut out = Column::with_capacity(dt, n);
     // Each value is charged as it is made, so one batch of large values (`repeat`, `||`) fails
     // at the pool limit instead of after the column is built.
     let mut guard = rizzdb_core::ctx::Reservation::new(env.rc);
@@ -339,17 +337,15 @@ fn eval_row_column(
         }
         row.clear();
         row.extend(cols.iter().map(|c| c.get(i)));
-        let v = crate::expr::eval_row(expr, &row, &[], env)?;
+        let mut v = crate::expr::eval_row(expr, &row, &[], env)?;
+        if v != Value::Null && !dt.admits(&v) {
+            v = v.coerce_to_type(dt)?;
+        }
         if metered {
             guard.grow(rizzdb_core::query_memory::value_bytes(&v))?;
         }
-        vals.push(vec![v]);
-    }
-    let mut meta = [(String::new(), dt)];
-    reconcile_result_columns(&mut meta, &mut vals)?;
-    let mut out = Column::with_capacity(meta[0].1, n);
-    for v in &vals {
-        out.push(&v[0]);
+        out.try_push(&v)
+            .map_err(|message| Error::InvalidQuery { message })?;
     }
     Ok(out)
 }
@@ -1959,74 +1955,4 @@ fn all_valid(validity: &[bool]) -> bool {
     validity
         .chunks(64)
         .all(|c| c.iter().fold(true, |a, &b| a & b))
-}
-
-fn value_data_type(v: &Value) -> Option<DataType> {
-    DataType::of_literal(v)
-}
-
-fn invalid(message: String) -> Error {
-    Error::InvalidQuery { message }
-}
-
-/// Reconciles per-column value types across all output rows (`ADR-0026`):
-/// - Mixed-scale `Decimal` values in the same column are losslessly widened via
-///   [`DataType::common_type`] + [`Value::coerce_to_type`] (or rejected if rescaling overflows 18
-///   digits).
-/// - Incompatible types in the same column return `InvalidQuery` instead of panicking or silently
-///   reinterpreting physical storage in `Column::push`.
-pub fn reconcile_result_columns(
-    meta: &mut [(String, DataType)],
-    rows: &mut [Vec<Value>],
-) -> Result<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    for (ci, (col_name, col_dt)) in meta.iter_mut().enumerate() {
-        let mut common: Option<DataType> = None;
-        for row in rows.iter() {
-            if let Some(dt) = value_data_type(&row[ci]) {
-                common = Some(match common {
-                    None => dt,
-                    Some(prev) => prev.common_type(dt).ok_or_else(|| {
-                        invalid(format!(
-                            "incompatible types {prev:?} and {dt:?} in column {col_name:?}"
-                        ))
-                    })?,
-                });
-            }
-        }
-        let Some(target) = common else {
-            continue;
-        };
-        // Preserve a table column's exact declared `DataType` (e.g. `Decimal(10, 2)`) when it
-        // already admits every non-NULL value in the column; otherwise adopt the reconciled type.
-        let keep_declared = rows
-            .iter()
-            .all(|r| r[ci] == Value::Null || col_dt.admits(&r[ci]));
-        if !keep_declared {
-            let can_coerce_to_declared = col_dt.decimal_scale_ge(target)
-                && rows
-                    .iter()
-                    .all(|r| r[ci] == Value::Null || r[ci].clone().coerce_to_type(*col_dt).is_ok());
-            if can_coerce_to_declared {
-                for row in rows.iter_mut() {
-                    if row[ci] != Value::Null && !col_dt.admits(&row[ci]) {
-                        let val = std::mem::replace(&mut row[ci], Value::Null);
-                        row[ci] = val.coerce_to_type(*col_dt)?;
-                    }
-                }
-            } else {
-                let target = col_dt.common_type(target).unwrap_or(target);
-                *col_dt = target;
-                for row in rows.iter_mut() {
-                    if row[ci] != Value::Null && !target.admits(&row[ci]) {
-                        let val = std::mem::replace(&mut row[ci], Value::Null);
-                        row[ci] = val.coerce_to_type(target)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }

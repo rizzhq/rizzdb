@@ -1910,10 +1910,7 @@ fn sql_ordered_index_plus_json_bitmap_top_n_parity() {
                     idx => format!("OrderedIndex {idx}"),
                 };
                 assert!(
-                    stats
-                        .plan
-                        .contains(&format!("JsonOrderedTopNScan {expected_idx}"))
-                        || stats.plan.contains("Empty products")
+                    stats.plan.contains("Empty products")
                         || stats.plan.contains("stop=first(0)")
                         || stats.plan.contains(&read) && stats.plan.contains("JsonBitmap"),
                     "[{stage}, bm={with_scalar_bitmap}] expected {read} over the JSON bitmap, got: {}",
