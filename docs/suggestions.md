@@ -29,6 +29,3 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
-
-- 2026-12-17 (ISS-yerh): crates/rizzdb-txn/src/close.rs uses std::thread_local! for GATE_DEPTH under cfg(shuttle), causing false debug_assert_eq! panics in debug shuttle runs because shuttle multiplexes tasks onto one OS thread (passes only under --release where debug_assert is compiled out).
-- 2026-12-17 (ISS-yerh): rizzdb-bench::resource (WideRows pinned cases) only runs in nightly.yml; adding a fast pinned WideRows smoke check or running pinned resource cases in --pre-push would catch wide-row scan memory regressions before a 17-minute nightly round-trip.

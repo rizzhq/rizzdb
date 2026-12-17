@@ -13,10 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-[MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
-index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record transactions
-with spill (`ISS-d87v`), row locks (`ISS-rphf`), and transaction-layer state machine reduction
-(`ISS-609p`).
+No active milestone (`MS-0039` closed; next up is `MS-0040` pending activation).
 
 ## Next
 
@@ -222,6 +219,15 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+- [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
+  closed on 2026-12-17; three of five criteria met, criteria 3 (`fts-write` 100 B vs 100 KiB raw
+  throughput on 4 vCPUs) and 5 (`dml/dml_delete_range_100` `+10.5%`, `dml/dml_insert_row`
+  `+19.0%` deferred until after architecture refactoring) waived by user (5 issues: prepared index
+  deltas `ISS-e19y`, chunked WAL + write-set spill `ISS-d87v` / `ADR-0081`, row locks `ISS-rphf` /
+  `ADR-0082`, `rizzdb-txn` state-machine reduction `ISS-609p`, and unified `MemoryManager`
+  `ISS-yerh` / `ADR-0088` bringing 10M-row `UPDATE` + `INSERT ... SELECT` peak RSS to `158.2 MiB`
+  <= `256 MiB` on GCP `50160612897`; green `nightly.yml` `50165346332`; 11 suggestions triaged into
+  `ISS-7f0y`, `ISS-rdc6`, `ISS-kfga`, `ISS-htf2`, and `ISS-218m`).
 - [MS-0038 — One query engine: plan algebra, optimizer, operator tree](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md):
   closed on 2026-12-17; six of seven criteria met, the performance criterion by user decision
   (16 issues: every statement runs on `rizzdb-exec`, the old engine, the thread-local budget
