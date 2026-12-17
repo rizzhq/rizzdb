@@ -78,6 +78,7 @@ jobs:
       - run: cargo xtask check-disallowed
         env:
           XTASK_NO_CACHE: "1"
+      - run: cargo xtask count-lines
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
       - run: scripts/records.py check
