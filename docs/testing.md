@@ -117,6 +117,9 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 cargo nextest run -p rizzdb-txn --profile ci
 cargo clippy -p rizzdb-txn --all-targets
 cargo xtask check-disallowed                         # source lints (e.g. `// lock:` on raw std locks); seconds
+cargo xtask count-lines                              # production/support/test lines per crate; a test file under
+                                                     # crates/*/src is named *tests.rs or *_loom.rs, or sits under
+                                                     # tests/, loom_*/ or a test file's module directory
 
 # 2. Local pre-push gate (1:1 parity with push ci.yml; auto-enables mold/lld on Linux x86_64; the
 #    compat smoke skips with a message without PostgreSQL 19, psycopg/sqlalchemy/pytest or as root)

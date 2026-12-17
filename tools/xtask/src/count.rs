@@ -3,8 +3,10 @@
 //! three classes (Phase 29a spec, "Line count"; the classification was fixed at that phase's
 //! first commit):
 //!
-//! - test: every file under a crate's `tests/` directory; the files in [`TEST_FILES`], which
-//!   are reachable only through a `mod` under `cfg(test)` or `cfg(loom)`; and inline test
+//! - test: every file under a crate's `tests/` directory; the test files under `crates/*/src`
+//!   ([`is_test_named`]: named `*tests.rs` or `*_loom.rs`, under a `tests/` or `loom_*/`
+//!   directory, or under the module directory of another test file), which are reachable only
+//!   through a `mod` under `cfg(test)`, `cfg(loom)` or `cfg(shuttle)`; and inline test
 //!   modules: a `mod name { ... }` at any depth with a `#[cfg(...)]` whose predicate names
 //!   `test` or `loom` outside `not(...)` (so not `feature = "testing"`, not `not(test)`),
 //!   counted from that attribute's line to the closing brace.
@@ -14,10 +16,8 @@
 //! - production: everything else.
 //!
 //! Only files tracked by git are counted, from the working tree. Errors (nothing is printed):
-//! a listed file that git does not track; a tracked file missing from the working tree; a file
-//! under `crates/*/src` that looks like a test file (named `*tests.rs` or `*_loom.rs`, under a
-//! `loom_*/` or a `tests/` directory, or under the module directory of a listed test file) and
-//! is not listed; a file that is not Rust tokens.
+//! a listed support file that git does not track; a tracked file missing from the working tree;
+//! a file that is not Rust tokens.
 
 use crate::tokens::{Tok, attr_args, direct, items, lex, named, names_outside_not};
 use std::collections::BTreeMap;
@@ -25,43 +25,49 @@ use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
-/// Test files under `crates/*/src`.
-const TEST_FILES: &[&str] = &[
-    "crates/rizzdb-exec/src/tests.rs",
-    "crates/rizzdb-log/src/checkpoint/edit_log_tests.rs",
-    "crates/rizzdb-log/src/checkpoint/edit_log_tests/crash_points.rs",
-    "crates/rizzdb-log/src/checkpoint/v2_tests.rs",
-    "crates/rizzdb-log/src/manifest/edit_tests.rs",
-    "crates/rizzdb-log/src/manifest/tests.rs",
-    "crates/rizzdb-lsm/src/colblock/tests.rs",
-    "crates/rizzdb-lsm/src/encoding/tests/codecs_and_json.rs",
-    "crates/rizzdb-lsm/src/encoding/tests/fused_select.rs",
-    "crates/rizzdb-lsm/src/encoding/tests/mod.rs",
-    "crates/rizzdb-index/src/file_tests.rs",
-    "crates/rizzdb-index/src/fts/tests.rs",
-    "crates/rizzdb-txn/src/checkpoint_capture_tests.rs",
-    "crates/rizzdb-txn/src/close_loom.rs",
-    "crates/rizzdb-txn/src/close_tests.rs",
-    "crates/rizzdb-txn/src/executor/pool_loom.rs",
-    "crates/rizzdb-txn/src/executor/pool_tests.rs",
-    "crates/rizzdb-txn/src/index/loom_tests.rs",
-    "crates/rizzdb-txn/src/index/tests/banded_and_install.rs",
-    "crates/rizzdb-txn/src/index/tests/faults_and_freshness.rs",
-    "crates/rizzdb-txn/src/index/tests/histories.rs",
-    "crates/rizzdb-txn/src/index/tests/mod.rs",
-    "crates/rizzdb-txn/src/index/tests/prune.rs",
-    "crates/rizzdb-txn/src/index_file_engine_tests.rs",
-    "crates/rizzdb-txn/src/lib_tests.rs",
-    "crates/rizzdb-txn/src/loom_read_guard/index.rs",
-    "crates/rizzdb-txn/src/loom_read_guard/mod.rs",
-    "crates/rizzdb-txn/src/lsm/colscan_tests.rs",
-    "crates/rizzdb-txn/src/lsm/publish/loom_tests.rs",
-    "crates/rizzdb-txn/src/lsm/tests.rs",
-    "crates/rizzdb-txn/src/pipeline_loom.rs",
-    "crates/rizzdb-txn/src/shuttle_tests.rs",
-    "crates/rizzdb-txn/src/sim_history_tests.rs",
-    "crates/rizzdb-txn/src/sync_tests.rs",
-];
+/// Whether `file` (`crates/<crate>/src/...`) is named as a test file: `*tests.rs` or
+/// `*_loom.rs`, or under a `tests/` or `loom_*/` directory.
+fn is_test_named(file: &str) -> bool {
+    let parts: Vec<&str> = file.split('/').collect();
+    if parts.len() < 4 || parts[2] != "src" {
+        return false;
+    }
+    let (dirs, base) = (&parts[3..parts.len() - 1], parts[parts.len() - 1]);
+    base.ends_with("tests.rs")
+        || base.ends_with("_loom.rs")
+        || dirs.iter().any(|d| d.starts_with("loom_") || *d == "tests")
+}
+
+/// The test files under `crates/*/src` among `tracked`: the test-named ones and every file under
+/// the module directory of a test file.
+fn test_files(tracked: &[String]) -> Vec<&str> {
+    let mut found: Vec<&str> = tracked
+        .iter()
+        .map(String::as_str)
+        .filter(|f| is_test_named(f))
+        .collect();
+    loop {
+        let dirs: Vec<String> = found
+            .iter()
+            .map(|f| {
+                let stem = f
+                    .strip_suffix("/mod.rs")
+                    .or_else(|| f.strip_suffix(".rs"))
+                    .unwrap_or(f);
+                format!("{stem}/")
+            })
+            .collect();
+        let more: Vec<&str> = tracked
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !found.contains(f) && dirs.iter().any(|d| f.starts_with(d.as_str())))
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
 
 /// Files whose code is behind the `testing` feature.
 const SUPPORT_FILES: &[&str] = &[
@@ -131,25 +137,10 @@ fn count_file(text: &str) -> Result<(usize, usize), String> {
 
 /// Counts `tracked` (paths relative to `root`, as `git ls-files` prints them) against the two
 /// lists; the table, or the errors.
-fn count_tree(
-    root: &Path,
-    tracked: &[String],
-    test_files: &[&str],
-    support_files: &[&str],
-) -> Result<String, String> {
+fn count_tree(root: &Path, tracked: &[String], support_files: &[&str]) -> Result<String, String> {
     let mut errors = Vec::new();
     let is_tracked = |file: &str| tracked.iter().any(|t| t == file);
-    let mut test_dirs = Vec::new();
-    for file in test_files {
-        if !is_tracked(file) {
-            errors.push(format!("listed test file is not tracked by git: {file}"));
-        }
-        let stem = file
-            .strip_suffix("/mod.rs")
-            .or_else(|| file.strip_suffix(".rs"))
-            .unwrap_or(file);
-        test_dirs.push(format!("{stem}/"));
-    }
+    let test_files = test_files(tracked);
     for file in support_files {
         if !is_tracked(file) {
             errors.push(format!("listed support file is not tracked by git: {file}"));
@@ -159,21 +150,6 @@ fn count_tree(
         if !root.join(file).is_file() {
             errors.push(format!(
                 "tracked file missing from the working tree: {file}"
-            ));
-        }
-        let parts: Vec<&str> = file.split('/').collect();
-        if parts.len() < 4 || parts[2] != "src" || test_files.contains(&file.as_str()) {
-            continue;
-        }
-        let (dirs, base) = (&parts[3..parts.len() - 1], parts[parts.len() - 1]);
-        if base.ends_with("tests.rs")
-            || base.ends_with("_loom.rs")
-            || dirs.iter().any(|d| d.starts_with("loom_") || *d == "tests")
-        {
-            errors.push(format!("test file not in test_files: {file}"));
-        } else if test_dirs.iter().any(|dir| file.starts_with(dir.as_str())) {
-            errors.push(format!(
-                "file under the module directory of a test file, not in test_files: {file}"
             ));
         }
     }
@@ -240,7 +216,7 @@ pub(crate) fn count_lines(root: &Path) -> Result<String, String> {
         .lines()
         .map(str::to_owned)
         .collect();
-    count_tree(root, &tracked, TEST_FILES, SUPPORT_FILES)
+    count_tree(root, &tracked, SUPPORT_FILES)
 }
 
 #[cfg(test)]
@@ -309,18 +285,13 @@ fn helper() {}
             self.tracked.push(file.to_owned());
         }
 
-        fn count_with(&self, test_files: &[&str]) -> Result<String, String> {
-            count_tree(
-                &self.root,
-                &self.tracked,
-                test_files,
-                &["crates/a/src/support.rs"],
-            )
+        fn count(&self) -> Result<String, String> {
+            count_tree(&self.root, &self.tracked, &["crates/a/src/support.rs"])
         }
 
         /// The totals `[production, support, test]`.
         fn totals(&self) -> [usize; 3] {
-            let table = self.count_with(&["crates/a/src/listed_tests.rs"]).unwrap();
+            let table = self.count().unwrap();
             let last: Vec<usize> = table
                 .lines()
                 .last()
@@ -345,7 +316,7 @@ fn helper() {}
         // (model) + 5 (tests2) + the listed file + the integration test.
         let tree = Tree::new("classes", &[]);
         assert_eq!(tree.totals(), [14, 1, 15]);
-        let table = tree.count_with(&["crates/a/src/listed_tests.rs"]).unwrap();
+        let table = tree.count().unwrap();
         assert_eq!(
             table.lines().next().unwrap(),
             "crate          production    support       test"
@@ -399,22 +370,9 @@ fn helper() {}
     }
 
     #[test]
-    fn listed_files_must_be_tracked() {
+    fn listed_support_files_must_be_tracked() {
         let tree = Tree::new("listed", &[]);
-        let err = tree
-            .count_with(&["crates/a/src/listed_tests.rs", "crates/a/src/gone_tests.rs"])
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "listed test file is not tracked by git: crates/a/src/gone_tests.rs"
-        );
-        let err = count_tree(
-            &tree.root,
-            &tree.tracked,
-            &["crates/a/src/listed_tests.rs"],
-            &["crates/a/src/gone.rs"],
-        )
-        .unwrap_err();
+        let err = count_tree(&tree.root, &tree.tracked, &["crates/a/src/gone.rs"]).unwrap_err();
         assert_eq!(
             err,
             "listed support file is not tracked by git: crates/a/src/gone.rs"
@@ -422,7 +380,8 @@ fn helper() {}
     }
 
     #[test]
-    fn an_unlisted_test_file_is_an_error() {
+    fn test_named_files_and_their_module_directories_are_test_code() {
+        // Each one-line file joins the 15 test lines of the base tree.
         for name in [
             "more_tests.rs",
             "tests.rs",
@@ -430,53 +389,28 @@ fn helper() {}
             "loom_model/m.rs",
             "x/tests/mod.rs",
             "tests/helper.rs",
+            "listed_tests/child.rs",
+            "listed_tests/deep/grandchild.rs",
         ] {
-            let tree = Tree::new("unlisted", &[(name, "fn x() {}\n")]);
-            let err = tree
-                .count_with(&["crates/a/src/listed_tests.rs"])
-                .unwrap_err();
-            assert_eq!(
-                err,
-                format!("test file not in test_files: crates/a/src/{name}")
-            );
+            let tree = Tree::new("named", &[(name, "fn x() {}\n")]);
+            assert_eq!(tree.totals(), [14, 1, 16], "{name}");
         }
-        for name in ["listed_tests/child.rs", "listed_tests/deep/grandchild.rs"] {
-            let tree = Tree::new("child", &[(name, "fn c() {}\n")]);
-            let err = tree
-                .count_with(&["crates/a/src/listed_tests.rs"])
-                .unwrap_err();
-            assert_eq!(
-                err,
-                format!(
-                    "file under the module directory of a test file, not in test_files: crates/a/src/{name}"
-                )
-            );
-            let listed = format!("crates/a/src/{name}");
-            let table = tree
-                .count_with(&["crates/a/src/listed_tests.rs", &listed])
-                .unwrap();
-            assert!(
-                table.ends_with("total                  14          1         16\n"),
-                "{table}"
-            );
-        }
+        // A file beside a test file, not under its module directory, is production code.
+        let tree = Tree::new("beside", &[("listed_tests_helper.rs", "fn x() {}\n")]);
+        assert_eq!(tree.totals(), [15, 1, 15]);
     }
 
     #[test]
     fn a_missing_or_unreadable_file_is_an_error() {
         let tree = Tree::new("missing", &[]);
         std::fs::remove_file(tree.root.join("crates/a/src/support.rs")).unwrap();
-        let err = tree
-            .count_with(&["crates/a/src/listed_tests.rs"])
-            .unwrap_err();
+        let err = tree.count().unwrap_err();
         assert_eq!(
             err,
             "tracked file missing from the working tree: crates/a/src/support.rs"
         );
         let tree = Tree::new("tokens", &[("broken.rs", "fn f() { \"unterminated\n")]);
-        let err = tree
-            .count_with(&["crates/a/src/listed_tests.rs"])
-            .unwrap_err();
+        let err = tree.count().unwrap_err();
         assert!(
             err.starts_with("crates/a/src/broken.rs: not Rust tokens"),
             "{err}"

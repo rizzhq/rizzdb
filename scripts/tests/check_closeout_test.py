@@ -34,6 +34,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "fmt",
                 "records check",
                 "xtask check-disallowed",
+                "xtask count-lines",
                 "clippy (all targets)",
                 "clippy (lib/bins)",
                 "rustdoc (default)",

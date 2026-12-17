@@ -182,6 +182,7 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
         ("fmt", ["cargo", "fmt", "--all", "--check"], {}),
         ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("xtask check-disallowed", ["cargo", "xtask", "check-disallowed"], xtask_env),
+        ("xtask count-lines", ["cargo", "xtask", "count-lines"], {}),
         ("clippy (all targets)", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], {}),
         ("clippy (lib/bins)", ["cargo", "clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"], {}),
         ("rustdoc (default)", ["cargo", "doc", "--workspace", "--no-deps"], {"RUSTDOCFLAGS": "-D warnings"}),
