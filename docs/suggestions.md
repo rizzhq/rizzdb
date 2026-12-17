@@ -29,3 +29,6 @@ went. An entry that stays open stays here. The git history holds the closed entr
 entries up to the first triage are in [archive/suggestions-2026-11.md](archive/suggestions-2026-11.md).
 
 ## Open
+
+- 2026-12-17 (ISS-0jtj): bench-smoke's plan comparison failed on every run (A/A included) since EXPLAIN ANALYZE output stopped having a blank line before 'Rows: N', and nobody noticed because its unit test feeds hand-written rows; a quick-scale A/A run of bench-smoke against the real binaries (seconds) in check-scripts or CI would catch format drift.
+- 2026-12-17 (ISS-t21d): Running 'ruff format' on scripts/ rewrote check-closeout.py from 326 to 489 lines (the scripts are not ruff-formatted, only ruff-checked); the Tooling section could say which formatter, if any, applies to scripts/.
