@@ -91,10 +91,10 @@ class CompareResults(unittest.TestCase):
     # Review of items 9-12, row 6: two plain literals compare exactly, as their text.
 
     def test_long_decimals_compare_exactly(self):
-        self.assert_result("x\n12345678901234567.89\n", "x\n12345678901234567.88\n", 1,
-                           "different")
-        self.assert_result("x\n12345678901234567.89\n", "x\n12345678901234567.89\n", 0,
-                           "equal: 1 rows")
+        self.assert_result("x\n12345678901234567.89\n", "x\n12345678901234567.88\n", 1, "different")
+        self.assert_result(
+            "x\n12345678901234567.89\n", "x\n12345678901234567.89\n", 0, "equal: 1 rows"
+        )
 
     def test_plain_decimals_within_the_float_tolerance_differ(self):
         self.assert_result("x\n1000000.0\n", "x\n1000000.0009\n", 1, "different")
@@ -107,11 +107,11 @@ class CompareResults(unittest.TestCase):
 
     def test_float_columns_compare_plain_decimals_with_the_tolerance(self):
         flags = ("--float-columns", "x")
-        self.assert_result("x,k\n1000000.0,7\n", "x,k\n1000000.0009,7\n", 0, "equal: 1 rows",
-                           *flags)
+        self.assert_result(
+            "x,k\n1000000.0,7\n", "x,k\n1000000.0009,7\n", 0, "equal: 1 rows", *flags
+        )
         self.assert_result("x,k\n1.0,7\n", "x,k\n1.00,7\n", 0, "equal: 1 rows", *flags)
-        self.assert_result("x,k\n1000000.0,7\n", "x,k\n1000000.002,7\n", 1, "different",
-                           *flags)
+        self.assert_result("x,k\n1000000.0,7\n", "x,k\n1000000.002,7\n", 1, "different", *flags)
         # Only the named column: k stays exact.
         self.assert_result("x,k\n1.0,7\n", "x,k\n1.0,007\n", 1, "different", *flags)
         # A string in a float column compares exactly.
@@ -122,12 +122,14 @@ class CompareResults(unittest.TestCase):
         self.assert_result("x\n1\n", "x\n1\n", 2, "no column y", "--float-columns", "y")
 
     def test_min_rows(self):
-        self.assert_result("sum\n", "sum\n", 1, "too few rows: 0 and 0 (at least 1)",
-                           "--min-rows", "1")
+        self.assert_result(
+            "sum\n", "sum\n", 1, "too few rows: 0 and 0 (at least 1)", "--min-rows", "1"
+        )
         self.assert_result("sum\n5\n", "sum\n", 1, "too few rows: 1 and 0", "--min-rows", "1")
         self.assert_result("sum\n5\n", "sum\n5\n", 0, "equal: 1 rows", "--min-rows", "1")
-        self.assert_result("sum\n5\n", "sum\n5\n", 1, "too few rows: 1 and 1 (at least 2)",
-                           "--min-rows", "2")
+        self.assert_result(
+            "sum\n5\n", "sum\n5\n", 1, "too few rows: 1 and 1 (at least 2)", "--min-rows", "2"
+        )
         self.assert_result("sum\n5\n", "sum\n5\n", 2, "--min-rows", "--min-rows", "-1")
 
     # Review row 7: the paths the first self-test left out.
@@ -240,8 +242,12 @@ class CompareResults(unittest.TestCase):
         self.assertNotIn("Traceback", out)
 
     def test_help_exits_0(self):
-        p = subprocess.run([sys.executable, "-I", str(SCRIPT), "--help"],
-                           capture_output=True, text=True, check=False)
+        p = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("--min-rows", p.stdout)
 

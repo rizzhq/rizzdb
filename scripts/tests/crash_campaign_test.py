@@ -49,7 +49,8 @@ class Validation(unittest.TestCase):
                 self.assertEqual(p.returncode, 2)
                 self.assertEqual(
                     p.stderr,
-                    f"crash-campaign: FIRST_SEED must be a non-negative integer, got '{bad}'\n")
+                    f"crash-campaign: FIRST_SEED must be a non-negative integer, got '{bad}'\n",
+                )
 
     def test_environment(self):
         for var in ("CRASH_CAMPAIGN_SEEDS", "CRASH_CAMPAIGN_TIMEOUT"):
@@ -58,8 +59,8 @@ class Validation(unittest.TestCase):
                     p = self.cli("1", "/nonexistent/out", **{var: bad})
                     self.assertEqual(p.returncode, 2)
                     self.assertEqual(
-                        p.stderr,
-                        f"crash-campaign: {var} must be a positive integer, got '{bad}'\n")
+                        p.stderr, f"crash-campaign: {var} must be a positive integer, got '{bad}'\n"
+                    )
 
 
 class RunOne(unittest.TestCase):
@@ -114,11 +115,17 @@ class Campaign(unittest.TestCase):
 
     def campaign(self, body, timeout="30", build=(0, "cargo build stub")):
         stub(self.target / "release-checked" / "rizzdb-experiment", body)
-        env = {"CRASH_CAMPAIGN_SEEDS": "1", "CRASH_CAMPAIGN_TIMEOUT": timeout,
-               "CARGO_TARGET_DIR": str(self.target)}
+        env = {
+            "CRASH_CAMPAIGN_SEEDS": "1",
+            "CRASH_CAMPAIGN_TIMEOUT": timeout,
+            "CARGO_TARGET_DIR": str(self.target),
+        }
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(cc, "build", lambda target: build), \
-                redirect_stdout(out), redirect_stderr(err):
+        with (
+            mock.patch.object(cc, "build", lambda target: build),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
             status = cc.main(["7", str(self.out)], env)
         return status, out.getvalue(), err.getvalue()
 
@@ -128,11 +135,15 @@ class Campaign(unittest.TestCase):
         status, out, _ = self.campaign("echo ran\n")
         self.assertEqual(status, 0)
         summary = (self.out / "summary.txt").read_text().splitlines()
-        self.assertTrue(summary[0].startswith(
-            "crash campaign: seeds 7-7 x storage {reference lsm column} x async {0 50} %, "
-            "--rows 300 --iterations 2, backups on, per-run limit 30 s"))
-        self.assertTrue(summary[1].startswith(
-            "binary: rizzdb-experiment, profile release-checked, commit "))
+        self.assertTrue(
+            summary[0].startswith(
+                "crash campaign: seeds 7-7 x storage {reference lsm column} x async {0 50} %, "
+                "--rows 300 --iterations 2, backups on, per-run limit 30 s"
+            )
+        )
+        self.assertTrue(
+            summary[1].startswith("binary: rizzdb-experiment, profile release-checked, commit ")
+        )
         self.assertEqual(summary[2], "status: complete")
         self.assertTrue(summary[3].startswith("runs: 6, passed: 6, failed: 0, elapsed: "))
         self.assertEqual(len(summary), 4)
@@ -151,12 +162,18 @@ class Campaign(unittest.TestCase):
         self.assertEqual(
             summary[4],
             "FAILED seed 7: rizzdb-experiment crash --storage lsm --seed 7 --async-percent 50 "
-            "--rows 300 --iterations 2 (exit 4; output run-lsm-async50-seed7.txt)")
+            "--rows 300 --iterations 2 (exit 4; output run-lsm-async50-seed7.txt)",
+        )
 
     def test_timed_out_run(self):
         def fake_run_one(argv, out_path, timeout):
             out_path.write_text("stub\n")
-            if "--storage" in argv and argv[argv.index("--storage") + 1] == "column" and "--async-percent" in argv and argv[argv.index("--async-percent") + 1] == "0":
+            if (
+                "--storage" in argv
+                and argv[argv.index("--storage") + 1] == "column"
+                and "--async-percent" in argv
+                and argv[argv.index("--async-percent") + 1] == "0"
+            ):
                 return (143, True)
             return (0, False)
 
@@ -164,8 +181,10 @@ class Campaign(unittest.TestCase):
             status, _, err = self.campaign("exit 0\n", timeout="1")
         self.assertEqual(status, 1)
         self.assertIn("(timed out after 1 s)", err)
-        self.assertIn("(timed out after 1 s; output run-column-async0-seed7.txt)",
-                      (self.out / "summary.txt").read_text())
+        self.assertIn(
+            "(timed out after 1 s; output run-column-async0-seed7.txt)",
+            (self.out / "summary.txt").read_text(),
+        )
 
     def test_build_failure_writes_summary(self):
         status, _, err = self.campaign("exit 0\n", build=(101, "cargo build stub"))

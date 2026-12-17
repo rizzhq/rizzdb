@@ -24,18 +24,26 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> int:
     target = ROOT / "target" / "bench-plain"
     try:
-        built = subprocess.run(
-            ["cargo", "build", "-q", "-p", "rizzdb-bench"],
-            cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(target)},
-        check=False).returncode == 0
+        built = (
+            subprocess.run(
+                ["cargo", "build", "-q", "-p", "rizzdb-bench"],
+                cwd=ROOT,
+                env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+                check=False,
+            ).returncode
+            == 0
+        )
     except OSError:
         built = False
     if not built:
-        print("check-bench-plain: cargo build -p rizzdb-bench (no features) failed",
-              file=sys.stderr)
+        print(
+            "check-bench-plain: cargo build -p rizzdb-bench (no features) failed", file=sys.stderr
+        )
         return 1
     binaries = target / "debug"
-    scratch = Path(tempfile.mkdtemp(prefix="check-bench-plain.", dir=os.environ.get("TMPDIR") or "/tmp"))
+    scratch = Path(
+        tempfile.mkdtemp(prefix="check-bench-plain.", dir=os.environ.get("TMPDIR") or "/tmp")
+    )
     try:
         return run_checks(binaries, scratch)
     finally:
@@ -58,7 +66,9 @@ def run_checks(binaries: Path, scratch: Path) -> int:
         out = scratch / f"{name}.txt"
         try:
             with open(out, "wb") as f:
-                status = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=False).returncode
+                status = subprocess.run(
+                    cmd, stdout=f, stderr=subprocess.STDOUT, check=False
+                ).returncode
         except OSError as e:
             out.write_text(str(e) + "\n", encoding="utf-8")
             status = 127
@@ -76,31 +86,137 @@ def run_checks(binaries: Path, scratch: Path) -> int:
 
     exp = str(binaries / "rizzdb-experiment")
     mem = str(binaries / "rizzdb-memory")
-    check("commit-disk", exp, "commit-disk", "--dir", scratch_dir("commit-disk"),
-          "--seconds", "1", "--paced-seconds", "1")
-    check("commit-disk-prealloc", exp, "commit-disk", "--dir", scratch_dir("commit-disk-prealloc"),
-          "--preallocate", "--seconds", "1", "--paced-seconds", "1")
-    check("eshop", exp, "eshop", "--dir", scratch_dir("eshop"), "--products", "1000",
-          "--seconds", "1")
-    check("eshop-half", exp, "eshop", "--dir", scratch_dir("eshop-half"), "--products", "1000",
-          "--seconds", "1", "--rate", "100")
-    check("eshop-analytics", exp, "eshop-analytics", "--dir", scratch_dir("analytics"),
-          "--lines", "1000", "--csv", str(scratch / "lines.csv"))
+    check(
+        "commit-disk",
+        exp,
+        "commit-disk",
+        "--dir",
+        scratch_dir("commit-disk"),
+        "--seconds",
+        "1",
+        "--paced-seconds",
+        "1",
+    )
+    check(
+        "commit-disk-prealloc",
+        exp,
+        "commit-disk",
+        "--dir",
+        scratch_dir("commit-disk-prealloc"),
+        "--preallocate",
+        "--seconds",
+        "1",
+        "--paced-seconds",
+        "1",
+    )
+    check(
+        "eshop", exp, "eshop", "--dir", scratch_dir("eshop"), "--products", "1000", "--seconds", "1"
+    )
+    check(
+        "eshop-half",
+        exp,
+        "eshop",
+        "--dir",
+        scratch_dir("eshop-half"),
+        "--products",
+        "1000",
+        "--seconds",
+        "1",
+        "--rate",
+        "100",
+    )
+    check(
+        "eshop-analytics",
+        exp,
+        "eshop-analytics",
+        "--dir",
+        scratch_dir("analytics"),
+        "--lines",
+        "1000",
+        "--csv",
+        str(scratch / "lines.csv"),
+    )
     check("latency-reference", exp, "latency", "--seconds", "1", "--rows", "1000")
-    check("latency-lsm", exp, "latency", "--seconds", "1", "--rows", "1000", "--storage", "lsm",
-          "--representations", "index")
+    check(
+        "latency-lsm",
+        exp,
+        "latency",
+        "--seconds",
+        "1",
+        "--rows",
+        "1000",
+        "--storage",
+        "lsm",
+        "--representations",
+        "index",
+    )
     check("recovery-lsm", exp, "recovery", "--storage", "lsm", "--rows", "1000")
     check("recovery-column", exp, "recovery", "--storage", "column", "--rows", "1000")
-    check("ltm-lsm", mem, "larger-than-memory", "--dir", scratch_dir("ltm-lsm"),
-          "--budget-mib", "1", "--seconds", "1", "--representations", "--ordered")
-    check("ltm-column", mem, "larger-than-memory", "--dir", scratch_dir("ltm-column"),
-          "--budget-mib", "1", "--seconds", "1", "--storage", "column", "--ordered")
-    check("oltp-embedded", exp, "oltp-embedded", "--dir", scratch_dir("oltp-embedded"),
-          "--rows", "300", "--reads", "100", "--scans", "20", "--sync-ops", "20",
-          "--async-ops", "50", "--storage", "lsm")
-    check("events-cohort", exp, "events-cohort", "--dir", scratch_dir("events-cohort"),
-          "--users", "200", "--cohorts", "4", "--window", "4", "--batch", "100",
-          "--reps", "20", "--storage", "lsm")
+    check(
+        "ltm-lsm",
+        mem,
+        "larger-than-memory",
+        "--dir",
+        scratch_dir("ltm-lsm"),
+        "--budget-mib",
+        "1",
+        "--seconds",
+        "1",
+        "--representations",
+        "--ordered",
+    )
+    check(
+        "ltm-column",
+        mem,
+        "larger-than-memory",
+        "--dir",
+        scratch_dir("ltm-column"),
+        "--budget-mib",
+        "1",
+        "--seconds",
+        "1",
+        "--storage",
+        "column",
+        "--ordered",
+    )
+    check(
+        "oltp-embedded",
+        exp,
+        "oltp-embedded",
+        "--dir",
+        scratch_dir("oltp-embedded"),
+        "--rows",
+        "300",
+        "--reads",
+        "100",
+        "--scans",
+        "20",
+        "--sync-ops",
+        "20",
+        "--async-ops",
+        "50",
+        "--storage",
+        "lsm",
+    )
+    check(
+        "events-cohort",
+        exp,
+        "events-cohort",
+        "--dir",
+        scratch_dir("events-cohort"),
+        "--users",
+        "200",
+        "--cohorts",
+        "4",
+        "--window",
+        "4",
+        "--batch",
+        "100",
+        "--reps",
+        "20",
+        "--storage",
+        "lsm",
+    )
 
     if failed:
         return 1

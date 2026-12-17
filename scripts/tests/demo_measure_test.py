@@ -36,13 +36,23 @@ class Criteria(unittest.TestCase):
         self.assertIsNone(dm.engine_ms(None))
 
     def test_the_profiles_are_added_up(self):
-        body = {"queries": [
-            {"ms": 3, "profile": {"phases": [["scan", 1.5, 2], ["plan", 0.5, 1]],
-                                  "counters": {"file_reads": 4}}},
-            {"ms": 2, "profile": {"phases": [["scan", 1.0, 1]], "counters": {"file_reads": 1}}},
-            {"ms": 1}]}
-        self.assertEqual(dm.profile_sum(body), {"phases": {"scan": 2.5, "plan": 0.5},
-                                                "counters": {"file_reads": 5}})
+        body = {
+            "queries": [
+                {
+                    "ms": 3,
+                    "profile": {
+                        "phases": [["scan", 1.5, 2], ["plan", 0.5, 1]],
+                        "counters": {"file_reads": 4},
+                    },
+                },
+                {"ms": 2, "profile": {"phases": [["scan", 1.0, 1]], "counters": {"file_reads": 1}}},
+                {"ms": 1},
+            ]
+        }
+        self.assertEqual(
+            dm.profile_sum(body),
+            {"phases": {"scan": 2.5, "plan": 0.5}, "counters": {"file_reads": 5}},
+        )
 
     def test_e1_needs_ten_starts_a_median_and_a_maximum(self):
         ok = {"starts": [{"open_ms": 2000.0}] * 9 + [{"open_ms": 5900.0}]}
@@ -64,8 +74,10 @@ class Criteria(unittest.TestCase):
         self.assertEqual([r[4] for r in rows], ["met", "MISSED"])
 
     def test_e3_is_a_ratio_to_the_warm_median(self):
-        res = {"E4": {"preset-top-cities": rs(10, 10, 10, 10, 10)},
-               "E3": {"preset-top-cities": rs(13, 12, 14)}}
+        res = {
+            "E4": {"preset-top-cities": rs(10, 10, 10, 10, 10)},
+            "E3": {"preset-top-cities": rs(13, 12, 14)},
+        }
         verdict, rows = dm.criteria(res)["E3"]
         self.assertEqual((verdict, rows[0][4]), ("met", 1.3))
         res["E3"]["preset-top-cities"] = rs(14, 14, 14)
@@ -75,8 +87,13 @@ class Criteria(unittest.TestCase):
         self.assertEqual(dm.criteria(res)["E3"][0], "n/a")
 
     def test_e4_targets_by_kind_and_analytics_has_none(self):
-        res = {"E4": {"home": rs(30, 41, 39, 20, 50), "preset-top-cities": rs(*[149] * 5),
-                      "analytics": rs(*[500] * 5)}}
+        res = {
+            "E4": {
+                "home": rs(30, 41, 39, 20, 50),
+                "preset-top-cities": rs(*[149] * 5),
+                "analytics": rs(*[500] * 5),
+            }
+        }
         verdict, rows = dm.criteria(res)["E4"]
         self.assertEqual(verdict, "met")
         self.assertEqual([r[5] for r in rows], ["met", "met", "n/a"])
@@ -85,8 +102,14 @@ class Criteria(unittest.TestCase):
 
     def test_e5_peak_refusals_and_restart(self):
         ok_reqs = [{"status": 200, "ok": True}, {"status": 503, "ok": True}]
-        res = {"E5": {"instance_before": "a", "instance_after": "a", "peak_rss": 400 * MIB,
-                      "requests": ok_reqs}}
+        res = {
+            "E5": {
+                "instance_before": "a",
+                "instance_after": "a",
+                "peak_rss": 400 * MIB,
+                "requests": ok_reqs,
+            }
+        }
         verdict, rows = dm.criteria(res)["E5"]
         self.assertEqual((verdict, rows[0][:4]), ("met", [2, 1, 1, 0]))
         res["E5"]["peak_rss"] = 481 * MIB
@@ -129,9 +152,16 @@ class FakeDemo(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/memory":
-            self.reply(200, {"rss_bytes": 100 * MIB, "peak_rss_bytes": 200 * MIB,
-                             "instance": "1-2", "cpus": 1,
-                             "cgroup": {"current": 300 * MIB, "stat": {"anon": 1}}})
+            self.reply(
+                200,
+                {
+                    "rss_bytes": 100 * MIB,
+                    "peak_rss_bytes": 200 * MIB,
+                    "instance": "1-2",
+                    "cpus": 1,
+                    "cgroup": {"current": 300 * MIB, "stat": {"anon": 1}},
+                },
+            )
         else:
             self.reply(200, {"queries": [{"ms": 5.0}]})
 
@@ -182,8 +212,17 @@ class Run(unittest.TestCase):
             mock.patch.object(dm, "E3_READINGS", 1),
             mock.patch.object(dm, "SAMPLE_S", 0.01),
         ):
-            rc, text = self.run_main("run", "--target", "url", "--base", self.base,
-                                     "--only", "E3,E4,E5", "--out", str(path))
+            rc, text = self.run_main(
+                "run",
+                "--target",
+                "url",
+                "--base",
+                self.base,
+                "--only",
+                "E3,E4,E5",
+                "--out",
+                str(path),
+            )
             expected_bursts = dm.BURSTS
         self.assertEqual(rc, 0)
         res = json.loads(path.read_text())
@@ -214,8 +253,9 @@ class Run(unittest.TestCase):
 
     def test_an_unknown_request_is_refused(self):
         with self.assertRaises(SystemExit):
-            self.run_main("run", "--target", "url", "--base", self.base, "--only", "E4",
-                          "--requests", "nope")
+            self.run_main(
+                "run", "--target", "url", "--base", self.base, "--only", "E4", "--requests", "nope"
+            )
 
 
 if __name__ == "__main__":

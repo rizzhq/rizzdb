@@ -32,7 +32,9 @@ class FuzzSmokeTest(unittest.TestCase):
             bins_toml = ['[package]\nname = "t"\nversion = "0.0.0"\n']
             for t in mod.EXPECTED_TARGETS:
                 bins_toml.append(f'[[bin]]\nname = "{t}"\npath = "fuzz_targets/{t}.rs"\n')
-                (root / "fuzz" / "fuzz_targets" / f"{t}.rs").write_text("// stub\n", encoding="utf-8")
+                (root / "fuzz" / "fuzz_targets" / f"{t}.rs").write_text(
+                    "// stub\n", encoding="utf-8"
+                )
                 (root / "fuzz" / "corpus" / t).mkdir(parents=True)
             (root / "fuzz" / "Cargo.toml").write_text("\n".join(bins_toml), encoding="utf-8")
 
@@ -42,7 +44,9 @@ class FuzzSmokeTest(unittest.TestCase):
     def test_build_commands_and_env(self) -> None:
         mod = load_fuzz_smoke()
         cmds = mod.build_commands(skip_cargo_fuzz_check=False)
-        self.assertEqual(cmds[0], ["cargo", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins"])
+        self.assertEqual(
+            cmds[0], ["cargo", "check", "--manifest-path", "fuzz/Cargo.toml", "--bins"]
+        )
         self.assertEqual(len(cmds), 1 + len(mod.TARGET_SUITES))
         env = mod.build_env({}, seconds_per_target=3, seed="0x1234")
         self.assertEqual(env["RIZZDB_FUZZ_SMOKE_SECS"], "3")

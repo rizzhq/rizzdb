@@ -81,6 +81,7 @@ def find_pg_bin(explicit: Path | None = None) -> Path:
         raise RuntimeError(f"--pg-bin {explicit} does not contain initdb and postgres")
     pg_root = Path("/usr/lib/postgresql")
     if pg_root.is_dir():
+
         def _major_key(p: Path) -> tuple[int, str]:
             name = p.parent.name
             return (int(name) if name.isdigit() else -1, name)
@@ -382,7 +383,11 @@ def run_pg_regress(
         ("dec_div_exact", "SELECT 1.00 / 4.00", False),
         ("dec_div_zero", "SELECT 1.50 / 0.00", True),
         ("dec_neg_mod", "SELECT -5.5 % 2.0, 5.5 % -2.0", False),
-        ("dec_round_half_away", "SELECT ROUND(2.5), ROUND(-2.5), ROUND(2.55, 1), ROUND(-2.55, 1)", False),
+        (
+            "dec_round_half_away",
+            "SELECT ROUND(2.5), ROUND(-2.5), ROUND(2.55, 1), ROUND(-2.55, 1)",
+            False,
+        ),
         ("dec_compare_int", "SELECT 1.00 = 1, 1.50 > 1, 1.50 < 2", False),
         ("dec_compare_float", "SELECT 1.5::numeric = 1.5::float8", False),
         ("dec_cast_text", "SELECT '123.45'::numeric(10,2), '-0.05'::numeric(10,2)", False),
@@ -404,7 +409,10 @@ def run_pg_regress(
 
     # 2. 3VL / Boolean / IS [NOT] DISTINCT FROM
     bool_cases = [
-        ("3vl_and_or", "SELECT NULL AND FALSE, NULL AND TRUE, NULL OR TRUE, NULL OR FALSE, NOT NULL"),
+        (
+            "3vl_and_or",
+            "SELECT NULL AND FALSE, NULL AND TRUE, NULL OR TRUE, NULL OR FALSE, NOT NULL",
+        ),
         ("in_with_null", "SELECT 1 IN (1, NULL), 2 IN (1, NULL), NULL IN (1, 2)"),
         ("not_in_with_null", "SELECT 1 NOT IN (1, NULL), 2 NOT IN (1, NULL), NULL NOT IN (1, 2)"),
         (
@@ -412,7 +420,10 @@ def run_pg_regress(
             "SELECT 5 BETWEEN NULL AND 10, 5 BETWEEN 6 AND NULL, 5 BETWEEN 1 AND NULL, 5 NOT BETWEEN 6 AND NULL",
         ),
         ("case_null_when_null", "SELECT CASE NULL WHEN NULL THEN 1 ELSE 2 END"),
-        ("coalesce_nullif", "SELECT COALESCE(NULL, NULL, 42), NULLIF(1, 1), NULLIF(1, 2), NULLIF(NULL, 1)"),
+        (
+            "coalesce_nullif",
+            "SELECT COALESCE(NULL, NULL, 42), NULLIF(1, 1), NULLIF(1, 2), NULLIF(NULL, 1)",
+        ),
         (
             "is_distinct_from",
             (
@@ -433,9 +444,17 @@ def run_pg_regress(
     scalar_cases = [
         ("str_concat_null", "SELECT 'a' || NULL, NULL || 'b', 'a' || ''", False),
         ("str_utf8_len", "SELECT LENGTH('žluťoučký'), SUBSTRING('žluťoučký', 2, 3)", False),
-        ("str_like_escape", r"SELECT 'a%b' LIKE 'a\%b' ESCAPE '\', 'axb' LIKE 'a\%b' ESCAPE '\'", False),
+        (
+            "str_like_escape",
+            r"SELECT 'a%b' LIKE 'a\%b' ESCAPE '\', 'axb' LIKE 'a\%b' ESCAPE '\'",
+            False,
+        ),
         ("str_ilike_null", "SELECT 'ABC' ILIKE 'abc', 'ABC' ILIKE NULL, NULL ILIKE 'abc'", False),
-        ("str_regex_ops", "SELECT 'hello123' ~ '^[a-z]+[0-9]+$', 'Hello' ~* '^hello$', 'abc' !~ '[0-9]'", False),
+        (
+            "str_regex_ops",
+            "SELECT 'hello123' ~ '^[a-z]+[0-9]+$', 'Hello' ~* '^hello$', 'abc' !~ '[0-9]'",
+            False,
+        ),
         ("str_regex_invalid_brackets", "SELECT 'abc' ~ '[unclosed'", True),
         ("str_regex_invalid_parens", "SELECT 'abc' ~ '(unclosed'", True),
         ("str_regex_invalid_quantifier", "SELECT 'abc' ~ '*a'", True),
@@ -530,61 +549,259 @@ def run_pg_regress(
             continue
 
         tbl_cases: list[tuple[str, str, bool, bool]] = [
-            ("check_allows_null_and_default", f"SELECT id, code, val, d FROM parent{suf} ORDER BY id", True, False),
-            ("unique_allows_multi_null", f"SELECT COUNT(*) FROM parent{suf} WHERE code IS NULL", True, False),
-            ("check_rejects_zero", f"INSERT INTO parent{suf} (id, code, val) VALUES (99, 'z', 0)", True, True),
-            ("unique_rejects_dup", f"INSERT INTO parent{suf} (id, code, val) VALUES (98, 'a', 5)", True, True),
+            (
+                "check_allows_null_and_default",
+                f"SELECT id, code, val, d FROM parent{suf} ORDER BY id",
+                True,
+                False,
+            ),
+            (
+                "unique_allows_multi_null",
+                f"SELECT COUNT(*) FROM parent{suf} WHERE code IS NULL",
+                True,
+                False,
+            ),
+            (
+                "check_rejects_zero",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (99, 'z', 0)",
+                True,
+                True,
+            ),
+            (
+                "unique_rejects_dup",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (98, 'a', 5)",
+                True,
+                True,
+            ),
             ("fk_rejects_missing", f"INSERT INTO child{suf} VALUES (99, 999, 'bad')", True, True),
             # DDL constraint preservation across TRUNCATE & RENAME COLUMN:
             ("truncate_ddl_t", f"TRUNCATE TABLE ddl_t{suf}", True, False),
-            ("post_truncate_default", f"INSERT INTO ddl_t{suf} (id, code) VALUES (10, 'k1') RETURNING id, qty", True, False),
-            ("post_truncate_check_reject", f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (11, 'k2', -1)", True, True),
-            ("post_truncate_unique_reject", f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (12, 'k1', 5)", True, True),
-            ("rename_col_check", f"ALTER TABLE ddl_t{suf} RENAME COLUMN qty TO amount", True, False),
-            ("post_rename_check_reject", f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (13, 'k3', 0)", True, True),
-            ("post_rename_valid_insert", f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (14, 'k4', 9) RETURNING id, amount", True, False),
+            (
+                "post_truncate_default",
+                f"INSERT INTO ddl_t{suf} (id, code) VALUES (10, 'k1') RETURNING id, qty",
+                True,
+                False,
+            ),
+            (
+                "post_truncate_check_reject",
+                f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (11, 'k2', -1)",
+                True,
+                True,
+            ),
+            (
+                "post_truncate_unique_reject",
+                f"INSERT INTO ddl_t{suf} (id, code, qty) VALUES (12, 'k1', 5)",
+                True,
+                True,
+            ),
+            (
+                "rename_col_check",
+                f"ALTER TABLE ddl_t{suf} RENAME COLUMN qty TO amount",
+                True,
+                False,
+            ),
+            (
+                "post_rename_check_reject",
+                f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (13, 'k3', 0)",
+                True,
+                True,
+            ),
+            (
+                "post_rename_valid_insert",
+                f"INSERT INTO ddl_t{suf} (id, code, amount) VALUES (14, 'k4', 9) RETURNING id, amount",
+                True,
+                False,
+            ),
             # Aggregates, joins, subqueries, UNION, ORDER BY NULLS:
-            ("agg_empty_set", f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x), AVG(x) FROM items{suf} WHERE id < 0", True, False),
-            ("agg_all_null", f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x) FROM items{suf} WHERE id IN (2, 5)", True, False),
-            ("agg_group_by_null", f"SELECT grp, COUNT(*), COUNT(x), SUM(x), SUM(y) FROM items{suf} GROUP BY grp ORDER BY grp", True, False),
-            ("agg_count_distinct_null", f"SELECT COUNT(DISTINCT grp), COUNT(DISTINCT x) FROM items{suf}", True, False),
-            ("agg_having_unselected", f"SELECT grp FROM items{suf} GROUP BY grp HAVING COUNT(*) >= 2 ORDER BY grp NULLS LAST", True, False),
-            ("distinct_nulls_first", f"SELECT DISTINCT grp FROM items{suf} ORDER BY grp NULLS FIRST", True, False),
-            ("order_default_asc", f"SELECT id, x FROM items{suf} ORDER BY x ASC, id ASC", True, False),
-            ("order_default_desc", f"SELECT id, x FROM items{suf} ORDER BY x DESC, id ASC", True, False),
-            ("order_desc_nulls_last", f"SELECT id, x FROM items{suf} ORDER BY x DESC NULLS LAST, id ASC", True, False),
-            ("order_asc_nulls_first", f"SELECT id, x FROM items{suf} ORDER BY x ASC NULLS FIRST, id ASC", True, False),
-            ("left_join_on_vs_where", f"SELECT p.id, c.cid FROM parent{suf} p LEFT JOIN child{suf} c ON p.id = c.pid AND c.cid = 10 ORDER BY p.id, c.cid", True, False),
-            ("left_join_null_key", f"SELECT c.cid, p.id FROM child{suf} c LEFT JOIN parent{suf} p ON c.pid = p.id ORDER BY c.cid", True, False),
-            ("subq_scalar_zero_rows", f"SELECT id, (SELECT MAX(cid) FROM child{suf} c WHERE c.pid = p.id) FROM parent{suf} p ORDER BY id", True, False),
-            ("subq_scalar_multi_row_21000", f"SELECT (SELECT cid FROM child{suf} WHERE pid = 1)", True, True),
-            ("subq_not_in_with_null", f"SELECT id FROM parent{suf} WHERE id NOT IN (SELECT pid FROM child{suf}) ORDER BY id", True, False),
-            ("subq_not_exists_with_null", f"SELECT id FROM parent{suf} p WHERE NOT EXISTS (SELECT 1 FROM child{suf} c WHERE c.pid = p.id) ORDER BY id", True, False),
-            ("union_dedup_nulls", f"SELECT grp FROM items{suf} UNION SELECT code FROM parent{suf}", False, False),
-            ("union_all_type_coerce", f"SELECT x FROM items{suf} WHERE id = 1 UNION ALL SELECT y FROM items{suf} WHERE id = 1", False, False),
+            (
+                "agg_empty_set",
+                f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x), AVG(x) FROM items{suf} WHERE id < 0",
+                True,
+                False,
+            ),
+            (
+                "agg_all_null",
+                f"SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x) FROM items{suf} WHERE id IN (2, 5)",
+                True,
+                False,
+            ),
+            (
+                "agg_group_by_null",
+                f"SELECT grp, COUNT(*), COUNT(x), SUM(x), SUM(y) FROM items{suf} GROUP BY grp ORDER BY grp",
+                True,
+                False,
+            ),
+            (
+                "agg_count_distinct_null",
+                f"SELECT COUNT(DISTINCT grp), COUNT(DISTINCT x) FROM items{suf}",
+                True,
+                False,
+            ),
+            (
+                "agg_having_unselected",
+                f"SELECT grp FROM items{suf} GROUP BY grp HAVING COUNT(*) >= 2 ORDER BY grp NULLS LAST",
+                True,
+                False,
+            ),
+            (
+                "distinct_nulls_first",
+                f"SELECT DISTINCT grp FROM items{suf} ORDER BY grp NULLS FIRST",
+                True,
+                False,
+            ),
+            (
+                "order_default_asc",
+                f"SELECT id, x FROM items{suf} ORDER BY x ASC, id ASC",
+                True,
+                False,
+            ),
+            (
+                "order_default_desc",
+                f"SELECT id, x FROM items{suf} ORDER BY x DESC, id ASC",
+                True,
+                False,
+            ),
+            (
+                "order_desc_nulls_last",
+                f"SELECT id, x FROM items{suf} ORDER BY x DESC NULLS LAST, id ASC",
+                True,
+                False,
+            ),
+            (
+                "order_asc_nulls_first",
+                f"SELECT id, x FROM items{suf} ORDER BY x ASC NULLS FIRST, id ASC",
+                True,
+                False,
+            ),
+            (
+                "left_join_on_vs_where",
+                f"SELECT p.id, c.cid FROM parent{suf} p LEFT JOIN child{suf} c ON p.id = c.pid AND c.cid = 10 ORDER BY p.id, c.cid",
+                True,
+                False,
+            ),
+            (
+                "left_join_null_key",
+                f"SELECT c.cid, p.id FROM child{suf} c LEFT JOIN parent{suf} p ON c.pid = p.id ORDER BY c.cid",
+                True,
+                False,
+            ),
+            (
+                "subq_scalar_zero_rows",
+                f"SELECT id, (SELECT MAX(cid) FROM child{suf} c WHERE c.pid = p.id) FROM parent{suf} p ORDER BY id",
+                True,
+                False,
+            ),
+            (
+                "subq_scalar_multi_row_21000",
+                f"SELECT (SELECT cid FROM child{suf} WHERE pid = 1)",
+                True,
+                True,
+            ),
+            (
+                "subq_not_in_with_null",
+                f"SELECT id FROM parent{suf} WHERE id NOT IN (SELECT pid FROM child{suf}) ORDER BY id",
+                True,
+                False,
+            ),
+            (
+                "subq_not_exists_with_null",
+                f"SELECT id FROM parent{suf} p WHERE NOT EXISTS (SELECT 1 FROM child{suf} c WHERE c.pid = p.id) ORDER BY id",
+                True,
+                False,
+            ),
+            (
+                "union_dedup_nulls",
+                f"SELECT grp FROM items{suf} UNION SELECT code FROM parent{suf}",
+                False,
+                False,
+            ),
+            (
+                "union_all_type_coerce",
+                f"SELECT x FROM items{suf} WHERE id = 1 UNION ALL SELECT y FROM items{suf} WHERE id = 1",
+                False,
+                False,
+            ),
             ("limit_zero", f"SELECT id FROM items{suf} ORDER BY id LIMIT 0", True, False),
             ("limit_neg_err", f"SELECT id FROM items{suf} ORDER BY id LIMIT -1", True, False),
             ("offset_neg_err", f"SELECT id FROM items{suf} ORDER BY id OFFSET -1", True, False),
-            ("offset_past_end", f"SELECT id FROM items{suf} ORDER BY id LIMIT 10 OFFSET 100", True, False),
-            ("cte_chained", f"WITH a AS (SELECT id, x FROM items{suf} WHERE x IS NOT NULL), b AS (SELECT SUM(x) AS s FROM a) SELECT s FROM b", True, False),
+            (
+                "offset_past_end",
+                f"SELECT id FROM items{suf} ORDER BY id LIMIT 10 OFFSET 100",
+                True,
+                False,
+            ),
+            (
+                "cte_chained",
+                f"WITH a AS (SELECT id, x FROM items{suf} WHERE x IS NOT NULL), b AS (SELECT SUM(x) AS s FROM a) SELECT s FROM b",
+                True,
+                False,
+            ),
             # ON CONFLICT + RETURNING + 21000 same-batch duplicate update:
-            ("on_conflict_do_nothing_returning", f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'x', 5), (4, 'd', 40) ON CONFLICT (id) DO NOTHING RETURNING id, code", True, False),
-            ("on_conflict_do_update_where_returning", f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'a', 99), (4, 'd', 5) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE parent{suf}.val < EXCLUDED.val RETURNING id, val", True, False),
-            ("on_conflict_same_batch_do_nothing", f"INSERT INTO parent{suf} (id, code, val) VALUES (5, 'e1', 50), (5, 'e2', 60) ON CONFLICT (id) DO NOTHING RETURNING id, code", True, False),
-            ("on_conflict_same_batch_do_update_21000", f"INSERT INTO parent{suf} (id, code, val) VALUES (6, 'f1', 50), (6, 'f2', 60) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val", True, True),
-            ("on_conflict_by_unique_col", f"INSERT INTO parent{suf} (id, code, val) VALUES (7, 'a', 77) ON CONFLICT (code) DO UPDATE SET val = EXCLUDED.val RETURNING id, code, val", True, False),
-            ("update_returning_expr", f"UPDATE items{suf} SET x = COALESCE(x, 0) + 1 WHERE id IN (1, 2) RETURNING id, x", False, False),
-            ("delete_cascade_returning", f"DELETE FROM parent{suf} WHERE id = 1 RETURNING id", True, False),
-            ("verify_cascade_deleted_children", f"SELECT cid FROM child{suf} ORDER BY cid", True, False),
+            (
+                "on_conflict_do_nothing_returning",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'x', 5), (4, 'd', 40) ON CONFLICT (id) DO NOTHING RETURNING id, code",
+                True,
+                False,
+            ),
+            (
+                "on_conflict_do_update_where_returning",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (1, 'a', 99), (4, 'd', 5) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE parent{suf}.val < EXCLUDED.val RETURNING id, val",
+                True,
+                False,
+            ),
+            (
+                "on_conflict_same_batch_do_nothing",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (5, 'e1', 50), (5, 'e2', 60) ON CONFLICT (id) DO NOTHING RETURNING id, code",
+                True,
+                False,
+            ),
+            (
+                "on_conflict_same_batch_do_update_21000",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (6, 'f1', 50), (6, 'f2', 60) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
+                True,
+                True,
+            ),
+            (
+                "on_conflict_by_unique_col",
+                f"INSERT INTO parent{suf} (id, code, val) VALUES (7, 'a', 77) ON CONFLICT (code) DO UPDATE SET val = EXCLUDED.val RETURNING id, code, val",
+                True,
+                False,
+            ),
+            (
+                "update_returning_expr",
+                f"UPDATE items{suf} SET x = COALESCE(x, 0) + 1 WHERE id IN (1, 2) RETURNING id, x",
+                False,
+                False,
+            ),
+            (
+                "delete_cascade_returning",
+                f"DELETE FROM parent{suf} WHERE id = 1 RETURNING id",
+                True,
+                False,
+            ),
+            (
+                "verify_cascade_deleted_children",
+                f"SELECT cid FROM child{suf} ORDER BY cid",
+                True,
+                False,
+            ),
         ]
         for label, sql, ordered, check_ss in tbl_cases:
             check(f"tbl-{storage}/{label}", sql, ordered=ordered, check_sqlstate=check_ss)
 
     # 5. COPY FROM STDIN edge cases & error atomicity
     copy_cases = [
-        ("copy_csv_quotes_and_newlines", "csv", '1,"hello, ""world""",10\n2,"line1\nline2",20\n3,,\n'),
+        (
+            "copy_csv_quotes_and_newlines",
+            "csv",
+            '1,"hello, ""world""",10\n2,"line1\nline2",20\n3,,\n',
+        ),
         ("copy_csv_crlf", "csv", "1,alpha,10\r\n2,beta,20\r\n"),
-        ("copy_text_escapes_null", "text", "1\thello\\tworld\t10\n2\t\\N\t\\N\n3\tline1\\nline2\t30\n"),
+        (
+            "copy_text_escapes_null",
+            "text",
+            "1\thello\\tworld\t10\n2\t\\N\t\\N\n3\tline1\\nline2\t30\n",
+        ),
         ("copy_midstream_bad_int_atomic", "csv", "1,ok,10\n2,bad,notanint\n3,never,30\n"),
         ("copy_midstream_check_fail_atomic", "csv", "1,ok,10\n2,bad,-5\n"),
     ]
@@ -617,7 +834,11 @@ def run_pg_regress(
             res.fail(f"copy/{label}", f"status mismatch: PG={pg_out} vs RizzDB={rz_out}", copy_sql)
         elif pg_out[0] == "OK":
             if norm_rows(pg_out[1]) != norm_rows(rz_out[1]):
-                res.fail(f"copy/{label}", f"data mismatch: PG={pg_out[1]} vs RizzDB={rz_out[1]}", copy_sql)
+                res.fail(
+                    f"copy/{label}",
+                    f"data mismatch: PG={pg_out[1]} vs RizzDB={rz_out[1]}",
+                    copy_sql,
+                )
             else:
                 res.ok()
         elif pg_out[1][1] != rz_out[1][1]:
@@ -701,7 +922,10 @@ def run_tlp_4way(
         for i in range(1, 81)
     ]
 
-    for dsn, tables in ((pg_dsn, ["t_base"]), (rizz_dsn, ["t_row_plain", "t_row_idx", "t_col_idx"])):
+    for dsn, tables in (
+        (pg_dsn, ["t_base"]),
+        (rizz_dsn, ["t_row_plain", "t_row_idx", "t_col_idx"]),
+    ):
         with psycopg_mod.connect(dsn, autocommit=True) as conn:
             for tbl in tables:
                 with conn.cursor() as cur:
@@ -758,8 +982,12 @@ def run_tlp_4way(
                 try:
                     c_all = rz_c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
                     c_t = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {pred}").fetchone()[0]
-                    c_f = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE NOT ({pred})").fetchone()[0]
-                    c_n = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE ({pred}) IS NULL").fetchone()[0]
+                    c_f = rz_c.execute(f"SELECT COUNT(*) FROM {tbl} WHERE NOT ({pred})").fetchone()[
+                        0
+                    ]
+                    c_n = rz_c.execute(
+                        f"SELECT COUNT(*) FROM {tbl} WHERE ({pred}) IS NULL"
+                    ).fetchone()[0]
                     if c_t + c_f + c_n != c_all:
                         res.fail(
                             f"tlp/{tbl}/{i}",
@@ -849,9 +1077,10 @@ def run_isolation(
 
     # G1a: Aborted read
     reset_kv()
-    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-        rizz_dsn, autocommit=False
-    ) as c2:
+    with (
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+    ):
         c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
         v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
         c1.rollback()
@@ -863,9 +1092,10 @@ def run_isolation(
 
     # G1b: Intermediate read
     reset_kv()
-    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-        rizz_dsn, autocommit=False
-    ) as c2:
+    with (
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+    ):
         c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
         v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
         c1.execute("UPDATE herm SET val = 102 WHERE id = 1")
@@ -878,9 +1108,10 @@ def run_isolation(
 
     # P4: Lost Update prevented with SQLSTATE 40001 (ADR-0082: c2 blocks on c1's row lock)
     reset_kv()
-    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-        rizz_dsn, autocommit=False
-    ) as c2:
+    with (
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+    ):
         _ = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()
         _ = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()
         c1.execute("UPDATE herm SET val = 11 WHERE id = 1")
@@ -907,9 +1138,10 @@ def run_isolation(
 
     # G-single: Read Skew prevented under Snapshot Isolation
     reset_kv()
-    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-        rizz_dsn, autocommit=False
-    ) as c2:
+    with (
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+    ):
         v1 = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
         c2.execute("UPDATE herm SET val = 15 WHERE id = 1")
         c2.execute("UPDATE herm SET val = 25 WHERE id = 2")
@@ -928,16 +1160,19 @@ def run_isolation(
                 with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
                     c.execute("DROP TABLE IF EXISTS iso_child")
                     c.execute("DROP TABLE IF EXISTS iso_parent")
-                    c.execute(f"CREATE TABLE iso_parent (id BIGINT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')")
+                    c.execute(
+                        f"CREATE TABLE iso_parent (id BIGINT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')"
+                    )
                     c.execute(
                         f"CREATE TABLE iso_child (cid BIGINT PRIMARY KEY, "
                         f"pid BIGINT REFERENCES iso_parent(id) ON DELETE {action}) WITH (storage = '{storage}')"
                     )
                     c.execute("INSERT INTO iso_parent VALUES (1, 'p1')")
 
-                with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-                    rizz_dsn, autocommit=False
-                ) as c2:
+                with (
+                    psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+                    psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+                ):
                     _ = c1.execute("SELECT id FROM iso_parent WHERE id = 1").fetchall()
                     _ = c2.execute("SELECT id FROM iso_parent WHERE id = 1").fetchall()
                     c1.execute("DELETE FROM iso_parent WHERE id = 1")
@@ -965,10 +1200,13 @@ def run_isolation(
     for storage in ("row", "column"):
         with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
             c.execute("DROP TABLE IF EXISTS iso_uniq")
-            c.execute(f"CREATE TABLE iso_uniq (id BIGINT PRIMARY KEY, email TEXT UNIQUE) WITH (storage = '{storage}')")
-        with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-            rizz_dsn, autocommit=False
-        ) as c2:
+            c.execute(
+                f"CREATE TABLE iso_uniq (id BIGINT PRIMARY KEY, email TEXT UNIQUE) WITH (storage = '{storage}')"
+            )
+        with (
+            psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+            psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+        ):
             _ = c1.execute("SELECT COUNT(*) FROM iso_uniq").fetchone()
             _ = c2.execute("SELECT COUNT(*) FROM iso_uniq").fetchone()
             c1.execute("INSERT INTO iso_uniq VALUES (1, 'dup@example.com')")
@@ -989,13 +1227,18 @@ def run_isolation(
     with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
         c.execute("DROP TABLE IF EXISTS iso_upsert")
         c.execute("CREATE TABLE iso_upsert (id BIGINT PRIMARY KEY, n BIGINT)")
-    with psycopg_mod.connect(rizz_dsn, autocommit=False) as c1, psycopg_mod.connect(
-        rizz_dsn, autocommit=False
-    ) as c2:
+    with (
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
+        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
+    ):
         _ = c1.execute("SELECT COUNT(*) FROM iso_upsert").fetchone()
         _ = c2.execute("SELECT COUNT(*) FROM iso_upsert").fetchone()
-        c1.execute("INSERT INTO iso_upsert VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1")
-        c2.execute("INSERT INTO iso_upsert VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1")
+        c1.execute(
+            "INSERT INTO iso_upsert VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1"
+        )
+        c2.execute(
+            "INSERT INTO iso_upsert VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = iso_upsert.n + 1"
+        )
         c1.commit()
         c2_ok = True
         try:
@@ -1153,7 +1396,10 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
     if next_state == "25P02" and rows == []:
         res.ok()
     else:
-        res.fail("25P02", f"expected next_state='25P02' and rows=[], got state={next_state!r}, rows={rows}")
+        res.fail(
+            "25P02",
+            f"expected next_state='25P02' and rows=[], got state={next_state!r}, rows={rows}",
+        )
 
     # 2. Exact SQLSTATE parity vs PostgreSQL 16
     for dsn in (pg_dsn, rizz_dsn):
@@ -1666,7 +1912,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"unknown suite: {name}")
             results.append(r)
             status = "PASS" if r.failed == 0 else "FAIL"
-            print(f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)")
+            print(
+                f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)"
+            )
             for fo in r.details.get("pg_regress_files", []):
                 layouts_s = ",".join(fo["layouts"])
                 print(
@@ -1687,7 +1935,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    ... and {len(r.failures) - 10} more failure(s)")
 
         if not rizz.is_alive():
-            print("verify-pg-compat: rizzdb-server exited unexpectedly during tests!", file=sys.stderr)
+            print(
+                "verify-pg-compat: rizzdb-server exited unexpectedly during tests!", file=sys.stderr
+            )
             return 1
 
     total_passed, total_failed = summarize(results)

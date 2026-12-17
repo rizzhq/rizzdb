@@ -396,7 +396,9 @@ def main() -> int:
         shutil.rmtree(scratch, ignore_errors=True)
 
     sq_ver = f"SQLite {sq['version']}" if sq else "SQLite (unavailable)"
-    print(f"| Workload ({args.rows:,} rows, 1 thread) | RizzDB Row-LSM | RizzDB Column | {sq_ver} | Ratio (LSM/SQLite) |")
+    print(
+        f"| Workload ({args.rows:,} rows, 1 thread) | RizzDB Row-LSM | RizzDB Column | {sq_ver} | Ratio (LSM/SQLite) |"
+    )
     print("| --- | ---: | ---: | ---: | ---: |")
 
     def ratio(a: float, b: float | None) -> str:
@@ -404,9 +406,7 @@ def main() -> int:
             return "—"
         return f"**{a / b:.2f}×**"
 
-    sq_load = (
-        f"{sq['load_rows_per_sec']:,.0f} rows/s ({sq['load_ms']:.0f} ms)" if sq else "—"
-    )
+    sq_load = f"{sq['load_rows_per_sec']:,.0f} rows/s ({sq['load_ms']:.0f} ms)" if sq else "—"
     sq_size = f"{sq['dir_bytes'] / (1024 * 1024):.2f} MiB" if sq else "—"
     print(
         f"| Bulk load (1k/txn, Sync) | {lsm['load_rows_per_sec']:,.0f} rows/s ({lsm['load_ms']:.0f} ms) "
@@ -421,12 +421,28 @@ def main() -> int:
     )
 
     rows_map = [
-        ("Point read (prepared SQL, 1 txn/op)", "2d. Point read (prepared SQL)", "point_read_prep_1txn_op"),
-        ("Point read (1 txn, projected / prep)", "2c. Point read (1 txn, proj API)", "point_read_prep_1txn"),
+        (
+            "Point read (prepared SQL, 1 txn/op)",
+            "2d. Point read (prepared SQL)",
+            "point_read_prep_1txn_op",
+        ),
+        (
+            "Point read (1 txn, projected / prep)",
+            "2c. Point read (1 txn, proj API)",
+            "point_read_prep_1txn",
+        ),
         ("Range scan 100 rows (RO API)", "3a. Range scan 100 rows (RO API)", "range_scan_100_prep"),
-        ("Range scan 100 rows (prepared SQL)", "3b. Range scan 100 rows (prep SQL)", "range_scan_100_prep"),
+        (
+            "Range scan 100 rows (prepared SQL)",
+            "3b. Range scan 100 rows (prep SQL)",
+            "range_scan_100_prep",
+        ),
         ("Mixed OLTP 50/40/10 (Sync / FULL)", "4a. Mixed OLTP 50/40/10 (Sync)", "mixed_oltp_sync"),
-        ("Mixed OLTP 50/40/10 (Async / NORMAL)", "4b. Mixed OLTP 50/40/10 (Async)", "mixed_oltp_normal"),
+        (
+            "Mixed OLTP 50/40/10 (Async / NORMAL)",
+            "4b. Mixed OLTP 50/40/10 (Async)",
+            "mixed_oltp_normal",
+        ),
     ]
     for label, r_key, s_key in rows_map:
         lo = op_by_name(lsm, r_key)

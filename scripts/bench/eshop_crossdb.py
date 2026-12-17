@@ -83,11 +83,7 @@ class PurePgWireClient:
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = bytearray()
         payload = (
-            b"user\x00"
-            + user.encode()
-            + b"\x00database\x00"
-            + database.encode()
-            + b"\x00\x00"
+            b"user\x00" + user.encode() + b"\x00database\x00" + database.encode() + b"\x00\x00"
         )
         header = struct.pack("!II", 8 + len(payload), 196608)
         self.sock.sendall(header + payload)
@@ -217,7 +213,9 @@ class EngineClient:
 
 def create_schema(db: EngineClient) -> None:
     col_suffix = " WITH (storage = 'column')" if db.dialect == "rizzdb" else ""
-    int_t = "INT" if db.dialect == "rizzdb" else ("BIGINT" if db.dialect == "postgres" else "INTEGER")
+    int_t = (
+        "INT" if db.dialect == "rizzdb" else ("BIGINT" if db.dialect == "postgres" else "INTEGER")
+    )
     bool_t = "BOOL" if db.dialect in ("rizzdb", "postgres") else "INTEGER"
     ddls = [
         f"CREATE TABLE categories (id {int_t} PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL)",
@@ -309,7 +307,11 @@ def seed_eshop(
     seed: int = 42,
 ) -> dict[str, int]:
     rng = random.Random(seed)
-    bool_v = (lambda b: "1" if b else "0") if db.dialect == "sqlite" else (lambda b: "true" if b else "false")
+    bool_v = (
+        (lambda b: "1" if b else "0")
+        if db.dialect == "sqlite"
+        else (lambda b: "true" if b else "false")
+    )
     base_ts = 1_760_000_000_000
 
     db.begin()
@@ -456,9 +458,7 @@ def compute_fingerprint(db: EngineClient) -> dict[str, Any]:
     movements = db.query(
         "SELECT COUNT(*) AS cnt, COALESCE(SUM(delta_qty), 0) AS net FROM inventory_movements"
     )
-    reviews = db.query(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(rating), 0) AS tot FROM reviews"
-    )
+    reviews = db.query("SELECT COUNT(*) AS cnt, COALESCE(SUM(rating), 0) AS tot FROM reviews")
     return {
         "catalog_top10_ids": [int(r[0]) for r in cat_page],
         "orders_by_status": [(str(r[0]), int(r[1]), int(r[2])) for r in by_status],
@@ -480,7 +480,11 @@ def run_workload(
     seed: int = 101,
 ) -> dict[str, dict[str, float]]:
     rng = random.Random(seed)
-    bool_v = (lambda b: "1" if b else "0") if db.dialect == "sqlite" else (lambda b: "true" if b else "false")
+    bool_v = (
+        (lambda b: "1" if b else "0")
+        if db.dialect == "sqlite"
+        else (lambda b: "true" if b else "false")
+    )
     bool_true = bool_v(True)
     results: dict[str, list[float]] = {
         "catalog_filter": [],
@@ -509,7 +513,9 @@ def run_workload(
     for _ in range(ops_per_scenario):
         pid = rng.randrange(n_products) + 1
         t0 = time.perf_counter()
-        db.query(f"SELECT id, sku, name, price_cents, stock, rating_tenths FROM products WHERE id = {pid}")
+        db.query(
+            f"SELECT id, sku, name, price_cents, stock, rating_tenths FROM products WHERE id = {pid}"
+        )
         db.query(
             f"SELECT r.id, r.rating, r.title, u.name "
             f"FROM reviews r JOIN users u ON u.id = r.user_id "
@@ -527,13 +533,15 @@ def run_workload(
     # Pre-stock hot SKUs so every checkout commits cleanly across engines.
     db.begin()
     for hot_pid in range(1, min(25, n_products + 1)):
-        db.execute(
-            f"UPDATE products SET stock = 5000, in_stock = {bool_true} WHERE id = {hot_pid}"
-        )
+        db.execute(f"UPDATE products SET stock = 5000, in_stock = {bool_true} WHERE id = {hot_pid}")
     db.commit()
 
     for i in range(ops_per_scenario):
-        pid = (rng.randrange(min(20, n_products)) + 1) if rng.randrange(10) < 8 else (rng.randrange(n_products) + 1)
+        pid = (
+            (rng.randrange(min(20, n_products)) + 1)
+            if rng.randrange(10) < 8
+            else (rng.randrange(n_products) + 1)
+        )
         uid = rng.randrange(n_users) + 1
         ts = 1_765_000_000_000 + i * 100
         t0 = time.perf_counter()
@@ -646,7 +654,9 @@ def run_workload(
             "FROM order_items oi JOIN categories c ON c.id = oi.category_id "
             "GROUP BY c.name ORDER BY rev DESC"
         )
-        db.query("SELECT carrier, COUNT(*) AS cnt FROM shipments GROUP BY carrier ORDER BY cnt DESC")
+        db.query(
+            "SELECT carrier, COUNT(*) AS cnt FROM shipments GROUP BY carrier ORDER BY cnt DESC"
+        )
         db.query("SELECT COUNT(*) AS c FROM products WHERE stock <= 10")
         results["admin_htap_dashboard"].append((time.perf_counter() - t0) * 1000.0)
 
@@ -680,7 +690,10 @@ def export_otlp(endpoint: str, report: dict[str, Any]) -> None:
             "endTimeUnixNano": str(now_ns),
             "status": {"code": 1},
             "attributes": [
-                {"key": "benchmark.results_agree", "value": {"boolValue": bool(report["results_agree"])}},
+                {
+                    "key": "benchmark.results_agree",
+                    "value": {"boolValue": bool(report["results_agree"])},
+                },
             ],
         }
     ]
@@ -720,7 +733,9 @@ def export_otlp(endpoint: str, report: dict[str, Any]) -> None:
         "resourceSpans": [
             {
                 "resource": {
-                    "attributes": [{"key": "service.name", "value": {"stringValue": "eshop-crossdb-bench"}}]
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "eshop-crossdb-bench"}}
+                    ]
                 },
                 "scopeSpans": [{"scope": {"name": "rizzdb-bench"}, "spans": spans}],
             }
@@ -730,7 +745,9 @@ def export_otlp(endpoint: str, report: dict[str, Any]) -> None:
         "resourceMetrics": [
             {
                 "resource": {
-                    "attributes": [{"key": "service.name", "value": {"stringValue": "eshop-crossdb-bench"}}]
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "eshop-crossdb-bench"}}
+                    ]
                 },
                 "scopeMetrics": [
                     {

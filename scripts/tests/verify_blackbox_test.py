@@ -15,7 +15,9 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("verify_blackbox", ROOT / "scripts/verify-blackbox.py")
+spec = importlib.util.spec_from_file_location(
+    "verify_blackbox", ROOT / "scripts/verify-blackbox.py"
+)
 assert spec is not None and spec.loader is not None
 vb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vb)
@@ -61,8 +63,11 @@ class MainTest(unittest.TestCase):
 
         scenarios = {"a-fail": fails, "b-skip": skips, "c-pass": lambda: "fine"}
         out = io.StringIO()
-        with (mock.patch.object(vb, "psycopg", object()), mock.patch.dict(vb.SCENARIOS, scenarios, clear=True),
-              redirect_stdout(out)):
+        with (
+            mock.patch.object(vb, "psycopg", object()),
+            mock.patch.dict(vb.SCENARIOS, scenarios, clear=True),
+            redirect_stdout(out),
+        ):
             rc = vb.main(["--server-bin", __file__, "--seed", "7"])
         text = out.getvalue()
         self.assertEqual(rc, 1)

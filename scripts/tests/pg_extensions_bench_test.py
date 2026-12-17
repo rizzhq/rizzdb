@@ -29,15 +29,13 @@ class PgExtensionsBenchTest(unittest.TestCase):
             raise _FakeTransientError("serialization conflict")
 
         ticks = iter([10.0, 10.05])
-        committed, elapsed, retries, delta, exhausted, fatal = (
-            bench.execute_checkout_with_retries(
-                always_fail,
-                max_attempts=5,
-                retry_sleep_s=0.0,
-                retryable_errors=(_FakeTransientError,),
-                clock=lambda: next(ticks),
-                sleep_fn=lambda _s: None,
-            )
+        committed, elapsed, retries, delta, exhausted, fatal = bench.execute_checkout_with_retries(
+            always_fail,
+            max_attempts=5,
+            retry_sleep_s=0.0,
+            retryable_errors=(_FakeTransientError,),
+            clock=lambda: next(ticks),
+            sleep_fn=lambda _s: None,
         )
         self.assertFalse(committed)
         self.assertIsNone(elapsed)
@@ -76,15 +74,13 @@ class PgExtensionsBenchTest(unittest.TestCase):
             return expected_delta
 
         ticks = iter([1.0, 1.025])
-        committed, elapsed, retries, delta, exhausted, fatal = (
-            bench.execute_checkout_with_retries(
-                flaky_then_ok,
-                max_attempts=5,
-                retry_sleep_s=0.0,
-                retryable_errors=(_FakeTransientError,),
-                clock=lambda: next(ticks),
-                sleep_fn=lambda _s: None,
-            )
+        committed, elapsed, retries, delta, exhausted, fatal = bench.execute_checkout_with_retries(
+            flaky_then_ok,
+            max_attempts=5,
+            retry_sleep_s=0.0,
+            retryable_errors=(_FakeTransientError,),
+            clock=lambda: next(ticks),
+            sleep_fn=lambda _s: None,
         )
         self.assertTrue(committed)
         self.assertAlmostEqual(elapsed or 0.0, 25.0, places=3)
@@ -100,14 +96,12 @@ class PgExtensionsBenchTest(unittest.TestCase):
             attempts[0] += 1
             raise _FakeFatalError("missing product")
 
-        committed, elapsed, retries, delta, exhausted, fatal = (
-            bench.execute_checkout_with_retries(
-                fatal_fn,
-                max_attempts=5,
-                retry_sleep_s=0.0,
-                retryable_errors=(_FakeTransientError,),
-                sleep_fn=lambda _s: None,
-            )
+        committed, elapsed, retries, delta, exhausted, fatal = bench.execute_checkout_with_retries(
+            fatal_fn,
+            max_attempts=5,
+            retry_sleep_s=0.0,
+            retryable_errors=(_FakeTransientError,),
+            sleep_fn=lambda _s: None,
         )
         self.assertFalse(committed)
         self.assertIsNone(elapsed)
@@ -189,9 +183,7 @@ class PgExtensionsBenchTest(unittest.TestCase):
             total_stock=10,
             initial_orders_max_id=1,
         )
-        delta = bench.run_checkout_tx(
-            conn, pid=1, oid=2, iid_base=2, region="eu-west", week=2
-        )
+        delta = bench.run_checkout_tx(conn, pid=1, oid=2, iid_base=2, region="eu-west", week=2)
         expected.apply_checkout(delta)
 
         actual = bench.query_reconciliation_state(
@@ -269,7 +261,9 @@ class PgExtensionsBenchTest(unittest.TestCase):
         # Missing fingerprint on one participating system MUST fail agreement
         missing_results = {
             "rizzdb": {"fingerprints": dict(full_fps)},
-            "pg16": {"fingerprints": {k: v for k, v in full_fps.items() if k != "json_attr_filter"}},
+            "pg16": {
+                "fingerprints": {k: v for k, v in full_fps.items() if k != "json_attr_filter"}
+            },
         }
         missing = bench.verify_fingerprint_agreement(["rizzdb", "pg16"], missing_results)
         self.assertFalse(missing["all_agreed"])

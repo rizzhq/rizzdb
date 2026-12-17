@@ -105,9 +105,7 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 
 def resolve(repo: Path, rev: str) -> str:
-    out = git(
-        repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False
-    )
+    out = git(repo, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False)
     if out.returncode != 0:
         raise SystemExit(f"oracle-at: unknown commit {rev!r}")
     return out.stdout.strip()
@@ -141,11 +139,7 @@ def port(repo: Path, wt: Path, oracle: Oracle, oracle_rev: str) -> list[str]:
                 check=False,
             )
             if out.returncode != 0:
-                lines = [
-                    ln
-                    for ln in out.stderr.splitlines()
-                    if ln.strip() and "cleanly" not in ln
-                ]
+                lines = [ln for ln in out.stderr.splitlines() if ln.strip() and "cleanly" not in ln]
                 raise PortError(
                     f"the wiring of {intro[:9]} does not apply: " + "; ".join(lines[:4])
                 )
@@ -206,9 +200,7 @@ def run_commit(
         steps = port(repo, wt, oracle, args.oracle_rev)
     except PortError as e:
         return Outcome(sha, "port failed", str(e))
-    print(
-        f"[{sha[:9]}] port: {', '.join(steps) or 'oracle already present'}", flush=True
-    )
+    print(f"[{sha[:9]}] port: {', '.join(steps) or 'oracle already present'}", flush=True)
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(work_dir / f"target-{sha[:12]}")
     env.pop("RIZZDB_SEED", None)
@@ -303,15 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("oracle", choices=sorted(ORACLES))
     p.add_argument("commits", nargs="+", help="commits to run the oracle on, in order")
-    p.add_argument(
-        "--seeds", type=int, nargs="*", default=[], help="RIZZDB_SEED values"
-    )
-    p.add_argument(
-        "--filter", help="a nextest filterset (`-E`) narrowing the oracle's tests"
-    )
-    p.add_argument(
-        "--oracle-rev", default="HEAD", help="revision to take the oracle from"
-    )
+    p.add_argument("--seeds", type=int, nargs="*", default=[], help="RIZZDB_SEED values")
+    p.add_argument("--filter", help="a nextest filterset (`-E`) narrowing the oracle's tests")
+    p.add_argument("--oracle-rev", default="HEAD", help="revision to take the oracle from")
     p.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     p.add_argument("--show", type=int, default=10, help="findings printed per commit")
     args = p.parse_args(argv)

@@ -35,7 +35,9 @@ def fmt_latency_delta(before: float, after: float) -> str:
     return f"{compare.fmt_ms(before)} -> {compare.fmt_ms(after)} ({tag})"
 
 
-def fmt_rate_delta(before_rate: float, after_rate: float, before_p99: float, after_p99: float) -> str:
+def fmt_rate_delta(
+    before_rate: float, after_rate: float, before_p99: float, after_p99: float
+) -> str:
     ratio = after_rate / before_rate if before_rate > 0 else 1.0
     tag = f"**{ratio:.2f}x**" if ratio >= 1.05 else f"{ratio:.2f}x"
     return (
@@ -44,11 +46,15 @@ def fmt_rate_delta(before_rate: float, after_rate: float, before_p99: float, aft
     )
 
 
-def diff_reports(before_rows: list[dict], after_rows: list[dict], only_engines: list[str] | None = None) -> str:
+def diff_reports(
+    before_rows: list[dict], after_rows: list[dict], only_engines: list[str] | None = None
+) -> str:
     b_table, _, b_figs, _, b_conc = compare.collect(before_rows)
     a_table, _, a_figs, _, a_conc = compare.collect(after_rows)
     present = set(b_figs) | set(a_figs)
-    engines = [e for e in compare.ENGINES if e in present and (not only_engines or e in only_engines)]
+    engines = [
+        e for e in compare.ENGINES if e in present and (not only_engines or e in only_engines)
+    ]
     lines: list[str] = []
 
     for cls in compare.CLASSES:

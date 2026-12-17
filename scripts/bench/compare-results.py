@@ -172,10 +172,19 @@ def non_negative(text):
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--ordered", action="store_true", help="the query has an ORDER BY")
-    p.add_argument("--min-rows", type=non_negative, default=0, metavar="N",
-                   help="fail when either side has fewer than N rows (default 0)")
-    p.add_argument("--float-columns", default="", metavar="A,B",
-                   help="columns whose numbers compare with the float tolerance")
+    p.add_argument(
+        "--min-rows",
+        type=non_negative,
+        default=0,
+        metavar="N",
+        help="fail when either side has fewer than N rows (default 0)",
+    )
+    p.add_argument(
+        "--float-columns",
+        default="",
+        metavar="A,B",
+        help="columns whose numbers compare with the float tolerance",
+    )
     p.add_argument("left")
     p.add_argument("right")
     try:
@@ -190,13 +199,16 @@ def main(argv):
     float_columns = frozenset(c for c in args.float_columns.split(",") if c)
     unknown = sorted(float_columns - set(left[0]))
     if unknown:
-        print(f"compare-results: --float-columns: no column {', '.join(unknown)} in "
-              f"{args.left}", file=sys.stderr)
+        print(
+            f"compare-results: --float-columns: no column {', '.join(unknown)} in {args.left}",
+            file=sys.stderr,
+        )
         return 2
     diffs, rows = compare(left, right, args.ordered, float_columns)
     if min(len(left[1]), len(right[1])) < args.min_rows:
-        diffs.insert(0, f"too few rows: {len(left[1])} and {len(right[1])} "
-                        f"(at least {args.min_rows})")
+        diffs.insert(
+            0, f"too few rows: {len(left[1])} and {len(right[1])} (at least {args.min_rows})"
+        )
     if not diffs:
         print(f"equal: {rows} rows ({args.left} = {args.right})")
         return 0

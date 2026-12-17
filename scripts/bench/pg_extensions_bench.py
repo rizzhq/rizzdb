@@ -387,9 +387,7 @@ def reconcile_business_state(
     if actual.orphan_items != 0:
         mismatches.append(f"orphan order_items without order header: {actual.orphan_items}")
     if actual.wrong_line_count_orders != 0:
-        mismatches.append(
-            f"checkout orders with line count != 2: {actual.wrong_line_count_orders}"
-        )
+        mismatches.append(f"checkout orders with line count != 2: {actual.wrong_line_count_orders}")
 
     return {
         "ok": len(mismatches) == 0,
@@ -889,9 +887,7 @@ class MemorySampler:
         with self._lock:
             self.sample_count += 1
             self.peak_bytes = max(self.peak_bytes, cur)
-            self.phase_peak_bytes[self._phase] = max(
-                self.phase_peak_bytes.get(self._phase, 0), cur
-            )
+            self.phase_peak_bytes[self._phase] = max(self.phase_peak_bytes.get(self._phase, 0), cur)
         return cur
 
     def summary_mib(self) -> dict[str, Any]:
@@ -935,9 +931,7 @@ def generate_dataset(
         in_stock = stock > 0
         rating = 30 + rng.randrange(21)
         display = (
-            "oled"
-            if feat1 == "OLED" or feat2 == "OLED"
-            else DISPLAYS[rng.randrange(len(DISPLAYS))]
+            "oled" if feat1 == "OLED" or feat2 == "OLED" else DISPLAYS[rng.randrange(len(DISPLAYS))]
         )
         specs_obj = {
             "display": display,
@@ -947,9 +941,7 @@ def generate_dataset(
         }
         specs_json = json.dumps(specs_obj, separators=(",", ":"))
         sku = f"RZ-{cat_id:02d}-{pid:06d}"
-        products.append(
-            (pid, sku, name, cat_id, brand, price, stock, in_stock, rating, specs_json)
-        )
+        products.append((pid, sku, name, cat_id, brand, price, stock, in_stock, rating, specs_json))
         prod_meta.append((cat_id, price))
 
     orders: list[tuple[Any, ...]] = []
@@ -1156,7 +1148,9 @@ def setup_and_load(
             c.execute("CREATE INDEX idx_prod_specs ON products USING BITMAP (specs)")
             c.execute("CREATE INDEX idx_prod_fts ON products USING FULLTEXT (name)")
             c.execute("CREATE INDEX idx_ord_status ON orders USING BITMAP (status)")
-            c.execute("CREATE INDEX idx_oi_order ON order_items USING ORDERED (order_id ASC, id ASC)")
+            c.execute(
+                "CREATE INDEX idx_oi_order ON order_items USING ORDERED (order_id ASC, id ASC)"
+            )
             c.execute("CREATE INDEX idx_oi_cat ON order_items USING BITMAP (category_id)")
             c.execute("CHECKPOINT")
             c.execute("COMPACT TABLE products")
@@ -1164,10 +1158,10 @@ def setup_and_load(
             c.execute("COMPACT TABLE order_items")
             c.execute("CHECKPOINT")
         else:
+            c.execute("CREATE INDEX idx_prod_cat_price ON products (category_id, price_cents, id)")
             c.execute(
-                "CREATE INDEX idx_prod_cat_price ON products (category_id, price_cents, id)"
+                "CREATE INDEX idx_prod_specs_gin ON products USING GIN (specs jsonb_path_ops)"
             )
-            c.execute("CREATE INDEX idx_prod_specs_gin ON products USING GIN (specs jsonb_path_ops)")
             c.execute("CREATE INDEX idx_ord_status ON orders (status)")
             c.execute("CREATE INDEX idx_oi_order ON order_items (order_id, id)")
             c.execute("CREATE INDEX idx_oi_cat ON order_items (category_id)")
@@ -1182,7 +1176,9 @@ def setup_and_load(
                     "CREATE INDEX idx_prod_fts_gin ON products "
                     "USING GIN (to_tsvector('english', name))"
                 )
-                c.execute("CREATE INDEX idx_prod_name_trgm ON products USING GIN (name gin_trgm_ops)")
+                c.execute(
+                    "CREATE INDEX idx_prod_name_trgm ON products USING GIN (name gin_trgm_ops)"
+                )
             if engine == "pg_mooncake":
                 c.execute("CALL mooncake.create_table('orders_col', 'orders')")
                 c.execute("CALL mooncake.create_table('order_items_col', 'order_items')")
@@ -1437,7 +1433,7 @@ def run_benchmark_for_engine(
                 )
                 q_json_filter = (
                     "SELECT id, name, price_cents FROM products "
-                    "WHERE category_id = 1 AND specs @> '{\"display\":\"oled\"}'::jsonb "
+                    'WHERE category_id = 1 AND specs @> \'{"display":"oled"}\'::jsonb '
                     "ORDER BY price_cents ASC, id ASC LIMIT 20"
                 )
             else:
@@ -1468,7 +1464,7 @@ def run_benchmark_for_engine(
                 )
                 q_json_filter = (
                     "SELECT id, name, price_cents FROM products "
-                    "WHERE category_id = 1 AND specs @> '{\"display\":\"oled\"}'::jsonb "
+                    'WHERE category_id = 1 AND specs @> \'{"display":"oled"}\'::jsonb '
                     "ORDER BY price_cents ASC, id ASC LIMIT 20"
                 )
 
@@ -1497,7 +1493,7 @@ def run_benchmark_for_engine(
 
             if engine == "paradedb":
                 q_pdb_agg = (
-                    "SELECT pdb.agg('{\"terms\": {\"field\": \"brand\"}}') "
+                    'SELECT pdb.agg(\'{"terms": {"field": "brand"}}\') '
                     "FROM products WHERE name &&& 'oled ultrabook'"
                 )
                 stats_agg, _ = time_query(c, q_pdb_agg, reps=read_reps, warmup=2)
@@ -1746,14 +1742,14 @@ def run_benchmark_for_engine(
                     c.execute(
                         f"INSERT INTO products VALUES ({fresh_pid}, 'RZ-FRESH', "
                         f"'NordTech {unique_token} Ultrabook', 1, 'NordTech', 199900, 10, true, 50, "
-                        f"JSON '{{\"display\":\"oled\"}}')"
+                        f'JSON \'{{"display":"oled"}}\')'
                     )
                 else:
                     c.execute(
                         f"INSERT INTO products (id, sku, name, category_id, brand, price_cents, "
                         f"stock, in_stock, rating_tenths, specs) VALUES ({fresh_pid}, 'RZ-FRESH', "
                         f"'NordTech {unique_token} Ultrabook', 1, 'NordTech', 199900, 10, true, 50, "
-                        f"'{{\"display\":\"oled\"}}')"
+                        f'\'{{"display":"oled"}}\')'
                     )
                 t_fts_commit = time.perf_counter()
                 if engine == "rizzdb":

@@ -63,12 +63,8 @@ class BenchSmokeTests(unittest.TestCase):
             "queries": [{"name": "q", "p50_ms": 0.5, "hits": 3}],
             "update_per_doc_ms": 0.1,
         }
-        self.assertEqual(
-            mod.fts_metrics(fts), {"fts/q": 0.5, "fts/fts_update_docs": 0.1}
-        )
-        self.assertEqual(
-            mod.eshop_metrics({"warm_median_ms": [1.0, 2.0, 3.0]})["eshop/Q3"], 3.0
-        )
+        self.assertEqual(mod.fts_metrics(fts), {"fts/q": 0.5, "fts/fts_update_docs": 0.1})
+        self.assertEqual(mod.eshop_metrics({"warm_median_ms": [1.0, 2.0, 3.0]})["eshop/Q3"], 3.0)
 
     def test_sql_metrics_medians_plans_digests_and_errors(self) -> None:
         lines = [

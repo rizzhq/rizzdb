@@ -59,134 +59,372 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
         "C1",
         "Data Types & Domains",
         (
-            PciItem("Integers (INT2/INT4/INT8/BIGINT), FLOAT8, BOOL (PG input literals)", "full", "tests/pg_regress/int8.sql, float8.sql, boolean.sql"),
-            PciItem("Exact NUMERIC/DECIMAL(p, s) up to 38 digits + select_div_scale + AVG(numeric)", "full", "tests/pg_regress/numeric.sql, ISS-4zqk"),
-            PciItem("TEXT / VARCHAR / CHAR / BYTEA", "full", "tests/pg_regress/text.sql, strings.sql"),
-            PciItem("DATE & TIMESTAMP (microseconds, EXTRACT, DATE_TRUNC, 22007/22008)", "full", "tests/pg_regress/date.sql, timestamp.sql"),
-            PciItem("JSON / JSONB operators (->, ->>, negative array indexing, shredding)", "full", "tests/pg_regress/json.sql"),
-            PciItem("Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains", "unsupported", "planned:ISS-bkqg, planned:ISS-6bgk, planned:ISS-0023"),
+            PciItem(
+                "Integers (INT2/INT4/INT8/BIGINT), FLOAT8, BOOL (PG input literals)",
+                "full",
+                "tests/pg_regress/int8.sql, float8.sql, boolean.sql",
+            ),
+            PciItem(
+                "Exact NUMERIC/DECIMAL(p, s) up to 38 digits + select_div_scale + AVG(numeric)",
+                "full",
+                "tests/pg_regress/numeric.sql, ISS-4zqk",
+            ),
+            PciItem(
+                "TEXT / VARCHAR / CHAR / BYTEA", "full", "tests/pg_regress/text.sql, strings.sql"
+            ),
+            PciItem(
+                "DATE & TIMESTAMP (microseconds, EXTRACT, DATE_TRUNC, 22007/22008)",
+                "full",
+                "tests/pg_regress/date.sql, timestamp.sql",
+            ),
+            PciItem(
+                "JSON / JSONB operators (->, ->>, negative array indexing, shredding)",
+                "full",
+                "tests/pg_regress/json.sql",
+            ),
+            PciItem(
+                "Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains",
+                "unsupported",
+                "planned:ISS-bkqg, planned:ISS-6bgk, planned:ISS-0023",
+            ),
         ),
     ),
     PciCategory(
         "C2",
         "Expressions, Operators & Functions",
         (
-            PciItem("3VL boolean logic, IS [NOT] TRUE/FALSE/UNKNOWN, IS [NOT] DISTINCT FROM", "full", "tests/pg_regress/boolean.sql, expressions.sql"),
-            PciItem("CASE, COALESCE, NULLIF, GREATEST, LEAST, BETWEEN, IN / NOT IN", "full", "tests/pg_regress/case.sql, expressions.sql"),
-            PciItem("String functions (TRIM/LTRIM/RTRIM/BTRIM, SUBSTRING FROM/FOR, LEFT/RIGHT/REVERSE/REPLACE/REPEAT/CONCAT_WS/STRPOS)", "full", "tests/pg_regress/strings.sql, text.sql"),
-            PciItem("LIKE / ILIKE (default backslash escape & ESCAPE) + POSIX regex (~, ~*, !~, !~*, 2201B)", "full", "tests/pg_regress/strings.sql, regex.sql"),
-            PciItem("Math functions & casts (::, CAST, ROUND/FLOOR/CEIL/ABS/MOD/SQRT/POWER/EXP/LN)", "full", "tests/pg_regress/float8.sql, int8.sql"),
-            PciItem("PG formatting/crypto/array SRFs (format, to_char, unnest, generate_series)", "partial", "planned:ISS-bkqg"),
+            PciItem(
+                "3VL boolean logic, IS [NOT] TRUE/FALSE/UNKNOWN, IS [NOT] DISTINCT FROM",
+                "full",
+                "tests/pg_regress/boolean.sql, expressions.sql",
+            ),
+            PciItem(
+                "CASE, COALESCE, NULLIF, GREATEST, LEAST, BETWEEN, IN / NOT IN",
+                "full",
+                "tests/pg_regress/case.sql, expressions.sql",
+            ),
+            PciItem(
+                "String functions (TRIM/LTRIM/RTRIM/BTRIM, SUBSTRING FROM/FOR, LEFT/RIGHT/REVERSE/REPLACE/REPEAT/CONCAT_WS/STRPOS)",
+                "full",
+                "tests/pg_regress/strings.sql, text.sql",
+            ),
+            PciItem(
+                "LIKE / ILIKE (default backslash escape & ESCAPE) + POSIX regex (~, ~*, !~, !~*, 2201B)",
+                "full",
+                "tests/pg_regress/strings.sql, regex.sql",
+            ),
+            PciItem(
+                "Math functions & casts (::, CAST, ROUND/FLOOR/CEIL/ABS/MOD/SQRT/POWER/EXP/LN)",
+                "full",
+                "tests/pg_regress/float8.sql, int8.sql",
+            ),
+            PciItem(
+                "PG formatting/crypto/array SRFs (format, to_char, unnest, generate_series)",
+                "partial",
+                "planned:ISS-bkqg",
+            ),
         ),
     ),
     PciCategory(
         "C3",
         "DDL & Schema Management",
         (
-            PciItem("CREATE / DROP TABLE [IF [NOT] EXISTS] (with PK and PK-less tables)", "full", "ADR-0059, tests/pg_regress/constraints.sql"),
-            PciItem("ALTER TABLE ADD / DROP / RENAME COLUMN preserving constraints", "full", "verify-pg-compat.py"),
-            PciItem("CREATE / DROP [UNIQUE] INDEX (ORDERED, BITMAP, FULLTEXT)", "full", "ADR-0035, ADR-0052"),
-            PciItem("CREATE VIEW / MATERIALIZED VIEW & CREATE SCHEMA", "unsupported", "planned:ISS-hxbe, planned:ISS-6bgk"),
-            PciItem("Transactional DDL inside mixed DML BEGIN blocks", "partial", "ADR-0058, ISS-fdw8 (clean DDL-only supported; mixed DML+DDL rejected 25001)"),
+            PciItem(
+                "CREATE / DROP TABLE [IF [NOT] EXISTS] (with PK and PK-less tables)",
+                "full",
+                "ADR-0059, tests/pg_regress/constraints.sql",
+            ),
+            PciItem(
+                "ALTER TABLE ADD / DROP / RENAME COLUMN preserving constraints",
+                "full",
+                "verify-pg-compat.py",
+            ),
+            PciItem(
+                "CREATE / DROP [UNIQUE] INDEX (ORDERED, BITMAP, FULLTEXT)",
+                "full",
+                "ADR-0035, ADR-0052",
+            ),
+            PciItem(
+                "CREATE VIEW / MATERIALIZED VIEW & CREATE SCHEMA",
+                "unsupported",
+                "planned:ISS-hxbe, planned:ISS-6bgk",
+            ),
+            PciItem(
+                "Transactional DDL inside mixed DML BEGIN blocks",
+                "partial",
+                "ADR-0058, ISS-fdw8 (clean DDL-only supported; mixed DML+DDL rejected 25001)",
+            ),
         ),
     ),
     PciCategory(
         "C4",
         "Constraints & Integrity",
         (
-            PciItem("PRIMARY KEY (single & composite, auto NOT NULL), NOT NULL, DEFAULT", "full", "tests/pg_regress/constraints.sql"),
-            PciItem("UNIQUE constraints (single & composite, distinct NULL semantics, 23505)", "full", "tests/pg_regress/constraints.sql"),
-            PciItem("CHECK constraints (column & table, 3VL NULL passing, 23514)", "full", "tests/pg_regress/constraints.sql"),
-            PciItem("FOREIGN KEY (RESTRICT, NO ACTION, CASCADE, SET NULL on DELETE/UPDATE, composite MATCH SIMPLE, 23001/23503)", "full", "tests/pg_regress/foreign_key.sql, tests/pg_isolation/fk-*.spec"),
-            PciItem("DEFERRABLE / EXCLUDE / INHERITS / PARTITION BY constraints", "unsupported", "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:ISS-0020"),
+            PciItem(
+                "PRIMARY KEY (single & composite, auto NOT NULL), NOT NULL, DEFAULT",
+                "full",
+                "tests/pg_regress/constraints.sql",
+            ),
+            PciItem(
+                "UNIQUE constraints (single & composite, distinct NULL semantics, 23505)",
+                "full",
+                "tests/pg_regress/constraints.sql",
+            ),
+            PciItem(
+                "CHECK constraints (column & table, 3VL NULL passing, 23514)",
+                "full",
+                "tests/pg_regress/constraints.sql",
+            ),
+            PciItem(
+                "FOREIGN KEY (RESTRICT, NO ACTION, CASCADE, SET NULL on DELETE/UPDATE, composite MATCH SIMPLE, 23001/23503)",
+                "full",
+                "tests/pg_regress/foreign_key.sql, tests/pg_isolation/fk-*.spec",
+            ),
+            PciItem(
+                "DEFERRABLE / EXCLUDE / INHERITS / PARTITION BY constraints",
+                "unsupported",
+                "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:ISS-0020",
+            ),
         ),
     ),
     PciCategory(
         "C5",
         "DML, Upsert & Bulk Load",
         (
-            PciItem("INSERT VALUES (multi-row, expressions, DEFAULT), INSERT ... SELECT", "full", "tests/pg_regress/insert.sql"),
-            PciItem("UPDATE & DELETE (expressions, DEFAULT, statement atomicity, DQE-verified)", "full", "tests/pg_regress/update.sql, delete.sql, sqlancer_oracles.py"),
-            PciItem("INSERT ... ON CONFLICT DO NOTHING / DO UPDATE (EXCLUDED.*, WHERE, 21000)", "full", "tests/pg_regress/insert_conflict.sql"),
-            PciItem("RETURNING on INSERT / UPDATE / DELETE", "full", "tests/pg_regress/returning.sql"),
-            PciItem("TRUNCATE TABLE preserving schema, constraints, and indexes", "full", "tests/pg_regress/truncate.sql"),
-            PciItem("COPY FROM STDIN (text & CSV, DELIMITER, HEADER, NULL, atomic rollback)", "full", "tests/pg_regress/copy2.sql"),
-            PciItem("COPY TO STDOUT, COPY BINARY, UPDATE ... FROM, DELETE ... USING", "unsupported", "planned:ISS-6bgk, non-goal:update-from, non-goal:copy-binary"),
+            PciItem(
+                "INSERT VALUES (multi-row, expressions, DEFAULT), INSERT ... SELECT",
+                "full",
+                "tests/pg_regress/insert.sql",
+            ),
+            PciItem(
+                "UPDATE & DELETE (expressions, DEFAULT, statement atomicity, DQE-verified)",
+                "full",
+                "tests/pg_regress/update.sql, delete.sql, sqlancer_oracles.py",
+            ),
+            PciItem(
+                "INSERT ... ON CONFLICT DO NOTHING / DO UPDATE (EXCLUDED.*, WHERE, 21000)",
+                "full",
+                "tests/pg_regress/insert_conflict.sql",
+            ),
+            PciItem(
+                "RETURNING on INSERT / UPDATE / DELETE", "full", "tests/pg_regress/returning.sql"
+            ),
+            PciItem(
+                "TRUNCATE TABLE preserving schema, constraints, and indexes",
+                "full",
+                "tests/pg_regress/truncate.sql",
+            ),
+            PciItem(
+                "COPY FROM STDIN (text & CSV, DELIMITER, HEADER, NULL, atomic rollback)",
+                "full",
+                "tests/pg_regress/copy2.sql",
+            ),
+            PciItem(
+                "COPY TO STDOUT, COPY BINARY, UPDATE ... FROM, DELETE ... USING",
+                "unsupported",
+                "planned:ISS-6bgk, non-goal:update-from, non-goal:copy-binary",
+            ),
         ),
     ),
     PciCategory(
         "C6",
         "Queries, Joins, CTEs & Subqueries",
         (
-            PciItem("SELECT, WHERE, ORDER BY (ASC/DESC, NULLS FIRST/LAST, expressions, ordinals), LIMIT/OFFSET", "full", "tests/pg_regress/select.sql, limit.sql"),
-            PciItem("INNER / LEFT / CROSS joins, multi-way & self-joins, complex INNER ON expressions", "full", "tests/pg_regress/join.sql, tpch_tiny.sql"),
-            PciItem("Non-recursive WITH CTEs (chained, reused, column aliases)", "full", "tests/pg_regress/with.sql"),
-            PciItem("Scalar subqueries (21000), IN/NOT IN (3VL), uncorrelated EXISTS, derived tables", "full", "tests/pg_regress/subselect.sql"),
-            PciItem("RIGHT / FULL OUTER JOIN, LATERAL, general correlated subqueries, WITH RECURSIVE", "unsupported", "planned:ISS-xwph, planned:ISS-hxbe"),
+            PciItem(
+                "SELECT, WHERE, ORDER BY (ASC/DESC, NULLS FIRST/LAST, expressions, ordinals), LIMIT/OFFSET",
+                "full",
+                "tests/pg_regress/select.sql, limit.sql",
+            ),
+            PciItem(
+                "INNER / LEFT / CROSS joins, multi-way & self-joins, complex INNER ON expressions",
+                "full",
+                "tests/pg_regress/join.sql, tpch_tiny.sql",
+            ),
+            PciItem(
+                "Non-recursive WITH CTEs (chained, reused, column aliases)",
+                "full",
+                "tests/pg_regress/with.sql",
+            ),
+            PciItem(
+                "Scalar subqueries (21000), IN/NOT IN (3VL), uncorrelated EXISTS, derived tables",
+                "full",
+                "tests/pg_regress/subselect.sql",
+            ),
+            PciItem(
+                "RIGHT / FULL OUTER JOIN, LATERAL, general correlated subqueries, WITH RECURSIVE",
+                "unsupported",
+                "planned:ISS-xwph, planned:ISS-hxbe",
+            ),
         ),
     ),
     PciCategory(
         "C7",
         "Aggregation, Grouping & Set Operations",
         (
-            PciItem("COUNT(*)/COUNT(col)/DISTINCT, SUM, AVG (exact NUMERIC), MIN, MAX", "full", "tests/pg_regress/aggregates.sql, tpch_tiny.sql"),
-            PciItem("GROUP BY (multi-column, expressions, NULL group) + HAVING (grouped & ungrouped)", "full", "tests/pg_regress/select_having.sql"),
-            PciItem("SELECT DISTINCT (single, multi-column, NULL collapse, LIMIT/OFFSET)", "full", "tests/pg_regress/select_distinct.sql"),
-            PciItem("UNION & UNION ALL (NULL deduplication, ORDER BY, LIMIT)", "full", "tests/pg_regress/union.sql"),
-            PciItem("INTERSECT / EXCEPT, GROUPING SETS/ROLLUP/CUBE, Window functions (OVER)", "unsupported", "planned:ISS-hxbe, planned:ISS-tqcm"),
+            PciItem(
+                "COUNT(*)/COUNT(col)/DISTINCT, SUM, AVG (exact NUMERIC), MIN, MAX",
+                "full",
+                "tests/pg_regress/aggregates.sql, tpch_tiny.sql",
+            ),
+            PciItem(
+                "GROUP BY (multi-column, expressions, NULL group) + HAVING (grouped & ungrouped)",
+                "full",
+                "tests/pg_regress/select_having.sql",
+            ),
+            PciItem(
+                "SELECT DISTINCT (single, multi-column, NULL collapse, LIMIT/OFFSET)",
+                "full",
+                "tests/pg_regress/select_distinct.sql",
+            ),
+            PciItem(
+                "UNION & UNION ALL (NULL deduplication, ORDER BY, LIMIT)",
+                "full",
+                "tests/pg_regress/union.sql",
+            ),
+            PciItem(
+                "INTERSECT / EXCEPT, GROUPING SETS/ROLLUP/CUBE, Window functions (OVER)",
+                "unsupported",
+                "planned:ISS-hxbe, planned:ISS-tqcm",
+            ),
         ),
     ),
     PciCategory(
         "C8",
         "Transactions, MVCC & Savepoints",
         (
-            PciItem("Explicit BEGIN/COMMIT/ROLLBACK + 25P02 aborted-txn rejection", "full", "tests/pg_regress/transactions.sql"),
-            PciItem("Implicit transaction atomicity for Simple Query batches & Extended Query pipelines", "full", "ISS-f3ny, verify-pg-compat.py"),
-            PciItem("SAVEPOINT, RELEASE, ROLLBACK TO SAVEPOINT (nested, shadowed, case-sensitive quoted names)", "full", "ISS-rqyp, tests/pg_regress/transactions.sql"),
-            PciItem("Snapshot Isolation (G0, G1a, G1b, G1c, OTV, PMP, P4 40001, G-single, G-SIa, G-SIb + Elle + SIGKILL)", "full", "scripts/hermitage_elle.py, tests/pg_isolation/*.spec"),
-            PciItem("SERIALIZABLE (SSI), READ COMMITTED row locks (FOR UPDATE), 2PC (PREPARE TRANSACTION)", "unsupported", "planned:ISS-0023, non-goal:read-committed-row-locks"),
+            PciItem(
+                "Explicit BEGIN/COMMIT/ROLLBACK + 25P02 aborted-txn rejection",
+                "full",
+                "tests/pg_regress/transactions.sql",
+            ),
+            PciItem(
+                "Implicit transaction atomicity for Simple Query batches & Extended Query pipelines",
+                "full",
+                "ISS-f3ny, verify-pg-compat.py",
+            ),
+            PciItem(
+                "SAVEPOINT, RELEASE, ROLLBACK TO SAVEPOINT (nested, shadowed, case-sensitive quoted names)",
+                "full",
+                "ISS-rqyp, tests/pg_regress/transactions.sql",
+            ),
+            PciItem(
+                "Snapshot Isolation (G0, G1a, G1b, G1c, OTV, PMP, P4 40001, G-single, G-SIa, G-SIb + Elle + SIGKILL)",
+                "full",
+                "scripts/hermitage_elle.py, tests/pg_isolation/*.spec",
+            ),
+            PciItem(
+                "SERIALIZABLE (SSI), READ COMMITTED row locks (FOR UPDATE), 2PC (PREPARE TRANSACTION)",
+                "unsupported",
+                "planned:ISS-0023, non-goal:read-committed-row-locks",
+            ),
         ),
     ),
     PciCategory(
         "C9",
         "Wire Protocol (pgwire), Poolers & Auth",
         (
-            PciItem("PostgreSQL v3.0 Simple & Extended Query (Parse/Bind/Describe/Execute/Sync), streaming DataRow", "full", "crates/rizzdb-server/src/protocol.rs"),
-            PciItem("Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC + Parse OID hints", "full", "ISS-xeye, verify-pg-compat.py"),
-            PciItem("SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest", "full", "ADR-0055"),
-            PciItem("Pooler commands (SET, SHOW, RESET ALL, DISCARD ALL, DEALLOCATE) + exact Class 22/23/25/40/42 SQLSTATEs", "full", "wire.rs, verify-orm-compat.py"),
-            PciItem("LISTEN / NOTIFY / UNLISTEN & PostgreSQL logical replication protocol", "unsupported", "non-goal:pg-pubsub-replication"),
+            PciItem(
+                "PostgreSQL v3.0 Simple & Extended Query (Parse/Bind/Describe/Execute/Sync), streaming DataRow",
+                "full",
+                "crates/rizzdb-server/src/protocol.rs",
+            ),
+            PciItem(
+                "Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC + Parse OID hints",
+                "full",
+                "ISS-xeye, verify-pg-compat.py",
+            ),
+            PciItem(
+                "SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest", "full", "ADR-0055"
+            ),
+            PciItem(
+                "Pooler commands (SET, SHOW, RESET ALL, DISCARD ALL, DEALLOCATE) + exact Class 22/23/25/40/42 SQLSTATEs",
+                "full",
+                "wire.rs, verify-orm-compat.py",
+            ),
+            PciItem(
+                "LISTEN / NOTIFY / UNLISTEN & PostgreSQL logical replication protocol",
+                "unsupported",
+                "non-goal:pg-pubsub-replication",
+            ),
         ),
     ),
     PciCategory(
         "C10",
         "System Catalogs & Introspection",
         (
-            PciItem("Virtual pg_catalog (pg_class, pg_attribute, pg_constraint, pg_index, pg_namespace, pg_type, pg_attrdef)", "full", "ADR-0057"),
-            PciItem("information_schema (tables, columns, table_constraints, key_column_usage)", "full", "ADR-0057, sqlancer_oracles.py"),
-            PciItem("regclass casts, to_regtype/to_regclass, psql \\dt / \\d / \\di / \\dn reflection", "full", "verify-orm-compat.py"),
-            PciItem("SQLAlchemy inspect() & Drizzle introspection compatibility", "full", "verify-orm-compat.py (322/322 passed)"),
-            PciItem("Full pg_proc / pg_rewrite / pg_statistic / pg_locks parity", "partial", "ADR-0057 (curated subset)"),
+            PciItem(
+                "Virtual pg_catalog (pg_class, pg_attribute, pg_constraint, pg_index, pg_namespace, pg_type, pg_attrdef)",
+                "full",
+                "ADR-0057",
+            ),
+            PciItem(
+                "information_schema (tables, columns, table_constraints, key_column_usage)",
+                "full",
+                "ADR-0057, sqlancer_oracles.py",
+            ),
+            PciItem(
+                "regclass casts, to_regtype/to_regclass, psql \\dt / \\d / \\di / \\dn reflection",
+                "full",
+                "verify-orm-compat.py",
+            ),
+            PciItem(
+                "SQLAlchemy inspect() & Drizzle introspection compatibility",
+                "full",
+                "verify-orm-compat.py (322/322 passed)",
+            ),
+            PciItem(
+                "Full pg_proc / pg_rewrite / pg_statistic / pg_locks parity",
+                "partial",
+                "ADR-0057 (curated subset)",
+            ),
         ),
     ),
     PciCategory(
         "C11",
         "Indexes & Storage Capabilities",
         (
-            PciItem("Primary key B-tree/LSM & PK-less RowId MVCC storage (row and column layouts)", "full", "ADR-0035, ADR-0059"),
-            PciItem("Secondary UNIQUE & ORDERED indexes with range/Top-N pushdown", "full", "verify-pg-compat.py"),
-            PciItem("BITMAP / JSON BITMAP & FULLTEXT (Block-Max WAND BM25) indexes", "full", "ADR-0052"),
-            PciItem("Expression indexes, partial indexes (WHERE), GIN/GiST/BRIN", "unsupported", "planned:ISS-0022, non-goal:partial-unique-index"),
+            PciItem(
+                "Primary key B-tree/LSM & PK-less RowId MVCC storage (row and column layouts)",
+                "full",
+                "ADR-0035, ADR-0059",
+            ),
+            PciItem(
+                "Secondary UNIQUE & ORDERED indexes with range/Top-N pushdown",
+                "full",
+                "verify-pg-compat.py",
+            ),
+            PciItem(
+                "BITMAP / JSON BITMAP & FULLTEXT (Block-Max WAND BM25) indexes", "full", "ADR-0052"
+            ),
+            PciItem(
+                "Expression indexes, partial indexes (WHERE), GIN/GiST/BRIN",
+                "unsupported",
+                "planned:ISS-0022, non-goal:partial-unique-index",
+            ),
         ),
     ),
     PciCategory(
         "C12",
         "Ecosystem ORMs, Drivers & Procedural",
         (
-            PciItem("psycopg 3 (+ psycopg_pool, binary, pipelining, COPY) & psql 19", "full", "verify-orm-compat.py"),
-            PciItem("SQLAlchemy 2.x ORM + upstream sqlalchemy.testing.suite (32 classes, 284 passed)", "full", "verify-orm-compat.py"),
-            PciItem("Drizzle ORM 0.45 (Node.js/pg) & Rust sqlx::PgPool", "full", "verify-orm-compat.py"),
-            PciItem("PL/pgSQL, SQL triggers, rules, stored procedures, C extensions (.so)", "unsupported", "non-goal:plpgsql, non-goal:trigger, non-goal:rules"),
+            PciItem(
+                "psycopg 3 (+ psycopg_pool, binary, pipelining, COPY) & psql 19",
+                "full",
+                "verify-orm-compat.py",
+            ),
+            PciItem(
+                "SQLAlchemy 2.x ORM + upstream sqlalchemy.testing.suite (32 classes, 284 passed)",
+                "full",
+                "verify-orm-compat.py",
+            ),
+            PciItem(
+                "Drizzle ORM 0.45 (Node.js/pg) & Rust sqlx::PgPool", "full", "verify-orm-compat.py"
+            ),
+            PciItem(
+                "PL/pgSQL, SQL triggers, rules, stored procedures, C extensions (.so)",
+                "unsupported",
+                "non-goal:plpgsql, non-goal:trigger, non-goal:rules",
+            ),
         ),
     ),
 )
@@ -302,7 +540,9 @@ def format_markdown(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Evaluate RizzDB 12-category PCI scorecard & skip manifest.")
+    ap = argparse.ArgumentParser(
+        description="Evaluate RizzDB 12-category PCI scorecard & skip manifest."
+    )
     ap.add_argument("--markdown", action="store_true", help="Print Markdown scorecard table")
     ap.add_argument("--json", type=Path, default=None, help="Optional path to write JSON report")
     args = ap.parse_args(argv)

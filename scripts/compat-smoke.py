@@ -89,10 +89,25 @@ def smoke_commands(server: Path, pg_bin: Path, major: int) -> list[list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Short pg-compat and orm-compat smoke.")
-    ap.add_argument("--require", action="store_true", help="fail instead of skipping when a prerequisite is missing")
-    ap.add_argument("--pg-bin", help=f"PostgreSQL binaries (default: /usr/lib/postgresql/{PG_MAJOR}/bin)")
-    ap.add_argument("--expect-pg-major", type=int, default=PG_MAJOR, help=f"PostgreSQL major version (default {PG_MAJOR})")
-    ap.add_argument("--server-bin", type=Path, help="a built rizzdb-server (default: build target/debug/rizzdb-server)")
+    ap.add_argument(
+        "--require",
+        action="store_true",
+        help="fail instead of skipping when a prerequisite is missing",
+    )
+    ap.add_argument(
+        "--pg-bin", help=f"PostgreSQL binaries (default: /usr/lib/postgresql/{PG_MAJOR}/bin)"
+    )
+    ap.add_argument(
+        "--expect-pg-major",
+        type=int,
+        default=PG_MAJOR,
+        help=f"PostgreSQL major version (default {PG_MAJOR})",
+    )
+    ap.add_argument(
+        "--server-bin",
+        type=Path,
+        help="a built rizzdb-server (default: build target/debug/rizzdb-server)",
+    )
     args = ap.parse_args(argv)
 
     pg_bin = pg_bin_dir(args.pg_bin, args.expect_pg_major)
