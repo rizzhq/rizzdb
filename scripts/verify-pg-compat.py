@@ -36,7 +36,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -1069,89 +1068,9 @@ def run_isolation(
     res = SuiteResult(name="isolation")
     t0 = time.monotonic()
 
-    def reset_kv() -> None:
-        with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
-            c.execute("DROP TABLE IF EXISTS herm")
-            c.execute("CREATE TABLE herm (id BIGINT PRIMARY KEY, val BIGINT)")
-            c.execute("INSERT INTO herm VALUES (1, 10), (2, 20)")
-
-    # G1a: Aborted read
-    reset_kv()
-    with (
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
-    ):
-        c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
-        v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
-        c1.rollback()
-        c2.commit()
-    if v == 10:
-        res.ok()
-    else:
-        res.fail("G1a", f"saw uncommitted val={v}, expected 10")
-
-    # G1b: Intermediate read
-    reset_kv()
-    with (
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
-    ):
-        c1.execute("UPDATE herm SET val = 101 WHERE id = 1")
-        v = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
-        c1.execute("UPDATE herm SET val = 102 WHERE id = 1")
-        c1.commit()
-        c2.commit()
-    if v == 10:
-        res.ok()
-    else:
-        res.fail("G1b", f"saw intermediate val={v}, expected 10")
-
-    # P4: Lost Update prevented with SQLSTATE 40001 (ADR-0082: c2 blocks on c1's row lock)
-    reset_kv()
-    with (
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
-    ):
-        _ = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()
-        _ = c2.execute("SELECT val FROM herm WHERE id = 1").fetchone()
-        c1.execute("UPDATE herm SET val = 11 WHERE id = 1")
-        c2_state = None
-
-        def _c2_update() -> None:
-            nonlocal c2_state
-            try:
-                c2.execute("UPDATE herm SET val = 12 WHERE id = 1")
-                c2.commit()
-            except psycopg_mod.Error as exc:
-                c2_state = exc.sqlstate
-                c2.rollback()
-
-        t_c2 = threading.Thread(target=_c2_update)
-        t_c2.start()
-        time.sleep(0.05)
-        c1.commit()
-        t_c2.join(timeout=10.0)
-    if c2_state == "40001":
-        res.ok()
-    else:
-        res.fail("P4", f"expected SQLSTATE 40001 on concurrent update, got {c2_state!r}")
-
-    # G-single: Read Skew prevented under Snapshot Isolation
-    reset_kv()
-    with (
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c1,
-        psycopg_mod.connect(rizz_dsn, autocommit=False) as c2,
-    ):
-        v1 = c1.execute("SELECT val FROM herm WHERE id = 1").fetchone()[0]
-        c2.execute("UPDATE herm SET val = 15 WHERE id = 1")
-        c2.execute("UPDATE herm SET val = 25 WHERE id = 2")
-        c2.commit()
-        v2 = c1.execute("SELECT val FROM herm WHERE id = 2").fetchone()[0]
-        c1.commit()
-    if (v1, v2) == (10, 20):
-        res.ok()
-    else:
-        res.fail("G-single", f"read skew: saw ({v1}, {v2}), expected (10, 20)")
+    # Hermitage SI anomaly checks (G0, G1a, G1b, G1c, PMP, OTV, P4, G-single, G2-item, G2,
+    # FOR UPDATE, FOR SHARE) run below via `hermitage_elle.run_hermitage_suite` on both `row`
+    # and `column` storages.
 
     # Concurrent parent DELETE vs. child INSERT across RESTRICT, CASCADE, SET NULL & row/column
     for storage in ("row", "column"):

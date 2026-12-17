@@ -123,8 +123,8 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom
-      - name: cargo check (shuttle)
-        run: cargo check -p rizzdb-txn --lib --profile test
+      - name: cargo test (shuttle)
+        run: cargo test -p rizzdb-txn --lib shuttle_
         env:
           RUSTFLAGS: --cfg shuttle -D warnings
           CARGO_TARGET_DIR: target/shuttle

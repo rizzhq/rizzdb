@@ -31,7 +31,7 @@ use rizzdb_sync::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, wri
 /// most a few engines' steps at once.
 type Depths = Vec<(usize, u32)>;
 
-#[cfg(not(loom))]
+#[cfg(not(any(loom, shuttle)))]
 // thread-local: the engine gates this thread holds (a property of the thread).
 std::thread_local! {
     static GATE_DEPTH: RefCell<Depths> = const { RefCell::new(Vec::new()) };
@@ -40,6 +40,11 @@ std::thread_local! {
 // thread-local: the engine gates this thread holds (a property of the thread).
 loom::thread_local! {
     static GATE_DEPTH: RefCell<Depths> = RefCell::new(Vec::new());
+}
+#[cfg(all(shuttle, not(loom)))]
+// thread-local: the engine gates this thread holds (a property of the thread).
+shuttle::thread_local! {
+    static GATE_DEPTH: RefCell<Depths> = const { RefCell::new(Vec::new()) };
 }
 
 /// This thread's depth in the engine keyed `key` (0: it does not hold that gate).
