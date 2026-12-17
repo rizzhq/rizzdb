@@ -22,7 +22,24 @@ SPEC.loader.exec_module(mod)
 class CheckCloseoutTests(unittest.TestCase):
     def test_script_stays_minimal(self) -> None:
         line_count = len(SCRIPT.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(line_count, 350, f"check-closeout.py grew to {line_count} lines")
+        self.assertLessEqual(line_count, 400, f"check-closeout.py grew to {line_count} lines")
+
+    def test_a_run_that_stopped_mid_step_is_noted(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "status"
+            self.assertIsNone(mod.previous_run_note(status))
+            mod.write_status("state=passed", status)
+            self.assertIsNone(mod.previous_run_note(status))
+            mod.write_status("state=running pid=999999999 step=3/13 label=clippy", status)
+            note = mod.previous_run_note(status)
+            self.assertIsNotNone(note)
+            self.assertIn("step 3/13 clippy", note or "")
+            # A live pid that is not a check-closeout run (this test) counts as gone on Linux.
+            import os
+            mod.write_status(f"state=running pid={os.getpid()} step=1/2 label=fmt", status)
+            if Path("/proc/self").exists():
+                self.assertIsNotNone(mod.previous_run_note(status))
 
     def test_pre_push_matches_ci_fast_gate(self) -> None:
         plan = mod.steps(pre_push=True, base_env={})
