@@ -1,7 +1,7 @@
 ---
 id: MS-0039
 title: "Commit path: prepared index deltas, chunked transactions, row locks"
-status: planned
+status: active
 created: 2026-12-15
 ---
 

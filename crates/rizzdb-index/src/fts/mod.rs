@@ -240,12 +240,12 @@ pub(super) enum DeltaPositions {
 }
 
 impl DeltaPositions {
-    fn singleton(doc_id: u32, positions: &[u32]) -> Self {
+    fn singleton_owned(doc_id: u32, positions: Vec<u32>) -> Self {
         if positions.len() == 1 {
             Self::One(doc_id, positions[0])
         } else {
             let mut m = BTreeMap::new();
-            m.insert(doc_id, positions.to_vec());
+            m.insert(doc_id, positions);
             Self::Many(m)
         }
     }
@@ -263,20 +263,20 @@ impl DeltaPositions {
         Self::Many(m)
     }
 
-    fn insert(&mut self, doc_id: u32, positions: &[u32]) {
+    fn insert_owned(&mut self, doc_id: u32, positions: Vec<u32>) {
         match self {
             Self::One(prev_d, prev_p) => {
                 if *prev_d == doc_id {
-                    *self = Self::singleton(doc_id, positions);
+                    *self = Self::singleton_owned(doc_id, positions);
                 } else {
                     let mut m = BTreeMap::new();
                     m.insert(*prev_d, vec![*prev_p]);
-                    m.insert(doc_id, positions.to_vec());
+                    m.insert(doc_id, positions);
                     *self = Self::Many(m);
                 }
             }
             Self::Many(m) => {
-                m.insert(doc_id, positions.to_vec());
+                m.insert(doc_id, positions);
             }
         }
     }
@@ -335,6 +335,10 @@ pub(super) struct DeltaAllPosting {
 
 impl DeltaAllPosting {
     pub(super) fn singleton(doc_id: u32, positions: &[u32]) -> Self {
+        Self::singleton_owned(doc_id, positions.to_vec())
+    }
+
+    pub(super) fn singleton_owned(doc_id: u32, positions: Vec<u32>) -> Self {
         let tf = positions.len().min(u16::MAX as usize) as u16;
         let extra_tf = if tf >= 2 {
             let mut m = BTreeMap::new();
@@ -346,11 +350,15 @@ impl DeltaAllPosting {
         Self {
             docs: PostingSet::One(doc_id),
             extra_tf,
-            positions: DeltaPositions::singleton(doc_id, positions),
+            positions: DeltaPositions::singleton_owned(doc_id, positions),
         }
     }
 
     fn insert(&mut self, doc_id: u32, positions: &[u32]) {
+        self.insert_owned(doc_id, positions.to_vec());
+    }
+
+    fn insert_owned(&mut self, doc_id: u32, positions: Vec<u32>) {
         self.docs.insert(doc_id);
         let tf = positions.len().min(u16::MAX as usize) as u16;
         if tf >= 2 {
@@ -363,7 +371,7 @@ impl DeltaAllPosting {
                 self.extra_tf = None;
             }
         }
-        self.positions.insert(doc_id, positions);
+        self.positions.insert_owned(doc_id, positions);
     }
 
     fn remove(&mut self, doc_id: u32) -> bool {
@@ -544,8 +552,6 @@ impl FtsQueryFilter {
 #[derive(Default)]
 pub struct FtsInsertScratch {
     tok: TokenizeScratch,
-    doc_terms: Vec<TermKey>,
-    body_terms: Vec<TermKey>,
     pos_buf: Vec<u32>,
 }
 
@@ -626,25 +632,37 @@ impl FtsIndex {
         );
         key
     }
+}
 
-    /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
-    pub fn insert_doc(&mut self, doc_id: u32, title: &str, body: &str) {
-        let mut scratch = FtsInsertScratch::default();
-        self.insert_doc_with_scratch(doc_id, title, body, &mut scratch);
-    }
+/// One pre-tokenized term entry produced during commit preparation outside the global commit lock.
+#[derive(Clone, Debug)]
+pub struct PreparedFtsTerm {
+    /// Normalized term key.
+    pub term: TermKey,
+    /// Sorted token positions across title and body.
+    pub positions: Vec<u32>,
+    /// Occurrences in the title field (`0` for body-only terms).
+    pub tf_title: u16,
+}
 
-    /// Inserts or replaces document `doc_id` reusing caller-owned tokenization buffers across
-    /// batched commits.
-    pub fn insert_doc_with_scratch(
-        &mut self,
-        doc_id: u32,
-        title: &str,
-        body: &str,
-        scratch: &mut FtsInsertScratch,
-    ) {
-        if self.doc_len(doc_id) > 0 {
-            self.remove_doc(doc_id);
-        }
+/// Pre-tokenized document delta ready to install into [`FtsIndex`] without tokenizing under the
+/// global commit lock.
+#[derive(Clone, Debug)]
+pub struct PreparedFtsDoc {
+    /// Clamped document length (`>= 1`, `<= u16::MAX`).
+    pub doc_len: u16,
+    /// Distinct terms, with all title terms (`tf_title > 0`) ordered first.
+    pub terms: Vec<PreparedFtsTerm>,
+    /// Number of leading entries in `terms` with `tf_title > 0`.
+    pub title_count: u32,
+    /// Approximate heap memory bytes occupied by this prepared document.
+    pub approx_bytes: usize,
+}
+
+impl PreparedFtsDoc {
+    /// Tokenizes, sorts, deduplicates, and groups `title` and `body` into a [`PreparedFtsDoc`]
+    /// reusing `scratch`.
+    pub fn from_text(title: &str, body: &str, scratch: &mut FtsInsertScratch) -> Self {
         scratch.tok.clear();
         let title_slots = scratch.tok.tokenize_field(title, true, 0);
         let body_base = if title_slots > 0 {
@@ -671,51 +689,107 @@ impl FtsIndex {
                     == tok_buf[earlier.1 as usize..earlier.2 as usize]
         });
 
-        scratch.doc_terms.clear();
-        scratch.body_terms.clear();
+        let mut title_terms: Vec<PreparedFtsTerm> = Vec::new();
+        let mut body_terms: Vec<PreparedFtsTerm> = Vec::new();
+        let mut approx_bytes = 64usize;
 
         let mut i = 0usize;
         while i < scratch.tok.doc_tokens.len() {
             let (h, s, e, _, _) = scratch.tok.doc_tokens[i];
             let tok = &scratch.tok.tok_buf[s as usize..e as usize];
-            scratch.pos_buf.clear();
+            let mut positions = Vec::new();
             let mut tf_title: u32 = 0;
             while i < scratch.tok.doc_tokens.len() {
                 let (h2, s2, e2, pos, is_title) = scratch.tok.doc_tokens[i];
                 if h2 != h || &scratch.tok.tok_buf[s2 as usize..e2 as usize] != tok {
                     break;
                 }
-                scratch.pos_buf.push(pos);
+                positions.push(pos);
                 if is_title {
                     tf_title = tf_title.saturating_add(1);
                 }
                 i += 1;
             }
-            let key = self.insert_delta_posting(tok, doc_id, &scratch.pos_buf);
+            let term: TermKey = StdArc::from(tok);
+            approx_bytes = approx_bytes.saturating_add(
+                48usize
+                    .saturating_add(term.len())
+                    .saturating_add(positions.len().saturating_mul(4)),
+            );
+            let tf_t = tf_title.min(u32::from(u16::MAX)) as u16;
+            let entry = PreparedFtsTerm {
+                term,
+                positions,
+                tf_title: tf_t,
+            };
+            if tf_t > 0 {
+                title_terms.push(entry);
+            } else {
+                body_terms.push(entry);
+            }
+        }
+        let title_count = u32::try_from(title_terms.len()).unwrap_or(u32::MAX);
+        title_terms.append(&mut body_terms);
+        let doc_len = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
+        Self {
+            doc_len,
+            terms: title_terms,
+            title_count,
+            approx_bytes,
+        }
+    }
+}
+
+impl FtsIndex {
+    /// Installs a pre-tokenized [`PreparedFtsDoc`] (built during commit preparation outside the
+    /// global commit lock) for `doc_id`.
+    pub fn insert_prepared_doc(&mut self, doc_id: u32, doc: PreparedFtsDoc) {
+        if self.doc_len(doc_id) > 0 {
+            self.remove_doc(doc_id);
+        }
+        let PreparedFtsDoc {
+            doc_len: dl,
+            terms,
+            title_count,
+            ..
+        } = doc;
+        let mut doc_terms: Vec<TermKey> = Vec::with_capacity(terms.len());
+        for PreparedFtsTerm {
+            term,
+            positions,
+            tf_title,
+        } in terms
+        {
+            let key = match self.postings.entry(term) {
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let key = StdArc::clone(e.key());
+                    e.get_mut().insert_owned(doc_id, positions);
+                    key
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let key = StdArc::clone(e.key());
+                    e.insert(DeltaAllPosting::singleton_owned(doc_id, positions));
+                    key
+                }
+            };
             if tf_title > 0 {
-                let tf_t = tf_title.min(u32::from(u16::MAX)) as u16;
-                if let Some(tp) = self.title_postings.get_mut(tok) {
-                    tp.insert(doc_id, tf_t);
+                if let Some(tp) = self.title_postings.get_mut(&key) {
+                    tp.insert(doc_id, tf_title);
                 } else {
                     self.title_postings.insert(
                         StdArc::clone(&key),
-                        DeltaTitlePosting::singleton(doc_id, tf_t),
+                        DeltaTitlePosting::singleton(doc_id, tf_title),
                     );
                 }
-                scratch.doc_terms.push(key);
-            } else {
-                scratch.body_terms.push(key);
             }
-        }
-        let title_count = u32::try_from(scratch.doc_terms.len()).unwrap_or(u32::MAX);
-        scratch.doc_terms.append(&mut scratch.body_terms);
-
-        if !scratch.doc_terms.is_empty() {
-            let boxed: Box<[TermKey]> = scratch.doc_terms.drain(..).collect();
-            self.delta_docs.insert(doc_id, (boxed, title_count));
+            doc_terms.push(key);
         }
 
-        let dl = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
+        if !doc_terms.is_empty() {
+            self.delta_docs
+                .insert(doc_id, (doc_terms.into_boxed_slice(), title_count));
+        }
+
         let idx = doc_id as usize;
         if idx < MAX_DENSE_DOC_LENGTHS {
             if idx >= self.doc_lengths.len() {
@@ -737,6 +811,25 @@ impl FtsIndex {
         }
         self.doc_count += 1;
         self.total_doc_len += u64::from(dl);
+    }
+
+    /// Inserts or replaces document `doc_id` with `title` (2× BM25 boost) and `body` text.
+    pub fn insert_doc(&mut self, doc_id: u32, title: &str, body: &str) {
+        let mut scratch = FtsInsertScratch::default();
+        self.insert_doc_with_scratch(doc_id, title, body, &mut scratch);
+    }
+
+    /// Inserts or replaces document `doc_id` reusing caller-owned tokenization buffers across
+    /// batched commits.
+    pub fn insert_doc_with_scratch(
+        &mut self,
+        doc_id: u32,
+        title: &str,
+        body: &str,
+        scratch: &mut FtsInsertScratch,
+    ) {
+        let prepared = PreparedFtsDoc::from_text(title, body, scratch);
+        self.insert_prepared_doc(doc_id, prepared);
     }
 
     /// Inserts `doc_id` into an ephemeral query-evaluation index, retaining only terms relevant

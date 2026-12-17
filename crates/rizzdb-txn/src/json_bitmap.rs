@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
 use rizzdb_core::{
-    ColumnId, DataType, Error, IndexDef, IndexId, Json, Result, Row, RowId, TableId, Timestamp,
-    Value, ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
+    ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableId, Timestamp, Value,
+    ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
 };
 use rizzdb_index::RoaringBitmap;
 use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
@@ -72,9 +72,13 @@ pub struct JsonFacetResult {
     pub rows_fetched: usize,
 }
 
+#[derive(Clone)]
 pub(crate) enum BufferedJbmOp {
     Delete(u32),
-    Put { doc_id: u32, json: Option<Json> },
+    Put {
+        doc_id: u32,
+        doc: rizzdb_index::json_bitmap::PreparedJsonDoc,
+    },
 }
 
 impl SidecarIndex for JsonBitmapIndex {
@@ -113,69 +117,37 @@ impl SidecarIndex for JsonBitmapIndex {
             MutationOp::Delete => Some(BufferedJbmOp::Delete(doc_id)),
             MutationOp::Put(row) => {
                 let json = match row.get(*column) {
-                    Some(Value::Json(j)) => Some(j.clone()),
+                    Some(Value::Json(j)) => Some(j),
                     _ => None,
                 };
-                Some(BufferedJbmOp::Put { doc_id, json })
+                let doc = rizzdb_index::json_bitmap::PreparedJsonDoc::from_json(json);
+                Some(BufferedJbmOp::Put { doc_id, doc })
             }
             MutationOp::Patch { .. } => post_image.map(|row| {
-                let json = match row.get(*column) {
-                    Some(Value::Json(j)) => Some(j.clone()),
-                    _ => None,
-                };
-                BufferedJbmOp::Put { doc_id, json }
-            }),
-        }
-    }
-
-    fn apply_live_mutation(
-        &mut self,
-        column: &ColumnId,
-        doc_id: u32,
-        op: &MutationOp,
-        post_image: Option<&Row>,
-        _scratch: &mut (),
-        _persist_ops: Option<&mut Vec<BufferedJbmOp>>,
-    ) -> Option<usize> {
-        match op {
-            MutationOp::Delete => {
-                self.remove_doc(doc_id);
-                Some(32)
-            }
-            MutationOp::Put(row) => {
                 let json = match row.get(*column) {
                     Some(Value::Json(j)) => Some(j),
                     _ => None,
                 };
-                let hint = 64usize.saturating_add(json.map_or(0, |j| j.as_str().len()));
-                self.insert_doc_json(doc_id, json);
-                Some(hint)
-            }
-            MutationOp::Patch { .. } => {
-                if let Some(row) = post_image {
-                    let json = match row.get(*column) {
-                        Some(Value::Json(j)) => Some(j),
-                        _ => None,
-                    };
-                    let hint = 64usize.saturating_add(json.map_or(0, |j| j.as_str().len()));
-                    self.insert_doc_json(doc_id, json);
-                    Some(hint)
-                } else {
-                    None
-                }
-            }
+                let doc = rizzdb_index::json_bitmap::PreparedJsonDoc::from_json(json);
+                BufferedJbmOp::Put { doc_id, doc }
+            }),
         }
     }
 
-    fn replay_op(&mut self, op: BufferedJbmOp, _scratch: &mut ()) -> u32 {
+    fn apply_prepared_op(
+        &mut self,
+        op: BufferedJbmOp,
+        _persist_ops: Option<&mut Vec<BufferedJbmOp>>,
+    ) -> (u32, usize) {
         match op {
             BufferedJbmOp::Delete(doc_id) => {
                 self.remove_doc(doc_id);
-                doc_id
+                (doc_id, 32)
             }
-            BufferedJbmOp::Put { doc_id, json } => {
-                self.insert_doc_json(doc_id, json.as_ref());
-                doc_id
+            BufferedJbmOp::Put { doc_id, doc } => {
+                let hint = 64usize.saturating_add(doc.approx_bytes);
+                self.insert_prepared_doc(doc_id, doc);
+                (doc_id, hint)
             }
         }
     }
@@ -185,9 +157,7 @@ impl SidecarIndex for JsonBitmapIndex {
             .iter()
             .map(|op| match op {
                 BufferedJbmOp::Delete(_) => 24,
-                BufferedJbmOp::Put { json, .. } => {
-                    48 + json.as_ref().map_or(0, |j| j.as_str().len())
-                }
+                BufferedJbmOp::Put { doc, .. } => 32 + doc.approx_bytes,
             })
             .sum::<usize>()
     }

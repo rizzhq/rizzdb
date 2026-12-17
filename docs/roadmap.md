@@ -13,17 +13,16 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-No milestone is active; the next one is
-[MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md).
+[MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
+index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record transactions
+with spill (`ISS-d87v`), row locks (`ISS-rphf`), and transaction-layer state machine reduction
+(`ISS-609p`).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
 
-- [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
-  index deltas prepared outside the commit lock (`ISS-e19y`), chunked multi-record
-  transactions with spill (`ISS-d87v`), write-set bounds (`ISS-rphf`), row locks (`ISS-609p`).
 - [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md):
   an index-versus-scan oracle (`ISS-11ja`), bitmap (`ISS-kjhz`), JSON (`ISS-kbja`) and FTS
   (`ISS-wwe3`) segments, then deletion of the resident writer and sidecar rebuild (`ISS-hxy9`).

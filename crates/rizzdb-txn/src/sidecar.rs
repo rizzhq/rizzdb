@@ -47,6 +47,41 @@ pub(crate) struct SidecarBudget {
     pub(crate) max_resident_bytes: Option<usize>,
 }
 
+/// Precomputed ops for one sidecar index produced during commit preparation.
+pub(crate) struct PreparedSidecarEntry<Op> {
+    pub(crate) index_id: IndexId,
+    pub(crate) ops: Vec<Op>,
+    pub(crate) saw_u64: bool,
+}
+
+/// Precomputed sidecar index deltas for one commit, built outside the global commit lock.
+pub(crate) struct PreparedSidecarCommit<I: SidecarIndex> {
+    entries: Vec<PreparedSidecarEntry<I::Op>>,
+}
+
+impl<I: SidecarIndex> Default for PreparedSidecarCommit<I> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<I: SidecarIndex> std::fmt::Debug for PreparedSidecarCommit<I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSidecarCommit")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl<I: SidecarIndex> PreparedSidecarCommit<I> {
+    fn take(&mut self, index_id: IndexId) -> Option<PreparedSidecarEntry<I::Op>> {
+        let pos = self.entries.iter().position(|e| e.index_id == index_id)?;
+        Some(self.entries.swap_remove(pos))
+    }
+}
+
 /// Domain-specific sidecar index behavior plugged into [`SidecarIndexStore`].
 pub(crate) trait SidecarIndex: Sized + Send + Sync + 'static {
     /// Per-index metadata describing indexed columns (e.g. `Vec<ColumnId>` or `ColumnId`).
@@ -73,8 +108,9 @@ pub(crate) trait SidecarIndex: Sized + Send + Sync + 'static {
     /// Returns `true` if `op` may affect an index with `meta`.
     fn touches_mutation(meta: &Self::Meta, op: &MutationOp) -> bool;
 
-    /// Extracts a buffered [`Self::Op`] for `doc_id` from a commit mutation and optional
-    /// post-image row (used during [`SidecarPhase::Building`]).
+    /// Extracts a prepared [`Self::Op`] for `doc_id` from a commit mutation and optional
+    /// post-image row (called during commit preparation outside the global commit lock, and as a
+    /// fallback for un-prepared commits such as mixed DDL+DML).
     fn extract_op(
         meta: &Self::Meta,
         doc_id: u32,
@@ -83,22 +119,20 @@ pub(crate) trait SidecarIndex: Sized + Send + Sync + 'static {
         scratch: &mut Self::Scratch,
     ) -> Option<Self::Op>;
 
-    /// Applies a live commit mutation directly to `self`, returning `Some(approx_bytes)` if the
-    /// document was touched (`approx_bytes` is a conservative byte-growth hint added to
-    /// `cached_bytes` when exact refresh is deferred). When `persist_ops` is `Some`, also appends
-    /// the equivalent [`Self::Op`] for post-persist rebase.
-    fn apply_live_mutation(
+    /// Applies a precomputed [`Self::Op`] directly to `self`, returning `(doc_id, approx_bytes)`
+    /// where `approx_bytes` is a conservative byte-growth hint added to `cached_bytes` when exact
+    /// refresh is deferred. When `persist_ops` is `Some`, also appends the equivalent [`Self::Op`]
+    /// for post-persist rebase.
+    fn apply_prepared_op(
         &mut self,
-        meta: &Self::Meta,
-        doc_id: u32,
-        op: &MutationOp,
-        post_image: Option<&Row>,
-        scratch: &mut Self::Scratch,
+        op: Self::Op,
         persist_ops: Option<&mut Vec<Self::Op>>,
-    ) -> Option<usize>;
+    ) -> (u32, usize);
 
     /// Replays one buffered [`Self::Op`] onto `self`, returning the affected `doc_id`.
-    fn replay_op(&mut self, op: Self::Op, scratch: &mut Self::Scratch) -> u32;
+    fn replay_op(&mut self, op: Self::Op, _scratch: &mut Self::Scratch) -> u32 {
+        self.apply_prepared_op(op, None).0
+    }
 
     /// Approximate heap bytes occupied by `ops`.
     fn ops_bytes(ops: &[Self::Op]) -> usize;
@@ -298,6 +332,9 @@ pub(crate) struct LiveSidecar<I: SidecarIndex> {
     /// `Building`, `Fallback`, and `Closed` so `checkpoint_volume_due` and `persist_dirty` never
     /// spin on non-persistable sidecars.
     persistable: AtomicBool,
+    /// True while in `Building`, `Live`, or `Persisting`; `false` in `Fallback` and `Closed` so
+    /// commit preparation skips degraded/closed sidecars without touching `inner`.
+    active: AtomicBool,
     pub(crate) dropped: AtomicBool,
     pub(crate) last_ts: AtomicU64,
     apply_gen: AtomicU64,
@@ -318,6 +355,12 @@ impl<I: SidecarIndex> LiveSidecar<I> {
     #[inline]
     pub(crate) fn is_dropped(&self) -> bool {
         self.dropped.load(Ordering::Acquire)
+    }
+
+    /// True while this sidecar accepts commit deltas (`Building`, `Live`, or `Persisting`).
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     fn refresh_cached_bytes(&self, state: &SidecarState<I>) -> usize {
@@ -345,6 +388,7 @@ impl<I: SidecarIndex> LiveSidecar<I> {
 
     fn enter_fallback_locked(&self, state: &mut SidecarState<I>, ts: u64) {
         state.enter_fallback(ts, self.max_index_bytes);
+        self.active.store(false, Ordering::Release);
         self.persistable.store(false, Ordering::Release);
         self.dirty.store(false, Ordering::Release);
         self.refresh_cached_bytes(state);
@@ -566,6 +610,7 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
             inner: RwLock::new(init_state),
             dirty: AtomicBool::new(dirty),
             persistable: AtomicBool::new(true),
+            active: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(ts.get()),
             apply_gen: AtomicU64::new(0),
@@ -598,6 +643,7 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
             )),
             dirty: AtomicBool::new(false),
             persistable: AtomicBool::new(false),
+            active: AtomicBool::new(true),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(build_ts.get()),
             apply_gen: AtomicU64::new(0),
@@ -629,6 +675,7 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
             )),
             dirty: AtomicBool::new(false),
             persistable: AtomicBool::new(false),
+            active: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             last_ts: AtomicU64::new(ts.get()),
             apply_gen: AtomicU64::new(0),
@@ -659,6 +706,7 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
             // `SeqCst` pairs with the `SeqCst` checks in `persist_one` so a concurrent persist
             // cannot leave an orphaned sidecar file on disk after `remove_index`.
             live.dropped.store(true, Ordering::SeqCst);
+            live.active.store(false, Ordering::Release);
             live.persistable.store(false, Ordering::Release);
             {
                 let mut by_t = write(&self.by_table);
@@ -685,11 +733,96 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
         }
     }
 
-    /// Applies committed row mutations to any sidecar indexes on the touched tables.
+    /// Precomputes sidecar index deltas (e.g. text tokenization, JSON flattening) for `mutations`
+    /// during commit preparation, completely outside the global commit lock and without locking
+    /// any sidecar's `inner` state.
+    pub(crate) fn prepare_commit(
+        &self,
+        mutations: &[rizzdb_log::RowMutation],
+        images: &[Option<Row>],
+    ) -> PreparedSidecarCommit<I> {
+        if self.count.load(Ordering::Acquire) == 0 || mutations.is_empty() {
+            return PreparedSidecarCommit::default();
+        }
+        let targets: Vec<Arc<LiveSidecar<I>>> = {
+            let by_t = read(&self.by_table);
+            if by_t.is_empty() {
+                return PreparedSidecarCommit::default();
+            }
+            let mut touched_tables: Vec<TableId> = Vec::new();
+            for m in mutations {
+                if by_t.contains_key(&m.table) && !touched_tables.contains(&m.table) {
+                    touched_tables.push(m.table);
+                }
+            }
+            if touched_tables.is_empty() {
+                return PreparedSidecarCommit::default();
+            }
+            let mut out = Vec::new();
+            for table in touched_tables {
+                if let Some(indexes) = by_t.get(&table) {
+                    for live in indexes {
+                        if !live.is_dropped() && live.is_active() {
+                            out.push(Arc::clone(live));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return PreparedSidecarCommit::default();
+        }
+        let mut scratch = I::Scratch::default();
+        let mut entries = Vec::with_capacity(targets.len());
+        for live in targets {
+            let mut ops = Vec::new();
+            let mut saw_u64 = false;
+            for (m, img) in mutations
+                .iter()
+                .zip(images.iter())
+                .filter(|(m, _)| m.table == live.table)
+            {
+                let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                    saw_u64 = true;
+                    continue;
+                };
+                if !I::touches_mutation(&live.meta, &m.op) {
+                    continue;
+                }
+                if let Some(op) =
+                    I::extract_op(&live.meta, doc_id, &m.op, img.as_ref(), &mut scratch)
+                {
+                    ops.push(op);
+                }
+            }
+            entries.push(PreparedSidecarEntry {
+                index_id: live.id,
+                ops,
+                saw_u64,
+            });
+        }
+        PreparedSidecarCommit { entries }
+    }
+
+    /// Applies committed row mutations to any sidecar indexes on the touched tables, computing
+    /// deltas on the fly (used by mixed DDL+DML commits and tests).
+    pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
+        self.apply_prepared_commit(commit, images, PreparedSidecarCommit::default());
+    }
+
+    /// Installs precomputed sidecar deltas from [`Self::prepare_commit`] (falling back to
+    /// extracting ops on the fly for any index absent from `prepared`, such as an index created in
+    /// the same mixed DDL+DML commit).
     ///
     /// Acquires `write(&live.inner)` at most once per affected index per commit so a concurrent
     /// [`Self::persist_one`] can never observe a torn half-applied commit.
-    pub(crate) fn apply_commit(&self, commit: &CommitRecord, images: &[Option<Row>]) {
+    pub(crate) fn apply_prepared_commit(
+        &self,
+        commit: &CommitRecord,
+        images: &[Option<Row>],
+        mut prepared: PreparedSidecarCommit<I>,
+    ) {
         if self.count.load(Ordering::Acquire) == 0 || commit.mutations.is_empty() {
             return;
         }
@@ -706,7 +839,7 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
         if touched_tables.is_empty() {
             return;
         }
-        let mut scratch = I::Scratch::default();
+        let mut scratch: Option<I::Scratch> = None;
         let commit_ts = commit.commit_ts.get();
 
         for table in touched_tables {
@@ -714,13 +847,22 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
                 continue;
             };
             for live in indexes {
-                let any_touches = commit
-                    .mutations
-                    .iter()
-                    .filter(|m| m.table == table)
-                    .any(|m| I::touches_mutation(&live.meta, &m.op));
-                if !any_touches {
+                let prepared_entry = prepared.take(live.id);
+                if let Some(entry) = &prepared_entry
+                    && entry.ops.is_empty()
+                    && !entry.saw_u64
+                {
                     continue;
+                }
+                if prepared_entry.is_none() {
+                    let any_touches = commit
+                        .mutations
+                        .iter()
+                        .filter(|m| m.table == table)
+                        .any(|m| I::touches_mutation(&live.meta, &m.op));
+                    if !any_touches {
+                        continue;
+                    }
                 }
                 let mut state = write(&live.inner);
                 match &state.phase {
@@ -733,27 +875,16 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
                         if commit_ts <= state.min_covered_ts {
                             continue;
                         }
-                        let mut ops = Vec::new();
-                        let mut saw_u64 = false;
-                        for (m, img) in commit
-                            .mutations
-                            .iter()
-                            .zip(images.iter())
-                            .filter(|(m, _)| m.table == table)
-                        {
-                            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                                saw_u64 = true;
-                                continue;
-                            };
-                            if !I::touches_mutation(&live.meta, &m.op) {
-                                continue;
-                            }
-                            if let Some(op) =
-                                I::extract_op(&live.meta, doc_id, &m.op, img.as_ref(), &mut scratch)
-                            {
-                                ops.push(op);
-                            }
-                        }
+                        let (ops, saw_u64) = match prepared_entry {
+                            Some(e) => (e.ops, e.saw_u64),
+                            None => Self::extract_ops_for_index(
+                                &live.meta,
+                                table,
+                                commit,
+                                images,
+                                scratch.get_or_insert_with(I::Scratch::default),
+                            ),
+                        };
                         if !ops.is_empty() {
                             let n_ops = ops.len();
                             let added_bytes = I::ops_bytes(&ops);
@@ -786,6 +917,20 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
                     SidecarPhase::Live | SidecarPhase::Persisting { .. } => {}
                 }
 
+                let (ops, saw_u64) = match prepared_entry {
+                    Some(e) => (e.ops, e.saw_u64),
+                    None => Self::extract_ops_for_index(
+                        &live.meta,
+                        table,
+                        commit,
+                        images,
+                        scratch.get_or_insert_with(I::Scratch::default),
+                    ),
+                };
+                if saw_u64 {
+                    state.has_u64_row_ids = true;
+                }
+
                 let record_persist = matches!(
                     state.phase,
                     SidecarPhase::Persisting {
@@ -794,36 +939,16 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
                     }
                 );
                 let mut persist_ops = if record_persist {
-                    Some(Vec::new())
+                    Some(Vec::with_capacity(ops.len()))
                 } else {
                     None
                 };
-                let mut touched_docs = Vec::new();
+                let mut touched_docs = Vec::with_capacity(ops.len());
                 let mut added_hint: usize = 0;
-                for (m, img) in commit
-                    .mutations
-                    .iter()
-                    .zip(images.iter())
-                    .filter(|(m, _)| m.table == table)
-                {
-                    let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
-                        state.has_u64_row_ids = true;
-                        continue;
-                    };
-                    if !I::touches_mutation(&live.meta, &m.op) {
-                        continue;
-                    }
-                    if let Some(hint) = state.index.apply_live_mutation(
-                        &live.meta,
-                        doc_id,
-                        &m.op,
-                        img.as_ref(),
-                        &mut scratch,
-                        persist_ops.as_mut(),
-                    ) {
-                        touched_docs.push(doc_id);
-                        added_hint = added_hint.saturating_add(hint);
-                    }
+                for op in ops {
+                    let (doc_id, hint) = state.index.apply_prepared_op(op, persist_ops.as_mut());
+                    touched_docs.push(doc_id);
+                    added_hint = added_hint.saturating_add(hint);
                 }
                 if !touched_docs.is_empty() {
                     let n_touched = touched_docs.len();
@@ -862,6 +987,35 @@ impl<I: SidecarIndex> SidecarIndexStore<I> {
                 }
             }
         }
+    }
+
+    fn extract_ops_for_index(
+        meta: &I::Meta,
+        table: TableId,
+        commit: &CommitRecord,
+        images: &[Option<Row>],
+        scratch: &mut I::Scratch,
+    ) -> (Vec<I::Op>, bool) {
+        let mut ops = Vec::new();
+        let mut saw_u64 = false;
+        for (m, img) in commit
+            .mutations
+            .iter()
+            .zip(images.iter())
+            .filter(|(m, _)| m.table == table)
+        {
+            let Ok(doc_id) = u32::try_from(m.row_id.sequence) else {
+                saw_u64 = true;
+                continue;
+            };
+            if !I::touches_mutation(meta, &m.op) {
+                continue;
+            }
+            if let Some(op) = I::extract_op(meta, doc_id, &m.op, img.as_ref(), scratch) {
+                ops.push(op);
+            }
+        }
+        (ops, saw_u64)
     }
 
     /// Atomically persists a single [`LiveSidecar`] to disk via `vfs` outside the index lock,
@@ -1157,46 +1311,25 @@ mod tests {
             }
         }
 
-        fn apply_live_mutation(
+        fn apply_prepared_op(
             &mut self,
-            _meta: &(),
-            doc_id: u32,
-            op: &MutationOp,
-            _post_image: Option<&Row>,
-            _scratch: &mut (),
+            op: MockOp,
             persist_ops: Option<&mut Vec<MockOp>>,
-        ) -> Option<usize> {
+        ) -> (u32, usize) {
             match op {
-                MutationOp::Delete => {
+                MockOp::Del(doc_id) => {
                     self.docs.remove(&doc_id);
                     if let Some(buf) = persist_ops {
                         buf.push(MockOp::Del(doc_id));
                     }
-                    Some(64)
+                    (doc_id, 64)
                 }
-                MutationOp::Put(row) => {
-                    let Value::Int64(v) = row.values()[0] else {
-                        return None;
-                    };
+                MockOp::Put(doc_id, v) => {
                     self.docs.insert(doc_id, v);
                     if let Some(buf) = persist_ops {
                         buf.push(MockOp::Put(doc_id, v));
                     }
-                    Some(64)
-                }
-                MutationOp::Patch { .. } => None,
-            }
-        }
-
-        fn replay_op(&mut self, op: MockOp, _scratch: &mut ()) -> u32 {
-            match op {
-                MockOp::Put(d, v) => {
-                    self.docs.insert(d, v);
-                    d
-                }
-                MockOp::Del(d) => {
-                    self.docs.remove(&d);
-                    d
+                    (doc_id, 64)
                 }
             }
         }
@@ -1577,25 +1710,16 @@ mod loom_tests {
             Some(LoomOp { bit: doc_id })
         }
 
-        fn apply_live_mutation(
+        fn apply_prepared_op(
             &mut self,
-            _meta: &(),
-            doc_id: u32,
-            _op: &MutationOp,
-            _post_image: Option<&Row>,
-            _scratch: &mut (),
+            op: LoomOp,
             persist_ops: Option<&mut Vec<LoomOp>>,
-        ) -> Option<usize> {
-            self.mask |= 1u64 << doc_id;
-            if let Some(buf) = persist_ops {
-                buf.push(LoomOp { bit: doc_id });
-            }
-            Some(8)
-        }
-
-        fn replay_op(&mut self, op: LoomOp, _scratch: &mut ()) -> u32 {
+        ) -> (u32, usize) {
             self.mask |= 1u64 << op.bit;
-            op.bit
+            if let Some(buf) = persist_ops {
+                buf.push(LoomOp { bit: op.bit });
+            }
+            (op.bit, 8)
         }
 
         fn ops_bytes(ops: &[LoomOp]) -> usize {

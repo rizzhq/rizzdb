@@ -54,6 +54,11 @@ pub(crate) struct Pending {
     /// Per mutation, its ordered-index deltas (`Applied::index`; empty for DDL and
     /// for tables without ordered indexes).
     pub deltas: Vec<Vec<crate::authority::IndexDelta>>,
+    /// Precomputed full-text index deltas prepared outside the commit lock.
+    pub fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
+    /// Precomputed JSON path bitmap index deltas prepared outside the commit lock.
+    pub jbm_deltas:
+        crate::sidecar::PreparedSidecarCommit<rizzdb_index::json_bitmap::JsonBitmapIndex>,
     /// The tables the commit mutates, in `TableId` order (ADR-0024 decision 3;
     /// none for DDL): the publish step applies exactly these, without a catalog lookup.
     pub tables: Vec<std::sync::Arc<crate::Table>>,
