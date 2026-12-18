@@ -2967,7 +2967,9 @@ pub fn multi_writer_crash_loop(
                                 Error::CommitOutcomeUnknown
                                 | Error::Io { .. }
                                 | Error::Poisoned
-                                | Error::WriteStalled { .. },
+                                | Error::WriteStalled { .. }
+                                | Error::SnapshotTooOld { .. }
+                                | Error::LockNotAvailable { .. },
                             ) if vfs_w.halted() => {
                                 break;
                             }
@@ -3027,7 +3029,9 @@ pub fn multi_writer_crash_loop(
                                 Error::CommitOutcomeUnknown
                                 | Error::Io { .. }
                                 | Error::Poisoned
-                                | Error::WriteStalled { .. },
+                                | Error::WriteStalled { .. }
+                                | Error::SnapshotTooOld { .. }
+                                | Error::LockNotAvailable { .. },
                             ) if vfs_w.halted() => {
                                 break;
                             }
