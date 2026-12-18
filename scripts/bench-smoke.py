@@ -14,9 +14,11 @@ Runs, `--rounds` times each, the suites of the performance protocol on release b
 A metric is the median over the rounds, lower is better. A comparison exits 1 when a metric
 is more than `--threshold` percent (default 10) slower, the plan of an `explain_*` query
 changed, or a query's rows differ. With `--noise PATH` (the `--save-comparison` output of a run
-of one build against itself on the same host), a metric must also be slower by more than the
-threshold plus its own A/A delta: a metric whose A/A delta exceeds the threshold is marked
-`NOISY` and judged on that wider bar. Two ways to compare, both on one host:
+of one build against itself on the same host, typically run with `--calibrate-noise` so A/A timing
+jitter does not fail the calibration step while still checking plan/row-digest parity), a metric
+must also be slower by more than the threshold plus its own A/A delta: a metric whose A/A delta
+exceeds the threshold is marked `NOISY` and judged on that wider bar. Two ways to compare, both on
+one host:
 
 - `--baseline-bin-dir B --bin-dir C` (preferred): runs both builds in one invocation, their
   rounds interleaved, so that the drift of a shared or throttled host (whole runs minutes
@@ -687,6 +689,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="verify metric/plan/row-digest parity without failing on timing jitter (for CI A/A self-tests)",
     )
+    p.add_argument(
+        "--calibrate-noise",
+        action="store_true",
+        help="A/A calibration mode: write --save-comparison deltas and exit 0 as long as "
+        "metric/plan/row-digest parity holds (do not fail on timing jitter)",
+    )
     args = p.parse_args(argv)
     suites = [s for s in args.suites.split(",") if s]
     unknown = sorted(set(suites) - set(SUITES))
@@ -696,6 +704,10 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--rounds must be at least 1")
     if args.compare and args.baseline_bin_dir:
         p.error("--compare and --baseline-bin-dir exclude each other")
+    if args.calibrate_noise and not args.save_comparison:
+        p.error("--calibrate-noise requires --save-comparison")
+    if args.calibrate_noise and not (args.compare or args.baseline_bin_dir):
+        p.error("--calibrate-noise requires --baseline-bin-dir or --compare")
     if args.queries and not args.callgrind:
         p.error("--queries needs --callgrind")
     if args.callgrind and args.suites != ",".join(SUITES) and suites != ["sql"]:
@@ -748,15 +760,18 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(deltas(base, result), indent=1) + "\n", encoding="utf-8"
         )
     noise = json.loads(Path(args.noise).read_text(encoding="utf-8")) if args.noise else None
-    lines, failed = compare(base, result, args.threshold, noise, ignore_timing=args.ignore_timing)
-    if args.ignore_timing and (
+    ignore_timing = args.ignore_timing or args.calibrate_noise
+    lines, failed = compare(base, result, args.threshold, noise, ignore_timing=ignore_timing)
+    if ignore_timing and (
         not result.get("metrics") or ("sql" in suites and not result.get("plans"))
     ):
         failed = True
         lines.append("bench-smoke: self-test produced no metrics or plans")
     print("\n".join(lines))
     if failed:
-        status = "FAILED (see above)" if args.ignore_timing else "REGRESSIONS (see above)"
+        status = "FAILED (see above)" if ignore_timing else "REGRESSIONS (see above)"
+    elif args.calibrate_noise:
+        status = f"noise calibration saved: {args.save_comparison}"
     elif args.ignore_timing:
         status = "self-test ok (metrics, plans, and row digests match)"
     else:

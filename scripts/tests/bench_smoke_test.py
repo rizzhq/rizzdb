@@ -41,10 +41,12 @@ class BenchSmokeTests(unittest.TestCase):
             self.assertTrue(plan["queries"], name)
             # Every DML run executes a different statement (one per warm-up and repeat).
             if name == "dml.json":
-                runs = plan["warmups"] + plan["repeats"]
                 for q in plan["queries"]:
+                    runs = q.get("warmups", plan["warmups"]) + q.get("repeats", plan["repeats"])
                     if q["name"] != "dml_update_range_100":
                         self.assertEqual(len(set(q["sql"])), runs, q["name"])
+                    if q["name"] == "dml_insert_row":
+                        self.assertGreaterEqual(q.get("repeats", plan["repeats"]), 50)
 
     def test_json_lines_skips_text(self) -> None:
         self.assertEqual(
@@ -226,6 +228,81 @@ class BenchSmokeTests(unittest.TestCase):
             finally:
                 mod.measure_callgrind = real
         self.assertEqual(code, 2)
+
+    def test_calibrate_noise_saves_deltas_and_exits_zero_despite_timing_jitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "aa.json"
+            with self.assertRaises(SystemExit):
+                mod.main(
+                    [
+                        "--calibrate-noise",
+                        "--bin-dir",
+                        tmp,
+                        "--baseline-bin-dir",
+                        tmp,
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                mod.main(["--calibrate-noise", "--save-comparison", str(out), "--bin-dir", tmp])
+
+            real = mod.measure
+            try:
+                # 50% timing jitter on A/A must still save deltas and exit 0 when parity holds.
+                mod.measure = lambda sides, suites, scale, rounds: [
+                    {"scale": "quick", "metrics": {"oltp/4a": 1.0}, "plans": {}, "digests": {}},
+                    {"scale": "quick", "metrics": {"oltp/4a": 1.5}, "plans": {}, "digests": {}},
+                ]
+                code = mod.main(
+                    [
+                        "--suites",
+                        "oltp",
+                        "--scale",
+                        "quick",
+                        "--bin-dir",
+                        tmp,
+                        "--baseline-bin-dir",
+                        tmp,
+                        "--save-comparison",
+                        str(out),
+                        "--calibrate-noise",
+                    ]
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out.read_text(encoding="utf-8")), {"oltp/4a": 50.0})
+
+                # Plan or row-digest mismatch must still fail even under --calibrate-noise.
+                mod.measure = lambda sides, suites, scale, rounds: [
+                    {
+                        "scale": "quick",
+                        "metrics": {"oltp/4a": 1.0},
+                        "plans": {},
+                        "digests": {"q": "aaa"},
+                    },
+                    {
+                        "scale": "quick",
+                        "metrics": {"oltp/4a": 1.0},
+                        "plans": {},
+                        "digests": {"q": "bbb"},
+                    },
+                ]
+                code = mod.main(
+                    [
+                        "--suites",
+                        "oltp",
+                        "--scale",
+                        "quick",
+                        "--bin-dir",
+                        tmp,
+                        "--baseline-bin-dir",
+                        tmp,
+                        "--save-comparison",
+                        str(out),
+                        "--calibrate-noise",
+                    ]
+                )
+                self.assertEqual(code, 1)
+            finally:
+                mod.measure = real
 
 
 if __name__ == "__main__":
