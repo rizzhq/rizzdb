@@ -15,7 +15,7 @@
 //!   segments, exact prefix/typo/phrase parity, and 64-bit Block-Max WAND scoring.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -447,14 +447,15 @@ pub struct FtsRowChange {
     pub new_doc: Option<PreparedFtsDoc>,
 }
 
-/// Per-term inverted postings inside an in-memory [`FtsDelta`] (stored behind `Arc` in `PMap` so
-/// `FtsDelta::clone()` is strictly O(1) for wait-free snapshot publishing).
+/// Per-term inverted postings inside an in-memory [`FtsDelta`] backed by persistent [`PMap`]s so
+/// `FtsDelta::clone()` is strictly O(1) and per-document updates are O(log N) instead of cloning
+/// whole posting maps.
 #[derive(Clone, Debug, Default)]
 pub struct DeltaTermData {
     /// Sorted `doc_id -> token positions` (non-empty for every present doc).
-    pub positions: BTreeMap<u64, Vec<u32>>,
+    pub positions: PMap<u64, Arc<[u32]>>,
     /// Sorted `doc_id -> title term frequency` (only entries with `tf_title > 0`).
-    pub title_tf: BTreeMap<u64, u16>,
+    pub title_tf: PMap<u64, u16>,
 }
 
 impl DeltaTermData {
@@ -462,7 +463,7 @@ impl DeltaTermData {
     pub fn to_all_posting(&self) -> PostingList64 {
         let mut bm = Candidates::new();
         let mut extra_tf = Vec::new();
-        for (&doc_id, pos) in &self.positions {
+        for (&doc_id, pos) in self.positions.iter() {
             bm.insert(doc_id);
             let tf = pos.len().min(usize::from(u16::MAX)) as u16;
             if tf >= 2 {
@@ -478,7 +479,7 @@ impl DeltaTermData {
         let mut offsets = Vec::with_capacity(self.positions.len() + 1);
         let mut positions = Vec::new();
         offsets.push(0);
-        for (&doc_id, pos) in &self.positions {
+        for (&doc_id, pos) in self.positions.iter() {
             doc_ids.push(doc_id);
             positions.extend_from_slice(pos);
             offsets.push(positions.len() as u32);
@@ -497,7 +498,7 @@ impl DeltaTermData {
         }
         let mut bm = Candidates::new();
         let mut extra_tf = Vec::new();
-        for (&doc_id, &tf) in &self.title_tf {
+        for (&doc_id, &tf) in self.title_tf.iter() {
             bm.insert(doc_id);
             if tf >= 2 {
                 extra_tf.push((doc_id, tf));
@@ -510,13 +511,16 @@ impl DeltaTermData {
     pub fn approx_bytes(&self) -> u64 {
         let pos_bytes: u64 = self
             .positions
-            .values()
-            .map(|v| (v.len() as u64).saturating_mul(4).saturating_add(32))
+            .iter()
+            .map(|(_, v)| (v.len() as u64).saturating_mul(4).saturating_add(32))
             .sum();
         let title_bytes = (self.title_tf.len() as u64).saturating_mul(24);
         pos_bytes.saturating_add(title_bytes).saturating_add(64)
     }
 }
+
+/// One batched document posting entry `(doc_id, positions, title_tf)` accumulated per term.
+type BatchTermPosting = (u64, Arc<[u32]>, u16);
 
 /// Persistent O(1)-cloneable in-memory full-text delta (`ADR-0083`).
 ///
@@ -532,7 +536,7 @@ impl DeltaTermData {
 #[derive(Clone, Debug, Default)]
 pub struct FtsDelta {
     /// Inverted postings keyed by normalized term.
-    pub terms: PMap<TermKey, Arc<DeltaTermData>>,
+    pub terms: PMap<TermKey, DeltaTermData>,
     /// Forward term list per written document inside this delta.
     pub doc_terms: PMap<u64, Arc<Vec<TermKey>>>,
     /// Document length for each document written in this delta.
@@ -618,6 +622,26 @@ impl FtsDelta {
         }
     }
 
+    fn record_dirty_bitmap(&mut self, ts: Timestamp, dirty: PBitmap) {
+        if dirty.is_empty() {
+            return;
+        }
+        let mut added_bytes = 0u64;
+        self.dirty_by_ts.update(ts, |opt| match opt {
+            Some(existing) => {
+                let old_len = existing.len();
+                let merged = existing.or(&dirty);
+                added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
+                (Some(merged), ())
+            }
+            None => {
+                added_bytes = 64u64.saturating_add(dirty.len().saturating_sub(1).saturating_mul(4));
+                (Some(dirty), ())
+            }
+        });
+        self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
+    }
+
     /// Removes a previously written document from THIS delta's own maps (without altering
     /// `doc_count_delta`/`total_doc_len_delta`, which the caller adjusts once).
     fn remove_local_doc(&mut self, row_id: u64) -> Option<u16> {
@@ -633,10 +657,10 @@ impl FtsDelta {
             for term in prev_terms.iter() {
                 let mut freed = 0u64;
                 let remove_term = self.terms.update(Arc::clone(term), |opt| {
-                    let Some(arc_td) = opt else {
+                    let Some(existing) = opt else {
                         return (None, false);
                     };
-                    let mut td = arc_td.as_ref().clone();
+                    let mut td = existing.clone();
                     if let Some(pos) = td.positions.remove(&row_id) {
                         freed = freed.saturating_add(
                             (pos.len() as u64).saturating_mul(4).saturating_add(32),
@@ -649,7 +673,7 @@ impl FtsDelta {
                         freed = freed.saturating_add(term.len() as u64 + 64);
                         (None, true)
                     } else {
-                        (Some(Arc::new(td)), false)
+                        (Some(td), false)
                     }
                 });
                 if remove_term {
@@ -677,27 +701,25 @@ impl FtsDelta {
         } in &doc.terms
         {
             forward.push(Arc::clone(term));
-            let pos_clone = positions.clone();
+            let pos_arc: Arc<[u32]> = Arc::from(positions.as_slice());
             let tf_t = *tf_title;
-            let mut term_added = (pos_clone.len() as u64)
-                .saturating_mul(4)
-                .saturating_add(32);
+            let mut term_added = (pos_arc.len() as u64).saturating_mul(4).saturating_add(32);
             if tf_t > 0 {
                 term_added = term_added.saturating_add(24);
             }
             self.terms.update(Arc::clone(term), |opt| {
                 let mut td = match opt {
-                    Some(existing) => existing.as_ref().clone(),
+                    Some(existing) => existing.clone(),
                     None => {
                         term_added = term_added.saturating_add(term.len() as u64 + 64);
                         DeltaTermData::default()
                     }
                 };
-                td.positions.insert(row_id, pos_clone);
+                td.positions.insert(row_id, pos_arc);
                 if tf_t > 0 {
                     td.title_tf.insert(row_id, tf_t);
                 }
-                (Some(Arc::new(td)), ())
+                (Some(td), ())
             });
             added_bytes = added_bytes.saturating_add(term_added);
         }
@@ -705,12 +727,11 @@ impl FtsDelta {
         self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
     }
 
-    /// Applies one prepared row change at `ts`.
-    pub fn apply_row_change(&mut self, ts: Timestamp, change: &FtsRowChange) {
+    fn apply_row_change_no_dirty(&mut self, change: &FtsRowChange) -> bool {
         let row_id = change.row_id;
         let local_prev = self.remove_local_doc(row_id);
         match (change.old_doc_len, &change.new_doc) {
-            (None, None) => return,
+            (None, None) => return false,
             (None, Some(new_doc)) => {
                 // Pure insert (or re-insert after local delete).
                 self.insert_local_doc(row_id, new_doc);
@@ -736,17 +757,129 @@ impl FtsDelta {
                 self.total_doc_len_delta += i64::from(new_doc.doc_len) - i64::from(eff_old);
             }
         }
-        self.note_ts(ts);
-        self.record_dirty(ts, row_id);
         self.row_entries = self.row_entries.saturating_add(1);
+        true
     }
 
-    /// Applies a batch of prepared row changes at `ts`.
-    pub fn apply_batch(&mut self, ts: Timestamp, changes: &[FtsRowChange]) -> u64 {
-        for ch in changes {
-            self.apply_row_change(ts, ch);
+    /// Applies one prepared row change at `ts`.
+    pub fn apply_row_change(&mut self, ts: Timestamp, change: &FtsRowChange) {
+        if self.apply_row_change_no_dirty(change) {
+            self.note_ts(ts);
+            self.record_dirty(ts, change.row_id);
         }
-        changes.len() as u64
+    }
+
+    /// Applies a batch of prepared row changes at `ts`, updating `dirty_by_ts` once for the batch.
+    pub fn apply_batch(&mut self, ts: Timestamp, changes: &[FtsRowChange]) -> u64 {
+        if changes.is_empty() {
+            return 0;
+        }
+        let strictly_unique =
+            changes.len() > 1 && changes.windows(2).all(|w| w[0].row_id < w[1].row_id);
+        let mut dirty = PBitmap::new();
+        let mut applied = 0u64;
+
+        if strictly_unique {
+            let mut term_adds: HashMap<TermKey, Vec<BatchTermPosting>> = HashMap::new();
+            for ch in changes {
+                let row_id = ch.row_id;
+                let local_prev = self.remove_local_doc(row_id);
+                match (ch.old_doc_len, &ch.new_doc) {
+                    (None, None) => continue,
+                    (None, Some(new_doc)) => {
+                        self.doc_count_delta += 1;
+                        self.total_doc_len_delta += i64::from(new_doc.doc_len);
+                        self.stage_local_doc_for_batch(row_id, new_doc, &mut term_adds);
+                    }
+                    (Some(old_dl), None) => {
+                        if self.deleted.insert(row_id) {
+                            self.approx_bytes = self.approx_bytes.saturating_add(4);
+                        }
+                        let eff_old = local_prev.unwrap_or(old_dl);
+                        self.doc_count_delta -= 1;
+                        self.total_doc_len_delta -= i64::from(eff_old);
+                    }
+                    (Some(old_dl), Some(new_doc)) => {
+                        if self.deleted.insert(row_id) {
+                            self.approx_bytes = self.approx_bytes.saturating_add(4);
+                        }
+                        let eff_old = local_prev.unwrap_or(old_dl);
+                        self.total_doc_len_delta += i64::from(new_doc.doc_len) - i64::from(eff_old);
+                        self.stage_local_doc_for_batch(row_id, new_doc, &mut term_adds);
+                    }
+                }
+                self.row_entries = self.row_entries.saturating_add(1);
+                dirty.insert(row_id);
+                applied += 1;
+            }
+            for (term, postings) in term_adds {
+                let term_len = term.len() as u64;
+                let mut term_added = 0u64;
+                self.terms.update(term, |opt| {
+                    let mut td = match opt {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            term_added = term_added.saturating_add(term_len + 64);
+                            DeltaTermData::default()
+                        }
+                    };
+                    for (row_id, pos_arc, tf_t) in postings {
+                        term_added = term_added
+                            .saturating_add((pos_arc.len() as u64).saturating_mul(4))
+                            .saturating_add(32);
+                        td.positions.insert(row_id, pos_arc);
+                        if tf_t > 0 {
+                            term_added = term_added.saturating_add(24);
+                            td.title_tf.insert(row_id, tf_t);
+                        }
+                    }
+                    (Some(td), ())
+                });
+                self.approx_bytes = self.approx_bytes.saturating_add(term_added);
+            }
+        } else {
+            for ch in changes {
+                if self.apply_row_change_no_dirty(ch) {
+                    dirty.insert(ch.row_id);
+                    applied += 1;
+                }
+            }
+        }
+
+        if applied > 0 {
+            self.note_ts(ts);
+            self.record_dirty_bitmap(ts, dirty);
+        }
+        applied
+    }
+
+    fn stage_local_doc_for_batch(
+        &mut self,
+        row_id: u64,
+        doc: &PreparedFtsDoc,
+        term_adds: &mut HashMap<TermKey, Vec<BatchTermPosting>>,
+    ) {
+        self.written.insert(row_id);
+        self.doc_lengths.insert(row_id, doc.doc_len);
+        let mut forward: Vec<TermKey> = Vec::with_capacity(doc.terms.len());
+        let added_bytes = 24u64
+            .saturating_add(32)
+            .saturating_add((doc.terms.len() as u64).saturating_mul(16));
+        for PreparedFtsTerm {
+            term,
+            positions,
+            tf_title,
+        } in &doc.terms
+        {
+            forward.push(Arc::clone(term));
+            let pos_arc: Arc<[u32]> = Arc::from(positions.as_slice());
+            term_adds
+                .entry(Arc::clone(term))
+                .or_default()
+                .push((row_id, pos_arc, *tf_title));
+        }
+        self.doc_terms.insert(row_id, Arc::new(forward));
+        self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
     }
 
     /// Inserts a standalone document directly into an ephemeral overlay delta (no tombstone /
@@ -788,24 +921,22 @@ impl FtsDelta {
         for (term, td_other) in other.terms.iter() {
             self.terms.update(Arc::clone(term), |opt| {
                 let mut td = match opt {
-                    Some(existing) => existing.as_ref().clone(),
+                    Some(existing) => existing.clone(),
                     None => DeltaTermData::default(),
                 };
-                for (&doc_id, pos) in &td_other.positions {
-                    td.positions.insert(doc_id, pos.clone());
+                for (&doc_id, pos) in td_other.positions.iter() {
+                    td.positions.insert(doc_id, Arc::clone(pos));
                 }
-                for (&doc_id, &tf) in &td_other.title_tf {
+                for (&doc_id, &tf) in td_other.title_tf.iter() {
                     td.title_tf.insert(doc_id, tf);
                 }
-                (Some(Arc::new(td)), ())
+                (Some(td), ())
             });
         }
         self.doc_count_delta += other.doc_count_delta;
         self.total_doc_len_delta += other.total_doc_len_delta;
         for (&ts, bm) in other.dirty_by_ts.iter() {
-            for r in bm.iter() {
-                self.record_dirty(ts, r);
-            }
+            self.record_dirty_bitmap(ts, bm.clone());
         }
         if other.min_ts != Timestamp::ZERO {
             self.note_ts(other.min_ts);

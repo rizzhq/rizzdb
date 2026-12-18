@@ -14,6 +14,9 @@ use super::{
 use crate::ordered::ordered_of_table;
 use crate::table::Table;
 
+/// Return tuple of `Txn::delete_check`: `(pk_key, prev_encoded_len, ordered_index_write, optional_preimage)`.
+type DeleteCheck = (Option<Key>, Option<u32>, IndexWrite, Option<Row>);
+
 /// Pre-validated schema and ordered-index metadata shared by batch and predicate column updates.
 struct BatchUpdatePlan<'a> {
     t: TableId,
@@ -956,6 +959,9 @@ impl<'e> Txn<'e> {
         }
         let ids = sorted_ids(ids);
         let ixs = self.ordered_of(t)?;
+        let cache_preimages = self.spilled.is_none()
+            && (self.engine.bitmap_segments.has_table_indexes(t)
+                || self.engine.json_bitmaps.has_table_indexes(t));
         let conform = Conformer::of(&def);
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
@@ -998,10 +1004,10 @@ impl<'e> Txn<'e> {
             }
             let mut committed = fetched.into_iter().peekable();
             for &id in chunk {
-                let (current, prev_len) = match self.get_write(t, id)? {
-                    Some(WriteOp::Insert(row)) => (row, None),
+                let (current, prev_len, from_committed) = match self.get_write(t, id)? {
+                    Some(WriteOp::Insert(row)) => (row, None, false),
                     Some(WriteOp::Update(row, len)) | Some(WriteOp::Patch(row, _, len, _)) => {
-                        (row, Some(len))
+                        (row, Some(len), false)
                     }
                     Some(WriteOp::Delete(..)) => continue,
                     Some(WriteOp::Cancelled) | None => {
@@ -1009,10 +1015,13 @@ impl<'e> Txn<'e> {
                             continue;
                         };
                         let len = encoded_len(&raw);
-                        (conform.row(raw), Some(len))
+                        (conform.row(raw), Some(len), true)
                     }
                 };
                 self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
+                if from_committed && cache_preimages && self.spilled.is_none() {
+                    self.delete_preimages.insert((t, id), current);
+                }
                 affected += 1;
             }
         }
@@ -1211,6 +1220,12 @@ impl<'e> Txn<'e> {
                     write_checked = true;
                 }
                 self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs)?;
+                if self.spilled.is_none()
+                    && (self.engine.bitmap_segments.has_table_indexes(t)
+                        || self.engine.json_bitmaps.has_table_indexes(t))
+                {
+                    self.delete_preimages.insert((t, id), current);
+                }
                 affected += 1;
             }
             if !chunk.more {
@@ -1281,7 +1296,7 @@ impl<'e> Txn<'e> {
         let checked = self.delete_check(t, id);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
-            (key, None, _) => {
+            (key, None, _, _) => {
                 if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
@@ -1290,7 +1305,7 @@ impl<'e> Txn<'e> {
                 self.indexes
                     .forget_with_undo(t, id, !self.savepoints.is_empty());
             }
-            (key, Some(len), indexed) => {
+            (key, Some(len), indexed, preimage) => {
                 if !self.engine.config.test_skip_dml_row_locks() {
                     self.lock_row(
                         t,
@@ -1305,6 +1320,9 @@ impl<'e> Txn<'e> {
                 {
                     self.remove_own_key(t, key, id);
                 }
+                if let Some(row) = preimage {
+                    self.delete_preimages.insert((t, id), row);
+                }
                 self.indexes
                     .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             }
@@ -1315,12 +1333,8 @@ impl<'e> Txn<'e> {
 
     /// The checks of [`Txn::delete`]; returns the key of the visible row (`None` for a keyless
     /// table) and the superseded committed version's length (`None`: the transaction's own
-    /// insert).
-    fn delete_check(
-        &self,
-        t: TableId,
-        id: RowId,
-    ) -> Result<(Option<Key>, Option<u32>, IndexWrite)> {
+    /// insert), plus an optional pre-image row for tables with bitmap or JSON bitmap indexes.
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<DeleteCheck> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         unsupported(&*authority.sink, t, "delete")?;
         let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
@@ -1335,7 +1349,17 @@ impl<'e> Txn<'e> {
             None,
             &authority,
         )?;
-        Ok((self.def_of(t)?.key_of(&current), prev_len, indexed))
+        let key = self.def_of(t)?.key_of(&current);
+        let preimage = if prev_len.is_some()
+            && (self.engine.bitmap_segments.has_table_indexes(t)
+                || self.engine.json_bitmaps.has_table_indexes(t))
+            && !self.has_write(t, id)?
+        {
+            Some(current)
+        } else {
+            None
+        };
+        Ok((key, prev_len, indexed, preimage))
     }
 
     /// Table `t`'s ordered indexes at the snapshot, as the write path encodes them

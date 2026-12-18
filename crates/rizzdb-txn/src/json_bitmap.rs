@@ -574,14 +574,17 @@ impl JsonBitmapStore {
 
             let mut need_old: Vec<RowId> = Vec::new();
             for &(rid, op) in &ops {
-                if matches!(
-                    op,
-                    WriteOp::Update(..) | WriteOp::Patch(..) | WriteOp::Delete(..)
-                ) {
-                    need_old.push(rid);
+                match op {
+                    WriteOp::Update(..) | WriteOp::Delete(..) => need_old.push(rid),
+                    WriteOp::Patch(_, patch_cols, ..) => {
+                        if patch_cols.iter().any(|c| cols.binary_search(c).is_ok()) {
+                            need_old.push(rid);
+                        }
+                    }
+                    WriteOp::Insert(_) | WriteOp::Cancelled => {}
                 }
             }
-            let mut pre_images: HashMap<(RowId, ColumnId), Value> = HashMap::new();
+            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
             if !need_old.is_empty() {
                 let reader = reader_of(table)?;
                 for chunk in need_old.chunks(4_096) {
@@ -597,61 +600,113 @@ impl JsonBitmapStore {
                         .into_batch()
                         .expect("projected multi_get");
                     for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
-                        for (c_idx, &col_id) in cols.iter().enumerate() {
-                            pre_images.insert((rid, col_id), batch.columns[c_idx].get(r_idx));
-                        }
+                        old_by_row
+                            .insert(rid, batch.columns.iter().map(|c| c.get(r_idx)).collect());
                     }
                 }
             }
-
-            for ix in indexes {
-                let col = ix.column;
-                let mut changes = Vec::with_capacity(ops.len());
-                for &(rid, op) in &ops {
-                    match op {
-                        WriteOp::Insert(row) => {
-                            let new_ks = PreparedJsonKeySet::from_value(row.slot(&def, col));
-                            changes.push(JsonRowChange {
-                                row_id: rid.sequence,
-                                old: None,
-                                new: Some(new_ks),
-                            });
-                        }
-                        WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                            let old_val =
-                                pre_images.get(&(rid, col)).cloned().unwrap_or(Value::Null);
-                            let new_val = row.slot(&def, col);
-                            if old_val == *new_val {
-                                continue;
-                            }
-                            changes.push(JsonRowChange {
-                                row_id: rid.sequence,
-                                old: Some(PreparedJsonKeySet::from_value(&old_val)),
-                                new: Some(PreparedJsonKeySet::from_value(new_val)),
-                            });
-                        }
-                        WriteOp::Delete(..) => {
-                            let old_val =
-                                pre_images.get(&(rid, col)).cloned().unwrap_or(Value::Null);
-                            changes.push(JsonRowChange {
-                                row_id: rid.sequence,
-                                old: Some(PreparedJsonKeySet::from_value(&old_val)),
-                                new: None,
-                            });
-                        }
-                        WriteOp::Cancelled => {}
-                    }
-                }
-                if !changes.is_empty() {
-                    by_index.push((ix.def.id, changes));
-                }
-            }
+            let mut prepared = PreparedJsonCommit {
+                prepared_indexes,
+                by_index,
+                prebuilt_deltas: Vec::new(),
+            };
+            self.prepare_table_with_preimages(
+                &indexes,
+                &ops,
+                &def,
+                &cols,
+                &old_by_row,
+                &mut prepared,
+            );
+            prepared_indexes = prepared.prepared_indexes;
+            by_index = prepared.by_index;
         }
         Ok(PreparedJsonCommit {
             prepared_indexes,
             by_index,
             prebuilt_deltas: Vec::new(),
         })
+    }
+
+    /// Prepares JSON path bitmap deltas for one table using shared pre-fetched projected
+    /// pre-images from `Txn::prepare()`.
+    pub(crate) fn prepare_table_with_preimages(
+        &self,
+        indexes: &[Arc<LiveJsonBitmap>],
+        ops: &[(RowId, &WriteOp)],
+        def: &TableDef,
+        proj_cols: &[ColumnId],
+        old_by_row: &BTreeMap<RowId, Vec<Value>>,
+        prepared: &mut PreparedJsonCommit,
+    ) {
+        for ix in indexes {
+            prepared.prepared_indexes.insert(ix.def.id);
+            let col = ix.column;
+            let col_idx = proj_cols
+                .binary_search(&col)
+                .expect("json bitmap column in projection");
+            let mut changes = Vec::with_capacity(ops.len());
+            for &(rid, op) in ops {
+                match op {
+                    WriteOp::Insert(row) => {
+                        let new_ks = PreparedJsonKeySet::from_value(row.slot(def, col));
+                        changes.push(JsonRowChange {
+                            row_id: rid.sequence,
+                            old: None,
+                            new: Some(new_ks),
+                        });
+                    }
+                    WriteOp::Update(row, _) => {
+                        let old_val = old_by_row
+                            .get(&rid)
+                            .map(|vals| &vals[col_idx])
+                            .unwrap_or(&Value::Null);
+                        let new_val = row.slot(def, col);
+                        if old_val == new_val {
+                            continue;
+                        }
+                        changes.push(JsonRowChange {
+                            row_id: rid.sequence,
+                            old: Some(PreparedJsonKeySet::from_value(old_val)),
+                            new: Some(PreparedJsonKeySet::from_value(new_val)),
+                        });
+                    }
+                    WriteOp::Patch(row, patch_cols, ..) => {
+                        if !patch_cols.contains(&col) {
+                            continue;
+                        }
+                        let old_val = old_by_row
+                            .get(&rid)
+                            .map(|vals| &vals[col_idx])
+                            .unwrap_or(&Value::Null);
+                        let new_val = row.slot(def, col);
+                        if old_val == new_val {
+                            continue;
+                        }
+                        changes.push(JsonRowChange {
+                            row_id: rid.sequence,
+                            old: Some(PreparedJsonKeySet::from_value(old_val)),
+                            new: Some(PreparedJsonKeySet::from_value(new_val)),
+                        });
+                    }
+                    WriteOp::Delete(..) => {
+                        let old_val = old_by_row
+                            .get(&rid)
+                            .map(|vals| &vals[col_idx])
+                            .unwrap_or(&Value::Null);
+                        changes.push(JsonRowChange {
+                            row_id: rid.sequence,
+                            old: Some(PreparedJsonKeySet::from_value(old_val)),
+                            new: None,
+                        });
+                    }
+                    WriteOp::Cancelled => {}
+                }
+            }
+            if !changes.is_empty() {
+                prepared.by_index.push((ix.def.id, changes));
+            }
+        }
     }
 
     /// Applies prepared JSON bitmap changes inside `CommitSection::publish` in O(log V), freezing
@@ -825,6 +880,7 @@ impl JsonBitmapStore {
         &self,
         live: &LiveJsonBitmap,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
         enum Action {
@@ -856,6 +912,7 @@ impl JsonBitmapStore {
                 let Some(_io) = live.try_lock_io() else {
                     return Ok(false);
                 };
+                lsm_env.make_durable(target)?;
                 let raised = {
                     let (mut c, _rank) = lock_manifest(manifest);
                     let st = engine_lock(&live.state);
@@ -1175,7 +1232,7 @@ impl JsonBitmapStore {
         version_horizon: Timestamp,
     ) -> Result<bool> {
         let mut did_work = false;
-        if self.unblock_gc_horizon(live, manifest, version_horizon)? {
+        if self.unblock_gc_horizon(live, manifest, lsm_env, version_horizon)? {
             did_work = true;
         }
         while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
@@ -1217,7 +1274,9 @@ impl JsonBitmapStore {
         base: Option<IndexSegmentRef>,
         at_ts: Timestamp,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
     ) -> Result<bool> {
+        lsm_env.make_durable(at_ts)?;
         let _io = live.lock_io();
         let entry = IndexSegmentsEntry {
             index: def.id,
@@ -2158,6 +2217,7 @@ impl EngineInner {
             seg_ref,
             commit_ts,
             &self.checkpoint.manifest,
+            &self.lsm_env,
         ) {
             Ok(true) => {
                 self.json_bitmaps

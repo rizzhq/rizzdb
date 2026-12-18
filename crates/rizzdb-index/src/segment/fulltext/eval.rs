@@ -313,6 +313,43 @@ impl<'a> LayerPlan<'a> {
         if prefix.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(s) = self.single_clean_base {
+            let mut out = Vec::new();
+            let start = s.first_block_for_prefix(prefix);
+            for bidx in start..s.meta().dict_dir.len() {
+                if (bidx & 0x7) == 0 {
+                    res.check_cancel()?;
+                }
+                let first = s.meta().dict_dir[bidx].first_term.as_ref();
+                if first > prefix && !first.starts_with(prefix) {
+                    break;
+                }
+                let blk = s.read_dict_block(bidx)?;
+                let pos = blk.partition_point(|e| e.term.as_ref() < prefix);
+                for e in &blk[pos..] {
+                    if !e.term.starts_with(prefix) {
+                        break;
+                    }
+                    if skip_exact && e.term.as_ref() == prefix {
+                        continue;
+                    }
+                    let all = s.read_all_posting(e.all)?;
+                    let title = if need_title {
+                        match e.title {
+                            Some(tr) => Some(s.read_title_posting(tr, &all)?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    out.push((e.term.to_string(), (all, title)));
+                    if out.len() >= MAX_PREFIX_EXPANSIONS {
+                        return Ok(out);
+                    }
+                }
+            }
+            return Ok(out);
+        }
         // Collect up to `MAX_PREFIX_EXPANSIONS` *live* matching terms per layer so neither dead
         // terms masked by newer layers nor earlier layers' vocabularies can starve live matches in
         // later layers. The sorted union's first `MAX_PREFIX_EXPANSIONS` entries are guaranteed
@@ -372,7 +409,9 @@ impl<'a> LayerPlan<'a> {
                         let is_live = if mask.is_empty() {
                             !td.positions.is_empty()
                         } else {
-                            td.positions.keys().any(|&doc_id| !mask.contains(doc_id))
+                            td.positions
+                                .iter()
+                                .any(|(&doc_id, _)| !mask.contains(doc_id))
                         };
                         if !is_live {
                             continue;
@@ -405,6 +444,53 @@ impl<'a> LayerPlan<'a> {
         need_title: bool,
         res: &dyn Resources,
     ) -> Result<Vec<(String, PostingPair64)>> {
+        if let Some(s) = self.single_clean_base
+            && tok.len() <= 30
+            && tok.is_ascii()
+        {
+            let mut hit_cands: Vec<(usize, String)> = Vec::new();
+            for_each_edit_distance_one(tok, |cand| {
+                if let Some(bidx) = s.block_for_term(cand)
+                    && s.meta().dict_dir[bidx].bloom.may_contain(cand)
+                {
+                    hit_cands.push((bidx, cand.to_owned()));
+                }
+                true
+            });
+            hit_cands.sort_unstable();
+            hit_cands.dedup();
+            let mut out = Vec::new();
+            let mut cur_blk: Option<(usize, Arc<Vec<FtsDictEntry>>)> = None;
+            for (bidx, cand) in hit_cands {
+                if out.len() >= MAX_TYPO_EXPANSIONS {
+                    break;
+                }
+                res.check_cancel()?;
+                let blk = match &cur_blk {
+                    Some((i, b)) if *i == bidx => Arc::clone(b),
+                    _ => {
+                        let b = s.read_dict_block(bidx)?;
+                        cur_blk = Some((bidx, Arc::clone(&b)));
+                        b
+                    }
+                };
+                if let Ok(idx) = blk.binary_search_by(|e| e.term.as_ref().cmp(cand.as_str())) {
+                    let e = &blk[idx];
+                    let all = s.read_all_posting(e.all)?;
+                    let title = if need_title {
+                        match e.title {
+                            Some(tr) => Some(s.read_title_posting(tr, &all)?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    out.push((cand, (all, title)));
+                }
+            }
+            return Ok(out);
+        }
+
         let mut names: BTreeMap<String, ()> = BTreeMap::new();
         // Fast path: enumerate all Damerau-Levenshtein-1 edits and probe Bloom filters / deltas,
         // verifying liveness against layer masks before counting toward the expansion cap.
@@ -461,7 +547,9 @@ impl<'a> LayerPlan<'a> {
                                 let is_live = if mask.is_empty() {
                                     !td.positions.is_empty()
                                 } else {
-                                    td.positions.keys().any(|&doc_id| !mask.contains(doc_id))
+                                    td.positions
+                                        .iter()
+                                        .any(|(&doc_id, _)| !mask.contains(doc_id))
                                 };
                                 if is_live {
                                     names.insert(cand.to_owned(), ());
@@ -521,7 +609,9 @@ impl<'a> LayerPlan<'a> {
                                 let is_live = if mask.is_empty() {
                                     !td.positions.is_empty()
                                 } else {
-                                    td.positions.keys().any(|&doc_id| !mask.contains(doc_id))
+                                    td.positions
+                                        .iter()
+                                        .any(|(&doc_id, _)| !mask.contains(doc_id))
                                 };
                                 if is_live {
                                     names.insert(t.to_string(), ());
@@ -710,6 +800,78 @@ impl FtsSnapshot {
     pub fn doc_len_at_upper(&self, doc_id: u64) -> Result<Option<u16>> {
         let plan = LayerPlan::build(self, None);
         plan.doc_len(doc_id)
+    }
+
+    /// Batched lookup of live document lengths at `self.upper` for strictly ascending `doc_ids`.
+    /// Walks layers newest-to-oldest without materializing `LayerPlan` masks and caches the active
+    /// 4,096-doc `DocLenBlock` on `self.base` across sorted IDs so FTS updates/deletes avoid
+    /// reading full text columns from LSM storage even across consecutive transactions.
+    pub fn doc_lens_at_upper_sorted(&self, sorted_doc_ids: &[u64]) -> Result<Vec<Option<u16>>> {
+        if sorted_doc_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(sorted_doc_ids.len());
+        let base_dir = self.base.as_ref().map(|b| b.meta().doc_len_dir.as_slice());
+        let mut base_block_idx = 0usize;
+        let mut base_cached: Option<(usize, Arc<DocLenBlock>)> = None;
+
+        'doc: for &doc_id in sorted_doc_ids {
+            // 1. Active in-memory delta (newest).
+            if !self.active.is_empty() {
+                if let Some(&dl) = self.active.doc_lengths.get(&doc_id) {
+                    out.push(Some(dl));
+                    continue 'doc;
+                }
+                if self.active.deleted.contains(doc_id) {
+                    out.push(None);
+                    continue 'doc;
+                }
+            }
+            // 2. Frozen in-memory deltas (newest -> oldest).
+            for f in self.frozen.iter().rev() {
+                if let Some(&dl) = f.doc_lengths.get(&doc_id) {
+                    out.push(Some(dl));
+                    continue 'doc;
+                }
+                if f.deleted.contains(doc_id) {
+                    out.push(None);
+                    continue 'doc;
+                }
+            }
+            // 3. Flushed delta segments (newest -> oldest).
+            for s in self.deltas.iter().rev() {
+                if s.meta().written_docs.contains(doc_id) {
+                    out.push(s.doc_len(doc_id)?);
+                    continue 'doc;
+                }
+                if s.meta().deleted.contains(doc_id) {
+                    out.push(None);
+                    continue 'doc;
+                }
+            }
+            // 4. Base segment (cached monotonic 4,096-doc DocLenBlock cursor).
+            if let (Some(b), Some(dir)) = (self.base.as_ref(), base_dir) {
+                while base_block_idx < dir.len() && dir[base_block_idx].last_doc_id < doc_id {
+                    base_block_idx += 1;
+                }
+                if base_block_idx >= dir.len() || doc_id < dir[base_block_idx].first_doc_id {
+                    out.push(None);
+                } else {
+                    let blk = match &base_cached {
+                        Some((i, blk)) if *i == base_block_idx => Arc::clone(blk),
+                        _ => {
+                            let blk = b.read_doc_len_block(base_block_idx)?;
+                            base_cached = Some((base_block_idx, Arc::clone(&blk)));
+                            blk
+                        }
+                    };
+                    out.push(blk.get(doc_id));
+                }
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
     }
 
     /// Computes exact `(eff_doc_count, eff_total_doc_len)` for `(self \ affected) ∪ overlay`.
@@ -1262,6 +1424,104 @@ impl<'a> TokenScorer64<'a> {
     }
 }
 
+/// Bit-exact largest `dl` (`0..=u16::MAX`) such that `bm25_term(idf, tf_weight, dl, avgdl) >=
+/// threshold`. Returns `0` when even `dl = 1` cannot reach `threshold`.
+fn max_competitive_dl(idf: f32, tf_weight: f32, avgdl: f32, threshold: f32) -> u16 {
+    if threshold <= 0.0 {
+        return u16::MAX;
+    }
+    if bm25_term(idf, tf_weight, 1, avgdl) < threshold {
+        return 0;
+    }
+    if bm25_term(idf, tf_weight, u16::MAX, avgdl) >= threshold {
+        return u16::MAX;
+    }
+    let ratio = idf * (tf_weight * (BM25_K1 + 1.0)) / threshold - tf_weight;
+    let est = ((ratio / BM25_K1 - (1.0 - BM25_B)) * avgdl / BM25_B).ceil();
+    let mut dl_cap = if !est.is_finite() || est <= 1.0 {
+        1u16
+    } else if est >= f32::from(u16::MAX) {
+        u16::MAX
+    } else {
+        est as u16
+    };
+    while dl_cap < u16::MAX && bm25_term(idf, tf_weight, dl_cap + 1, avgdl) >= threshold {
+        dl_cap += 1;
+    }
+    while dl_cap > 0 && bm25_term(idf, tf_weight, dl_cap, avgdl) < threshold {
+        dl_cap -= 1;
+    }
+    dl_cap
+}
+
+/// Forward-advancing cursor over a sorted `extra_tf: &[(u64, u16)]` slice for O(1)-amortized
+/// block slicing and sorted containment checks.
+struct ExtraTfCursor64<'a> {
+    slice: &'a [(u64, u16)],
+    idx: usize,
+}
+
+impl<'a> ExtraTfCursor64<'a> {
+    #[inline]
+    fn new(slice: &'a [(u64, u16)]) -> Self {
+        Self { slice, idx: 0 }
+    }
+
+    #[inline]
+    fn advance_to(&mut self, target: u64) {
+        let len = self.slice.len();
+        if self.idx >= len || self.slice[self.idx].0 >= target {
+            return;
+        }
+        let mut step = 1usize;
+        let mut hi = self.idx + step;
+        while hi < len && self.slice[hi].0 < target {
+            self.idx = hi;
+            step <<= 1;
+            hi = self.idx.saturating_add(step);
+        }
+        let end = hi.min(len);
+        let rel = self.slice[self.idx..end].partition_point(|&(d, _)| d < target);
+        self.idx += rel;
+    }
+
+    #[inline]
+    fn contains_sorted(&mut self, target: u64) -> bool {
+        self.advance_to(target);
+        self.idx < self.slice.len() && self.slice[self.idx].0 == target
+    }
+
+    #[inline]
+    fn block_slice(&mut self, start_id: u64, end_excl: u64) -> (&'a [(u64, u16)], u16) {
+        self.advance_to(start_id);
+        let start = self.idx;
+        let mut end = start;
+        let mut max_tf = 0u16;
+        while end < self.slice.len() {
+            let (d, tf) = self.slice[end];
+            if d >= end_excl {
+                break;
+            }
+            if tf > max_tf {
+                max_tf = tf;
+            }
+            end += 1;
+        }
+        (&self.slice[start..end], max_tf)
+    }
+}
+
+#[inline]
+fn lookup_tf_in_slice64(slice: &[(u64, u16)], doc_id: u64) -> u16 {
+    if slice.is_empty() {
+        return 1;
+    }
+    match slice.binary_search_by_key(&doc_id, |&(d, _)| d) {
+        Ok(i) => slice[i].1,
+        Err(_) => 1,
+    }
+}
+
 struct TopKState {
     heap: BinaryHeap<ScoredDoc64>,
     ties: Vec<ScoredDoc64>,
@@ -1282,6 +1542,11 @@ impl TopKState {
     }
 
     #[inline]
+    fn is_full(&self) -> bool {
+        self.heap.len() == self.limit
+    }
+
+    #[inline]
     fn floor(&self) -> Option<ScoredDoc64> {
         if self.heap.len() == self.limit {
             self.heap.peek().copied()
@@ -1291,14 +1556,29 @@ impl TopKState {
     }
 
     #[inline]
-    fn push(&mut self, doc_id: u64, score: f32) {
+    fn can_prune(&self, upper: f32, first_doc: u64) -> bool {
+        let Some(floor) = self.floor() else {
+            return false;
+        };
+        if self.include_ties {
+            upper < floor.score
+        } else {
+            upper < floor.score
+                || (upper.to_bits() == floor.score.to_bits() && first_doc >= floor.doc_id)
+        }
+    }
+
+    /// Inserts `(doc_id, score)` if competitive; returns `true` if heap size or floor score may
+    /// have changed (so cached `dl_cap` should be recomputed).
+    #[inline]
+    fn push(&mut self, doc_id: u64, score: f32) -> bool {
         if self.heap.len() < self.limit {
             self.heap.push(ScoredDoc64 { score, doc_id });
             if self.include_ties && self.heap.len() == self.limit {
                 self.tie_score_bits = self.heap.peek().expect("non-empty").score.to_bits();
                 self.ties.clear();
             }
-            return;
+            return true;
         }
         let worst = *self.heap.peek().expect("heap full");
         let cmp = score
@@ -1320,12 +1600,16 @@ impl TopKState {
                     self.tie_score_bits = new_floor;
                 }
             }
-        } else if self.include_ties && score.to_bits() == worst.score.to_bits() {
-            if self.tie_score_bits != worst.score.to_bits() {
-                self.ties.clear();
-                self.tie_score_bits = worst.score.to_bits();
+            true
+        } else {
+            if self.include_ties && score.to_bits() == worst.score.to_bits() {
+                if self.tie_score_bits != worst.score.to_bits() {
+                    self.ties.clear();
+                    self.tie_score_bits = worst.score.to_bits();
+                }
+                self.ties.push(ScoredDoc64 { score, doc_id });
             }
-            self.ties.push(ScoredDoc64 { score, doc_id });
+            false
         }
     }
 
@@ -1334,7 +1618,1067 @@ impl TopKState {
     }
 }
 
-/// Exact 64-bit Okapi BM25 top-K scorer with block-max upper-bound pruning over 4,096-doc and
+/// Advances `iter` inside roaring chunk `hi` so the next yielded value has full 64-bit `doc_id >=
+/// target_doc` (returns `None` if `target_doc` lies past this 16-bit chunk).
+#[inline]
+fn advance_chunk_iter(
+    iter: &mut roaring::bitmap::Iter<'_>,
+    hi: u64,
+    target_doc: u64,
+) -> Option<u32> {
+    if (target_doc >> 16) > hi {
+        return None;
+    }
+    iter.advance_to((target_doc & 0xffff) as u32);
+    iter.next()
+}
+
+/// Scores a single constant-`tf_weight` candidate bitmap on a clean base segment using exact
+/// 4,096-doc and 128-doc block skipping via `max_competitive_dl` and `roaring::Iter::advance_to`.
+#[allow(clippy::too_many_arguments)]
+fn score_single_tier64(
+    tier_bm: &Candidates,
+    skip_extra: &[(u64, u16)],
+    idf: f32,
+    tf_weight: f32,
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    global_min_dl: u16,
+    top: &mut TopKState,
+    res: &dyn Resources,
+) -> Result<()> {
+    if tier_bm.is_empty() {
+        return Ok(());
+    }
+    let dir = &base.meta().doc_len_dir;
+    if dir.is_empty() {
+        return Ok(());
+    }
+    let mut dl_cap: u16 = if let Some(floor) = top.floor() {
+        if bm25_term(idf, tf_weight, global_min_dl, avgdl) < floor.score {
+            return Ok(());
+        }
+        let cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
+        if cap < global_min_dl {
+            return Ok(());
+        }
+        cap
+    } else {
+        u16::MAX
+    };
+
+    let mut skip_cur = ExtraTfCursor64::new(skip_extra);
+    let has_skip = !skip_extra.is_empty();
+    let mut block_idx = 0usize;
+    let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
+    let mut checked = 0usize;
+
+    for (hi, rb) in tier_bm.chunks() {
+        let chunk_base = hi << 16;
+        let mut iter = rb.iter();
+        let mut pending = iter.next();
+        while let Some(lo) = pending {
+            let doc_id = chunk_base | u64::from(lo);
+            while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
+                block_idx += 1;
+            }
+            if block_idx >= dir.len() {
+                return Ok(());
+            }
+            let dref = &dir[block_idx];
+            if doc_id < dref.first_doc_id {
+                pending = advance_chunk_iter(&mut iter, hi, dref.first_doc_id);
+                continue;
+            }
+            let end_id = dref.last_doc_id;
+            // 4,096-doc block prune BEFORE touching `BlockCache`.
+            if let Some(floor) = top.floor() {
+                let bmin = dref.min_dl.max(1);
+                let skip = bmin > dl_cap
+                    || (!top.include_ties
+                        && bmin == dl_cap
+                        && bm25_term(idf, tf_weight, bmin, avgdl).to_bits()
+                            == floor.score.to_bits()
+                        && doc_id >= floor.doc_id);
+                if skip {
+                    block_idx += 1;
+                    let next_target = end_id.saturating_add(1);
+                    pending = advance_chunk_iter(&mut iter, hi, next_target);
+                    continue;
+                }
+            }
+
+            let blk = match &cached_blk {
+                Some((idx, b)) if *idx == block_idx => Arc::clone(b),
+                _ => {
+                    let b = base.read_doc_len_block(block_idx)?;
+                    cached_blk = Some((block_idx, Arc::clone(&b)));
+                    b
+                }
+            };
+
+            match blk.as_ref() {
+                DocLenBlock::Dense {
+                    first_doc_id,
+                    lengths,
+                    sub_min_dl,
+                } => {
+                    let mut cur_lo = Some(lo);
+                    pending = None;
+                    while let Some(nlo) = cur_lo {
+                        let d = chunk_base | u64::from(nlo);
+                        if d > end_id {
+                            pending = Some(nlo);
+                            break;
+                        }
+                        let rel = (d - *first_doc_id) as usize;
+                        let sub = rel >> WAND_BLOCK_SHIFT;
+                        let sub_end = first_doc_id
+                            .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
+                            .min(end_id.saturating_add(1));
+                        // 128-doc sub-block prune.
+                        let mut eff_cap = dl_cap;
+                        if let Some(floor) = top.floor() {
+                            if !top.include_ties
+                                && dl_cap > 0
+                                && d >= floor.doc_id
+                                && bm25_term(idf, tf_weight, dl_cap, avgdl).to_bits()
+                                    == floor.score.to_bits()
+                            {
+                                eff_cap = dl_cap - 1;
+                            }
+                            let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
+                            if sm > eff_cap {
+                                cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                                continue;
+                            }
+                        }
+
+                        // Score docs inside this 128-doc sub-block.
+                        let mut sub_lo = Some(nlo);
+                        cur_lo = None;
+                        while let Some(slo) = sub_lo {
+                            let sd = chunk_base | u64::from(slo);
+                            if sd >= sub_end {
+                                cur_lo = Some(slo);
+                                break;
+                            }
+                            checked += 1;
+                            if (checked & 0x3ff) == 0 {
+                                res.check_cancel()?;
+                            }
+                            if has_skip && skip_cur.contains_sorted(sd) {
+                                sub_lo = iter.next();
+                                continue;
+                            }
+                            let srel = (sd - *first_doc_id) as usize;
+                            let dl = lengths[srel].max(1);
+                            if !top.is_full() || dl <= eff_cap {
+                                let score = bm25_term(idf, tf_weight, dl, avgdl);
+                                if top.push(sd, score)
+                                    && let Some(floor) = top.floor()
+                                {
+                                    dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
+                                    if dl_cap < global_min_dl {
+                                        return Ok(());
+                                    }
+                                    eff_cap = if !top.include_ties
+                                        && dl_cap > 0
+                                        && sd >= floor.doc_id
+                                        && bm25_term(idf, tf_weight, dl_cap, avgdl).to_bits()
+                                            == floor.score.to_bits()
+                                    {
+                                        dl_cap - 1
+                                    } else {
+                                        dl_cap
+                                    };
+                                }
+                            }
+                            sub_lo = iter.next();
+                        }
+                    }
+                }
+                DocLenBlock::Sparse { .. } => {
+                    let mut cur_lo = Some(lo);
+                    pending = None;
+                    while let Some(nlo) = cur_lo {
+                        let d = chunk_base | u64::from(nlo);
+                        if d > end_id {
+                            pending = Some(nlo);
+                            break;
+                        }
+                        checked += 1;
+                        if (checked & 0x3ff) == 0 {
+                            res.check_cancel()?;
+                        }
+                        if has_skip && skip_cur.contains_sorted(d) {
+                            cur_lo = iter.next();
+                            continue;
+                        }
+                        let dl = blk.get(d).unwrap_or(1).max(1);
+                        if !top.is_full() || dl <= dl_cap {
+                            let score = bm25_term(idf, tf_weight, dl, avgdl);
+                            if top.push(d, score)
+                                && let Some(floor) = top.floor()
+                            {
+                                dl_cap = max_competitive_dl(idf, tf_weight, avgdl, floor.score);
+                                if dl_cap < global_min_dl {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        cur_lo = iter.next();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scores docs with `tf_all >= 2` (from `all_pl.extra_tf`) on a clean base segment, scaled by
+/// `mult` (`1.0` for exact, `PREFIX_BOOST` / `TYPO_BOOST` for single-term expansions).
+#[allow(clippy::too_many_arguments)]
+fn score_exact_high_tf64(
+    matched: &Candidates,
+    all_pl: &PostingList64,
+    title_pl: Option<&PostingList64>,
+    idf: f32,
+    mult: f32,
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    top: &mut TopKState,
+    res: &dyn Resources,
+) -> Result<()> {
+    let extra = all_pl.extra_tf.as_slice();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let dir = &base.meta().doc_len_dir;
+    if dir.is_empty() {
+        return Ok(());
+    }
+    let title_same_as_all = title_pl.is_some_and(|t| {
+        Arc::ptr_eq(&t.bm, &all_pl.bm) && Arc::ptr_eq(&t.extra_tf, &all_pl.extra_tf)
+    });
+    let mut block_idx = 0usize;
+    let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
+    let mut idx = 0usize;
+    while idx < extra.len() {
+        if (idx & 0x3ff) == 0 {
+            res.check_cancel()?;
+        }
+        let first_doc = extra[idx].0;
+        while block_idx < dir.len() && dir[block_idx].last_doc_id < first_doc {
+            block_idx += 1;
+        }
+        if block_idx >= dir.len() {
+            break;
+        }
+        let dref = &dir[block_idx];
+        let end_id = dref.last_doc_id;
+        let mut end = idx;
+        let mut block_max_all = 0u16;
+        while end < extra.len() && extra[end].0 <= end_id {
+            if extra[end].1 > block_max_all {
+                block_max_all = extra[end].1;
+            }
+            end += 1;
+        }
+        if end == idx {
+            idx += 1;
+            continue;
+        }
+        if top.is_full() {
+            let max_title = if title_pl.is_some() { block_max_all } else { 0 };
+            let ub = bm25_term(
+                idf,
+                weighted_tf(block_max_all, max_title) * mult,
+                dref.min_dl.max(1),
+                avgdl,
+            );
+            if top.can_prune(ub, first_doc) {
+                idx = end;
+                continue;
+            }
+        }
+        let blk = match &cached_blk {
+            Some((i, b)) if *i == block_idx => Arc::clone(b),
+            _ => {
+                let b = base.read_doc_len_block(block_idx)?;
+                cached_blk = Some((block_idx, Arc::clone(&b)));
+                b
+            }
+        };
+        for &(doc_id, tf_all) in &extra[idx..end] {
+            if !matched.contains(doc_id) {
+                continue;
+            }
+            let tf_title = if title_same_as_all {
+                tf_all
+            } else {
+                title_pl.map_or(0, |tp| tp.tf_of(doc_id))
+            };
+            let dl = blk.get(doc_id).unwrap_or(1).max(1);
+            let score = bm25_term(idf, weighted_tf(tf_all, tf_title) * mult, dl, avgdl);
+            top.push(doc_id, score);
+        }
+        idx = end;
+    }
+    Ok(())
+}
+
+/// Exact tiered Block-Max WAND scorer for single-token queries on a clean base segment.
+#[allow(clippy::too_many_arguments)]
+fn score_single_token64(
+    matched: &Candidates,
+    rt: &ResolvedToken64,
+    n_docs: f32,
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    limit: usize,
+    include_ties: bool,
+    res: &dyn Resources,
+) -> Result<Vec<(u64, f32)>> {
+    let df = rt.bitmap.len() as f32;
+    let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0);
+    let gmin = base.meta().global_min_dl.max(1);
+    let mut top = TopKState::new(limit, include_ties);
+
+    let can_tier_compete = |top: &TopKState, tf_weight: f32| -> bool {
+        let Some(floor) = top.floor() else {
+            return true;
+        };
+        bm25_term(idf, tf_weight, gmin, avgdl) >= floor.score
+    };
+
+    // 1. Exact matches: Stage A (`extra_tf`, tf >= 2) -> Stage B (title tf == 1, w=2.0) ->
+    //    Stage C (body tf == 1, w=1.0). When Stage A/B fill top-K above the max possible w=1.0
+    //    score, Stage C is skipped in O(1) without touching the broad posting list.
+    if let Some((exact_all, exact_title)) = &rt.exact {
+        let skip_extra = exact_all.extra_tf.as_slice();
+        if !skip_extra.is_empty() {
+            score_exact_high_tf64(
+                matched,
+                exact_all,
+                exact_title.as_deref(),
+                idf,
+                1.0,
+                avgdl,
+                base,
+                &mut top,
+                res,
+            )?;
+        }
+        let title_same_as_all = exact_title.as_ref().is_some_and(|t| {
+            Arc::ptr_eq(&t.bm, &exact_all.bm) && Arc::ptr_eq(&t.extra_tf, &exact_all.extra_tf)
+        });
+        let matched_is_exact = rt.expanded.is_empty();
+        if matched_is_exact {
+            if title_same_as_all {
+                if can_tier_compete(&top, 2.0) {
+                    score_single_tier64(
+                        matched, skip_extra, idf, 2.0, avgdl, base, gmin, &mut top, res,
+                    )?;
+                }
+            } else if let Some(tp) = exact_title {
+                let mut exact_title_bm = None;
+                if can_tier_compete(&top, 2.0) {
+                    let et = matched.and(tp.bm.as_ref());
+                    score_single_tier64(
+                        &et, skip_extra, idf, 2.0, avgdl, base, gmin, &mut top, res,
+                    )?;
+                    exact_title_bm = Some(et);
+                }
+                if can_tier_compete(&top, 1.0) {
+                    let exact_body = match exact_title_bm {
+                        Some(et) => matched.and_not(&et),
+                        None => matched.and_not(tp.bm.as_ref()),
+                    };
+                    score_single_tier64(
+                        &exact_body,
+                        skip_extra,
+                        idf,
+                        1.0,
+                        avgdl,
+                        base,
+                        gmin,
+                        &mut top,
+                        res,
+                    )?;
+                }
+            } else if can_tier_compete(&top, 1.0) {
+                score_single_tier64(
+                    matched, skip_extra, idf, 1.0, avgdl, base, gmin, &mut top, res,
+                )?;
+            }
+        } else if can_tier_compete(&top, if exact_title.is_some() { 2.0 } else { 1.0 }) {
+            let exact_matched = matched.and(exact_all.bm.as_ref());
+            if !exact_matched.is_empty() {
+                if title_same_as_all {
+                    if can_tier_compete(&top, 2.0) {
+                        score_single_tier64(
+                            &exact_matched,
+                            skip_extra,
+                            idf,
+                            2.0,
+                            avgdl,
+                            base,
+                            gmin,
+                            &mut top,
+                            res,
+                        )?;
+                    }
+                } else if let Some(tp) = exact_title {
+                    let exact_title_bm = exact_matched.and(tp.bm.as_ref());
+                    if can_tier_compete(&top, 2.0) {
+                        score_single_tier64(
+                            &exact_title_bm,
+                            skip_extra,
+                            idf,
+                            2.0,
+                            avgdl,
+                            base,
+                            gmin,
+                            &mut top,
+                            res,
+                        )?;
+                    }
+                    if can_tier_compete(&top, 1.0) {
+                        let exact_body = exact_matched.and_not(&exact_title_bm);
+                        score_single_tier64(
+                            &exact_body,
+                            skip_extra,
+                            idf,
+                            1.0,
+                            avgdl,
+                            base,
+                            gmin,
+                            &mut top,
+                            res,
+                        )?;
+                    }
+                } else if can_tier_compete(&top, 1.0) {
+                    score_single_tier64(
+                        &exact_matched,
+                        skip_extra,
+                        idf,
+                        1.0,
+                        avgdl,
+                        base,
+                        gmin,
+                        &mut top,
+                        res,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // 2. Expanded matches (prefix `0.75` or typo `0.55`).
+    if !rt.expanded.is_empty() {
+        let max_exp_tf = rt
+            .expanded
+            .iter()
+            .map(|(all_pl, title_pl, mult)| {
+                let t_max = title_pl.as_deref().map_or(0, |t| t.max_tf);
+                weighted_tf(all_pl.max_tf.max(1), t_max) * *mult
+            })
+            .fold(0.0f32, f32::max);
+
+        if can_tier_compete(&top, max_exp_tf) {
+            let non_exact_owned;
+            let non_exact: &Candidates = if let Some((exact_all, _)) = &rt.exact {
+                non_exact_owned = matched.and_not(exact_all.bm.as_ref());
+                &non_exact_owned
+            } else {
+                matched
+            };
+            if !non_exact.is_empty() {
+                if rt.expanded.len() == 1 {
+                    let (exp_all, exp_title, mult) = &rt.expanded[0];
+                    let skip_extra = exp_all.extra_tf.as_slice();
+                    if !skip_extra.is_empty() {
+                        score_exact_high_tf64(
+                            non_exact,
+                            exp_all,
+                            exp_title.as_deref(),
+                            idf,
+                            *mult,
+                            avgdl,
+                            base,
+                            &mut top,
+                            res,
+                        )?;
+                    }
+                    let title_same_as_all = exp_title.as_ref().is_some_and(|t| {
+                        Arc::ptr_eq(&t.bm, &exp_all.bm)
+                            && Arc::ptr_eq(&t.extra_tf, &exp_all.extra_tf)
+                    });
+                    if title_same_as_all {
+                        if can_tier_compete(&top, 2.0 * *mult) {
+                            score_single_tier64(
+                                non_exact,
+                                skip_extra,
+                                idf,
+                                2.0 * *mult,
+                                avgdl,
+                                base,
+                                gmin,
+                                &mut top,
+                                res,
+                            )?;
+                        }
+                    } else if let Some(tp) = exp_title {
+                        let mut exp_title_bm = None;
+                        if can_tier_compete(&top, 2.0 * *mult) {
+                            let et = non_exact.and(tp.bm.as_ref());
+                            score_single_tier64(
+                                &et,
+                                skip_extra,
+                                idf,
+                                2.0 * *mult,
+                                avgdl,
+                                base,
+                                gmin,
+                                &mut top,
+                                res,
+                            )?;
+                            exp_title_bm = Some(et);
+                        }
+                        if can_tier_compete(&top, *mult) {
+                            let exp_body = match exp_title_bm {
+                                Some(et) => non_exact.and_not(&et),
+                                None => non_exact.and_not(tp.bm.as_ref()),
+                            };
+                            score_single_tier64(
+                                &exp_body, skip_extra, idf, *mult, avgdl, base, gmin, &mut top, res,
+                            )?;
+                        }
+                    } else if can_tier_compete(&top, *mult) {
+                        score_single_tier64(
+                            non_exact, skip_extra, idf, *mult, avgdl, base, gmin, &mut top, res,
+                        )?;
+                    }
+                } else {
+                    let all_tf_one = rt.expanded.iter().all(|(a, _, _)| a.max_tf <= 1);
+                    let first_mult = rt.expanded[0].2;
+                    let uniform_mult = rt
+                        .expanded
+                        .iter()
+                        .all(|(_, _, m)| m.to_bits() == first_mult.to_bits());
+                    let any_exp_title = rt.expanded.iter().any(|(_, tb, _)| tb.is_some());
+
+                    if all_tf_one && uniform_mult {
+                        let mut exp_title = Candidates::new();
+                        if any_exp_title && can_tier_compete(&top, 2.0 * first_mult) {
+                            for (_, tb, _) in &rt.expanded {
+                                if let Some(t) = tb {
+                                    exp_title.or_assign(t.bm.as_ref());
+                                }
+                            }
+                            exp_title = exp_title.and(non_exact);
+                            score_single_tier64(
+                                &exp_title,
+                                &[],
+                                idf,
+                                2.0 * first_mult,
+                                avgdl,
+                                base,
+                                gmin,
+                                &mut top,
+                                res,
+                            )?;
+                        }
+                        if can_tier_compete(&top, first_mult) {
+                            if exp_title.is_empty() && !any_exp_title {
+                                score_single_tier64(
+                                    non_exact,
+                                    &[],
+                                    idf,
+                                    first_mult,
+                                    avgdl,
+                                    base,
+                                    gmin,
+                                    &mut top,
+                                    res,
+                                )?;
+                            } else {
+                                let exp_body = non_exact.and_not(&exp_title);
+                                score_single_tier64(
+                                    &exp_body,
+                                    &[],
+                                    idf,
+                                    first_mult,
+                                    avgdl,
+                                    base,
+                                    gmin,
+                                    &mut top,
+                                    res,
+                                )?;
+                            }
+                        }
+                    } else {
+                        // General expanded path with `tf >= 2` entries: score via `TokenScorer64` with
+                        // 4,096-doc and 128-doc block pruning and `advance_to`.
+                        let scorer = TokenScorer64::new(rt, n_docs);
+                        score_multi_on_base64(non_exact, &[scorer], avgdl, base, &mut top, res)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(top.finish())
+}
+
+/// Multi-token (or general expanded) exact Block-Max WAND scorer over a clean base segment using
+/// per-sub-block `ExtraTfCursor64` upper bounds and `roaring::Iter::advance_to`.
+fn score_multi_on_base64(
+    matched: &Candidates,
+    scorers: &[TokenScorer64<'_>],
+    avgdl: f32,
+    base: &FtsSegmentReader,
+    top: &mut TopKState,
+    res: &dyn Resources,
+) -> Result<()> {
+    let dir = &base.meta().doc_len_dir;
+    if dir.is_empty() {
+        return Ok(());
+    }
+    // Fast path: every scorer is exact, has no `extra_tf` (`tf_all == 1`), and has a constant
+    // per-doc weight (`title_same_as_all` => `w = 2.0`, or `title_opt.is_none()` => `w = 1.0`).
+    // Total score is strictly monotonically decreasing in `dl` alone, so a single `dl_cap` /
+    // `eff_cap` prunes 4,096-doc blocks, 128-doc sub-blocks, and individual docs with one `u16`
+    // comparison and zero bitmap containment checks.
+    let mut const_terms: Vec<(f32, f32)> = Vec::with_capacity(scorers.len());
+    let mut all_const = !scorers.is_empty();
+    for s in scorers {
+        if !s.expanded.is_empty() {
+            all_const = false;
+            break;
+        }
+        let Some((all_pl, title_opt)) = s.exact else {
+            all_const = false;
+            break;
+        };
+        if !all_pl.extra_tf.is_empty() {
+            all_const = false;
+            break;
+        }
+        match title_opt {
+            None => const_terms.push((s.idf, 1.0)),
+            Some(tp)
+                if Arc::ptr_eq(&tp.bm, &all_pl.bm)
+                    && Arc::ptr_eq(&tp.extra_tf, &all_pl.extra_tf) =>
+            {
+                const_terms.push((s.idf, 2.0));
+            }
+            Some(_) => {
+                all_const = false;
+                break;
+            }
+        }
+    }
+    if all_const {
+        let eval_dl = |dl: u16| -> f32 {
+            let norm = bm25_norm(dl, avgdl);
+            let mut sum = 0.0f32;
+            for &(idf, w) in &const_terms {
+                sum += bm25_term_with_norm(idf, w, norm);
+            }
+            sum
+        };
+        let compute_dl_cap = |threshold: f32| -> u16 {
+            if threshold <= 0.0 {
+                return u16::MAX;
+            }
+            if eval_dl(1) < threshold {
+                return 0;
+            }
+            if eval_dl(u16::MAX) >= threshold {
+                return u16::MAX;
+            }
+            let (mut lo, mut hi) = (1u32, u32::from(u16::MAX));
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if eval_dl(mid as u16) >= threshold {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo as u16
+        };
+        let gmin = base.meta().global_min_dl.max(1);
+        let mut dl_cap = if let Some(floor) = top.floor() {
+            let cap = compute_dl_cap(floor.score);
+            if cap < gmin {
+                return Ok(());
+            }
+            cap
+        } else {
+            u16::MAX
+        };
+        let mut block_idx = 0usize;
+        let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
+        let mut checked = 0usize;
+        for (hi, rb) in matched.chunks() {
+            let chunk_base = hi << 16;
+            let mut iter = rb.iter();
+            let mut pending = iter.next();
+            while let Some(lo) = pending {
+                let doc_id = chunk_base | u64::from(lo);
+                while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
+                    block_idx += 1;
+                }
+                if block_idx >= dir.len() {
+                    return Ok(());
+                }
+                let dref = &dir[block_idx];
+                if doc_id < dref.first_doc_id {
+                    pending = advance_chunk_iter(&mut iter, hi, dref.first_doc_id);
+                    continue;
+                }
+                let end_id = dref.last_doc_id;
+                if let Some(floor) = top.floor() {
+                    let bmin = dref.min_dl.max(1);
+                    let skip = bmin > dl_cap
+                        || (!top.include_ties
+                            && bmin == dl_cap
+                            && eval_dl(bmin).to_bits() == floor.score.to_bits()
+                            && doc_id >= floor.doc_id);
+                    if skip {
+                        block_idx += 1;
+                        pending = advance_chunk_iter(&mut iter, hi, end_id.saturating_add(1));
+                        continue;
+                    }
+                }
+                let blk = match &cached_blk {
+                    Some((idx, b)) if *idx == block_idx => Arc::clone(b),
+                    _ => {
+                        let b = base.read_doc_len_block(block_idx)?;
+                        cached_blk = Some((block_idx, Arc::clone(&b)));
+                        b
+                    }
+                };
+                match blk.as_ref() {
+                    DocLenBlock::Dense {
+                        first_doc_id,
+                        lengths,
+                        sub_min_dl,
+                    } => {
+                        let mut cur_lo = Some(lo);
+                        pending = None;
+                        while let Some(nlo) = cur_lo {
+                            let d = chunk_base | u64::from(nlo);
+                            if d > end_id {
+                                pending = Some(nlo);
+                                break;
+                            }
+                            let rel = (d - *first_doc_id) as usize;
+                            let sub = rel >> WAND_BLOCK_SHIFT;
+                            let sub_end = first_doc_id
+                                .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
+                                .min(end_id.saturating_add(1));
+                            let mut eff_cap = dl_cap;
+                            if let Some(floor) = top.floor() {
+                                if !top.include_ties
+                                    && dl_cap > 0
+                                    && d >= floor.doc_id
+                                    && eval_dl(dl_cap).to_bits() == floor.score.to_bits()
+                                {
+                                    eff_cap = dl_cap - 1;
+                                }
+                                let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
+                                if sm > eff_cap {
+                                    cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                                    continue;
+                                }
+                            }
+                            let mut sub_lo = Some(nlo);
+                            cur_lo = None;
+                            while let Some(slo) = sub_lo {
+                                let sd = chunk_base | u64::from(slo);
+                                if sd >= sub_end {
+                                    cur_lo = Some(slo);
+                                    break;
+                                }
+                                checked += 1;
+                                if (checked & 0x3ff) == 0 {
+                                    res.check_cancel()?;
+                                }
+                                let srel = (sd - *first_doc_id) as usize;
+                                let dl = lengths[srel].max(1);
+                                if !top.is_full() || dl <= eff_cap {
+                                    let score = eval_dl(dl);
+                                    if top.push(sd, score)
+                                        && let Some(floor) = top.floor()
+                                    {
+                                        dl_cap = compute_dl_cap(floor.score);
+                                        if dl_cap < gmin {
+                                            return Ok(());
+                                        }
+                                        eff_cap = if !top.include_ties
+                                            && dl_cap > 0
+                                            && sd >= floor.doc_id
+                                            && eval_dl(dl_cap).to_bits() == floor.score.to_bits()
+                                        {
+                                            dl_cap - 1
+                                        } else {
+                                            dl_cap
+                                        };
+                                    }
+                                }
+                                sub_lo = iter.next();
+                            }
+                        }
+                    }
+                    DocLenBlock::Sparse { .. } => {
+                        let mut cur_lo = Some(lo);
+                        pending = None;
+                        while let Some(nlo) = cur_lo {
+                            let d = chunk_base | u64::from(nlo);
+                            if d > end_id {
+                                pending = Some(nlo);
+                                break;
+                            }
+                            checked += 1;
+                            if (checked & 0x3ff) == 0 {
+                                res.check_cancel()?;
+                            }
+                            let dl = blk.get(d).unwrap_or(1).max(1);
+                            if !top.is_full() || dl <= dl_cap {
+                                let score = eval_dl(dl);
+                                if top.push(d, score)
+                                    && let Some(floor) = top.floor()
+                                {
+                                    dl_cap = compute_dl_cap(floor.score);
+                                    if dl_cap < gmin {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            cur_lo = iter.next();
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Prepare per-scorer exact `extra_tf` cursors when a scorer has no expansions (common AND path).
+    let mut exact_all_cur: Vec<Option<ExtraTfCursor64<'_>>> = scorers
+        .iter()
+        .map(|s| {
+            if s.expanded.is_empty() {
+                s.exact.map(|(a, _)| ExtraTfCursor64::new(&a.extra_tf))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut exact_title_cur: Vec<Option<ExtraTfCursor64<'_>>> = scorers
+        .iter()
+        .map(|s| {
+            if s.expanded.is_empty() {
+                s.exact
+                    .and_then(|(_, t)| t.map(|tp| ExtraTfCursor64::new(&tp.extra_tf)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let exact_title_same: Vec<bool> = scorers
+        .iter()
+        .map(|s| {
+            s.expanded.is_empty()
+                && s.exact.is_some_and(|(a, t)| {
+                    t.is_some_and(|tp| {
+                        Arc::ptr_eq(&tp.bm, &a.bm) && Arc::ptr_eq(&tp.extra_tf, &a.extra_tf)
+                    })
+                })
+        })
+        .collect();
+
+    let mut block_idx = 0usize;
+    let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
+    let mut checked = 0usize;
+    let mut sub_all_slices: Vec<&[(u64, u16)]> = vec![&[]; scorers.len()];
+    let mut sub_title_slices: Vec<&[(u64, u16)]> = vec![&[]; scorers.len()];
+
+    for (hi, rb) in matched.chunks() {
+        let chunk_base = hi << 16;
+        let mut iter = rb.iter();
+        let mut pending = iter.next();
+        while let Some(lo) = pending {
+            let doc_id = chunk_base | u64::from(lo);
+            while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
+                block_idx += 1;
+            }
+            if block_idx >= dir.len() {
+                return Ok(());
+            }
+            let dref = &dir[block_idx];
+            if doc_id < dref.first_doc_id {
+                pending = advance_chunk_iter(&mut iter, hi, dref.first_doc_id);
+                continue;
+            }
+            let end_id = dref.last_doc_id;
+            if top.is_full() {
+                let block_ub: f32 = scorers
+                    .iter()
+                    .map(|s| s.upper_bound(dref.min_dl.max(1), avgdl))
+                    .sum();
+                if top.can_prune(block_ub, doc_id) {
+                    block_idx += 1;
+                    pending = advance_chunk_iter(&mut iter, hi, end_id.saturating_add(1));
+                    continue;
+                }
+            }
+
+            let blk = match &cached_blk {
+                Some((idx, b)) if *idx == block_idx => Arc::clone(b),
+                _ => {
+                    let b = base.read_doc_len_block(block_idx)?;
+                    cached_blk = Some((block_idx, Arc::clone(&b)));
+                    b
+                }
+            };
+            match blk.as_ref() {
+                DocLenBlock::Dense {
+                    first_doc_id,
+                    lengths,
+                    sub_min_dl,
+                } => {
+                    let mut cur_lo = Some(lo);
+                    pending = None;
+                    while let Some(nlo) = cur_lo {
+                        let d = chunk_base | u64::from(nlo);
+                        if d > end_id {
+                            pending = Some(nlo);
+                            break;
+                        }
+                        let rel = (d - *first_doc_id) as usize;
+                        let sub = rel >> WAND_BLOCK_SHIFT;
+                        let sub_start =
+                            first_doc_id.saturating_add((sub << WAND_BLOCK_SHIFT) as u64);
+                        let sub_end = first_doc_id
+                            .saturating_add(((sub + 1) << WAND_BLOCK_SHIFT) as u64)
+                            .min(end_id.saturating_add(1));
+
+                        // Compute per-sub-block `extra_tf` slices (and upper bound when top-K is full).
+                        let need_ub = top.is_full();
+                        let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
+                        let mut sub_ub = 0.0f32;
+                        for (si, s) in scorers.iter().enumerate() {
+                            if let Some(cur) = exact_all_cur[si].as_mut() {
+                                let (all_sl, max_all_extra) = cur.block_slice(sub_start, sub_end);
+                                sub_all_slices[si] = all_sl;
+                                let max_title = if exact_title_same[si] {
+                                    sub_title_slices[si] = all_sl;
+                                    max_all_extra.max(1)
+                                } else if let Some(tcur) = exact_title_cur[si].as_mut() {
+                                    let (tsl, max_t_extra) = tcur.block_slice(sub_start, sub_end);
+                                    sub_title_slices[si] = tsl;
+                                    max_t_extra.max(1)
+                                } else {
+                                    sub_title_slices[si] = &[];
+                                    0
+                                };
+                                if need_ub {
+                                    let max_all = max_all_extra.max(1);
+                                    sub_ub += bm25_term(
+                                        s.idf,
+                                        weighted_tf(max_all, max_title),
+                                        sm,
+                                        avgdl,
+                                    );
+                                }
+                            } else if need_ub {
+                                sub_ub += s.upper_bound(sm, avgdl);
+                            }
+                        }
+                        if need_ub && top.can_prune(sub_ub, d) {
+                            cur_lo = advance_chunk_iter(&mut iter, hi, sub_end);
+                            continue;
+                        }
+
+                        let mut sub_lo = Some(nlo);
+                        cur_lo = None;
+                        while let Some(slo) = sub_lo {
+                            let sd = chunk_base | u64::from(slo);
+                            if sd >= sub_end {
+                                cur_lo = Some(slo);
+                                break;
+                            }
+                            checked += 1;
+                            if (checked & 0x3ff) == 0 {
+                                res.check_cancel()?;
+                            }
+                            let srel = (sd - *first_doc_id) as usize;
+                            let dl = lengths[srel].max(1);
+                            let norm = bm25_norm(dl, avgdl);
+                            let mut score = 0.0f32;
+                            for (si, s) in scorers.iter().enumerate() {
+                                if exact_all_cur[si].is_some() {
+                                    let (_, title_opt) = s.exact.expect("exact scorer");
+                                    let tf_all = lookup_tf_in_slice64(sub_all_slices[si], sd);
+                                    let tf_title = if exact_title_same[si] {
+                                        tf_all
+                                    } else {
+                                        match title_opt {
+                                            Some(tp) if tp.bm.contains(sd) => {
+                                                lookup_tf_in_slice64(sub_title_slices[si], sd)
+                                            }
+                                            _ => 0,
+                                        }
+                                    };
+                                    score += bm25_term_with_norm(
+                                        s.idf,
+                                        weighted_tf(tf_all, tf_title),
+                                        norm,
+                                    );
+                                } else {
+                                    score += s.score_doc(sd, norm);
+                                }
+                            }
+                            top.push(sd, score);
+                            sub_lo = iter.next();
+                        }
+                    }
+                }
+                DocLenBlock::Sparse { .. } => {
+                    let mut cur_lo = Some(lo);
+                    pending = None;
+                    while let Some(nlo) = cur_lo {
+                        let d = chunk_base | u64::from(nlo);
+                        if d > end_id {
+                            pending = Some(nlo);
+                            break;
+                        }
+                        checked += 1;
+                        if (checked & 0x3ff) == 0 {
+                            res.check_cancel()?;
+                        }
+                        let dl = blk.get(d).unwrap_or(1).max(1);
+                        let norm = bm25_norm(dl, avgdl);
+                        let mut score = 0.0f32;
+                        for s in scorers {
+                            score += s.score_doc(d, norm);
+                        }
+                        top.push(d, score);
+                        cur_lo = iter.next();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exact 64-bit Okapi BM25 top-K scorer with tiered Block-Max WAND pruning over 4,096-doc and
 /// 128-doc blocks on clean base segments, falling back cleanly across arbitrary 64-bit chunks and
 /// multi-segment layers.
 #[allow(clippy::too_many_arguments)]
@@ -1350,152 +2694,36 @@ fn score_top_k64(
 ) -> Result<Vec<(u64, f32)>> {
     let n_docs = doc_count.max(1) as f32;
     let avgdl = (total_doc_len.max(1) as f32 / n_docs).max(1.0);
+
+    if let Some(base) = plan.single_clean_base
+        && !base.meta().doc_len_dir.is_empty()
+    {
+        if resolved.len() == 1 {
+            return score_single_token64(
+                matched,
+                &resolved[0],
+                n_docs,
+                avgdl,
+                base,
+                limit,
+                include_ties,
+                res,
+            );
+        }
+        let scorers: Vec<TokenScorer64<'_>> = resolved
+            .iter()
+            .map(|rt| TokenScorer64::new(rt, n_docs))
+            .collect();
+        let mut top = TopKState::new(limit, include_ties);
+        score_multi_on_base64(matched, &scorers, avgdl, base, &mut top, res)?;
+        return Ok(top.finish());
+    }
+
     let scorers: Vec<TokenScorer64<'_>> = resolved
         .iter()
         .map(|rt| TokenScorer64::new(rt, n_docs))
         .collect();
-
     let mut top = TopKState::new(limit, include_ties);
-
-    // Fast Block-Max WAND path when evaluating directly against a single clean base segment:
-    // iterate by 4,096-doc `DocLenBlock` directory entries, pruning entire 4,096-doc blocks and
-    // 128-doc sub-blocks whose exact upper bound cannot beat the current top-K floor.
-    if let Some(base) = plan.single_clean_base {
-        let dir = &base.meta().doc_len_dir;
-        if !dir.is_empty() {
-            let mut block_idx = 0usize;
-            let mut cached_blk: Option<(usize, Arc<DocLenBlock>)> = None;
-            let mut checked = 0usize;
-            for (hi, rb) in matched.chunks() {
-                let chunk_base = hi << 16;
-                let mut iter = rb.iter().peekable();
-                while let Some(&lo) = iter.peek() {
-                    let doc_id = chunk_base | u64::from(lo);
-                    while block_idx < dir.len() && dir[block_idx].last_doc_id < doc_id {
-                        block_idx += 1;
-                    }
-                    if block_idx >= dir.len() {
-                        break;
-                    }
-                    let dref = &dir[block_idx];
-                    if doc_id < dref.first_doc_id {
-                        let _ = iter.next();
-                        continue;
-                    }
-                    // Block-level upper bound check BEFORE loading `DocLenBlock` from `BlockCache`!
-                    if let Some(floor) = top.floor() {
-                        let block_ub: f32 = scorers
-                            .iter()
-                            .map(|s| s.upper_bound(dref.min_dl.max(1), avgdl))
-                            .sum();
-                        let skip = if include_ties {
-                            block_ub < floor.score
-                        } else {
-                            block_ub < floor.score
-                                || (block_ub.to_bits() == floor.score.to_bits()
-                                    && dref.first_doc_id >= floor.doc_id)
-                        };
-                        if skip {
-                            let end_id = dref.last_doc_id;
-                            while let Some(&next_lo) = iter.peek() {
-                                if (chunk_base | u64::from(next_lo)) > end_id {
-                                    break;
-                                }
-                                let _ = iter.next();
-                            }
-                            block_idx += 1;
-                            continue;
-                        }
-                    }
-
-                    // Fetch `DocLenBlock` once for all candidates inside this 4,096-doc block.
-                    let blk = match &cached_blk {
-                        Some((idx, b)) if *idx == block_idx => Arc::clone(b),
-                        _ => {
-                            let b = base.read_doc_len_block(block_idx)?;
-                            cached_blk = Some((block_idx, Arc::clone(&b)));
-                            b
-                        }
-                    };
-                    let end_id = dref.last_doc_id;
-                    match blk.as_ref() {
-                        DocLenBlock::Dense {
-                            first_doc_id,
-                            lengths,
-                            sub_min_dl,
-                        } => {
-                            while let Some(&next_lo) = iter.peek() {
-                                let d = chunk_base | u64::from(next_lo);
-                                if d > end_id {
-                                    break;
-                                }
-                                let rel = (d - *first_doc_id) as usize;
-                                let sub = rel >> WAND_BLOCK_SHIFT;
-                                // 128-doc sub-block upper-bound prune!
-                                if let Some(floor) = top.floor() {
-                                    let sm = sub_min_dl.get(sub).copied().unwrap_or(1).max(1);
-                                    let sub_ub: f32 =
-                                        scorers.iter().map(|s| s.upper_bound(sm, avgdl)).sum();
-                                    let sub_skip = if include_ties {
-                                        sub_ub < floor.score
-                                    } else {
-                                        sub_ub < floor.score
-                                            || (sub_ub.to_bits() == floor.score.to_bits()
-                                                && d >= floor.doc_id)
-                                    };
-                                    if sub_skip {
-                                        let sub_last = first_doc_id.saturating_add(
-                                            (((sub + 1) << WAND_BLOCK_SHIFT) - 1) as u64,
-                                        );
-                                        while let Some(&sl) = iter.peek() {
-                                            if (chunk_base | u64::from(sl)) > sub_last {
-                                                break;
-                                            }
-                                            let _ = iter.next();
-                                        }
-                                        continue;
-                                    }
-                                }
-                                let _ = iter.next();
-                                checked += 1;
-                                if (checked & 0x3ff) == 0 {
-                                    res.check_cancel()?;
-                                }
-                                let dl = lengths[rel].max(1);
-                                let norm = bm25_norm(dl, avgdl);
-                                let mut score = 0.0f32;
-                                for s in &scorers {
-                                    score += s.score_doc(d, norm);
-                                }
-                                top.push(d, score);
-                            }
-                        }
-                        DocLenBlock::Sparse { .. } => {
-                            while let Some(&next_lo) = iter.peek() {
-                                let d = chunk_base | u64::from(next_lo);
-                                if d > end_id {
-                                    break;
-                                }
-                                let _ = iter.next();
-                                checked += 1;
-                                if (checked & 0x3ff) == 0 {
-                                    res.check_cancel()?;
-                                }
-                                let dl = blk.get(d).unwrap_or(1).max(1);
-                                let norm = bm25_norm(dl, avgdl);
-                                let mut score = 0.0f32;
-                                for s in &scorers {
-                                    score += s.score_doc(d, norm);
-                                }
-                                top.push(d, score);
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(top.finish());
-        }
-    }
 
     // General multi-layer / overlay path with global-min upper-bound short-circuiting.
     let global_min = plan.global_min_dl();

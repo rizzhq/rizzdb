@@ -168,23 +168,22 @@ pub(crate) fn extract_title_body_into(
     }
 }
 
-/// Extracts `(title, body)` text from a column-slice map `(col_id -> Value)`.
-fn extract_title_body_from_map(
-    vals: &HashMap<(RowId, ColumnId), Value>,
-    rid: RowId,
-    columns: &[ColumnId],
+/// Extracts `(title, body)` text from a projected column value slice using `col_indices`.
+fn extract_title_body_from_slice(
+    vals: &[Value],
+    col_indices: &[usize],
     title: &mut String,
     body: &mut String,
 ) {
     title.clear();
     body.clear();
-    if let Some(&c) = columns.first()
-        && let Some(v) = vals.get(&(rid, c))
+    if let Some(&idx) = col_indices.first()
+        && let Some(v) = vals.get(idx)
     {
         append_value_text(v, title);
     }
-    for &c in columns.iter().skip(1) {
-        if let Some(v) = vals.get(&(rid, c)) {
+    for &idx in col_indices.iter().skip(1) {
+        if let Some(v) = vals.get(idx) {
             append_value_text(v, body);
         }
     }
@@ -668,11 +667,6 @@ impl FtsStore {
 
         let mut prepared_indexes = BTreeSet::new();
         let mut by_index = Vec::new();
-        let mut old_title = String::new();
-        let mut old_body = String::new();
-        let mut new_title = String::new();
-        let mut new_body = String::new();
-        let mut scratch = FtsInsertScratch::default();
 
         for (table, ops) in by_table {
             let indexes = self.indexes_of(table);
@@ -704,8 +698,7 @@ impl FtsStore {
                     WriteOp::Insert(..) | WriteOp::Cancelled => {}
                 }
             }
-            let mut pre_images: HashMap<(RowId, ColumnId), Value> = HashMap::new();
-            let mut existing_rows: BTreeSet<RowId> = BTreeSet::new();
+            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
             if !need_old.is_empty() {
                 let reader = reader_of(table)?;
                 for chunk in need_old.chunks(4_096) {
@@ -721,26 +714,115 @@ impl FtsStore {
                         .into_batch()
                         .expect("projected multi_get");
                     for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
-                        existing_rows.insert(rid);
-                        for (c_idx, &col_id) in cols.iter().enumerate() {
-                            pre_images.insert((rid, col_id), batch.columns[c_idx].get(r_idx));
-                        }
+                        old_by_row
+                            .insert(rid, batch.columns.iter().map(|c| c.get(r_idx)).collect());
                     }
                 }
             }
+            let mut prepared = PreparedFtsCommit {
+                prepared_indexes,
+                by_index,
+                prebuilt_deltas: Vec::new(),
+            };
+            self.prepare_table_with_preimages(
+                &indexes,
+                &ops,
+                &def,
+                &cols,
+                &old_by_row,
+                &mut prepared,
+            );
+            prepared_indexes = prepared.prepared_indexes;
+            by_index = prepared.by_index;
+        }
 
-            for ix in indexes {
-                let mut changes = Vec::with_capacity(ops.len());
-                for &(rid, op) in &ops {
-                    match op {
-                        WriteOp::Insert(row) => {
-                            extract_title_body_into(
-                                row,
-                                &def,
-                                &ix.columns,
-                                &mut new_title,
-                                &mut new_body,
+        Ok(PreparedFtsCommit {
+            prepared_indexes,
+            by_index,
+            prebuilt_deltas: Vec::new(),
+        })
+    }
+
+    /// Prepares full-text deltas for one table using shared pre-fetched projected pre-images from
+    /// `Txn::prepare()`.
+    pub(crate) fn prepare_table_with_preimages(
+        &self,
+        indexes: &[Arc<LiveFts>],
+        ops: &[(RowId, &WriteOp)],
+        def: &TableDef,
+        proj_cols: &[ColumnId],
+        old_by_row: &BTreeMap<RowId, Vec<Value>>,
+        prepared: &mut PreparedFtsCommit,
+    ) {
+        if indexes.is_empty() {
+            return;
+        }
+        let mut old_title = String::new();
+        let mut old_body = String::new();
+        let mut new_title = String::new();
+        let mut new_body = String::new();
+        let mut scratch = FtsInsertScratch::default();
+
+        for ix in indexes {
+            prepared.prepared_indexes.insert(ix.def.id);
+            let col_indices: Vec<usize> = ix
+                .columns
+                .iter()
+                .map(|c| {
+                    proj_cols
+                        .binary_search(c)
+                        .expect("fts column in projection")
+                })
+                .collect();
+            let mut changes = Vec::with_capacity(ops.len());
+            for &(rid, op) in ops {
+                match op {
+                    WriteOp::Insert(row) => {
+                        extract_title_body_into(
+                            row,
+                            def,
+                            &ix.columns,
+                            &mut new_title,
+                            &mut new_body,
+                        );
+                        let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                        changes.push(FtsRowChange {
+                            row_id: rid.sequence,
+                            old_doc_len: None,
+                            new_doc: Some(doc),
+                        });
+                    }
+                    WriteOp::Update(row, _) => {
+                        extract_title_body_into(
+                            row,
+                            def,
+                            &ix.columns,
+                            &mut new_title,
+                            &mut new_body,
+                        );
+                        if let Some(vals) = old_by_row.get(&rid) {
+                            extract_title_body_from_slice(
+                                vals,
+                                &col_indices,
+                                &mut old_title,
+                                &mut old_body,
                             );
+                            if old_title == new_title && old_body == new_body {
+                                continue;
+                            }
+                            let old_dl = PreparedFtsDoc::doc_len_of_text(
+                                &old_title,
+                                &old_body,
+                                &mut scratch,
+                            );
+                            let doc =
+                                PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                            changes.push(FtsRowChange {
+                                row_id: rid.sequence,
+                                old_doc_len: Some(old_dl),
+                                new_doc: Some(doc),
+                            });
+                        } else {
                             let doc =
                                 PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
                             changes.push(FtsRowChange {
@@ -749,129 +831,167 @@ impl FtsStore {
                                 new_doc: Some(doc),
                             });
                         }
-                        WriteOp::Update(row, _) => {
-                            let existed = existing_rows.contains(&rid);
-                            extract_title_body_into(
-                                row,
-                                &def,
-                                &ix.columns,
-                                &mut new_title,
-                                &mut new_body,
-                            );
-                            if existed {
-                                extract_title_body_from_map(
-                                    &pre_images,
-                                    rid,
-                                    &ix.columns,
-                                    &mut old_title,
-                                    &mut old_body,
-                                );
-                                if old_title == new_title && old_body == new_body {
-                                    continue;
-                                }
-                                let old_dl = PreparedFtsDoc::doc_len_of_text(
-                                    &old_title,
-                                    &old_body,
-                                    &mut scratch,
-                                );
-                                let doc =
-                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                                changes.push(FtsRowChange {
-                                    row_id: rid.sequence,
-                                    old_doc_len: Some(old_dl),
-                                    new_doc: Some(doc),
-                                });
-                            } else {
-                                let doc =
-                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                                changes.push(FtsRowChange {
-                                    row_id: rid.sequence,
-                                    old_doc_len: None,
-                                    new_doc: Some(doc),
-                                });
-                            }
+                    }
+                    WriteOp::Patch(row, patch_cols, _, _) => {
+                        if !patch_cols.iter().any(|c| ix.columns.contains(c)) {
+                            continue;
                         }
-                        WriteOp::Patch(row, patch_cols, _, _) => {
-                            if !patch_cols.iter().any(|c| ix.columns.contains(c)) {
-                                continue;
-                            }
-                            let existed = existing_rows.contains(&rid);
-                            extract_title_body_into(
-                                row,
-                                &def,
-                                &ix.columns,
-                                &mut new_title,
-                                &mut new_body,
-                            );
-                            if existed {
-                                extract_title_body_from_map(
-                                    &pre_images,
-                                    rid,
-                                    &ix.columns,
-                                    &mut old_title,
-                                    &mut old_body,
-                                );
-                                if old_title == new_title && old_body == new_body {
-                                    continue;
-                                }
-                                let old_dl = PreparedFtsDoc::doc_len_of_text(
-                                    &old_title,
-                                    &old_body,
-                                    &mut scratch,
-                                );
-                                let doc =
-                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                                changes.push(FtsRowChange {
-                                    row_id: rid.sequence,
-                                    old_doc_len: Some(old_dl),
-                                    new_doc: Some(doc),
-                                });
-                            } else {
-                                let doc =
-                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                                changes.push(FtsRowChange {
-                                    row_id: rid.sequence,
-                                    old_doc_len: None,
-                                    new_doc: Some(doc),
-                                });
-                            }
-                        }
-                        WriteOp::Delete(..) => {
-                            if !existing_rows.contains(&rid) {
-                                continue;
-                            }
-                            extract_title_body_from_map(
-                                &pre_images,
-                                rid,
-                                &ix.columns,
+                        extract_title_body_into(
+                            row,
+                            def,
+                            &ix.columns,
+                            &mut new_title,
+                            &mut new_body,
+                        );
+                        if let Some(vals) = old_by_row.get(&rid) {
+                            extract_title_body_from_slice(
+                                vals,
+                                &col_indices,
                                 &mut old_title,
                                 &mut old_body,
                             );
+                            if old_title == new_title && old_body == new_body {
+                                continue;
+                            }
                             let old_dl = PreparedFtsDoc::doc_len_of_text(
                                 &old_title,
                                 &old_body,
                                 &mut scratch,
                             );
+                            let doc =
+                                PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
                             changes.push(FtsRowChange {
                                 row_id: rid.sequence,
                                 old_doc_len: Some(old_dl),
-                                new_doc: None,
+                                new_doc: Some(doc),
+                            });
+                        } else {
+                            let doc =
+                                PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                            changes.push(FtsRowChange {
+                                row_id: rid.sequence,
+                                old_doc_len: None,
+                                new_doc: Some(doc),
                             });
                         }
-                        WriteOp::Cancelled => {}
                     }
-                }
-                if !changes.is_empty() {
-                    by_index.push((ix.def.id, changes));
+                    WriteOp::Delete(..) => {
+                        let Some(vals) = old_by_row.get(&rid) else {
+                            continue;
+                        };
+                        extract_title_body_from_slice(
+                            vals,
+                            &col_indices,
+                            &mut old_title,
+                            &mut old_body,
+                        );
+                        let old_dl =
+                            PreparedFtsDoc::doc_len_of_text(&old_title, &old_body, &mut scratch);
+                        changes.push(FtsRowChange {
+                            row_id: rid.sequence,
+                            old_doc_len: Some(old_dl),
+                            new_doc: None,
+                        });
+                    }
+                    WriteOp::Cancelled => {}
                 }
             }
+            if !changes.is_empty() {
+                prepared.by_index.push((ix.def.id, changes));
+            }
         }
+    }
 
-        Ok(PreparedFtsCommit {
-            prepared_indexes,
-            by_index,
-            prebuilt_deltas: Vec::new(),
-        })
+    /// Prepares full-text deltas for one ready FTS index using `snap.doc_lens_at_upper_sorted`
+    /// instead of reading old text columns from LSM storage and re-tokenizing them.
+    ///
+    /// Sound under Snapshot Isolation / First-Committer-Wins (`snap.upper >= read_ts`): any
+    /// concurrent committed write to `rid` after `read_ts` aborts this transaction at validation
+    /// before `apply_prepared` ever runs; otherwise `snap`'s `doc_len` equals the row's length at
+    /// `read_ts`.
+    pub(crate) fn prepare_index_with_snapshot(
+        &self,
+        ix: &LiveFts,
+        snap: &FtsSnapshot,
+        ops: &[(RowId, &WriteOp)],
+        def: &TableDef,
+        prepared: &mut PreparedFtsCommit,
+    ) -> Result<()> {
+        prepared.prepared_indexes.insert(ix.def.id);
+        let mut need_old_ids: Vec<u64> = Vec::new();
+        for &(rid, op) in ops {
+            match op {
+                WriteOp::Update(..) | WriteOp::Delete(..) => need_old_ids.push(rid.sequence),
+                WriteOp::Patch(_, patch_cols, _, _) => {
+                    if patch_cols.iter().any(|c| ix.columns.contains(c)) {
+                        need_old_ids.push(rid.sequence);
+                    }
+                }
+                WriteOp::Insert(_) | WriteOp::Cancelled => {}
+            }
+        }
+        let old_dls = snap.doc_lens_at_upper_sorted(&need_old_ids)?;
+        let mut old_cursor = 0usize;
+        let mut new_title = String::new();
+        let mut new_body = String::new();
+        let mut scratch = FtsInsertScratch::default();
+        let mut changes = Vec::with_capacity(ops.len());
+
+        for &(rid, op) in ops {
+            match op {
+                WriteOp::Insert(row) => {
+                    extract_title_body_into(row, def, &ix.columns, &mut new_title, &mut new_body);
+                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                    changes.push(FtsRowChange {
+                        row_id: rid.sequence,
+                        old_doc_len: None,
+                        new_doc: Some(doc),
+                    });
+                }
+                WriteOp::Update(row, _) => {
+                    let old_dl = old_dls[old_cursor];
+                    old_cursor += 1;
+                    extract_title_body_into(row, def, &ix.columns, &mut new_title, &mut new_body);
+                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                    changes.push(FtsRowChange {
+                        row_id: rid.sequence,
+                        old_doc_len: old_dl,
+                        new_doc: Some(doc),
+                    });
+                }
+                WriteOp::Patch(row, patch_cols, _, _) => {
+                    if !patch_cols.iter().any(|c| ix.columns.contains(c)) {
+                        continue;
+                    }
+                    let old_dl = old_dls[old_cursor];
+                    old_cursor += 1;
+                    extract_title_body_into(row, def, &ix.columns, &mut new_title, &mut new_body);
+                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                    changes.push(FtsRowChange {
+                        row_id: rid.sequence,
+                        old_doc_len: old_dl,
+                        new_doc: Some(doc),
+                    });
+                }
+                WriteOp::Delete(..) => {
+                    let old_dl = old_dls[old_cursor];
+                    old_cursor += 1;
+                    if let Some(dl) = old_dl {
+                        changes.push(FtsRowChange {
+                            row_id: rid.sequence,
+                            old_doc_len: Some(dl),
+                            new_doc: None,
+                        });
+                    }
+                }
+                WriteOp::Cancelled => {}
+            }
+        }
+        debug_assert_eq!(old_cursor, old_dls.len());
+        if !changes.is_empty() {
+            prepared.by_index.push((ix.def.id, changes));
+        }
+        Ok(())
     }
 
     /// Applies prepared full-text changes inside `CommitSection` (leaf lock only, never blocks
@@ -1028,6 +1148,7 @@ impl FtsStore {
         &self,
         live: &LiveFts,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
         enum Action {
@@ -1059,6 +1180,7 @@ impl FtsStore {
                 let Some(_io) = live.try_lock_io() else {
                     return Ok(false);
                 };
+                lsm_env.make_durable(target)?;
                 let raised = {
                     let (mut c, _rank) = lock_manifest(manifest);
                     let st = engine_lock(&live.state);
@@ -1377,7 +1499,7 @@ impl FtsStore {
         version_horizon: Timestamp,
     ) -> Result<bool> {
         let mut did_work = false;
-        if self.unblock_gc_horizon(live, manifest, version_horizon)? {
+        if self.unblock_gc_horizon(live, manifest, lsm_env, version_horizon)? {
             did_work = true;
         }
         while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
@@ -1417,7 +1539,9 @@ impl FtsStore {
         base: Option<IndexSegmentRef>,
         at_ts: Timestamp,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
     ) -> Result<bool> {
+        lsm_env.make_durable(at_ts)?;
         let _io = live.lock_io();
         let entry = IndexSegmentsEntry {
             index: def.id,
@@ -2532,6 +2656,7 @@ impl EngineInner {
             seg_ref,
             commit_ts,
             &self.checkpoint.manifest,
+            &self.lsm_env,
         ) {
             Ok(true) => {
                 self.fts.finish_building(live, base_reader, commit_ts);

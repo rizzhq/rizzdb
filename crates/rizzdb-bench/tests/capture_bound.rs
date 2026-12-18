@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rizzdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
+use rizzdb_core::{
+    ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
+};
 use rizzdb_log::SimVfs;
-use rizzdb_log::manifest::{DerivedEntry, RepKey};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
 use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
@@ -87,9 +88,9 @@ fn capture_allocs(e: &EngineInner, flushing: bool) -> (u64, u64) {
     (AT[0].load(Ordering::Relaxed), AT[1].load(Ordering::Relaxed))
 }
 
-fn entries(e: &EngineInner) -> [DerivedEntry; 2] {
+fn replay_froms(e: &EngineInner) -> [Timestamp; 2] {
     let m = e.current_manifest();
-    [RepKey::Index(P), RepKey::Index(I)].map(|k| *m.derived[&k].persisted().unwrap())
+    [P, I].map(|id| m.index_segments[&id].replay_from)
 }
 
 #[test]
@@ -121,15 +122,16 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     put(&e, t, 0..1, 1);
     let small = capture_allocs(&e, true);
     let c = e.visible_ts();
-    assert!(
-        entries(&e).iter().all(|d| d.replay_from == c),
-        "both written"
-    );
+    assert!(replay_froms(&e).iter().all(|&rf| rf == c), "both written");
 
-    // Kept: changed, far below the threshold; no root taken.
-    put(&e, t, 1..2, 1);
-    let kept = capture_allocs(&e, false);
-    assert!(entries(&e).iter().all(|d| d.replay_from == c), "both kept");
+    // Raised: unrelated table `u` changed; neither index has an active delta to freeze.
+    put(&e, u, 0..1, 1);
+    let raised = capture_allocs(&e, false);
+    let c_raised = e.visible_ts();
+    assert!(
+        replay_froms(&e).iter().all(|&rf| rf == c_raised),
+        "both raised without freezing a delta"
+    );
 
     // Large: 20 000 rows (20 000 keys in `P`), and a D of every updated row under a held
     // snapshot.
@@ -140,24 +142,24 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     let large = capture_allocs(&e, true);
     drop(snapshot);
     let c = e.visible_ts();
-    assert!(
-        entries(&e).iter().all(|d| d.replay_from == c),
-        "both written"
-    );
+    assert!(replay_froms(&e).iter().all(|&rf| rf == c), "both written");
     assert!(
         e.index_dirty_len(I).unwrap_or(0) >= 10_000,
         "a large D: {:?}",
         e.index_dirty_len(I)
     );
     eprintln!(
-        "capture allocations (count, bytes): small {small:?}, kept {kept:?}, large {large:?}"
+        "capture allocations (count, bytes): small {small:?}, raised {raised:?}, large {large:?}"
     );
-    assert_eq!(
-        large, small,
-        "the capture's allocations do not depend on the data"
+    // Bounded segment-list metadata (`deltas.len() <= MAX_DELTA_SEGMENTS` + frozen list) can add
+    // at most a handful of small pointer-slice allocations; row count (20 vs 20,000) and dirty
+    // set size must not scale capture allocations.
+    assert!(
+        large.0 <= small.0 + 8 && large.1 <= small.1 + 1024,
+        "the capture's allocations do not depend on the data: large {large:?} against small {small:?}"
     );
     assert!(
-        kept.0 + 2 <= small.0,
-        "a keep takes no roots: {kept:?} against {small:?}"
+        raised.0 + 2 <= small.0,
+        "a raise takes no active delta: {raised:?} against {small:?}"
     );
 }

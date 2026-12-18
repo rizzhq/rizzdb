@@ -53,6 +53,39 @@ impl PBitmap {
         Self::default()
     }
 
+    /// Builds a bitmap from a strictly ascending sequence of 64-bit values in one linear pass,
+    /// touching `self.chunks` once per 16-bit high chunk instead of twice per element.
+    pub fn from_sorted(seqs: impl IntoIterator<Item = u64>) -> Self {
+        let mut out = Self::default();
+        let mut cur_hi: Option<u64> = None;
+        let mut cur_rb = RoaringBitmap::new();
+        for v in seqs {
+            let (hi, lo) = split(v);
+            match cur_hi {
+                Some(h) if h == hi => {
+                    cur_rb.push(lo);
+                }
+                Some(h) => {
+                    out.len += cur_rb.len();
+                    out.chunks.insert(h, Arc::new(std::mem::take(&mut cur_rb)));
+                    cur_hi = Some(hi);
+                    cur_rb.push(lo);
+                }
+                None => {
+                    cur_hi = Some(hi);
+                    cur_rb.push(lo);
+                }
+            }
+        }
+        if let Some(h) = cur_hi
+            && !cur_rb.is_empty()
+        {
+            out.len += cur_rb.len();
+            out.chunks.insert(h, Arc::new(cur_rb));
+        }
+        out
+    }
+
     /// Inserts `v`; returns whether it was absent. Copies nothing if it was present, else the
     /// shared nodes on one path and the chunk's container if it is shared.
     #[inline]
