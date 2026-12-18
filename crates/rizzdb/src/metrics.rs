@@ -324,6 +324,19 @@ impl DatabaseMetrics {
                 m.used(class)
             );
         }
+        let _ = writeln!(
+            out,
+            "# HELP rizzdb_memory_share_bytes Fixed byte share cap per memory class."
+        );
+        let _ = writeln!(out, "# TYPE rizzdb_memory_share_bytes gauge");
+        for class in rizzdb_core::MemoryClass::ALL {
+            let _ = writeln!(
+                out,
+                "rizzdb_memory_share_bytes{{class=\"{}\"}} {}",
+                class.as_str(),
+                m.share(class)
+            );
+        }
 
         out
     }

@@ -182,6 +182,8 @@ pub(crate) struct StorageCounters {
     pub help_failures: StdAtomicU64,
     /// The checkpoint task panicked: the storage tasks run due checkpoints instead.
     pub checkpoint_task_dead: StdAtomicBool,
+    /// Cached non-delta derived index segment directory bytes (`MemoryClass::ResidentMeta`).
+    pub index_meta_bytes: StdAtomicU64,
     /// Optional unified memory manager slots attached by `LsmEnv::with_engine`.
     memory_slots: std::sync::OnceLock<StorageMemorySlots>,
 }
@@ -217,7 +219,7 @@ impl StorageCounters {
             s.backfill.set(self.backfill_bytes());
             s.metadata.set(self.metadata_bytes());
             s.conflict.set(self.conflict_bytes());
-            s.index.set(self.index_bytes());
+            s.index.set(self.index_meta_bytes());
         }
     }
 
@@ -309,17 +311,27 @@ impl StorageCounters {
         self.conflict_bytes.load(RELAXED)
     }
 
-    /// Updates cached resident index footprint (`IndexRoot` + writer tables + FTS + JsonBitmap).
+    /// Updates cached total derived index footprint (`LsmStats::index_bytes`).
     pub(crate) fn set_index_bytes(&self, bytes: u64) {
         self.index_bytes.store(bytes, RELAXED);
+    }
+
+    /// Current cached total derived index footprint in bytes.
+    pub(crate) fn index_bytes(&self) -> u64 {
+        self.index_bytes.load(RELAXED)
+    }
+
+    /// Updates non-delta derived index segment directory bytes (`MemoryClass::ResidentMeta`).
+    pub(crate) fn set_index_meta_bytes(&self, bytes: u64) {
+        self.index_meta_bytes.store(bytes, RELAXED);
         if let Some(s) = self.memory_slots.get() {
             s.index.set(bytes);
         }
     }
 
-    /// Current cached resident index footprint in bytes.
-    pub(crate) fn index_bytes(&self) -> u64 {
-        self.index_bytes.load(RELAXED)
+    /// Current non-delta derived index segment directory bytes.
+    pub(crate) fn index_meta_bytes(&self) -> u64 {
+        self.index_meta_bytes.load(RELAXED)
     }
 }
 
@@ -520,13 +532,18 @@ pub(crate) enum Stall {
     LevelZero(TableId, Tree),
     /// All memtables exceed the write buffer; the table holds the largest ones.
     Budget(TableId),
+    /// Derived index deltas exceed the fixed `IndexDelta` share; the index holds the largest delta.
+    IndexDelta(TableId, rizzdb_core::IndexId),
 }
 
 impl Stall {
     /// The table whose storage work clears the stall.
     fn table(self) -> TableId {
         match self {
-            Stall::Frozen(t) | Stall::LevelZero(t, _) | Stall::Budget(t) => t,
+            Stall::Frozen(t)
+            | Stall::LevelZero(t, _)
+            | Stall::Budget(t)
+            | Stall::IndexDelta(t, _) => t,
         }
     }
 
@@ -539,6 +556,11 @@ impl Stall {
             Stall::Budget(t) => {
                 format!("the memtables exceed the write buffer (largest: table {t})")
             }
+            Stall::IndexDelta(t, idx) => {
+                format!(
+                    "derived index deltas exceed the index_delta share (largest: index {idx} on table {t})"
+                )
+            }
         }
     }
 }
@@ -548,10 +570,9 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl EngineInner {
-    /// Effective LSM write-buffer threshold for `config` after non-cache pressure (`ResidentMeta +
-    /// TxnSpill + Query + MaintenanceRecovery`) spills past both its `memory_budget / 4` share and
-    /// `cache_bytes` (`ADR-0014`). Always floored at `config.memtable_bytes()` so a write-buffer
-    /// stall is clearable by flushing non-empty memtables.
+    /// Effective LSM write-buffer threshold for `config` under fixed shares (`ADR-0088`).
+    /// Never shrunk by usage in other memory classes; floored at `config.memtable_bytes()` so a
+    /// write-buffer stall remains clearable by flushing non-empty memtables.
     pub(crate) fn effective_write_buffer_bytes(&self, config: &crate::LsmConfig) -> u64 {
         let floor = (config.memtable_bytes() as u64).min(config.write_buffer_bytes());
         self.lsm_env.memory.effective_write_buffer(
@@ -561,9 +582,10 @@ impl EngineInner {
         )
     }
 
-    /// Refreshes cached resident index bytes and reconciles both the shared primary-key `RowCache`
-    /// and `BlockCache` effective capacities against the engine's unified [`MemoryManager`]. Must
-    /// run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
+    /// Refreshes cached derived index counters (total for `LsmStats::index_bytes`, non-delta
+    /// segment directories for `MemoryClass::ResidentMeta`) and reconciles `RowCache` and
+    /// `BlockCache` capacities against the fixed `Cache` share (`ADR-0088`). Must run outside
+    /// `CommitSection`.
     pub(crate) fn reconcile_memory_budget(&self) {
         debug_assert!(
             !rizzdb_sync::locks::in_commit_section(),
@@ -575,7 +597,32 @@ impl EngineInner {
             .saturating_add(self.fts.cached_memory_bytes())
             .saturating_add(self.json_bitmaps.cached_memory_bytes());
         self.lsm_env.counters.set_index_bytes(idx_bytes);
+        self.lsm_env
+            .counters
+            .set_index_meta_bytes(self.fts.segment_metadata_bytes());
         self.lsm_env.reconcile_caches();
+    }
+
+    /// Returns `(index_id, table_id, delta_bytes)` for the live non-building derived index holding
+    /// the largest non-empty in-memory delta across bitmap, JSON bitmap, and FTS stores.
+    fn largest_index_delta(&self) -> Option<(rizzdb_core::IndexId, TableId, u64)> {
+        let skip_locked_io = self.close.is_held_here();
+        let candidates = [
+            self.bitmap_segments.largest_delta_index(skip_locked_io),
+            self.json_bitmaps.largest_delta_index(skip_locked_io),
+            self.fts.largest_delta_index(skip_locked_io),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .max_by_key(|&(idx, _, bytes)| (bytes, std::cmp::Reverse(idx)))
+    }
+
+    /// Freezes the active delta of derived index `idx` into `frozen` when nothing is frozen yet.
+    fn freeze_index_delta(&self, idx: rizzdb_core::IndexId) -> bool {
+        self.bitmap_segments.freeze_active_for_budget(idx)
+            || self.json_bitmaps.freeze_active_for_budget(idx)
+            || self.fts.freeze_active_for_budget(idx)
     }
 
     /// The engine's unified memory manager shared across storage, transactions, recovery, and
@@ -1109,9 +1156,26 @@ impl EngineInner {
         self.storage_of(table).is_some_and(|l| l.task_dead())
     }
 
-    /// Whether the storage task of the table that clears `stall` died (it panicked).
+    /// Whether the background task that clears `stall` died (it panicked).
     fn storage_task_dead(&self, stall: Stall) -> bool {
-        self.storage_task_dead_for(stall.table())
+        match stall {
+            Stall::IndexDelta(_, idx) => {
+                self.background_error(crate::TaskName::Index(idx)).is_some()
+            }
+            _ => self.storage_task_dead_for(stall.table()),
+        }
+    }
+
+    /// Wakes the background task responsible for clearing `stall` (and freezes the largest active
+    /// index delta for `Stall::IndexDelta` so the index task immediately flushes it).
+    fn wake_stall_target(&self, stall: Stall) {
+        match stall {
+            Stall::IndexDelta(_, idx) => {
+                let _ = self.freeze_index_delta(idx);
+                self.wake_rep_to_look(crate::repr::RepId::Index(idx));
+            }
+            _ => self.wake_task(crate::StorageTask::Table(stall.table())),
+        }
     }
 
     /// Whether some table has background storage (an LSM table).
@@ -1122,10 +1186,10 @@ impl EngineInner {
             .any(|t| t.storage().is_some())
     }
 
-    /// Proportional slowdown rule before a full write stall (`ADR-0014`): returns the target
-    /// slowdown cause (reusing `Stall` variants for the clearing table/tree) and a proportional
-    /// pacing delay in `(0, slowdown_max_delay]` (or `Duration::ZERO` when `slowdown_max_delay` is
-    /// zero). Evaluated only when `stall_of(lsm)` is `None`.
+    /// Proportional slowdown rule before a full write stall (`ADR-0014`, `ADR-0088`): returns the
+    /// target slowdown cause (reusing `Stall` variants for the clearing table/tree/index) and a
+    /// proportional pacing delay in `(0, slowdown_max_delay]` (or `Duration::ZERO` when
+    /// `slowdown_max_delay` is zero). Evaluated only when `stall_of(lsm)` is `None`.
     fn slowdown_of(&self, lsm: &LsmStorage) -> Option<(Stall, Duration)> {
         let config = lsm.config();
         let view = lsm.storage_view();
@@ -1199,6 +1263,26 @@ impl EngineInner {
             }
         }
 
+        // (d) Engine-wide derived index deltas in `(3/4 * index_delta_share, index_delta_share]`.
+        let idx_share = self
+            .lsm_env
+            .memory
+            .share(rizzdb_core::MemoryClass::IndexDelta);
+        if idx_share != u64::MAX && idx_share > 0 {
+            let idx_used = self
+                .lsm_env
+                .memory
+                .used(rizzdb_core::MemoryClass::IndexDelta);
+            let idx_trigger = idx_share.saturating_mul(3) / 4;
+            if idx_used > idx_trigger
+                && let Some((idx, tbl, _)) = self.largest_index_delta()
+            {
+                let num = idx_used - idx_trigger;
+                let den = idx_share.saturating_sub(idx_trigger).max(1);
+                pick(Stall::IndexDelta(tbl, idx), scale(num, den));
+            }
+        }
+
         best
     }
 
@@ -1229,35 +1313,52 @@ impl EngineInner {
             return Some(Stall::LevelZero(lsm.table(), Tree::Rows));
         }
         // O(1) fast check: the engine-wide counter includes corrupt tables and active backfill
-        // sort buffers, so it is at least the rule's total; only above the effective write buffer
-        // are the tables scanned (to exclude corrupt ones and pick the largest non-empty table).
+        // sort buffers, so it is at least the rule's total; only above the fixed write buffer
+        // share are the tables scanned (to exclude corrupt ones and pick the largest non-empty
+        // table).
         let effective_wb = self.effective_write_buffer_bytes(config);
-        if self.lsm_env.counters.memtable_total() <= effective_wb {
-            return None;
-        }
-        let tables = self.storage_tables();
-        let mut total = 0u64;
-        let mut largest: Option<(usize, TableId)> = None;
-        for t in &tables {
-            let v = t.storage_view();
-            if v.corrupt {
-                continue;
+        if self.lsm_env.counters.memtable_total() > effective_wb {
+            let tables = self.storage_tables();
+            let mut total = 0u64;
+            let mut largest: Option<(usize, TableId)> = None;
+            for t in &tables {
+                let v = t.storage_view();
+                if v.corrupt {
+                    continue;
+                }
+                total += v.memtable_bytes as u64;
+                if v.memtable_bytes > 0 && largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
+                    largest = Some((v.memtable_bytes, t.table()));
+                }
             }
-            total += v.memtable_bytes as u64;
-            if v.memtable_bytes > 0 && largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
-                largest = Some((v.memtable_bytes, t.table()));
+            let backfill = self.lsm_env.counters.backfill_bytes();
+            if total > 0 && total.saturating_add(backfill) > effective_wb {
+                return largest.map(|(_, id)| Stall::Budget(id));
             }
         }
-        let backfill = self.lsm_env.counters.backfill_bytes();
-        if total > 0 && total.saturating_add(backfill) > effective_wb {
-            return largest.map(|(_, id)| Stall::Budget(id));
+        // Fixed `IndexDelta` share enforcement (`ADR-0088`): when aggregate bitmap/JSON/FTS
+        // deltas exceed their share, stall writers until the largest delta flushes.
+        let idx_share = self
+            .lsm_env
+            .memory
+            .share(rizzdb_core::MemoryClass::IndexDelta);
+        if idx_share != u64::MAX
+            && self
+                .lsm_env
+                .memory
+                .used(rizzdb_core::MemoryClass::IndexDelta)
+                > idx_share
+            && let Some((idx, tbl, _)) = self.largest_index_delta()
+        {
+            return Some(Stall::IndexDelta(tbl, idx));
         }
         None
     }
 
     /// The write slowdown, stall, and help of `Txn::prepare` for a commit writing `table` (before
-    /// the commit mutex): paces proportionally in the slowdown stage (`ADR-0014`), or waits once a
-    /// full stall rule holds until it clears. Nothing for a table without background storage.
+    /// the commit mutex): paces proportionally in the slowdown stage (`ADR-0014`, `ADR-0088`), or
+    /// waits once a full stall rule holds until it clears. Nothing for a table without background
+    /// storage.
     ///
     /// # Errors
     ///
@@ -1280,7 +1381,7 @@ impl EngineInner {
                     .slowdowns
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if !self.storage_task_dead(slowdown) {
-                    self.wake_task(crate::StorageTask::Table(slowdown.table()));
+                    self.wake_stall_target(slowdown);
                 }
                 let concurrent_bg = self
                     .tasks
@@ -1340,7 +1441,7 @@ impl EngineInner {
         if let Some(stall) = self.stall_of(lsm)
             && !self.storage_task_dead(stall)
         {
-            self.wake_task(crate::StorageTask::Table(stall.table()));
+            self.wake_stall_target(stall);
         }
         let deadline = started.saturating_add(lsm.config().stall_timeout);
         let record = || {
@@ -1386,18 +1487,23 @@ impl EngineInner {
                     reason = format!("{reason}; last help error: {e}");
                 }
                 // The failing task's error is the cause (ADR-0042 decision 4).
-                let cause = self
-                    .background_error(crate::TaskName::Storage(stall.table()))
-                    .or_else(|| self.background_error(crate::TaskName::Checkpoint))
-                    .or(help_error)
-                    .map(Box::new);
+                let cause = match stall {
+                    Stall::IndexDelta(_, idx) => self
+                        .background_error(crate::TaskName::Index(idx))
+                        .or_else(|| self.background_error(crate::TaskName::Checkpoint)),
+                    _ => self
+                        .background_error(crate::TaskName::Storage(stall.table()))
+                        .or_else(|| self.background_error(crate::TaskName::Checkpoint)),
+                }
+                .or(help_error)
+                .map(Box::new);
                 return Err(Error::WriteStalled {
                     table,
                     reason,
                     cause,
                 });
             }
-            // Without an executor, or when the stalled table's storage task died (it
+            // Without an executor, or when the stalled table's/index's task died (it
             // panicked), the committer helps.
             if (self.tasks.executor.is_none() || self.storage_task_dead(stall))
                 && help_not_before.is_none_or(|t| clock.now() >= t)
@@ -1425,9 +1531,9 @@ impl EngineInner {
                     }
                 }
             } else if !self.storage_task_dead(stall) {
-                // `Stall::Budget` can rotate across multiple sleeping tables as each largest
-                // memtable flushes; re-wake the current target table before sleeping on progress.
-                self.wake_task(crate::StorageTask::Table(stall.table()));
+                // `Stall::Budget` and `Stall::IndexDelta` can rotate across multiple sleeping
+                // targets as each flushes; re-wake the current target before sleeping on progress.
+                self.wake_stall_target(stall);
             }
             // Sleeps on progress (in slices re-reading the clock) until the stall clears,
             // the help backoff ends or the deadline passes.
@@ -1440,27 +1546,32 @@ impl EngineInner {
 
     /// When the job a failed help step of `stall` ran may be retried (its backoff).
     fn help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
-        let lsm = self.storage_of(stall.table())?;
         match stall {
-            Stall::Frozen(_) | Stall::Budget(_) => lsm.flush_retry_at(),
-            Stall::LevelZero(_, tree) => lsm.compaction_retry_at(tree),
+            Stall::IndexDelta(_, _) => None,
+            Stall::Frozen(_) | Stall::Budget(_) => self.storage_of(stall.table())?.flush_retry_at(),
+            Stall::LevelZero(_, tree) => self.storage_of(stall.table())?.compaction_retry_at(tree),
         }
     }
 
     /// Non-blocking backoff check for slowdown pacing: never blocks behind an active background
     /// flush or compaction holding the job mutex.
     fn try_help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
-        let lsm = self.storage_of(stall.table())?;
         match stall {
-            Stall::Frozen(_) | Stall::Budget(_) => lsm.try_flush_retry_at(),
-            Stall::LevelZero(_, tree) => lsm.try_compaction_retry_at(tree),
+            Stall::IndexDelta(_, _) => None,
+            Stall::Frozen(_) | Stall::Budget(_) => {
+                self.storage_of(stall.table())?.try_flush_retry_at()
+            }
+            Stall::LevelZero(_, tree) => self
+                .storage_of(stall.table())?
+                .try_compaction_retry_at(tree),
         }
     }
 
     /// One bounded help call of a stalled committer without an executor: for the frozen rule
     /// one flush of the table; for the level-0 rule the steps of one compaction of that tree
     /// (until it is below `l0_stop` or the compaction finished); for the budget rule a freeze
-    /// of the largest table's active memtable if it has nothing frozen, then one flush; then,
+    /// of the largest table's active memtable if it has nothing frozen, then one flush; for
+    /// `Stall::IndexDelta` a freeze and flush of the largest derived index delta; then,
     /// if the table has `l0_stop` uninstalled runs and no checkpoint runs, a checkpoint
     /// (ADR-0014 amendment 12). Returns whether it did work.
     ///
@@ -1484,6 +1595,7 @@ impl EngineInner {
         // wait for itself); a failed checkpoint is retried at the next such help and never
         // fails the commit.
         if result.is_ok()
+            && !matches!(stall, Stall::IndexDelta(_, _))
             && let Some(lsm) = self.storage_of(stall.table())
         {
             let stop = lsm.config().l0_stop.max(1);
@@ -1533,6 +1645,11 @@ impl EngineInner {
                 };
                 let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&lsm);
                 Ok(lsm.flush_oldest(&self.checkpoint.manifest)? || froze)
+            }
+            Stall::IndexDelta(_, idx) => {
+                let froze = self.freeze_index_delta(idx);
+                let stepped = self.maintain_one(crate::repr::RepId::Index(idx)) == Step::Progress;
+                Ok(stepped || froze)
             }
         }
     }

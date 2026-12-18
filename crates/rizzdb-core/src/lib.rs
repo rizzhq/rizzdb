@@ -43,7 +43,9 @@ pub use json::{
 pub use key::{IndexColumn, Key, MAX_ENCODED_KEY_BYTES, check_encoded_key_len};
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
-pub use memory::{MemoryClass, MemoryGuard, MemoryManager, MemorySlot, MemorySnapshot};
+pub use memory::{
+    MemoryClass, MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot,
+};
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{

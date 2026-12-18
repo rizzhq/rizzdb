@@ -286,6 +286,10 @@ pub struct EngineConfig {
     pub row_storage: RowStorage,
     /// LSM settings.
     pub lsm: LsmConfig,
+    /// Optional explicit per-component fixed memory shares (`ADR-0088`). When `None`, derived
+    /// from [`LsmConfig::memory_shares`] (`50%` cache, `25%` write buffer, `12.5%` index deltas,
+    /// `12.5%` query pool).
+    pub memory_shares: Option<rizzdb_core::MemoryShares>,
     /// Maximum distinct live values per bitmap-index position (`16_777_216` default, capped at
     /// `u32::MAX − 1`; exceeding it fails the build or disconnects the index without panicking).
     pub max_index_codes: u32,
@@ -447,6 +451,7 @@ impl Default for EngineConfig {
             run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy::default(),
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
+            memory_shares: None,
             max_index_codes: DEFAULT_MAX_INDEX_CODES,
             max_index_dirty_bytes: DEFAULT_MAX_INDEX_DIRTY_BYTES,
             stream_batch_rows: 8_192,
@@ -479,6 +484,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("run_merge_policy", &self.run_merge_policy)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
+            .field("memory_shares", &self.memory_shares)
             .field("max_index_codes", &self.max_index_codes)
             .field("max_index_dirty_bytes", &self.max_index_dirty_bytes)
             .field("stream_batch_rows", &self.stream_batch_rows)

@@ -142,6 +142,9 @@ impl DatabaseConfig {
         if let Some(seg) = self.wal_segment_size {
             cfg.durable.segment_size = seg;
         }
+        if let Some(limit) = self.query_memory_limit {
+            cfg.memory_shares = Some(cfg.lsm.memory_shares().with_query(limit as u64));
+        }
         cfg
     }
 }

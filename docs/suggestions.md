@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-18 (ISS-gb38): Seven rizzdb-server::suite tests and chunked_memory_bound hit the 5 s profile.ci terminate timeout under transient 4-vCPU contention during pre-push, then passed in 35.8 s on retry; consider checking whether rizzdb-server::suite TCP tests or chunked_memory_bound need lighter debug fixture sizes or a higher terminate timeout.

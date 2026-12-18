@@ -359,6 +359,7 @@ pub(crate) struct FtsStore {
     bytes_mu: EngineMutex<()>,
     mem_bytes: AtomicU64,
     delta_bytes: AtomicU64,
+    memory_slot: Option<rizzdb_core::MemorySlot>,
 }
 
 impl FtsStore {
@@ -372,7 +373,16 @@ impl FtsStore {
             bytes_mu: EngineMutex::new(()),
             mem_bytes: AtomicU64::new(0),
             delta_bytes: AtomicU64::new(0),
+            memory_slot: None,
         }
+    }
+
+    /// Attaches a unified `MemoryManager` slot (`MemoryClass::IndexDelta`) tracking live delta
+    /// bytes (`active + frozen`) across all FTS indexes (`ADR-0088`).
+    pub(crate) fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
+        slot.set(self.delta_bytes.load(Ordering::Relaxed));
+        self.memory_slot = Some(slot);
+        self
     }
 
     #[inline]
@@ -384,6 +394,14 @@ impl FtsStore {
     #[inline]
     pub(crate) fn memory_bytes(&self) -> u64 {
         self.mem_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Non-delta resident segment directory metadata bytes across all live FTS indexes.
+    #[inline]
+    pub(crate) fn segment_metadata_bytes(&self) -> u64 {
+        self.mem_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.delta_bytes.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -455,7 +473,53 @@ impl FtsStore {
             let prev = self.delta_bytes.load(Ordering::Relaxed);
             let next = prev.saturating_sub(old_delta).saturating_add(new_delta);
             self.delta_bytes.store(next, Ordering::Relaxed);
+            if let Some(slot) = &self.memory_slot {
+                slot.set(next);
+            }
         }
+    }
+
+    /// Returns `(index_id, table_id, delta_bytes)` for the live non-building FTS index holding the
+    /// largest non-empty in-memory delta (`active + frozen`).
+    pub(crate) fn largest_delta_index(
+        &self,
+        skip_locked_io: bool,
+    ) -> Option<(IndexId, TableId, u64)> {
+        let indexes: Vec<Arc<LiveFts>> = read(&self.registry).by_id.values().cloned().collect();
+        let mut best: Option<(IndexId, TableId, u64)> = None;
+        for live in indexes {
+            if skip_locked_io && live.try_lock_io().is_none() {
+                continue;
+            }
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building {
+                continue;
+            }
+            let bytes = st.current_delta_bytes();
+            if bytes > 0 && best.is_none_or(|(_, _, b)| bytes > b) {
+                best = Some((live.def.id, live.def.table, bytes));
+            }
+        }
+        best
+    }
+
+    /// Freezes the active delta of `index` into `frozen` when nothing is frozen yet so background
+    /// or inline index maintenance can flush it under `IndexDelta` share pressure (`ADR-0088`).
+    pub(crate) fn freeze_active_for_budget(&self, index: IndexId) -> bool {
+        let Some(live) = self.get(index) else {
+            return false;
+        };
+        let old = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.building || !st.frozen.is_empty() || st.active.is_empty() {
+                return false;
+            }
+            let frozen = std::mem::replace(&mut st.active, FtsDelta::empty());
+            st.frozen.push(Arc::new(frozen));
+            live.publish_locked(&st)
+        };
+        drop(old);
+        true
     }
 
     /// Looks up a live FTS index by ID.

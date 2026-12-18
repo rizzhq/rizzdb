@@ -1,7 +1,7 @@
 ---
 id: MS-0041
 title: "Memory manager, evictable metadata, out-of-row values, operator spill"
-status: planned
+status: active
 created: 2026-12-15
 ---
 

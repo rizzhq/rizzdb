@@ -13,16 +13,15 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone; next up is `MS-0041` below.)*
+- [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md)
+  (activation baseline `040bf83`): one memory manager (`ISS-gb38`), evictable run metadata
+  (`ISS-eb22`), out-of-row large values (`ISS-ysfa`), PK/ordered-index consolidation (`ISS-mbzj`),
+  and storage/spill/oracle follow-ups (`ISS-49xd`, `ISS-bxvb`, `ISS-25bb`).
 
 ## Next
 
 The engine is restructured towards the [target architecture](target-architecture.md)
 (ADR-0077) before new features; the milestones below run in this order.
-
-- [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md):
-  one memory manager (`ISS-gb38`), evictable run metadata (`ISS-eb22`), out-of-row large
-  values (`ISS-ysfa`), PK/ordered-index consolidation (`ISS-mbzj`), and storage/spill/oracle follow-ups (`ISS-49xd`, `ISS-bxvb`, `ISS-25bb`).
 
 After the restructuring, in this order:
 

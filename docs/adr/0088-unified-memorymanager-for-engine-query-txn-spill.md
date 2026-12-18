@@ -3,7 +3,7 @@ id: ADR-0088
 title: "Unified MemoryManager for engine, query, txn-spill, and recovery budgets"
 status: accepted
 created: 2026-12-17
-issues: [ISS-yerh]
+issues: [ISS-yerh, ISS-gb38]
 ---
 
 # ADR-0088 — Unified MemoryManager for engine, query, txn-spill, and recovery budgets
@@ -61,3 +61,24 @@ replay, or concurrent queries) could stack caches and working buffers past `memo
 - Exact allocator overhead (such as multi-arena glibc retention across process lifetime) remains
   outside logical byte accounting (`ADR-0045`); scaling tests verify O(1) live heap via
   `stats_alloc` across `N` vs `4*N` rows.
+
+## Amendments
+
+### 2026-12-18, ISS-gb38
+
+Replaced cross-class cache/write-buffer shrinking with fixed per-component shares (`MemoryShares`):
+
+- `MemoryClass` gains `IndexDelta` for active and frozen derived index deltas (`BitmapSegmentStore`,
+  `JsonBitmapStore`, `FtsStore`), removing double-counting into `WriteBuffer` and `ResidentMeta`.
+- `MemoryShares::from_budget(total)` partitions `total_budget` across the four primary shares
+  (`Cache = 50%`, `WriteBuffer = 25%`, `IndexDelta = 12.5%`, `Query = 12.5%`, with explicit
+  override when `DatabaseConfig::query_memory_limit` or `EngineConfig::memory_shares` is set) and
+  sets explicit caps for auxiliary classes (`ResidentMeta`, `TxnSpill`, `MaintenanceRecovery`).
+- No component absorbs another's overage: `BlockCache`, `RowCache`, and `WriteBuffer` keep their
+  fixed shares regardless of pressure in other classes. `try_claim_bounded`, `try_reserve`, and
+  `reserve_hard` enforce the requested class's own fixed share atomically via CAS.
+- Each share enforces its cap via its own mechanism: LRU eviction (`Cache`), writer slowdown and
+  flush stall (`WriteBuffer` and `IndexDelta`), `MemoryBudgetExceeded` error (`Query`, later spill
+  trigger), and eager `ConflictTable` pruning plus L0 compaction pressure (`ResidentMeta`).
+- `MemorySnapshot` and Prometheus/JSON metrics expose each class's fixed `share` alongside live
+  `used` and `peak`.
