@@ -1014,20 +1014,17 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let bulk = self.spilled.is_some() || self.writes.len() >= 4096;
-                let fetched = if bulk {
-                    plan.authority.reader.multi_get_uncached(
-                        self.snapshot.read_ts,
-                        &committed_ids,
-                        crate::table::Projection::Rows,
-                    )?
+                let cache = if self.spilled.is_some() || self.writes.len() >= 4096 {
+                    crate::table::ReadCache::NoFill
                 } else {
-                    plan.authority.reader.multi_get(
-                        self.snapshot.read_ts,
-                        &committed_ids,
-                        crate::table::Projection::Rows,
-                    )?
+                    crate::table::ReadCache::Fill
                 };
+                let fetched = plan.authority.reader.multi_get(
+                    self.snapshot.read_ts,
+                    &committed_ids,
+                    crate::table::Projection::Rows,
+                    cache,
+                )?;
                 let rows = fetched.into_rows();
                 self.pin.check_live()?;
                 rows
@@ -1106,20 +1103,17 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let bulk = self.spilled.is_some() || self.writes.len() >= 4096;
-                let fetched = if bulk {
-                    authority.reader.multi_get_uncached(
-                        self.snapshot.read_ts,
-                        &committed_ids,
-                        crate::table::Projection::Rows,
-                    )?
+                let cache = if self.spilled.is_some() || self.writes.len() >= 4096 {
+                    crate::table::ReadCache::NoFill
                 } else {
-                    authority.reader.multi_get(
-                        self.snapshot.read_ts,
-                        &committed_ids,
-                        crate::table::Projection::Rows,
-                    )?
+                    crate::table::ReadCache::Fill
                 };
+                let fetched = authority.reader.multi_get(
+                    self.snapshot.read_ts,
+                    &committed_ids,
+                    crate::table::Projection::Rows,
+                    cache,
+                )?;
                 let rows = fetched.into_rows();
                 self.pin.check_live()?;
                 rows
@@ -1205,10 +1199,10 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let work_batch = self.engine.work_batch();
 
-        let mut scan =
-            plan.authority
-                .reader
-                .scan_rows_filtered(self.snapshot.read_ts, &plan.def, pushdown)?;
+        let mut scan = plan.authority.reader.scan(
+            self.snapshot.read_ts,
+            crate::table::ScanRequest::filtered_rows(&plan.def, pushdown),
+        )?;
         loop {
             let chunk = scan.next_chunk(work_batch)?;
             self.pin.check_live()?;
@@ -1333,10 +1327,10 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let work_batch = self.engine.work_batch();
 
-        let mut scan =
-            authority
-                .reader
-                .scan_rows_filtered(self.snapshot.read_ts, &def, pushdown)?;
+        let mut scan = authority.reader.scan(
+            self.snapshot.read_ts,
+            crate::table::ScanRequest::filtered_rows(&def, pushdown),
+        )?;
         loop {
             let chunk = scan.next_chunk(work_batch)?;
             self.pin.check_live()?;

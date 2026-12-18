@@ -60,5 +60,5 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 default-filter = """
     binary_id(/::diff$/)
   | binary_id(rizzdb-txn::column_scan)
-  | (binary_id(rizzdb-txn) & test(/::diff::/))
+  | ((binary_id(rizzdb-store) | binary_id(rizzdb-txn)) & test(/::diff::/))
 """

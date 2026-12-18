@@ -177,7 +177,18 @@ class CheckCloseoutTests(unittest.TestCase):
 
         ci_targets: set[str] = set()
         diff_pkgs: set[str] = set()
+        loom_pkgs: set[str] = set()
         for name, pkg in pkgs.items():
+            pkg_dir = Path(pkg["manifest_path"]).parent
+            src_dir = pkg_dir / "src"
+            if src_dir.is_dir():
+                is_crate = pkg_dir.parent == ROOT / "crates"
+                for p in src_dir.rglob("*.rs"):
+                    text = p.read_text(encoding="utf-8", errors="ignore")
+                    if "mod diff {" in text:
+                        diff_pkgs.add(name)
+                    if is_crate and "fn loom_" in text:
+                        loom_pkgs.add(name)
             for target in pkg.get("targets", []):
                 if "test" not in target.get("kind", []):
                     continue
@@ -189,6 +200,10 @@ class CheckCloseoutTests(unittest.TestCase):
 
         self.assertEqual(set(mod.CI_NEXTEST_TARGETS), ci_targets)
         self.assertEqual(set(mod.DIFFERENTIAL_CRATES), diff_pkgs)
+        self.assertTrue(
+            loom_pkgs.issubset(set(mod.LOOM_CRATES)),
+            f"crates with `fn loom_` missing from LOOM_CRATES: {loom_pkgs - set(mod.LOOM_CRATES)}",
+        )
 
     def test_workflows_stay_aligned(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -253,7 +268,7 @@ class CheckCloseoutTests(unittest.TestCase):
         )
         self.assertIn("--workspace-remap", cmd)
         self.assertIn("-E", cmd)
-        self.assertEqual(cmd[cmd.index("-E") + 1], "rdeps(rizzdb-txn)")
+        self.assertEqual(cmd[cmd.index("-E") + 1], "rdeps(rizzdb-store)")
 
     def test_storage_modes_default_to_nightly_profile(self) -> None:
         _, cmd, env = mod.steps(storage_column_only=True)[0]

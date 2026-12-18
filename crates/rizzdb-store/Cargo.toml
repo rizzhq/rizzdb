@@ -1,0 +1,39 @@
+[package]
+name = "rizzdb-store"
+version.workspace = true
+description = "Table storage authorities for RizzDB: LSM row/column/index storage, narrowed TableReader contract, and test-only reference oracle."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rizzdb-sync.workspace = true
+rizzdb-core.workspace = true
+rizzdb-log.workspace = true
+rizzdb-lsm.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
+# Test-only reference store (`reference::RefAuthority`, `RowStorage::Reference`) and test probes.
+[features]
+testing = [
+    "rizzdb-log/testing",
+    "rizzdb-lsm/testing",
+    "rizzdb-core/type-oracle",
+]
+
+[dev-dependencies]
+rizzdb-store = { path = ".", features = ["testing"] }
+rizzdb-seed.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true

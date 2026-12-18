@@ -68,25 +68,7 @@ pub(crate) struct LifecycleEntry {
     pub change: Lifecycle,
 }
 
-/// Results of one GC pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GcStats {
-    /// The horizon used.
-    pub horizon: Timestamp,
-    /// Versions removed.
-    pub versions_removed: usize,
-    /// Rows removed entirely.
-    pub rows_removed: usize,
-}
-
-/// One GC step of an authority.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PruneStep {
-    /// What the step reclaimed.
-    pub stats: GcStats,
-    /// Change-list entries at or below the horizon remain (step again).
-    pub more: bool,
-}
+pub use rizzdb_store::stats::{GcStats, PruneStep};
 
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]

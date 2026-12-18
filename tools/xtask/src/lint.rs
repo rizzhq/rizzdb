@@ -354,12 +354,13 @@ pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
 /// The `Txn` / `Reader` reads that return a whole key range, index range or id list in one
 /// `Vec` or `Batch` (ADR-0067).
 /// The execution and storage crates the thread-locals check covers (ADR-0080).
-const THREAD_LOCAL_CRATES: [&str; 8] = [
+const THREAD_LOCAL_CRATES: [&str; 9] = [
     "rizzdb-core",
     "rizzdb-sql",
     "rizzdb-exec",
     "rizzdb-query",
     "rizzdb-txn",
+    "rizzdb-store",
     "rizzdb-lsm",
     "rizzdb-index",
     "rizzdb-log",
@@ -778,7 +779,7 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// workspace and forbidden from production core crates (`rizzdb`, `rizzdb-server`, engine layers).
 const EXPERIMENTAL_CRATES: [&str; 3] = ["rizzdb-events", "rizzdb-http", "rizzdb-otel"];
 
-const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
+const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
     ("rizzdb-core", &[], &["rizzdb-seed"]),
@@ -796,6 +797,11 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
         &["rizzdb-seed"],
     ),
     (
+        "rizzdb-store",
+        &["rizzdb-sync", "rizzdb-core", "rizzdb-log", "rizzdb-lsm"],
+        &["rizzdb-seed"],
+    ),
+    (
         "rizzdb-index",
         &["rizzdb-sync", "rizzdb-core", "rizzdb-log"],
         &["rizzdb-seed"],
@@ -808,6 +814,7 @@ const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 16] = [
             "rizzdb-index",
             "rizzdb-log",
             "rizzdb-lsm",
+            "rizzdb-store",
         ],
         &["rizzdb-model", "rizzdb-seed"],
     ),
@@ -1331,7 +1338,13 @@ impl<'a> Lint<'a> {
     fn slot(&self) -> Res<()> {
         let fixture = self.fixture("slot", &["slot/reads.rs"], &slot_reads)?;
         let mut dirs = Vec::new();
-        for name in ["rizzdb-txn", "rizzdb-query", "rizzdb-lsm", "rizzdb-index"] {
+        for name in [
+            "rizzdb-txn",
+            "rizzdb-store",
+            "rizzdb-query",
+            "rizzdb-lsm",
+            "rizzdb-index",
+        ] {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
                 return Err(format!(
@@ -1837,6 +1850,7 @@ impl Lint<'_> {
             "rizzdb-sql",
             "rizzdb-log",
             "rizzdb-lsm",
+            "rizzdb-store",
             "rizzdb-index",
             "rizzdb-txn",
             "rizzdb-query",
@@ -2011,6 +2025,7 @@ impl Lint<'_> {
             "rizzdb-exec",
             "rizzdb-log",
             "rizzdb-lsm",
+            "rizzdb-store",
             "rizzdb-index",
             "rizzdb-txn",
             "rizzdb-query",

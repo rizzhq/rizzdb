@@ -507,13 +507,15 @@ impl crate::Txn<'_> {
             return None;
         }
         let table = self.ordered_index_table(i).ok()?;
-        self.reader_of(table).index_entries_estimate(i, range)
+        self.reader_of(table)
+            .estimate(crate::table::EstimateRequest::IndexEntries { index: i, range })
     }
 
     /// About how many committed rows table `t` holds (its row tree's run metadata), for the
     /// planner's cost model; `None` when its storage cannot tell.
     pub fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
-        self.reader_of(t).rows_estimate()
+        self.reader_of(t)
+            .estimate(crate::table::EstimateRequest::RunRows)
     }
 
     /// [`Self::table_rows_estimate`] with the rows not yet flushed: the memtables' row versions
@@ -521,8 +523,14 @@ impl crate::Txn<'_> {
     pub fn table_rows_estimate_with_memtables(&self, t: TableId) -> Option<u64> {
         let reader = self.reader_of(t);
         reader
-            .rows_estimate()
-            .map(|n| n.saturating_add(reader.memtable_entries()))
+            .estimate(crate::table::EstimateRequest::RunRows)
+            .map(|n| {
+                n.saturating_add(
+                    reader
+                        .estimate(crate::table::EstimateRequest::MemtableRows)
+                        .unwrap_or(0),
+                )
+            })
     }
 
     /// The entries of ordered index `i` in `range` that `keep` selects, in index order, with
@@ -1303,6 +1311,7 @@ impl crate::Txn<'_> {
                 i,
                 range,
                 after.as_ref(),
+                crate::table::ScanDir::Forward,
                 batch,
             ) {
                 Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
@@ -1427,11 +1436,17 @@ impl crate::Txn<'_> {
             let max = need.max(ask).min(batch);
             // A drop between the check above and this read detaches the index from the
             // storage, which is the same `NotCovered`.
-            let chunk =
-                match reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), max) {
-                    Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
-                    r => r?,
-                };
+            let chunk = match reader.index_entries(
+                self.snapshot.read_ts,
+                i,
+                range,
+                after.as_ref(),
+                crate::table::ScanDir::Forward,
+                max,
+            ) {
+                Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                r => r?,
+            };
             record_ordered_entries_asked(&self.engine.reps.index_stats, max);
             rizzdb_core::profile::count(
                 rizzdb_core::profile::Counter::OrderedEntries,
@@ -1523,11 +1538,12 @@ impl crate::Txn<'_> {
             self.check_cancel()?;
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
-            let chunk = match reader.index_entries_rev(
+            let chunk = match reader.index_entries(
                 self.snapshot.read_ts,
                 i,
                 range,
                 before.as_ref(),
+                crate::table::ScanDir::Reverse,
                 max,
             ) {
                 Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
@@ -1608,7 +1624,12 @@ impl crate::Txn<'_> {
         let conform = self.conformer(table)?;
         let fetched: HashMap<RowId, Row> = self
             .reader_of(table)
-            .multi_get(self.snapshot.read_ts, &ids, crate::table::Projection::Rows)?
+            .multi_get(
+                self.snapshot.read_ts,
+                &ids,
+                crate::table::Projection::Rows,
+                crate::table::ReadCache::Fill,
+            )?
             .into_rows()
             .into_iter()
             .map(|(id, _, row)| (id, conform.row(row)))

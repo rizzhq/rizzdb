@@ -5,17 +5,21 @@
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
 //! They replace `Authority`, the single trait of ADR-0013.
 
-use rizzdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
+#[cfg(feature = "testing")]
+use rizzdb_core::TableDef;
+use rizzdb_core::{ColumnId, Key, Result, Row, Timestamp};
 
+#[cfg(feature = "testing")]
 use crate::table::TableReader;
 /// The full row image of an `Insert` or `Update` mutation (`None` for `Patch` and `Delete`).
 #[inline]
-pub(crate) fn put_row(m: &rizzdb_log::RowMutation) -> Option<&rizzdb_core::Row> {
+pub fn put_row(m: &rizzdb_log::RowMutation) -> Option<&rizzdb_core::Row> {
     match &m.op {
         rizzdb_log::MutationOp::Put(row) => Some(row),
         rizzdb_log::MutationOp::Patch { .. } | rizzdb_log::MutationOp::Delete => None,
     }
 }
+#[cfg(feature = "testing")]
 use rizzdb_log::components::{TableFileHeader, TableFileWriter};
 use rizzdb_log::files::{FileId, FileKind};
 pub use rizzdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
@@ -23,7 +27,7 @@ use rizzdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
 use rizzdb_sync::locks::{WORK_BOUND, rank};
 
-pub use rizzdb_index::ordered::IndexDelta;
+pub use rizzdb_core::IndexDelta;
 
 /// The values one column takes among a row's retained versions at a horizon (the engine's
 /// `Gc::retained_values`).
@@ -133,10 +137,7 @@ pub struct CheckpointTicket {
     /// LSM: the frozen memtable).
     pub token: u64,
     /// The component's active memtable holds commits at or below `C` that only the WAL has
-    /// (a checkpoint does not force the flush of a small LSM memtable). The checkpoint must
-    /// not raise its `replay_from` to `C`: a clean ticket is carried forward unchanged, and a
-    /// dirty one's `write_checkpoint` returns an edit that keeps it. Full-state authorities:
-    /// always `false`.
+    /// (a checkpoint does not force the flush of a small LSM memtable).
     pub keeps_wal: bool,
 }
 
@@ -162,7 +163,7 @@ impl std::fmt::Debug for ComponentFiles<'_> {
 
 /// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
 /// lock is held (an `allocate` may write a lease-extension manifest).
-pub(crate) fn lock_manifest(
+pub fn lock_manifest(
     manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
 ) -> (
     rizzdb_sync::sync::EngineMutexGuard<'_, Checkpointer>,
@@ -179,7 +180,7 @@ pub(crate) fn lock_manifest(
 impl<'a> ComponentFiles<'a> {
     /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
     /// `before_read` runs before every chunk read.
-    pub(crate) fn new(
+    pub fn new(
         manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
         vfs: &'a dyn Vfs,
         before_read: Option<&'a (dyn Fn() + 'a)>,
@@ -194,9 +195,7 @@ impl<'a> ComponentFiles<'a> {
     }
 
     /// The next file id (a short hold of the manifest mutex; may write a lease-extension
-    /// manifest). Never call it with a store or authority lock held (asserted in debug
-    /// builds). The id is recorded as created by this checkpoint, as a file of `kind` (a
-    /// failed attempt retires it by name).
+    /// manifest).
     ///
     /// # Errors
     ///
@@ -208,10 +207,8 @@ impl<'a> ComponentFiles<'a> {
         Ok(id)
     }
 
-    /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`: they
-    /// allocate and install through it themselves, so their runs are never recorded as this
-    /// checkpoint's files.
-    pub(crate) fn manifest(&self) -> &'a rizzdb_sync::sync::EngineMutex<Checkpointer> {
+    /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`.
+    pub fn manifest(&self) -> &'a rizzdb_sync::sync::EngineMutex<Checkpointer> {
         self.manifest
     }
 
@@ -220,8 +217,7 @@ impl<'a> ComponentFiles<'a> {
         self.vfs
     }
 
-    /// Runs before every chunk read of a component writer (the test-only checkpoint hook,
-    /// which may commit and run GC; no engine lock but the checkpoint-run mutex is held).
+    /// Runs before every chunk read of a component writer (the test-only checkpoint hook).
     pub fn before_read(&self) {
         if let Some(hook) = self.before_read {
             hook();
@@ -234,31 +230,30 @@ impl<'a> ComponentFiles<'a> {
     }
 
     /// The files allocated through these files, in allocation order.
-    pub(crate) fn created(&self) -> &[(FileId, FileKind)] {
+    pub fn created(&self) -> &[(FileId, FileKind)] {
         &self.created
     }
 
     /// The largest buffer noted.
-    pub(crate) fn max_buffered(&self) -> usize {
+    pub fn max_buffered(&self) -> usize {
         self.max_buffered
     }
 }
 
 /// The durability state every full-state authority keeps: its installed component and the
-/// timestamp of the last applied mutation. The component cell is a mutex of rank 7 held O(1)
-/// (read by the capture in the commit section, replaced by `installed` under the manifest
-/// mutex); not a publication protocol, so plain `std` types also under loom.
+/// timestamp of the last applied mutation (test-only reference store).
+#[cfg(feature = "testing")]
 #[derive(Debug, Default)]
-pub(crate) struct FullStateDurability {
+pub struct FullStateDurability {
     component: rizzdb_sync::sync::EngineMutex<Option<TableComponent>>,
     /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
     last_mutation_ts: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(feature = "testing")]
 impl FullStateDurability {
-    /// The state of an authority whose last installed component is `component` (`None`: a
-    /// table without a manifest entry).
-    pub(crate) fn new(component: Option<TableComponent>) -> Self {
+    /// The state of an authority whose last installed component is `component`.
+    pub fn new(component: Option<TableComponent>) -> Self {
         Self {
             // lock: rank::AUTHORITY (component cell)
             component: rizzdb_sync::sync::EngineMutex::new(component),
@@ -281,17 +276,18 @@ impl FullStateDurability {
     }
 
     /// Called by `apply` with a non-empty slice (inside the commit section).
-    pub(crate) fn note_mutation(&self, commit_ts: Timestamp) {
+    pub fn note_mutation(&self, commit_ts: Timestamp) {
         self.last_mutation_ts
             .store(commit_ts.get(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn component(&self) -> Option<TableComponent> {
+    /// The last installed component, if any.
+    pub fn component(&self) -> Option<TableComponent> {
         self.cell().0.clone()
     }
 
     /// No entry, or a full-state entry without a file.
-    pub(crate) fn needs_write(&self) -> bool {
+    pub fn needs_write(&self) -> bool {
         Self::entry_needs_write(self.cell().0.as_ref())
     }
 
@@ -305,7 +301,7 @@ impl FullStateDurability {
     /// O(1), no I/O (commit section): `dirty = needs_write || last_mutation_ts >
     /// replay_from`. Exact for `ts`: `apply` runs only in the commit section, which the
     /// caller holds.
-    pub(crate) fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+    pub fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
         let (cell, _rank) = self.cell();
         let last = self
             .last_mutation_ts
@@ -321,7 +317,8 @@ impl FullStateDurability {
         }
     }
 
-    pub(crate) fn installed(&self, entry: &TableComponent) {
+    /// Records `entry` as the authority's last installed component.
+    pub fn installed(&self, entry: &TableComponent) {
         *self.cell().0 = Some(entry.clone());
     }
 }
@@ -330,7 +327,8 @@ impl FullStateDurability {
 /// `.tbl` file with the rows visible at `pin_ts`, read in chunks of `batch` row chains (one
 /// authority hold each, outside the commit section; the checkpoint's maintenance pin keeps
 /// them readable). The id is allocated before any read, so no authority lock is held then.
-pub(crate) fn write_full_state(
+#[cfg(feature = "testing")]
+pub fn write_full_state(
     authority: &dyn TableReader,
     def: &TableDef,
     created_at: Timestamp,
@@ -354,9 +352,7 @@ pub(crate) fn write_full_state(
     // Fed by one scan cursor (its chunks resume where the last one ended).
     let mut cursor = authority.scan(
         pin_ts,
-        crate::table::RowIdRange::all(),
-        crate::table::Projection::Rows,
-        &[],
+        crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
     )?;
     writer.push_all(|_after| {
         files.before_read();
@@ -385,7 +381,7 @@ pub(crate) fn write_full_state(
 /// The cost of one row in [`crate::Gc::retained_values`]: `len` retained versions walked
 /// (at least 1). `None`: the row ends the prefix (it is not the first and would exceed
 /// `max`). A first row longer than [`WORK_BOUND`] costs 1 and is reported as not walked.
-pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize) -> Option<usize> {
+pub fn retained_cost(examined: usize, work: usize, len: usize, max: usize) -> Option<usize> {
     let cost = len.max(1);
     if examined > 0 && work.saturating_add(cost) > max {
         None
@@ -397,7 +393,7 @@ pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize
 }
 
 /// Asserts (debug builds) that the commit section does not read an authority.
-pub(crate) fn assert_outside_commit_section() {
+pub fn assert_outside_commit_section() {
     debug_assert!(
         !rizzdb_sync::locks::in_commit_section(),
         "engine bug: the commit section read an authority"

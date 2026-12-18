@@ -121,9 +121,7 @@ impl EngineInner {
         self.debug_assert_readable(pin.ts());
         let mut cursor = t.reader.scan(
             pin.ts(),
-            crate::table::RowIdRange::all(),
-            crate::table::Projection::Rows,
-            &[],
+            crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
         )?;
         let mut rows = Vec::new();
         let reader = self.blob_reader.as_ref();

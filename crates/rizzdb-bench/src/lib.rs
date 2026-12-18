@@ -57,7 +57,12 @@ pub fn parse_storage(
 ) -> rizzdb_txn::RowStorage {
     match value {
         None => default,
+        #[cfg(feature = "verify")]
         Some("reference") => rizzdb_txn::RowStorage::Reference,
+        #[cfg(not(feature = "verify"))]
+        Some("reference") => {
+            panic!("--storage reference is test-only; build rizzdb-bench with --features verify")
+        }
         Some("lsm") => rizzdb_txn::RowStorage::Lsm,
         Some("column") => rizzdb_txn::RowStorage::Column,
         Some(other) => panic!("--storage lsm|reference|column, not {other}"),

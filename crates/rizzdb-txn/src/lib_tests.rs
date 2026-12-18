@@ -171,10 +171,11 @@ fn open_authority_rejects_a_component_of_another_storage() {
         maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     };
-    let env = lsm::LsmEnv::new(
+    let env = crate::open::lsm_env(
         std::sync::Arc::new(vfs.clone()),
         rizzdb_log::checkpoint::RetireQueue::default(),
-        &config.lsm,
+        &config,
+        std::sync::Arc::default(),
     );
     let open = |def: &TableDef, component: &TableComponent| {
         EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
@@ -252,10 +253,11 @@ fn open_authority_checks_the_component() {
     };
     let open = |c: &EngineConfig, component: &TableComponent| {
         let names = vfs.list().unwrap();
-        let env = lsm::LsmEnv::new(
+        let env = crate::open::lsm_env(
             std::sync::Arc::new(vfs.clone()),
             rizzdb_log::checkpoint::RetireQueue::default(),
-            &c.lsm,
+            c,
+            std::sync::Arc::default(),
         );
         EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, &vfs, &names)
     };

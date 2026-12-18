@@ -12,14 +12,14 @@ use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND};
 use rizzdb_sync::sync::Mutex;
 
 /// A frozen memtable's identity (the flush install's check).
-pub(crate) trait Tokened {
+pub trait Tokened {
     /// The token given at the freeze.
     fn token(&self) -> u64;
 }
 
 /// What a reader loads: the active memtable, the frozen memtables (newest first) and the
 /// version of runs, plus the number of flushes installed in memory only.
-pub(crate) struct Sources<M, F, V> {
+pub struct Sources<M, F, V> {
     pub mem: M,
     pub frozen: std::sync::Arc<[std::sync::Arc<F>]>,
     pub version: std::sync::Arc<V>,
@@ -38,7 +38,7 @@ impl<M: Clone, F, V> Clone for Sources<M, F, V> {
 }
 
 /// The root cell of one table and its `install` mutex.
-pub(crate) struct Publisher<M, F, V> {
+pub struct Publisher<M, F, V> {
     root: RootCell<Sources<M, F, V>>,
     install: Mutex<()>,
 }
@@ -163,7 +163,20 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         drop(cur);
         old
     }
-}
 
-#[cfg(all(test, loom))]
-mod loom_tests;
+    /// **Loom must-fail helper:** loads the current root *before* taking `install`, simulating
+    /// a stale read that loses a concurrent `publish_mem`.
+    #[cfg(loom)]
+    pub fn swap_version_stale_for_test(&self, locks: &LockStats, version: V) {
+        let cur = self.root.load(locks);
+        let guard = locks.lock(&self.install, LockClass::Lsm);
+        let next = Sources {
+            mem: cur.mem.clone(),
+            frozen: cur.frozen.clone(),
+            version: std::sync::Arc::new(version),
+            uninstalled: 0,
+        };
+        drop(self.root.swap(locks, rizzdb_sync::sync::Arc::new(next)));
+        drop(guard);
+    }
+}

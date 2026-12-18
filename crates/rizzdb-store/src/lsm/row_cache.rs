@@ -356,7 +356,7 @@ fn shard_index(key: &[u8]) -> usize {
 }
 
 /// Engine-wide bounded 16-shard MVCC-safe LRU row cache shared across all LSM tables (`ADR-0014`).
-pub(crate) struct RowCache {
+pub struct RowCache {
     shards: Box<[Mutex<Shard>]>,
     max_capacity: u64,
     shard_capacity: AtomicU64,
@@ -366,7 +366,7 @@ pub(crate) struct RowCache {
 
 impl RowCache {
     /// Creates a new shared row cache with `capacity_bytes` maximum budget (`0` disables caching).
-    pub(crate) fn new(capacity_bytes: u64) -> Self {
+    pub fn new(capacity_bytes: u64) -> Self {
         let shard_capacity = capacity_bytes / (SHARDS as u64);
         let shards = if shard_capacity == 0 {
             Vec::new().into_boxed_slice()
@@ -384,7 +384,7 @@ impl RowCache {
 
     /// Attaches a unified [`rizzdb_core::MemorySlot`] (`MemoryClass::Cache`) updated in O(1) as
     /// rows are cached or evicted.
-    pub(crate) fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
+    pub fn with_memory_slot(mut self, slot: rizzdb_core::MemorySlot) -> Self {
         self.memory_slot = Some(slot);
         self
     }
@@ -398,20 +398,21 @@ impl RowCache {
         }
     }
 
+    /// Whether the row cache is currently enabled (non-zero shard capacity).
     #[inline]
-    pub(crate) fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         !self.shards.is_empty() && self.shard_capacity.load(Ordering::Relaxed) > 0
     }
 
     /// Total bytes currently charged across all shards of this shared cache.
     #[allow(dead_code)]
-    pub(crate) fn used_bytes(&self) -> u64 {
+    pub fn used_bytes(&self) -> u64 {
         self.used_bytes.load(Ordering::Relaxed)
     }
 
     /// Current effective total capacity in bytes across all shards.
     #[allow(dead_code)]
-    pub(crate) fn effective_capacity(&self) -> u64 {
+    pub fn effective_capacity(&self) -> u64 {
         self.shard_capacity
             .load(Ordering::Relaxed)
             .saturating_mul(SHARDS as u64)
@@ -419,7 +420,7 @@ impl RowCache {
 
     /// Adjusts the effective total capacity (clamped to the configured maximum) and immediately
     /// evicts excess cached entries across all shards (`ADR-0014`).
-    pub(crate) fn set_effective_capacity(&self, capacity_bytes: u64) {
+    pub fn set_effective_capacity(&self, capacity_bytes: u64) {
         if self.shards.is_empty() {
             return;
         }

@@ -7,27 +7,21 @@ use std::ops::Bound;
 
 use rizzdb_core::{
     ColumnId, Error, IndexColumn, IndexDef, IndexId, Key, KeyRange, Result, Row, RowId, TableDef,
-    Timestamp, Value, ValueRange,
+    Timestamp, Value,
 };
-use rizzdb_log::MutationOp;
-#[cfg(test)]
-use rizzdb_log::RowMutation;
-
-#[cfg(test)]
-use crate::authority::Prev;
+use rizzdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
     Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, IndexDelta,
-    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
-    write_full_state,
+    Prev, RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section,
+    retained_cost, write_full_state,
 };
-use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
-#[cfg(feature = "testing")]
+use crate::stats::{GcStats, PruneStep};
 use crate::table::latest_rows;
 use crate::table::{
-    ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
-    TableReader,
+    ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadCache, RowIdRange,
+    ScanDir, ScanRequest, TableProbe, TableReader,
 };
 use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND};
 use rizzdb_sync::sync::{AtomicU64, Ordering, RwLock};
@@ -403,9 +397,9 @@ impl std::fmt::Debug for OptBlobReader {
     }
 }
 
-/// The P0 version map as a table storage (ADR-0024 traits).
+/// The reference version map as a table storage (test-only; ADR-0024, ADR-0091).
 #[derive(Debug)]
-pub(crate) struct RefAuthority {
+pub struct RefAuthority {
     def: TableDef,
     /// The engine's lock statistics (ADR-0019).
     locks: std::sync::Arc<LockStats>,
@@ -505,14 +499,14 @@ impl RefAuthority {
     }
 
     /// The authority's last installed component (`None`: no manifest entry yet).
-    pub(crate) fn with_component(mut self, component: Option<TableComponent>) -> Self {
+    pub fn with_component(mut self, component: Option<TableComponent>) -> Self {
         self.durable = FullStateDurability::new(component);
         self
     }
 
     /// Recovery: the authority of a component at `replay_from`, before its rows are loaded
     /// ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
-    pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
+    pub fn opened_at(self, replay_from: Timestamp) -> Self {
         {
             let mut v = rizzdb_sync::sync::write(&self.versions);
             v.lower = replay_from;
@@ -524,7 +518,7 @@ impl RefAuthority {
     /// Recovery: loads one row of the component's file (its latest version, committed at
     /// `commit_ts`). Returns `false`, changing nothing, if the `RowId` is present or a live row
     /// holds its primary key (the file is corrupt).
-    pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
+    pub fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
         let key = self.def.key_of(&row);
@@ -558,24 +552,22 @@ impl RefAuthority {
     }
 
     /// Turns the debug checks of the row-level record rules in `apply` on or off.
-    #[cfg(feature = "testing")]
-    pub(crate) fn with_apply_checks(mut self, on: bool) -> Self {
+    pub fn with_apply_checks(mut self, on: bool) -> Self {
         self.apply_checks = on;
         self
     }
 }
 
-#[cfg(test)]
 impl RefAuthority {
     /// **Tests:** the table's definition.
-    #[cfg(not(loom))]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn def(&self) -> &TableDef {
         &self.def
     }
 
     /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` and PK index deltas read from
     /// the chains (what `Txn::prepare` computes from the transaction's reads).
-    pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
+    pub fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
         let (prevs, deltas) = {
             let v = rizzdb_sync::sync::read(&self.versions);
             let mut prevs = Vec::with_capacity(mutations.len());
@@ -676,6 +668,7 @@ impl TableReader for RefAuthority {
         ts: Timestamp,
         index: IndexId,
         prefix: &Key,
+        _slots: Option<&[usize]>,
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
@@ -685,25 +678,39 @@ impl TableReader for RefAuthority {
         Ok(owner)
     }
 
-    /// The entries starting with `prefix`, walked in order; the first whose row is
-    /// visible at `ts` and still holds the tuple.
-    fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
+    /// Resolves the owner of each prefix in `prefixes` in ordered index `index` visible at `ts`.
+    fn index_probes(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        prefixes: &[Key],
+        out: &mut [Option<RowId>],
+    ) -> Result<()> {
         assert_outside_commit_section();
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let (owner, walked) = v.index_owner(ts, index, prefix)?;
-        let owner = owner.map(|(id, _)| id);
-        v.work(walked);
-        Ok(owner)
+        debug_assert_eq!(out.len(), prefixes.len());
+        let chunk_len = self.batch.max(1);
+        for (out_chunk, prefix_chunk) in out.chunks_mut(chunk_len).zip(prefixes.chunks(chunk_len)) {
+            let mut v = self.locks.read(&self.versions, LockClass::Authority);
+            let mut total_walked = 0usize;
+            for (slot, prefix) in out_chunk.iter_mut().zip(prefix_chunk) {
+                let (owner, walked) = v.index_owner(ts, index, prefix)?;
+                *slot = owner.map(|(id, _)| id);
+                total_walked = total_walked.saturating_add(walked);
+            }
+            v.work(total_walked);
+        }
+        Ok(())
     }
 
-    /// The entries of the range after `after`, at most `max` walked; an entry is
-    /// kept if its row is visible at `ts` and still holds its tuple.
+    /// The entries of the range resuming past `resume` in `dir` order, at most `max` walked; an
+    /// entry is kept if its row is visible at `ts` and still holds its tuple.
     fn index_entries(
         &self,
         ts: Timestamp,
         index: IndexId,
         range: &KeyRange,
-        after: Option<&Key>,
+        resume: Option<&Key>,
+        dir: ScanDir,
         max: usize,
     ) -> Result<crate::table::IndexChunk> {
         assert_outside_commit_section();
@@ -713,20 +720,17 @@ impl TableReader for RefAuthority {
         }
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
-        let lower = match after {
-            Some(a) => std::ops::Bound::Excluded(a),
-            None => range.lower.as_ref(),
-        };
         let mut walked = 0;
-        for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
-            if walked == max.max(1) {
+        let limit = max.max(1);
+        let mut visit = |entry: &Key| -> bool {
+            if walked == limit {
                 chunk.more = true;
-                break;
+                return false;
             }
             walked += 1;
             chunk.last = Some(entry.clone());
             if !range.contains(entry) {
-                continue;
+                return true;
             }
             let bytes = entry.as_bytes();
             let suffix: [u8; 8] = bytes[bytes.len() - 8..]
@@ -741,58 +745,34 @@ impl TableReader for RefAuthority {
             if holds {
                 chunk.entries.push((entry.clone(), id));
             }
-        }
-        v.work(walked);
-        Ok(chunk)
-    }
-
-    /// Reverse mirror of [`Self::index_entries`] on the reference BTreeMap.
-    fn index_entries_rev(
-        &self,
-        ts: Timestamp,
-        index: IndexId,
-        range: &KeyRange,
-        before: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        if range.is_empty() {
-            return Ok(chunk);
-        }
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
-        let upper = match before {
-            Some(b) => std::ops::Bound::Excluded(b),
-            None => range.upper.as_ref(),
+            true
         };
-        let mut walked = 0;
-        for entry in idx
-            .entries
-            .range::<Key, _>((range.lower.as_ref(), upper))
-            .rev()
-        {
-            if walked == max.max(1) {
-                chunk.more = true;
-                break;
+        match dir {
+            ScanDir::Forward => {
+                let lower = match resume {
+                    Some(a) => std::ops::Bound::Excluded(a),
+                    None => range.lower.as_ref(),
+                };
+                for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
+                    if !visit(entry) {
+                        break;
+                    }
+                }
             }
-            walked += 1;
-            chunk.last = Some(entry.clone());
-            if !range.contains(entry) {
-                continue;
-            }
-            let bytes = entry.as_bytes();
-            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
-                .try_into()
-                .expect("an entry suffix");
-            let id = RowId::new(u64::from_be_bytes(suffix));
-            let holds = v
-                .rows
-                .get(&id)
-                .and_then(|chain| visible_in(chain, ts))
-                .is_some_and(|row| idx.prefix_of(row).as_bytes() == entry.index_prefix());
-            if holds {
-                chunk.entries.push((entry.clone(), id));
+            ScanDir::Reverse => {
+                let upper = match resume {
+                    Some(b) => std::ops::Bound::Excluded(b),
+                    None => range.upper.as_ref(),
+                };
+                for entry in idx
+                    .entries
+                    .range::<Key, _>((range.lower.as_ref(), upper))
+                    .rev()
+                {
+                    if !visit(entry) {
+                        break;
+                    }
+                }
             }
         }
         v.work(walked);
@@ -804,6 +784,7 @@ impl TableReader for RefAuthority {
         ts: Timestamp,
         ids: &[RowId],
         projection: Projection<'_>,
+        _cache: ReadCache,
     ) -> Result<Fetched> {
         chunked::multi_get(self, ts, ids, projection)
     }
@@ -811,44 +792,9 @@ impl TableReader for RefAuthority {
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
+        req: ScanRequest<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::scan(self, ts, range, projection, filter)
-    }
-
-    fn scan_filtered<'a>(
-        &'a self,
-        ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
-        text_filters: &'a [rizzdb_core::TextFilter],
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::scan_filtered(self, ts, range, projection, filter, text_filters)
-    }
-
-    fn scan_with_json<'a>(
-        &'a self,
-        ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
-        text_filters: &'a [rizzdb_core::TextFilter],
-        json_filters: &'a [rizzdb_core::JsonPathFilter],
-        json_projs: &'a [rizzdb_core::JsonPathProj],
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::scan_with_json(
-            self,
-            ts,
-            range,
-            projection,
-            filter,
-            text_filters,
-            json_filters,
-            json_projs,
-        )
+        chunked::scan_request(self, ts, req)
     }
 
     fn index_range<'a>(
@@ -967,7 +913,7 @@ impl ApplySink for RefAuthority {
     }
 
     /// The oracle builds the index from every stored version at once (an entry per
-    /// version: stale ones are harmless, [`RefIndex`]).
+    /// version: stale ones are harmless, `RefIndex`).
     fn supports_ordered_indexes(&self) -> bool {
         true
     }
@@ -1653,8 +1599,10 @@ mod tests {
                 for k in 0..12 {
                     let key = Key::encode(&kv_def(), &[Value::Int64(k)]).unwrap();
                     prop_assert_eq!(
-                        a.index_probe(ts, PK_INDEX, &key).unwrap(),
-                        a.index_get(ts, PK_INDEX, &key).unwrap().map(|(id, _)| id)
+                        crate::table::TableReaderExt::index_probe(&a, ts, PK_INDEX, &key).unwrap(),
+                        a.index_get(ts, PK_INDEX, &key, None)
+                            .unwrap()
+                            .map(|(id, _)| id)
                     );
                 }
             }

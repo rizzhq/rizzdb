@@ -39,7 +39,7 @@
 
 mod accessors;
 pub mod anatomy;
-pub mod authority;
+pub use rizzdb_store::authority;
 mod backup;
 mod batch_stream;
 mod bitmap_segments;
@@ -47,9 +47,9 @@ pub(crate) mod blobs;
 mod build;
 mod bulk_load;
 mod catalog;
-mod checked_vfs;
+pub(crate) use rizzdb_store::checked_vfs;
 mod checkpoint_capture;
-mod chunked;
+pub(crate) use rizzdb_store::chunked;
 pub mod clock;
 mod close;
 mod commit_fence;
@@ -67,14 +67,17 @@ pub(crate) mod lock_table;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
-mod lsm;
+pub(crate) use rizzdb_store::lsm;
 mod lsm_control;
+#[cfg(all(test, loom))]
+mod lsm_publish_loom;
 mod maintenance;
 mod open;
 mod ordered;
 mod pipeline;
 mod recovery;
-mod reference;
+#[cfg(feature = "testing")]
+pub(crate) use rizzdb_store::reference;
 pub mod registry;
 pub mod repr;
 mod retention;
@@ -153,8 +156,8 @@ pub use storage::LsmStats;
 pub use table::SinkCalls;
 pub(crate) use table::Table;
 pub use table::{
-    ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
-    TableProbe, TableReader,
+    ApplySink, ChunkedRead, DurableComponent, EstimateRequest, Fetched, Gc, Projection, ReadCache,
+    ReadChunk, RowIdRange, ScanDir, ScanRequest, TableProbe, TableReader, TableReaderExt,
 };
 pub use txn::spill::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader};
 pub use txn::{
@@ -513,8 +516,7 @@ impl Engine {
         }
         let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
-        let env =
-            lsm::LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
+        let env = open::lsm_env(vfs.clone(), checkpointer.retire_queue(), &config, counters);
         Self::start(
             EngineInner::from_parts(
                 durable,
@@ -559,7 +561,7 @@ impl Engine {
     ///   or for a table whose component kind (full-state or LSM) does not match its storage;
     /// - `StorageCorrupted` naming the run for an LSM component whose run fails its checks;
     /// - `Unsupported` for a table stored as an LSM tree (its component, or its definition)
-    ///   when `config.row_storage` is [`RowStorage::Reference`]; under `RowStorage::Lsm` an
+    ///   when `config.row_storage` is `RowStorage::Reference` (`testing` only); under `RowStorage::Lsm` an
     ///   LSM component is opened;
     /// - the re-persist checkpoint's errors.
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {

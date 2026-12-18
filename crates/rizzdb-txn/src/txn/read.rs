@@ -43,7 +43,12 @@ impl<'e> Txn<'e> {
             }
             let fetched = authority
                 .reader
-                .multi_get(self.snapshot.read_ts, &committed, Projection::Rows)?
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &committed,
+                    Projection::Rows,
+                    crate::table::ReadCache::Fill,
+                )?
                 .into_rows();
             let mut committed = fetched.into_iter().peekable();
             let mut out = Vec::new();
@@ -94,6 +99,7 @@ impl<'e> Txn<'e> {
                         self.snapshot.read_ts,
                         &ids,
                         Projection::Columns { def, columns },
+                        crate::table::ReadCache::Fill,
                     )?
                     .into_batch()
                     .expect("a projected read"));
@@ -111,6 +117,7 @@ impl<'e> Txn<'e> {
                     self.snapshot.read_ts,
                     &committed,
                     Projection::Columns { def: &def, columns },
+                    crate::table::ReadCache::Fill,
                 )?
                 .into_batch()
                 .expect("a projected read");
@@ -454,7 +461,7 @@ impl<'e> Txn<'e> {
                     &heap_slots
                 };
                 let Some((id, row)) =
-                    reader.index_get_projected(self.snapshot.read_ts, pk_id, &encoded, stored)?
+                    reader.index_get(self.snapshot.read_ts, pk_id, &encoded, Some(stored))?
                 else {
                     return Ok(None);
                 };
@@ -515,7 +522,8 @@ impl<'e> Txn<'e> {
                 .map(|k| Key::encode(def, std::slice::from_ref(k)))
                 .collect::<Result<_>>()?;
             let pk_id = require_pk(def)?;
-            let ids = reader.index_probes(self.snapshot.read_ts, pk_id, &encoded)?;
+            let mut ids = vec![None; encoded.len()];
+            reader.index_probes(self.snapshot.read_ts, pk_id, &encoded, &mut ids)?;
             let present: Vec<RowId> =
                 sorted_ids(&ids.iter().flatten().copied().collect::<Vec<_>>());
             let batch = reader
@@ -523,6 +531,7 @@ impl<'e> Txn<'e> {
                     self.snapshot.read_ts,
                     &present,
                     Projection::Columns { def, columns },
+                    crate::table::ReadCache::Fill,
                 )?
                 .into_batch()
                 .expect("a projected read");
@@ -566,7 +575,8 @@ impl<'e> Txn<'e> {
                     .map(|k| Key::encode(def, std::slice::from_ref(k)))
                     .collect::<Result<_>>()?;
                 let pk_id = require_pk(def)?;
-                let ids = reader.index_probes(self.snapshot.read_ts, pk_id, &encoded)?;
+                let mut ids = vec![None; encoded.len()];
+                reader.index_probes(self.snapshot.read_ts, pk_id, &encoded, &mut ids)?;
                 let present = sorted_ids(&ids.into_iter().flatten().collect::<Vec<_>>());
                 if present.is_empty() {
                     return Ok(Batch {
@@ -582,6 +592,7 @@ impl<'e> Txn<'e> {
                         self.snapshot.read_ts,
                         &present,
                         Projection::Columns { def, columns },
+                        crate::table::ReadCache::Fill,
                     )?
                     .into_batch()
                     .expect("a projected read"))
@@ -710,9 +721,7 @@ impl<'e> Txn<'e> {
             let mut ask = 64usize.min(work_batch);
             let mut cursor = authority.reader.scan(
                 self.snapshot.read_ts,
-                crate::table::RowIdRange::all(),
-                crate::table::Projection::Rows,
-                &[],
+                crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
             )?;
             loop {
                 self.check_cancel()?;
@@ -900,23 +909,19 @@ impl<'e> Txn<'e> {
             loop {
                 self.check_cancel()?;
                 let limit = ask.min(batch);
-                let chunk = if max {
-                    authority.reader.index_entries_rev(
-                        self.snapshot.read_ts,
-                        pk_id,
-                        &ix_range,
-                        cursor.as_ref(),
-                        limit,
-                    )?
+                let dir = if max {
+                    crate::table::ScanDir::Reverse
                 } else {
-                    authority.reader.index_entries(
-                        self.snapshot.read_ts,
-                        pk_id,
-                        &ix_range,
-                        cursor.as_ref(),
-                        limit,
-                    )?
+                    crate::table::ScanDir::Forward
                 };
+                let chunk = authority.reader.index_entries(
+                    self.snapshot.read_ts,
+                    pk_id,
+                    &ix_range,
+                    cursor.as_ref(),
+                    dir,
+                    limit,
+                )?;
                 let mut found_committed = None;
                 for (key, id) in chunk.entries {
                     if !self.has_write(t, id)? {
@@ -1046,23 +1051,19 @@ impl<'e> Txn<'e> {
             let mut walked = 0usize;
             loop {
                 self.check_cancel()?;
-                let chunk = if desc {
-                    authority.index_entries_rev(
-                        self.snapshot.read_ts,
-                        pk_id,
-                        &ix_range,
-                        cursor.as_ref(),
-                        chunk_size,
-                    )?
+                let dir = if desc {
+                    crate::table::ScanDir::Reverse
                 } else {
-                    authority.index_entries(
-                        self.snapshot.read_ts,
-                        pk_id,
-                        &ix_range,
-                        cursor.as_ref(),
-                        chunk_size,
-                    )?
+                    crate::table::ScanDir::Forward
                 };
+                let chunk = authority.index_entries(
+                    self.snapshot.read_ts,
+                    pk_id,
+                    &ix_range,
+                    cursor.as_ref(),
+                    dir,
+                    chunk_size,
+                )?;
                 let read = chunk.entries.len();
                 // When `chunk.more` is true the authority walked `chunk_size` keys (including
                 // tombstones and invisible versions), so count them against `max_entries`.
@@ -1120,23 +1121,19 @@ impl<'e> Txn<'e> {
         loop {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
-            let chunk = if rev {
-                authority.index_entries_rev(
-                    self.snapshot.read_ts,
-                    pk_id,
-                    &ix_range,
-                    cursor.as_ref(),
-                    max,
-                )?
+            let dir = if rev {
+                crate::table::ScanDir::Reverse
             } else {
-                authority.index_entries(
-                    self.snapshot.read_ts,
-                    pk_id,
-                    &ix_range,
-                    cursor.as_ref(),
-                    max,
-                )?
+                crate::table::ScanDir::Forward
             };
+            let chunk = authority.index_entries(
+                self.snapshot.read_ts,
+                pk_id,
+                &ix_range,
+                cursor.as_ref(),
+                dir,
+                max,
+            )?;
             ask = if chunk.entries.len() < max {
                 max.saturating_mul(2)
             } else {
@@ -1524,7 +1521,12 @@ impl<'e> Txn<'e> {
                     } else {
                         authority
                             .reader
-                            .multi_get(self.snapshot.read_ts, &ids, Projection::Rows)?
+                            .multi_get(
+                                self.snapshot.read_ts,
+                                &ids,
+                                Projection::Rows,
+                                crate::table::ReadCache::Fill,
+                            )?
                             .into_rows()
                             .into_iter()
                             .map(|(id, _, row)| (id, conform.row(row)))
@@ -2124,7 +2126,12 @@ impl<'e> Txn<'e> {
             Some(WriteOp::Cancelled) | None => {
                 let conform = self.conformer(t)?;
                 authority
-                    .multi_get(self.snapshot.read_ts, &[id], crate::table::Projection::Rows)?
+                    .multi_get(
+                        self.snapshot.read_ts,
+                        &[id],
+                        crate::table::Projection::Rows,
+                        crate::table::ReadCache::Fill,
+                    )?
                     .into_rows()
                     .pop()
                     .map(|(_, ts, row)| {
@@ -2152,7 +2159,7 @@ impl<'e> Txn<'e> {
         key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
-        let committed = match authority.index_get(self.snapshot.read_ts, pk_id, key)? {
+        let committed = match authority.index_get(self.snapshot.read_ts, pk_id, key, None)? {
             Some((id, row)) if !self.has_write(t, id)? => Some((id, conform.row(row))),
             _ => None,
         };
@@ -2206,7 +2213,7 @@ impl<'e> Txn<'e> {
         let reader = &*store.table(t).reader;
         if !self.has_any_writes() {
             let conform = Conformer::of(def);
-            return match reader.index_get(self.snapshot.read_ts, pk_id, &encoded)? {
+            return match reader.index_get(self.snapshot.read_ts, pk_id, &encoded, None)? {
                 Some((id, row)) => Ok(Some((id, self.resolve_row(conform.row(row))?))),
                 None => Ok(None),
             };

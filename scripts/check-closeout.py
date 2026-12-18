@@ -38,9 +38,9 @@ LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
 Step = tuple[str, list[str], dict[str, str]]
 
-# Crates depending (directly or transitively, dev-dependencies included) on `rizzdb-txn`, the
+# Crates depending (directly or transitively, dev-dependencies included) on `rizzdb-store`, the
 # sole reader of `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`; nextest derives the set from the graph.
-STORAGE_FILTER = "rdeps(rizzdb-txn)"
+STORAGE_FILTER = "rdeps(rizzdb-store)"
 # The storage modes default to nightly's profile: debug builds time out the resource oracle.
 STORAGE_PROFILE = "release-checked"
 
@@ -49,17 +49,19 @@ DIFFERENTIAL_CRATES = (
     "rizzdb-bench",
     "rizzdb-lsm",
     "rizzdb-query",
+    "rizzdb-store",
     "rizzdb-txn",
 )
 
 # Crates whose `loom_` tests `nightly.yml` runs under `--cfg loom`.
-LOOM_CRATES = ("rizzdb-log", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
+LOOM_CRATES = ("rizzdb-log", "rizzdb-store", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
 
 PER_CRATE_CHECKS = (
     "rizzdb-sync",
     "rizzdb-index",
     "rizzdb-log",
     "rizzdb-lsm",
+    "rizzdb-store",
     "rizzdb-txn",
     "rizzdb-model",
     "rizzdb-demo-shop",

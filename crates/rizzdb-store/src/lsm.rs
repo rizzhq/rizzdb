@@ -2,7 +2,7 @@
 //! row image`) and a key tree (primary key → `RowId`), each a memtable plus levels of runs
 //! (`rizzdb-lsm`), published together in one root per table.
 //!
-//! **Publication.** Readers load one [`LsmRoot`] (one root-cell clone) and read it without a
+//! **Publication.** Readers load one `LsmRoot` (one root-cell clone) and read it without a
 //! lock: the active memtable, the frozen memtables (newest first) and the [`Version`] of runs.
 //! Every root publication takes the `install` mutex ([`LockClass::Lsm`]) and is an O(1) swap
 //! built from the root current under it (the commit's apply and freeze, flush and compaction
@@ -58,14 +58,15 @@ use rizzdb_sync::locks::WORK_BOUND;
 use rizzdb_sync::sync::Ordering;
 use rizzdb_sync::sync::{AtomicBool, AtomicU64, Mutex};
 
-pub(crate) mod publish;
+#[doc(hidden)]
+pub mod publish;
 use publish::{Publisher, Sources, Tokened};
 
 mod apply;
 mod compact;
 mod config;
 mod durable;
-pub(crate) use durable::BulkLoadRuns;
+pub use durable::{BulkEncoderPool, BulkLoadRuns};
 mod env;
 mod flush;
 mod index_trees;
@@ -75,23 +76,23 @@ mod read;
 mod retained;
 mod row_cache;
 
-pub(crate) use compact::*;
+pub use compact::*;
 pub use config::*;
 use durable::*;
-pub(crate) use env::*;
-pub(crate) use flush::*;
-pub(crate) use memtable::*;
+pub use env::*;
+pub use flush::*;
+pub use memtable::*;
 pub use probe::*;
-pub(crate) use read::*;
-pub(crate) use retained::*;
-use row_cache::{RowCache, TableRowCache};
+pub use read::*;
+use retained::*;
+pub use row_cache::RowCache;
+use row_cache::TableRowCache;
 
 type Handle = std::sync::Arc<RunHandle>;
 
-/// The LSM authority of one table. `#[doc(hidden)] pub` (in a private module, so not nameable
-/// outside the crate) because [`TableProbe::lsm`](crate::TableProbe::lsm) returns it
-/// (ADR-0024 amendment: the probe trait it returned had this one implementor); its
-/// methods are `pub(crate)`.
+/// The LSM authority of one table (`ADR-0024`, `ADR-0091`). `#[doc(hidden)] pub` for
+/// `rizzdb-txn`'s `LsmStorage` facade and `TableProbe::lsm`; workspace dependency lints keep
+/// `rizzdb-store` private to `rizzdb-txn`.
 #[doc(hidden)]
 pub struct LsmAuthority {
     /// The definition at creation or open: its id, name and primary key never change; the

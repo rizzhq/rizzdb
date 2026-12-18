@@ -8,7 +8,7 @@ use rizzdb_log::manifest::RunRef;
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{FlushJob, KeyLogRoot, Origin, RunOptions, Tree, TreeActivity};
 
-use crate::clock::MonoTime;
+use rizzdb_sync::clock::MonoTime;
 use rizzdb_sync::locks::rank;
 use rizzdb_sync::sync::Ordering;
 
@@ -57,14 +57,14 @@ pub(super) struct IdleMarks {
 }
 
 /// `backoff × 2^(failures − 1)` after `now`.
-pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
+pub fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
     let factor = 1u32 << failures.saturating_sub(1).min(16);
     now.saturating_add(backoff.saturating_mul(factor))
 }
 
 /// What one flush step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FlushStep {
+pub enum FlushStep {
     /// No frozen memtable (or, for a task step, the flush backs off).
     Nothing,
     /// A task step (`Engine::settle`) found the flush mutex held by another
@@ -87,7 +87,7 @@ impl LsmAuthority {
     /// After recovery's re-persist (or at creation): flush installs of a table with an entry
     /// are durable from now on. Before it (replay spills, the re-persist's own flushes) every
     /// flush is installed in memory and named by the re-persist (no manifest mid-replay).
-    pub(crate) fn start_storage(&self) {
+    pub fn start_storage(&self) {
         self.storage.store(true, Ordering::Release);
     }
 
@@ -110,27 +110,27 @@ impl LsmAuthority {
     }
 
     /// Marks the table's storage task dead (it panicked): committers help from now on.
-    pub(crate) fn mark_task_dead(&self) {
+    pub fn mark_task_dead(&self) {
         self.task_dead.store(true, Ordering::Release);
     }
 
     /// Marks that the table has new storage work (a freeze or an install) for its task.
-    pub(crate) fn note_storage_news(&self) {
+    pub fn note_storage_news(&self) {
         self.storage_news.store(true, Ordering::Release);
     }
 
     /// Takes the new-work mark (`true` once per mark; one load while unset).
-    pub(crate) fn take_storage_news(&self) -> bool {
+    pub fn take_storage_news(&self) -> bool {
         self.storage_news.load(Ordering::Acquire) && self.storage_news.swap(false, Ordering::AcqRel)
     }
 
     /// Whether the table's storage task panicked.
-    pub(crate) fn task_dead(&self) -> bool {
+    pub fn task_dead(&self) -> bool {
         self.task_dead.load(Ordering::Acquire)
     }
 
     /// Whether storage work may run (after recovery's re-persist; review 13b-3.2).
-    pub(crate) fn storage_started(&self) -> bool {
+    pub fn storage_started(&self) -> bool {
         self.storage.load(Ordering::Acquire)
     }
 
@@ -141,7 +141,7 @@ impl LsmAuthority {
     ///
     /// The flush's I/O errors and install errors; the outputs are retired and the memtable
     /// stays frozen (step 5).
-    pub(crate) fn flush_oldest(
+    pub fn flush_oldest(
         &self,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
     ) -> Result<bool> {
@@ -160,7 +160,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// The flush's I/O and install errors (outputs retired, memtable still frozen).
-    pub(crate) fn flush_step(
+    pub fn flush_step(
         &self,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         task: bool,
@@ -182,7 +182,7 @@ impl LsmAuthority {
     }
 
     /// When the failed flush may be retried (clock seam), or `None` after a success.
-    pub(crate) fn flush_retry_at(&self) -> Option<MonoTime> {
+    pub fn flush_retry_at(&self) -> Option<MonoTime> {
         let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
         let state = std_lock(&self.flush);
         (state.failures > 0).then_some(state.retry_at)
@@ -190,7 +190,7 @@ impl LsmAuthority {
 
     /// Non-blocking read of [`Self::flush_retry_at`] for writer slowdown admission: returns `None`
     /// when a flush is actively holding `self.flush` (not parked in error backoff).
-    pub(crate) fn try_flush_retry_at(&self) -> Option<MonoTime> {
+    pub fn try_flush_retry_at(&self) -> Option<MonoTime> {
         let _rank = rizzdb_sync::locks::ranked(rank::MAINTENANCE);
         let state = match self.flush.try_lock() {
             Ok(g) => g,
@@ -203,7 +203,7 @@ impl LsmAuthority {
     /// Replay spill: spills every frozen memtable to runs installed in memory
     /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
     /// memtables stay frozen and the skip is counted.
-    pub(crate) fn spill(
+    pub fn spill(
         &self,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         allowed: &dyn Fn() -> bool,
@@ -400,7 +400,7 @@ impl LsmAuthority {
     /// from level 0, so the next storage step may push its tombstone-heavy level 0 down
     /// without waiting `checkpoint_wal_bytes` of WAL and the cost limit (the checkpoint's own
     /// flushes just reset the volume mark). Called after the checkpoint, holding no lock.
-    pub(crate) fn mark_explicit_idle(&self) {
+    pub fn mark_explicit_idle(&self) {
         let root = self.load();
         let quiet: Vec<Tree> = self
             .trees()

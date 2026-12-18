@@ -259,10 +259,10 @@ fn correctness() {
     );
 }
 
-/// `--storage lsm|reference|column` (default: reference, the P0 harness's storage).
+/// `--storage lsm|reference|column` (default: lsm; `reference` requires `--features verify`).
 fn storage() -> rizzdb_txn::RowStorage {
     let value = str_arg("--storage");
-    rizzdb_bench::parse_storage(value.as_deref(), rizzdb_txn::RowStorage::Reference)
+    rizzdb_bench::parse_storage(value.as_deref(), rizzdb_txn::RowStorage::Lsm)
 }
 
 #[cfg(feature = "verify")]
@@ -593,11 +593,13 @@ fn main() {
                 None => experiments::Unsettled::Settled,
             };
             // Include a column-primary table (its own kinds only).
-            for storage in [
+            let storages: &[rizzdb_txn::RowStorage] = &[
+                #[cfg(feature = "verify")]
                 rizzdb_txn::RowStorage::Reference,
                 rizzdb_txn::RowStorage::Lsm,
                 rizzdb_txn::RowStorage::Column,
-            ] {
+            ];
+            for &storage in storages {
                 if unsettled != experiments::Unsettled::Settled && !storage.is_lsm() {
                     continue;
                 }

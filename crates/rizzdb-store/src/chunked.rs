@@ -1,5 +1,5 @@
 //! The chunked reads of [`crate::table::TableReader`] built once over a storage's three hold
-//! primitives ([`ChunkSource`]): a chunk of row chains in `RowId` order, a chunk of keys in
+//! primitives (`ChunkSource`): a chunk of row chains in `RowId` order, a chunk of keys in
 //! key order, and a batch of point reads.
 //! The cursors apply the projection and the filter; every primitive call is one lock hold of
 //! the table walking at most the given number of items (ADR-0019), and no lock is held between
@@ -11,7 +11,9 @@ use rizzdb_core::{
     Batch, Column, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, ValueRange,
 };
 
-use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange};
+#[cfg(feature = "testing")]
+use crate::table::RowIdRange;
+use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk};
 
 /// One hold's worth of row chains ([`ChunkSource::row_chunk`]).
 #[derive(Debug, Default)]
@@ -40,6 +42,7 @@ pub(crate) trait ChunkSource: Send + Sync {
     /// # Errors
     ///
     /// A storage read error.
+    #[cfg(feature = "testing")]
     fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk>;
 
     /// Walks at most `max ≥ 1` entries of ordered index `index` in a non-empty `range` after
@@ -88,9 +91,11 @@ pub(crate) trait ChunkSource: Send + Sync {
     /// # Errors
     ///
     /// A storage read error.
+    #[cfg(feature = "testing")]
     fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>>;
 
     /// Ids per hold in [`multi_get`] (`TestHooks::work_batch`).
+    #[cfg(feature = "testing")]
     fn batch(&self) -> usize;
 
     /// Out-of-row blob reader for resolving projected/filtered blob slots (`ADR-0089`).
@@ -102,18 +107,18 @@ pub(crate) trait ChunkSource: Send + Sync {
 /// Decoded row bytes one read chunk holds before it ends early: a chunk is bounded by bytes as
 /// well as by its row count, so wide rows do not multiply the row bound into gigabytes before
 /// the caller charges the query's memory pool (ADR-0067).
-pub(crate) const CHUNK_BYTES: usize = 4 << 20;
+pub const CHUNK_BYTES: usize = 4 << 20;
 
 /// The byte bound of one chunk read ([`CHUNK_BYTES`]); the chunk's reader polls the
 /// statement's cancellation between chunks.
 #[derive(Default)]
-pub(crate) struct ChunkBytes {
+pub struct ChunkBytes {
     held: usize,
 }
 
 impl ChunkBytes {
     /// Counts `row`; `true` once the chunk holds [`CHUNK_BYTES`].
-    pub(crate) fn add(&mut self, row: &rizzdb_core::Row) -> bool {
+    pub fn add(&mut self, row: &rizzdb_core::Row) -> bool {
         let blob_bytes: usize = row
             .blobs()
             .iter()
@@ -128,7 +133,7 @@ impl ChunkBytes {
 }
 
 /// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table).
-pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
+pub fn check_chunk_max(max: usize) -> Result<()> {
     if max == 0 {
         return Err(Error::Unsupported {
             message: "a chunk of 0 items".to_owned(),
@@ -138,12 +143,12 @@ pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
 }
 
 /// Checks a read's arguments: projected column ids exist in the definition, the filter's type
-/// matches its column (`TypeMismatch`); a filter needs `Projection::Columns`.
+/// matches its column (`TypeMismatch`); a filter needs a table definition.
 ///
 /// # Errors
 ///
 /// `UnknownColumnName`, `TypeMismatch`, `Unsupported`.
-pub(crate) fn check_read(projection: Projection<'_>, filter: &[ValueRange]) -> Result<()> {
+pub fn check_read(projection: Projection<'_>, filter: &[ValueRange]) -> Result<()> {
     match projection {
         Projection::Rows => match filter {
             [] => Ok(()),
@@ -153,6 +158,10 @@ pub(crate) fn check_read(projection: Projection<'_>, filter: &[ValueRange]) -> R
                     .to_owned(),
             }),
         },
+        Projection::FilteredRows { def } => {
+            column_positions(def, &[], filter)?;
+            Ok(())
+        }
         Projection::Columns { def, columns } => {
             column_positions(def, columns, filter)?;
             Ok(())
@@ -165,7 +174,7 @@ pub(crate) fn check_read(projection: Projection<'_>, filter: &[ValueRange]) -> R
 /// # Errors
 ///
 /// `UnknownColumnName`, `TypeMismatch`.
-pub(crate) fn column_positions(
+pub fn column_positions(
     def: &TableDef,
     columns: &[rizzdb_core::ColumnId],
     filter: &[ValueRange],
@@ -198,14 +207,19 @@ pub(crate) fn column_positions(
 /// # Errors
 ///
 /// As [`check_read`].
-pub(crate) fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<usize>>> {
+pub fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<usize>>> {
     match projection {
-        Projection::Rows => Ok(None),
+        Projection::Rows | Projection::FilteredRows { .. } => Ok(None),
         Projection::Columns { def, columns } => column_positions(def, columns, &[]).map(Some),
     }
 }
 
-pub(crate) fn validate_text_filters(
+/// Validates `text_filters` against `def`.
+///
+/// # Errors
+///
+/// `UnknownColumnName`, `TypeMismatch`.
+pub fn validate_text_filters(
     def: &TableDef,
     text_filters: &[rizzdb_core::TextFilter],
 ) -> Result<()> {
@@ -222,7 +236,12 @@ pub(crate) fn validate_text_filters(
     Ok(())
 }
 
-pub(crate) fn validate_json_pushdown(
+/// Validates `json_filters` and `json_projs` against `def`.
+///
+/// # Errors
+///
+/// `UnknownColumnName`, `TypeMismatch`.
+pub fn validate_json_pushdown(
     def: &TableDef,
     json_filters: &[rizzdb_core::JsonPathFilter],
     json_projs: &[rizzdb_core::JsonPathProj],
@@ -254,8 +273,7 @@ pub(crate) fn validate_json_pushdown(
     Ok(())
 }
 
-/// Puts rows into the shape of `projection`, keeping those that pass `filter` (only with
-/// `Projection::Columns`, checked by [`check_read`]; NULL never matches).
+/// Puts rows into the shape of `projection`, keeping those that pass `filter` (NULL never matches).
 pub(crate) fn shape(
     rows: Vec<(RowId, Timestamp, Row)>,
     projection: Projection<'_>,
@@ -309,6 +327,34 @@ fn shape_with_json(
 ) -> Result<Fetched> {
     match projection {
         Projection::Rows => Ok(Fetched::Rows(rows)),
+        Projection::FilteredRows { def } => {
+            if filter.is_empty() && text_filters.is_empty() && json_filters.is_empty() {
+                return Ok(Fetched::Rows(rows));
+            }
+            let mut kept = Vec::with_capacity(rows.len());
+            'rows: for (id, ts, row) in rows {
+                for f in filter {
+                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    if !f.matches(&v) {
+                        continue 'rows;
+                    }
+                }
+                for f in text_filters {
+                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    if !f.matches(&v) {
+                        continue 'rows;
+                    }
+                }
+                for f in json_filters {
+                    let v = resolve_slot_opt(&row, def, f.column, blobs)?;
+                    if !f.matches(&v) {
+                        continue 'rows;
+                    }
+                }
+                kept.push((id, ts, row));
+            }
+            Ok(Fetched::Rows(kept))
+        }
         Projection::Columns { def, columns } => {
             let mut out: Vec<Column> = columns
                 .iter()
@@ -361,73 +407,38 @@ fn shape_with_json(
 /// # Errors
 ///
 /// As [`check_read`].
-pub(crate) fn scan<'a, S: ChunkSource + ?Sized>(
+#[cfg(feature = "testing")]
+pub(crate) fn scan_request<'a, S: ChunkSource + ?Sized>(
     src: &'a S,
     ts: Timestamp,
-    range: RowIdRange,
-    projection: Projection<'a>,
-    filter: &'a [ValueRange],
+    req: crate::table::ScanRequest<'a>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
-    scan_with_json(src, ts, range, projection, filter, &[], &[], &[])
-}
-
-/// [`crate::table::TableReader::scan_filtered`] over `src`'s row chunks.
-///
-/// # Errors
-///
-/// As [`check_read`].
-pub(crate) fn scan_filtered<'a, S: ChunkSource + ?Sized>(
-    src: &'a S,
-    ts: Timestamp,
-    range: RowIdRange,
-    projection: Projection<'a>,
-    filter: &'a [ValueRange],
-    text_filters: &'a [rizzdb_core::TextFilter],
-) -> Result<Box<dyn ChunkedRead + 'a>> {
-    scan_with_json(src, ts, range, projection, filter, text_filters, &[], &[])
-}
-
-/// [`crate::table::TableReader::scan_with_json`] over `src`'s row chunks.
-///
-/// # Errors
-///
-/// As [`check_read`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scan_with_json<'a, S: ChunkSource + ?Sized>(
-    src: &'a S,
-    ts: Timestamp,
-    range: RowIdRange,
-    projection: Projection<'a>,
-    filter: &'a [ValueRange],
-    text_filters: &'a [rizzdb_core::TextFilter],
-    json_filters: &'a [rizzdb_core::JsonPathFilter],
-    json_projs: &'a [rizzdb_core::JsonPathProj],
-) -> Result<Box<dyn ChunkedRead + 'a>> {
-    check_read(projection, filter)?;
-    if !text_filters.is_empty() || !json_filters.is_empty() || !json_projs.is_empty() {
-        let Projection::Columns { def, .. } = projection else {
+    check_read(req.projection, req.filter)?;
+    if !req.text_filters.is_empty() || !req.json_filters.is_empty() || !req.json_projs.is_empty() {
+        let Projection::Columns { def, .. } = req.projection else {
             return Err(Error::Unsupported {
                 message: "a filtered read of whole rows (the filter needs a projection's \
                           definition)"
                     .to_owned(),
             });
         };
-        validate_text_filters(def, text_filters)?;
-        validate_json_pushdown(def, json_filters, json_projs)?;
+        validate_text_filters(def, req.text_filters)?;
+        validate_json_pushdown(def, req.json_filters, req.json_projs)?;
     }
     Ok(Box::new(ScanCursor {
         src,
         ts,
-        range,
-        projection,
-        filter,
-        text_filters,
-        json_filters,
-        json_projs,
+        range: req.range,
+        projection: req.projection,
+        filter: req.filter,
+        text_filters: req.text_filters,
+        json_filters: req.json_filters,
+        json_projs: req.json_projs,
         done: false,
     }))
 }
 
+#[cfg(feature = "testing")]
 struct ScanCursor<'a, S: ?Sized> {
     src: &'a S,
     ts: Timestamp,
@@ -441,6 +452,7 @@ struct ScanCursor<'a, S: ?Sized> {
     done: bool,
 }
 
+#[cfg(feature = "testing")]
 impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
     fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
         check_chunk_max(max)?;
@@ -579,6 +591,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
 /// # Errors
 ///
 /// As [`check_read`]; a storage read error.
+#[cfg(feature = "testing")]
 pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
     src: &S,
     ts: Timestamp,
@@ -630,7 +643,7 @@ pub(crate) fn collect_index_range(
 /// About the bytes of overlaid key or index entries kept in a read buffer: the encoded key,
 /// its `RowId` and an own row image's values (counted against the query's memory pool by
 /// [`rizzdb_core::ReadBudget`]).
-pub(crate) fn key_entries_bytes(entries: &[(rizzdb_core::Key, RowId, Option<Row>)]) -> usize {
+pub fn key_entries_bytes(entries: &[(rizzdb_core::Key, RowId, Option<Row>)]) -> usize {
     entries
         .iter()
         .map(|(key, _, own)| {

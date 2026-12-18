@@ -31,3 +31,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 ## Open
 
 - 2026-12-18 (ISS-gb38): Seven rizzdb-server::suite tests and chunked_memory_bound hit the 5 s profile.ci terminate timeout under transient 4-vCPU contention during pre-push, then passed in 35.8 s on retry; consider checking whether rizzdb-server::suite TCP tests or chunked_memory_bound need lighter debug fixture sizes or a higher terminate timeout.
+- 2026-12-18 (ISS-bxvb): check-closeout.py --pre-push only runs default cargo doc (without --all-features), so broken or private intra-doc links inside #[cfg(feature = "testing")] items (such as reference.rs and table.rs) pass --pre-push and would only fail nightly.yml unless checked manually; running cargo doc --workspace --no-deps --all-features in --pre-push (or push ci.yml) would catch feature-gated rustdoc regressions locally.

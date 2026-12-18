@@ -2,19 +2,24 @@
 //! construction of table authorities, new or from their manifest components.
 
 use rizzdb_core::{Error, Result, TableDef, TableId, Timestamp};
+#[cfg(feature = "testing")]
 use rizzdb_log::components::TableFileReader;
+#[cfg(feature = "testing")]
 use rizzdb_log::files::corrupted;
-use rizzdb_log::manifest::{FullStateEntry, TableComponent};
+#[cfg(feature = "testing")]
+use rizzdb_log::manifest::FullStateEntry;
+use rizzdb_log::manifest::TableComponent;
 use rizzdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
 
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
 use crate::lsm::LsmAuthority;
+#[cfg(feature = "testing")]
 use crate::reference::RefAuthority;
 #[cfg(feature = "testing")]
-use crate::{CaptureProbeCell, testing};
+use crate::{CaptureProbeCell, RowStorage, testing};
 use crate::{
-    CommitSection, EngineConfig, EngineInner, RetentionCounters, RowStorage, SnapshotRegistry,
-    Table, anatomy, conflict, locks, lsm,
+    CommitSection, EngineConfig, EngineInner, RetentionCounters, SnapshotRegistry, Table, anatomy,
+    conflict, locks, lsm,
 };
 use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
@@ -31,10 +36,41 @@ pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {
 
 /// `Unsupported` for an LSM table (row- or column-primary) opened or created under
 /// `RowStorage::Reference`.
+#[cfg(feature = "testing")]
 pub(crate) fn lsm_unsupported(name: &str) -> Error {
     Error::Unsupported {
         message: format!("table {name} is stored as an LSM tree"),
     }
+}
+
+/// `Unsupported` for a reference-storage table opened or created in a build without the
+/// `testing` feature (ADR-0091).
+#[cfg(not(feature = "testing"))]
+pub(crate) fn reference_unsupported(name: &str) -> Error {
+    Error::Unsupported {
+        message: format!("table {name} uses reference storage, which is test-only"),
+    }
+}
+
+/// Builds an [`lsm::LsmEnv`] from an [`EngineConfig`].
+pub(crate) fn lsm_env(
+    vfs: std::sync::Arc<dyn Vfs>,
+    retire: rizzdb_log::checkpoint::RetireQueue,
+    config: &EngineConfig,
+    counters: std::sync::Arc<crate::storage::StorageCounters>,
+) -> std::sync::Arc<lsm::LsmEnv> {
+    lsm::LsmEnv::with_config(
+        vfs,
+        retire,
+        &lsm::LsmEnvConfig {
+            lsm: config.lsm,
+            memory_shares: config.memory_shares,
+            clock: config.clock.clone(),
+            backoff: config.rebuild_backoff,
+            run_merge_policy: config.run_merge_policy,
+        },
+        counters,
+    )
 }
 
 impl EngineInner {
@@ -443,6 +479,7 @@ impl EngineInner {
         let (name, id) = (def.name.clone(), def.id);
         let (def, locks) = (def.clone(), locks.clone());
         if def.storage.is_lsm() {
+            #[cfg(feature = "testing")]
             if config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&name));
             }
@@ -464,26 +501,34 @@ impl EngineInner {
                 Table::new(id, a, Some(storage)),
             )));
         }
-        let table = Table::new(
-            id,
-            std::sync::Arc::new(
-                with_apply_checks(
-                    config,
-                    RefAuthority::new(def, created_at, next_sequence, locks)
-                        .with_blob_reader(env.files.blob_reader())
-                        .with_batch(config.test_work_batch()),
-                )
-                .with_component(component),
-            ),
-            None,
-        );
-        Ok(std::sync::Arc::new(with_read_faults(config, &name, table)))
+        #[cfg(feature = "testing")]
+        {
+            let table = Table::new(
+                id,
+                std::sync::Arc::new(
+                    with_apply_checks(
+                        config,
+                        RefAuthority::new(def, created_at, next_sequence, locks)
+                            .with_blob_reader(env.files.blob_reader())
+                            .with_batch(config.test_work_batch()),
+                    )
+                    .with_component(component),
+                ),
+                None,
+            );
+            Ok(std::sync::Arc::new(with_read_faults(config, &name, table)))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            let _ = (component, id, def, locks);
+            Err(reference_unsupported(&name))
+        }
     }
 
     /// Recovery: the authority of a table whose component is `component`. A full-state entry
-    /// (`CreateTable` records with `kind_version` 1: the reference authority) streams its rows from
-    /// its `.tbl` file ([`TableFileReader`]: file and row checks, `body_crc` before the
-    /// authority is returned); coverage `[replay_from, replay_from]`, `next_sequence` from the
+    /// (`CreateTable` records with `kind_version` 1: the reference authority, test-only) streams
+    /// its rows from its `.tbl` file (`TableFileReader`: file and row checks, `body_crc` before
+    /// the authority is returned); coverage `[replay_from, replay_from]`, `next_sequence` from the
     /// entry, `component()` the entry. An LSM entry opens every run it names.
     ///
     /// # Errors
@@ -505,6 +550,7 @@ impl EngineInner {
         let entry = match component {
             TableComponent::FullState(e) => *e,
             TableComponent::Lsm(e) => {
+                #[cfg(feature = "testing")]
                 if config.row_storage == RowStorage::Reference {
                     return Err(lsm_unsupported(&def.name));
                 }
@@ -532,29 +578,39 @@ impl EngineInner {
         };
         if def.storage.is_lsm() {
             // `Unsupported` first under a reference engine, as for an LSM entry.
+            #[cfg(feature = "testing")]
             if config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&def.name));
             }
             return Err(component_mismatch(def, "a full-state"));
         }
-        let (d, l) = (def.clone(), locks.clone());
-        let at = entry.replay_from;
-        let load = |load_row: &dyn Fn(rizzdb_core::RowId, Timestamp, rizzdb_core::Row) -> bool| {
-            load_component_rows(&entry, def, created_at, vfs, names, load_row)
-        };
-        let a = with_apply_checks(
-            config,
-            RefAuthority::new(d, created_at, entry.next_sequence, l)
-                .with_blob_reader(env.files.blob_reader())
-                .with_batch(config.test_work_batch()),
-        )
-        .with_component(Some(component.clone()))
-        .opened_at(at);
-        load(&|id, ts, row| a.load_row(id, ts, row))?;
-        let table = Table::new(def.id, std::sync::Arc::new(a), None);
-        Ok(std::sync::Arc::new(with_read_faults(
-            config, &def.name, table,
-        )))
+        #[cfg(feature = "testing")]
+        {
+            let (d, l) = (def.clone(), locks.clone());
+            let at = entry.replay_from;
+            let load =
+                |load_row: &dyn Fn(rizzdb_core::RowId, Timestamp, rizzdb_core::Row) -> bool| {
+                    load_component_rows(&entry, def, created_at, vfs, names, load_row)
+                };
+            let a = with_apply_checks(
+                config,
+                RefAuthority::new(d, created_at, entry.next_sequence, l)
+                    .with_blob_reader(env.files.blob_reader())
+                    .with_batch(config.test_work_batch()),
+            )
+            .with_component(Some(component.clone()))
+            .opened_at(at);
+            load(&|id, ts, row| a.load_row(id, ts, row))?;
+            let table = Table::new(def.id, std::sync::Arc::new(a), None);
+            Ok(std::sync::Arc::new(with_read_faults(
+                config, &def.name, table,
+            )))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            let _ = (entry, vfs, names);
+            Err(reference_unsupported(&def.name))
+        }
     }
 }
 
@@ -573,20 +629,16 @@ fn with_read_faults(config: &EngineConfig, name: &str, table: Table) -> Table {
 
 /// The reference authority with its apply checks off under `TestHooks::break_uniqueness`
 /// (only with the `testing` feature).
+#[cfg(feature = "testing")]
 #[inline]
 fn with_apply_checks(config: &EngineConfig, a: RefAuthority) -> RefAuthority {
-    #[cfg(feature = "testing")]
-    return a.with_apply_checks(!config.test_break_uniqueness());
-    #[cfg(not(feature = "testing"))]
-    {
-        let _ = config;
-        a
-    }
+    a.with_apply_checks(!config.test_break_uniqueness())
 }
 
 /// Streams a full-state component's rows into an authority (`load_row` returns `false` for a
 /// duplicate `RowId` or primary key): from its `.tbl` file, whose body CRC is checked before the
 /// last row is returned.
+#[cfg(feature = "testing")]
 fn load_component_rows(
     entry: &FullStateEntry,
     def: &TableDef,

@@ -24,10 +24,23 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, RowId};
+use crate::ids::{ColumnId, IndexId, RowId};
 use crate::schema::{Row, TableDef};
 use crate::types::{DataType, Physical, PhysicalType};
 use crate::value::Value;
+
+/// One write's change to one ordered index (ADR-0029 decision 5): the entry key the
+/// superseded version held (`None` for an insert) and the one the after-image holds (`None`
+/// for a delete). Never both equal: an unchanged tuple has no delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDelta {
+    /// The index.
+    pub index: IndexId,
+    /// The superseded entry (a tombstone is written for it).
+    pub old: Option<Key>,
+    /// The new entry (a put is written for it).
+    pub new: Option<Key>,
+}
 
 /// The escape of a `0x00` byte inside a text component is `0x00 ESCAPE`.
 const ESCAPE: u8 = 0xFF;

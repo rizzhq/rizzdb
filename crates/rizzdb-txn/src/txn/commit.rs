@@ -646,6 +646,7 @@ impl<'e> Txn<'e> {
                                     def: &def,
                                     columns: &proj_cols,
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected multi_get");

@@ -613,10 +613,12 @@ impl RowLookup for EngineReplay<'_> {
         let at = t.table.sink.applied_through();
         // Through `multi_get`, whose rows carry their version's commit timestamp (a patch's
         // `base_ts` is checked against it).
-        let fetched = t
-            .table
-            .reader
-            .multi_get(at, &[id], crate::table::Projection::Rows)?;
+        let fetched = t.table.reader.multi_get(
+            at,
+            &[id],
+            crate::table::Projection::Rows,
+            crate::table::ReadCache::Fill,
+        )?;
         Ok(fetched.into_rows().pop().map(|(_, ts, old)| OwnedPrev {
             len: u32::try_from(rizzdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
             key: t.def.key_of(&old),
@@ -1112,6 +1114,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                         def: &table_def,
                                         columns: &proj_cols,
                                     },
+                                    crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
                                 .expect("projected read");
@@ -1135,6 +1138,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     def: &table_def,
                                     columns: &proj_cols,
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected read");
@@ -1352,6 +1356,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                         def: &table_def,
                                         columns: &proj_cols,
                                     },
+                                    crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
                                 .expect("projected read");
@@ -1375,6 +1380,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     def: &table_def,
                                     columns: &proj_cols,
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected read");
@@ -1576,6 +1582,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                         def: &table_def,
                                         columns: &proj_cols,
                                     },
+                                    crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
                                 .expect("projected read");
@@ -1599,6 +1606,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     def: &table_def,
                                     columns: &proj_cols,
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected read");
@@ -1837,7 +1845,7 @@ pub(crate) fn open(
         }
     }
     let checkpointer = plan.checkpointer(vfs.clone());
-    let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
+    let env = crate::open::lsm_env(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     // lock: rank::MANIFEST (recovery checkpointer)
     let manifest = rizzdb_sync::sync::EngineMutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;

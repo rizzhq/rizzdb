@@ -8,22 +8,39 @@ use rizzdb_log::manifest::RunRef;
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{BlockCache, RunFiles, RunHandle, Tree};
 
-use crate::clock::Clock;
-use crate::storage::{StorageCounters, StorageProgress};
+use rizzdb_sync::clock::Clock;
+
+use crate::stats::{StorageCounters, StorageProgress};
 
 use super::Handle;
-#[cfg(all(test, not(loom)))]
 use super::LsmConfig;
+
+/// Configuration fields needed to build an [`LsmEnv`] without depending on `EngineConfig`.
+pub struct LsmEnvConfig {
+    /// LSM settings.
+    pub lsm: LsmConfig,
+    /// Optional explicit memory share overrides (`None` derives shares from `lsm.memory_budget`).
+    pub memory_shares: Option<rizzdb_core::MemoryShares>,
+    /// Clock seam.
+    pub clock: std::sync::Arc<dyn Clock>,
+    /// First retry delay after a failed flush or compaction.
+    pub backoff: std::time::Duration,
+    /// Policy for tiered memtable run merges.
+    pub run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy,
+}
 
 /// What every LSM authority of an engine shares: the database directory, the checkpointer's
 /// retire queue (run handles retire their file when they drop), the block cache, the clock
 /// seam, the backoff and run-merge settings, the storage progress generation and counters.
-pub(crate) struct LsmEnv {
+pub struct LsmEnv {
+    /// Database VFS.
     pub vfs: std::sync::Arc<dyn Vfs>,
+    /// Retired file queue.
     pub retire: RetireQueue,
     /// Engine-wide unified memory manager accounting for caches, write buffers, resident metadata,
     /// txn spill buffers, query pools, and maintenance/recovery buffers.
     pub memory: std::sync::Arc<rizzdb_core::MemoryManager>,
+    /// Shared LSM block cache.
     pub cache: std::sync::Arc<BlockCache>,
     /// Engine-wide primary-key row cache shared across all LSM tables (`ADR-0014`).
     pub row_cache: rizzdb_sync::sync::Arc<super::RowCache>,
@@ -38,33 +55,24 @@ pub(crate) struct LsmEnv {
     /// Shared catalog of committed `.blb` files so durable flush installs atomically register
     /// blobs referenced by flushed L0 runs (`ADR-0089`).
     pub blobs: std::sync::Arc<crate::blobs::BlobCatalog>,
+    /// Clock seam.
     pub clock: std::sync::Arc<dyn Clock>,
-    /// `EngineConfig::rebuild_backoff`: the first retry delay after a failed flush or
-    /// compaction (doubling per consecutive failure).
+    /// First retry delay after a failed flush or compaction.
     pub backoff: std::time::Duration,
-    /// `EngineConfig::run_merge_policy`, for the memtables' tiered run merges.
+    /// Policy for tiered memtable run merges.
     pub run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy,
     /// Bumped by every flush, compaction and freeze install (stalled committers wait on it).
     pub progress: std::sync::Arc<StorageProgress>,
     /// Engine-wide storage counters (`LsmStats`).
     pub counters: std::sync::Arc<StorageCounters>,
-    /// The WAL's appended-bytes counter (`Durable::appended_counter`) of this engine open, set
-    /// once its WAL is open (an environment belongs to one open; during replay the position
-    /// reads 0, and the re-persist freezes every replayed memtable anyway). Freezes, captures
-    /// and installs record positions from it, and a checkpoint freezes a memtable once its table
-    /// holds back half of `checkpoint_wal_bytes` (work item 9).
+    /// The WAL's appended-bytes counter (`Durable::appended_counter`) of this engine open.
     pub wal: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    /// ADR-0023 decision 3 (nothing persisted may cover a timestamp above `durable_ts`): makes
-    /// every commit up to a timestamp durable (`Engine::sync` of the
-    /// engine that owns this environment), set once the engine starts. A memtable frozen by
-    /// an apply at an `Async` commit's timestamp is flushed with that timestamp as its
-    /// table's `replay_from`, so the flush first makes it durable. Unset (recovery, tests):
-    /// everything is durable already.
+    /// Makes every commit up to a timestamp durable before flushing an async commit's memtable.
     pub durable: std::sync::OnceLock<DurableHook>,
 }
 
 /// [`LsmEnv::durable`]: makes every commit up to a timestamp durable.
-pub(crate) type DurableHook = std::sync::Arc<dyn Fn(Timestamp) -> Result<()> + Send + Sync>;
+pub type DurableHook = std::sync::Arc<dyn Fn(Timestamp) -> Result<()> + Send + Sync>;
 
 impl std::fmt::Debug for LsmEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,23 +91,25 @@ impl LsmEnv {
         retire: RetireQueue,
         config: &LsmConfig,
     ) -> std::sync::Arc<Self> {
-        Self::with_engine(
+        Self::with_config(
             vfs,
             retire,
-            &crate::EngineConfig {
+            &LsmEnvConfig {
                 lsm: *config,
-                maintenance: crate::Maintenance::Manual,
-                ..crate::EngineConfig::default()
+                memory_shares: None,
+                clock: std::sync::Arc::new(rizzdb_sync::clock::SystemClock::new()),
+                backoff: std::time::Duration::from_millis(50),
+                run_merge_policy: rizzdb_lsm::memtable::RunMergePolicy::default(),
             },
             std::sync::Arc::default(),
         )
     }
 
     /// The environment of an engine with `config`.
-    pub(crate) fn with_engine(
+    pub fn with_config(
         vfs: std::sync::Arc<dyn Vfs>,
         retire: RetireQueue,
-        config: &crate::EngineConfig,
+        config: &LsmEnvConfig,
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
         let shares = config
@@ -137,7 +147,7 @@ impl LsmEnv {
             max_row_cache_bytes,
             write_buffer_bytes,
             clock: config.clock.clone(),
-            backoff: config.rebuild_backoff,
+            backoff: config.backoff,
             run_merge_policy: config.run_merge_policy,
             progress: std::sync::Arc::default(),
             counters,
@@ -158,7 +168,7 @@ impl LsmEnv {
 
     /// Reconciles `RowCache` and `BlockCache` effective capacities against [`Self::memory`].
     /// Must run outside `CommitSection` because shrinking caches acquires cache shard mutexes.
-    pub(crate) fn reconcile_caches(&self) {
+    pub fn reconcile_caches(&self) {
         debug_assert!(
             !rizzdb_sync::locks::in_commit_section(),
             "reconcile_caches must run outside CommitSection"
@@ -174,12 +184,12 @@ impl LsmEnv {
 
     /// Makes every commit up to `ts` durable before something persisted covers it
     /// ([`LsmEnv::durable`]).
-    pub(crate) fn make_durable(&self, ts: Timestamp) -> Result<()> {
+    pub fn make_durable(&self, ts: Timestamp) -> Result<()> {
         self.durable.get().map_or(Ok(()), |hook| hook(ts))
     }
 
     /// WAL bytes appended since the engine's WAL was opened (0 before, during replay).
-    pub(crate) fn wal_position(&self) -> u64 {
+    pub fn wal_position(&self) -> u64 {
         self.wal
             .get()
             .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))

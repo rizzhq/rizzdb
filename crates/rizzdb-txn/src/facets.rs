@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use rizzdb_core::{Batch, ColumnId, Result, RowId, TableDef, TableId};
 
 use crate::index::merge_batch;
-use crate::table::{Projection, TableReader};
+use crate::table::Projection;
 use crate::txn::{Txn, WriteOp};
 use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, OwnRow, images,
@@ -117,14 +117,18 @@ impl Txn<'_> {
                 row: row.as_deref(),
             })
             .collect();
-        let counts = facet_counts_segmented::<dyn TableReader>(
+        let counts = facet_counts_segmented::<crate::table::ReaderSource>(
             &plan,
             &sets,
             r,
             &table,
             self.snapshot.read_ts,
             &own,
-            &|| Ok(self.reader_of(r.table)),
+            &|| {
+                Ok(std::sync::Arc::new(crate::table::ReaderSource(
+                    self.reader_of(r.table),
+                )))
+            },
             self.statement().get(),
         )?;
         // After the recheck read, as before: a failed read counts nothing.
@@ -261,14 +265,18 @@ impl Txn<'_> {
                 row: row.as_deref(),
             })
             .collect();
-        let scan = bitmap_scan_segmented::<dyn TableReader>(
+        let scan = bitmap_scan_segmented::<crate::table::ReaderSource>(
             &plan,
             &sets,
             s,
             &table,
             self.snapshot.read_ts,
             &own,
-            &|| Ok(self.reader_of(s.table)),
+            &|| {
+                Ok(std::sync::Arc::new(crate::table::ReaderSource(
+                    self.reader_of(s.table),
+                )))
+            },
             self.statement().get(),
         )?;
         // The columns, from the table's store.
@@ -416,6 +424,7 @@ impl Txn<'_> {
                         def: &table,
                         columns,
                     },
+                    crate::table::ReadCache::Fill,
                 )?
                 .into_batch()
                 .expect("a projected read");
@@ -479,15 +488,20 @@ impl Txn<'_> {
         self.guarded(Some(r.table), || {
             let (table, plan) = self.facet_plan(r)?;
             let sets = self.facet_sets(&plan, r, false)?;
-            let Some((rows, rechecked)) = facet_matched_rows_segmented::<dyn TableReader>(
-                &plan,
-                &sets,
-                r,
-                &table,
-                self.snapshot.read_ts,
-                &|| Ok(self.reader_of(r.table)),
-                self.statement().get(),
-            )?
+            let Some((rows, rechecked)) =
+                facet_matched_rows_segmented::<crate::table::ReaderSource>(
+                    &plan,
+                    &sets,
+                    r,
+                    &table,
+                    self.snapshot.read_ts,
+                    &|| {
+                        Ok(std::sync::Arc::new(crate::table::ReaderSource(
+                            self.reader_of(r.table),
+                        )))
+                    },
+                    self.statement().get(),
+                )?
             else {
                 return Ok(None);
             };

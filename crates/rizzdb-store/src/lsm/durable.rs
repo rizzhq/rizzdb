@@ -169,7 +169,7 @@ impl LsmAuthority {
 
     /// An empty table created at `created_at` (no manifest entry: `needs_write`); coverage
     /// `[created_at, created_at]`.
-    pub(crate) fn new(
+    pub fn new(
         def: TableDef,
         created_at: Timestamp,
         next_sequence: u64,
@@ -204,7 +204,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// `StorageCorrupted` naming the run and the check; `Io` for a missing run.
-    pub(crate) fn open(
+    pub fn open(
         def: TableDef,
         created_at: Timestamp,
         entry: &LsmEntry,
@@ -788,18 +788,23 @@ impl DurableComponent for LsmAuthority {
 }
 
 /// Output of [`LsmAuthority::bulk_load_write`].
-pub(crate) struct BulkLoadRuns {
-    pub(crate) rows: Vec<RunRef>,
-    pub(crate) keys: Vec<RunRef>,
-    pub(crate) blobs: Vec<rizzdb_log::manifest::BlobEntry>,
-    pub(crate) count: u64,
-    pub(crate) live_bytes: u64,
+pub struct BulkLoadRuns {
+    /// Persisted row-tree runs at the deepest level.
+    pub rows: Vec<RunRef>,
+    /// Persisted primary-key index runs at the deepest level.
+    pub keys: Vec<RunRef>,
+    /// Out-of-row `.blb` files created during bulk ingestion.
+    pub blobs: Vec<rizzdb_log::manifest::BlobEntry>,
+    /// Total number of rows written.
+    pub count: u64,
+    /// Total encoded row payload bytes written.
+    pub live_bytes: u64,
 }
 
 impl LsmAuthority {
     /// Whether this empty LSM/Column table can accept direct-run bulk ingestion (storage active,
     /// no rows, no memtable or run data, no attached secondary ordered indexes, not corrupt).
-    pub(crate) fn can_bulk_load(&self) -> bool {
+    pub fn can_bulk_load(&self) -> bool {
         if !self.storage.load(Ordering::Acquire) || self.any_corrupt.load(Ordering::Acquire) {
             return false;
         }
@@ -847,14 +852,14 @@ impl LsmAuthority {
     /// closed row groups are encoded (`GroupBuilder::finish`) in parallel on worker threads while
     /// the calling thread builds the next group and extracts primary keys.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn bulk_load_write(
+    pub fn bulk_load_write(
         &self,
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
         manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
-        executor: Option<&dyn crate::Executor>,
+        executor: Option<&dyn BulkEncoderPool>,
         max_key_buf_bytes: Option<usize>,
         inline_value_threshold: usize,
         cancel: Option<&dyn Fn() -> Result<()>>,
@@ -977,7 +982,7 @@ impl LsmAuthority {
             Ok(rizzdb_core::Row::with_blobs(values, blobs))
         };
 
-        let workers = executor.map_or(0, crate::Executor::concurrent_workers);
+        let workers = executor.map_or(0, BulkEncoderPool::concurrent_workers);
         if workers >= 1
             && let rizzdb_lsm::colblock::BlockFormat::Columns(ref specs) = rows_opts.format
         {
@@ -992,7 +997,7 @@ impl LsmAuthority {
 
             type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
             struct PendingGroup {
-                rx: crate::executor::OneShotReceiver<EncodedGroup>,
+                rx: OneShotReceiver<EncodedGroup>,
                 fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,
                 data_bytes: u64,
                 blob_ids: Vec<u64>,
@@ -1092,8 +1097,8 @@ impl LsmAuthority {
                                     files,
                                 )?;
                             }
-                            Err(crate::executor::TryRecv::Empty) => break,
-                            Err(crate::executor::TryRecv::Closed) => {
+                            Err(TryRecv::Empty) => break,
+                            Err(TryRecv::Closed) => {
                                 let p = in_flight.pop_front().expect("non-empty");
                                 let ((bytes, meta), d_bytes, b_ids) = recv_pending(p)?;
                                 push_encoded(
@@ -1135,12 +1140,12 @@ impl LsmAuthority {
                             files,
                         )?;
                     } else {
-                        let (tx, rx) = crate::executor::one_shot();
+                        let (tx, rx) = one_shot();
                         // lock: leaf (bulk_load work-stealing fallback slot)
                         let fallback = std::sync::Arc::new(std::sync::Mutex::new(Some(full_gb)));
                         let worker_slot = std::sync::Arc::clone(&fallback);
-                        let _handle = exec.spawn(
-                            crate::TaskName::Storage(self.def.id),
+                        exec.spawn_once(
+                            self.def.id,
                             Box::new(move || {
                                 let b = worker_slot
                                     .lock()
@@ -1149,7 +1154,6 @@ impl LsmAuthority {
                                 if let Some(mut builder) = b {
                                     tx.send(builder.finish(false));
                                 }
-                                crate::Step::Done
                             }),
                         );
                         in_flight.push_back(PendingGroup {
@@ -1277,7 +1281,7 @@ impl LsmAuthority {
 
     /// Opens the runs written by [`Self::bulk_load_write`] into a `Version` placing them at the
     /// deepest level (`LEVELS - 1`) and builds the corresponding [`LsmEntry`].
-    pub(crate) fn open_bulk_runs(
+    pub fn open_bulk_runs(
         &self,
         load_ts: Timestamp,
         built: &BulkLoadRuns,
@@ -1313,7 +1317,7 @@ impl LsmAuthority {
 
     /// Atomically reserves row sequences `0..count` for a direct-run bulk load if no concurrent
     /// transaction has allocated a sequence on this empty table yet (ADR-0051).
-    pub(crate) fn try_claim_bulk_sequence(&self, count: u64) -> bool {
+    pub fn try_claim_bulk_sequence(&self, count: u64) -> bool {
         self.next_sequence
             .compare_exchange(0, count, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -1322,7 +1326,7 @@ impl LsmAuthority {
     /// Streams every row out of a staged direct-run bulk load `version` in batches of at most
     /// `batch_size`, used to fall back transparently to WAL-logged batched transactions if a
     /// concurrent commit or backup hold raced during `bulk_load_write` (ADR-0051).
-    pub(crate) fn read_bulk_rows(
+    pub fn read_bulk_rows(
         version: &Version,
         load_ts: Timestamp,
         batch_size: usize,
@@ -1350,7 +1354,7 @@ impl LsmAuthority {
     }
 
     /// Publishes an already manifest-installed bulk load into the live in-memory authority.
-    pub(crate) fn install_bulk_load(
+    pub fn install_bulk_load(
         &self,
         entry: LsmEntry,
         version: Version,
@@ -1738,5 +1742,97 @@ impl<'a> BulkKeySorter<'a> {
         }
         let inputs = std::mem::take(&mut self.spill_runs);
         self.merge_runs(&inputs, Some(self.target_run_bytes), final_files)
+    }
+}
+
+/// Narrow worker-pool hook used by [`LsmAuthority::bulk_load_write`] to encode columnar row
+/// groups on background threads without depending on `rizzdb-txn`'s executor.
+pub trait BulkEncoderPool {
+    /// Background workers available to run in parallel with the caller (`0` = inline).
+    fn concurrent_workers(&self) -> usize;
+
+    /// Schedules a single-shot encoding closure for `table`.
+    fn spawn_once(&self, table: rizzdb_core::TableId, task: Box<dyn FnOnce() + Send>);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TryRecv {
+    Empty,
+    Closed,
+}
+
+enum OneShotSlot<T> {
+    Empty,
+    Full(T),
+    Closed,
+}
+
+struct OneShot<T> {
+    // lock: leaf (one-shot result slot)
+    slot: rizzdb_sync::sync::EngineMutex<OneShotSlot<T>>,
+    filled: rizzdb_sync::sync::EngineCondvar,
+}
+
+struct OneShotSender<T>(std::sync::Arc<OneShot<T>>);
+struct OneShotReceiver<T>(std::sync::Arc<OneShot<T>>);
+
+fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
+    let shared = std::sync::Arc::new(OneShot {
+        slot: rizzdb_sync::sync::EngineMutex::new(OneShotSlot::Empty),
+        filled: rizzdb_sync::sync::EngineCondvar::new(),
+    });
+    (
+        OneShotSender(std::sync::Arc::clone(&shared)),
+        OneShotReceiver(shared),
+    )
+}
+
+impl<T> OneShotSender<T> {
+    fn send(&self, value: T) {
+        *rizzdb_sync::sync::engine_lock(&self.0.slot) = OneShotSlot::Full(value);
+        self.0.filled.notify_all();
+    }
+}
+
+impl<T> Drop for OneShotSender<T> {
+    fn drop(&mut self) {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        if matches!(*slot, OneShotSlot::Empty) {
+            *slot = OneShotSlot::Closed;
+            drop(slot);
+            self.0.filled.notify_all();
+        }
+    }
+}
+
+impl<T> OneShotReceiver<T> {
+    fn recv(&self) -> Option<T> {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        loop {
+            match std::mem::replace(&mut *slot, OneShotSlot::Closed) {
+                OneShotSlot::Full(value) => return Some(value),
+                OneShotSlot::Closed => return None,
+                OneShotSlot::Empty => {
+                    *slot = OneShotSlot::Empty;
+                    slot = self
+                        .0
+                        .filled
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    fn try_recv(&self) -> std::result::Result<T, TryRecv> {
+        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        match std::mem::replace(&mut *slot, OneShotSlot::Closed) {
+            OneShotSlot::Full(value) => Ok(value),
+            OneShotSlot::Closed => Err(TryRecv::Closed),
+            OneShotSlot::Empty => {
+                *slot = OneShotSlot::Empty;
+                Err(TryRecv::Empty)
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@ use rizzdb_lsm::{RunValue, versions};
 use crate::authority::{
     RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
 };
-use crate::catalog::{GcStats, PruneStep};
+use crate::stats::{GcStats, PruneStep};
 use crate::table::Gc;
 use rizzdb_sync::locks::{LockClass, WORK_BOUND};
 use rizzdb_sync::sync::Ordering;

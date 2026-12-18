@@ -48,6 +48,7 @@ flowchart TB
     end
 
     subgraph Subsystems["Storage, Concurrency & Indexes"]
+        store["rizzdb-store — LSM authority, narrow TableReader, blob catalog"]
         lsm["rizzdb-lsm — row & column runs, encodings, compaction"]
         sync["rizzdb-sync — sync/loom, lock ranks, Clock, root cells"]
         index["rizzdb-index — ordered, bitmap, FTS, JSON bitmap"]
@@ -62,10 +63,14 @@ flowchart TB
     query --> sql
     query --> txn
     sql --> core
+    txn --> store
     txn --> lsm
     txn --> sync
     txn --> index
     txn --> log
+    store --> lsm
+    store --> sync
+    store --> log
     index --> sync
     index --> log
     lsm --> log
@@ -77,10 +82,11 @@ flowchart TB
 | --- | --- | --- |
 | `crates/rizzdb-core` | Identifiers (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), data types, values, schemas, key encoding, columnar `Batch`/`ResultBatch`, JSON helpers, errors, the `Resources` trait storage polls for cancellation and memory, and the unified `MemoryManager` (`ADR-0088`). | Zero internal crate dependencies. |
 | `crates/rizzdb-log` | `Vfs` / `StdVfs` / `SimVfs`, CRC-32C checksums, logical WAL writer/reader, manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. | Depends only on `rizzdb-core`. |
-| `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
+| `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-store`, `rizzdb-txn`, and `rizzdb-index`. |
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
+| `crates/rizzdb-store` | Table storage authorities (`LsmAuthority`, `LsmEnv`, `BlobCatalog`, `CheckedVfs`, `StorageCounters`, `LsmStats`), narrowed 11-method `TableReader` and write/GC/durability traits (`ADR-0024`, `ADR-0091`), and the test-only in-memory `RefAuthority` oracle (`feature = "testing"`). | Sits directly below `rizzdb-txn`; depends on `rizzdb-sync`, `rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`. |
 | `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, and manifest-registered `.seg` segment formats, bounded signed deltas, merges, and block-cached evaluators for bitmap/facet, dynamic JSON path bitmap, and 64-bit full-text indexes (`ADR-0083`). | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
-| `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, per-table authorities, background maintenance & `Executor`, online backup, direct-run bulk load, and manifest-registered segment stores for bitmap, JSON path, and full-text indexes. | Owns publication, locks, pins, and horizons across storage and index crates. |
+| `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, thin `Table` / `LsmStorage` facade, background maintenance & `Executor`, online backup, direct-run bulk load, and manifest-registered segment stores for bitmap, JSON path, and full-text indexes. | Owns publication, locks, pins, and horizons across storage and index crates. |
 | `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser, `CatalogLookup` seam, metadata describer (statement descriptions read the bound plan), the one binder (`SqlBinder`) and type coercer to the typed IR (`BoundSelect`, `TypedExpr`), the `BindScope` namespace that alone implements the `FROM` clause's scoping rules (ADR-0068), the grouping rules and the `AggregatePlan` every grouped `SELECT` runs from (ADR-0069), the row binder every DML expression (`DEFAULT`, `CHECK`, `SET`, `RETURNING`, `ON CONFLICT`) binds through (`row_bind`, ADR-0062), and the `Limit` table every frontend bound is checked through (ADR-0066). Its entry is `parse(sql) -> Parsed` and `bind(&Parsed, catalog, param types) -> BoundStatement`: a query binds once with parameters as `Param` nodes and every node of a final type (`check_final_types`, ADR-0079). DDL and maintenance statements come out of `Parsed::utility()` as plain data (`utility::Utility`). The syntax tree is private to the crate, so names are resolved here only. | Depends solely on `rizzdb-core`. |
 | `crates/rizzdb-exec` | The query engine (ADR-0079): the scalar functions and regex engine (`funcs`, taking `rizzdb_core::ctx::Resources`, ADR-0080) and the access-path cost model (`cost`); `prepare(&BoundStatement)` turns a bound statement into a `Prepared` plan executed with parameter values, a `QueryCtx` (ADR-0080) and a `Storage`, streaming result batches, never re-parsing or re-binding. A table scan's access path (primary-key points and ranges, ordered-index ranges and `IN` sets, index extremes for `ORDER BY key LIMIT n`, bitmap and JSON-path bitmap candidates, full-text matches and top-K pages, and table scans with pushed value ranges) is chosen at execution from the parameter values and the snapshot's indexes and estimates; grouped and ungrouped aggregates fold on the column kernels (`aggregator`, `distinct`, `kernels`), inner, left, semi and anti joins of tables, derived tables and table functions run as hash and lookup joins over each input's plan, in an order chosen at execution from row estimates; `WITH` items are planned where they are read, `UNION` arms as one source, subqueries that read no outer row once per execution with their values substituted into the plan, correlated `[NOT] EXISTS` and `IN` conjuncts as semi- and anti-joins (`decorrelate`), and the other correlated subqueries (including `IN`, those under `CASE`, `AND` and `OR`, which run only where their branch is taken, and those in aggregate arguments and `UNION` arms) once per distinct outer value with the outer columns as parameters (`subquery`); `prepare_write` plans `INSERT`, `UPDATE` and `DELETE` as write nodes over a child plan (`dml`) that write through the `Writer` trait, completing rows with defaults, type bounds and `CHECK`s, resolving `ON CONFLICT` by the primary key or a unique index, projecting `RETURNING`, and enforcing foreign keys and their `ON DELETE`/`ON UPDATE` actions (`fk`); `cache` holds prepared plans by statement text, parameter types and catalog version, an unprepared `UPDATE` or `DELETE` shares one plan with every write that differs from it only in the literals it compares columns with or assigns (those become parameters when binding types them as the literals' own types), a write's target rows carry the row ids its single-table read found, `Prepared::explain` prints the plan with the read the parameter values choose (ADR-0086), which `EXPLAIN`, `EXPLAIN ANALYZE` and the query stats of a routed statement report, and its reads count the profile's scan, point-read and ordered-read phases and counters. Every `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE` and `DELETE` runs on it. | Depends on `rizzdb-core`, `rizzdb-sql` and `rizzdb-txn` (its `Storage` and `Writer` traits are implemented for `Txn`); `rizzdb-query` routes statements to it. |
 | `crates/rizzdb-query` | The SQL entry points (`execute_sql*`, `prepare_sql`, `PreparedSql`: parse, bind, and run on `rizzdb-exec` through its plan cache; ADR-0087), DDL and transaction statements, the facet API (`facets`, `facet_rows*`), `QueryMemoryPool` and query control, the row-constraint checks of bulk loads and `COPY`, and the virtual `pg_catalog` / `information_schema` as `Storage` sources. | Bridges `rizzdb-sql`, `rizzdb-exec` and `rizzdb-txn`. |
@@ -193,9 +199,11 @@ clone immutable `Arc`-backed roots from root cells without blocking writers or c
 
 ## 5. Storage Engine: Row & Column-Primary LSM
 
-Every table is backed by a per-table storage authority behind narrow traits (`TableReader`,
-`ApplySink`, `DurableComponent`, `Gc`; [ADR-0013](adr/0013-authority-interface-and-table-storage.md),
-[ADR-0024](adr/0024-narrow-table-storage-traits.md)). Commits apply only to the
+Every table is backed by a per-table storage authority in `rizzdb-store` behind narrow traits
+(`TableReader`, `ApplySink`, `DurableComponent`, `Gc`;
+[ADR-0013](adr/0013-authority-interface-and-table-storage.md),
+[ADR-0024](adr/0024-narrow-table-storage-traits.md),
+[ADR-0091](adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md)). Commits apply only to the
 tables they touch.
 
 ### Trees & Source Order
