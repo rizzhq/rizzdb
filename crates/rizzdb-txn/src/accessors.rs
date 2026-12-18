@@ -357,7 +357,7 @@ impl EngineInner {
         let mut out = RepresentationBytes {
             indexes: usize::try_from(self.bitmap_segments.memory_bytes()).unwrap_or(usize::MAX),
             fts: self.fts.memory_bytes(),
-            json_bitmap: self.json_bitmaps.memory_bytes(),
+            json_bitmap: usize::try_from(self.json_bitmaps.memory_bytes()).unwrap_or(usize::MAX),
         };
         for i in self.index_states() {
             if let rizzdb_index::rep::Root::Live(r) = &*i.rep.root.load(&self.locks) {

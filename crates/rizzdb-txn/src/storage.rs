@@ -906,12 +906,25 @@ impl EngineInner {
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            if let Ok(true) = self.bitmap_segments.maintain_step(
-                self.vfs.as_ref(),
-                &self.checkpoint.manifest,
-                &self.lsm_env,
-                version_horizon,
-            ) {
+            let bm_did = self
+                .bitmap_segments
+                .maintain_step(
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    &self.lsm_env,
+                    version_horizon,
+                )
+                .unwrap_or(false);
+            let jbm_did = self
+                .json_bitmaps
+                .maintain_step(
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    &self.lsm_env,
+                    version_horizon,
+                )
+                .unwrap_or(false);
+            if bm_did || jbm_did {
                 self.reconcile_memory_budget();
                 return Step::Progress;
             }
@@ -1014,12 +1027,7 @@ impl EngineInner {
             let sidecar_err = self
                 .fts
                 .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))
-                .err()
-                .or_else(|| {
-                    self.json_bitmaps
-                        .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))
-                        .err()
-                });
+                .err();
             self.reconcile_memory_budget();
             if let Some(e) = sidecar_err {
                 counters.task_checkpoint_failures.fetch_add(1, RELAXED);
@@ -1071,6 +1079,14 @@ impl EngineInner {
                         .load(std::sync::atomic::Ordering::Acquire),
                 );
                 if let Ok(true) = self.bitmap_segments.maintain_step(
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    &self.lsm_env,
+                    version_horizon,
+                ) {
+                    progress = true;
+                }
+                if let Ok(true) = self.json_bitmaps.maintain_step(
                     self.vfs.as_ref(),
                     &self.checkpoint.manifest,
                     &self.lsm_env,

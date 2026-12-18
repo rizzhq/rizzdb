@@ -1812,6 +1812,7 @@ impl<'e> Txn<'e> {
                     prep.deltas,
                     prep.tuples,
                     prep.bitmap_deltas,
+                    prep.jbm_deltas,
                 )),
                 commit_ts,
             )
@@ -1852,11 +1853,13 @@ impl<'e> Txn<'e> {
             Vec<ColumnId>,
             rizzdb_sync::sync::Arc<crate::fts::LiveFts>,
         )> = Vec::new();
+        let mut pending_empty_jbms: Vec<(IndexDef, Arc<crate::json_bitmap::LiveJsonBitmap>)> =
+            Vec::new();
         let mut pending_jbm_builds: Vec<(
-            IndexId,
-            TableId,
+            IndexDef,
+            TableDef,
             ColumnId,
-            rizzdb_sync::sync::Arc<crate::json_bitmap::LiveJsonBitmap>,
+            Arc<crate::json_bitmap::LiveJsonBitmap>,
         )> = Vec::new();
         let mut altered_existing_tables = false;
 
@@ -2017,25 +2020,20 @@ impl<'e> Txn<'e> {
                                 .range((idx_def.table, RowId::new(0))..)
                                 .next()
                                 .is_some_and(|((t, _), _)| *t == idx_def.table);
+                            let live = engine.json_bitmaps.register_building(
+                                idx_def.clone(),
+                                *column,
+                                final_ts,
+                            );
                             if is_created && !has_table_writes {
-                                engine.json_bitmaps.register(
-                                    idx_def.id,
-                                    idx_def.table,
-                                    *column,
-                                    rizzdb_index::json_bitmap::JsonBitmapIndex::new(),
-                                    true,
-                                    final_ts,
-                                    final_ts,
-                                    false,
-                                );
+                                pending_empty_jbms.push((idx_def.clone(), live));
                             } else {
-                                let live = engine.json_bitmaps.register_building(
-                                    idx_def.id,
-                                    idx_def.table,
+                                pending_jbm_builds.push((
+                                    idx_def.clone(),
+                                    table_def,
                                     *column,
-                                    final_ts,
-                                );
-                                pending_jbm_builds.push((idx_def.id, idx_def.table, *column, live));
+                                    live,
+                                ));
                             }
                         }
                     }
@@ -2068,7 +2066,8 @@ impl<'e> Txn<'e> {
                     // Cancel any earlier pending build created in this same batch if dropped later.
                     pending_ordered_builds.retain(|(d, _)| d.id != *index);
                     pending_fts_builds.retain(|(id, ..)| *id != *index);
-                    pending_jbm_builds.retain(|(id, ..)| *id != *index);
+                    pending_jbm_builds.retain(|(d, ..)| d.id != *index);
+                    pending_empty_jbms.retain(|(d, _)| d.id != *index);
                     pending_bitmap_builds.retain(|(d, ..)| d.id != *index);
                     pending_empty_bitmaps.retain(|(d, _)| d.id != *index);
                     new_bitmap_reps.retain(|(id, _)| *id != *index);
@@ -2146,8 +2145,9 @@ impl<'e> Txn<'e> {
         let mut mutated_lsm_tables: Vec<crate::table::LsmStorage> = Vec::new();
         let mut bitmap_needs_maint = false;
         let mut retired_bitmap_snaps = Vec::new();
+        let mut retired_jbm_snaps = Vec::new();
         let had_dml = commit_record.is_some();
-        if let Some((commit_rec, keys, prevs, images, deltas, tuples, bitmap_deltas)) =
+        if let Some((commit_rec, keys, prevs, images, deltas, tuples, bitmap_deltas, jbm_deltas)) =
             commit_record
         {
             let commit_ts = commit_rec.commit_ts;
@@ -2165,7 +2165,10 @@ impl<'e> Txn<'e> {
                 .bitmap_segments
                 .apply_prepared(commit_ts, bitmap_deltas);
             retired_bitmap_snaps = r;
-            bitmap_needs_maint = m;
+            bitmap_needs_maint |= m;
+            let (rj, mj) = engine.json_bitmaps.apply_prepared(commit_ts, jbm_deltas);
+            retired_jbm_snaps = rj;
+            bitmap_needs_maint |= mj;
             let freed_pks: Vec<(TableId, Key)> = self
                 .writes
                 .iter()
@@ -2202,7 +2205,6 @@ impl<'e> Txn<'e> {
                 .apply(&commit_wal, &images, &engine.locks, &engine.reps.sync_stats);
             if let Record::Commit(ref c) = commit_wal {
                 engine.fts.apply_commit(c, &images);
-                engine.json_bitmaps.apply_commit(c, &images);
             }
             section.publish(&commit_wal, &images);
             if engine.tasks.executor.is_some() {
@@ -2262,6 +2264,7 @@ impl<'e> Txn<'e> {
         drop(section);
         drop(previous);
         drop(retired_bitmap_snaps);
+        drop(retired_jbm_snaps);
         // Release this transaction's own snapshot pin before reaping dropped tables so
         // `reap_dropped_tables()` sees the updated version horizon immediately (mirroring
         // `Txn::commit_traced`). FTS/JBM/Bitmap backfills hold `build_pin` at `final_ts`, and
@@ -2409,11 +2412,36 @@ impl<'e> Txn<'e> {
                 }
             }
         }
+        for (idx_def, live) in pending_empty_jbms {
+            let Ok(_gate) = engine.close.enter() else {
+                engine.json_bitmaps.remove(idx_def.id);
+                continue;
+            };
+            match engine.json_bitmaps.install_created_manifest(
+                &live,
+                &idx_def,
+                None,
+                final_ts,
+                &engine.checkpoint.manifest,
+            ) {
+                Ok(true) => {
+                    engine.json_bitmaps.finish_building(&live, None, final_ts);
+                    engine.add_rep(RepId::Index(idx_def.id));
+                    engine.spawn_task(RepId::Index(idx_def.id));
+                    if engine.json_bitmaps.get(idx_def.id).is_none() {
+                        engine.remove_rep(RepId::Index(idx_def.id));
+                    }
+                }
+                Ok(false) | Err(_) => {
+                    engine.json_bitmaps.remove(idx_def.id);
+                }
+            }
+        }
         for (idx_id, table_id, columns, live) in pending_fts_builds {
             let _ = engine.finish_staged_fts_build(idx_id, table_id, &columns, final_ts, &live);
         }
-        for (idx_id, table_id, column, live) in pending_jbm_builds {
-            let _ = engine.finish_staged_jbm_build(idx_id, table_id, column, final_ts, &live);
+        for (idx_def, table_def, column, live) in pending_jbm_builds {
+            let _ = engine.finish_staged_jbm_build(&idx_def, &table_def, column, final_ts, &live);
         }
         drop(build_pin);
 
@@ -2539,6 +2567,12 @@ impl<'e> Txn<'e> {
             },
             |tid| Ok(self.reader_of(tid)),
         )?;
+        let jbm_deltas = self.engine.json_bitmaps.prepare_for_writes(
+            &self.writes,
+            self.snapshot.read_ts,
+            |tid| self.table_def_unguarded(tid),
+            |tid| Ok(self.reader_of(tid)),
+        )?;
         Ok(PreparedDdlDml {
             keys,
             mutations,
@@ -2547,6 +2581,7 @@ impl<'e> Txn<'e> {
             deltas,
             tuples,
             bitmap_deltas,
+            jbm_deltas,
         })
     }
 
@@ -2627,6 +2662,7 @@ struct PreparedDdlDml {
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
     tuples: rizzdb_index::ordered::WriteIndexes,
     bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
+    jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
 }
 
 fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, table: TableId) -> u64 {

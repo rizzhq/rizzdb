@@ -52,13 +52,10 @@ impl EngineInner {
             .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
     }
 
-    /// Removes a dropped JSON bitmap index from memory and, while the engine is open, deletes its
-    /// sidecar files under [`CloseState::gate`](crate::close::CloseState) so sidecar I/O cannot
-    /// race `Engine::close()`.
+    /// Removes a dropped JSON bitmap index from memory (its `.seg` files are retired through the
+    /// manifest at the next checkpoint, `ADR-0083`).
     pub(crate) fn remove_jbm_index(&self, id: IndexId) {
-        let gate = self.close.enter().ok();
-        self.json_bitmaps
-            .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
+        self.json_bitmaps.remove(id);
     }
 
     /// Appends a DDL record durably in a drained section via [`CommitFence::durable_commit`],

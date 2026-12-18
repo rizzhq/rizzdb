@@ -1,43 +1,64 @@
-//! Engine-managed persistent dynamic JSON path roaring-bitmap indexes (`ADR-0049`).
+//! Engine-managed segmented dynamic JSON path bitmap indexes (`ADR-0083`, `ADR-0049`).
 //!
-//! Each `IndexKind::JsonBitmap` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
-//! `DELETE` commits, persisted as a CRC32C-checked `jbm-{id:08}.jbm` file via the engine's
-//! [`rizzdb_log::Vfs`] on `CREATE INDEX`, `checkpoint()`, and `close()` (only after WAL durability reaches
-//! `persisted_ts`), and loaded directly from disk on `Engine::open()` when
-//! `persisted_ts == visible_ts` (falling back to a full rebuild from the recovered table if
-//! missing, stale, ahead of `visible_ts`, or corrupted).
-//!
-//! MVCC snapshot isolation and uncommitted write overlays are exact: `LiveJsonBitmap` records the
-//! row IDs mutated by each recent commit, so a query at `snapshot.read_ts` excludes rows mutated
-//! after `read_ts`, uncommitted own writes, and cardinality-overflow rows from bitmap math and
-//! rechecks only those rows against the snapshot.
+//! Replaces the resident `JsonBitmapIndex` + `jbm-*.jbm` sidecar lifecycle with:
+//! - Bounded in-memory signed deltas (`JsonBitmapDelta`) tracked in `MemoryManager` (`WriteBuffer`);
+//! - Immutable `.seg` files (`FileKind::IndexSegment`, `IndexSegmentFamily::JsonBitmap`) registered
+//!   in `ManifestV2::index_segments`;
+//! - Shared `BlockCache` reads (`BlockCacheAdapter` implementing `SegmentCache`);
+//! - Wait-free O(1) snapshot capture (`RwLock<Option<Arc<JsonBitmapSnapshot>>>`) on every read;
+//! - Native 64-bit `RowId` bitmaps (`Candidates`) with zero 256-path cap, zero 65,536-value cap,
+//!   and zero 32 MiB resident cap;
+//! - Background `TaskName::Index` delta flush & merge (`MAX_DELTA_SEGMENTS = 4`, 2% base-merge
+//!   threshold), deferred file retirement (`ADR-0036`), and WAL-tail-only crash recovery.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use rizzdb_core::{
-    ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableId, Timestamp, Value,
-    ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
+    ColumnId, DataType, Error, IndexDef, IndexId, Result, RowId, TableDef, TableId, Timestamp,
+    Value, ValueRange, coerce_shredded_scalar, json_extract_scalar, json_extract_typed,
 };
-use rizzdb_index::RoaringBitmap;
-use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
-use rizzdb_index::pbitmap::Candidates;
-use rizzdb_log::{CatalogChange, CatalogRecord, MutationOp, Record};
-use rizzdb_sync::sync::Arc;
+use rizzdb_index::json_bitmap::JsonBitmapStats;
+use rizzdb_index::pbitmap::{Candidates, DenseCandidates};
+use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::json_bitmap::{
+    JsonBitmapDelta, JsonBitmapSegmentReader, JsonBitmapSnapshot, JsonRowChange, JsonSegmentExpect,
+    PreparedJsonKeySet, flush_json_delta_to_segment, merge_json_bitmap_segments,
+};
+use rizzdb_index::segment::merge::{MergePlan, plan_merge};
+use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
+use rizzdb_log::files::{FileId, FileKind, file_name};
+use rizzdb_log::manifest::{
+    EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry,
+    ManifestEdit,
+};
+use rizzdb_log::{CatalogChange, CatalogRecord, Record, Vfs};
+use rizzdb_sync::sync::{
+    EngineCondvar, EngineMutex, EngineMutexGuard, RwLock, engine_lock, read, write,
+};
 
+use crate::authority::lock_manifest;
+use crate::bitmap_segments::{DEFAULT_MAX_DELTA_BYTES, alloc_segment_file_id};
 use crate::catalog::IndexEntry;
+use crate::lsm::LsmEnv;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
-use crate::sidecar::{
-    BuildInstallOutcome, LiveSidecar, SidecarBudget, SidecarIndex, SidecarIndexStore,
-    sweep_orphan_sidecars,
-};
-use crate::table::{Projection, RowIdRange};
+use crate::repr::RepId;
+use crate::table::{LsmStorage, Projection, RowIdRange, TableReader};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner};
 
-/// File name of a persisted dynamic JSON path bitmap index in the database directory.
-pub(crate) fn jbm_filename(id: IndexId) -> String {
-    format!("jbm-{:08}.jbm", id.get())
+/// Minimum allowed delta cap per JSON bitmap index (used under tiny memory budgets / tests).
+const MIN_JSON_DELTA_BYTES: u64 = 32 * 1024;
+
+/// Computes the per-index in-memory delta cap for JSON bitmap indexes from `LsmConfig`.
+pub(crate) fn json_max_delta_bytes(memtable_bytes: u64, memory_budget: u64) -> u64 {
+    let by_mem = memtable_bytes / 2;
+    let by_budget = memory_budget / 8;
+    by_mem
+        .min(by_budget)
+        .clamp(MIN_JSON_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES)
 }
 
 /// One predicate evaluated against a live [`rizzdb_core::IndexKind::JsonBitmap`] index.
@@ -72,313 +93,1822 @@ pub struct JsonFacetResult {
     pub rows_fetched: usize,
 }
 
-#[derive(Clone)]
-pub(crate) enum BufferedJbmOp {
-    Delete(u32),
-    Put {
-        doc_id: u32,
-        doc: rizzdb_index::json_bitmap::PreparedJsonDoc,
-    },
+/// Prepared signed JSON bitmap changes for one transaction, computed outside the commit lock.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedJsonCommit {
+    /// Set of JSON bitmap index IDs observed on the written tables when preparation ran.
+    pub(crate) prepared_indexes: BTreeSet<IndexId>,
+    /// Per-index row changes (`old` -> `new` key sets).
+    pub(crate) by_index: Vec<(IndexId, Vec<JsonRowChange>)>,
+    /// Compact deltas built chunk-by-chunk for spilled/chunked commits.
+    pub(crate) prebuilt_deltas: Vec<(IndexId, JsonBitmapDelta)>,
 }
 
-impl SidecarIndex for JsonBitmapIndex {
-    type Meta = ColumnId;
-    type Op = BufferedJbmOp;
-    type Scratch = ();
-    const REBASE_ON_PERSIST: bool = false;
-
-    fn empty(max_index_bytes: usize) -> Self {
-        Self::new().with_max_bytes(max_index_bytes)
-    }
-
-    fn filename(id: IndexId) -> String {
-        jbm_filename(id)
-    }
-
-    fn configure_budget(&mut self, max_index_bytes: usize) {
-        self.set_max_bytes(max_index_bytes);
-    }
-
-    fn touches_mutation(column: &ColumnId, op: &MutationOp) -> bool {
-        match op {
-            MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| *c == *column),
-            MutationOp::Put(_) | MutationOp::Delete => true,
-        }
-    }
-
-    fn extract_op(
-        column: &ColumnId,
-        doc_id: u32,
-        op: &MutationOp,
-        post_image: Option<&Row>,
-        _scratch: &mut (),
-    ) -> Option<BufferedJbmOp> {
-        match op {
-            MutationOp::Delete => Some(BufferedJbmOp::Delete(doc_id)),
-            MutationOp::Put(row) => {
-                let json = match row.get(*column) {
-                    Some(Value::Json(j)) => Some(j),
-                    _ => None,
-                };
-                let doc = rizzdb_index::json_bitmap::PreparedJsonDoc::from_json(json);
-                Some(BufferedJbmOp::Put { doc_id, doc })
-            }
-            MutationOp::Patch { .. } => post_image.map(|row| {
-                let json = match row.get(*column) {
-                    Some(Value::Json(j)) => Some(j),
-                    _ => None,
-                };
-                let doc = rizzdb_index::json_bitmap::PreparedJsonDoc::from_json(json);
-                BufferedJbmOp::Put { doc_id, doc }
-            }),
-        }
-    }
-
-    fn apply_prepared_op(
-        &mut self,
-        op: BufferedJbmOp,
-        _persist_ops: Option<&mut Vec<BufferedJbmOp>>,
-    ) -> (u32, usize) {
-        match op {
-            BufferedJbmOp::Delete(doc_id) => {
-                self.remove_doc(doc_id);
-                (doc_id, 32)
-            }
-            BufferedJbmOp::Put { doc_id, doc } => {
-                let hint = 64usize.saturating_add(doc.approx_bytes);
-                self.insert_prepared_doc(doc_id, doc);
-                (doc_id, hint)
-            }
-        }
-    }
-
-    fn ops_bytes(ops: &[BufferedJbmOp]) -> usize {
-        32 + ops
-            .iter()
-            .map(|op| match op {
-                BufferedJbmOp::Delete(_) => 24,
-                BufferedJbmOp::Put { doc, .. } => 32 + doc.approx_bytes,
-            })
-            .sum::<usize>()
-    }
-
-    fn index_memory_bytes(&self) -> usize {
-        self.stats().memory_bytes
-    }
-
-    fn eager_refresh_bytes(&self, _touched_docs: usize) -> bool {
-        self.live_docs().len() <= 2_048
-    }
-
-    fn snapshot_for_persist(&self) -> Self {
-        self.clone()
-    }
-
-    fn write_with_ts(
-        &self,
-        ts: u64,
-        write_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        self.write_with_ts(ts, write_chunk)
+impl PreparedJsonCommit {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_index.is_empty() && self.prebuilt_deltas.is_empty()
     }
 }
 
-/// One live dynamic JSON path bitmap index managed by the engine (`ADR-0063`).
-pub(crate) type LiveJsonBitmap = LiveSidecar<JsonBitmapIndex>;
+/// Mutable state of one live JSON bitmap index under its leaf mutex (never held across VFS I/O).
+struct JsonBitmapIndexState {
+    base: Option<Arc<JsonBitmapSegmentReader>>,
+    deltas: Vec<Arc<JsonBitmapSegmentReader>>,
+    frozen: Vec<Arc<JsonBitmapDelta>>,
+    active: JsonBitmapDelta,
+    /// Highest timestamp durably covered by `base + deltas` in the manifest.
+    replay_from: Timestamp,
+    /// Minimum MVCC snapshot timestamp covered by this index.
+    lower: Timestamp,
+    /// Last commit timestamp applied to this index (or creation timestamp).
+    upper: Timestamp,
+    /// `true` while initial `CREATE JSON BITMAP INDEX` backfill is still running (or failed).
+    building: bool,
+    /// `true` after `DROP INDEX` / `DROP TABLE`.
+    dropped: bool,
+    /// Resident delta bytes (`active + frozen`) last accounted into the store's `MemorySlot`.
+    accounted_bytes: u64,
+}
 
-/// Registry of all live [`rizzdb_core::IndexKind::JsonBitmap`] indexes on an [`EngineInner`]
-/// (`ADR-0063`).
-pub(crate) type JsonBitmapStore = SidecarIndexStore<JsonBitmapIndex>;
-
-impl Default for JsonBitmapStore {
-    fn default() -> Self {
-        Self::new()
+impl JsonBitmapIndexState {
+    fn current_delta_bytes(&self) -> u64 {
+        let frozen_b: u64 = self.frozen.iter().map(|f| f.approx_bytes()).sum();
+        self.active.approx_bytes().saturating_add(frozen_b)
     }
+
+    fn snapshot(&self, def: &IndexDef, column: ColumnId) -> JsonBitmapSnapshot {
+        JsonBitmapSnapshot {
+            index: def.id,
+            table: def.table,
+            column,
+            base: self.base.clone(),
+            deltas: self.deltas.clone(),
+            frozen: self.frozen.clone(),
+            active: self.active.clone(),
+            lower: self.lower,
+            upper: self.upper,
+        }
+    }
+}
+
+/// Live handle for one segmented JSON path bitmap index (`ADR-0083`).
+pub(crate) struct LiveJsonBitmap {
+    pub(crate) def: IndexDef,
+    pub(crate) column: ColumnId,
+    /// Shared published snapshot for concurrent readers (`None` while `building` or `dropped`).
+    published: RwLock<Option<Arc<JsonBitmapSnapshot>>>,
+    /// Serializes background flush, merge, and checkpoint segment writes for this index.
+    /// Lock order: `io_lock` (ascending `IndexId`) -> `manifest` -> `state`. Never takes `COMMIT`.
+    io_lock: EngineMutex<()>,
+    /// Leaf state mutex (in-memory only, never held across VFS I/O or manifest locks).
+    state: EngineMutex<JsonBitmapIndexState>,
+    /// Notified when `building` transitions to `false` or `dropped` to `true`.
+    ready_cv: EngineCondvar,
+}
+
+impl LiveJsonBitmap {
+    fn new(def: IndexDef, column: ColumnId, state: JsonBitmapIndexState) -> Self {
+        let initial_pub = if state.building || state.dropped {
+            None
+        } else {
+            Some(Arc::new(state.snapshot(&def, column)))
+        };
+        Self {
+            def,
+            column,
+            published: RwLock::new(initial_pub),
+            io_lock: EngineMutex::new(()),
+            state: EngineMutex::new(state),
+            ready_cv: EngineCondvar::new(),
+        }
+    }
+
+    /// Acquires this index's I/O serialization mutex (ascending `IndexId` order, never under
+    /// `CommitSection`).
+    pub(crate) fn lock_io(&self) -> EngineMutexGuard<'_, ()> {
+        engine_lock(&self.io_lock)
+    }
+
+    /// O(1) concurrent load of the latest published [`JsonBitmapSnapshot`].
+    #[inline]
+    pub(crate) fn load_snapshot(&self) -> Option<Arc<JsonBitmapSnapshot>> {
+        read(&self.published).clone()
+    }
+
+    /// Publishes a fresh snapshot from `st`, returning any old snapshot to drop outside locks.
+    fn publish_locked(&self, st: &JsonBitmapIndexState) -> Option<Arc<JsonBitmapSnapshot>> {
+        let next = if st.building || st.dropped {
+            None
+        } else {
+            Some(Arc::new(st.snapshot(&self.def, self.column)))
+        };
+        std::mem::replace(&mut *write(&self.published), next)
+    }
+
+    fn expect(&self, is_base: bool) -> JsonSegmentExpect {
+        JsonSegmentExpect {
+            index: self.def.id,
+            table: self.def.table,
+            column: self.column,
+            is_base,
+        }
+    }
+}
+
+#[derive(Default)]
+struct JsonRegistry {
+    by_id: BTreeMap<IndexId, Arc<LiveJsonBitmap>>,
+    by_table: BTreeMap<TableId, Vec<IndexId>>,
+}
+
+/// Engine-wide registry and lifecycle manager for all segmented [`rizzdb_core::IndexKind::JsonBitmap`]
+/// indexes (`ADR-0083`).
+pub(crate) struct JsonBitmapStore {
+    registry: RwLock<JsonRegistry>,
+    /// Weak references to all currently live segment readers, keyed by `FileId`, so
+    /// [`Self::retire_unreferenced`] can defer deletion until active readers drop (`ADR-0036`).
+    open_readers: EngineMutex<BTreeMap<FileId, Weak<JsonBitmapSegmentReader>>>,
+    cache: Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
+    bytes_mu: EngineMutex<()>,
+    mem_bytes: AtomicU64,
 }
 
 impl JsonBitmapStore {
-    pub(crate) fn new() -> Self {
-        Self::with_budget(
-            usize::try_from(crate::LsmConfig::default().memory_budget).unwrap_or(usize::MAX),
-        )
-    }
-
-    pub(crate) fn with_budget(memory_budget: usize) -> Self {
-        let quarter = (memory_budget / 4).clamp(64 * 1024, 32 * 1024 * 1024);
-        Self::with_sidecar_budget(SidecarBudget {
-            max_buffer_bytes: quarter,
-            max_index_bytes: quarter,
-            max_resident_bytes: None,
-        })
-    }
-
-    pub(crate) fn max_index_bytes(&self) -> usize {
-        self.budget().max_index_bytes
-    }
-}
-
-fn build_json_bitmap_from_groups(
-    groups: &[(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)],
-    slot_u16: u16,
-    max_index_bytes: usize,
-) -> Result<JsonBitmapIndex> {
-    let mut idx = JsonBitmapIndex::new().with_max_bytes(max_index_bytes);
-    let mut doc_ids: Vec<u32> = Vec::new();
-    let mut non_null_buf: Vec<u32> = Vec::new();
-    for (run, g_idx) in groups {
-        let g = &run.groups()[*g_idx];
-        crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;
-        if doc_ids.is_empty() {
-            continue;
+    /// Creates a new segmented JSON bitmap store sharing `cache`.
+    pub(crate) fn new(cache: Arc<dyn SegmentCache>, max_delta_bytes: u64) -> Self {
+        Self {
+            registry: RwLock::new(JsonRegistry::default()),
+            open_readers: EngineMutex::new(BTreeMap::new()),
+            cache,
+            max_delta_bytes: max_delta_bytes.max(MIN_JSON_DELTA_BYTES),
+            bytes_mu: EngineMutex::new(()),
+            mem_bytes: AtomicU64::new(0),
         }
-        idx.add_live_docs(&doc_ids);
-        let chunk = run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16))?;
-        let vc = chunk.slot();
-        if let Some((subcols, residual)) = vc.shredded_parts() {
-            let non_null_ids: &[u32] = if vc.has_nulls() {
-                non_null_buf.clear();
-                for (i, &id) in doc_ids.iter().enumerate() {
-                    if vc.is_valid(i) {
-                        non_null_buf.push(id);
-                    }
-                }
-                &non_null_buf
-            } else {
-                &doc_ids
-            };
-            for sc in subcols {
-                let col =
-                    sc.chunk
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
-                idx.insert_shredded_column(sc.path, &col, non_null_ids);
+    }
+
+    #[inline]
+    pub(crate) fn cache(&self) -> Arc<dyn SegmentCache> {
+        Arc::clone(&self.cache)
+    }
+
+    /// Total resident in-memory delta bytes across all live JSON bitmap indexes.
+    #[inline]
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.mem_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn cached_memory_bytes(&self) -> u64 {
+        self.memory_bytes()
+    }
+
+    /// Whether there are zero live JSON bitmap indexes.
+    pub(crate) fn is_empty(&self) -> bool {
+        read(&self.registry).by_id.is_empty()
+    }
+
+    /// Registers a newly opened reader for deferred retirement tracking.
+    fn track_reader(&self, reader: &Arc<JsonBitmapSegmentReader>) {
+        let mut map = engine_lock(&self.open_readers);
+        map.insert(reader.file_id(), Arc::downgrade(reader));
+        if map.len() > 256 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+
+    /// Claims deferred retirement for any unreferenced `IndexSegment` held by a live
+    /// `JsonBitmapSegmentReader`, returning all unclaimed files for downstream stores or immediate
+    /// retirement (`ADR-0036`).
+    pub(crate) fn defer_retire_owned(
+        &self,
+        retire: &RetireQueue,
+        unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
+    ) -> Vec<(FileId, FileKind)> {
+        let mut leftover = Vec::new();
+        let mut map = engine_lock(&self.open_readers);
+        for (fid, kind) in unreferenced {
+            if kind == FileKind::IndexSegment
+                && let Some(weak) = map.remove(&fid)
+                && let Some(reader) = weak.upgrade()
+            {
+                reader.defer_retire(retire.clone());
+                continue;
             }
-            if let Some(res_vc) = residual {
-                let res_col =
-                    res_vc
-                        .decode_all_column()
-                        .map_err(|reason| Error::StorageCorrupted {
-                            file: run.name().to_owned(),
-                            offset: 0,
-                            reason,
-                        })?;
-                if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
-                    for ((j_val, &valid), &id) in v
-                        .iter()
-                        .zip(res_col.validity().iter())
-                        .zip(non_null_ids.iter())
-                    {
-                        if valid {
-                            idx.insert_residual_json(id, j_val);
+            leftover.push((fid, kind));
+        }
+        leftover
+    }
+
+    /// Routes unreferenced `.seg` files from a manifest edit to `retire`, deferring deletion until
+    /// the last live `Arc<JsonBitmapSegmentReader>` closes its handle (`ADR-0036`).
+    pub(crate) fn retire_unreferenced(
+        &self,
+        retire: &RetireQueue,
+        unreferenced: Vec<(FileId, FileKind)>,
+    ) {
+        let leftover = self.defer_retire_owned(retire, unreferenced);
+        if !leftover.is_empty() {
+            retire.retire_all(leftover);
+        }
+    }
+
+    fn adjust_bytes(&self, old: u64, new: u64) {
+        if old == new {
+            return;
+        }
+        let _g = engine_lock(&self.bytes_mu);
+        let prev = self.mem_bytes.load(Ordering::Relaxed);
+        let next = prev.saturating_sub(old).saturating_add(new);
+        self.mem_bytes.store(next, Ordering::Relaxed);
+    }
+
+    /// Looks up a live JSON bitmap index by ID.
+    pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveJsonBitmap>> {
+        read(&self.registry).by_id.get(&id).cloned()
+    }
+
+    /// Returns all live JSON bitmap indexes on `table` in ascending `IndexId` order.
+    pub(crate) fn indexes_of(&self, table: TableId) -> Vec<Arc<LiveJsonBitmap>> {
+        let reg = read(&self.registry);
+        let Some(ids) = reg.by_table.get(&table) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| reg.by_id.get(id).cloned())
+            .collect()
+    }
+
+    /// Whether `table` has any live JSON bitmap index.
+    pub(crate) fn has_table_indexes(&self, table: TableId) -> bool {
+        read(&self.registry)
+            .by_table
+            .get(&table)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether any table in `tables` has a live JSON bitmap index not present in `prepared`.
+    pub(crate) fn has_unprepared_indexes(
+        &self,
+        tables: &BTreeSet<TableId>,
+        prepared: &BTreeSet<IndexId>,
+    ) -> bool {
+        let reg = read(&self.registry);
+        for t in tables {
+            if let Some(ids) = reg.by_table.get(t)
+                && ids.iter().any(|id| !prepared.contains(id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns all live JSON bitmap indexes in ascending `IndexId` order.
+    pub(crate) fn all_indexes(&self) -> Vec<Arc<LiveJsonBitmap>> {
+        read(&self.registry).by_id.values().cloned().collect()
+    }
+
+    /// Registers a newly created JSON bitmap index in `building` state inside `CommitSection` so
+    /// concurrent commits buffer into `active` while the base segment is built at `at_ts`.
+    pub(crate) fn register_building(
+        &self,
+        def: IndexDef,
+        column: ColumnId,
+        at_ts: Timestamp,
+    ) -> Arc<LiveJsonBitmap> {
+        let state = JsonBitmapIndexState {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: JsonBitmapDelta::empty(),
+            replay_from: at_ts,
+            lower: at_ts,
+            upper: at_ts,
+            building: true,
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        let live = Arc::new(LiveJsonBitmap::new(def.clone(), column, state));
+        let mut reg = write(&self.registry);
+        reg.by_id.insert(def.id, Arc::clone(&live));
+        let list = reg.by_table.entry(def.table).or_default();
+        if !list.contains(&def.id) {
+            list.push(def.id);
+            list.sort();
+        }
+        live
+    }
+
+    /// Installs the initial base segment (if any) built at `at_ts` and publishes the index live.
+    pub(crate) fn finish_building(
+        &self,
+        live: &LiveJsonBitmap,
+        base: Option<Arc<JsonBitmapSegmentReader>>,
+        at_ts: Timestamp,
+    ) {
+        if let Some(ref b) = base {
+            self.track_reader(b);
+        }
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return;
+            }
+            st.base = base;
+            st.replay_from = st.replay_from.max(at_ts);
+            st.lower = st.lower.max(at_ts);
+            st.upper = st.upper.max(at_ts);
+            st.building = false;
+            live.publish_locked(&st)
+        };
+        drop(old_snap);
+        live.ready_cv.notify_all();
+    }
+
+    /// Registers a fully recovered live JSON bitmap index.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_live(
+        &self,
+        def: IndexDef,
+        column: ColumnId,
+        base: Option<Arc<JsonBitmapSegmentReader>>,
+        deltas: Vec<Arc<JsonBitmapSegmentReader>>,
+        active: JsonBitmapDelta,
+        replay_from: Timestamp,
+        lower: Timestamp,
+        upper: Timestamp,
+    ) -> Arc<LiveJsonBitmap> {
+        if let Some(ref b) = base {
+            self.track_reader(b);
+        }
+        for d in &deltas {
+            self.track_reader(d);
+        }
+        let bytes = active.approx_bytes();
+        let state = JsonBitmapIndexState {
+            base,
+            deltas,
+            frozen: Vec::new(),
+            active,
+            replay_from,
+            lower,
+            upper,
+            building: false,
+            dropped: false,
+            accounted_bytes: bytes,
+        };
+        let live = Arc::new(LiveJsonBitmap::new(def.clone(), column, state));
+        self.adjust_bytes(0, bytes);
+        let mut reg = write(&self.registry);
+        reg.by_id.insert(def.id, Arc::clone(&live));
+        let list = reg.by_table.entry(def.table).or_default();
+        if !list.contains(&def.id) {
+            list.push(def.id);
+            list.sort();
+        }
+        live
+    }
+
+    /// Registers all segmented JSON bitmap indexes recovered by `recovery::open`.
+    pub(crate) fn install_recovered(&self, recovered: Vec<RecoveredJsonBitmapLive>) {
+        for r in recovered {
+            self.register_live(
+                r.def,
+                r.column,
+                r.base,
+                r.deltas,
+                r.active,
+                r.replay_from,
+                r.lower,
+                r.upper,
+            );
+        }
+    }
+
+    /// Removes a dropped JSON bitmap index from the live registry and clears its delta bytes.
+    pub(crate) fn remove(&self, id: IndexId) {
+        let removed = {
+            let mut reg = write(&self.registry);
+            let live = reg.by_id.remove(&id);
+            if let Some(ref l) = live
+                && let Some(list) = reg.by_table.get_mut(&l.def.table)
+            {
+                list.retain(|x| *x != id);
+                if list.is_empty() {
+                    reg.by_table.remove(&l.def.table);
+                }
+            }
+            live
+        };
+        if let Some(live) = removed {
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                st.dropped = true;
+                let old_bytes = st.accounted_bytes;
+                st.accounted_bytes = 0;
+                st.active = JsonBitmapDelta::empty();
+                st.frozen.clear();
+                self.adjust_bytes(old_bytes, 0);
+                live.publish_locked(&st)
+            };
+            drop(old_snap);
+            live.ready_cv.notify_all();
+        }
+    }
+
+    /// Syncs in-memory `replay_from` when a manifest edit (e.g., direct bulk load on another
+    /// table) raises `replay_from` for an untouched JSON bitmap index.
+    pub(crate) fn note_replay_from_raised(&self, id: IndexId, replay_from: Timestamp) {
+        let Some(live) = self.get(id) else {
+            return;
+        };
+        let mut st = engine_lock(&live.state);
+        if !st.dropped {
+            st.replay_from = st.replay_from.max(replay_from);
+        }
+    }
+
+    /// Prepares signed JSON bitmap row changes (`old` pre-image -> `new` after-image) for all
+    /// `writes` outside `CommitSection`.
+    pub(crate) fn prepare_for_writes(
+        &self,
+        writes: &BTreeMap<(TableId, RowId), WriteOp>,
+        read_ts: Timestamp,
+        table_def: impl Fn(TableId) -> Result<Arc<TableDef>>,
+        reader_of: impl Fn(TableId) -> Result<Arc<dyn TableReader>>,
+    ) -> Result<PreparedJsonCommit> {
+        let mut by_table: BTreeMap<TableId, Vec<(RowId, &WriteOp)>> = BTreeMap::new();
+        for ((t, rid), op) in writes {
+            if matches!(op, WriteOp::Cancelled) {
+                continue;
+            }
+            by_table.entry(*t).or_default().push((*rid, op));
+        }
+
+        let mut prepared_indexes = BTreeSet::new();
+        let mut by_index = Vec::new();
+        for (table, ops) in by_table {
+            let indexes = self.indexes_of(table);
+            if indexes.is_empty() {
+                continue;
+            }
+            for ix in &indexes {
+                prepared_indexes.insert(ix.def.id);
+            }
+            let def = table_def(table)?;
+
+            // Collect union of JSON columns indexed on this table and row IDs needing pre-images.
+            let mut cols: Vec<ColumnId> = indexes.iter().map(|ix| ix.column).collect();
+            cols.sort();
+            cols.dedup();
+
+            let mut need_old: Vec<RowId> = Vec::new();
+            for &(rid, op) in &ops {
+                if matches!(
+                    op,
+                    WriteOp::Update(..) | WriteOp::Patch(..) | WriteOp::Delete(..)
+                ) {
+                    need_old.push(rid);
+                }
+            }
+            let mut pre_images: HashMap<(RowId, ColumnId), Value> = HashMap::new();
+            if !need_old.is_empty() {
+                let reader = reader_of(table)?;
+                for chunk in need_old.chunks(4_096) {
+                    let batch = reader
+                        .multi_get(
+                            read_ts,
+                            chunk,
+                            Projection::Columns {
+                                def: &def,
+                                columns: &cols,
+                            },
+                        )?
+                        .into_batch()
+                        .expect("projected multi_get");
+                    for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
+                        for (c_idx, &col_id) in cols.iter().enumerate() {
+                            pre_images.insert((rid, col_id), batch.columns[c_idx].get(r_idx));
                         }
                     }
                 }
             }
-        } else {
-            let col = vc
-                .decode_all_column()
-                .map_err(|reason| Error::StorageCorrupted {
-                    file: run.name().to_owned(),
-                    offset: 0,
-                    reason,
-                })?;
-            if let rizzdb_core::ColumnVec::Json(v) = col.data() {
-                for ((j_val, &valid), &id) in
-                    v.iter().zip(col.validity().iter()).zip(doc_ids.iter())
-                {
-                    if valid {
-                        idx.insert_residual_json(id, j_val);
+
+            for ix in indexes {
+                let col = ix.column;
+                let mut changes = Vec::with_capacity(ops.len());
+                for &(rid, op) in &ops {
+                    match op {
+                        WriteOp::Insert(row) => {
+                            let new_ks = PreparedJsonKeySet::from_value(row.slot(&def, col));
+                            changes.push(JsonRowChange {
+                                row_id: rid.sequence,
+                                old: None,
+                                new: Some(new_ks),
+                            });
+                        }
+                        WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                            let old_val =
+                                pre_images.get(&(rid, col)).cloned().unwrap_or(Value::Null);
+                            let new_val = row.slot(&def, col);
+                            if old_val == *new_val {
+                                continue;
+                            }
+                            changes.push(JsonRowChange {
+                                row_id: rid.sequence,
+                                old: Some(PreparedJsonKeySet::from_value(&old_val)),
+                                new: Some(PreparedJsonKeySet::from_value(new_val)),
+                            });
+                        }
+                        WriteOp::Delete(..) => {
+                            let old_val =
+                                pre_images.get(&(rid, col)).cloned().unwrap_or(Value::Null);
+                            changes.push(JsonRowChange {
+                                row_id: rid.sequence,
+                                old: Some(PreparedJsonKeySet::from_value(&old_val)),
+                                new: None,
+                            });
+                        }
+                        WriteOp::Cancelled => {}
                     }
                 }
+                if !changes.is_empty() {
+                    by_index.push((ix.def.id, changes));
+                }
+            }
+        }
+        Ok(PreparedJsonCommit {
+            prepared_indexes,
+            by_index,
+            prebuilt_deltas: Vec::new(),
+        })
+    }
+
+    /// Applies prepared JSON bitmap changes inside `CommitSection::publish` in O(log V), freezing
+    /// the active delta when it reaches `max_delta_bytes`. Returns `(retired_snapshots, needs_maint)`.
+    pub(crate) fn apply_prepared(
+        &self,
+        commit_ts: Timestamp,
+        prepared: PreparedJsonCommit,
+    ) -> (Vec<Arc<JsonBitmapSnapshot>>, bool) {
+        if prepared.is_empty() {
+            return (Vec::new(), false);
+        }
+        let mut retired = Vec::new();
+        let mut needs_maint = false;
+
+        for (idx_id, changes) in prepared.by_index {
+            let Some(live) = self.get(idx_id) else {
+                continue;
+            };
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped {
+                    continue;
+                }
+                let applied = st.active.apply_batch(commit_ts, &changes);
+                if applied > 0 {
+                    st.upper = st.upper.max(commit_ts);
+                    if st.active.approx_bytes() >= self.max_delta_bytes {
+                        let frozen = std::mem::replace(&mut st.active, JsonBitmapDelta::empty());
+                        st.frozen.push(Arc::new(frozen));
+                        needs_maint = true;
+                    }
+                    let new_bytes = st.current_delta_bytes();
+                    let old_bytes = st.accounted_bytes;
+                    st.accounted_bytes = new_bytes;
+                    self.adjust_bytes(old_bytes, new_bytes);
+                    live.publish_locked(&st)
+                } else {
+                    st.upper = st.upper.max(commit_ts);
+                    live.publish_locked(&st)
+                }
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+
+        for (idx_id, mut delta) in prepared.prebuilt_deltas {
+            let Some(live) = self.get(idx_id) else {
+                continue;
+            };
+            if delta.is_empty() {
+                continue;
+            }
+            // Stamp delta with exact `commit_ts`, preserving every mutated row (including
+            // `overflow_any` transitions and previously recorded dirty rows).
+            delta.min_ts = commit_ts;
+            delta.max_ts = commit_ts;
+            let mut dirty = rizzdb_index::pbitmap::PBitmap::new();
+            for (_, bm) in delta.dirty_by_ts.iter() {
+                for r in bm.iter() {
+                    dirty.insert(r);
+                }
+            }
+            for r in delta.live_ins.iter() {
+                dirty.insert(r);
+            }
+            for r in delta.live_del.iter() {
+                dirty.insert(r);
+            }
+            for r in delta.overflow_any_add.iter() {
+                dirty.insert(r);
+            }
+            for r in delta.overflow_any_del.iter() {
+                dirty.insert(r);
+            }
+            for (_, bm) in delta.add.iter() {
+                for r in bm.iter() {
+                    dirty.insert(r);
+                }
+            }
+            for (_, bm) in delta.del.iter() {
+                for r in bm.iter() {
+                    dirty.insert(r);
+                }
+            }
+            delta.dirty_by_ts = rizzdb_index::pmap::PMap::new();
+            if !dirty.is_empty() {
+                delta.dirty_by_ts.insert(commit_ts, dirty);
+            }
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped {
+                    continue;
+                }
+                st.upper = st.upper.max(commit_ts);
+                if st.active.approx_bytes() + delta.approx_bytes() >= self.max_delta_bytes {
+                    if !st.active.is_empty() {
+                        let frozen = std::mem::replace(&mut st.active, JsonBitmapDelta::empty());
+                        st.frozen.push(Arc::new(frozen));
+                    }
+                    st.frozen.push(Arc::new(delta));
+                    needs_maint = true;
+                } else {
+                    st.active.merge_from(&delta);
+                }
+                let new_bytes = st.current_delta_bytes();
+                let old_bytes = st.accounted_bytes;
+                st.accounted_bytes = new_bytes;
+                self.adjust_bytes(old_bytes, new_bytes);
+                live.publish_locked(&st)
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+
+        (retired, needs_maint)
+    }
+
+    /// Prunes settled dirty timestamps `<= horizon` from active deltas across all live JSON
+    /// bitmap indexes.
+    pub(crate) fn prune_horizon(&self, horizon: Timestamp) {
+        let mut retired = Vec::new();
+        for live in self.all_indexes() {
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped || st.building {
+                    continue;
+                }
+                let before = st.active.approx_bytes();
+                st.active.prune_dirty_up_to(horizon);
+                st.lower = st.lower.max(horizon).min(st.upper);
+                if st.active.approx_bytes() != before {
+                    let new_bytes = st.current_delta_bytes();
+                    let old_bytes = st.accounted_bytes;
+                    st.accounted_bytes = new_bytes;
+                    self.adjust_bytes(old_bytes, new_bytes);
+                }
+                live.publish_locked(&st)
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+        drop(retired);
+    }
+
+    /// Caps LSM GC `horizon` for `table` at `min(replay_from)` across all live JSON bitmap
+    /// indexes on `table` so LSM compaction never drops pre-images needed for WAL tail replay
+    /// (`ADR-0083`). Returns `(capped_horizon, needs_maint)`.
+    pub(crate) fn cap_gc_horizon(&self, table: TableId, horizon: Timestamp) -> (Timestamp, bool) {
+        let mut capped = horizon;
+        let mut needs_maint = false;
+        for live in self.indexes_of(table) {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building {
+                continue;
+            }
+            if st.replay_from < capped {
+                capped = st.replay_from;
+                needs_maint = true;
+            }
+        }
+        (capped, needs_maint)
+    }
+
+    /// Unblocks stalled LSM GC by freezing an active delta or emitting `RaiseReplayFrom` when
+    /// `st.replay_from < version_horizon`.
+    fn unblock_gc_horizon(
+        &self,
+        live: &LiveJsonBitmap,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        enum Action {
+            None,
+            Raise(Timestamp),
+        }
+        let action = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped
+                || st.building
+                || st.replay_from >= version_horizon
+                || !st.frozen.is_empty()
+            {
+                Action::None
+            } else if !st.active.is_empty() {
+                let frozen = std::mem::replace(&mut st.active, JsonBitmapDelta::empty());
+                st.frozen.push(Arc::new(frozen));
+                let old_snap = live.publish_locked(&st);
+                drop(st);
+                drop(old_snap);
+                return Ok(true);
+            } else {
+                Action::Raise(version_horizon)
+            }
+        };
+        match action {
+            Action::None => Ok(false),
+            Action::Raise(target) => {
+                let _io = live.lock_io();
+                let raised = {
+                    let (mut c, _rank) = lock_manifest(manifest);
+                    let st = engine_lock(&live.state);
+                    if st.dropped
+                        || st.building
+                        || !st.frozen.is_empty()
+                        || !st.active.is_empty()
+                        || st.replay_from >= target
+                    {
+                        false
+                    } else if let Some(entry) = c.current().index_segments.get(&live.def.id) {
+                        if entry.replay_from >= target {
+                            drop(st);
+                            let mut st = engine_lock(&live.state);
+                            if !st.dropped {
+                                st.replay_from = st.replay_from.max(entry.replay_from);
+                            }
+                            false
+                        } else {
+                            drop(st);
+                            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                                index: live.def.id,
+                                edit: IndexSegmentsEdit::RaiseReplayFrom {
+                                    replay_from: target,
+                                },
+                            }]);
+                            let outcome = c.install_edit(&edit)?;
+                            self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                            c.cleanup();
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if raised {
+                    let mut st = engine_lock(&live.state);
+                    if !st.dropped {
+                        st.replay_from = st.replay_from.max(target);
+                    }
+                }
+                Ok(raised)
             }
         }
     }
-    Ok(idx)
-}
 
-impl EngineInner {
-    fn build_json_bitmap_from_table(
+    /// Flushes the oldest frozen in-memory delta of `live` into an immutable `.seg` file and
+    /// installs a manifest `Flush` edit.
+    pub(crate) fn flush_oldest_frozen(
         &self,
-        id: IndexId,
-        table: TableId,
-        column: ColumnId,
-        ts: Timestamp,
-    ) -> Result<(JsonBitmapIndex, bool)> {
-        let cat = self.catalog_snapshot();
-        let version = cat.catalog.catalog_version_at(ts);
-        let table_def = cat.catalog.table_def(version, table)?.clone();
-        let tbl = cat
-            .tables
-            .get(&table)
-            .ok_or(Error::UnknownTable { table })?
-            .clone();
-        let reader = tbl.reader.clone();
-        drop(cat);
+        live: &LiveJsonBitmap,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let (delta, has_base, has_deltas, lower) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building || st.frozen.is_empty() {
+                return Ok(false);
+            }
+            (
+                Arc::clone(&st.frozen[0]),
+                st.base.is_some(),
+                !st.deltas.is_empty(),
+                st.lower,
+            )
+        };
 
-        let max_index_bytes = self.json_bitmaps.max_index_bytes();
-        let slot = column.index();
-        if let Some(lsm) = tbl.storage()
-            && let Some(runs) = lsm.clean_column_runs_at(ts, &[slot])
-            && let Ok(slot_u16) = u16::try_from(slot)
-            && runs
-                .iter()
-                .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
-        {
-            let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-            for run in runs {
-                for g_idx in 0..run.groups().len() {
-                    all_groups.push((std::sync::Arc::clone(&run), g_idx));
-                }
+        // Ensure WAL durability reaches `delta.max_ts` before registering the segment in manifest.
+        lsm_env.make_durable(delta.max_ts)?;
+
+        let fid = alloc_segment_file_id(manifest)?;
+        let as_base = !has_base
+            && !has_deltas
+            && delta.live_del.is_empty()
+            && delta.overflow_any_del.is_empty()
+            && delta.del.is_empty();
+        let seg_ref = match flush_json_delta_to_segment(
+            vfs,
+            fid,
+            live.def.id,
+            live.def.table,
+            live.column,
+            &delta,
+            as_base,
+            lower,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
             }
-            let executor = self.tasks.executor.as_deref();
-            let workers = executor.map_or(0, crate::Executor::concurrent_workers);
-            if workers >= 1 && all_groups.len() >= 4 {
-                let num_shards = (1 + workers).min(4).min(all_groups.len() / 2);
-                let total = all_groups.len();
-                let mut tasks = Vec::with_capacity(num_shards);
-                for s in 0..num_shards {
-                    let start = (s * total) / num_shards;
-                    let end = ((s + 1) * total) / num_shards;
-                    let slice = all_groups[start..end].to_vec();
-                    tasks.push(move || {
-                        build_json_bitmap_from_groups(&slice, slot_u16, max_index_bytes)
-                    });
-                }
-                let shards =
-                    crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks)?;
-                let mut iter = shards.into_iter();
-                let mut merged = iter
-                    .next()
-                    .unwrap_or_else(|| JsonBitmapIndex::new().with_max_bytes(max_index_bytes));
-                for shard in iter {
-                    merged.merge_disjoint(shard);
-                }
-                return Ok((merged, false));
-            }
-            return Ok((
-                build_json_bitmap_from_groups(&all_groups, slot_u16, max_index_bytes)?,
-                false,
-            ));
+        };
+        if let Err(e) = vfs.sync_dir() {
+            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+            return Err(e);
         }
 
-        let mut idx = JsonBitmapIndex::new().with_max_bytes(max_index_bytes);
-        let mut saw_u64 = false;
+        let reader = match JsonBitmapSegmentReader::open(
+            vfs,
+            &seg_ref,
+            &live.expect(seg_ref.is_base),
+            Arc::clone(&self.cache),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            if engine_lock(&live.state).dropped {
+                drop(reader);
+                let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
+                return Ok(false);
+            }
+            let rf = seg_ref.max_ts;
+            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                index: live.def.id,
+                edit: IndexSegmentsEdit::Flush {
+                    table: live.def.table,
+                    family: IndexSegmentFamily::JsonBitmap,
+                    segment: seg_ref,
+                    replay_from: rf,
+                },
+            }]);
+            match c.install_edit(&edit) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(reader)
+                }
+                Err(e) => {
+                    drop(reader);
+                    c.retire_queue()
+                        .retire(seg_ref.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        }?;
+
+        self.track_reader(&installed);
+        let seg_lower = installed.meta().lower_ts;
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
+                st.frozen.remove(pos);
+            }
+            if seg_ref.is_base {
+                st.base = Some(installed);
+            } else {
+                st.deltas.push(installed);
+            }
+            st.replay_from = st.replay_from.max(seg_ref.max_ts);
+            st.lower = st.lower.max(seg_lower);
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            self.adjust_bytes(old_bytes, new_bytes);
+            live.publish_locked(&st)
+        };
+        drop(old_snap);
+        Ok(true)
+    }
+
+    /// Merges JSON bitmap `.seg` files according to `ADR-0083` (`plan_merge`: at most 1 base +
+    /// 4 delta segments; 2% base-merge threshold).
+    pub(crate) fn merge_if_needed(
+        &self,
+        live: &LiveJsonBitmap,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        _lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let (base, deltas) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building || st.deltas.is_empty() {
+                return Ok(false);
+            }
+            (st.base.clone(), st.deltas.clone())
+        };
+        let base_ref = base.as_ref().map(|b| b.segment_ref());
+        let delta_refs: Vec<IndexSegmentRef> = deltas.iter().map(|d| d.segment_ref()).collect();
+        let Some(plan) = plan_merge(base_ref.as_ref(), &delta_refs) else {
+            return Ok(false);
+        };
+        let into_base = matches!(plan, MergePlan::BaseMerge);
+        let replaced_ids: Vec<FileId> = if into_base {
+            base.iter()
+                .map(|b| b.file_id())
+                .chain(deltas.iter().map(|d| d.file_id()))
+                .collect()
+        } else {
+            deltas.iter().map(|d| d.file_id()).collect()
+        };
+
+        let fid = alloc_segment_file_id(manifest)?;
+        let merged_ref = match merge_json_bitmap_segments(
+            vfs,
+            fid,
+            live.def.id,
+            live.def.table,
+            live.column,
+            base.as_deref(),
+            &deltas,
+            into_base,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+        if let Err(e) = vfs.sync_dir() {
+            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+            return Err(e);
+        }
+
+        let reader = match JsonBitmapSegmentReader::open(
+            vfs,
+            &merged_ref,
+            &live.expect(merged_ref.is_base),
+            Arc::clone(&self.cache),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            if engine_lock(&live.state).dropped {
+                drop(reader);
+                let _ = vfs.remove(&file_name(merged_ref.file.id, FileKind::IndexSegment));
+                return Ok(false);
+            }
+            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                index: live.def.id,
+                edit: IndexSegmentsEdit::Merge {
+                    removed: replaced_ids.clone(),
+                    added: merged_ref,
+                },
+            }]);
+            match c.install_edit(&edit) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(reader)
+                }
+                Err(e) => {
+                    drop(reader);
+                    c.retire_queue()
+                        .retire(merged_ref.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        }?;
+
+        self.track_reader(&installed);
+        let seg_lower = installed.meta().lower_ts;
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            let replaced_set: BTreeSet<FileId> = replaced_ids.into_iter().collect();
+            if into_base {
+                st.base = Some(installed);
+                st.deltas.retain(|d| !replaced_set.contains(&d.file_id()));
+            } else {
+                let first_pos = st
+                    .deltas
+                    .iter()
+                    .position(|d| replaced_set.contains(&d.file_id()))
+                    .unwrap_or(0);
+                st.deltas.retain(|d| !replaced_set.contains(&d.file_id()));
+                st.deltas.insert(first_pos, installed);
+            }
+            st.lower = st.lower.max(seg_lower);
+            live.publish_locked(&st)
+        };
+        drop(base);
+        drop(deltas);
+        drop(old_snap);
+        // Replaced readers with no concurrent snapshot holders have now queued themselves into
+        // `RetireQueue` after closing their handles (`ADR-0036`); sweep them immediately.
+        lock_manifest(manifest).0.cleanup();
+        Ok(true)
+    }
+
+    /// Runs one maintenance pass for a single JSON bitmap index.
+    pub(crate) fn maintain_one(
+        &self,
+        live: &LiveJsonBitmap,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        if self.unblock_gc_horizon(live, manifest, version_horizon)? {
+            did_work = true;
+        }
+        while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        if self.merge_if_needed(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        Ok(did_work)
+    }
+
+    /// Runs maintenance across all live JSON bitmap indexes (used in manual maintenance mode).
+    pub(crate) fn maintain_step(
+        &self,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        for live in self.all_indexes() {
+            if self.maintain_one(&live, vfs, manifest, lsm_env, version_horizon)? {
+                did_work = true;
+            }
+        }
+        Ok(did_work)
+    }
+
+    /// Installs `EditOp::IndexSegments::Set` in the manifest for a newly created JSON bitmap index
+    /// (serialized under `live.io_lock` and checking `!st.dropped`).
+    ///
+    /// On `Ok(false)` (concurrent `DROP INDEX` observed before install) or `Err(_)`, the caller is
+    /// responsible for dropping any open `base_reader` handle *before* retiring/removing `base`
+    /// (`ADR-0036`).
+    pub(crate) fn install_created_manifest(
+        &self,
+        live: &LiveJsonBitmap,
+        def: &IndexDef,
+        base: Option<IndexSegmentRef>,
+        at_ts: Timestamp,
+        manifest: &EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let entry = IndexSegmentsEntry {
+            index: def.id,
+            table: def.table,
+            family: IndexSegmentFamily::JsonBitmap,
+            replay_from: at_ts,
+            base,
+            deltas: Vec::new(),
+        };
+        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+            index: def.id,
+            edit: IndexSegmentsEdit::Set(entry),
+        }]);
+        let (mut c, _rank) = lock_manifest(manifest);
+        if engine_lock(&live.state).dropped {
+            return Ok(false);
+        }
+        if base.is_none() && c.current().index_segments.contains_key(&def.id) {
+            return Ok(true);
+        }
+        let outcome = c.install_edit(&edit)?;
+        self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+        c.cleanup();
+        Ok(true)
+    }
+
+    /// Builds the initial base `.seg` file for `CREATE JSON BITMAP INDEX` (or recovery fallback)
+    /// using either shredded LSM column groups or projected `reader.scan(at_ts)` chunks, spilling
+    /// and streaming-merging if the table exceeds `max_delta_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_base_segment(
+        &self,
+        def: &IndexDef,
+        column: ColumnId,
+        table_def: &TableDef,
+        reader: &dyn TableReader,
+        lsm_storage: Option<&LsmStorage>,
+        at_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        work_batch: usize,
+    ) -> Result<Option<Arc<JsonBitmapSegmentReader>>> {
+        build_json_base_segment_with_cache(
+            def,
+            column,
+            table_def,
+            reader,
+            lsm_storage,
+            at_ts,
+            vfs,
+            manifest,
+            &self.cache,
+            self.max_delta_bytes,
+            work_batch,
+        )
+    }
+
+    /// Captures and freezes active deltas for every live JSON bitmap index for checkpointing.
+    pub(crate) fn freeze_for_checkpoint(
+        &self,
+        up_to_ts: Timestamp,
+        force_active: bool,
+    ) -> Vec<CapturedJsonBitmapIndex> {
+        let mut out = Vec::new();
+        let mut retired = Vec::new();
+        for live in self.all_indexes() {
+            let (cap, old_snap) = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped || st.building {
+                    continue;
+                }
+                let mut old_snap = None;
+                if force_active && !st.active.is_empty() && st.active.max_ts <= up_to_ts {
+                    let frozen = std::mem::replace(&mut st.active, JsonBitmapDelta::empty());
+                    st.frozen.push(Arc::new(frozen));
+                    old_snap = live.publish_locked(&st);
+                }
+                let frozen_up_to: Vec<Arc<JsonBitmapDelta>> = st
+                    .frozen
+                    .iter()
+                    .filter(|f| f.max_ts <= up_to_ts)
+                    .cloned()
+                    .collect();
+                (
+                    CapturedJsonBitmapIndex {
+                        live: Arc::clone(&live),
+                        frozen_up_to,
+                        has_base: st.base.is_some(),
+                        lower: st.lower,
+                    },
+                    old_snap,
+                )
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+            out.push(cap);
+        }
+        drop(retired);
+        out
+    }
+
+    /// Clean-shutdown flush: freezes and flushes any non-empty JSON bitmap deltas into `.seg`
+    /// files and installs one manifest edit advancing `replay_from` to `close_ts`.
+    pub(crate) fn flush_all_for_close(
+        &self,
+        close_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<()> {
+        let captured = self.freeze_for_checkpoint(close_ts, true);
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let _io_guards: Vec<_> = captured.iter().map(|b| b.live.lock_io()).collect();
+        let mut staged = Vec::new();
+        let mut ops = Vec::new();
+        let mut any_file = false;
+        for b in &captured {
+            if b.frozen_up_to.is_empty() {
+                continue;
+            }
+            match b.stage_for_checkpoint(close_ts, vfs, manifest, &self.cache, version_horizon) {
+                Ok(s) => {
+                    if !s.flushed_frozen.is_empty() {
+                        any_file = true;
+                    }
+                    ops.extend(s.ops.iter().cloned());
+                    staged.push(s);
+                }
+                Err(e) => {
+                    for s in staged {
+                        s.abort_files(vfs);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if any_file && let Err(e) = vfs.sync_dir() {
+            for s in staged {
+                s.abort_files(vfs);
+            }
+            return Err(e);
+        }
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            match c.install_edit(&ManifestEdit::new(ops)) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(())
+                }
+                Err(e) => {
+                    let mut ids = Vec::new();
+                    for s in staged.drain(..) {
+                        for (_, seg_ref, reader) in s.flushed_frozen {
+                            drop(reader);
+                            ids.push((seg_ref.file.id, FileKind::IndexSegment));
+                        }
+                    }
+                    c.retire_queue().retire_all(ids);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        };
+        installed?;
+        for s in staged {
+            s.commit_in_memory(self, close_ts);
+        }
+        drop(_io_guards);
+        Ok(())
+    }
+}
+
+/// Snapshot of one JSON bitmap index captured inside `capture_checkpoint` (`O(1)`).
+pub(crate) struct CapturedJsonBitmapIndex {
+    pub(crate) live: Arc<LiveJsonBitmap>,
+    pub(crate) frozen_up_to: Vec<Arc<JsonBitmapDelta>>,
+    pub(crate) has_base: bool,
+    pub(crate) lower: Timestamp,
+}
+
+/// Result of writing checkpoint `.seg` files for one captured JSON bitmap index.
+pub(crate) struct StagedJsonBitmapCheckpoint {
+    pub(crate) live: Arc<LiveJsonBitmap>,
+    pub(crate) flushed_frozen: Vec<(
+        Arc<JsonBitmapDelta>,
+        IndexSegmentRef,
+        Arc<JsonBitmapSegmentReader>,
+    )>,
+    pub(crate) ops: Vec<EditOp>,
+}
+
+impl CapturedJsonBitmapIndex {
+    /// Writes any frozen deltas covering `<= checkpoint_ts` to `.seg` files and builds manifest
+    /// ops (`Flush` / `RaiseReplayFrom` / `Set`). Caller MUST hold `self.live.lock_io()` until
+    /// after manifest install and `commit_in_memory`.
+    pub(crate) fn stage_for_checkpoint(
+        &self,
+        checkpoint_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        cache: &Arc<dyn SegmentCache>,
+        version_horizon: Timestamp,
+    ) -> Result<StagedJsonBitmapCheckpoint> {
+        let (in_manifest, manifest_rf, manifest_has_base, manifest_has_deltas) = {
+            let (c, _rank) = lock_manifest(manifest);
+            match c.current().index_segments.get(&self.live.def.id) {
+                Some(e) => (true, e.replay_from, e.base.is_some(), !e.deltas.is_empty()),
+                None => (false, Timestamp::ZERO, false, false),
+            }
+        };
+        let (live_frozen, live_has_base, live_lower, dropped) = {
+            let st = engine_lock(&self.live.state);
+            (
+                st.frozen
+                    .iter()
+                    .filter(|f| f.max_ts <= checkpoint_ts)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                st.base.is_some(),
+                st.lower,
+                st.dropped,
+            )
+        };
+        if dropped {
+            return Ok(StagedJsonBitmapCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen: Vec::new(),
+                ops: Vec::new(),
+            });
+        }
+
+        let mut ops = Vec::new();
+        let mut flushed_frozen = Vec::new();
+
+        let to_flush: Vec<Arc<JsonBitmapDelta>> = live_frozen
+            .into_iter()
+            .filter(|f| f.max_ts > manifest_rf && f.max_ts <= checkpoint_ts)
+            .collect();
+
+        if to_flush.is_empty() {
+            if !in_manifest {
+                ops.push(EditOp::IndexSegments {
+                    index: self.live.def.id,
+                    edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
+                        index: self.live.def.id,
+                        table: self.live.def.table,
+                        family: IndexSegmentFamily::JsonBitmap,
+                        replay_from: checkpoint_ts,
+                        base: None,
+                        deltas: Vec::new(),
+                    }),
+                });
+            } else if manifest_rf < checkpoint_ts {
+                ops.push(EditOp::IndexSegments {
+                    index: self.live.def.id,
+                    edit: IndexSegmentsEdit::RaiseReplayFrom {
+                        replay_from: checkpoint_ts,
+                    },
+                });
+            }
+            return Ok(StagedJsonBitmapCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen,
+                ops,
+            });
+        }
+
+        let mut has_base = manifest_has_base || live_has_base || self.has_base;
+        let mut has_deltas = manifest_has_deltas;
+        let lower = live_lower.max(self.lower);
+        let last_idx = to_flush.len() - 1;
+
+        let cleanup_partial = |flushed: Vec<(
+            Arc<JsonBitmapDelta>,
+            IndexSegmentRef,
+            Arc<JsonBitmapSegmentReader>,
+        )>,
+                               extra_fid: Option<FileId>| {
+            for (_, sr, r) in flushed {
+                drop(r);
+                let _ = vfs.remove(&file_name(sr.file.id, FileKind::IndexSegment));
+            }
+            if let Some(fid) = extra_fid {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+            }
+        };
+
+        for (i, delta) in to_flush.into_iter().enumerate() {
+            let fid = match alloc_segment_file_id(manifest) {
+                Ok(fid) => fid,
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, None);
+                    return Err(e);
+                }
+            };
+            let as_base = !has_base
+                && !has_deltas
+                && delta.live_del.is_empty()
+                && delta.overflow_any_del.is_empty()
+                && delta.del.is_empty();
+            let seg_ref = match flush_json_delta_to_segment(
+                vfs,
+                fid,
+                self.live.def.id,
+                self.live.def.table,
+                self.live.column,
+                &delta,
+                as_base,
+                lower,
+                version_horizon,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, Some(fid));
+                    return Err(e);
+                }
+            };
+            let reader = match JsonBitmapSegmentReader::open(
+                vfs,
+                &seg_ref,
+                &self.live.expect(seg_ref.is_base),
+                Arc::clone(cache),
+            ) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, Some(fid));
+                    return Err(e);
+                }
+            };
+            if seg_ref.is_base {
+                has_base = true;
+            } else {
+                has_deltas = true;
+            }
+            let rf = if i == last_idx {
+                checkpoint_ts.max(seg_ref.max_ts)
+            } else {
+                seg_ref.max_ts
+            };
+            ops.push(EditOp::IndexSegments {
+                index: self.live.def.id,
+                edit: IndexSegmentsEdit::Flush {
+                    table: self.live.def.table,
+                    family: IndexSegmentFamily::JsonBitmap,
+                    segment: seg_ref,
+                    replay_from: rf,
+                },
+            });
+            flushed_frozen.push((delta, seg_ref, reader));
+        }
+
+        Ok(StagedJsonBitmapCheckpoint {
+            live: Arc::clone(&self.live),
+            flushed_frozen,
+            ops,
+        })
+    }
+}
+
+impl StagedJsonBitmapCheckpoint {
+    /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
+    pub(crate) fn commit_in_memory(self, store: &JsonBitmapStore, checkpoint_ts: Timestamp) {
+        for (_, _, reader) in &self.flushed_frozen {
+            store.track_reader(reader);
+        }
+        let old_snap = {
+            let mut st = engine_lock(&self.live.state);
+            if st.dropped {
+                return;
+            }
+            for (delta, seg_ref, reader) in self.flushed_frozen {
+                let seg_lower = reader.meta().lower_ts;
+                if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
+                    st.frozen.remove(pos);
+                }
+                if seg_ref.is_base {
+                    st.base = Some(reader);
+                } else {
+                    st.deltas.push(reader);
+                }
+                st.lower = st.lower.max(seg_lower);
+            }
+            st.replay_from = st.replay_from.max(checkpoint_ts);
+            let new_bytes = st.current_delta_bytes();
+            let old_bytes = st.accounted_bytes;
+            st.accounted_bytes = new_bytes;
+            store.adjust_bytes(old_bytes, new_bytes);
+            self.live.publish_locked(&st)
+        };
+        drop(old_snap);
+    }
+
+    /// Cleans up newly written `.seg` files if the checkpoint manifest install failed.
+    pub(crate) fn abort_files(self, vfs: &dyn Vfs) {
+        for (_, seg_ref, reader) in self.flushed_frozen {
+            drop(reader);
+            let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
+        }
+    }
+}
+
+/// A recovered segmented JSON bitmap index handed from `recovery::open` to `EngineInner::from_parts`.
+pub(crate) struct RecoveredJsonBitmapLive {
+    pub(crate) def: IndexDef,
+    pub(crate) column: ColumnId,
+    pub(crate) base: Option<Arc<JsonBitmapSegmentReader>>,
+    pub(crate) deltas: Vec<Arc<JsonBitmapSegmentReader>>,
+    pub(crate) active: JsonBitmapDelta,
+    pub(crate) replay_from: Timestamp,
+    pub(crate) lower: Timestamp,
+    pub(crate) upper: Timestamp,
+}
+
+/// In-flight recovered segmented JSON bitmap index tracked during WAL replay in `recovery::open`.
+pub(crate) struct RecoveredJsonBitmapSeg {
+    pub(crate) def: IndexDef,
+    pub(crate) column: ColumnId,
+    pub(crate) base: Option<Arc<JsonBitmapSegmentReader>>,
+    pub(crate) deltas: Vec<Arc<JsonBitmapSegmentReader>>,
+    pub(crate) active: JsonBitmapDelta,
+    pub(crate) spilled: Vec<(IndexSegmentRef, Arc<JsonBitmapSegmentReader>)>,
+    pub(crate) replay_from: Timestamp,
+    pub(crate) lower: Timestamp,
+    pub(crate) bytes_read: u64,
+}
+
+/// Opens a manifest `IndexSegmentsEntry` for `IndexSegmentFamily::JsonBitmap` during recovery.
+pub(crate) fn open_json_bitmap_entry(
+    def: &IndexDef,
+    column: ColumnId,
+    entry: &IndexSegmentsEntry,
+    vfs: &dyn Vfs,
+    cache: &Arc<dyn SegmentCache>,
+) -> Result<RecoveredJsonBitmapSeg> {
+    let mut bytes_read = 0u64;
+    let base = match entry.base {
+        Some(b_ref) => {
+            let expect = JsonSegmentExpect {
+                index: def.id,
+                table: def.table,
+                column,
+                is_base: true,
+            };
+            let r = Arc::new(JsonBitmapSegmentReader::open(
+                vfs,
+                &b_ref,
+                &expect,
+                Arc::clone(cache),
+            )?);
+            bytes_read = bytes_read.saturating_add(b_ref.file.len);
+            Some(r)
+        }
+        None => None,
+    };
+    let mut deltas = Vec::with_capacity(entry.deltas.len());
+    for d_ref in &entry.deltas {
+        let expect = JsonSegmentExpect {
+            index: def.id,
+            table: def.table,
+            column,
+            is_base: false,
+        };
+        let r = Arc::new(JsonBitmapSegmentReader::open(
+            vfs,
+            d_ref,
+            &expect,
+            Arc::clone(cache),
+        )?);
+        bytes_read = bytes_read.saturating_add(d_ref.file.len);
+        deltas.push(r);
+    }
+    let lower = base
+        .as_ref()
+        .map_or(Timestamp::ZERO, |b| b.meta().lower_ts)
+        .max(
+            deltas
+                .iter()
+                .map(|d| d.meta().lower_ts)
+                .max()
+                .unwrap_or(Timestamp::ZERO),
+        );
+    Ok(RecoveredJsonBitmapSeg {
+        def: def.clone(),
+        column,
+        base,
+        deltas,
+        active: JsonBitmapDelta::empty(),
+        spilled: Vec::new(),
+        replay_from: entry.replay_from,
+        lower,
+        bytes_read,
+    })
+}
+
+/// Builds a fresh base `.seg` file for a JSON bitmap index at `at_ts` (used by `CREATE JSON
+/// BITMAP INDEX` and recovery fallback when a catalog index lacks a manifest entry), respecting
+/// `max_delta_bytes` and `work_batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_json_base_segment_with_cache(
+    def: &IndexDef,
+    column: ColumnId,
+    table_def: &TableDef,
+    reader: &dyn TableReader,
+    lsm_storage: Option<&LsmStorage>,
+    at_ts: Timestamp,
+    vfs: &dyn Vfs,
+    manifest: &EngineMutex<Checkpointer>,
+    cache: &Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
+    work_batch: usize,
+) -> Result<Option<Arc<JsonBitmapSegmentReader>>> {
+    let spill_cap = max_delta_bytes.max(MIN_JSON_DELTA_BYTES);
+    let mut delta = JsonBitmapDelta::empty();
+    let mut temp_segs: Vec<(IndexSegmentRef, Arc<JsonBitmapSegmentReader>)> = Vec::new();
+    let expect_delta = JsonSegmentExpect {
+        index: def.id,
+        table: def.table,
+        column,
+        is_base: false,
+    };
+    let expect_base = JsonSegmentExpect {
+        index: def.id,
+        table: def.table,
+        column,
+        is_base: true,
+    };
+
+    let spill_delta = |delta: &mut JsonBitmapDelta,
+                       temp_segs: &mut Vec<(IndexSegmentRef, Arc<JsonBitmapSegmentReader>)>|
+     -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        delta.min_ts = at_ts;
+        delta.max_ts = at_ts;
+        let fid = alloc_segment_file_id(manifest)?;
+        let seg_ref = flush_json_delta_to_segment(
+            vfs, fid, def.id, def.table, column, delta, false, at_ts, at_ts,
+        )?;
+        let r = Arc::new(JsonBitmapSegmentReader::open_uncached(
+            vfs,
+            &seg_ref,
+            &expect_delta,
+        )?);
+        temp_segs.push((seg_ref, r));
+        *delta = JsonBitmapDelta::empty();
+        Ok(())
+    };
+
+    let cleanup_temps = |temp_segs: Vec<(IndexSegmentRef, Arc<JsonBitmapSegmentReader>)>| {
+        for (sr, r) in temp_segs {
+            drop(r);
+            let _ = vfs.remove(&file_name(sr.file.id, FileKind::IndexSegment));
+        }
+    };
+
+    let slot = column.index();
+    let used_shredded = if let Some(lsm) = lsm_storage
+        && let Some(runs) = lsm.clean_column_runs_at(at_ts, &[slot])
+        && let Ok(slot_u16) = u16::try_from(slot)
+        && runs
+            .iter()
+            .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
+    {
+        let mut doc_ids_u32: Vec<u32> = Vec::new();
+        let mut row_ids: Vec<u64> = Vec::new();
+        let mut non_null_ids: Vec<u64> = Vec::new();
+        for run in &runs {
+            for g_idx in 0..run.groups().len() {
+                let g = &run.groups()[g_idx];
+                if let Err(e) = crate::lsm::clean_group_doc_ids(run, g_idx, g, &mut doc_ids_u32) {
+                    cleanup_temps(temp_segs);
+                    return Err(e);
+                }
+                if doc_ids_u32.is_empty() {
+                    continue;
+                }
+                row_ids.clear();
+                row_ids.extend(doc_ids_u32.iter().map(|&d| u64::from(d)));
+                delta.add_live_rows_bulk(&row_ids);
+                let chunk =
+                    match run.chunk_for_scan(g_idx, rizzdb_lsm::group::ChunkId::Slot(slot_u16)) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            cleanup_temps(temp_segs);
+                            return Err(e);
+                        }
+                    };
+                let vc = chunk.slot();
+                if let Some((subcols, residual)) = vc.shredded_parts() {
+                    let nn_ids: &[u64] = if vc.has_nulls() {
+                        non_null_ids.clear();
+                        for (i, &id) in row_ids.iter().enumerate() {
+                            if vc.is_valid(i) {
+                                non_null_ids.push(id);
+                            }
+                        }
+                        &non_null_ids
+                    } else {
+                        &row_ids
+                    };
+                    for sc in subcols {
+                        let col = match sc.chunk.decode_all_column() {
+                            Ok(c) => c,
+                            Err(reason) => {
+                                cleanup_temps(temp_segs);
+                                return Err(Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                });
+                            }
+                        };
+                        delta.insert_shredded_column(sc.path, &col, nn_ids);
+                    }
+                    if let Some(res_vc) = residual {
+                        let res_col = match res_vc.decode_all_column() {
+                            Ok(c) => c,
+                            Err(reason) => {
+                                cleanup_temps(temp_segs);
+                                return Err(Error::StorageCorrupted {
+                                    file: run.name().to_owned(),
+                                    offset: 0,
+                                    reason,
+                                });
+                            }
+                        };
+                        if let rizzdb_core::ColumnVec::Json(v) = res_col.data() {
+                            for ((j_val, &valid), &id) in
+                                v.iter().zip(res_col.validity().iter()).zip(nn_ids.iter())
+                            {
+                                if valid {
+                                    delta.insert_residual_json_bulk(id, j_val);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let col = match vc.decode_all_column() {
+                        Ok(c) => c,
+                        Err(reason) => {
+                            cleanup_temps(temp_segs);
+                            return Err(Error::StorageCorrupted {
+                                file: run.name().to_owned(),
+                                offset: 0,
+                                reason,
+                            });
+                        }
+                    };
+                    if let rizzdb_core::ColumnVec::Json(v) = col.data() {
+                        for ((j_val, &valid), &id) in
+                            v.iter().zip(col.validity().iter()).zip(row_ids.iter())
+                        {
+                            if valid {
+                                delta.insert_residual_json_bulk(id, j_val);
+                            }
+                        }
+                    }
+                }
+                if delta.approx_bytes() >= spill_cap
+                    && let Err(e) = spill_delta(&mut delta, &mut temp_segs)
+                {
+                    cleanup_temps(temp_segs);
+                    return Err(e);
+                }
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    if !used_shredded {
         let cols = [column];
-        let mut cursor = reader.scan(
-            ts,
+        let mut cursor = match reader.scan(
+            at_ts,
             RowIdRange::all(),
             Projection::Columns {
-                def: &table_def,
+                def: table_def,
                 columns: &cols,
             },
             &[],
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_temps(temp_segs);
+                return Err(e);
+            }
+        };
+        let batch_rows = work_batch.clamp(1, 4_096);
         loop {
-            let chunk = cursor.next_chunk(4_096)?;
+            let chunk = match cursor.next_chunk(batch_rows) {
+                Ok(c) => c,
+                Err(e) => {
+                    cleanup_temps(temp_segs);
+                    return Err(e);
+                }
+            };
             let batch = chunk
                 .fetched
                 .into_batch()
@@ -388,116 +1918,108 @@ impl EngineInner {
             match col.data() {
                 rizzdb_core::ColumnVec::Json(v) => {
                     for (j, row_id) in batch.row_ids.iter().enumerate() {
-                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                            let json = validity[j].then_some(&v[j]);
-                            idx.insert_doc_json(doc_id, json);
-                        } else {
-                            saw_u64 = true;
-                        }
+                        let json = validity[j].then_some(&v[j]);
+                        delta.apply_row_change(
+                            at_ts,
+                            &JsonRowChange {
+                                row_id: row_id.sequence,
+                                old: None,
+                                new: Some(PreparedJsonKeySet::from_json(json)),
+                            },
+                        );
                     }
                 }
                 _ => {
                     for row_id in &batch.row_ids {
-                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                            idx.insert_doc_json(doc_id, None);
-                        } else {
-                            saw_u64 = true;
-                        }
+                        delta.apply_row_change(
+                            at_ts,
+                            &JsonRowChange {
+                                row_id: row_id.sequence,
+                                old: None,
+                                new: Some(PreparedJsonKeySet::default()),
+                            },
+                        );
                     }
                 }
+            }
+            if delta.approx_bytes() >= spill_cap
+                && let Err(e) = spill_delta(&mut delta, &mut temp_segs)
+            {
+                cleanup_temps(temp_segs);
+                return Err(e);
             }
             if !chunk.more {
                 break;
             }
         }
-        Ok((idx, saw_u64))
     }
 
-    /// Called on `Engine::open()`: sweeps orphaned `jbm-*.jbm` / `jbm-*.jbm.tmp` files not
-    /// belonging to a live JSON bitmap index in the recovered catalog, then loads every live
-    /// [`rizzdb_core::IndexKind::JsonBitmap`] index directly from its persisted `jbm-{id:08}.jbm`
-    /// file if present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from
-    /// the recovered table and persists it.
-    pub(crate) fn load_or_rebuild_json_bitmaps(&self, dir_entries: &[String]) -> Result<()> {
-        let cat = self.catalog_snapshot();
-        let latest = cat.catalog.latest_catalog_version();
-        let visible_ts = self.visible_ts();
-        let mut defs: Vec<IndexDef> = Vec::new();
-        for entry in &cat.catalog.indexes {
-            if entry.def.is_json_bitmap()
-                && !cat.catalog.index_dropped(latest, entry.def.id)
-                && cat.catalog.table_def(latest, entry.def.table).is_ok()
-            {
-                defs.push(entry.def.clone());
-            }
-        }
-        drop(cat);
-
-        let live_names: HashSet<String> = defs.iter().map(|d| jbm_filename(d.id)).collect();
-        sweep_orphan_sidecars(self.vfs.as_ref(), dir_entries, "jbm-", ".jbm", &live_names)?;
-
-        for def in defs {
-            let Some(col) = def.json_bitmap_column() else {
-                continue;
-            };
-            let file_name = jbm_filename(def.id);
-            let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
-                // Exact equality `persisted_ts == visible_ts` rejects both stale sidecars and
-                // future/uncommitted sidecars from a crash before WAL durability.
-                const MAX_JBM_FILE_LEN: usize = 256 * 1024 * 1024;
-                self.vfs
-                    .open_read(&file_name)
-                    .ok()
-                    .and_then(|rf| {
-                        let len = usize::try_from(rf.len().ok()?).ok()?;
-                        if len > MAX_JBM_FILE_LEN {
-                            return None;
-                        }
-                        rf.read_at(0, len).ok()
-                    })
-                    .and_then(|bytes| JsonBitmapIndex::decode_with_ts(&bytes).ok())
-                    .filter(|(persisted_ts, _)| *persisted_ts == visible_ts.get())
-            } else {
-                None
-            };
-
-            if let Some((persisted_ts, idx)) = loaded {
-                let has_u64 = self.committer_section().is_some_and(|s| {
-                    s.durable
-                        .meta()
-                        .tables
-                        .get(&def.table)
-                        .is_some_and(|t| t.next_sequence > u64::from(u32::MAX) + 1)
-                });
-                self.json_bitmaps.register(
-                    def.id,
-                    def.table,
-                    col,
-                    idx,
-                    false,
-                    Timestamp::new(persisted_ts),
-                    visible_ts,
-                    has_u64,
-                );
-            } else {
-                let (idx, saw_u64) =
-                    self.build_json_bitmap_from_table(def.id, def.table, col, visible_ts)?;
-                let live = self.json_bitmaps.register(
-                    def.id, def.table, col, idx, true, visible_ts, visible_ts, saw_u64,
-                );
-                JsonBitmapStore::persist_one(&live, self.vfs.as_ref(), visible_ts, |t| {
-                    self.lsm_env.make_durable(t)
-                })?;
-            }
-        }
-        self.reconcile_memory_budget();
-        Ok(())
+    if temp_segs.is_empty() && delta.is_empty() {
+        return Ok(None);
     }
 
+    let base_ref = if temp_segs.is_empty() {
+        delta.min_ts = at_ts;
+        delta.max_ts = at_ts;
+        let fid = alloc_segment_file_id(manifest)?;
+        match flush_json_delta_to_segment(
+            vfs, fid, def.id, def.table, column, &delta, true, at_ts, at_ts,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        }
+    } else {
+        if let Err(e) = spill_delta(&mut delta, &mut temp_segs) {
+            cleanup_temps(temp_segs);
+            return Err(e);
+        }
+        let readers: Vec<Arc<JsonBitmapSegmentReader>> =
+            temp_segs.iter().map(|(_, r)| Arc::clone(r)).collect();
+        let fid = match alloc_segment_file_id(manifest) {
+            Ok(fid) => fid,
+            Err(e) => {
+                drop(readers);
+                cleanup_temps(temp_segs);
+                return Err(e);
+            }
+        };
+        let merged = merge_json_bitmap_segments(
+            vfs, fid, def.id, def.table, column, None, &readers, true, at_ts,
+        );
+        drop(readers);
+        cleanup_temps(temp_segs);
+        match merged {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        }
+    };
+    if let Err(e) = vfs.sync_dir() {
+        let _ = vfs.remove(&file_name(base_ref.file.id, FileKind::IndexSegment));
+        return Err(e);
+    }
+
+    let base_reader =
+        match JsonBitmapSegmentReader::open(vfs, &base_ref, &expect_base, Arc::clone(cache)) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(base_ref.file.id, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+    Ok(Some(base_reader))
+}
+
+impl EngineInner {
     /// Commits `CREATE INDEX ... USING BITMAP (json_col)`, pins `commit_ts` and registers a
-    /// `Building` commit buffer *before* dropping `CommitSection`, builds the dynamic JSON path
-    /// bitmap index over existing rows at `commit_ts`, replays all concurrent commits that landed
-    /// during the scan, and persists `jbm-{id:08}.jbm` to disk.
+    /// `building` handle *before* dropping `CommitSection`, builds the initial base `.seg` file
+    /// over existing rows at `commit_ts`, registers it in `manifest.index_segments`, and spawns
+    /// its background `TaskName::Index` maintenance task.
     pub(crate) fn create_json_bitmap_index_inner(
         &self,
         name: &str,
@@ -506,7 +2028,7 @@ impl EngineInner {
     ) -> Result<(IndexId, Timestamp)> {
         let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version) =
+        let (def, table_def, version) =
             {
                 let store = section.catalog.clone();
                 let latest = store.catalog.latest_catalog_version();
@@ -524,7 +2046,7 @@ impl EngineInner {
                 }) {
                     return Err(Error::TableExists { name: def.name });
                 }
-                (def, latest.next())
+                (def, table_def, latest.next())
             };
 
         let create = Record::Catalog(CatalogRecord {
@@ -549,8 +2071,6 @@ impl EngineInner {
             },
             |section| section.publish(&create, &[]),
         );
-        // Pin `commit_ts` and register the `Building` buffer while still holding `CommitSection`
-        // so GC cannot prune `commit_ts` and no concurrent commit can slip past the backfill.
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
             &self.commit.visible_ts,
@@ -560,24 +2080,24 @@ impl EngineInner {
         debug_assert_eq!(pin.ts(), commit_ts, "published under CommitSection");
         let live = self
             .json_bitmaps
-            .register_building(def.id, def.table, column, commit_ts);
+            .register_building(def.clone(), column, commit_ts);
         drop(section);
         drop(previous);
 
         // Catalog DDL is already durably committed in WAL and published at `commit_ts`;
-        // post-commit backfill degrades to `scan_fallback` on transient read error rather than
-        // returning a definite error to the caller.
-        let _ = self.finish_staged_jbm_build(def.id, table, column, commit_ts, &live);
+        // on a transient backfill read error, keep the index unattached (returning `NotCovered`)
+        // so reopen builds its initial base segment cleanly without failing committed DDL.
+        let _ = self.finish_staged_jbm_build(&def, &table_def, column, commit_ts, &live);
         drop(pin);
         Ok((def.id, commit_ts))
     }
 
-    /// Runs the post-section JSON-bitmap backfill, buffered-commit catch-up, and persistence for a
-    /// newly registered `Building` JSON-bitmap index (`ADR-0060`).
+    /// Runs the post-section JSON-bitmap base segment build, manifest registration, publication,
+    /// and maintenance task spawn for a newly registered `building` JSON-bitmap index (`ADR-0083`).
     pub(crate) fn finish_staged_jbm_build(
         &self,
-        index_id: IndexId,
-        table: TableId,
+        def: &IndexDef,
+        table_def: &TableDef,
         column: ColumnId,
         commit_ts: Timestamp,
         live: &Arc<LiveJsonBitmap>,
@@ -585,37 +2105,86 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return Ok(());
         };
-        let built = self.build_json_bitmap_from_table(index_id, table, column, commit_ts);
-        let (idx, saw_u64) = match built {
-            Ok(v) => v,
+        let cat = self.catalog_snapshot();
+        let tbl = cat
+            .tables
+            .get(&def.table)
+            .ok_or(Error::UnknownTable { table: def.table })?
+            .clone();
+        let reader = tbl.reader.clone();
+        let lsm = tbl.storage();
+        drop(cat);
+
+        let base_reader = match self.json_bitmaps.build_base_segment(
+            def,
+            column,
+            table_def,
+            reader.as_ref(),
+            lsm,
+            commit_ts,
+            self.vfs.as_ref(),
+            &self.checkpoint.manifest,
+            self.config.test_work_batch().max(1),
+        ) {
+            Ok(b) => b,
             Err(e) => {
-                live.fail_build();
+                // Remove the unattached `building` handle so subsequent commits do not buffer
+                // unboundedly in RAM; reads return `NotCovered` and reopen cleanly builds the
+                // initial base segment from the catalog entry.
+                self.json_bitmaps.remove(def.id);
                 self.reconcile_memory_budget();
                 return Err(e);
             }
         };
 
-        if live.finish_build(idx, saw_u64, commit_ts, false) == BuildInstallOutcome::Aborted {
-            self.reconcile_memory_budget();
-            return Ok(());
+        let seg_ref = base_reader.as_ref().map(|r| r.segment_ref());
+        match self.json_bitmaps.install_created_manifest(
+            live,
+            def,
+            seg_ref,
+            commit_ts,
+            &self.checkpoint.manifest,
+        ) {
+            Ok(true) => {
+                self.json_bitmaps
+                    .finish_building(live, base_reader, commit_ts);
+                self.add_rep(RepId::Index(def.id));
+                self.spawn_task(RepId::Index(def.id));
+                if self.json_bitmaps.get(def.id).is_none() {
+                    self.remove_rep(RepId::Index(def.id));
+                }
+                self.reconcile_memory_budget();
+                Ok(())
+            }
+            Ok(false) => {
+                drop(base_reader);
+                if let Some(sr) = seg_ref {
+                    let _ = self
+                        .vfs
+                        .remove(&file_name(sr.file.id, FileKind::IndexSegment));
+                }
+                self.json_bitmaps.remove(def.id);
+                self.reconcile_memory_budget();
+                Ok(())
+            }
+            Err(e) => {
+                drop(base_reader);
+                if let Some(sr) = seg_ref {
+                    let (mut c, _rank) = lock_manifest(&self.checkpoint.manifest);
+                    c.retire_queue().retire(sr.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                }
+                self.json_bitmaps.remove(def.id);
+                self.reconcile_memory_budget();
+                Err(e)
+            }
         }
-
-        if !live.is_dropped() {
-            // The live index is already consistent in memory and the catalog DDL is durable in the
-            // WAL; treat optional disk-cache write as best-effort so an I/O error leaves
-            // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
-            let _ = JsonBitmapStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
-                self.lsm_env.make_durable(t)
-            });
-        }
-        self.reconcile_memory_budget();
-        Ok(())
     }
 }
 
 impl Engine {
-    /// Creates an engine-managed persistent [`rizzdb_core::IndexKind::JsonBitmap`] index over a `Json` column
-    /// (`ADR-0049`).
+    /// Creates an engine-managed persistent [`rizzdb_core::IndexKind::JsonBitmap`] index over a
+    /// `Json` column (`ADR-0083`, `ADR-0049`).
     ///
     /// # Errors
     ///
@@ -630,8 +2199,8 @@ impl Engine {
             .create_json_bitmap_index_inner(name, table, column)
     }
 
-    /// Returns statistics (`doc_count`, `path_count`, `value_count`, `memory_bytes`) for a live
-    /// dynamic JSON path bitmap index.
+    /// Returns statistics (`doc_count`, `path_count`, `value_count`, `memory_bytes` of resident
+    /// deltas) for a live dynamic JSON path bitmap index.
     ///
     /// # Errors
     ///
@@ -646,8 +2215,10 @@ impl Engine {
             .json_bitmaps
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let state = live.read_state();
-        Ok(state.index.stats())
+        let snap = live
+            .load_snapshot()
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
+        Ok(snap.stats())
     }
 }
 
@@ -713,43 +2284,56 @@ fn match_json_range_row(
 }
 
 impl crate::Txn<'_> {
-    /// Collects own-write `(doc_id_bm, has_u64_row_ids, Option<Value>)` entries for `(table, column)`.
+    /// Collects 64-bit own-write `(row_bm, map)` entries for `(table, column)`, including any
+    /// spilled write-set entries.
     fn own_json_writes(
         &self,
         table: TableId,
         column: ColumnId,
-    ) -> (RoaringBitmap, bool, HashMap<u32, Option<Value>>) {
-        let mut bm = RoaringBitmap::new();
-        let mut has_u64 = false;
+    ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
+        let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        for ((_, id), op) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
+        let mut record = |id: RowId, op: &WriteOp| {
+            bm.insert(id.sequence);
+            let val = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => Some(
+                    row.values()
+                        .get(column.index())
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                ),
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
+            };
+            map.insert(id.sequence, val);
+        };
+        if let Some(spilled) = &self.spilled
+            && spilled.has_table(table)
         {
-            if let Ok(doc_id) = u32::try_from(id.sequence) {
-                bm.insert(doc_id);
-                let val = match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        Some(
-                            row.values()
-                                .get(column.index())
-                                .cloned()
-                                .unwrap_or(Value::Null),
-                        )
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                };
-                map.insert(doc_id, val);
-            } else {
-                has_u64 = true;
+            let mut iter = spilled.merged_iter(&self.writes)?;
+            while let Some((wt, id, op)) = iter.next_entry()? {
+                if wt < table {
+                    continue;
+                }
+                if wt > table {
+                    break;
+                }
+                record(id, &op);
+            }
+        } else {
+            for ((_, id), op) in self
+                .writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((t, _), _)| *t == table)
+            {
+                record(*id, op);
             }
         }
-        (bm, has_u64, map)
+        Ok((bm, map))
     }
 
     /// Evaluates a conjunction of [`JsonBitmapPred`]s on `index` at the transaction's snapshot
-    /// with uncommitted writes overlaid, returning exact matching [`Candidates`] (`ADR-0049`).
+    /// with uncommitted writes overlaid, returning exact matching 64-bit [`Candidates`]
+    /// (`ADR-0083`, `ADR-0049`).
     ///
     /// # Errors
     ///
@@ -787,69 +2371,56 @@ impl crate::Txn<'_> {
                     requested: read_ts,
                     coverage: None,
                 })?;
-            let (own_bm, own_has_u64, own_map) = self.own_json_writes(table, col);
-            if own_has_u64 {
+            let snap = live.load_snapshot().ok_or(Error::NotCovered {
+                table,
+                requested: read_ts,
+                coverage: None,
+            })?;
+            if !snap.covers(read_ts) {
                 return Err(Error::NotCovered {
                     table,
                     requested: read_ts,
                     coverage: None,
                 });
             }
-            let (mut hits, uncertain, dirty) = {
-                let state = live.read_state();
-                if state.uses_scan_fallback() || state.has_u64_row_ids {
-                    return Err(Error::NotCovered {
-                        table,
-                        requested: read_ts,
-                        coverage: None,
-                    });
-                }
-                let Some(dirty) = state.dirty_after(read_ts.get()) else {
-                    return Err(Error::NotCovered {
-                        table,
-                        requested: read_ts,
-                        coverage: None,
-                    });
+            let (own_bm, own_map) = self.own_json_writes(table, col)?;
+            let dirty = snap.dirty_after(read_ts);
+
+            let mut uncertain = Candidates::new();
+            let mut acc: Option<Candidates> = None;
+            for pred in preds {
+                let (h, u) = match pred {
+                    JsonBitmapPred::Values { path, values } => snap.match_values(path, values)?,
+                    JsonBitmapPred::Range {
+                        path,
+                        target_type,
+                        range,
+                    } => snap.match_range(path, *target_type, range)?,
                 };
-                let mut unc = RoaringBitmap::new();
-                let mut acc: Option<RoaringBitmap> = None;
-                for pred in preds {
-                    let (h, u) = match pred {
-                        JsonBitmapPred::Values { path, values } => {
-                            state.index.match_values(path, values)
-                        }
-                        JsonBitmapPred::Range {
-                            path,
-                            target_type,
-                            range,
-                        } => state.index.match_range(path, *target_type, range),
-                    };
-                    unc |= u;
-                    acc = Some(match acc {
-                        Some(prev) => prev & h,
-                        None => h,
-                    });
-                }
-                let hits = acc.unwrap_or_else(|| state.index.live_docs().clone());
-                (hits, unc, dirty)
-            };
+                uncertain.or_assign(&u);
+                acc = Some(match acc {
+                    Some(prev) => prev.and(&h),
+                    None => h,
+                });
+            }
+            let mut hits = acc.unwrap_or_else(|| snap.live_rows_at_upper());
 
             let mut recheck = dirty;
-            recheck |= &own_bm;
-            recheck |= &uncertain;
+            recheck.or_assign(&own_bm);
+            recheck.or_assign(&uncertain);
 
             if !recheck.is_empty() {
-                hits -= &recheck;
-                let to_fetch_bm = &recheck - &own_bm;
-                if !to_fetch_bm.is_empty() {
+                hits.and_not_assign(&recheck);
+                let to_fetch = recheck.and_not(&own_bm);
+                if !to_fetch.is_empty() {
                     let table_def = self.table_def_unguarded(table)?;
                     let authority = self.reader_of(table);
-                    let mut chunk = Vec::with_capacity(4096.min(to_fetch_bm.len() as usize));
-                    let mut iter = to_fetch_bm.iter();
+                    let mut chunk = Vec::with_capacity(4_096.min(to_fetch.len() as usize));
+                    let mut iter = to_fetch.iter();
                     loop {
                         chunk.clear();
-                        for d in iter.by_ref().take(4096) {
-                            chunk.push(RowId::new(u64::from(d)));
+                        for seq in iter.by_ref().take(4_096) {
+                            chunk.push(RowId::new(seq));
                         }
                         if chunk.is_empty() {
                             break;
@@ -878,13 +2449,13 @@ impl crate::Txn<'_> {
                                     range,
                                 } => match_json_range_row(&val, path, *target_type, range),
                             });
-                            if ok && let Ok(d) = u32::try_from(row_id.sequence) {
-                                hits.insert(d);
+                            if ok {
+                                hits.insert(row_id.sequence);
                             }
                         }
                     }
                 }
-                for (doc_id, opt_val) in own_map {
+                for (seq, opt_val) in own_map {
                     let Some(val) = opt_val else {
                         continue;
                     };
@@ -899,20 +2470,17 @@ impl crate::Txn<'_> {
                         } => match_json_range_row(&val, path, *target_type, range),
                     });
                     if ok {
-                        hits.insert(doc_id);
+                        hits.insert(seq);
                     }
                 }
             }
 
-            Ok(Candidates::from_u32(&hits))
+            Ok(hits)
         })
     }
 
     /// Computes exact disjunctive JSON path facet counts and total matched rows over `index`
-    /// restricted to optional scalar `base` rows (`ADR-0049`).
-    ///
-    /// Returns `(matched, json_columns, rows_fetched)` at the transaction's snapshot with
-    /// uncommitted writes overlaid.
+    /// restricted to optional scalar `base` rows (`ADR-0083`, `ADR-0049`).
     ///
     /// # Errors
     ///
@@ -954,100 +2522,90 @@ impl crate::Txn<'_> {
                     requested: read_ts,
                     coverage: None,
                 })?;
-            let (own_bm, own_has_u64, own_map) = self.own_json_writes(table, col);
-            if own_has_u64 {
+            let snap = live.load_snapshot().ok_or(Error::NotCovered {
+                table,
+                requested: read_ts,
+                coverage: None,
+            })?;
+            if !snap.covers(read_ts) {
                 return Err(Error::NotCovered {
                     table,
                     requested: read_ts,
                     coverage: None,
                 });
             }
-            let base_u32 = base.map(Candidates::to_u32);
-            let not_u32 = base_not.map(Candidates::to_u32);
+            let (own_bm, own_map) = self.own_json_writes(table, col)?;
+            let dirty = snap.dirty_after(read_ts);
 
-            let (mut matched, mut count_maps, recheck) = {
-                let state = live.read_state();
-                if state.uses_scan_fallback() || state.has_u64_row_ids {
-                    return Err(Error::NotCovered {
-                        table,
-                        requested: read_ts,
-                        coverage: None,
-                    });
-                }
-                let Some(dirty) = state.dirty_after(read_ts.get()) else {
-                    return Err(Error::NotCovered {
-                        table,
-                        requested: read_ts,
-                        coverage: None,
-                    });
-                };
-                let mut uncertain = RoaringBitmap::new();
-                let mut range_bms: Vec<RoaringBitmap> = Vec::with_capacity(ranges.len());
-                for (path, ty, range) in ranges {
-                    let (h, u) = state.index.match_range(path, *ty, range);
-                    uncertain |= u;
-                    range_bms.push(h);
-                }
-                let mut sel_bms: Vec<RoaringBitmap> = Vec::with_capacity(selections.len());
-                for (path, values) in selections {
-                    let (h, u) = state.index.match_values(path, values);
-                    uncertain |= u;
-                    sel_bms.push(h);
-                }
-                let mut live_or_base = match &base_u32 {
-                    Some(b) => b.clone(),
-                    None => state.index.live_docs().clone(),
-                };
-                if let Some(not) = &not_u32 {
-                    live_or_base -= not;
-                }
-                // Also capture any overflow docs for counted paths up front.
-                for path in counts {
-                    let (_, u) = state.index.count_path(path, &live_or_base);
-                    uncertain |= u;
-                }
+            let mut uncertain = Candidates::new();
+            let mut range_bms: Vec<Candidates> = Vec::with_capacity(ranges.len());
+            for (path, ty, range) in ranges {
+                let (h, u) = snap.match_range(path, *ty, range)?;
+                uncertain.or_assign(&u);
+                range_bms.push(h);
+            }
+            let mut sel_bms: Vec<Candidates> = Vec::with_capacity(selections.len());
+            for (path, values) in selections {
+                let (h, u) = snap.match_values(path, values)?;
+                uncertain.or_assign(&u);
+                sel_bms.push(h);
+            }
 
-                let mut recheck = dirty;
-                recheck |= &own_bm;
-                recheck |= &uncertain;
-                if let Some(b) = &base_u32 {
-                    recheck &= b;
-                }
-                if let Some(not) = &not_u32 {
-                    recheck -= not;
-                }
-
-                let mut clean_base = live_or_base;
-                clean_base -= &recheck;
-                for rbm in &range_bms {
-                    clean_base &= rbm;
-                }
-
-                let mut all_matched = clean_base.clone();
-                for sbm in &sel_bms {
-                    all_matched &= sbm;
-                }
-                let matched = usize::try_from(all_matched.len()).unwrap_or(usize::MAX);
-
-                let mut count_maps: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(counts.len());
-                for path in counts {
-                    let norm = path.strip_prefix("$.").unwrap_or(path);
-                    let mut path_base = clean_base.clone();
-                    for ((sel_path, _), sbm) in selections.iter().zip(&sel_bms) {
-                        let sel_norm = sel_path.strip_prefix("$.").unwrap_or(sel_path);
-                        if sel_norm != norm {
-                            path_base &= sbm;
-                        }
-                    }
-                    let (entries, _) = state.index.count_path(path, &path_base);
-                    let mut m = BTreeMap::new();
-                    for (v, n) in entries {
-                        m.insert(v, n);
-                    }
-                    count_maps.push(m);
-                }
-                (matched, count_maps, recheck)
+            let mut live_or_base = match base {
+                Some(b) => b.clone(),
+                None => snap.live_rows_at_upper(),
             };
+            if let Some(not) = base_not {
+                live_or_base.and_not_assign(not);
+            }
+
+            for path in counts {
+                let u = snap.path_uncertain_at_upper(path)?;
+                if !u.is_empty() {
+                    uncertain.or_assign(&u.and(&live_or_base));
+                }
+            }
+
+            let mut recheck = dirty;
+            recheck.or_assign(&own_bm);
+            recheck.or_assign(&uncertain);
+            if let Some(b) = base {
+                recheck = recheck.and(b);
+            }
+            if let Some(not) = base_not {
+                recheck.and_not_assign(not);
+            }
+
+            let mut clean_base = live_or_base;
+            clean_base.and_not_assign(&recheck);
+            for rbm in &range_bms {
+                clean_base = clean_base.and(rbm);
+            }
+
+            let mut all_matched = clean_base.clone();
+            for sbm in &sel_bms {
+                all_matched = all_matched.and(sbm);
+            }
+            let mut matched = usize::try_from(all_matched.len()).unwrap_or(usize::MAX);
+
+            let mut count_maps: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(counts.len());
+            for path in counts {
+                let norm = path.strip_prefix("$.").unwrap_or(path);
+                let mut path_base = clean_base.clone();
+                for ((sel_path, _), sbm) in selections.iter().zip(&sel_bms) {
+                    let sel_norm = sel_path.strip_prefix("$.").unwrap_or(sel_path);
+                    if sel_norm != norm {
+                        path_base = path_base.and(sbm);
+                    }
+                }
+                let m = if path_base.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let dense = DenseCandidates::new(&path_base);
+                    snap.clean_path_counts(path, &dense)?
+                };
+                count_maps.push(m);
+            }
 
             let mut rows_fetched = 0usize;
             if !recheck.is_empty() {
@@ -1076,16 +2634,16 @@ impl crate::Txn<'_> {
                     }
                 };
 
-                let to_fetch_bm = &recheck - &own_bm;
-                if !to_fetch_bm.is_empty() {
+                let to_fetch = recheck.and_not(&own_bm);
+                if !to_fetch.is_empty() {
                     let table_def = self.table_def_unguarded(table)?;
                     let authority = self.reader_of(table);
-                    let mut chunk = Vec::with_capacity(4096.min(to_fetch_bm.len() as usize));
-                    let mut iter = to_fetch_bm.iter();
+                    let mut chunk = Vec::with_capacity(4_096.min(to_fetch.len() as usize));
+                    let mut iter = to_fetch.iter();
                     loop {
                         chunk.clear();
-                        for d in iter.by_ref().take(4096) {
-                            chunk.push(RowId::new(u64::from(d)));
+                        for seq in iter.by_ref().take(4_096) {
+                            chunk.push(RowId::new(seq));
                         }
                         if chunk.is_empty() {
                             break;
@@ -1109,8 +2667,8 @@ impl crate::Txn<'_> {
                         }
                     }
                 }
-                for (doc_id, opt_val) in own_map {
-                    if !recheck.contains(doc_id) {
+                for (seq, opt_val) in own_map {
+                    if !recheck.contains(seq) {
                         continue;
                     }
                     if let Some(val) = opt_val {

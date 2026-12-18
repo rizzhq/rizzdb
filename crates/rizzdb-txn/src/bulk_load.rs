@@ -678,8 +678,11 @@ impl EngineInner {
                     },
                     |manifest, outcome| {
                         guard.installed = true;
-                        self.bitmap_segments
-                            .retire_unreferenced(&manifest.retire_queue(), outcome.unreferenced);
+                        let q = manifest.retire_queue();
+                        let rem = self
+                            .bitmap_segments
+                            .defer_retire_owned(&q, outcome.unreferenced);
+                        self.json_bitmaps.retire_unreferenced(&q, rem);
                         manifest.cleanup();
                         let snap = self.catalog_snapshot();
                         for (&other_id, t) in &snap.tables {
@@ -693,6 +696,7 @@ impl EngineInner {
                         for &idx_id in manifest.current().index_segments.keys() {
                             self.bitmap_segments
                                 .note_replay_from_raised(idx_id, load_ts);
+                            self.json_bitmaps.note_replay_from_raised(idx_id, load_ts);
                         }
                         match manifest.current().tables.get(&table) {
                             Some(TableComponent::Lsm(e)) => e.clone(),
