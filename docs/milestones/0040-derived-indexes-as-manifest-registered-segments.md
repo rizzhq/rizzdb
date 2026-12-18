@@ -1,8 +1,9 @@
 ---
 id: MS-0040
 title: "Derived indexes as manifest-registered segments"
-status: in-review
+status: done
 created: 2026-12-15
+closed: 2026-12-18
 ---
 
 # MS-0040 — Derived indexes as manifest-registered segments
@@ -113,6 +114,9 @@ code commit: `439bc23` (engine code unchanged since `7a3aedc`; query/index code 
   races surfaced across `lsm-tiny`/`storage-column`/`full` (including a pre-existing
   `RowLockTable::wait_on_node` self-deadlock under `SimHaltClock` and a stalled `build-artifacts`
   runner in run `50266062068`).
-- **Process / tooling follow-ups:** Six suggestions logged in `docs/suggestions.md` for triage
-  before closing `MS-0040`.
+- **Process / tooling follow-ups:** All six suggestions in `docs/suggestions.md` were triaged
+  (`96d2f23`: `nightly.yml` `build-artifacts` timeout tightened to 20 min, and four tooling issues
+  created) and all four issues were completed and verified before close (`ISS-jq9d` `296d7f1`,
+  `ISS-marh` `f2c86da`, `ISS-ve2n` `36433e6`, `ISS-e7qs` `bda45e1`).
+
 
