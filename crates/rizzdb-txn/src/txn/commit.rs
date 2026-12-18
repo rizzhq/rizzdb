@@ -503,24 +503,7 @@ impl<'e> Txn<'e> {
             }
             deltas.push(row_deltas);
         }
-        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
-            &self.writes,
-            self.snapshot.read_ts,
-            |tid| self.table_def_unguarded(tid),
-            |tid| Ok(self.reader_of(tid)),
-        )?;
-        let fts_deltas = self.engine.fts.prepare_for_writes(
-            &self.writes,
-            self.snapshot.read_ts,
-            |tid| self.table_def_unguarded(tid),
-            |tid| Ok(self.reader_of(tid)),
-        )?;
-        let jbm_deltas = self.engine.json_bitmaps.prepare_for_writes(
-            &self.writes,
-            self.snapshot.read_ts,
-            |tid| self.table_def_unguarded(tid),
-            |tid| Ok(self.reader_of(tid)),
-        )?;
+        let (bitmap_deltas, fts_deltas, jbm_deltas) = self.prepare_derived_indexes()?;
         Ok(Prepared {
             keys,
             mutations,
@@ -533,6 +516,171 @@ impl<'e> Txn<'e> {
             fts_deltas,
             jbm_deltas,
         })
+    }
+
+    /// Prepares bitmap, FTS, and JSON bitmap deltas for all written tables using at most ONE
+    /// projected `multi_get` per table (zero storage reads on pure inserts or tables without
+    /// derived indexes).
+    fn prepare_derived_indexes(
+        &self,
+    ) -> Result<(
+        crate::bitmap_segments::PreparedBitmapCommit,
+        crate::fts::PreparedFtsCommit,
+        crate::json_bitmap::PreparedJsonCommit,
+    )> {
+        let mut bitmap_deltas = crate::bitmap_segments::PreparedBitmapCommit::default();
+        let mut fts_deltas = crate::fts::PreparedFtsCommit::default();
+        let mut jbm_deltas = crate::json_bitmap::PreparedJsonCommit::default();
+        if self.writes.is_empty() {
+            return Ok((bitmap_deltas, fts_deltas, jbm_deltas));
+        }
+
+        // `self.writes` is keyed by `(TableId, RowId)`, so entries for each table are contiguous.
+        let mut iter = self.writes.iter().peekable();
+        while let Some(&(&(table_id, _), _)) = iter.peek() {
+            let bm_ixs = self.engine.bitmap_segments.indexes_of_table(table_id);
+            let fts_ixs = self.engine.fts.indexes_of(table_id);
+            let jbm_ixs = self.engine.json_bitmaps.indexes_of(table_id);
+            let has_any = !bm_ixs.is_empty() || !fts_ixs.is_empty() || !jbm_ixs.is_empty();
+
+            if !has_any {
+                while iter.peek().is_some_and(|&(&(t, _), _)| t == table_id) {
+                    iter.next();
+                }
+                continue;
+            }
+
+            let mut ops: Vec<(RowId, &WriteOp)> = Vec::new();
+            while iter.peek().is_some_and(|&(&(t, _), _)| t == table_id) {
+                let (&(_, rid), op) = iter.next().expect("peeked entry");
+                if !matches!(op, WriteOp::Cancelled) {
+                    ops.push((rid, op));
+                }
+            }
+            if ops.is_empty() {
+                continue;
+            }
+
+            let def = self.table_def_unguarded(table_id)?;
+            let mut ready_fts = Vec::new();
+            let mut fallback_fts = Vec::new();
+            for ix in fts_ixs {
+                if let Some(snap) = ix.snapshot()
+                    && snap.upper >= self.snapshot.read_ts
+                {
+                    ready_fts.push((ix, snap));
+                } else {
+                    fallback_fts.push(ix);
+                }
+            }
+
+            let mut proj_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
+            for live in &bm_ixs {
+                for p in live.def.bitmap_positions() {
+                    proj_cols.push(p.column);
+                }
+            }
+            for ix in &fallback_fts {
+                proj_cols.extend(ix.columns.iter().copied());
+            }
+            for ix in &jbm_ixs {
+                proj_cols.push(ix.column);
+            }
+            proj_cols.sort();
+            proj_cols.dedup();
+
+            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
+            if !proj_cols.is_empty() {
+                let mut need_old: Vec<RowId> = Vec::new();
+                for &(rid, op) in &ops {
+                    match op {
+                        WriteOp::Insert(_) | WriteOp::Cancelled => {}
+                        WriteOp::Update(..) => need_old.push(rid),
+                        WriteOp::Delete(..) => {
+                            if let Some(row) = self.delete_preimages.get(&(table_id, rid)) {
+                                old_by_row.insert(
+                                    rid,
+                                    proj_cols
+                                        .iter()
+                                        .map(|&c| row.slot(&def, c).clone())
+                                        .collect(),
+                                );
+                            } else {
+                                need_old.push(rid);
+                            }
+                        }
+                        WriteOp::Patch(_, changed, ..) => {
+                            if changed.iter().any(|c| proj_cols.binary_search(c).is_ok()) {
+                                need_old.push(rid);
+                            }
+                        }
+                    }
+                }
+
+                if !need_old.is_empty() {
+                    let reader = self.reader_of(table_id);
+                    for chunk in need_old.chunks(4_096) {
+                        let batch = reader
+                            .multi_get(
+                                self.snapshot.read_ts,
+                                chunk,
+                                crate::table::Projection::Columns {
+                                    def: &def,
+                                    columns: &proj_cols,
+                                },
+                            )?
+                            .into_batch()
+                            .expect("projected multi_get");
+                        for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
+                            old_by_row
+                                .insert(rid, batch.columns.iter().map(|c| c.get(r_idx)).collect());
+                        }
+                    }
+                }
+            }
+
+            if !bm_ixs.is_empty() {
+                self.engine.bitmap_segments.prepare_table_with_preimages(
+                    &bm_ixs,
+                    &ops,
+                    &def,
+                    &proj_cols,
+                    &old_by_row,
+                    &mut bitmap_deltas,
+                );
+            }
+            for (ix, snap) in &ready_fts {
+                self.engine.fts.prepare_index_with_snapshot(
+                    ix,
+                    snap,
+                    &ops,
+                    &def,
+                    &mut fts_deltas,
+                )?;
+            }
+            if !fallback_fts.is_empty() {
+                self.engine.fts.prepare_table_with_preimages(
+                    &fallback_fts,
+                    &ops,
+                    &def,
+                    &proj_cols,
+                    &old_by_row,
+                    &mut fts_deltas,
+                );
+            }
+            if !jbm_ixs.is_empty() {
+                self.engine.json_bitmaps.prepare_table_with_preimages(
+                    &jbm_ixs,
+                    &ops,
+                    &def,
+                    &proj_cols,
+                    &old_by_row,
+                    &mut jbm_deltas,
+                );
+            }
+        }
+
+        Ok((bitmap_deltas, fts_deltas, jbm_deltas))
     }
 
     /// The sequence step's validation, in the commit section: prune the recent-change table,

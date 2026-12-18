@@ -198,11 +198,18 @@ impl EngineInner {
         }
         let got_live = snap.live_rows_at_upper();
         if got_live != expected_live {
+            let missing: Vec<u64> = expected_live.and_not(&got_live).iter().take(8).collect();
+            let extra: Vec<u64> = got_live.and_not(&expected_live).iter().take(8).collect();
+            let m = self.current_manifest();
+            let seg_entry = m.index_segments.get(&live.def.id);
+            let tbl_entry = m.tables.get(&live.def.table);
             return Err(format!(
-                "index {} live rows mismatch: got {} rows, expected {}",
+                "index {} live rows mismatch: got {} rows, expected {} (missing={missing:?}, extra={extra:?}, seg={seg_entry:?}, tbl_rf={:?}, rec={:?})",
                 live.def.id,
                 got_live.len(),
-                expected_live.len()
+                expected_live.len(),
+                tbl_entry.map(rizzdb_log::manifest::TableComponent::replay_from),
+                self.recovery_report(),
             ));
         }
         let empty_dirty = rizzdb_index::pbitmap::Candidates::new();

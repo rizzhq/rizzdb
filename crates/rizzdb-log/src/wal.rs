@@ -2471,7 +2471,7 @@ fn fresh_header(
 pub const SPARE_PREFIX: &str = "wal-spare-";
 
 /// Whether `name` has the shape of a [`SpareMaker`] spare's name, `wal-spare-<n:020>.spare`.
-pub(crate) fn is_spare_name(name: &str) -> bool {
+pub fn is_spare_name(name: &str) -> bool {
     name.strip_prefix(SPARE_PREFIX)
         .and_then(|rest| rest.strip_suffix(".spare"))
         .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))

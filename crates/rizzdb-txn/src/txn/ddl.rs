@@ -2316,11 +2316,11 @@ impl<'e> Txn<'e> {
         for (idx_def, live) in pending_empty_bitmaps {
             if let Ok(true) = engine.bitmap_segments.install_created_manifest(
                 &live,
-                &idx_def,
                 None,
                 final_ts,
                 engine.vfs.as_ref(),
                 &engine.checkpoint.manifest,
+                &engine.lsm_env,
             ) {
                 engine
                     .bitmap_segments
@@ -2353,11 +2353,11 @@ impl<'e> Txn<'e> {
                     let seg_ref = base_reader.as_ref().map(|r| r.segment_ref());
                     match engine.bitmap_segments.install_created_manifest(
                         &live,
-                        &idx_def,
                         seg_ref,
                         final_ts,
                         engine.vfs.as_ref(),
                         &engine.checkpoint.manifest,
+                        &engine.lsm_env,
                     ) {
                         Ok(true) => {
                             engine
@@ -2397,6 +2397,7 @@ impl<'e> Txn<'e> {
                 None,
                 final_ts,
                 &engine.checkpoint.manifest,
+                &engine.lsm_env,
             ) {
                 Ok(true) => {
                     engine.json_bitmaps.finish_building(&live, None, final_ts);
@@ -2423,6 +2424,7 @@ impl<'e> Txn<'e> {
                 None,
                 final_ts,
                 &engine.checkpoint.manifest,
+                &engine.lsm_env,
             ) {
                 Ok(true) => {
                     engine.fts.finish_building(&live, None, final_ts);

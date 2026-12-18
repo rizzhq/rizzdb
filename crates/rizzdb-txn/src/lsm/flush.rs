@@ -313,6 +313,7 @@ impl LsmAuthority {
             if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
                 let (_, job, _guard) = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
+                crate::authority::lock_manifest(manifest).0.cleanup();
                 self.flush_failed(state);
                 return Err(e);
             }

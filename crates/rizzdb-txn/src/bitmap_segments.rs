@@ -642,65 +642,86 @@ impl BitmapSegmentStore {
                 }
             }
 
-            for live in &indexes {
-                prepared.prepared_indexes.insert(live.def.id);
-                let positions = live.def.bitmap_positions();
-                let pos_proj_idx: Vec<usize> = positions
-                    .iter()
-                    .map(|p| {
-                        proj_cols
-                            .binary_search(&p.column)
-                            .expect("bitmap column in projection")
-                    })
-                    .collect();
-                let mut changes = Vec::with_capacity(ops.len());
-                let mut skips = vec![0u64; positions.len()];
-                for &(id, op) in &ops {
-                    if let WriteOp::Patch(_, changed, ..) = op
-                        && !positions.iter().any(|p| changed.contains(&p.column))
-                    {
-                        continue;
-                    }
-                    let old_codes = match op {
-                        WriteOp::Insert(_) | WriteOp::Cancelled => None,
-                        WriteOp::Update(..) | WriteOp::Patch(..) | WriteOp::Delete(..) => {
-                            old_by_row.get(&id).map(|vals| {
-                                positions
-                                    .iter()
-                                    .zip(&pos_proj_idx)
-                                    .map(|(p, &pi)| p.code_of(&vals[pi]))
-                                    .collect::<Vec<Value>>()
-                            })
-                        }
-                    };
-                    let new_codes = match op {
-                        WriteOp::Insert(row)
-                        | WriteOp::Update(row, _)
-                        | WriteOp::Patch(row, ..) => Some(live.extract_codes(&def, row)),
-                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                    };
-                    if let (Some(o), Some(n)) = (&old_codes, &new_codes) {
-                        for (p_idx, (ov, nv)) in o.iter().zip(n.iter()).enumerate() {
-                            if ov == nv {
-                                skips[p_idx] += 1;
-                            }
-                        }
-                    }
-                    if old_codes == new_codes {
-                        continue;
-                    }
-                    changes.push(BitmapRowChange {
-                        row_seq: id.sequence,
-                        old_codes,
-                        new_codes,
-                    });
-                }
-                if !changes.is_empty() || skips.iter().any(|&s| s > 0) {
-                    prepared.by_index.push((live.def.id, changes, skips));
-                }
-            }
+            self.prepare_table_with_preimages(
+                &indexes,
+                &ops,
+                &def,
+                &proj_cols,
+                &old_by_row,
+                &mut prepared,
+            );
         }
         Ok(prepared)
+    }
+
+    /// Prepares bitmap deltas for one table using pre-fetched projected pre-images shared across
+    /// all derived index families during `Txn::prepare()`.
+    pub(crate) fn prepare_table_with_preimages(
+        &self,
+        indexes: &[Arc<LiveBitmapIndex>],
+        ops: &[(RowId, &WriteOp)],
+        def: &TableDef,
+        proj_cols: &[ColumnId],
+        old_by_row: &BTreeMap<RowId, Vec<Value>>,
+        prepared: &mut PreparedBitmapCommit,
+    ) {
+        for live in indexes {
+            prepared.prepared_indexes.insert(live.def.id);
+            let positions = live.def.bitmap_positions();
+            let pos_proj_idx: Vec<usize> = positions
+                .iter()
+                .map(|p| {
+                    proj_cols
+                        .binary_search(&p.column)
+                        .expect("bitmap column in projection")
+                })
+                .collect();
+            let mut changes = Vec::with_capacity(ops.len());
+            let mut skips = vec![0u64; positions.len()];
+            for &(id, op) in ops {
+                if let WriteOp::Patch(_, changed, ..) = op
+                    && !positions.iter().any(|p| changed.contains(&p.column))
+                {
+                    continue;
+                }
+                let old_codes = match op {
+                    WriteOp::Insert(_) | WriteOp::Cancelled => None,
+                    WriteOp::Update(..) | WriteOp::Patch(..) | WriteOp::Delete(..) => {
+                        old_by_row.get(&id).map(|vals| {
+                            positions
+                                .iter()
+                                .zip(&pos_proj_idx)
+                                .map(|(p, &pi)| p.code_of(&vals[pi]))
+                                .collect::<Vec<Value>>()
+                        })
+                    }
+                };
+                let new_codes = match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        Some(live.extract_codes(def, row))
+                    }
+                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                };
+                if let (Some(o), Some(n)) = (&old_codes, &new_codes) {
+                    for (p_idx, (ov, nv)) in o.iter().zip(n.iter()).enumerate() {
+                        if ov == nv {
+                            skips[p_idx] += 1;
+                        }
+                    }
+                }
+                if old_codes == new_codes {
+                    continue;
+                }
+                changes.push(BitmapRowChange {
+                    row_seq: id.sequence,
+                    old_codes,
+                    new_codes,
+                });
+            }
+            if !changes.is_empty() || skips.iter().any(|&s| s > 0) {
+                prepared.by_index.push((live.def.id, changes, skips));
+            }
+        }
     }
 
     /// Applies a prepared commit inside `CommitSection` (in-memory only, O(touched rows)).
@@ -930,7 +951,7 @@ impl BitmapSegmentStore {
         live: &LiveBitmapIndex,
         vfs: &dyn Vfs,
         manifest: &EngineMutex<Checkpointer>,
-        _lsm_env: &LsmEnv,
+        lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
         let Some(_io) = live.try_lock_io() else {
@@ -950,6 +971,10 @@ impl BitmapSegmentStore {
                 && oldest.positions.iter().all(|p| p.del.is_empty());
             (oldest, as_base, st.lower)
         };
+
+        // Ensure WAL durability reaches `delta.max_ts` before registering this segment in the
+        // manifest so an unsynced async commit can never become durable only in the index.
+        lsm_env.make_durable(delta.max_ts)?;
 
         let file_id = alloc_segment_file_id(manifest)?;
         let seg_ref = match flush_delta_to_segment(
@@ -1177,6 +1202,7 @@ impl BitmapSegmentStore {
         &self,
         live: &LiveBitmapIndex,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
         let Some(_io) = live.try_lock_io() else {
@@ -1210,27 +1236,41 @@ impl BitmapSegmentStore {
         match action {
             Action::None => Ok(false),
             Action::RaiseTo(target) => {
+                lsm_env.make_durable(target)?;
                 let raised = {
                     let (mut c, _rank) = lock_manifest(manifest);
-                    if engine_lock(&live.state).dropped {
-                        return Ok(false);
+                    let st = engine_lock(&live.state);
+                    if st.dropped
+                        || st.building
+                        || !st.frozen.is_empty()
+                        || !st.active.is_empty()
+                        || st.replay_from >= target
+                    {
+                        false
+                    } else if let Some(entry) = c.current().index_segments.get(&live.def.id) {
+                        if entry.replay_from >= target {
+                            drop(st);
+                            let mut st = engine_lock(&live.state);
+                            if !st.dropped {
+                                st.replay_from = st.replay_from.max(entry.replay_from);
+                            }
+                            false
+                        } else {
+                            drop(st);
+                            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                                index: live.def.id,
+                                edit: IndexSegmentsEdit::RaiseReplayFrom {
+                                    replay_from: target,
+                                },
+                            }]);
+                            let outcome = c.install_edit(&edit)?;
+                            self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                            c.cleanup();
+                            true
+                        }
+                    } else {
+                        false
                     }
-                    let Some(entry) = c.current().index_segments.get(&live.def.id) else {
-                        return Ok(false);
-                    };
-                    if entry.replay_from >= target {
-                        return Ok(false);
-                    }
-                    let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
-                        index: live.def.id,
-                        edit: IndexSegmentsEdit::RaiseReplayFrom {
-                            replay_from: target,
-                        },
-                    }]);
-                    let outcome = c.install_edit(&edit)?;
-                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
-                    c.cleanup();
-                    true
                 };
                 if raised {
                     let mut st = engine_lock(&live.state);
@@ -1254,7 +1294,7 @@ impl BitmapSegmentStore {
         version_horizon: Timestamp,
     ) -> Result<bool> {
         let mut did_work = false;
-        if self.unblock_gc_horizon(live, manifest, version_horizon)? {
+        if self.unblock_gc_horizon(live, manifest, lsm_env, version_horizon)? {
             did_work = true;
         }
         while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
@@ -1480,23 +1520,24 @@ impl BitmapSegmentStore {
     pub(crate) fn install_created_manifest(
         &self,
         live: &LiveBitmapIndex,
-        def: &IndexDef,
         base: Option<IndexSegmentRef>,
         at_ts: Timestamp,
         vfs: &dyn Vfs,
         manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
     ) -> Result<bool> {
+        lsm_env.make_durable(at_ts)?;
         let _io = live.lock_io();
         let entry = IndexSegmentsEntry {
-            index: def.id,
-            table: def.table,
+            index: live.def.id,
+            table: live.def.table,
             family: IndexSegmentFamily::Bitmap,
             replay_from: at_ts,
             base,
             deltas: Vec::new(),
         };
         let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
-            index: def.id,
+            index: live.def.id,
             edit: IndexSegmentsEdit::Set(entry),
         }]);
         let (mut c, _rank) = lock_manifest(manifest);
@@ -1507,7 +1548,7 @@ impl BitmapSegmentStore {
             return Ok(false);
         }
         // Guard against overwriting an entry that a concurrent flush already installed.
-        if base.is_none() && c.current().index_segments.contains_key(&def.id) {
+        if base.is_none() && c.current().index_segments.contains_key(&live.def.id) {
             return Ok(true);
         }
         let outcome = c.install_edit(&edit)?;

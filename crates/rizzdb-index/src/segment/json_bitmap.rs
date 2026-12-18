@@ -180,8 +180,8 @@ impl JsonKey {
 pub struct PreparedJsonKeySet {
     /// Document exceeded flatten depth or `MAX_JSON_BITMAP_PATH_LEN`.
     pub overflow_any: bool,
-    /// Deduplicated set of `(path, Overflow | Scalar(val))` keys present in this document.
-    pub keys: BTreeSet<JsonKey>,
+    /// Strictly ascending deduplicated `(path, Overflow | Scalar(val))` keys present in this doc.
+    pub keys: Vec<JsonKey>,
 }
 
 impl PreparedJsonKeySet {
@@ -199,12 +199,12 @@ impl PreparedJsonKeySet {
                     return;
                 }
                 if matches!(sv, JsonScalarRef::Text(s) if s.len() > MAX_JSON_BITMAP_TEXT_LEN) {
-                    out.keys.insert(JsonKey::overflow(path));
+                    out.keys.push(JsonKey::overflow(path));
                     return;
                 }
                 let val = sv.to_value();
                 if scalar_type_bit(&val) != 0 {
-                    out.keys.insert(JsonKey::scalar(path, val));
+                    out.keys.push(JsonKey::scalar(path, val));
                 }
             }
             rizzdb_core::JsonIndexEvent::OverflowPath(path) => {
@@ -212,12 +212,16 @@ impl PreparedJsonKeySet {
                     out.overflow_any = true;
                     return;
                 }
-                out.keys.insert(JsonKey::overflow(path));
+                out.keys.push(JsonKey::overflow(path));
             }
             rizzdb_core::JsonIndexEvent::OverflowAny => {
                 out.overflow_any = true;
             }
         });
+        if out.keys.len() > 1 {
+            out.keys.sort_unstable();
+            out.keys.dedup();
+        }
         out
     }
 
@@ -227,6 +231,39 @@ impl PreparedJsonKeySet {
             Value::Json(j) => Self::from_json(Some(j)),
             _ => Self::default(),
         }
+    }
+}
+
+/// Invokes `on_diff(false, k)` for keys in `old \ new` and `on_diff(true, k)` for keys in
+/// `new \ old`, given two strictly ascending key slices.
+#[inline]
+fn diff_sorted_keys<'a>(
+    old: &'a [JsonKey],
+    new: &'a [JsonKey],
+    mut on_diff: impl FnMut(bool, &'a JsonKey),
+) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() && j < new.len() {
+        match old[i].cmp(&new[j]) {
+            Ordering::Less => {
+                on_diff(false, &old[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                on_diff(true, &new[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    for k in &old[i..] {
+        on_diff(false, k);
+    }
+    for k in &new[j..] {
+        on_diff(true, k);
     }
 }
 
@@ -439,9 +476,28 @@ impl JsonBitmapDelta {
         }
     }
 
-    /// Applies one prepared row change at `ts`, returning `true` if the row actually changed
-    /// (unchanged JSON values are a complete no-op with zero dirty entry, `ADR-0031`).
-    pub fn apply_row_change(&mut self, ts: Timestamp, change: &JsonRowChange) -> bool {
+    fn record_dirty_bitmap(&mut self, ts: Timestamp, dirty: PBitmap) {
+        if dirty.is_empty() {
+            return;
+        }
+        let mut added_bytes = 0i64;
+        self.dirty_by_ts.update(ts, |opt| match opt {
+            Some(existing) => {
+                let old_len = existing.len();
+                let merged = existing.or(&dirty);
+                added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4) as i64;
+                (Some(merged), ())
+            }
+            None => {
+                added_bytes =
+                    64i64.saturating_add(dirty.len().saturating_sub(1).saturating_mul(4) as i64);
+                (Some(dirty), ())
+            }
+        });
+        self.adjust_approx_bytes(added_bytes);
+    }
+
+    fn apply_row_change_no_dirty(&mut self, change: &JsonRowChange) -> bool {
         let row_id = change.row_id;
         match (&change.old, &change.new) {
             (None, None) => return false,
@@ -494,26 +550,299 @@ impl JsonBitmapDelta {
                     );
                     self.adjust_approx_bytes(d);
                 }
-                for k in o.keys.difference(&n.keys) {
-                    self.apply_key_del(k, row_id);
-                }
-                for k in n.keys.difference(&o.keys) {
-                    self.apply_key_add(k, row_id);
-                }
+                diff_sorted_keys(&o.keys, &n.keys, |is_add, k| {
+                    if is_add {
+                        self.apply_key_add(k, row_id);
+                    } else {
+                        self.apply_key_del(k, row_id);
+                    }
+                });
             }
         }
-        self.note_ts(ts);
-        self.record_dirty(ts, row_id);
         self.row_entries = self.row_entries.saturating_add(1);
         true
     }
 
-    /// Applies a batch of prepared row changes at `ts`.
+    fn apply_signed_bitmap_add_batch(add: &mut PBitmap, del: &mut PBitmap, batch: &PBitmap) -> i64 {
+        if batch.is_empty() {
+            return 0;
+        }
+        let mut delta_bytes = 0i64;
+        let rem = if !del.is_empty() {
+            let cancel = del.and(batch);
+            if !cancel.is_empty() {
+                *del = del.andnot(&cancel);
+                delta_bytes -= (cancel.len() as i64) * 2;
+                batch.andnot(&cancel)
+            } else {
+                batch.clone()
+            }
+        } else {
+            batch.clone()
+        };
+        if !rem.is_empty() {
+            let old_len = add.len();
+            *add = add.or(&rem);
+            delta_bytes += (add.len().saturating_sub(old_len) as i64) * 2;
+        }
+        delta_bytes
+    }
+
+    fn apply_signed_bitmap_del_batch(add: &mut PBitmap, del: &mut PBitmap, batch: &PBitmap) -> i64 {
+        if batch.is_empty() {
+            return 0;
+        }
+        let mut delta_bytes = 0i64;
+        let rem = if !add.is_empty() {
+            let cancel = add.and(batch);
+            if !cancel.is_empty() {
+                *add = add.andnot(&cancel);
+                delta_bytes -= (cancel.len() as i64) * 2;
+                batch.andnot(&cancel)
+            } else {
+                batch.clone()
+            }
+        } else {
+            batch.clone()
+        };
+        if !rem.is_empty() {
+            let old_len = del.len();
+            *del = del.or(&rem);
+            delta_bytes += (del.len().saturating_sub(old_len) as i64) * 2;
+        }
+        delta_bytes
+    }
+
+    /// Applies one prepared row change at `ts`, returning `true` if the row actually changed
+    /// (unchanged JSON values are a complete no-op with zero dirty entry, `ADR-0031`).
+    pub fn apply_row_change(&mut self, ts: Timestamp, change: &JsonRowChange) -> bool {
+        if !self.apply_row_change_no_dirty(change) {
+            return false;
+        }
+        self.note_ts(ts);
+        self.record_dirty(ts, change.row_id);
+        true
+    }
+
+    /// Applies a batch of prepared row changes at `ts`, updating `dirty_by_ts` once for the batch.
     pub fn apply_batch(&mut self, ts: Timestamp, changes: &[JsonRowChange]) -> u64 {
+        if changes.is_empty() {
+            return 0;
+        }
+        let strictly_unique =
+            changes.len() > 1 && changes.windows(2).all(|w| w[0].row_id < w[1].row_id);
         let mut applied = 0u64;
-        for ch in changes {
-            if self.apply_row_change(ts, ch) {
+        if strictly_unique {
+            let mut dirty_ids: Vec<u64> = Vec::with_capacity(changes.len());
+            let mut live_add_ids: Vec<u64> = Vec::new();
+            let mut live_del_ids: Vec<u64> = Vec::new();
+            let mut ov_add_ids: Vec<u64> = Vec::new();
+            let mut ov_del_ids: Vec<u64> = Vec::new();
+            let mut key_adds: BTreeMap<&JsonKey, Vec<u64>> = BTreeMap::new();
+            let mut key_dels: BTreeMap<&JsonKey, Vec<u64>> = BTreeMap::new();
+            for ch in changes {
+                let row_id = ch.row_id;
+                match (&ch.old, &ch.new) {
+                    (None, None) => continue,
+                    (Some(o), Some(n)) if o == n => continue,
+                    (None, Some(n)) => {
+                        live_add_ids.push(row_id);
+                        if n.overflow_any {
+                            ov_add_ids.push(row_id);
+                        }
+                        for k in &n.keys {
+                            key_adds.entry(k).or_default().push(row_id);
+                        }
+                    }
+                    (Some(o), None) => {
+                        live_del_ids.push(row_id);
+                        if o.overflow_any {
+                            ov_del_ids.push(row_id);
+                        }
+                        for k in &o.keys {
+                            key_dels.entry(k).or_default().push(row_id);
+                        }
+                    }
+                    (Some(o), Some(n)) => {
+                        if o.overflow_any && !n.overflow_any {
+                            ov_del_ids.push(row_id);
+                        } else if !o.overflow_any && n.overflow_any {
+                            ov_add_ids.push(row_id);
+                        }
+                        diff_sorted_keys(&o.keys, &n.keys, |is_add, k| {
+                            if is_add {
+                                key_adds.entry(k).or_default().push(row_id);
+                            } else {
+                                key_dels.entry(k).or_default().push(row_id);
+                            }
+                        });
+                    }
+                }
+                self.row_entries = self.row_entries.saturating_add(1);
+                dirty_ids.push(row_id);
                 applied += 1;
+            }
+            if !live_add_ids.is_empty() {
+                let bm = PBitmap::from_sorted(live_add_ids);
+                let d = Self::apply_signed_bitmap_add_batch(
+                    &mut self.live_ins,
+                    &mut self.live_del,
+                    &bm,
+                );
+                self.adjust_approx_bytes(d);
+            }
+            if !live_del_ids.is_empty() {
+                let bm = PBitmap::from_sorted(live_del_ids);
+                let d = Self::apply_signed_bitmap_del_batch(
+                    &mut self.live_ins,
+                    &mut self.live_del,
+                    &bm,
+                );
+                self.adjust_approx_bytes(d);
+            }
+            if !ov_add_ids.is_empty() {
+                let bm = PBitmap::from_sorted(ov_add_ids);
+                let d = Self::apply_signed_bitmap_add_batch(
+                    &mut self.overflow_any_add,
+                    &mut self.overflow_any_del,
+                    &bm,
+                );
+                self.adjust_approx_bytes(d);
+            }
+            if !ov_del_ids.is_empty() {
+                let bm = PBitmap::from_sorted(ov_del_ids);
+                let d = Self::apply_signed_bitmap_del_batch(
+                    &mut self.overflow_any_add,
+                    &mut self.overflow_any_del,
+                    &bm,
+                );
+                self.adjust_approx_bytes(d);
+            }
+            for (k, ids) in key_dels {
+                let mut del_bm = PBitmap::from_sorted(ids);
+                if self.add.get(k).is_some() {
+                    let mut cancelled = PBitmap::new();
+                    let mut removed_key = false;
+                    self.add.update(k.clone(), |opt| {
+                        let Some(bm) = opt else {
+                            return (None, ());
+                        };
+                        let inter = bm.and(&del_bm);
+                        if inter.is_empty() {
+                            return (Some(bm.clone()), ());
+                        }
+                        let rem = bm.andnot(&inter);
+                        cancelled = inter;
+                        if rem.is_empty() {
+                            removed_key = true;
+                            (None, ())
+                        } else {
+                            (Some(rem), ())
+                        }
+                    });
+                    if removed_key {
+                        self.add.remove(k);
+                    }
+                    if !cancelled.is_empty() {
+                        let freed = if removed_key {
+                            k.heap_bytes() + 64 + cancelled.len().saturating_sub(1) * 4
+                        } else {
+                            cancelled.len() * 4
+                        };
+                        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+                        del_bm = del_bm.andnot(&cancelled);
+                    }
+                }
+                if !del_bm.is_empty() {
+                    let mut added_bytes = 0u64;
+                    self.del.update(k.clone(), |opt| match opt {
+                        Some(existing) => {
+                            let old_len = existing.len();
+                            let merged = existing.or(&del_bm);
+                            added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
+                            (Some(merged), ())
+                        }
+                        None => {
+                            added_bytes = k
+                                .heap_bytes()
+                                .saturating_add(64)
+                                .saturating_add(del_bm.len().saturating_sub(1).saturating_mul(4));
+                            (Some(del_bm), ())
+                        }
+                    });
+                    self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
+                }
+            }
+            for (k, ids) in key_adds {
+                let mut add_bm = PBitmap::from_sorted(ids);
+                if self.del.get(k).is_some() {
+                    let mut cancelled = PBitmap::new();
+                    let mut removed_key = false;
+                    self.del.update(k.clone(), |opt| {
+                        let Some(bm) = opt else {
+                            return (None, ());
+                        };
+                        let inter = bm.and(&add_bm);
+                        if inter.is_empty() {
+                            return (Some(bm.clone()), ());
+                        }
+                        let rem = bm.andnot(&inter);
+                        cancelled = inter;
+                        if rem.is_empty() {
+                            removed_key = true;
+                            (None, ())
+                        } else {
+                            (Some(rem), ())
+                        }
+                    });
+                    if removed_key {
+                        self.del.remove(k);
+                    }
+                    if !cancelled.is_empty() {
+                        let freed = if removed_key {
+                            k.heap_bytes() + 64 + cancelled.len().saturating_sub(1) * 4
+                        } else {
+                            cancelled.len() * 4
+                        };
+                        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+                        add_bm = add_bm.andnot(&cancelled);
+                    }
+                }
+                if !add_bm.is_empty() {
+                    let mut added_bytes = 0u64;
+                    self.add.update(k.clone(), |opt| match opt {
+                        Some(existing) => {
+                            let old_len = existing.len();
+                            let merged = existing.or(&add_bm);
+                            added_bytes = merged.len().saturating_sub(old_len).saturating_mul(4);
+                            (Some(merged), ())
+                        }
+                        None => {
+                            added_bytes = k
+                                .heap_bytes()
+                                .saturating_add(64)
+                                .saturating_add(add_bm.len().saturating_sub(1).saturating_mul(4));
+                            (Some(add_bm), ())
+                        }
+                    });
+                    self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
+                }
+            }
+            if applied > 0 {
+                self.note_ts(ts);
+                self.record_dirty_bitmap(ts, PBitmap::from_sorted(dirty_ids));
+            }
+        } else {
+            let mut dirty = PBitmap::new();
+            for ch in changes {
+                if self.apply_row_change_no_dirty(ch) {
+                    dirty.insert(ch.row_id);
+                    applied += 1;
+                }
+            }
+            if applied > 0 {
+                self.note_ts(ts);
+                self.record_dirty_bitmap(ts, dirty);
             }
         }
         applied

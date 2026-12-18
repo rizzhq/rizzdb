@@ -1641,6 +1641,14 @@ pub(crate) fn open(
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
+    // Reclaim any preallocated leftover WAL spare segments before replay spills runs or index
+    // segments so recovery after an `ENOSPC` crash does not fail while dead spare space sits on
+    // disk. Spare files are never referenced by any manifest or WAL record.
+    for name in plan.names() {
+        if rizzdb_log::wal::is_spare_name(name) {
+            let _ = vfs.remove(name);
+        }
+    }
     let checkpointer = plan.checkpointer(vfs.clone());
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     // lock: rank::MANIFEST (recovery checkpointer)

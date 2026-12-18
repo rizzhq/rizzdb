@@ -156,6 +156,10 @@ pub struct Txn<'e> {
     /// Private disk-backed write set spilled when `writes_bytes` exceeds
     /// `EngineConfig::write_set_spill_bytes` (`ADR-0081`).
     pub(crate) spilled: Option<Box<spill::SpilledWriteSet>>,
+    /// Committed row pre-images already read during `Txn::delete` on tables with bitmap or JSON
+    /// bitmap indexes, avoiding a redundant `multi_get` in `Txn::prepare_derived_indexes`.
+    /// Cleared on spill so memory stays bounded.
+    pub(crate) delete_preimages: BTreeMap<(TableId, RowId), Row>,
     /// Primary keys of the write set's rows (its `Insert`, `Update` and
     /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
     /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
@@ -331,6 +335,7 @@ impl<'e> Txn<'e> {
             writes_bytes: 31,
             total_write_bytes: 31,
             spilled: None,
+            delete_preimages: BTreeMap::new(),
             own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,
@@ -670,6 +675,7 @@ impl<'e> Txn<'e> {
             .spilled
             .get_or_insert_with(|| Box::new(spill::SpilledWriteSet::new(vfs, txn_id)));
         spilled.spill(&mut self.writes, &mut self.own_keys)?;
+        self.delete_preimages.clear();
         self.writes_bytes = 31;
         self.write_mem_guard.clear();
         Ok(())
