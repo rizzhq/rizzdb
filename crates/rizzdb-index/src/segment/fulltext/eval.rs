@@ -1563,7 +1563,7 @@ mod tests {
     use rizzdb_log::SimVfs;
     use rizzdb_log::files::FileId;
 
-    use crate::fts::{FtsIndex, FtsInsertScratch, PreparedFtsDoc};
+    use crate::fts::{FtsInsertScratch, PreparedFtsDoc};
     use crate::segment::cache::NoopSegmentCache;
 
     use super::*;
@@ -1573,7 +1573,7 @@ mod tests {
     };
 
     #[test]
-    fn fts_segments_parity_with_legacy_and_64bit_row_ids() {
+    fn fts_segments_parity_across_layers_and_64bit_row_ids() {
         let vfs = SimVfs::new(0xF75_0001);
         let idx = IndexId::new(1);
         let tbl = TableId::new(1);
@@ -1581,7 +1581,7 @@ mod tests {
         let cache: Arc<dyn crate::segment::cache::SegmentCache> = Arc::new(NoopSegmentCache);
         let res = Unmetered { micros: 0 };
 
-        // 1. Build a corpus in BOTH legacy `FtsIndex` and `FtsBulkBuilder64` -> base `.seg`.
+        // 1. Build a corpus in BOTH an in-memory `FtsDelta` and `FtsBulkBuilder64` -> base `.seg`.
         let corpus = [
             (
                 0u64,
@@ -1614,12 +1614,31 @@ mod tests {
                 "noise cancelling studio monitor headphones",
             ),
         ];
-        let mut legacy = FtsIndex::new();
+        let mut ref_delta = FtsDelta::empty();
+        let mut ref_scratch = FtsInsertScratch::default();
         let mut bulk = FtsBulkBuilder64::new();
         for &(id, title, body) in &corpus {
-            legacy.insert_doc(id as u32, title, body);
+            ref_delta.apply_row_change(
+                Timestamp::new(1),
+                &FtsRowChange {
+                    row_id: id,
+                    old_doc_len: None,
+                    new_doc: Some(PreparedFtsDoc::from_text(title, body, &mut ref_scratch)),
+                },
+            );
             bulk.add_doc(id, title, body);
         }
+        let ref_snap = FtsSnapshot {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: ref_delta,
+            lower: Timestamp::new(1),
+            upper: Timestamp::new(1),
+        };
         let shard = bulk.into_sorted_shard();
         let base_ref = write_fts_shards_to_segment(
             &vfs,
@@ -1670,9 +1689,10 @@ mod tests {
             "\"quantum lattice\"",
             "\"oled display\"",
         ] {
-            let l_res = legacy.search(q, None, 10, &res).unwrap();
+            let l_res = ref_snap.search(q, None, 10, &res).unwrap();
             let s_res = snap.search(q, None, 10, &res).unwrap();
             assert_eq!(s_res.total_hits, l_res.total_hits, "query={q}");
+            assert!(s_res.total_hits > 0, "expected hits for query={q}");
             assert_eq!(
                 s_res.used_typo_fallback, l_res.used_typo_fallback,
                 "query={q}"
@@ -1680,7 +1700,7 @@ mod tests {
             let l_top: Vec<(u64, u32)> = l_res
                 .top_docs
                 .iter()
-                .map(|&(d, s)| (u64::from(d), s.to_bits()))
+                .map(|&(d, s)| (d, s.to_bits()))
                 .collect();
             let s_top: Vec<(u64, u32)> = s_res
                 .top_docs

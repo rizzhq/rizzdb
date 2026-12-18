@@ -79,8 +79,8 @@ flowchart TB
 | `crates/rizzdb-log` | `Vfs` / `StdVfs` / `SimVfs`, CRC-32C checksums, logical WAL writer/reader, manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. | Depends only on `rizzdb-core`. |
 | `crates/rizzdb-sync` | Concurrency foundation: `loom`/`shuttle` sync switch, lock classes/ranks/stats, `Clock` seam, published-root cell, commit stream. | Depended on only by `rizzdb-txn` and `rizzdb-index`. |
 | `crates/rizzdb-lsm` | Immutable run-file formats (row, key, ordered-index, columnar), typed column encodings, LZ4/FSST compression, Bloom filters, `BlockCache`, bounded `RunFiles` cache, delta memtable, `KeyLog`, flush and leveled compaction logic. | Stateless with respect to transactions and locks; depends on `rizzdb-core`, `rizzdb-log`. |
-| `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, inverted FTS index, dynamic JSON path bitmap index, `.idx` persistence, synchronous representation framework. | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
-| `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, per-table authorities, background maintenance & `Executor`, online backup, direct-run bulk load, FTS/JSON-bitmap store lifecycles. | Owns publication, locks, pins, and horizons across storage and index crates. |
+| `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, and manifest-registered `.seg` segment formats, bounded signed deltas, merges, and block-cached evaluators for bitmap/facet, dynamic JSON path bitmap, and 64-bit full-text indexes (`ADR-0083`). | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
+| `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, per-table authorities, background maintenance & `Executor`, online backup, direct-run bulk load, and manifest-registered segment stores for bitmap, JSON path, and full-text indexes. | Owns publication, locks, pins, and horizons across storage and index crates. |
 | `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser, `CatalogLookup` seam, metadata describer (statement descriptions read the bound plan), the one binder (`SqlBinder`) and type coercer to the typed IR (`BoundSelect`, `TypedExpr`), the `BindScope` namespace that alone implements the `FROM` clause's scoping rules (ADR-0068), the grouping rules and the `AggregatePlan` every grouped `SELECT` runs from (ADR-0069), the row binder every DML expression (`DEFAULT`, `CHECK`, `SET`, `RETURNING`, `ON CONFLICT`) binds through (`row_bind`, ADR-0062), and the `Limit` table every frontend bound is checked through (ADR-0066). Its entry is `parse(sql) -> Parsed` and `bind(&Parsed, catalog, param types) -> BoundStatement`: a query binds once with parameters as `Param` nodes and every node of a final type (`check_final_types`, ADR-0079). DDL and maintenance statements come out of `Parsed::utility()` as plain data (`utility::Utility`). The syntax tree is private to the crate, so names are resolved here only. | Depends solely on `rizzdb-core`. |
 | `crates/rizzdb-exec` | The query engine (ADR-0079): the scalar functions and regex engine (`funcs`, taking `rizzdb_core::ctx::Resources`, ADR-0080) and the access-path cost model (`cost`); `prepare(&BoundStatement)` turns a bound statement into a `Prepared` plan executed with parameter values, a `QueryCtx` (ADR-0080) and a `Storage`, streaming result batches, never re-parsing or re-binding. A table scan's access path (primary-key points and ranges, ordered-index ranges and `IN` sets, index extremes for `ORDER BY key LIMIT n`, bitmap and JSON-path bitmap candidates, full-text matches and top-K pages, and table scans with pushed value ranges) is chosen at execution from the parameter values and the snapshot's indexes and estimates; grouped and ungrouped aggregates fold on the column kernels (`aggregator`, `distinct`, `kernels`), inner, left, semi and anti joins of tables, derived tables and table functions run as hash and lookup joins over each input's plan, in an order chosen at execution from row estimates; `WITH` items are planned where they are read, `UNION` arms as one source, subqueries that read no outer row once per execution with their values substituted into the plan, correlated `[NOT] EXISTS` and `IN` conjuncts as semi- and anti-joins (`decorrelate`), and the other correlated subqueries (including `IN`, those under `CASE`, `AND` and `OR`, which run only where their branch is taken, and those in aggregate arguments and `UNION` arms) once per distinct outer value with the outer columns as parameters (`subquery`); `prepare_write` plans `INSERT`, `UPDATE` and `DELETE` as write nodes over a child plan (`dml`) that write through the `Writer` trait, completing rows with defaults, type bounds and `CHECK`s, resolving `ON CONFLICT` by the primary key or a unique index, projecting `RETURNING`, and enforcing foreign keys and their `ON DELETE`/`ON UPDATE` actions (`fk`); `cache` holds prepared plans by statement text, parameter types and catalog version, an unprepared `UPDATE` or `DELETE` shares one plan with every write that differs from it only in the literals it compares columns with or assigns (those become parameters when binding types them as the literals' own types), a write's target rows carry the row ids its single-table read found, `Prepared::explain` prints the plan with the read the parameter values choose (ADR-0086), which `EXPLAIN`, `EXPLAIN ANALYZE` and the query stats of a routed statement report, and its reads count the profile's scan, point-read and ordered-read phases and counters. Every `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE` and `DELETE` runs on it. | Depends on `rizzdb-core`, `rizzdb-sql` and `rizzdb-txn` (its `Storage` and `Writer` traits are implemented for `Txn`); `rizzdb-query` routes statements to it. |
 | `crates/rizzdb-query` | The SQL entry points (`execute_sql*`, `prepare_sql`, `PreparedSql`: parse, bind, and run on `rizzdb-exec` through its plan cache; ADR-0087), DDL and transaction statements, the facet API (`facets`, `facet_rows*`), `QueryMemoryPool` and query control, the row-constraint checks of bulk loads and `COPY`, and the virtual `pg_catalog` / `information_schema` as `Storage` sources. | Bridges `rizzdb-sql`, `rizzdb-exec` and `rizzdb-txn`. |
@@ -198,14 +198,14 @@ tables they touch.
 
 ### Trees & Source Order
 
-An LSM table consists of up to three families of immutable trees, plus optional derived sidecar
-indexes fed from the same commit stream:
+An LSM table consists of up to three families of immutable trees, plus optional derived
+manifest-registered segmented indexes fed from the same commit stream
+([ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)):
 
 ```mermaid
 flowchart LR
     commit["Published Commit Stream"] --> mem["Active Memtable (Delta Log / KeyLog)"]
-    commit --> syncIdx["Sync Bitmap Indexes (pmap / pbitmap)"]
-    commit --> sidecars["FTS & JSON Bitmap Overlays"]
+    commit --> segDeltas["Bounded Index Deltas (Bitmap, JSON Path, Full-Text)"]
 
     subgraph TableTrees["Per-Table LSM Trees (Rows, optional Keys, Ordered Indexes)"]
         mem -->|"freeze"| frozen["Frozen Memtables"]
@@ -215,13 +215,12 @@ flowchart LR
 
     subgraph Disk["On-Disk Files via Vfs (CRC-32C + RZ* Headers)"]
         l16 --> runFiles["{id}.run (Row or Column Format 2)"]
-        syncIdx -->|"checkpoint"| idxFiles["{id}.idx"]
-        sidecars -->|"checkpoint / close"| sidecarFiles["fts-{id}.fts / jbm-{id}.jbm"]
+        segDeltas -->|"flush / merge / checkpoint"| segFiles["{id}.seg (Bitmap, JSON, 64-bit FTS)"]
         manifest["MANIFEST-* Edit Log & wal-*.log"]
     end
 
     runFiles -.->|"referenced by FileRef"| manifest
-    idxFiles -.->|"referenced by FileRef"| manifest
+    segFiles -.->|"referenced by IndexSegmentRef"| manifest
 ```
 
 - `Tree::Rows` — `RowId.sequence` → versioned row image (or partial-column patch,
@@ -315,9 +314,9 @@ RizzDB provides four index families, all enforcing exact MVCC snapshot isolation
 | Index Family | SQL Syntax | Storage & Maintenance | Query Capabilities |
 | --- | --- | --- | --- |
 | **Ordered** ([ADR-0029](adr/0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](adr/0030-online-index-build-and-representation-drops.md)) | `USING ORDERED (c1 ASC, c2 DESC)` / `UNIQUE` | LSM `Tree::Index(id)` stored and compacted with the table; online background build (`IndexBuildState`) with catch-up before publication. | Equality prefix, range scans, `IN`-list multi-seeks, `UNIQUE` enforcement, `ORDER BY ... LIMIT` pushdown. |
-| **Bitmap / Facet** ([ADR-0031](adr/0031-bitmap-dirty-only-on-change.md), [ADR-0032](adr/0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](adr/0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0044](adr/0044-a-facet-request-s-range-answered-by-a-banded.md)) | `USING BITMAP (cat, brand, price BANDS (...))` | Persistent copy-on-write roaring-bitmap structures (`pmap`/`pbitmap`) updated synchronously in publish; dirty only when indexed value changes; persisted as `<id>.idx`. | Multi-column `AND`/`OR` candidate filtering, disjunctive facet counts, numeric range bands. |
-| **Full-Text Search** ([ADR-0046](adr/0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0052](adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md)) | `USING FULLTEXT (title, body, specs)` | Inverted roaring-bitmap + per-document term frequencies over `TEXT` and `JSON` (`columns[0]` 2× title boost); lazy-loaded CRC-32C-checked `fts-<id>.fts` sidecar; recent-commit MVCC overlay + snapshot fallback. | Exact Okapi BM25 with Block-Max WAND top-K, `"exact phrase"`, edit-distance-1 typo fallback, SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`. |
-| **Dynamic JSON Path Bitmap** ([ADR-0049](adr/0049-json-dynamic-subcolumns-sql-path-expressions-and.md)) | `IndexKind::JsonBitmap` | Roaring bitmaps keyed by `(dot_path, typed_scalar)` over a `JSON` column; persisted `jbm-<id>.jbm` sidecar; cardinality-overflow and recent-commit MVCC rechecks. | Selective JSON path equality/range predicates and dynamic JSON facet counts. |
+| **Bitmap / Facet** ([ADR-0031](adr/0031-bitmap-dirty-only-on-change.md), [ADR-0032](adr/0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](adr/0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0044](adr/0044-a-facet-request-s-range-answered-by-a-banded.md), [ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)) | `USING BITMAP (cat, brand, price BANDS (...))` | Manifest-registered base + delta `.seg` files (32 KiB CRC-32C blocks cached in `BlockCache`) with bounded in-memory signed `pmap`/`pbitmap` deltas; flushed and merged in the background without rebuilding on crash. | Multi-column `AND`/`OR` candidate filtering, disjunctive facet counts, numeric range bands. |
+| **Full-Text Search** ([ADR-0046](adr/0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0052](adr/0052-sql-full-text-search-predicates-and-bm25-ranking.md), [ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)) | `USING FULLTEXT (title, body, specs)` | Manifest-registered base + delta `.seg` files with native 64-bit `RowId` postings, chunked doc-length blocks, and front-coded dictionary blocks served through `BlockCache` (`columns[0]` 2× title boost); bounded in-memory signed delta + per-txn MVCC overlay. | Exact Okapi BM25 with Block-Max WAND top-K, `"exact phrase"`, edit-distance-1 typo fallback, SQL `fts_match` / `MATCH ... AGAINST` / `bm25()`. |
+| **Dynamic JSON Path Bitmap** ([ADR-0049](adr/0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)) | `IndexKind::JsonBitmap` | Manifest-registered base + delta `.seg` files keyed by `(dot_path, typed_scalar)` over a `JSON` column with native 64-bit `RowId` bitmaps served through `BlockCache`; bounded in-memory signed delta and exact MVCC rechecks. | Selective JSON path equality/range predicates and dynamic JSON facet counts. |
 
 ## 7. Durability, On-Disk Layout, Maintenance & Backup
 
@@ -327,20 +326,19 @@ Every binary file in a database directory follows the unified `RZ*` magic-header
 format version byte at offset 7 and end-to-end CRC-32C checksums
 ([ADR-0018](adr/0018-wal-v2-manifest-v2-and-io.md),
 [ADR-0036](adr/0036-manifest-edit-log.md),
-[ADR-0053](adr/0053-unified-rz-on-disk-magic-headers-and-format.md)). Unknown or older format
+[ADR-0053](adr/0053-unified-rz-on-disk-magic-headers-and-format.md),
+[ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)). Unknown or older format
 versions fail fast with `Error::UnsupportedFormat`.
 
 | File Pattern | Header Magic | Role |
 | --- | --- | --- |
 | `LOCK` | — | Exclusive directory lock preventing concurrent opens ([ADR-0038](adr/0038-vfs-directory-lock-and-export.md)). |
-| `MANIFEST-<n:020>` | `RZMAN\0\0\x09` | Append-only manifest edit log (periodic compacted snapshots) recording live file references (`FileRef { id, len, footer_crc }`), LSM levels, per-table `replay_from` watermarks, and file-id leases. |
+| `MANIFEST-<n:020>` | `RZMAN\0\0\x09` | Append-only manifest edit log (periodic compacted snapshots) recording live file references (`FileRef { id, len, footer_crc }`), LSM levels, derived `index_segments`, per-table and per-index `replay_from` watermarks, and file-id leases. |
 | `wal-<ts:020>.log` | `RZWAL\0\0\x07` | Logical write-ahead log segments (default 64 MiB; optional preallocation) carrying committed DML and DDL records. |
 | `<id:020>.sys` | `RZSYS\0\0\x01` | System component: catalog history and `next_txn_id` (32 B `RZFT` footer). |
 | `<id:020>.tbl` | `RZTBL\0\0\x01` | Full-state table component snapshot (32 B `RZFT` footer). |
 | `<id:020>.run` | `RZRUN\0\0\x01` | Immutable LSM run file — row, key, ordered-index, or columnar (64 B `RZRF` footer). |
-| `<id:020>.idx` | `RZIDX\0\0\x02` | Persisted bitmap index snapshot (32 B `RZFT` footer). |
-| `fts-<id:08>.fts` | `RZFTS\0\0\x04` | Derived full-text index file (rebuilt automatically if missing, stale, or corrupted). |
-| `jbm-<id:08>.jbm` | `RZJBM\0\0\x01` | Derived JSON path bitmap index file (rebuilt automatically if missing, stale, or corrupted). |
+| `<id:020>.seg` | `RZSEG\0\0\x01` | Immutable derived index segment file — bitmap/facet, dynamic JSON path bitmap, or 64-bit full-text (48 B `RZSF` footer). |
 | `lost-*.report` / `.done` | `RZLOST\0\x01` | Recorded recovery loss report when operator policy stops before a corrupted WAL tail. |
 
 Immutable `<id:020>.<ext>` files are written in place, synced, and only become live when referenced
@@ -352,13 +350,14 @@ manifest holds drop.
 On `Engine::open`:
 1. Acquire `LOCK` and locate the newest valid `MANIFEST-*` (falling back past an incomplete
    tail edit or torn newer manifest).
-2. Validate every referenced `.sys`, `.tbl`, `.run`, and `.idx` file against its `FileRef` length
-   and footer CRC.
-3. Replay WAL segments from `min(replay_from)` across tables, validating record integrity and
-   reconstructing in-memory catalog, memtables, and synchronous indexes.
-4. Load `.fts` and `.jbm` sidecars when `persisted_ts == visible_ts`, or rebuild them from
-   authoritative table storage.
-5. Delete unreferenced orphan files.
+2. Validate every referenced `.sys`, `.tbl`, `.run`, and `.seg` file against its `FileRef` length
+   and footer CRC (reading only footers and metadata sections; data blocks load lazily via
+   `BlockCache`).
+3. Replay WAL segments from `min(replay_from)` across tables and derived index segments, validating
+   record integrity and reconstructing in-memory catalog, memtables, and index deltas (spilling to
+   bounded delta `.seg` files if the replayed tail exceeds the delta threshold, with no full index
+   rebuild).
+4. Delete unreferenced orphan files.
 
 ### Background Maintenance & Online Backup
 

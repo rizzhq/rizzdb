@@ -18,10 +18,10 @@ use rizzdb_log::Vfs;
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::IndexSegmentRef;
 
-use crate::file::PositionHeader;
 use crate::pbitmap::Candidates;
 use crate::segment::bitmap::{
     BitmapBlock, BitmapSegmentReader, BitmapSegmentWriter, BlockIndexEntry, Polarity,
+    PositionHeader,
 };
 use crate::segment::delta::BitmapDelta;
 

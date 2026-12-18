@@ -17,19 +17,28 @@ use rizzdb_core::{
     Bands, Column, ColumnId, DataType, F64, IndexDef, IndexId, IndexKind, Json, PhysicalType, Row,
     TableDef, TableId, TextFilter, Timestamp, Value, ValueRange,
 };
-use rizzdb_index::file::{IndexFileExpect, IndexFileHeader, read_index_file, write_index_file};
-use rizzdb_index::fts::FtsIndex;
-use rizzdb_index::json_bitmap::JsonBitmapIndex;
-use rizzdb_index::shared::{IndexShared, IndexStats};
-use rizzdb_index::writer::{IndexWriter, LoadedIndexWriter};
-use rizzdb_log::codec::{Reader, decode_record, encode_record};
-use rizzdb_log::files::{
-    FileId, FileKind, FileRef, HEADER_LEN as SMALL_HEADER_LEN, SMALL_FOOTER_LEN,
-    SMALL_FOOTER_MAGIC, SmallFooter, encode_header, file_name,
+use rizzdb_index::fts::FtsInsertScratch;
+use rizzdb_index::pbitmap::Candidates;
+use rizzdb_index::segment::bitmap::{
+    BitmapSegmentExpect, BitmapSegmentReader, FOOTER_LEN as SEG_FOOTER_LEN, PositionHeader,
 };
+use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
+use rizzdb_index::segment::eval::BitmapSnapshot;
+use rizzdb_index::segment::fulltext::{
+    FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader, FtsSnapshot,
+    flush_fts_delta_to_segment, prepare_fts_doc,
+};
+use rizzdb_index::segment::json_bitmap::{
+    JsonBitmapDelta, JsonBitmapSegmentReader, JsonBitmapSnapshot, JsonRowChange, JsonSegmentExpect,
+    PreparedJsonKeySet, flush_json_delta_to_segment,
+};
+use rizzdb_index::segment::merge::flush_delta_to_segment;
+use rizzdb_log::codec::{Reader, decode_record, encode_record};
+use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 use rizzdb_log::manifest::{
-    DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, LsmEntry, LsmTree, MANIFEST_V9_MAGIC,
-    ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry, TableComponent,
+    DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, IndexSegmentRef, LsmEntry, LsmTree,
+    MANIFEST_V9_MAGIC, ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry,
+    TableComponent,
 };
 use rizzdb_log::wal::{
     HEADER_LEN as WAL_HEADER_LEN, SEGMENT_FORMAT, SEGMENT_MAGIC, SegmentHeader, frames_end,
@@ -587,177 +596,209 @@ pub fn fuzz_lsm_run_bytes(data: &[u8]) {
     }
 }
 
-fn patch_fts_v5_crcs(data: &[u8]) -> Option<Vec<u8>> {
-    const HEADER_LEN: usize = 12;
-    const FOOTER_LEN: usize = 76;
-    const MAGIC_V5: &[u8; 8] = b"RZFTS\0\0\x05";
-    const BLOCK_BLOOM_BYTES: usize = 128;
-
-    if data.len() < HEADER_LEN + FOOTER_LEN {
+fn patch_seg_envelope_crcs(data: &[u8]) -> Option<Vec<u8>> {
+    let magic = FileKind::IndexSegment.magic();
+    if data.len() < magic.len() + SEG_FOOTER_LEN {
         return None;
     }
     let mut out = data.to_vec();
-    out[0..8].copy_from_slice(MAGIC_V5);
-    out[8..12].copy_from_slice(&5u32.to_le_bytes());
+    out[..magic.len()].copy_from_slice(&magic);
 
-    let f_off = out.len() - FOOTER_LEN;
-    out[f_off + 56..f_off + 64].copy_from_slice(MAGIC_V5);
-    out[f_off + 64..f_off + 68].copy_from_slice(&5u32.to_le_bytes());
-
-    let dl_len = u32::from_le_bytes(out[f_off + 24..f_off + 28].try_into().expect("4")) as usize;
-    let dl_off = u64::from_le_bytes(out[f_off + 28..f_off + 36].try_into().expect("8")) as usize;
-    let dict_blocks =
-        u32::from_le_bytes(out[f_off + 40..f_off + 44].try_into().expect("4")) as usize;
-    let idx_off = u64::from_le_bytes(out[f_off + 44..f_off + 52].try_into().expect("8")) as usize;
-    let idx_len = u32::from_le_bytes(out[f_off + 52..f_off + 56].try_into().expect("4")) as usize;
-    let sparse_dl = u32::from_le_bytes(out[f_off + 68..f_off + 72].try_into().expect("4")) as usize;
-
-    // Patch dense doc_lengths CRC.
-    if let Some(dl_bytes) = dl_len.checked_mul(2).and_then(|n| n.checked_add(4))
-        && dl_off >= HEADER_LEN
-        && dl_off.checked_add(dl_bytes).is_some_and(|end| end <= f_off)
-    {
-        let body_end = dl_off + dl_bytes - 4;
-        let crc = crc32c(&out[dl_off..body_end]);
-        out[body_end..dl_off + dl_bytes].copy_from_slice(&crc.to_le_bytes());
-
-        // Patch optional sparse doc_lengths CRC.
-        if sparse_dl > 0
-            && let Some(sp_bytes) = sparse_dl.checked_mul(6).and_then(|n| n.checked_add(4))
-        {
-            let sp_off = dl_off + dl_bytes;
-            if sp_off.checked_add(sp_bytes).is_some_and(|end| end <= f_off) {
-                let sp_end = sp_off + sp_bytes - 4;
-                let sp_crc = crc32c(&out[sp_off..sp_end]);
-                out[sp_end..sp_off + sp_bytes].copy_from_slice(&sp_crc.to_le_bytes());
-            }
-        }
+    let f_off = out.len() - SEG_FOOTER_LEN;
+    let meta_off = u64::from_le_bytes(out[f_off..f_off + 8].try_into().expect("8")) as usize;
+    let meta_len = u32::from_le_bytes(out[f_off + 8..f_off + 12].try_into().expect("4")) as usize;
+    if meta_off >= magic.len() && meta_off.checked_add(meta_len) == Some(f_off) {
+        let meta_crc = crc32c(&out[meta_off..f_off]);
+        out[f_off + 12..f_off + 16].copy_from_slice(&meta_crc.to_le_bytes());
     }
-
-    // Patch dictionary blocks + sparse index CRC.
-    if idx_len >= 4 && idx_off >= HEADER_LEN && idx_off.checked_add(idx_len) == Some(f_off) {
-        let idx_body = idx_len - 4;
-        let mut pos = 0usize;
-        let mut block_spans = Vec::new();
-        for _ in 0..dict_blocks.min(1024) {
-            let Some(tlen_slice) = out.get(idx_off + pos..idx_off + pos + 2) else {
-                break;
-            };
-            if pos + 2 > idx_body {
-                break;
-            }
-            let tlen = u16::from_le_bytes([tlen_slice[0], tlen_slice[1]]) as usize;
-            pos += 2;
-            let Some(entry_end) = pos
-                .checked_add(tlen)
-                .and_then(|p| p.checked_add(12 + BLOCK_BLOOM_BYTES))
-            else {
-                break;
-            };
-            if entry_end > idx_body {
-                break;
-            }
-            let meta_at = idx_off + pos + tlen;
-            let b_off =
-                u64::from_le_bytes(out[meta_at..meta_at + 8].try_into().expect("8")) as usize;
-            let b_len =
-                u32::from_le_bytes(out[meta_at + 8..meta_at + 12].try_into().expect("4")) as usize;
-            block_spans.push((b_off, b_len));
-            pos = entry_end;
-        }
-        for (b_off, b_len) in block_spans {
-            if b_len >= 6
-                && b_off >= HEADER_LEN
-                && b_off.checked_add(b_len).is_some_and(|end| end <= idx_off)
-            {
-                let b_end = b_off + b_len - 4;
-                let bcrc = crc32c(&out[b_off..b_end]);
-                out[b_end..b_off + b_len].copy_from_slice(&bcrc.to_le_bytes());
-            }
-        }
-        let icrc = crc32c(&out[idx_off..idx_off + idx_body]);
-        out[idx_off + idx_body..f_off].copy_from_slice(&icrc.to_le_bytes());
-    }
-
-    let fcrc = crc32c(&out[f_off..f_off + 72]);
-    out[f_off + 72..f_off + 76].copy_from_slice(&fcrc.to_le_bytes());
+    out[f_off + 40..f_off + 44].copy_from_slice(b"RZSF");
+    let fcrc = crc32c(&out[f_off..f_off + 44]);
+    out[f_off + 44..f_off + 48].copy_from_slice(&fcrc.to_le_bytes());
     Some(out)
 }
 
-fn exercise_fts_index(idx: &FtsIndex) {
-    let _ = idx.doc_count();
-    let _ = idx.vocab_size();
-    let _ = idx.doc_len(0);
-    let _ = idx.doc_len(1);
-    let _ = idx.search("alpha", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
-    let _ = idx.search("wi*", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
-    let _ = idx.search("alphz", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 });
-    let _ = idx.search(
-        "\"alpha beta\"",
-        None,
-        5,
-        &rizzdb_core::ctx::Unmetered { micros: 0 },
-    );
-    let _ = idx.search_top_k(
-        "alpha beta",
-        None,
-        3,
-        &rizzdb_core::ctx::Unmetered { micros: 0 },
-    );
-    let _ = idx.suggest_terms("a", 5);
+fn seg_ref_from_footer(bytes: &[u8], is_base: bool, min_ts: Timestamp) -> Option<IndexSegmentRef> {
+    if bytes.len() < FileKind::IndexSegment.magic().len() + SEG_FOOTER_LEN {
+        return None;
+    }
+    let f_off = bytes.len() - SEG_FOOTER_LEN;
+    let row_count = u64::from_le_bytes(bytes[f_off + 16..f_off + 24].try_into().expect("8"));
+    let max_ts = Timestamp::new(u64::from_le_bytes(
+        bytes[f_off + 24..f_off + 32].try_into().expect("8"),
+    ));
+    let footer_crc = u32::from_le_bytes(bytes[f_off + 44..f_off + 48].try_into().expect("4"));
+    Some(IndexSegmentRef {
+        file: FileRef {
+            id: FileId(1),
+            len: bytes.len() as u64,
+            footer_crc,
+        },
+        is_base,
+        min_ts,
+        max_ts,
+        row_count,
+    })
 }
 
-/// Fuzzes `.fts` v5 (`RZFTS\0\0\x05`) segment decoding plus lazy dictionary block, posting+TF
-/// blob, lazy positions blob, phrase search, prefix, Levenshtein-1 typo automaton, and Block-Max
-/// WAND Okapi BM25 evaluation over raw and CRC32C-recomputed inputs.
+fn exercise_fts_segment(reader: Arc<FtsSegmentReader>) {
+    let meta = reader.meta();
+    let _ = meta.doc_count_delta;
+    let _ = meta.total_doc_len_delta;
+    let _ = reader.doc_len(0);
+    let _ = reader.doc_len(1);
+    let _ = reader.lookup_term("alpha");
+    let snap = FtsSnapshot {
+        index: meta.index,
+        table: meta.table,
+        columns: meta.columns.clone(),
+        base: if meta.is_base {
+            Some(Arc::clone(&reader))
+        } else {
+            None
+        },
+        deltas: if meta.is_base {
+            Vec::new()
+        } else {
+            vec![Arc::clone(&reader)]
+        },
+        frozen: Vec::new(),
+        active: FtsDelta::empty(),
+        lower: meta.lower_ts,
+        upper: meta.max_ts,
+    };
+    let res = rizzdb_core::ctx::Unmetered { micros: 0 };
+    let _ = snap.search("alpha", None, 5, &res);
+    let _ = snap.search("wi*", None, 5, &res);
+    let _ = snap.search("alphz", None, 5, &res);
+    let _ = snap.search("\"alpha beta\"", None, 5, &res);
+    let _ = snap.search_top_k("alpha beta", None, 3, &res);
+}
+
+fn try_decode_fts_seg(bytes: &[u8]) -> bool {
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    if write_sim_file(&vfs, &name, bytes).is_err() {
+        return false;
+    }
+    let cols = vec![ColumnId::new(1), ColumnId::new(2)];
+    for (is_base, min_ts) in [
+        (true, Timestamp::ZERO),
+        (true, Timestamp::new(1)),
+        (false, Timestamp::new(1)),
+    ] {
+        let Some(seg_ref) = seg_ref_from_footer(bytes, is_base, min_ts) else {
+            return false;
+        };
+        let expect = FtsSegmentExpect {
+            index: IndexId::new(1),
+            table: TableId::new(1),
+            columns: cols.clone(),
+            is_base,
+        };
+        if let Ok(reader) = FtsSegmentReader::open_uncached(&vfs, &seg_ref, &expect) {
+            exercise_fts_segment(Arc::new(reader));
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes and exercises a baseline full-text `.seg` seed, returning `true` if opened cleanly.
+pub fn decode_fts_seg_seed(data: &[u8]) -> bool {
+    try_decode_fts_seg(data)
+}
+
+/// Fuzzes full-text `.seg` (`RZSEG\0\0\x01`, `IndexSegmentFamily::Fulltext`) decoding plus
+/// dictionary block, 64-bit posting+TF blob, lazy positions blob, doc-length blocks, phrase
+/// search, prefix, Levenshtein-1 typo automaton, and Block-Max WAND Okapi BM25 evaluation over
+/// raw and CRC32C-recomputed inputs.
 pub fn fuzz_fts_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_DECODER_BYTES {
         return;
     }
-    if let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", data) {
-        exercise_fts_index(&idx);
-    }
-    if let Some(patched) = patch_fts_v5_crcs(data)
-        && let Ok((_, idx)) = FtsIndex::decode_with_ts("fuzz.fts", &patched)
-    {
-        exercise_fts_index(&idx);
+    let _ = try_decode_fts_seg(data);
+    if let Some(patched) = patch_seg_envelope_crcs(data) {
+        let _ = try_decode_fts_seg(&patched);
     }
 }
 
-fn exercise_jbm_index(idx: &JsonBitmapIndex) {
+fn exercise_jbm_segment(reader: Arc<JsonBitmapSegmentReader>) {
+    let meta = reader.meta();
+    let snap = JsonBitmapSnapshot {
+        index: meta.index,
+        table: meta.table,
+        column: meta.column,
+        base: if meta.is_base {
+            Some(Arc::clone(&reader))
+        } else {
+            None
+        },
+        deltas: if meta.is_base {
+            Vec::new()
+        } else {
+            vec![Arc::clone(&reader)]
+        },
+        frozen: Vec::new(),
+        active: JsonBitmapDelta::empty(),
+        lower: meta.lower_ts,
+        upper: meta.max_ts,
+    };
     let all = unbounded_range();
-    let _ = idx.stats();
-    let _ = idx.match_values(
+    let _ = snap.stats();
+    let _ = snap.match_values(
         "brand",
         &[Value::text("acme"), Value::Int64(1), Value::float(1.0)],
     );
-    let _ = idx.match_range("price", DataType::Int64, &all);
-    let _ = idx.match_range("tags", DataType::Text, &all);
-    let _ = idx.count_path("brand", idx.live_docs());
+    let _ = snap.match_range("price", DataType::Int64, &all);
+    let _ = snap.match_range("tags", DataType::Text, &all);
 }
 
-/// Fuzzes `.jbm` v1 (`RZJBM\0\0\x01`) dynamic JSON roaring-bitmap decoding and path/range/facet
-/// queries over raw and CRC32C-recomputed inputs.
+fn try_decode_jbm_seg(bytes: &[u8]) -> bool {
+    let vfs = SimVfs::new(1);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
+    if write_sim_file(&vfs, &name, bytes).is_err() {
+        return false;
+    }
+    for (is_base, min_ts) in [
+        (true, Timestamp::ZERO),
+        (false, Timestamp::new(1)),
+        (false, Timestamp::new(10)),
+    ] {
+        let Some(seg_ref) = seg_ref_from_footer(bytes, is_base, min_ts) else {
+            return false;
+        };
+        let expect = JsonSegmentExpect {
+            index: IndexId::new(1),
+            table: TableId::new(1),
+            column: ColumnId::new(1),
+            is_base,
+        };
+        if let Ok(reader) = JsonBitmapSegmentReader::open_uncached(&vfs, &seg_ref, &expect) {
+            exercise_jbm_segment(Arc::new(reader));
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes and exercises a baseline JSON path bitmap `.seg` seed, returning `true` if opened cleanly.
+pub fn decode_jbm_seg_seed(data: &[u8]) -> bool {
+    try_decode_jbm_seg(data)
+}
+
+/// Fuzzes JSON path bitmap `.seg` (`RZSEG\0\0\x01`, `IndexSegmentFamily::JsonBitmap`) decoding
+/// and path/value/range queries over raw and CRC32C-recomputed inputs.
 pub fn fuzz_jbm_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_DECODER_BYTES {
         return;
     }
-    if let Ok((_, idx)) = JsonBitmapIndex::decode_with_ts(data) {
-        exercise_jbm_index(&idx);
-    }
-    if data.len() >= 12 {
-        let mut patched = data.to_vec();
-        patched[0..8].copy_from_slice(b"RZJBM\0\0\x01");
-        let body_len = patched.len() - 4;
-        let crc = crc32c(&patched[..body_len]);
-        patched[body_len..].copy_from_slice(&crc.to_le_bytes());
-        if let Ok((_, idx)) = JsonBitmapIndex::decode_with_ts(&patched) {
-            exercise_jbm_index(&idx);
-        }
+    let _ = try_decode_jbm_seg(data);
+    if let Some(patched) = patch_seg_envelope_crcs(data) {
+        let _ = try_decode_jbm_seg(&patched);
     }
 }
 
-fn idx_expects() -> [IndexFileExpect; 2] {
+fn bitmap_seg_expects() -> [BitmapSegmentExpect; 2] {
     let unbanded_def = IndexDef {
         id: IndexId::new(1),
         name: "idx_cat_active".to_owned(),
@@ -787,100 +828,99 @@ fn idx_expects() -> [IndexFileExpect; 2] {
         kind: IndexKind::Bitmap {
             columns: vec![BitmapColumn {
                 column: ColumnId::new(3),
-                bands: Some(bands),
+                bands: Some(bands.clone()),
             }],
         },
     };
     [
-        IndexFileExpect {
+        BitmapSegmentExpect {
             def: unbanded_def,
-            data_types: vec![DataType::Text, DataType::Bool],
-            column_slots: 6,
-            replay_from: Timestamp::new(1_000),
-            max_codes: 1_024,
+            positions: vec![
+                PositionHeader {
+                    column: ColumnId::new(1),
+                    data_type: DataType::Text,
+                    bands: None,
+                },
+                PositionHeader {
+                    column: ColumnId::new(2),
+                    data_type: DataType::Bool,
+                    bands: None,
+                },
+            ],
         },
-        IndexFileExpect {
+        BitmapSegmentExpect {
             def: banded_def,
-            data_types: vec![DataType::Int64],
-            column_slots: 6,
-            replay_from: Timestamp::new(1_000),
-            max_codes: 1_024,
+            positions: vec![PositionHeader {
+                column: ColumnId::new(3),
+                data_type: DataType::Int64,
+                bands: Some(bands),
+            }],
         },
     ]
 }
 
-fn try_decode_idx(bytes: &[u8], expects: &[IndexFileExpect]) -> bool {
-    if bytes.len() < SMALL_HEADER_LEN + SMALL_FOOTER_LEN {
-        return false;
-    }
-    let footer_crc = u32::from_le_bytes(
-        bytes[bytes.len() - 4..]
-            .try_into()
-            .expect("4-byte footer crc"),
-    );
+fn try_decode_bitmap_seg(bytes: &[u8], expects: &[BitmapSegmentExpect]) -> bool {
     let vfs = SimVfs::new(1);
-    let name = file_name(FileId(1), FileKind::Index);
+    let name = file_name(FileId(1), FileKind::IndexSegment);
     if write_sim_file(&vfs, &name, bytes).is_err() {
         return false;
     }
-    let names = vec![name];
-    let fref = FileRef {
-        id: FileId(1),
-        len: bytes.len() as u64,
-        footer_crc,
-    };
-    let mut any_ok = false;
     for expect in expects {
-        if read_index_file(&vfs, &names, &fref, expect).is_ok() {
-            let defaults = vec![Value::Null; expect.data_types.len()];
-            let shared =
-                rizzdb_sync::sync::Arc::new(IndexShared::new(expect.def.clone(), defaults));
-            let stats = Arc::new(IndexStats::default());
-            if let Ok((writer, _)) =
-                LoadedIndexWriter::from_file(shared, stats, &vfs, &names, &fref, expect)
-            {
-                let _ = &writer;
-                #[cfg(not(loom))]
-                let _ = writer.root();
-                any_ok = true;
+        for (is_base, min_ts) in [(true, Timestamp::ZERO), (false, Timestamp::new(1))] {
+            let Some(seg_ref) = seg_ref_from_footer(bytes, is_base, min_ts) else {
+                return false;
+            };
+            if let Ok(reader) = BitmapSegmentReader::open_uncached(&vfs, &seg_ref, expect) {
+                let reader = Arc::new(reader);
+                let meta = reader.meta();
+                let snap = BitmapSnapshot {
+                    index: meta.index,
+                    table: meta.table,
+                    positions: expect.positions.clone(),
+                    base: if meta.is_base {
+                        Some(Arc::clone(&reader))
+                    } else {
+                        None
+                    },
+                    deltas: if meta.is_base {
+                        Vec::new()
+                    } else {
+                        vec![Arc::clone(&reader)]
+                    },
+                    frozen: Vec::new(),
+                    active: BitmapDelta::empty(expect.positions.len()),
+                    lower: meta.lower_ts,
+                    upper: meta.max_ts,
+                };
+                let _ = snap.live_rows_at_upper();
+                let empty = Candidates::new();
+                for p in 0..expect.positions.len() {
+                    let _ = snap.clean_value_counts(p, None, &empty);
+                }
+                let _ = snap.effective_bitmap_at_upper(0, &Value::text("books"));
+                let _ = snap.effective_bitmap_at_upper(0, &Value::Int64(0));
+                return true;
             }
         }
     }
-    any_ok
+    false
 }
 
-fn patch_idx_small_file_crcs(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < SMALL_HEADER_LEN + SMALL_FOOTER_LEN {
-        return None;
-    }
-    let mut out = data.to_vec();
-    let hdr = encode_header(FileKind::Index, FileId(1));
-    out[..SMALL_HEADER_LEN].copy_from_slice(&hdr);
-
-    let f_at = out.len() - SMALL_FOOTER_LEN;
-    let body_len = (f_at - SMALL_HEADER_LEN) as u64;
-    let count = u64::from_le_bytes(out[f_at + 8..f_at + 16].try_into().expect("8"));
-    let body_crc = crc32c(&out[..f_at]);
-    let footer = SmallFooter {
-        body_len,
-        count,
-        body_crc,
-    };
-    out[f_at..].copy_from_slice(&footer.encode());
-    debug_assert_eq!(&out[f_at + 24..f_at + 28], &SMALL_FOOTER_MAGIC);
-    Some(out)
+/// Decodes and exercises a baseline bitmap `.seg` seed, returning `true` if opened cleanly.
+pub fn decode_idx_seg_seed(data: &[u8]) -> bool {
+    try_decode_bitmap_seg(data, &bitmap_seg_expects())
 }
 
-/// Fuzzes `.idx` v2 (`RZIDX\0\0\x02`) small-file envelope and body decoding (rules X1–X11 plus
-/// `LoadedIndexWriter` inversion) over raw and `SmallFooter`-CRC32C-recomputed inputs.
+/// Fuzzes bitmap `.seg` (`RZSEG\0\0\x01`, `IndexSegmentFamily::Bitmap`) decoding, block reads,
+/// and signed-delta evaluation over raw and CRC32C-recomputed inputs.
 pub fn fuzz_idx_bytes(data: &[u8]) {
     if data.len() > MAX_FUZZ_DECODER_BYTES {
         return;
     }
-    let expects = idx_expects();
-    let _ = try_decode_idx(data, &expects);
-    if let Some(patched) = patch_idx_small_file_crcs(data) {
-        let _ = try_decode_idx(&patched, &expects);
+    let expects = bitmap_seg_expects();
+    let _ = try_decode_bitmap_seg(data, &expects);
+    if let Some(patched) = patch_seg_envelope_crcs(data) {
+        let _ = try_decode_bitmap_seg(&patched, &expects);
     }
 }
 
@@ -1338,116 +1378,214 @@ pub fn seed_corpus_lsm_run() -> Vec<(&'static str, Vec<u8>)> {
     seeds
 }
 
-/// Builds valid baseline `.fts` v4 (`RZFTS\0\0\x04`) seeds (empty, singleton/multi-doc postings,
-/// and multi-block front-coded dictionary).
-pub fn seed_corpus_fts() -> Vec<(&'static str, Vec<u8>)> {
-    let empty = FtsIndex::new();
-    let mut multi = FtsIndex::new();
-    multi.insert_doc(
-        0,
-        "Alpha Wi-Fi 7 Router",
-        "fast wireless mesh network alpha",
-    );
-    multi.insert_doc(1, "Alpha USB-C Dock", "thunderbolt dock alpha beta");
-    multi.insert_doc(2, "Gamma Mechanical Keyboard", "tactile switches beta");
+fn read_seg_bytes(vfs: &SimVfs, id: FileId) -> Vec<u8> {
+    let name = file_name(id, FileKind::IndexSegment);
+    vfs.open_read(&name)
+        .expect("open seg")
+        .read_all()
+        .expect("read seg")
+}
 
-    let mut multiblock = FtsIndex::new();
-    for i in 0..160u32 {
-        multiblock.insert_doc(
-            i,
-            &format!("Product term_{i:04} common"),
-            &format!("body vocabulary token_{i:04} shared_{}", i % 5),
+/// Builds valid baseline full-text `.seg` seeds (`RZSEG\0\0\x01`, `IndexSegmentFamily::Fulltext`):
+/// empty base, singleton + multi-doc postings with a >`u32::MAX` 64-bit row ID, and a multi-block
+/// front-coded dictionary.
+pub fn seed_corpus_fts() -> Vec<(&'static str, Vec<u8>)> {
+    let cols = [ColumnId::new(1), ColumnId::new(2)];
+    let mut scratch = FtsInsertScratch::default();
+
+    let vfs_empty = SimVfs::new(1);
+    let empty = FtsDelta::empty();
+    flush_fts_delta_to_segment(
+        &vfs_empty,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        &cols,
+        &empty,
+        true,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+    )
+    .expect("flush empty fts seg");
+
+    let vfs_multi = SimVfs::new(2);
+    let mut multi = FtsDelta::empty();
+    for (doc_id, title, body) in [
+        (
+            0u64,
+            "Alpha Wi-Fi 7 Router",
+            "fast wireless mesh network alpha",
+        ),
+        (1u64, "Alpha USB-C Dock", "thunderbolt dock alpha beta"),
+        (
+            u64::from(u32::MAX) + 7,
+            "Gamma Mechanical Keyboard",
+            "tactile switches beta",
+        ),
+    ] {
+        let doc = prepare_fts_doc(title, body, &mut scratch);
+        multi.apply_row_change(
+            Timestamp::new(1),
+            &FtsRowChange {
+                row_id: doc_id,
+                old_doc_len: None,
+                new_doc: Some(doc),
+            },
         );
     }
+    flush_fts_delta_to_segment(
+        &vfs_multi,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        &cols,
+        &multi,
+        true,
+        Timestamp::ZERO,
+        Timestamp::new(1),
+    )
+    .expect("flush multi fts seg");
+
+    let vfs_mb = SimVfs::new(3);
+    let mut multiblock = FtsDelta::empty();
+    for i in 0..160u64 {
+        let doc = prepare_fts_doc(
+            &format!("Product term_{i:04} common"),
+            &format!("body vocabulary token_{i:04} shared_{}", i % 5),
+            &mut scratch,
+        );
+        multiblock.apply_row_change(
+            Timestamp::new(1),
+            &FtsRowChange {
+                row_id: i,
+                old_doc_len: None,
+                new_doc: Some(doc),
+            },
+        );
+    }
+    flush_fts_delta_to_segment(
+        &vfs_mb,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        &cols,
+        &multiblock,
+        true,
+        Timestamp::ZERO,
+        Timestamp::new(1),
+    )
+    .expect("flush multiblock fts seg");
 
     vec![
-        ("fts_empty", empty.encode_with_ts(1)),
-        ("fts_multi_postings", multi.encode_with_ts(42)),
-        ("fts_multiblock_dict", multiblock.encode_with_ts(99)),
+        ("fts_empty", read_seg_bytes(&vfs_empty, FileId(1))),
+        ("fts_multi_postings", read_seg_bytes(&vfs_multi, FileId(1))),
+        ("fts_multiblock_dict", read_seg_bytes(&vfs_mb, FileId(1))),
     ]
 }
 
-/// Builds valid baseline `.jbm` v1 (`RZJBM\0\0\x01`) seeds (empty, mixed scalar types, and
-/// path/value cardinality-cap overflow bitmaps).
+/// Builds valid baseline JSON path bitmap `.seg` seeds (`RZSEG\0\0\x01`,
+/// `IndexSegmentFamily::JsonBitmap`): empty base, mixed scalar types, and signed delta with
+/// deletions and long-string overflow.
 pub fn seed_corpus_jbm() -> Vec<(&'static str, Vec<u8>)> {
-    let empty = JsonBitmapIndex::new();
-    let mut typed = JsonBitmapIndex::new();
+    let vfs_empty = SimVfs::new(4);
+    let empty = JsonBitmapDelta::empty();
+    flush_json_delta_to_segment(
+        &vfs_empty,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        ColumnId::new(1),
+        &empty,
+        true,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+    )
+    .expect("flush empty jbm seg");
+
+    let vfs_typed = SimVfs::new(5);
+    let mut typed = JsonBitmapDelta::empty();
     for (id, raw) in [
         (
-            0u32,
+            0u64,
             r#"{"brand":"acme","price":120,"active":true,"rating":4.5}"#,
         ),
         (
-            1u32,
+            1u64,
             r#"{"brand":"globex","price":80,"active":false,"tags":["a","b"]}"#,
         ),
         (
-            2u32,
+            u64::from(u32::MAX) + 2,
             r#"{"brand":"acme","price":120.0,"nested":{"tier":"gold"}}"#,
         ),
     ] {
         let j = Json::parse(raw).expect("json");
-        typed.insert_doc_json(id, Some(&j));
+        typed.apply_row_change(
+            Timestamp::new(1),
+            &JsonRowChange {
+                row_id: id,
+                old: None,
+                new: Some(PreparedJsonKeySet::from_json(Some(&j))),
+            },
+        );
     }
-    typed.insert_doc_json(3, None);
-
-    let mut overflow = JsonBitmapIndex::new();
-    overflow.insert_doc_pairs_with_caps(
-        0,
-        vec![
-            ("brand".to_owned(), Value::text("v1")),
-            ("extra1".to_owned(), Value::Int64(1)),
-            ("extra2".to_owned(), Value::Int64(2)),
-        ],
-        2,
-        1,
+    typed.apply_row_change(
+        Timestamp::new(1),
+        &JsonRowChange {
+            row_id: 3,
+            old: None,
+            new: Some(PreparedJsonKeySet::from_json(None)),
+        },
     );
-    overflow.insert_doc_pairs_with_caps(1, vec![("brand".to_owned(), Value::text("v2"))], 2, 1);
+    flush_json_delta_to_segment(
+        &vfs_typed,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        ColumnId::new(1),
+        &typed,
+        true,
+        Timestamp::ZERO,
+        Timestamp::new(1),
+    )
+    .expect("flush typed jbm seg");
+
+    let vfs_overflow = SimVfs::new(6);
+    let mut overflow = JsonBitmapDelta::empty();
+    let long_s = "x".repeat(1200);
+    let old_j = Json::parse(r#"{"brand":"old","price":10}"#).expect("old json");
+    let new_j = Json::parse(&format!(r#"{{"brand":"{long_s}","price":20}}"#)).expect("new json");
+    overflow.apply_row_change(
+        Timestamp::new(10),
+        &JsonRowChange {
+            row_id: 0,
+            old: Some(PreparedJsonKeySet::from_json(Some(&old_j))),
+            new: Some(PreparedJsonKeySet::from_json(Some(&new_j))),
+        },
+    );
+    flush_json_delta_to_segment(
+        &vfs_overflow,
+        FileId(1),
+        IndexId::new(1),
+        TableId::new(1),
+        ColumnId::new(1),
+        &overflow,
+        false,
+        Timestamp::new(1),
+        Timestamp::new(1),
+    )
+    .expect("flush overflow jbm seg");
 
     vec![
-        ("jbm_empty", empty.encode_with_ts(1).expect("encode empty")),
-        ("jbm_typed", typed.encode_with_ts(25).expect("encode typed")),
-        (
-            "jbm_overflow",
-            overflow.encode_with_ts(50).expect("encode overflow"),
-        ),
+        ("jbm_empty", read_seg_bytes(&vfs_empty, FileId(1))),
+        ("jbm_typed", read_seg_bytes(&vfs_typed, FileId(1))),
+        ("jbm_overflow", read_seg_bytes(&vfs_overflow, FileId(1))),
     ]
 }
 
-/// Builds valid baseline `.idx` v2 (`RZIDX\0\0\x02`) seeds matching both composite unbanded and
-/// banded `IndexFileExpect` definitions.
+/// Builds valid baseline bitmap `.seg` seeds (`RZSEG\0\0\x01`, `IndexSegmentFamily::Bitmap`)
+/// matching both composite unbanded and banded [`BitmapSegmentExpect`] definitions.
 pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
-    let expects = idx_expects();
-    let table_def = TableDef {
-        id: TableId::new(1),
-        name: "items".to_owned(),
-        columns: vec![
-            ColumnDef {
-                name: "id".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
-            ColumnDef {
-                name: "cat".to_owned(),
-                data_type: DataType::Text,
-                nullable: false,
-            },
-            ColumnDef {
-                name: "active".to_owned(),
-                data_type: DataType::Bool,
-                nullable: false,
-            },
-            ColumnDef {
-                name: "qty".to_owned(),
-                data_type: DataType::Int64,
-                nullable: false,
-            },
-        ],
-        primary_key: vec![ColumnId::ZERO],
-        storage: TableStorage::Lsm,
-        evolution: Default::default(),
-        constraints: Default::default(),
-    };
+    let expects = bitmap_seg_expects();
     let rows = [
         Row::new(vec![
             Value::Int64(1),
@@ -1474,36 +1612,37 @@ pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
         ("idx_composite_unbanded", &expects[0]),
         ("idx_banded", &expects[1]),
     ] {
-        let defaults = vec![Value::Null; exp.data_types.len()];
-        let shared = rizzdb_sync::sync::Arc::new(IndexShared::new(exp.def.clone(), defaults));
-        let stats = Arc::new(IndexStats::default());
-        let mut writer = IndexWriter::for_tests(
-            shared,
-            stats,
-            TableId::new(1),
-            exp.max_codes,
-            Timestamp::new(1),
-        );
-        for (seq, row) in rows.iter().enumerate() {
-            writer.load(seq as u64, row);
-        }
-        let header = IndexFileHeader {
-            written_at: Timestamp::new(10),
-            index: exp.def.id,
-            table: TableId::new(1),
-            next_sequence: rows.len() as u64,
-            positions: IndexFileHeader::positions_of(&exp.def, &table_def),
-            schema_columns: 4,
-        };
+        let positions = exp.def.bitmap_positions();
+        let mut delta = BitmapDelta::empty(positions.len());
+        let changes: Vec<BitmapRowChange> = rows
+            .iter()
+            .enumerate()
+            .map(|(seq, row)| BitmapRowChange {
+                row_seq: seq as u64,
+                old_codes: None,
+                new_codes: Some(
+                    positions
+                        .iter()
+                        .map(|p| p.code_of(row.get_or(p.column.index(), &Value::Null)))
+                        .collect(),
+                ),
+            })
+            .collect();
+        delta.apply_batch(Timestamp::new(10), &changes);
         let vfs = SimVfs::new(7);
-        let fref = write_index_file(&vfs, FileId(1), &header, writer.root()).expect("write idx");
-        let name = file_name(fref.id, FileKind::Index);
-        let bytes = vfs
-            .open_read(&name)
-            .expect("open")
-            .read_all()
-            .expect("read");
-        out.push((tag, bytes));
+        flush_delta_to_segment(
+            &vfs,
+            FileId(1),
+            exp.def.id,
+            TableId::new(1),
+            exp.positions.clone(),
+            &delta,
+            true,
+            Timestamp::ZERO,
+            Timestamp::new(10),
+        )
+        .expect("flush bitmap seg");
+        out.push((tag, read_seg_bytes(&vfs, FileId(1))));
     }
     out
 }

@@ -3,7 +3,7 @@ id: ADR-0083
 title: "Derived indexes are manifest-registered segments with signed deltas"
 status: accepted
 created: 2026-12-15
-issues: [ISS-jcnp, ISS-kjhz, ISS-wwe3]
+issues: [ISS-jcnp, ISS-kjhz, ISS-wwe3, ISS-hxy9]
 ---
 
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
@@ -132,4 +132,19 @@ Full-text segment layout and query/lifecycle contracts (`IndexSegmentFamily::Ful
   `scan_fallback` table-scan mode are removed. Initial base builds and streaming k-way segment
   merges spill/stream without holding the corpus in memory; dropped or unavailable indexes return
   `Error::NotCovered` instead of silently scanning the base table.
+
+### 2026-12-18, ISS-hxy9
+
+Deleted the legacy resident bitmap index writer, whole-snapshot `.idx` persistence, synchronous
+handover (`SyncReps`), and `.fts`/`.jbm` sidecar lifecycle across `rizzdb-index` and `rizzdb-txn`:
+
+- **Single derived-index lifecycle:** All three derived index families (`Bitmap`, `JsonBitmap`,
+  `Fulltext`) exist solely as manifest-registered `.seg` files and bounded in-memory signed deltas.
+  Unclean-shutdown recovery loads `.seg` metadata from the manifest and replays WAL from each
+  index's `replay_from` without full table-scan rebuilds.
+- **Maintenance & retirement invariants:** Background segment maintenance (`unblock_gc_horizon`,
+  `flush_oldest_frozen`, `merge_if_needed`) acquires per-index `io_lock` non-blockingly via
+  `try_lock_io()`, yielding immediately if a checkpoint or `CREATE INDEX` holds `io_lock`.
+  Checkpoints always drain `RetireQueue` via `manifest.cleanup()` even on the no-op fast path so
+  files retired after a concurrent drop + reader release are reclaimed promptly.
 

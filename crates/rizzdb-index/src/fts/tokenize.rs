@@ -1,10 +1,10 @@
 //! FTS text normalization, Latin diacritics folding, Unicode script preservation, stemming,
 //! and Damerau-Levenshtein edit-distance-1 matching.
 
-use super::bulk::hash_term32;
+use super::hash_term32;
 
 /// Maximum byte length of a single normalized FTS token (guarantees all terms fit comfortably
-/// inside the on-disk `u16` length fields of `.fts` dictionary blocks and sparse indexes).
+/// inside the on-disk `u16` length fields of full-text `.seg` dictionary blocks and sparse indexes).
 pub(crate) const MAX_TOKEN_BYTES: usize = 1024;
 
 /// English nouns ending in `-ies` whose singular and plural share the same `-ies` form (must not

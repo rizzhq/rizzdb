@@ -29,8 +29,8 @@ use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, Lifec
 use crate::open::lsm_unsupported;
 use crate::ordered::ordered_of_table;
 use crate::table::Table;
-use crate::{EngineInner, RepId, RowStorage, index};
-use rizzdb_sync::sync::{Ordering, write};
+use crate::{EngineInner, RepId, RowStorage};
+use rizzdb_sync::sync::Ordering;
 
 use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 
@@ -1835,8 +1835,6 @@ impl<'e> Txn<'e> {
 
         let mut next_snap = (*section.catalog).clone();
         let mut created_lsm_tables: Vec<TableId> = Vec::new();
-        let mut new_bitmap_reps: Vec<(IndexId, rizzdb_sync::sync::Arc<index::IndexShared>)> =
-            Vec::new();
         let mut pending_bitmap_builds: Vec<(
             IndexDef,
             TableDef,
@@ -1965,9 +1963,10 @@ impl<'e> Txn<'e> {
                             }
                         }
                         IndexKind::Bitmap { .. } => {
-                            let positions = rizzdb_index::file::IndexFileHeader::positions_of(
-                                idx_def, &table_def,
-                            );
+                            let positions =
+                                rizzdb_index::segment::bitmap::PositionHeader::positions_of(
+                                    idx_def, &table_def,
+                                );
                             let has_table_writes = self
                                 .writes
                                 .range((idx_def.table, RowId::new(0))..)
@@ -2063,7 +2062,6 @@ impl<'e> Txn<'e> {
                     pending_empty_jbms.retain(|(d, _)| d.id != *index);
                     pending_bitmap_builds.retain(|(d, ..)| d.id != *index);
                     pending_empty_bitmaps.retain(|(d, _)| d.id != *index);
-                    new_bitmap_reps.retain(|(id, _)| *id != *index);
                     next_snap.catalog.add_lifecycle(LifecycleEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
@@ -2107,32 +2105,16 @@ impl<'e> Txn<'e> {
         // Swap the catalog snapshot, retire dropped reps, register new bitmap reps, apply mixed
         // DML mutations if present, and publish `visible_ts` atomically to `final_ts` in ONE
         // `Release` store so no reader ever observes DDL without its paired DML.
-        let locks = engine.locks.clone();
         let previous = crate::catalog::swap_for_ddl(
             &engine.locks,
             &engine.catalog,
             &mut section.catalog,
             next_snap,
         );
-        let retired_build_jobs = {
-            let retired_jobs = engine.builds.apply_ddl_drops(
-                dropped_indexes.iter().map(|idx| idx.id),
-                staged.drop_index_failure.as_ref(),
-            );
-            let mut rep_map = write(&engine.reps.indexes);
-            for old_idx in &dropped_indexes {
-                let rep = RepId::Index(old_idx.id);
-                section.sync.retire(rep);
-                if let Some(s) = rep_map.get(&old_idx.id) {
-                    s.clear_cached_bytes();
-                    section.sync.retired.push(s.rep.reset(&locks));
-                }
-            }
-            for (idx_id, shared) in &new_bitmap_reps {
-                rep_map.insert(*idx_id, rizzdb_sync::sync::Arc::clone(shared));
-            }
-            retired_jobs
-        };
+        let retired_build_jobs = engine.builds.apply_ddl_drops(
+            dropped_indexes.iter().map(|idx| idx.id),
+            staged.drop_index_failure.as_ref(),
+        );
         section.publish(&cat_record, &[]);
 
         let mut mutated_lsm_tables: Vec<crate::table::LsmStorage> = Vec::new();
@@ -2206,9 +2188,6 @@ impl<'e> Txn<'e> {
                 .counters
                 .set_conflict_bytes(section.conflicts.heap_bytes());
             let commit_wal = Record::Commit(commit_rec);
-            section
-                .sync
-                .apply(&commit_wal, &images, &engine.locks, &engine.reps.sync_stats);
             section.publish(&commit_wal, &images);
             if engine.tasks.executor.is_some() {
                 for t in &real_tables {
@@ -2294,11 +2273,6 @@ impl<'e> Txn<'e> {
             engine.retire_build_job(job);
         }
         for old_idx in &dropped_indexes {
-            if let Some(shared) = write(&engine.reps.indexes).remove(&old_idx.id) {
-                shared.rep.control().notify();
-                shared.clear_cached_bytes();
-                drop(shared);
-            }
             if matches!(old_idx.kind, IndexKind::Bitmap { .. }) {
                 engine.bitmap_segments.remove(old_idx.id);
             }
@@ -2322,10 +2296,6 @@ impl<'e> Txn<'e> {
         }
         for tid in created_lsm_tables {
             engine.spawn_storage_task(tid);
-        }
-        for (idx_id, _) in &new_bitmap_reps {
-            engine.add_rep(RepId::Index(*idx_id));
-            engine.spawn_task(RepId::Index(*idx_id));
         }
         if altered_existing_tables {
             engine.wake_storage_news();

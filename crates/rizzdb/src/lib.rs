@@ -52,8 +52,8 @@ pub use rizzdb_query::{
 };
 pub use rizzdb_txn::{
     BackupReport, BlockCacheMetrics, BulkLoadMode, BulkLoadPath, BulkLoadReport, Durability,
-    EngineMetrics, FacetCounts, FtsIndex, FtsSearchResult, FtsStats, Horizons, IndexMetrics,
-    JsonBitmapStats, LsmStats, PinAge, PinAges, RetentionStats, ScanStats, Session, fts_tokenize,
+    EngineMetrics, FacetCounts, FtsStats, Horizons, IndexMetrics, JsonBitmapStats, LsmStats,
+    PinAge, PinAges, RetentionStats, ScanStats, Session, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.

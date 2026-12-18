@@ -22,9 +22,11 @@ use std::sync::Arc;
 use rizzdb_core::Timestamp;
 use rizzdb_log::crc32c;
 
-use crate::fts::disk::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
 use crate::fts::tokenize::{FIELD_POS_GAP, MAX_TOKEN_BYTES, TokenizeScratch};
-use crate::fts::{FtsInsertScratch, PreparedFtsDoc, PreparedFtsTerm, TermKey};
+use crate::fts::{
+    FtsInsertScratch, PreparedFtsDoc, PreparedFtsTerm, TermKey, decode_uvarint, decode_uvarint64,
+    encode_uvarint, encode_uvarint64,
+};
 use crate::pbitmap::{Candidates, PBitmap};
 use crate::pmap::PMap;
 

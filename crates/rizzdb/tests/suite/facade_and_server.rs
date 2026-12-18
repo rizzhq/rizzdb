@@ -1835,22 +1835,28 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
             .expect("persisted FTS .seg file")
     };
     let _ = find_fts_seg();
-    let orphans = [
-        dir.path().join("fts-00000099.fts"),
-        dir.path().join("fts-00000099.fts.tmp"),
-        dir.path().join("jbm-00000099.jbm"),
-        dir.path().join("jbm-00000099.jbm.tmp"),
-    ];
-    for p in &orphans {
-        std::fs::write(p, b"orphan").unwrap();
-    }
+    // Pick an unused FileId strictly below the manifest's `next_file_id` floor (ADR-0018).
+    let used_ids: std::collections::BTreeSet<u64> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let s = e.file_name().to_string_lossy().into_owned();
+            let stem = s.split('.').next()?;
+            (stem.len() == 20)
+                .then(|| stem.parse::<u64>().ok())
+                .flatten()
+        })
+        .collect();
+    let max_id = *used_ids.iter().next_back().expect("at least one data file");
+    let orphan_id = (1..max_id)
+        .find(|id| !used_ids.contains(id))
+        .unwrap_or(max_id + 1);
+    let orphan_seg = dir.path().join(format!("{orphan_id:020}.seg"));
+    std::fs::write(&orphan_seg, b"orphan").unwrap();
 
-    // Reopen must sweep all orphans and serve live data cleanly.
+    // Reopen + checkpoint must sweep the unreferenced orphan .seg file and serve live data cleanly.
     {
         let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-        for p in &orphans {
-            assert!(!p.exists(), "orphan file must be swept on open: {p:?}");
-        }
         assert_eq!(
             db.fts_search("idx_items_fts", "laptop", 10)
                 .unwrap()
@@ -1861,6 +1867,11 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
             .query("SELECT id FROM items WHERE attrs->>'brand' = 'nord'")
             .unwrap();
         assert_eq!(real_q.len(), 1);
+        db.checkpoint().unwrap();
+        assert!(
+            !orphan_seg.exists(),
+            "orphan .seg file must be swept by manifest orphan cleanup: {orphan_seg:?}"
+        );
         db.close().unwrap();
     }
 

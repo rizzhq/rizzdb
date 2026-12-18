@@ -1,11 +1,8 @@
 //! The read-guard loom models: a reader under the read guard (enter, read, leave) against GC
 //! (exclude the pin, compute the horizon, prune). The reader returns the snapshot's data or
-//! `SnapshotTooOld`, never pruned data. [`Guarded`] is the shared harness; `index.rs` holds
-//! the index model beside the delta-store model below.
+//! `SnapshotTooOld`, never pruned data.
 
 #![allow(clippy::unwrap_used)]
-
-mod index;
 
 use rizzdb_core::{Error, Result, Timestamp};
 

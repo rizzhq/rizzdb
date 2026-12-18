@@ -500,13 +500,8 @@ fn readers_never_see_a_partial_transfer() {
 fn index_reads_at_fresh_snapshots_under_concurrency() {
     use rizzdb_core::ColumnId;
     use rizzdb_txn::WorkerPool;
-    let (mut index_answered, mut prune_installs) = (0usize, 0u64);
-    // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
-    // much maintenance runs between the writers' commits depends on the machine's load.
-    for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS && prune_installs >= 20 {
-            break;
-        }
+    let mut index_answered = 0usize;
+    for seed in 0..25 {
         let executor = WorkerPool::new(2);
         let config = EngineConfig {
             maintenance: rizzdb_txn::Maintenance::Executor(executor.clone()),
@@ -586,7 +581,6 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
             total
         });
         index_answered += ia;
-        prune_installs += engine.sync_stats().prune_installs.load(Ordering::Relaxed);
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -594,7 +588,7 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
             executor.panics()
         );
     }
-    eprintln!("index answered {index_answered}, prune installs {prune_installs}");
+    eprintln!("index answered {index_answered}");
     assert!(
         index_answered >= 10_000,
         "fresh snapshot index queries answered under concurrency: {index_answered}"
@@ -613,7 +607,7 @@ fn index_queries_under_concurrency() {
     let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
     // At least 20 seeds, then more until the coverage asserted below is reached (capped).
     for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS && pruned >= 250 && resets >= 20 && answered >= 1_000 {
+        if seed >= MIN_SEEDS && answered >= 1_000 {
             break;
         }
         let executor = WorkerPool::new(2);

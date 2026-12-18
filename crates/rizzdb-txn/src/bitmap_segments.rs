@@ -16,8 +16,7 @@ use std::sync::{Arc, Weak};
 use rizzdb_core::{
     ColumnId, IndexDef, IndexId, Result, Row, RowId, TableDef, TableId, Timestamp, Value,
 };
-use rizzdb_index::file::{IndexFileHeader, PositionHeader};
-use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader};
+use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
 use rizzdb_index::segment::eval::BitmapSnapshot;
@@ -173,6 +172,16 @@ impl LiveBitmapIndex {
     /// when locking multiple indexes, and never while holding `CommitSection`).
     pub(crate) fn lock_io(&self) -> EngineMutexGuard<'_, ()> {
         engine_lock(&self.io_lock)
+    }
+
+    /// Non-blocking `io_lock` acquisition for background maintenance (returns `None` when a
+    /// checkpoint or `CREATE INDEX` install already holds this index's `io_lock`).
+    pub(crate) fn try_lock_io(&self) -> Option<EngineMutexGuard<'_, ()>> {
+        match self.io_lock.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// O(1) concurrent load of the latest published [`BitmapSnapshot`].
@@ -538,6 +547,10 @@ impl BitmapSegmentStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.dropped = true;
             let prev_b = st.accounted_bytes;
+            st.base = None;
+            st.deltas.clear();
+            st.frozen.clear();
+            st.active = BitmapDelta::empty(removed.positions.len());
             st.accounted_bytes = 0;
             self.adjust_bytes(prev_b, 0);
             let old = removed.publish_locked(&st);
@@ -920,7 +933,9 @@ impl BitmapSegmentStore {
         _lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
-        let _io = live.lock_io();
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
         let (delta, as_base, prev_lower) = {
             let st = engine_lock(&live.state);
             if st.dropped || st.building {
@@ -1036,7 +1051,9 @@ impl BitmapSegmentStore {
         _lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
-        let _io = live.lock_io();
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
         let (plan, base_reader, delta_readers) = {
             let st = engine_lock(&live.state);
             if st.dropped || st.building {
@@ -1162,7 +1179,9 @@ impl BitmapSegmentStore {
         manifest: &EngineMutex<Checkpointer>,
         version_horizon: Timestamp,
     ) -> Result<bool> {
-        let _io = live.lock_io();
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
         enum Action {
             None,
             RaiseTo(Timestamp),
@@ -1309,7 +1328,7 @@ pub(crate) fn build_base_segment_with_cache(
     work_batch: usize,
 ) -> Result<Option<Arc<BitmapSegmentReader>>> {
     let work_batch = work_batch.max(1);
-    let positions = IndexFileHeader::positions_of(def, table_def);
+    let positions = PositionHeader::positions_of(def, table_def);
     let expect = BitmapSegmentExpect {
         def: def.clone(),
         positions: positions.clone(),

@@ -293,6 +293,15 @@ impl LiveFts {
         engine_lock(&self.io_lock)
     }
 
+    /// Non-blocking `io_lock` acquisition for background maintenance.
+    pub(crate) fn try_lock_io(&self) -> Option<EngineMutexGuard<'_, ()>> {
+        match self.io_lock.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn expect(&self, is_base: bool) -> FtsSegmentExpect {
         FtsSegmentExpect {
@@ -1047,7 +1056,9 @@ impl FtsStore {
         match action {
             Action::None => Ok(false),
             Action::Raise(target) => {
-                let _io = live.lock_io();
+                let Some(_io) = live.try_lock_io() else {
+                    return Ok(false);
+                };
                 let raised = {
                     let (mut c, _rank) = lock_manifest(manifest);
                     let st = engine_lock(&live.state);
@@ -1102,7 +1113,9 @@ impl FtsStore {
         lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
-        let _io = live.lock_io();
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
         let (delta, has_base, has_deltas, lower) = {
             let st = engine_lock(&live.state);
             if st.dropped || st.building || st.frozen.is_empty() {
@@ -1227,7 +1240,9 @@ impl FtsStore {
         _lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
-        let _io = live.lock_io();
+        let Some(_io) = live.try_lock_io() else {
+            return Ok(false);
+        };
         let (base, deltas) = {
             let st = engine_lock(&live.state);
             if st.dropped || st.building || st.deltas.is_empty() {

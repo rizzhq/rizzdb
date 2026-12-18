@@ -27,13 +27,33 @@ use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
 
-use crate::json_bitmap::{JsonBitmapStats, MAX_JSON_BITMAP_PATH_LEN, MAX_JSON_BITMAP_TEXT_LEN};
 use crate::pbitmap::{Candidates, DenseCandidates, PBitmap};
 use crate::pmap::PMap;
 use crate::segment::bitmap::{
     FOOTER_LEN, Polarity, TARGET_BLOCK_BYTES, get_candidates, put_candidates, value_heap_bytes,
 };
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
+
+/// Maximum UTF-8 byte length of a single indexed JSON dot-path.
+pub const MAX_JSON_BITMAP_PATH_LEN: usize = 256;
+
+/// Maximum UTF-8 byte length of a single indexed JSON `Text` scalar value; longer strings spill
+/// that document into the path's overflow set so row storage is rechecked with zero false
+/// negatives (`ADR-0008`).
+pub const MAX_JSON_BITMAP_TEXT_LEN: usize = 1_024;
+
+/// Summary statistics for a live segmented JSON path bitmap index (`ADR-0083`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JsonBitmapStats {
+    /// Number of indexed live documents.
+    pub doc_count: u64,
+    /// Number of distinct tracked JSON dot-paths.
+    pub path_count: usize,
+    /// Total number of distinct `(path, value)` posting bitmaps.
+    pub value_count: usize,
+    /// Approximate resident memory footprint in bytes.
+    pub memory_bytes: usize,
+}
 
 const FORMAT_VERSION: u8 = 1;
 const FOOTER_MAGIC: [u8; 4] = *b"RZSF";

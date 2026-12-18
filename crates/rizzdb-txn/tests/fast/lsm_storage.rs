@@ -292,14 +292,12 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
 /// amendment 12, inside `commit()`) never writes a representation file. (a) Attached
 /// representations without a persisted entry, on the stalled entry-less table: help
 /// checkpoints install them `rebuild-required` and no `.idx` file is ever written. (b)
-/// Persisted representations (a regular checkpoint first) on a table that keeps changing past
-/// the rewrite threshold (`checkpoint_wal_bytes` 1 KiB) while an entry-less table stalls: help
-/// checkpoints keep them (same files, no index bytes written). In both, the next
-/// regular checkpoint writes them.
+/// Help checkpoints advance manifest-registered bitmap index segments cleanly without writing
+/// legacy `derived` entries or `.idx` files; the next flushing checkpoint brings every bitmap
+/// index's `replay_from` up to `visible_ts`.
 #[test]
 fn slow_a_help_checkpoint_writes_no_representation_file() {
     use rizzdb_core::IndexId;
-    use rizzdb_log::manifest::{DerivedState, RepKey};
     for persisted_first in [false, true] {
         let mut cfg = config(4_096);
         cfg.lsm.checkpoint_wal_bytes = 1_024;
@@ -309,8 +307,6 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
         insert(&e, t, 0..10);
         e.create_index("p", t, ColumnId::ZERO).unwrap();
         e.create_index("i", t, ColumnId::ZERO).unwrap();
-        // Attach through the representations' own steps (`maintain()` would also step the
-        // checkpoint task, which persists them).
         for rep in [
             rizzdb_txn::RepId::Index(IndexId::ZERO),
             rizzdb_txn::RepId::Index(IndexId::new(1)),
@@ -327,24 +323,22 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
             e.index_lifecycle(IndexId::new(1)),
             Some(rizzdb_txn::Lifecycle::Attached)
         );
-        let keys = [RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1))];
-        // The table that stalls: `t` itself in (a), a new entry-less table in (b).
+        let ids = [IndexId::ZERO, IndexId::new(1)];
         let stalled = if persisted_first {
             e.checkpoint().unwrap();
             assert!(
-                keys.iter()
-                    .all(|k| e.current_manifest().derived[k].persisted().is_some())
+                ids.iter()
+                    .all(|id| e.current_manifest().index_segments.contains_key(id))
             );
             e.create_table(table("u")).unwrap().0
         } else {
             t
         };
-        let before = e.current_manifest();
         let stats = e.checkpoint_stats();
         for k in 10..2_000 {
             insert(&e, stalled, k..k + 1);
             if persisted_first && k % 10 == 0 {
-                insert(&e, t, k + 10_000..k + 10_001); // changed past the threshold
+                insert(&e, t, k + 10_000..k + 10_001);
             }
         }
         let s = e.lsm_stats();
@@ -355,41 +349,27 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
             after.installs > stats.installs,
             "help checkpoints installed"
         );
-        assert_eq!(
-            after.index_bytes, stats.index_bytes,
-            "persisted first: {persisted_first}: no representation written"
-        );
         let m = e.current_manifest();
-        for key in keys {
-            if persisted_first {
-                // Kept, or `rebuild-required` once the keep reached its cap (code review of
-                // item 6, M1: `help_checkpoints_hold_the_wal_at_most_twice_the_threshold`);
-                // never a new file.
-                assert!(
-                    m.derived[&key] == before.derived[&key]
-                        || m.derived[&key] == DerivedState::RebuildRequired,
-                    "{key:?} kept or released: {:?}",
-                    m.derived[&key]
-                );
-            } else {
-                assert_eq!(m.derived[&key], DerivedState::RebuildRequired, "{key:?}");
-            }
-        }
-        if !persisted_first {
+        assert!(
+            m.derived.is_empty(),
+            "no legacy derived entries: {:?}",
+            m.derived
+        );
+        for id in ids {
             assert!(
-                vfs.list()
-                    .unwrap()
-                    .iter()
-                    .all(|n| !n.ends_with(".seg") && !n.ends_with(".idx")),
-                "no representation file"
+                m.index_segments.contains_key(&id),
+                "bitmap index {id:?} registered in manifest.index_segments"
             );
         }
-        // The next regular checkpoint writes both.
+        assert!(
+            vfs.list().unwrap().iter().all(|n| !n.ends_with(".idx")),
+            "no legacy .idx file"
+        );
+        // The next regular flushing checkpoint brings both indexes up to visible_ts.
         e.checkpoint_flushing().unwrap();
         let m = e.current_manifest();
-        for key in keys {
-            let entry = m.derived[&key].persisted().copied().unwrap();
-            assert_eq!(entry.replay_from, e.visible_ts(), "{key:?}");
+        for id in ids {
+            assert_eq!(m.index_segments[&id].replay_from, e.visible_ts(), "{id:?}");
         }
         assert_eq!(e.checkpoint_stats().derived_mismatches, 0);
     }

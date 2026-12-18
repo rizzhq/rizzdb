@@ -13,7 +13,7 @@ use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
 
 use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
-use crate::fts::disk::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
+use crate::fts::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
 

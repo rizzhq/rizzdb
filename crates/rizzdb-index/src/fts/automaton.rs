@@ -1,12 +1,7 @@
 //! Damerau-Levenshtein distance-1 automaton and per-block 1024-bit Bloom filter for sub-millisecond
 //! fuzzy/typo matching across both disk segments and in-memory deltas (`ADR-0046`).
 
-use rizzdb_core::ctx::Resources;
-use std::collections::BTreeMap;
-
-use super::TermKey;
-use super::bulk::hash_term32;
-use super::tokenize::within_edit_distance_one;
+use super::hash_term32;
 
 /// Size of each per-block Bloom filter in bytes (`1024` bits / 128 terms = 8 bits/term, ~2.17%
 /// false-positive rate with `BLOOM_HASHES = 5`).
@@ -54,11 +49,6 @@ impl BlockBloom {
             let bit = h1.wrapping_add(i.wrapping_mul(h2)) & BLOOM_MASK;
             self.0[(bit >> 3) as usize] |= 1u8 << (bit & 7);
         }
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, term: &str) {
-        self.insert_bytes(term.as_bytes());
     }
 
     #[inline]
@@ -188,19 +178,6 @@ impl<'a> Lev1Automaton<'a> {
         let len = self.query.len();
         (state.exact_pos as usize == len) || ((state.err1_mask & (1u32 << len)) != 0)
     }
-
-    /// Evaluates whether `candidate` is within Damerau-Levenshtein distance ≤ 1 of `self.query`.
-    #[cfg(test)]
-    pub(crate) fn matches(&self, candidate: &[u8]) -> bool {
-        let mut st = self.start();
-        for &b in candidate {
-            st = self.accept(st, b);
-            if !self.can_match(st) {
-                return false;
-            }
-        }
-        self.is_match(st)
-    }
 }
 
 /// Invokes `visit(candidate_str)` for every ASCII string within Damerau-Levenshtein distance 1
@@ -309,53 +286,4 @@ where
             return;
         }
     }
-}
-
-/// Finds terms in an in-memory `BTreeMap` delta within Damerau-Levenshtein distance ≤ 1 of `tok`
-/// without scanning unrelated vocabulary buckets.
-pub(crate) fn collect_btree_typo_terms<'a, V, F>(
-    postings: &'a BTreeMap<TermKey, V>,
-    tok: &str,
-    mut on_match: F,
-    res: &dyn Resources,
-) -> rizzdb_core::Result<()>
-where
-    F: FnMut(&'a str) -> bool,
-{
-    if postings.is_empty() {
-        return Ok(());
-    }
-    // Small delta: fast range-bounded scan or exact probes.
-    let tb = tok.as_bytes();
-    if tb.len() <= 30 && tok.is_ascii() && postings.len() > 256 {
-        // Point probes for all edit-distance-1 candidates: O(len * |Σ| * log|V|) with zero
-        // heap String allocations, independent of |V|, emitted in deterministic lexicographic
-        // order so in-memory and disk segments always agree on the top-MAX_TYPO_EXPANSIONS set.
-        let mut found: Vec<&'a str> = Vec::new();
-        for_each_edit_distance_one(tok, |cand| {
-            if let Some((k, _)) = postings.get_key_value(cand) {
-                found.push(k.as_ref());
-            }
-            true
-        });
-        found.sort_unstable();
-        found.dedup();
-        for term in found {
-            if !on_match(term) {
-                return Ok(());
-            }
-        }
-        return Ok(());
-    }
-
-    // For tiny deltas (<= 256 terms) or very long tokens (> 30 chars), scan in lexicographic order.
-    for (idx, term) in postings.keys().enumerate() {
-        if (idx & 0xff) == 0 {
-            res.check_cancel()?;
-        }
-        if within_edit_distance_one(tok, term.as_ref()) && !on_match(term.as_ref()) {
-            return Ok(());
-        }
-    }
-    Ok(())
 }

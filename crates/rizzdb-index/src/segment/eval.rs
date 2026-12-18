@@ -21,9 +21,8 @@ use crate::facets::{
     BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, FacetSelect, IndexColumn, OwnRow,
     ScanRows,
 };
-use crate::file::PositionHeader;
 use crate::pbitmap::{Candidates, DenseCandidates};
-use crate::segment::bitmap::{BitmapSegmentReader, Polarity};
+use crate::segment::bitmap::{BitmapSegmentReader, Polarity, PositionHeader};
 use crate::segment::delta::BitmapDelta;
 use crate::source::RowSource;
 
