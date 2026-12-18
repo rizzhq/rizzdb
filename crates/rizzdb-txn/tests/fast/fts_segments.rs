@@ -351,15 +351,18 @@ fn fts_segments_crash_wal_tail_recovery_p3_corruption_backup_and_drop() {
         restored.close().unwrap();
 
         // Corrupt an FTS `.seg` file's footer -> P3 recovery must rebuild cleanly on reopen!
-        let fts_seg_ids: Vec<_> = reopened
-            .current_manifest()
+        reopened.close().unwrap();
+        let names = recovered_vfs.list().unwrap();
+        let manifest = rizzdb_log::manifest::newest_valid_manifest(recovered_vfs.as_ref(), &names)
+            .unwrap()
+            .expect("manifest after close");
+        let fts_seg_ids: Vec<_> = manifest
             .index_segments
             .get(&idx_id)
             .unwrap()
             .files()
             .map(|(_, f)| f.id)
             .collect();
-        reopened.close().unwrap();
         assert!(!fts_seg_ids.is_empty());
         let corrupt_name = file_name(fts_seg_ids[0], FileKind::IndexSegment);
         {

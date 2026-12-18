@@ -779,21 +779,21 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
         );
         drop(ro);
-        let seg_entry = engine
-            .current_manifest()
+        engine.close().unwrap();
+        let names = vfs.list().unwrap();
+        let manifest = rizzdb_log::manifest::newest_valid_manifest(vfs.as_ref(), &names)
+            .unwrap()
+            .expect("manifest after close");
+        let seg_entry = manifest
             .index_segments
             .get(&jbm_id)
-            .expect("manifest index_segments entry for json bitmap")
-            .clone();
+            .expect("manifest index_segments entry for json bitmap");
         let seg_file = seg_entry
             .base
             .or_else(|| seg_entry.deltas.first().copied())
             .expect("at least one .seg file for json bitmap")
             .file;
-        let seg_name =
-            rizzdb_log::files::file_name(seg_file.id, rizzdb_log::files::FileKind::IndexSegment);
-        engine.close().unwrap();
-        seg_name
+        rizzdb_log::files::file_name(seg_file.id, rizzdb_log::files::FileKind::IndexSegment)
     };
 
     // Corrupt the manifest-registered `.seg` file -> P3 resilience detects corruption, logs it in
