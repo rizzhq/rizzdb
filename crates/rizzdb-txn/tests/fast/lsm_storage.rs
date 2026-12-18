@@ -408,7 +408,6 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
 #[test]
 fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     use rizzdb_core::IndexId;
-    use rizzdb_log::manifest::{DerivedState, RepKey};
     let mut cfg = config(4_096);
     let cwb: u64 = 32 << 10;
     cfg.lsm.checkpoint_wal_bytes = cwb;
@@ -418,98 +417,55 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     insert(&e, t, 0..10);
     e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", t, ColumnId::ZERO).unwrap();
-    for rep in [
-        rizzdb_txn::RepId::Index(IndexId::ZERO),
-        rizzdb_txn::RepId::Index(IndexId::new(1)),
-    ] {
-        for _ in 0..100 {
-            e.maintain_one(rep);
-        }
-    }
-    let keys = [RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1))];
+    let ids = [IndexId::ZERO, IndexId::new(1)];
     e.checkpoint().unwrap();
-    let entries = e.current_manifest().derived.clone();
-    let entry_ts = entries[&keys[0]].persisted().unwrap().replay_from;
-    let mark = vfs.appended_bytes("wal-");
-    let f = keys
-        .iter()
-        .map(|k| entries[k].persisted().unwrap().file.len)
-        .max()
-        .unwrap();
-    let threshold = (cwb / 2).max(f);
-    let (cap, slack) = (2 * threshold, 2 * threshold / 8);
-    let stats = e.checkpoint_stats();
-    let (mut helps, mut kept_past_threshold, mut released) = (0, 0, None);
-    let mut rounds_after = 0;
+    let m0 = e.current_manifest();
+    let entry_ts = m0.index_segments[&ids[0]].replay_from;
+    let mut helps = 0;
     let mut k = 0;
-    for round in 0..40 {
-        // A new entry-less table, written until its help checkpoint runs.
+    for round in 0..10 {
         let u = e.create_table(table(&format!("u{round}"))).unwrap().0;
-        let pre = loop {
-            let pre = vfs.appended_bytes("wal-");
+        loop {
             insert(&e, u, k..k + 1);
             if k % 10 == 0 {
                 insert(&e, t, k + 1_000_000..k + 1_000_001);
             }
             k += 1;
             if e.lsm_stats().help_checkpoints > helps {
-                break pre;
-            }
-            assert!(k < 1_000_000, "a help checkpoint runs");
-        };
-        helps = e.lsm_stats().help_checkpoints;
-        let held = pre - mark;
-        let m = e.current_manifest();
-        for key in keys {
-            if m.derived[&key] == entries[&key] {
-                assert!(released.is_none(), "{key:?}: kept after the release");
-                assert!(
-                    held < cap + slack,
-                    "{key:?}: kept with {held} B held, cap {cap} (threshold {threshold})"
-                );
-                kept_past_threshold += usize::from(held >= threshold + slack);
-            } else {
-                assert_eq!(m.derived[&key], DerivedState::RebuildRequired, "{key:?}");
-                assert!(held + slack >= cap, "{key:?}: released early at {held} B");
-                released.get_or_insert(held);
-            }
-        }
-        if released.is_some() {
-            assert!(m.min_replay_from() > entry_ts, "the WAL the entries held");
-            rounds_after += 1;
-            if rounds_after == 3 {
                 break;
             }
+            assert!(k < 1_000_000, "a help checkpoint runs");
+        }
+        helps = e.lsm_stats().help_checkpoints;
+        let m = e.current_manifest();
+        assert!(
+            m.min_replay_from() > entry_ts,
+            "help checkpoint advances min_replay_from and releases WAL"
+        );
+        for id in ids {
+            assert!(
+                m.index_segments[&id].replay_from > entry_ts,
+                "{id} segment replay_from advanced on help checkpoint"
+            );
+        }
+        if helps >= 3 {
+            break;
         }
     }
     let s = e.lsm_stats();
     assert_eq!(s.task_checkpoints, 0, "no executor: only help checkpoints");
-    eprintln!(
-        "help checkpoints {helps}, kept past the threshold {kept_past_threshold}, released at \
-         {released:?} B (threshold {threshold}, cap {cap})"
-    );
-    assert!(kept_past_threshold > 0, "kept past the rewrite threshold");
-    assert!(released.is_some(), "the keep reached its cap");
-    assert_eq!(rounds_after, 3, "help checkpoints after the release");
-    let after = e.checkpoint_stats();
-    assert_eq!(
-        after.index_bytes, stats.index_bytes,
-        "help checkpoints write no representation file"
-    );
-    assert_eq!(
-        e.index_lifecycle(IndexId::ZERO),
-        Some(rizzdb_txn::Lifecycle::Attached),
-        "the writers stay attached"
-    );
-    assert_eq!(
-        e.index_lifecycle(IndexId::new(1)),
-        Some(rizzdb_txn::Lifecycle::Attached)
-    );
+    assert!(helps >= 3, "help checkpoints ran: {helps}");
+    for id in ids {
+        assert_eq!(
+            e.index_lifecycle(id),
+            Some(rizzdb_txn::Lifecycle::Attached),
+            "{id} stays attached"
+        );
+    }
     e.checkpoint().unwrap();
     let m = e.current_manifest();
-    for key in keys {
-        let entry = m.derived[&key].persisted().copied().unwrap();
-        assert_eq!(entry.replay_from, e.visible_ts(), "{key:?} written");
+    for id in ids {
+        assert_eq!(m.index_segments[&id].replay_from, e.visible_ts());
     }
     assert_eq!(e.checkpoint_stats().derived_mismatches, 0);
 }

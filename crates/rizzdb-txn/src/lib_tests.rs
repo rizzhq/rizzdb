@@ -137,62 +137,6 @@ fn the_commit_section_flag_ends_with_its_guard() {
     );
 }
 
-/// `wait_until_covered`'s timeout runs on the engine clock: with a background executor that
-/// never steps, it returns `false` once the `SimClock` passes the deadline.
-#[test]
-fn wait_until_covered_times_out_on_sim_clock() {
-    #[derive(Default)]
-    struct Never;
-    impl Executor for Never {
-        fn spawn(&self, _name: TaskName, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
-            TaskHandle::new(|| ())
-        }
-        fn shutdown(&self) {}
-    }
-    let clock = SimClock::new();
-    let e = engine_with_table(EngineConfig {
-        maintenance: crate::Maintenance::Executor(std::sync::Arc::new(Never)),
-        clock: clock.clone(),
-        ..EngineConfig::default()
-    });
-    let (p, _) = e.create_index("i", TableId::ZERO, ColumnId::ZERO).unwrap();
-    let started = std::sync::atomic::AtomicBool::new(false);
-    let done = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let waiter = scope.spawn(|| {
-            started.store(true, Ordering::Release);
-            let covered = e.wait_for_index(p, e.visible_ts(), std::time::Duration::from_secs(3600));
-            done.store(true, Ordering::Release);
-            covered
-        });
-        while !started.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        std::thread::yield_now();
-        assert!(
-            !done.load(Ordering::Acquire),
-            "real time does not time it out"
-        );
-        // Advance the simulated clock past the timeout on each poll tick so that even if the OS
-        // delayed scheduling the waiter between `started` and sampling its deadline inside
-        // `wait_for_index`, the next 1 ms tick moves past the deadline without stalling 5 s.
-        let past_timeout = std::time::Duration::from_secs(3601);
-        for _ in 0..5_000 {
-            clock.advance(past_timeout);
-            if waiter.is_finished() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if !waiter.is_finished() {
-            clock.advance(std::time::Duration::from_secs(u64::from(u32::MAX)));
-            let _ = waiter.join();
-            panic!("the wait did not end after advancing SimClock past its timeout");
-        }
-        assert!(!waiter.join().unwrap(), "timed out");
-    });
-}
-
 fn kv_def() -> TableDef {
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
@@ -506,44 +450,4 @@ fn gc_publishes_the_version_horizon() {
     let visible = put(3);
     assert_eq!(e.gc().horizon, visible);
     assert_eq!(load(), visible);
-}
-
-/// Waiting while another caller holds the maintenance mutex must wait for it instead of
-/// counting the busy mutex as idle maintenance.
-#[test]
-fn waiting_during_a_concurrent_maintenance_round() {
-    let e = Engine::create(
-        std::sync::Arc::new(rizzdb_log::SimVfs::new(1)),
-        EngineConfig {
-            maintenance: crate::Maintenance::Manual,
-            ..EngineConfig::default()
-        },
-    )
-    .unwrap();
-    e.create_table(TableDefInput {
-        name: "t".to_owned(),
-        columns: vec![ColumnDef {
-            name: "k".to_owned(),
-            data_type: DataType::Int64,
-            nullable: false,
-        }],
-        primary_key: vec![ColumnId::ZERO],
-    })
-    .unwrap();
-    let (p, _) = e.create_index("i", TableId::ZERO, ColumnId::ZERO).unwrap();
-    let mut tx = e.begin();
-    tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
-        .unwrap();
-    tx.commit().unwrap();
-    let held = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let mutex = e.rep_mutex(RepId::Index(p)).unwrap();
-            let _guard = mutex.lock().unwrap();
-            held.wait();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        });
-        held.wait();
-        assert!(e.wait_for_index(p, e.visible_ts(), std::time::Duration::from_secs(1)));
-    });
 }

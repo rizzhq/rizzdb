@@ -1393,12 +1393,20 @@ pub fn persisted_derived(
     vfs: &std::sync::Arc<dyn Vfs>,
 ) -> Result<std::collections::BTreeSet<rizzdb_log::manifest::RepKey>> {
     let (manifest, _) = rizzdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
-    Ok(manifest
+    let mut keys: std::collections::BTreeSet<rizzdb_log::manifest::RepKey> = manifest
         .derived
         .iter()
         .filter(|(_, d)| matches!(d, rizzdb_log::manifest::DerivedState::Persisted(_)))
         .map(|(k, _)| *k)
-        .collect())
+        .collect();
+    keys.extend(
+        manifest
+            .index_segments
+            .keys()
+            .copied()
+            .map(rizzdb_log::manifest::RepKey::Index),
+    );
+    Ok(keys)
 }
 
 /// **Test only:** runs `f` with this thread's table-columns scans of LSM tables on the full

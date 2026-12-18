@@ -171,9 +171,9 @@ pub struct FacetPlan {
     /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
     /// Every involved position, once.
-    positions: BTreeMap<IndexColumn, BitmapColumn>,
+    pub(crate) positions: BTreeMap<IndexColumn, BitmapColumn>,
     /// The involved columns, ascending (the recheck's projection).
-    columns: Vec<ColumnId>,
+    pub(crate) columns: Vec<ColumnId>,
 }
 
 impl FacetPlan {
@@ -292,12 +292,12 @@ impl FacetPlan {
         &self.indexes
     }
 
-    fn column(&self, c: IndexColumn) -> ColumnId {
+    pub(crate) fn column(&self, c: IndexColumn) -> ColumnId {
         self.positions[&c].column
     }
 
     /// A row's code at `c` from its value `v` of `c`'s column: the value, or its band.
-    fn code(&self, c: IndexColumn, v: &Value) -> Value {
+    pub(crate) fn code(&self, c: IndexColumn, v: &Value) -> Value {
         self.positions[&c].code_of(v)
     }
 

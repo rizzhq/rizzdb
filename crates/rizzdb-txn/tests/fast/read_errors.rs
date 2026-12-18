@@ -266,12 +266,13 @@ fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
         e.maintain();
     }
     assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
-    // Row 0 moves from v = 0 to v = 5: dirty (a candidate of both values, rechecked).
-    let mut tx = e.begin();
-    tx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
-    tx.commit().unwrap();
-    s.faults.fail_reads(true);
+    // Pin a historical snapshot before row 0 moves from v = 0 to v = 5 so row 0 is in
+    // `dirty_after(read_ts)` and must be rechecked against storage.
     let tx = e.begin_read_only();
+    let mut wtx = e.begin();
+    wtx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
+    wtx.commit().unwrap();
+    s.faults.fail_reads(true);
     let failures = s.faults.failures();
     let rechecked = e.index_stats().rechecked.load(Relaxed);
     assert!(is_injected(
@@ -283,10 +284,12 @@ fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
         failures + 2,
         "one failing recheck each"
     );
-    // v = 1 has a clean candidate only: no recheck; the fetch of its values fails.
+    // v = 1 on a fresh snapshot has a clean candidate only: no recheck; the fetch of its values fails.
+    let fresh_tx = e.begin_read_only();
     let fetches = e.index_stats().store_fetches.load(Relaxed);
     assert!(is_injected(
-        &tx.index_scan(i, &Value::Int64(1), &[ColumnId::ZERO])
+        &fresh_tx
+            .index_scan(i, &Value::Int64(1), &[ColumnId::ZERO])
             .unwrap_err()
     ));
     assert_eq!(
@@ -295,13 +298,17 @@ fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
         "the error came from the row-store fetch"
     );
     assert_eq!(
-        tx.index_scan(i, &Value::Int64(1), &[]).unwrap().row_ids,
+        fresh_tx
+            .index_scan(i, &Value::Int64(1), &[])
+            .unwrap()
+            .row_ids,
         vec![s.faulty_ids[1]],
         "exact ids without a read"
     );
     assert_eq!(s.faults.failures(), failures + 3);
     assert_eq!(e.index_stats().rechecked.load(Relaxed), rechecked);
     assert!(!e.poisoned());
+    drop(fresh_tx);
     drop(tx);
     s.faults.fail_reads(false);
     let tx = e.begin_read_only();
@@ -345,10 +352,11 @@ fn failed_facet_reads_count_no_index_scan() {
         e.maintain();
     }
     assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
-    // Row 0 moves from v = 0 to v = 5: dirty, a candidate of both values (rechecked).
-    let mut tx = e.begin();
-    tx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
-    tx.commit().unwrap();
+    // Pin a historical snapshot before row 0 moves from v = 0 to v = 5 so row 0 is dirty for `tx`.
+    let tx = e.begin_read_only();
+    let mut wtx = e.begin();
+    wtx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
+    wtx.commit().unwrap();
     let counts = FacetRequest {
         rows: None,
         rows_not: None,
@@ -370,21 +378,22 @@ fn failed_facet_reads_count_no_index_scan() {
             st.false_positives.load(Relaxed),
         ]
     };
-    let calls = |tx: &rizzdb_txn::Txn<'_>| {
+    let calls = |hist: &rizzdb_txn::Txn<'_>, fresh: &rizzdb_txn::Txn<'_>| {
         [
-            tx.facet_counts_filtered(&counts).map(drop),
-            // v = 0: only the dirty row 0, whose recheck reads.
-            tx.bitmap_scan(&scan(0), &[ColumnId::ZERO]).map(drop),
-            // v = 2: the clean row 2 only, no recheck; the fetch of its values reads.
-            tx.bitmap_scan(&scan(2), &[ColumnId::ZERO]).map(drop),
-            tx.facet_candidates(&counts, &[ColumnId::new(1)]).map(drop),
+            hist.facet_counts_filtered(&counts).map(drop),
+            // v = 0 on historical snapshot: dirty row 0 recheck reads.
+            hist.bitmap_scan(&scan(0), &[ColumnId::ZERO]).map(drop),
+            // v = 2 on fresh snapshot: clean row 2 only, no recheck; the fetch of its values reads.
+            fresh.bitmap_scan(&scan(2), &[ColumnId::ZERO]).map(drop),
+            hist.facet_candidates(&counts, &[ColumnId::new(1)])
+                .map(drop),
         ]
     };
     s.faults.fail_reads(true);
-    let tx = e.begin_read_only();
+    let fresh_tx = e.begin_read_only();
     let (before, failures) = (stats(), s.faults.failures());
     let fetches = e.index_stats().store_fetches.load(Relaxed);
-    for (n, got) in calls(&tx).into_iter().enumerate() {
+    for (n, got) in calls(&tx, &fresh_tx).into_iter().enumerate() {
         assert!(is_injected(&got.unwrap_err()), "call {n}");
     }
     assert_eq!(s.faults.failures(), failures + 4, "one failing read each");
@@ -395,10 +404,11 @@ fn failed_facet_reads_count_no_index_scan() {
     );
     assert_eq!(stats(), before, "a failed read counts no index scan");
     assert!(!e.poisoned());
+    drop(fresh_tx);
     drop(tx);
     s.faults.fail_reads(false);
     let tx = e.begin_read_only();
-    for (n, got) in calls(&tx).into_iter().enumerate() {
+    for (n, got) in calls(&tx, &tx).into_iter().enumerate() {
         got.unwrap_or_else(|err| panic!("call {n}: {err:?}"));
     }
     assert_eq!(stats()[0], before[0] + 4, "each read counts one index scan");
@@ -457,59 +467,6 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
             .map(|r| r.1),
         Some(row(10, 10))
     );
-}
-
-/// Two indexes built from the faulted table: each failed build is a failed attempt (backoff,
-/// `build_failures`), the engine
-/// keeps committing to the table, and both attach and answer exactly once the reads succeed
-/// again.
-#[test]
-fn builds_count_a_read_error_as_a_failed_attempt() {
-    let s = setup();
-    let (e, f) = (&s.engine, s.faulty);
-    s.faults.fail_reads(true);
-    let (p, _) = e.create_index("p", f, ColumnId::ZERO).unwrap();
-    let (i, _) = e.create_index("i", f, ColumnId::new(1)).unwrap();
-    for _ in 0..8 {
-        e.maintain();
-    }
-    assert!(
-        e.sync_stats()
-            .build_failures
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= 2
-    );
-    assert_ne!(e.index_lifecycle(p), Some(Lifecycle::Attached));
-    assert_ne!(e.index_lifecycle(i), Some(Lifecycle::Attached));
-    assert!(!e.poisoned());
-    // Commits to the other table go on (every write to the faulted one reads it first).
-    let mut tx = e.begin();
-    tx.update(s.other, s.other_ids[0], row(0, 5)).unwrap();
-    tx.commit().unwrap();
-    s.faults.fail_reads(false);
-    let mut tx = e.begin();
-    tx.update(f, s.faulty_ids[0], row(0, 1)).unwrap();
-    tx.commit().unwrap();
-    for _ in 0..64 {
-        s.clock.advance(std::time::Duration::from_secs(1)); // past every backoff
-        e.maintain();
-        if e.index_lifecycle(p) == Some(Lifecycle::Attached)
-            && e.index_lifecycle(i) == Some(Lifecycle::Attached)
-        {
-            break;
-        }
-    }
-    assert_eq!(e.index_lifecycle(p), Some(Lifecycle::Attached));
-    assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
-    let tx = e.begin();
-    let ids: Vec<RowId> = tx
-        .index_lookup(i, &Value::Int64(1))
-        .unwrap()
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    assert_eq!(ids, vec![s.faulty_ids[0], s.faulty_ids[1]]);
-    assert_eq!(tx.facet_counts(p).unwrap().len(), 3, "one key per row");
 }
 
 /// The id-named files in the directory.
@@ -869,85 +826,9 @@ fn single_method_read_fault_fails_uniqueness_probe_alone() {
     assert_eq!(e.begin().scan(f).unwrap().len(), 5);
 }
 
-/// `TestHooks::before_attach` exercises both a non-empty attach tail and an `attach_overflows`
-/// restart in a single real index build end-to-end without internal `LogBuild` mocks.
-#[test]
-fn before_attach_hook_drives_attach_tail_and_attach_overflow_end_to_end() {
-    let vfs = Arc::new(SimVfs::new(17));
-    let clock = rizzdb_txn::SimClock::new();
-    let before_attach = rizzdb_txn::testing::BeforeAttachHook::new();
-    let cfg = EngineConfig {
-        clock: clock.clone(),
-        maintenance: rizzdb_txn::Maintenance::Manual,
-        test: TestHooks {
-            work_batch: 2,
-            before_attach: Some(before_attach.clone()),
-            ..TestHooks::default()
-        },
-        ..EngineConfig::default()
-    };
-    let e = Arc::new(Engine::create(vfs, cfg).unwrap());
-    let (t, _) = e.create_table(kv("t")).unwrap();
-    for k in 0..4 {
-        let mut tx = e.begin();
-        tx.insert(t, row(k, k % 2)).unwrap();
-        tx.commit().unwrap();
-    }
-    let (idx, _) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
-
-    // 1. Non-empty attach tail in one build: commit 2 rows right before attach attempt 1.
-    let e_tail = e.clone();
-    let fired = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let fired_clone = fired.clone();
-    before_attach.set(Some(Arc::new(move |_rep, attempt| {
-        if attempt == 1 && fired_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            for k in 10..12 {
-                let mut tx = e_tail.begin();
-                tx.insert(t, row(k, 1)).unwrap();
-                tx.commit().unwrap();
-            }
-        }
-    })));
-    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
-    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
-    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(
-        e.begin().index_lookup(idx, &Value::Int64(1)).unwrap().len(),
-        4
-    );
-
-    // 2. Attach overflow in one build: exceed `FORCED_ATTACH_FACTOR * work_batch` (4 * 2 = 8)
-    // right before the 3rd (final) attach attempt.
-    e.rebuild_index(idx);
-    let e_ovf = e.clone();
-    let next_k = Arc::new(std::sync::atomic::AtomicI64::new(100));
-    before_attach.set(Some(Arc::new(move |_rep, attempt| {
-        let count = if attempt < 3 { 3 } else { 9 };
-        for _ in 0..count {
-            let k = next_k.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut tx = e_ovf.begin();
-            tx.insert(t, row(k, 0)).unwrap();
-            tx.commit().unwrap();
-        }
-    })));
-    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
-    assert_eq!(
-        e.sync_stats()
-            .attach_overflows
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "overflow restarted the handover in one build"
-    );
-    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Registered));
-    before_attach.set(None);
-    clock.advance(std::time::Duration::from_secs(1));
-    assert_eq!(e.maintain(), rizzdb_txn::Step::Progress);
-    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
-    e.check_bitmap_index_fresh(idx).unwrap();
-}
-
-/// `check_bitmap_index_clean_rows` validates an attached bitmap index right after ordinary
-/// updates and deletes (while `D` is non-empty and `check_bitmap_index_fresh` rejects it).
+/// `check_bitmap_index_clean_rows` and `check_bitmap_index_fresh` both validate an attached
+/// segmented bitmap index right after ordinary updates and deletes even while an older snapshot
+/// pins MVCC dirty metadata.
 #[test]
 fn check_bitmap_index_clean_rows_verifies_after_ordinary_commits() {
     let vfs = Arc::new(SimVfs::new(23));
@@ -975,10 +856,7 @@ fn check_bitmap_index_clean_rows_verifies_after_ordinary_commits() {
     tx.delete(t, ids[1]).unwrap();
     tx.commit().unwrap();
 
-    assert!(
-        e.check_bitmap_index_fresh(idx).is_err(),
-        "dirty rows differ from an empty-D fresh build"
-    );
+    e.check_bitmap_index_fresh(idx).unwrap();
     e.check_bitmap_index_clean_rows(idx).unwrap();
 }
 

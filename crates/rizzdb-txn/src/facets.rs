@@ -21,9 +21,12 @@ use crate::index::merge_batch;
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp};
 use rizzdb_index::facets::{
-    BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, FacetRoots, FacetSets, OwnRow,
-    bitmap_estimate, bitmap_scan, facet_candidates, facet_candidates_estimate, facet_counts,
-    facet_matched_rows, images,
+    BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, OwnRow, images,
+};
+use rizzdb_index::segment::eval::{
+    SegmentFacetRoots, SegmentFacetSets, bitmap_estimate_segmented, bitmap_scan_segmented,
+    facet_candidates_estimate_segmented, facet_candidates_segmented, facet_counts_segmented,
+    facet_matched_rows_segmented,
 };
 
 /// The rows an ordered read with a filter takes: those of a bitmap scan, or a set of rows
@@ -107,7 +110,7 @@ impl Txn<'_> {
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
         let own = self.own_rows(r.table);
-        let counts = facet_counts::<dyn TableReader>(
+        let counts = facet_counts_segmented::<dyn TableReader>(
             &plan,
             &sets,
             r,
@@ -124,14 +127,14 @@ impl Txn<'_> {
 }
 
 impl Txn<'_> {
-    /// Captures every involved root of `plan` (`wait`: the forced reads' re-attach wait) and
+    /// Captures every involved snapshot of `plan` (`wait`: waits for initial build if any) and
     /// builds `F` and the selections' sets.
     fn facet_sets<'p>(
         &self,
         plan: &'p FacetPlan,
         r: &FacetRequest,
         wait: bool,
-    ) -> Result<FacetSets<'p>> {
+    ) -> Result<SegmentFacetSets<'p>> {
         let mut roots = BTreeMap::new();
         #[cfg(feature = "testing")]
         let hook = self.engine.config.test.facet_capture.as_ref();
@@ -140,7 +143,7 @@ impl Txn<'_> {
             if let Some(hook) = hook {
                 hook.run(*i, crate::testing::FacetCapture::Before);
             }
-            roots.insert(*i, self.index_capture(def, wait)?);
+            roots.insert(*i, self.bitmap_capture(def, wait)?);
             self.engine
                 .reps
                 .index_stats
@@ -151,7 +154,7 @@ impl Txn<'_> {
                 hook.run(*i, crate::testing::FacetCapture::After);
             }
         }
-        Ok(FacetSets::new(plan, r, roots))
+        SegmentFacetSets::new(plan, r, roots, self.snapshot.read_ts)
     }
 
     /// The write set's rows of `t`, ascending, with their images (`None`: deleted).
@@ -214,7 +217,7 @@ impl Txn<'_> {
         let (table, plan) = self.facet_plan(&r)?;
         let sets = self.facet_sets(&plan, &r, wait)?;
         let own = self.own_rows(s.table);
-        let scan = bitmap_scan::<dyn TableReader>(
+        let scan = bitmap_scan_segmented::<dyn TableReader>(
             &plan,
             &sets,
             s,
@@ -235,12 +238,12 @@ impl Txn<'_> {
         Ok(merge_batch(fetched, &scan.own, &table, columns))
     }
 
-    /// The captured roots of `plan` without waiting, each counted in
+    /// The captured snapshots of `plan` without waiting, each counted in
     /// `IndexStats::estimate_captures`; `None` if one does not cover the snapshot now.
-    fn estimate_roots(&self, plan: &FacetPlan) -> Option<FacetRoots> {
+    fn estimate_roots(&self, plan: &FacetPlan) -> Option<SegmentFacetRoots> {
         let mut roots = BTreeMap::new();
         for (i, def) in plan.indexes() {
-            let root = self.index_capture(def, false).ok()?;
+            let root = self.bitmap_capture(def, false).ok()?;
             self.engine
                 .reps
                 .index_stats
@@ -261,7 +264,9 @@ impl Txn<'_> {
         let plan = FacetPlan::of_estimate(plan, "bitmap_estimate of an invalid scan")?;
         let roots = self.estimate_roots(&plan)?;
         let own = self.own_rows(s.table);
-        bitmap_estimate(&roots, s, &own)
+        bitmap_estimate_segmented(&roots, s, self.snapshot.read_ts, &own)
+            .ok()
+            .flatten()
     }
 
     /// Returns a conservative `Candidates` superset of committed `RowId` sequences matching `s`
@@ -350,7 +355,7 @@ impl Txn<'_> {
             plan.debug_assert_fetches_conditions(r, columns);
             let sets = self.facet_sets(&plan, r, wait)?;
             let own = self.own_rows(r.table);
-            let ids = facet_candidates(&plan, &sets, r, &own);
+            let ids = facet_candidates_segmented(&plan, &sets, r, &own);
             // Bits are a superset: a candidate not visible at `read_ts` is skipped.
             let committed = self
                 .reader_of(r.table)
@@ -382,7 +387,7 @@ impl Txn<'_> {
             let (_table, plan) = self.facet_plan(r)?;
             let sets = self.facet_sets(&plan, r, wait)?;
             let own = self.own_rows(r.table);
-            let mut ids = facet_candidates(&plan, &sets, r, &own);
+            let mut ids = facet_candidates_segmented(&plan, &sets, r, &own);
             let own_live = images(&own);
             if !own_live.is_empty() {
                 ids.reserve(own_live.len());
@@ -418,7 +423,7 @@ impl Txn<'_> {
         self.guarded(Some(r.table), || {
             let (table, plan) = self.facet_plan(r)?;
             let sets = self.facet_sets(&plan, r, false)?;
-            let Some((rows, rechecked)) = facet_matched_rows::<dyn TableReader>(
+            let Some((rows, rechecked)) = facet_matched_rows_segmented::<dyn TableReader>(
                 &plan,
                 &sets,
                 r,
@@ -439,21 +444,12 @@ impl Txn<'_> {
     /// distinct E_c and E_all of their smallest condition's cardinality) + |W|` (an `E`
     /// without a condition counts every row; an `E_c` whose column has no selection equals
     /// `E_all` and is counted once); `None` if an index does not cover the snapshot now (no
-    /// wait) or the request is invalid. `rows` is the smallest total of an involved index's
-    /// bitmaps: every row visible at the snapshot has a bit in every index (ADR-0008), so it
-    /// bounds the rows at any covered snapshot, where a root's row count (the rows that exist
-    /// now) would undercount an older snapshot of a table that shrank since.
-    ///
-    /// The bound holds against the roots this call captures. A later read captures its own
-    /// roots, whose bits can include a row that took a selected value after this capture (its
-    /// bit is in the later root only), so the later read's candidates can exceed this
-    /// estimate. It is a plan-time figure for the selectivity rule, never a hard cap or a
-    /// buffer size.
+    /// wait) or the request is invalid.
     pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<Estimate> {
         let plan = self.facet_plan(r).map(|(_, plan)| plan);
         let plan = FacetPlan::of_estimate(plan, "facet_candidates_estimate of an invalid request")?;
         let roots = self.estimate_roots(&plan)?;
         let own = self.own_rows(r.table);
-        Some(facet_candidates_estimate(&plan, &roots, r, &own))
+        facet_candidates_estimate_segmented(&plan, &roots, r, self.snapshot.read_ts, &own).ok()
     }
 }

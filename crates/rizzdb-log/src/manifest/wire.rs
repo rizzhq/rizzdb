@@ -7,11 +7,12 @@ use rizzdb_core::{Error, IndexId, TableId, Timestamp};
 
 use super::{
     DERIVED_STATE_REBUILD_REQUIRED, DerivedEntry, DerivedState, EDIT_HEADER_LEN,
-    ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry, IndexTreeEntry, IndexTreeState,
-    KIND_DERIVED, KIND_FULL_STATE, KIND_LAST, KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry,
-    LsmTree, MANIFEST_V9_MAGIC, MAX_LSM_LEVELS, MIN_RUN_REF_LEN, ManifestDecode, ManifestEdit,
-    ManifestV2, REP_RETIRED_PROJECTION, RepKey, RunRef, SALT_AT, SystemEntry, TableComponent,
-    parse_manifest_name,
+    ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry, INDEX_SEGMENT_REF_LEN,
+    IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry, IndexTreeEntry, IndexTreeState,
+    KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LAST, KIND_LSM, KIND_PERSISTED,
+    KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V9_MAGIC, MAX_LSM_LEVELS, MIN_RUN_REF_LEN,
+    ManifestDecode, ManifestEdit, ManifestV2, REP_RETIRED_PROJECTION, RepKey, RunRef, SALT_AT,
+    SystemEntry, TableComponent, parse_manifest_name,
 };
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileRef};
@@ -186,6 +187,14 @@ pub(super) fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -
             && state != DERIVED_STATE_REBUILD_REQUIRED
         {
             return Some(format!("derived entry: unknown state {state}"));
+        }
+    }
+    if kind == KIND_INDEX_SEGMENTS {
+        // Body: `index: u32 | table: u32 | family: u8 | ...`.
+        if let Some(&family) = entry.get(8)
+            && IndexSegmentFamily::from_tag(family).is_none()
+        {
+            return Some(format!("index segments entry: unknown family {family}"));
         }
     }
     None
@@ -434,6 +443,105 @@ fn component_encoded_len(c: &TableComponent) -> usize {
     6 + body_len
 }
 
+pub(super) fn put_segment_ref(w: &mut Writer, s: &IndexSegmentRef) {
+    put_file_ref(w, &s.file);
+    w.u8(u8::from(s.is_base));
+    w.u64(s.min_ts.get());
+    w.u64(s.max_ts.get());
+    w.u64(s.row_count);
+}
+
+pub(super) fn get_segment_ref(r: &mut Reader<'_>) -> std::result::Result<IndexSegmentRef, String> {
+    let file = get_file_ref(r)?;
+    let is_base = match r.u8()? {
+        0 => false,
+        1 => true,
+        b => return Err(format!("segment ref: invalid is_base {b}")),
+    };
+    let min_ts = Timestamp::new(r.u64()?);
+    let max_ts = Timestamp::new(r.u64()?);
+    let row_count = r.u64()?;
+    Ok(IndexSegmentRef {
+        file,
+        is_base,
+        min_ts,
+        max_ts,
+        row_count,
+    })
+}
+
+pub(super) fn put_index_segments(w: &mut Writer, entry: &IndexSegmentsEntry) {
+    let mut body = Writer::new();
+    body.u32(entry.index.get());
+    body.u32(entry.table.get());
+    body.u8(entry.family.tag());
+    body.u64(entry.replay_from.get());
+    match &entry.base {
+        Some(base) => {
+            body.u8(1);
+            put_segment_ref(&mut body, base);
+        }
+        None => body.u8(0),
+    }
+    body.len(entry.deltas.len());
+    for d in &entry.deltas {
+        put_segment_ref(&mut body, d);
+    }
+    put_entry(
+        w,
+        KIND_INDEX_SEGMENTS,
+        ENTRY_KIND_VERSION,
+        &body.into_bytes(),
+    );
+}
+
+pub(super) fn get_index_segments(bytes: &[u8]) -> std::result::Result<IndexSegmentsEntry, String> {
+    let mut b = Reader::new(bytes);
+    let index = IndexId::new(b.u32()?);
+    let table = TableId::new(b.u32()?);
+    let family_tag = b.u8()?;
+    let family = IndexSegmentFamily::from_tag(family_tag)
+        .ok_or_else(|| format!("index segments entry: unknown family {family_tag}"))?;
+    let replay_from = Timestamp::new(b.u64()?);
+    let has_base = match b.u8()? {
+        0 => false,
+        1 => true,
+        tag => return Err(format!("index segments entry: invalid has_base {tag}")),
+    };
+    let base = if has_base {
+        Some(get_segment_ref(&mut b)?)
+    } else {
+        None
+    };
+    let n = b.count(INDEX_SEGMENT_REF_LEN)?;
+    let mut deltas = Vec::with_capacity(n);
+    for _ in 0..n {
+        deltas.push(get_segment_ref(&mut b)?);
+    }
+    b.finish()
+        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    Ok(IndexSegmentsEntry {
+        index,
+        table,
+        family,
+        replay_from,
+        base,
+        deltas,
+    })
+}
+
+fn index_segments_encoded_len(entry: &IndexSegmentsEntry) -> usize {
+    let body_len = 4
+        + 4
+        + 1
+        + 8
+        + 1
+        + usize::from(entry.base.is_some()) * INDEX_SEGMENT_REF_LEN
+        + 4
+        + entry.deltas.len() * INDEX_SEGMENT_REF_LEN;
+    6 + body_len
+}
+
 fn derived_encoded_len(state: &DerivedState) -> usize {
     let body_len = match state {
         DerivedState::RebuildRequired => 1 + 4 + 1,
@@ -449,7 +557,12 @@ impl ManifestV2 {
         let system_entry = 6 + 8 + super::FILE_REF_LEN;
         let tables_len: usize = self.tables.values().map(component_encoded_len).sum();
         let derived_len: usize = self.derived.values().map(derived_encoded_len).sum();
-        FIXED_LEN + system_entry + tables_len + derived_len + 4
+        let segs_len: usize = self
+            .index_segments
+            .values()
+            .map(index_segments_encoded_len)
+            .sum();
+        FIXED_LEN + system_entry + tables_len + derived_len + segs_len + 4
     }
 
     /// The snapshot frame without any rule check: magic, salt, format 2's body, CRC32C over
@@ -461,7 +574,7 @@ impl ManifestV2 {
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
         w.u64(self.next_file_id.0);
-        w.len(1 + self.tables.len() + self.derived.len());
+        w.len(1 + self.tables.len() + self.derived.len() + self.index_segments.len());
         let mut body = Writer::new();
         body.u64(self.system.replay_from.get());
         put_file_ref(
@@ -478,6 +591,9 @@ impl ManifestV2 {
         }
         for (key, state) in &self.derived {
             put_derived(&mut w, *key, state);
+        }
+        for entry in self.index_segments.values() {
+            put_index_segments(&mut w, entry);
         }
         seal(w)
     }
@@ -499,6 +615,7 @@ impl ManifestV2 {
         let mut system = None;
         let mut tables: BTreeMap<TableId, TableComponent> = BTreeMap::new();
         let mut derived: BTreeMap<RepKey, DerivedState> = BTreeMap::new();
+        let mut index_segments: BTreeMap<IndexId, IndexSegmentsEntry> = BTreeMap::new();
         for i in 0..entry_count {
             let at = |e: String| format!("entry {i}: {e}");
             let kind = r.u8().map_err(at)?;
@@ -539,7 +656,7 @@ impl ManifestV2 {
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
-                    if !derived.is_empty() {
+                    if !derived.is_empty() || !index_segments.is_empty() {
                         return Err(at("table entry after a derived entry".to_owned()));
                     }
                     if tables.last_key_value().is_some_and(|(&t, _)| t >= table) {
@@ -549,10 +666,13 @@ impl ManifestV2 {
                     }
                     tables.insert(table, c);
                 }
-                _ => {
+                KIND_DERIVED | KIND_PERSISTED => {
                     let (key, state) = get_derived(kind, bytes).map_err(at)?;
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
+                    }
+                    if !index_segments.is_empty() {
+                        return Err(at("derived entry after an index segments entry".to_owned()));
                     }
                     if derived.last_key_value().is_some_and(|(&k, _)| k >= key) {
                         return Err(at(format!(
@@ -561,6 +681,23 @@ impl ManifestV2 {
                     }
                     derived.insert(key, state);
                 }
+                KIND_INDEX_SEGMENTS => {
+                    let entry = get_index_segments(bytes).map_err(at)?;
+                    if system.is_none() {
+                        return Err(at("system entry not first".to_owned()));
+                    }
+                    let idx = entry.index;
+                    if index_segments
+                        .last_key_value()
+                        .is_some_and(|(&k, _)| k >= idx)
+                    {
+                        return Err(at(format!(
+                            "index segments entries not strictly ascending by index id ({idx})"
+                        )));
+                    }
+                    index_segments.insert(idx, entry);
+                }
+                _ => unreachable!("checked KIND_SYSTEM..=KIND_LAST above"),
             }
         }
         if r.remaining() != 0 {
@@ -577,6 +714,7 @@ impl ManifestV2 {
             system,
             tables,
             derived,
+            index_segments,
         };
         m.validate()?;
         Ok(m)

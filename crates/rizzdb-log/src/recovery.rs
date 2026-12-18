@@ -635,14 +635,19 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             "entry for table {t}, which the catalog does not have"
         ));
     }
-    // Every representation of the catalog with its creation timestamp. Dropped ones
-    // have none (the drop's next install removes it), and ordered indexes are authority, part
-    // of their table's entry (ADR-0029 decision 1).
+    // Every bitmap index of the catalog with its creation timestamp. Dropped ones have none (the
+    // drop's next install removes it), and ordered indexes are authority, part of their table's
+    // entry (ADR-0029 decision 1). Under `ADR-0083`, bitmap indexes live in `m.index_segments`
+    // (kind 6) rather than `m.derived` (kind 5); legacy `m.derived` entries remain valid until
+    // kind 5 is retired.
     let reps: BTreeMap<RepKey, Timestamp> = catalog
         .bitmap_indexes()
         .map(|(&id, (_, created))| (RepKey::Index(id), *created))
         .collect();
-    if let Some(r) = reps.keys().find(|r| !m.derived.contains_key(r)) {
+    if let Some(r) = reps.keys().find(|r| {
+        let RepKey::Index(id) = **r;
+        !m.derived.contains_key(r) && !m.index_segments.contains_key(&id)
+    }) {
         return fail(format!("{r:?} of the catalog has no derived entry"));
     }
     if let Some(r) = m.derived.keys().find(|r| !reps.contains_key(r)) {
@@ -657,6 +662,16 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             return fail(format!(
                 "derived entry {key:?}: replay_from {} before its creation at {}",
                 e.replay_from, reps[&key]
+            ));
+        }
+    }
+    for (&idx_id, e) in &m.index_segments {
+        if let Some(&created) = reps.get(&RepKey::Index(idx_id))
+            && e.replay_from < created
+        {
+            return fail(format!(
+                "index_segments entry {idx_id}: replay_from {} before its creation at {created}",
+                e.replay_from
             ));
         }
     }
@@ -1016,9 +1031,7 @@ fn replay_record(
                             .create_table(table, ts)
                             .map_err(RecordFailure::Fatal)?;
                         for idx in indexes {
-                            if idx.is_ordered() {
-                                target.create_index(idx, ts).map_err(RecordFailure::Fatal)?;
-                            }
+                            target.create_index(idx, ts).map_err(RecordFailure::Fatal)?;
                         }
                     }
                     CatalogChange::AlterTable { table, .. } => {
@@ -1028,7 +1041,7 @@ fn replay_record(
                         let def = def.clone();
                         target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
                     }
-                    CatalogChange::CreateIndex(def) if def.is_ordered() => {
+                    CatalogChange::CreateIndex(def) => {
                         target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
                     }
                     CatalogChange::DropIndex { index }

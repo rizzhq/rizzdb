@@ -262,6 +262,7 @@ impl Checkpointer {
             },
             tables,
             derived,
+            index_segments: BTreeMap::new(),
         })
     }
 }

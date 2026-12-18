@@ -158,7 +158,7 @@ impl CheckpointStats {
             FileKind::System => self.system_bytes += len,
             FileKind::Table => self.table_bytes += len,
             FileKind::Run => self.run_bytes += len,
-            FileKind::Index => self.index_bytes += len,
+            FileKind::Index | FileKind::IndexSegment => self.index_bytes += len,
         }
     }
 }
@@ -1523,6 +1523,7 @@ pub(crate) fn bootstrap_with<T>(
         },
         tables: BTreeMap::new(),
         derived: BTreeMap::new(),
+        index_segments: BTreeMap::new(),
     };
     let name = manifest_name(1);
     let bytes = manifest

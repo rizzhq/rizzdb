@@ -1,0 +1,834 @@
+//! MVCC snapshot reads, filtered facet counts, bitmap scans, and estimates over segmented
+//! bitmap indexes (`ADR-0083`, `ADR-0032`, `ADR-0033`, `ADR-0008`).
+//!
+//! A [`BitmapSnapshot`] captures an immutable point-in-time view of an index:
+//! `(base, deltas, frozen, active, lower, upper)`.
+//! - `base + deltas + frozen + active` is exact at `upper`.
+//! - For any `read_ts` in `lower..=upper`, every row modified in `(read_ts, upper]` is in
+//!   `dirty_after(pos, read_ts)` (empty in O(1) when `read_ts == upper`).
+//! - When `dirty_after(pos, read_ts)` is non-empty, condition sets union `dirty_after` so
+//!   `cond(s)` is an exact ADR-0008 superset of rows satisfying `s` at `read_ts`, while clean
+//!   counts and clean matches exclude `X = W ∪ ⋃ dirty_after` and recheck `(X \ W) ∩ reach`
+//!   against the row store at `read_ts`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rizzdb_core::ctx::Resources;
+use rizzdb_core::{ColumnId, IndexId, Result, Row, RowId, TableDef, TableId, Timestamp, Value};
+
+use crate::facets::{
+    BitmapScan, Estimate, FacetCounts, FacetPlan, FacetRequest, FacetSelect, IndexColumn, OwnRow,
+    ScanRows,
+};
+use crate::file::PositionHeader;
+use crate::pbitmap::{Candidates, DenseCandidates};
+use crate::segment::bitmap::{BitmapSegmentReader, Polarity};
+use crate::segment::delta::BitmapDelta;
+use crate::source::RowSource;
+
+/// Immutable wait-free snapshot of one segmented bitmap index (`ADR-0083`).
+#[derive(Clone, Debug)]
+pub struct BitmapSnapshot {
+    /// Index identifier.
+    pub index: IndexId,
+    /// Owning table identifier.
+    pub table: TableId,
+    /// Position metadata in definition order.
+    pub positions: Vec<PositionHeader>,
+    /// Optional base segment covering `0..=base.max_ts`.
+    pub base: Option<Arc<BitmapSegmentReader>>,
+    /// Chronologically ordered delta segments (oldest first).
+    pub deltas: Vec<Arc<BitmapSegmentReader>>,
+    /// Frozen in-memory deltas awaiting flush to `.seg` (oldest first).
+    pub frozen: Vec<Arc<BitmapDelta>>,
+    /// Active in-memory delta (`PMap`-backed, O(1) cloned at publish).
+    pub active: BitmapDelta,
+    /// Minimum snapshot timestamp whose dirty set is complete in this snapshot.
+    pub lower: Timestamp,
+    /// Exact commit timestamp represented by `base + deltas + frozen + active`.
+    pub upper: Timestamp,
+}
+
+impl BitmapSnapshot {
+    /// Creates an empty snapshot covering `lower..=upper`.
+    pub fn empty(
+        index: IndexId,
+        table: TableId,
+        positions: Vec<PositionHeader>,
+        lower: Timestamp,
+        upper: Timestamp,
+    ) -> Self {
+        let num_pos = positions.len();
+        Self {
+            index,
+            table,
+            positions,
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: BitmapDelta::empty(num_pos),
+            lower,
+            upper,
+        }
+    }
+
+    /// Whether this snapshot covers `read_ts` (`lower <= read_ts <= upper`).
+    #[inline]
+    pub fn covers(&self, read_ts: Timestamp) -> bool {
+        self.lower <= read_ts && read_ts <= self.upper
+    }
+
+    /// Approximate resident memory of the in-memory deltas (active + frozen) in bytes.
+    pub fn delta_bytes(&self) -> u64 {
+        let frozen_b: u64 = self.frozen.iter().map(|f| f.approx_bytes()).sum();
+        self.active.approx_bytes().saturating_add(frozen_b)
+    }
+
+    /// Exact set of rows modified at position `pos` strictly after `read_ts` (`ts > read_ts`).
+    /// O(1) empty on the latest snapshot (`read_ts >= self.upper`).
+    pub fn dirty_after(&self, pos: usize, read_ts: Timestamp) -> Candidates {
+        let mut out = Candidates::new();
+        if read_ts >= self.upper {
+            return out;
+        }
+        if let Some(b) = &self.base {
+            b.accumulate_dirty_after(pos, read_ts, &mut out);
+        }
+        for d in &self.deltas {
+            d.accumulate_dirty_after(pos, read_ts, &mut out);
+        }
+        for f in &self.frozen {
+            f.accumulate_dirty_after(pos, read_ts, &mut out);
+        }
+        self.active.accumulate_dirty_after(pos, read_ts, &mut out);
+        out
+    }
+
+    /// Exact set of live rows of this index as of `self.upper` (O(1) over metadata bitmaps,
+    /// without reading any value data blocks).
+    pub fn live_rows_at_upper(&self) -> Candidates {
+        let mut live = self
+            .base
+            .as_ref()
+            .map(|b| b.meta().live_ins.clone())
+            .unwrap_or_default();
+        for d in &self.deltas {
+            live.and_not_assign(&d.meta().live_del);
+            live.or_assign(&d.meta().live_ins);
+        }
+        for f in &self.frozen {
+            live.and_not_assign_pbitmap(&f.live_del);
+            live.or_assign_pbitmap(&f.live_ins);
+        }
+        live.and_not_assign_pbitmap(&self.active.live_del);
+        live.or_assign_pbitmap(&self.active.live_ins);
+        live
+    }
+
+    /// Fast O(1) upper bound on the number of live rows (exact at `upper`, plus dirty count if
+    /// `read_ts < upper`).
+    pub fn rows_upper_bound(&self, read_ts: Timestamp) -> u64 {
+        let mut n = self.base.as_ref().map_or(0u64, |b| b.meta().row_count);
+        for d in &self.deltas {
+            n = n.saturating_add(d.meta().live_ins.len());
+        }
+        for f in &self.frozen {
+            n = n.saturating_add(f.live_ins.len());
+        }
+        n = n.saturating_add(self.active.live_ins.len());
+        if read_ts < self.upper && !self.positions.is_empty() {
+            n = n.saturating_add(self.dirty_after(0, read_ts).len());
+        }
+        n
+    }
+
+    /// Exact set of rows whose code at `pos` equals `value` as of `self.upper`.
+    pub fn effective_bitmap_at_upper(&self, pos: usize, value: &Value) -> Result<Candidates> {
+        let mut bm = match &self.base {
+            Some(b) => b.get_value(pos, Polarity::Add, value)?.unwrap_or_default(),
+            None => Candidates::new(),
+        };
+        for d in &self.deltas {
+            if let Some(del) = d.get_value(pos, Polarity::Del, value)? {
+                bm.and_not_assign(&del);
+            }
+            if let Some(add) = d.get_value(pos, Polarity::Add, value)? {
+                bm.or_assign(&add);
+            }
+        }
+        for f in &self.frozen {
+            if let Some(del) = f.positions[pos].del.get(value) {
+                bm.and_not_assign_pbitmap(del);
+            }
+            if let Some(add) = f.positions[pos].add.get(value) {
+                bm.or_assign_pbitmap(add);
+            }
+        }
+        if let Some(del) = self.active.positions[pos].del.get(value) {
+            bm.and_not_assign_pbitmap(del);
+        }
+        if let Some(add) = self.active.positions[pos].add.get(value) {
+            bm.or_assign_pbitmap(add);
+        }
+        Ok(bm)
+    }
+
+    /// ADR-0008 conservative candidate superset for `pos ∈ values` at `read_ts`:
+    /// `(⋃_{v ∈ values} effective_bitmap_at_upper(pos, v)) ∪ dirty_after(pos, read_ts)`.
+    pub fn condition_candidates(
+        &self,
+        pos: usize,
+        values: &[Value],
+        read_ts: Timestamp,
+    ) -> Result<Candidates> {
+        let mut out = Candidates::new();
+        for v in values {
+            let bm = self.effective_bitmap_at_upper(pos, v)?;
+            out.or_assign(&bm);
+        }
+        if read_ts < self.upper {
+            let dirty = self.dirty_after(pos, read_ts);
+            out.or_assign(&dirty);
+        }
+        Ok(out)
+    }
+
+    /// Fast cardinality upper bound for `pos ∈ values` at `read_ts` (for planner estimates).
+    pub fn condition_cardinality(
+        &self,
+        pos: usize,
+        values: &[Value],
+        read_ts: Timestamp,
+    ) -> Result<u64> {
+        let mut sum = 0u64;
+        for v in values {
+            sum = sum.saturating_add(self.effective_bitmap_at_upper(pos, v)?.len());
+        }
+        if read_ts < self.upper {
+            sum = sum.saturating_add(self.dirty_after(pos, read_ts).len());
+        }
+        Ok(sum)
+    }
+
+    /// Computes exact clean counts per value at `pos` over clean row set `clean` (or all rows
+    /// excluding `x` when `clean` is `None`), using signed `i64` accumulation across base +
+    /// deltas + frozen + active with zero bitmap cloning (`ADR-0083`).
+    pub fn clean_value_counts(
+        &self,
+        pos: usize,
+        clean: Option<&DenseCandidates>,
+        x: &Candidates,
+    ) -> Result<BTreeMap<Value, usize>> {
+        let count_cand = |bm: &Candidates| -> u64 {
+            match clean {
+                Some(dc) => dc.and_len_candidates(bm),
+                None if x.is_empty() => bm.len(),
+                None => bm.len() - x.and_len_candidates(bm),
+            }
+        };
+
+        let has_overlays = !self.deltas.is_empty()
+            || !self.frozen.is_empty()
+            || !self.active.positions[pos].add.is_empty()
+            || !self.active.positions[pos].del.is_empty();
+        if !has_overlays {
+            let mut out = BTreeMap::new();
+            if let Some(base) = &self.base {
+                for entry in base.blocks(pos, Polarity::Add) {
+                    let block = base.read_block(entry)?;
+                    for (v, bm) in &block.entries {
+                        let n = count_cand(bm);
+                        if n > 0 {
+                            out.insert(v.clone(), usize::try_from(n).expect("fits usize"));
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut acc: BTreeMap<Value, i64> = BTreeMap::new();
+        let count_pbm = |bm: &crate::pbitmap::PBitmap| -> u64 {
+            match clean {
+                Some(dc) => dc.and_len(bm),
+                None if x.is_empty() => bm.len(),
+                None => bm.len() - x.and_len(bm),
+            }
+        };
+
+        if let Some(base) = &self.base {
+            for entry in base.blocks(pos, Polarity::Add) {
+                let block = base.read_block(entry)?;
+                for (v, bm) in &block.entries {
+                    let n = count_cand(bm);
+                    if n > 0 {
+                        *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                    }
+                }
+            }
+        }
+
+        for d in &self.deltas {
+            for entry in d.blocks(pos, Polarity::Add) {
+                let block = d.read_block(entry)?;
+                for (v, bm) in &block.entries {
+                    let n = count_cand(bm);
+                    if n > 0 {
+                        *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                    }
+                }
+            }
+            for entry in d.blocks(pos, Polarity::Del) {
+                let block = d.read_block(entry)?;
+                for (v, bm) in &block.entries {
+                    let n = count_cand(bm);
+                    if n > 0 {
+                        *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+                    }
+                }
+            }
+        }
+
+        for f in &self.frozen {
+            for (v, bm) in f.positions[pos].add.iter() {
+                let n = count_pbm(bm);
+                if n > 0 {
+                    *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+                }
+            }
+            for (v, bm) in f.positions[pos].del.iter() {
+                let n = count_pbm(bm);
+                if n > 0 {
+                    *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+                }
+            }
+        }
+
+        for (v, bm) in self.active.positions[pos].add.iter() {
+            let n = count_pbm(bm);
+            if n > 0 {
+                *acc.entry(v.clone()).or_default() += i64::try_from(n).expect("fits i64");
+            }
+        }
+        for (v, bm) in self.active.positions[pos].del.iter() {
+            let n = count_pbm(bm);
+            if n > 0 {
+                *acc.entry(v.clone()).or_default() -= i64::try_from(n).expect("fits i64");
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for (v, cnt) in acc {
+            debug_assert!(cnt >= 0, "negative signed count {cnt} for value {v:?}");
+            if cnt > 0 {
+                out.insert(v, usize::try_from(cnt).expect("fits usize"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Single-value point lookup at position 0 (returns `(candidates_superset, dirty)`).
+    pub fn lookup_pos0(
+        &self,
+        value: &Value,
+        read_ts: Timestamp,
+    ) -> Result<(Candidates, Candidates)> {
+        let dirty = self.dirty_after(0, read_ts);
+        let mut cand = self.effective_bitmap_at_upper(0, value)?;
+        if !dirty.is_empty() {
+            cand.or_assign(&dirty);
+        }
+        Ok((cand, dirty))
+    }
+}
+
+/// Captured snapshots of all bitmap indexes involved in a facet or bitmap-scan request.
+pub type SegmentFacetRoots = BTreeMap<IndexId, Arc<BitmapSnapshot>>;
+
+type Set = Option<Candidates>;
+
+fn and_set(a: Set, b: &Candidates) -> Set {
+    Some(match a {
+        None => b.clone(),
+        Some(a) => a.and(b),
+    })
+}
+
+/// Precomputed filter/selection candidate sets over captured [`BitmapSnapshot`]s.
+pub struct SegmentFacetSets<'p> {
+    plan: &'p FacetPlan,
+    roots: SegmentFacetRoots,
+    read_ts: Timestamp,
+    /// `F`, `None`: every row.
+    f: Set,
+    /// Per selection, its column and conservative candidate set.
+    selections: Vec<(ColumnId, Candidates)>,
+}
+
+impl<'p> SegmentFacetSets<'p> {
+    /// Builds `F` and selection candidate sets over `roots` at `read_ts`.
+    pub fn new(
+        plan: &'p FacetPlan,
+        r: &FacetRequest,
+        roots: SegmentFacetRoots,
+        read_ts: Timestamp,
+    ) -> Result<Self> {
+        let cond = |s: &FacetSelect| -> Result<Candidates> {
+            let snap = &roots[&s.index];
+            snap.condition_candidates(usize::from(s.position), &s.values, read_ts)
+        };
+
+        let mut f: Set = if r.rows.is_some() || r.rows_not.is_some() {
+            let first = plan.positions.keys().next().expect("at least one position");
+            let mut visible = roots[&first.index].live_rows_at_upper();
+            for c in plan.positions.keys() {
+                let d = roots[&c.index].dirty_after(usize::from(c.position), read_ts);
+                visible.or_assign(&d);
+            }
+            let visible = match &r.rows {
+                Some(rows) => rows.and(&visible),
+                None => visible,
+            };
+            Some(match &r.rows_not {
+                Some(not) => visible.and_not(not),
+                None => visible,
+            })
+        } else {
+            None
+        };
+
+        for s in &r.filters {
+            let c = cond(s)?;
+            f = and_set(f, &c);
+        }
+
+        let mut selections = Vec::with_capacity(r.selections.len());
+        for s in &r.selections {
+            selections.push((plan.column(s.at()), cond(s)?));
+        }
+
+        Ok(Self {
+            plan,
+            roots,
+            read_ts,
+            f,
+            selections,
+        })
+    }
+
+    /// Consumes the precomputed sets and returns the conservative filter candidate superset (`F`).
+    pub fn into_filter_candidates(self) -> Option<Candidates> {
+        self.f
+    }
+
+    /// Consumes the precomputed sets and returns `(candidates, dirty)`.
+    pub fn into_filter_candidates_and_dirty(self) -> Option<(Candidates, Candidates)> {
+        let dirty = self.dirty(Candidates::new());
+        self.f.map(|f| (f, dirty))
+    }
+
+    /// `base ∪ ⋃ D(read_ts)` across every involved position.
+    fn dirty(&self, mut base: Candidates) -> Candidates {
+        for c in self.plan.positions.keys() {
+            let d = self.roots[&c.index].dirty_after(usize::from(c.position), self.read_ts);
+            base.or_assign(&d);
+        }
+        base
+    }
+
+    fn e_key(&self, column: ColumnId) -> Option<ColumnId> {
+        self.selections
+            .iter()
+            .any(|(c, _)| *c == column)
+            .then_some(column)
+    }
+
+    fn e(&self, skip: Option<ColumnId>) -> Set {
+        self.selections
+            .iter()
+            .filter(|(c, _)| Some(*c) != skip)
+            .fold(self.f.clone(), |e, (_, s)| and_set(e, s))
+    }
+
+    fn reach(&self, r: &FacetRequest) -> Set {
+        r.counts
+            .iter()
+            .map(|c| Some(self.plan.column(*c)))
+            .chain(std::iter::once(None))
+            .try_fold(Candidates::new(), |acc, skip| {
+                self.e(skip).map(|e| acc.or(&e))
+            })
+    }
+}
+
+fn own_set(own: &[OwnRow<'_>]) -> Candidates {
+    let mut w = Candidates::new();
+    for own in own {
+        w.insert(own.id.sequence);
+    }
+    w
+}
+
+/// Filtered, disjunctive facet counts over segmented bitmap indexes (`ADR-0032`, `ADR-0083`).
+#[allow(clippy::too_many_arguments)]
+pub fn facet_counts_segmented<R: RowSource + ?Sized>(
+    plan: &FacetPlan,
+    sets: &SegmentFacetSets<'_>,
+    r: &FacetRequest,
+    table: &TableDef,
+    read_ts: Timestamp,
+    own: &[OwnRow<'_>],
+    rows: &dyn Fn() -> Result<Arc<R>>,
+    res: &dyn Resources,
+) -> Result<FacetCounts> {
+    let w = own_set(own);
+    let x = sets.dirty(w.clone());
+
+    let keys: Vec<Option<ColumnId>> = r
+        .counts
+        .iter()
+        .map(|c| sets.e_key(plan.column(*c)))
+        .collect();
+    let mut e_by_key: BTreeMap<Option<ColumnId>, (Set, Option<DenseCandidates>)> = BTreeMap::new();
+    for key in keys.iter().copied().chain(std::iter::once(None)) {
+        e_by_key.entry(key).or_insert_with(|| {
+            let e = sets.e(key);
+            let clean = e.as_ref().map(|e| DenseCandidates::new(&e.and_not(&x)));
+            (e, clean)
+        });
+    }
+
+    let e_all = &e_by_key[&None].0;
+    let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
+    for (c, key) in r.counts.iter().zip(&keys) {
+        let clean = e_by_key[key].1.as_ref();
+        let snap = &sets.roots[&c.index];
+        columns.push(snap.clean_value_counts(usize::from(c.position), clean, &x)?);
+    }
+
+    let mut matched = match e_all {
+        Some(e) => e.and_not(&x).len(),
+        None => {
+            let first = *plan.positions.keys().next().expect("at least one position");
+            sets.roots[&first.index]
+                .live_rows_at_upper()
+                .and_not(&x)
+                .len()
+        }
+    };
+
+    let x_committed = x.and_not(&w);
+    let reach: Set = e_by_key
+        .values()
+        .try_fold(Candidates::new(), |acc, (e, _)| {
+            e.as_ref().map(|e| acc.or(e))
+        });
+    let recheck = match reach {
+        Some(reach) => x_committed.and(&reach),
+        None => x_committed,
+    };
+
+    let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
+    let filters: Vec<(IndexColumn, &[Value])> = r
+        .filters
+        .iter()
+        .map(|s| (s.at(), s.values.as_slice()))
+        .collect();
+    let selected: Vec<(IndexColumn, &[Value])> = r
+        .selections
+        .iter()
+        .map(|s| (s.at(), s.values.as_slice()))
+        .collect();
+    let mut matched_extra = 0_u64;
+    let mut evaluate = |get: &dyn Fn(ColumnId) -> Value| {
+        let code = |c: IndexColumn| plan.code(c, &get(plan.column(c)));
+        let meets = |(c, values): &(IndexColumn, &[Value])| values.contains(&code(*c));
+        if !filters.iter().all(meets) {
+            return;
+        }
+        let failed: Vec<IndexColumn> = selected
+            .iter()
+            .filter(|s| !meets(s))
+            .map(|(c, _)| *c)
+            .collect();
+        if failed.is_empty() {
+            matched_extra += 1;
+        }
+        for (k, c) in r.counts.iter().enumerate() {
+            if failed.iter().all(|f| f == c) {
+                *columns[k].entry(code(*c)).or_default() += 1;
+            }
+        }
+    };
+
+    const RECHECK_CHUNK: usize = 4_096;
+    let mut rows_fetched = 0usize;
+    if !recheck.is_empty() {
+        let src = rows()?;
+        let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+        let mut iter = recheck.iter().map(RowId::new);
+        loop {
+            chunk.clear();
+            chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+            if chunk.is_empty() {
+                break;
+            }
+            res.check_cancel()?;
+            rows_fetched = rows_fetched.saturating_add(chunk.len());
+            let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+            for j in 0..batch.row_ids.len() {
+                evaluate(&|c| batch.columns[at(c)].get(j));
+            }
+        }
+    }
+
+    for own in own {
+        if let Some(row) = own.row
+            && r.rows
+                .as_ref()
+                .is_none_or(|rows| rows.contains(own.id.sequence))
+            && r.rows_not
+                .as_ref()
+                .is_none_or(|not| !not.contains(own.id.sequence))
+        {
+            evaluate(&|c| row.slot(table, c).clone());
+        }
+    }
+
+    matched += matched_extra;
+    Ok(FacetCounts {
+        matched: usize::try_from(matched).expect("fits"),
+        columns: columns
+            .into_iter()
+            .map(|m| m.into_iter().filter(|(_, n)| *n > 0).collect())
+            .collect(),
+        json_columns: Vec::new(),
+        rows_fetched,
+        bands: r
+            .counts
+            .iter()
+            .map(|c| plan.positions[c].bands.clone())
+            .collect(),
+    })
+}
+
+/// Exact matched row set for a facet request without uncommitted table writes.
+pub fn facet_matched_rows_segmented<R: RowSource + ?Sized>(
+    plan: &FacetPlan,
+    sets: &SegmentFacetSets<'_>,
+    r: &FacetRequest,
+    table: &TableDef,
+    read_ts: Timestamp,
+    rows: &dyn Fn() -> Result<Arc<R>>,
+    res: &dyn Resources,
+) -> Result<Option<(Candidates, usize)>> {
+    let Some(e_all) = sets.e(None) else {
+        return Ok(None);
+    };
+    let x = sets.dirty(Candidates::new());
+    let mut matched = e_all.and_not(&x);
+    let recheck = x.and(&e_all);
+    if recheck.is_empty() {
+        return Ok(Some((matched, 0)));
+    }
+    const RECHECK_CHUNK: usize = 4_096;
+    let src = rows()?;
+    let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
+    let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+    let mut iter = recheck.iter().map(RowId::new);
+    let mut rechecked = 0usize;
+    loop {
+        chunk.clear();
+        chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+        if chunk.is_empty() {
+            break;
+        }
+        res.check_cancel()?;
+        rechecked = rechecked.saturating_add(chunk.len());
+        let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+        for j in 0..batch.row_ids.len() {
+            let meets = |s: &FacetSelect| {
+                let c = s.at();
+                s.values
+                    .contains(&plan.code(c, &batch.columns[at(plan.column(c))].get(j)))
+            };
+            if r.filters.iter().chain(&r.selections).all(meets) {
+                matched.insert(batch.row_ids[j].sequence);
+            }
+        }
+    }
+    Ok(Some((matched, rechecked)))
+}
+
+/// Bitmap conjunction scan over segmented bitmap indexes.
+#[allow(clippy::too_many_arguments)]
+pub fn bitmap_scan_segmented<'a, R: RowSource + ?Sized>(
+    plan: &FacetPlan,
+    sets: &SegmentFacetSets<'_>,
+    s: &BitmapScan,
+    table: &TableDef,
+    read_ts: Timestamp,
+    own: &[OwnRow<'a>],
+    rows: &dyn Fn() -> Result<Arc<R>>,
+    res: &dyn Resources,
+) -> Result<ScanRows<'a>> {
+    let c = sets.f.clone().expect("a bitmap scan has a condition");
+    let w = own_set(own);
+    let d = sets.dirty(Candidates::new());
+    let committed = c.and_not(&w);
+    let dirty = committed.and(&d);
+    let meets = |get: &dyn Fn(ColumnId) -> Value| {
+        s.conds.iter().all(|c| {
+            c.values
+                .contains(&plan.code(c.at(), &get(plan.column(c.at()))))
+        })
+    };
+    let mut exact = committed.and_not(&d);
+    let (rechecked, mut passed) = (dirty.len(), 0_u64);
+    if !dirty.is_empty() {
+        const RECHECK_CHUNK: usize = 4_096;
+        let src = rows()?;
+        let at = |c: ColumnId| plan.columns.binary_search(&c).expect("a condition column");
+        let mut chunk = Vec::with_capacity(RECHECK_CHUNK);
+        let mut iter = dirty.iter().map(RowId::new);
+        loop {
+            chunk.clear();
+            chunk.extend(iter.by_ref().take(RECHECK_CHUNK));
+            if chunk.is_empty() {
+                break;
+            }
+            res.check_cancel()?;
+            let batch = src.columns(read_ts, &chunk, table, &plan.columns)?;
+            for (j, id) in batch.row_ids.iter().enumerate() {
+                if meets(&|c| batch.columns[at(c)].get(j)) {
+                    exact.insert(id.sequence);
+                    passed += 1;
+                }
+            }
+        }
+    }
+    let ids: Vec<RowId> = exact.iter().map(RowId::new).collect();
+    let own: Vec<(RowId, &Row)> = own
+        .iter()
+        .filter_map(|own| match own.row {
+            Some(row) if meets(&|c| row.slot(table, c).clone()) => Some((own.id, row)),
+            _ => None,
+        })
+        .collect();
+    Ok(ScanRows {
+        ids,
+        own,
+        committed: committed.len(),
+        rechecked,
+        passed,
+    })
+}
+
+/// Conservative committed candidate row IDs for `Txn::facet_candidates` over segmented indexes.
+pub fn facet_candidates_segmented(
+    plan: &FacetPlan,
+    sets: &SegmentFacetSets<'_>,
+    r: &FacetRequest,
+    own: &[OwnRow<'_>],
+) -> Vec<RowId> {
+    let reach = match sets.reach(r) {
+        Some(reach) => reach,
+        None => {
+            let first = *plan.positions.keys().next().expect("at least one position");
+            let mut all = sets.roots[&first.index].live_rows_at_upper();
+            for c in plan.positions.keys() {
+                all.or_assign(
+                    &sets.roots[&c.index].dirty_after(usize::from(c.position), sets.read_ts),
+                );
+            }
+            all
+        }
+    };
+    let w = own_set(own);
+    reach.and_not(&w).iter().map(RowId::new).collect()
+}
+
+/// Plan-time estimate for `Txn::bitmap_estimate` over segmented bitmap indexes.
+pub fn bitmap_estimate_segmented(
+    roots: &SegmentFacetRoots,
+    s: &BitmapScan,
+    read_ts: Timestamp,
+    own: &[OwnRow<'_>],
+) -> Result<Option<Estimate>> {
+    let mut smallest: Option<u64> = None;
+    for c in &s.conds {
+        let card =
+            roots[&c.index].condition_cardinality(usize::from(c.position), &c.values, read_ts)?;
+        smallest = Some(match smallest {
+            Some(prev) => prev.min(card),
+            None => card,
+        });
+    }
+    let Some(smallest) = smallest else {
+        return Ok(None);
+    };
+    let own = own.len() as u64;
+    Ok(Some(Estimate {
+        candidates: smallest + own,
+        rows: rows_bound_segmented(roots, read_ts) + own,
+    }))
+}
+
+/// Plan-time estimate for `Txn::facet_candidates_estimate` over segmented bitmap indexes.
+pub fn facet_candidates_estimate_segmented(
+    plan: &FacetPlan,
+    roots: &SegmentFacetRoots,
+    r: &FacetRequest,
+    read_ts: Timestamp,
+    own: &[OwnRow<'_>],
+) -> Result<Estimate> {
+    let rows = rows_bound_segmented(roots, read_ts);
+    let mut cards: BTreeMap<(IndexColumn, usize), u64> = BTreeMap::new();
+    for (idx, c) in r.filters.iter().chain(&r.selections).enumerate() {
+        let card =
+            roots[&c.index].condition_cardinality(usize::from(c.position), &c.values, read_ts)?;
+        cards.insert((c.at(), idx), card);
+    }
+    let bound = |skip: Option<ColumnId>| -> u64 {
+        r.filters
+            .iter()
+            .enumerate()
+            .chain(
+                r.selections
+                    .iter()
+                    .enumerate()
+                    .map(|(j, c)| (r.filters.len() + j, c))
+                    .filter(|(_, s)| Some(plan.column(s.at())) != skip),
+            )
+            .map(|(idx, c)| cards[&(c.at(), idx)])
+            .min()
+            .unwrap_or(rows)
+            .min(r.rows.as_ref().map_or(u64::MAX, Candidates::len))
+    };
+    let selected: BTreeSet<ColumnId> = r.selections.iter().map(|s| plan.column(s.at())).collect();
+    let sum: u64 = r
+        .counts
+        .iter()
+        .map(|c| plan.column(*c))
+        .filter(|c| selected.contains(c))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .map(bound)
+        .sum();
+    let own = own.len() as u64;
+    Ok(Estimate {
+        candidates: sum.min(rows) + own,
+        rows: rows + own,
+    })
+}
+
+fn rows_bound_segmented(roots: &SegmentFacetRoots, read_ts: Timestamp) -> u64 {
+    roots
+        .values()
+        .map(|snap| snap.rows_upper_bound(read_ts))
+        .min()
+        .unwrap_or(0)
+}

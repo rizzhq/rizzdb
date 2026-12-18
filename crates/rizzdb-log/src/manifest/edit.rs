@@ -30,10 +30,12 @@
 use rizzdb_core::{IndexId, TableId, Timestamp};
 
 use super::{
-    ComponentEdit, DerivedState, EDIT_HEADER_LEN, EDIT_PAYLOAD_VERSION, IndexTreeState,
-    KIND_DERIVED, KIND_FULL_STATE, KIND_LSM, KIND_PERSISTED, LsmTreeKind, MAX_MANIFEST_LEN,
-    ManifestV2, RepKey, SystemEntry, get_component, get_derived, get_file_ref, get_run,
-    put_component, put_derived, put_file_ref, put_run, unsupported_entry_kind,
+    ComponentEdit, DerivedState, EDIT_HEADER_LEN, EDIT_PAYLOAD_VERSION, IndexSegmentFamily,
+    IndexSegmentsEdit, IndexSegmentsEntry, IndexTreeState, KIND_DERIVED, KIND_FULL_STATE,
+    KIND_INDEX_SEGMENTS, KIND_LSM, KIND_PERSISTED, LsmTreeKind, MAX_MANIFEST_LEN, ManifestV2,
+    RepKey, SystemEntry, get_component, get_derived, get_file_ref, get_index_segments, get_run,
+    get_segment_ref, put_component, put_derived, put_file_ref, put_index_segments, put_run,
+    put_segment_ref, unsupported_entry_kind,
 };
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileRef};
@@ -43,12 +45,19 @@ const OP_TABLE: u8 = 2;
 const OP_REMOVE_TABLE: u8 = 3;
 const OP_DERIVED: u8 = 4;
 const OP_NEXT_FILE_ID: u8 = 5;
+const OP_INDEX_SEGMENTS: u8 = 6;
 
 const SUB_REPLACE: u8 = 1;
 const SUB_RAISE_REPLAY_FROM: u8 = 2;
 const SUB_ADD_L0_RUNS: u8 = 3;
 const SUB_INSTALL_BACKFILL: u8 = 4;
 const SUB_APPLY_LEVEL_EDIT: u8 = 5;
+
+const SEG_SET: u8 = 1;
+const SEG_FLUSH: u8 = 2;
+const SEG_MERGE: u8 = 3;
+const SEG_RAISE_REPLAY_FROM: u8 = 4;
+const SEG_REMOVE: u8 = 5;
 
 const DERIVED_REMOVED: u8 = 0;
 const DERIVED_SET: u8 = 1;
@@ -107,6 +116,13 @@ pub enum EditOp {
     NextFileId {
         /// The new `next_file_id`.
         next: FileId,
+    },
+    /// A segmented derived index's manifest entry changed (`ADR-0083`).
+    IndexSegments {
+        /// The index.
+        index: IndexId,
+        /// The segment edit.
+        edit: IndexSegmentsEdit,
     },
 }
 
@@ -243,6 +259,7 @@ pub struct EditUndo {
     next_file_id: Option<FileId>,
     tables: Vec<(TableId, Option<super::TableComponent>)>,
     derived: Vec<(RepKey, Option<DerivedState>)>,
+    index_segments: Vec<(IndexId, Option<IndexSegmentsEntry>)>,
 }
 
 impl EditUndo {
@@ -266,6 +283,12 @@ impl EditUndo {
             EditOp::NextFileId { .. } => {
                 if self.next_file_id.is_none() {
                     self.next_file_id = Some(m.next_file_id);
+                }
+            }
+            EditOp::IndexSegments { index, .. } => {
+                if !self.index_segments.iter().any(|(i, _)| i == index) {
+                    self.index_segments
+                        .push((*index, m.index_segments.get(index).cloned()));
                 }
             }
         }
@@ -292,6 +315,12 @@ impl EditUndo {
                 None => m.derived.remove(&k),
             };
         }
+        for (i, s) in self.index_segments {
+            match s {
+                Some(s) => m.index_segments.insert(i, s),
+                None => m.index_segments.remove(&i),
+            };
+        }
     }
 
     /// The files the touched parts referenced before the edit, with their kinds.
@@ -307,6 +336,9 @@ impl EditUndo {
             if let Some(e) = d.as_ref().and_then(DerivedState::persisted) {
                 files.push((k.file_kind(), e.file));
             }
+        }
+        for s in self.index_segments.iter().filter_map(|(_, s)| s.as_ref()) {
+            files.extend(s.files());
         }
         files
     }
@@ -325,6 +357,11 @@ impl EditUndo {
         for (k, _) in &self.derived {
             if let Some(e) = m.derived.get(k).and_then(DerivedState::persisted) {
                 files.push((k.file_kind(), e.file));
+            }
+        }
+        for (i, _) in &self.index_segments {
+            if let Some(s) = m.index_segments.get(i) {
+                files.extend(s.files());
             }
         }
         files
@@ -381,6 +418,110 @@ fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> 
                 ));
             }
             m.next_file_id = *next;
+        }
+        EditOp::IndexSegments { index, edit } => apply_index_segments(*index, edit, m)?,
+    }
+    Ok(())
+}
+
+fn apply_index_segments(
+    index: IndexId,
+    edit: &IndexSegmentsEdit,
+    m: &mut ManifestV2,
+) -> std::result::Result<(), String> {
+    match edit {
+        IndexSegmentsEdit::Set(entry) => {
+            if entry.index != index {
+                return Err(format!(
+                    "IndexSegments::Set entry {} for index {index}",
+                    entry.index
+                ));
+            }
+            entry.check()?;
+            m.index_segments.insert(index, entry.clone());
+        }
+        IndexSegmentsEdit::Flush {
+            table,
+            family,
+            segment,
+            replay_from,
+        } => {
+            let mut next = match m.index_segments.get(&index) {
+                Some(cur) => {
+                    if cur.table != *table || cur.family != *family {
+                        return Err(format!(
+                            "IndexSegments::Flush index {index}: table/family mismatch"
+                        ));
+                    }
+                    cur.clone()
+                }
+                None => IndexSegmentsEntry {
+                    index,
+                    table: *table,
+                    family: *family,
+                    replay_from: Timestamp::ZERO,
+                    base: None,
+                    deltas: Vec::new(),
+                },
+            };
+            if segment.is_base {
+                if next.base.is_some() {
+                    return Err(format!(
+                        "IndexSegments::Flush index {index}: base segment already present"
+                    ));
+                }
+                next.base = Some(*segment);
+            } else {
+                next.deltas.push(*segment);
+            }
+            next.replay_from = next.replay_from.max(*replay_from);
+            next.check()?;
+            m.index_segments.insert(index, next);
+        }
+        IndexSegmentsEdit::Merge { removed, added } => {
+            let mut next = m
+                .index_segments
+                .get(&index)
+                .cloned()
+                .ok_or_else(|| format!("IndexSegments::Merge of missing index {index}"))?;
+            for &id in removed {
+                if next.base.is_some_and(|b| b.file.id == id) {
+                    next.base = None;
+                } else if let Some(pos) = next.deltas.iter().position(|d| d.file.id == id) {
+                    next.deltas.remove(pos);
+                } else {
+                    return Err(format!(
+                        "IndexSegments::Merge index {index}: removed segment {} not present",
+                        id.0
+                    ));
+                }
+            }
+            if added.is_base {
+                if next.base.is_some() {
+                    return Err(format!(
+                        "IndexSegments::Merge index {index}: adding base while base still present"
+                    ));
+                }
+                next.base = Some(*added);
+            } else {
+                let pos = next.deltas.partition_point(|d| d.min_ts < added.min_ts);
+                next.deltas.insert(pos, *added);
+            }
+            next.check()?;
+            m.index_segments.insert(index, next);
+        }
+        IndexSegmentsEdit::RaiseReplayFrom { replay_from } => {
+            let mut next = m.index_segments.get(&index).cloned().ok_or_else(|| {
+                format!("IndexSegments::RaiseReplayFrom of missing index {index}")
+            })?;
+            next.replay_from = next.replay_from.max(*replay_from);
+            next.check()?;
+            m.index_segments.insert(index, next);
+        }
+        IndexSegmentsEdit::Remove => {
+            m.index_segments
+                .remove(&index)
+                .ok_or_else(|| format!("IndexSegments::Remove of missing index {index}"))?;
         }
     }
     Ok(())
@@ -543,6 +684,43 @@ fn put_op(w: &mut Writer, op: &EditOp) {
             w.u8(OP_NEXT_FILE_ID);
             w.u64(next.0);
         }
+        EditOp::IndexSegments { index, edit } => {
+            w.u8(OP_INDEX_SEGMENTS);
+            w.u32(index.get());
+            match edit {
+                IndexSegmentsEdit::Set(entry) => {
+                    w.u8(SEG_SET);
+                    put_index_segments(w, entry);
+                }
+                IndexSegmentsEdit::Flush {
+                    table,
+                    family,
+                    segment,
+                    replay_from,
+                } => {
+                    w.u8(SEG_FLUSH);
+                    w.u32(table.get());
+                    w.u8(family.tag());
+                    put_segment_ref(w, segment);
+                    w.u64(replay_from.get());
+                }
+                IndexSegmentsEdit::Merge { removed, added } => {
+                    w.u8(SEG_MERGE);
+                    w.len(removed.len());
+                    for id in removed {
+                        w.u64(id.0);
+                    }
+                    put_segment_ref(w, added);
+                }
+                IndexSegmentsEdit::RaiseReplayFrom { replay_from } => {
+                    w.u8(SEG_RAISE_REPLAY_FROM);
+                    w.u64(replay_from.get());
+                }
+                IndexSegmentsEdit::Remove => {
+                    w.u8(SEG_REMOVE);
+                }
+            }
+        }
     }
 }
 
@@ -550,7 +728,7 @@ fn put_op(w: &mut Writer, op: &EditOp) {
 /// snapshot's unsupported rules; `kinds` are the kinds the op allows.
 fn get_entry<'a>(
     r: &mut Reader<'a>,
-    kinds: [u8; 2],
+    kinds: &[u8],
 ) -> std::result::Result<(u8, &'a [u8]), EditDecodeError> {
     let kind = r.u8()?;
     let kind_version = r.u8()?;
@@ -577,7 +755,7 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
             let table = TableId::new(r.u32()?);
             let edit = match r.u8()? {
                 SUB_REPLACE => {
-                    let (kind, body) = get_entry(r, [KIND_FULL_STATE, KIND_LSM])?;
+                    let (kind, body) = get_entry(r, &[KIND_FULL_STATE, KIND_LSM])?;
                     ComponentEdit::Replace(get_component(kind, body)?)
                 }
                 SUB_RAISE_REPLAY_FROM => ComponentEdit::RaiseReplayFrom {
@@ -654,7 +832,7 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 }
             }
             DERIVED_SET => {
-                let (kind, body) = get_entry(r, [KIND_DERIVED, KIND_PERSISTED])?;
+                let (kind, body) = get_entry(r, &[KIND_DERIVED, KIND_PERSISTED])?;
                 let (key, state) = get_derived(kind, body)?;
                 EditOp::Derived {
                     key,
@@ -670,6 +848,51 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
         OP_NEXT_FILE_ID => EditOp::NextFileId {
             next: FileId(r.u64()?),
         },
+        OP_INDEX_SEGMENTS => {
+            let index = IndexId::new(r.u32()?);
+            let edit = match r.u8()? {
+                SEG_SET => {
+                    let (_, body) = get_entry(r, &[KIND_INDEX_SEGMENTS])?;
+                    IndexSegmentsEdit::Set(get_index_segments(body)?)
+                }
+                SEG_FLUSH => {
+                    let table = TableId::new(r.u32()?);
+                    let family_tag = r.u8()?;
+                    let family = IndexSegmentFamily::from_tag(family_tag).ok_or_else(|| {
+                        EditDecodeError::Unsupported(format!(
+                            "index segments flush: unknown family {family_tag}"
+                        ))
+                    })?;
+                    let segment = get_segment_ref(r)?;
+                    let replay_from = Timestamp::new(r.u64()?);
+                    IndexSegmentsEdit::Flush {
+                        table,
+                        family,
+                        segment,
+                        replay_from,
+                    }
+                }
+                SEG_MERGE => {
+                    let n = r.count(8)?;
+                    let mut removed = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        removed.push(FileId(r.u64()?));
+                    }
+                    let added = get_segment_ref(r)?;
+                    IndexSegmentsEdit::Merge { removed, added }
+                }
+                SEG_RAISE_REPLAY_FROM => IndexSegmentsEdit::RaiseReplayFrom {
+                    replay_from: Timestamp::new(r.u64()?),
+                },
+                SEG_REMOVE => IndexSegmentsEdit::Remove,
+                s => {
+                    return Err(EditDecodeError::Unsupported(format!(
+                        "unknown index segments op {s}"
+                    )));
+                }
+            };
+            EditOp::IndexSegments { index, edit }
+        }
         t => return Err(EditDecodeError::Unsupported(format!("unknown op tag {t}"))),
     })
 }

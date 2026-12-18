@@ -62,6 +62,8 @@ struct Prepared {
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
     /// The unique-index tuples the commit takes and frees.
     tuples: rizzdb_index::ordered::WriteIndexes,
+    /// Precomputed segmented bitmap index deltas built outside the global commit lock.
+    bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
     /// Precomputed full-text index deltas built outside the global commit lock.
     fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
     /// Precomputed JSON path bitmap index deltas built outside the global commit lock.
@@ -219,11 +221,12 @@ impl<'e> Txn<'e> {
         #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
         let now = || engine.locks.enabled().then(std::time::Instant::now);
         let started = now();
-        let prepared = match self.prepare() {
+        let mut prepared = match self.prepare() {
             Ok(prepared) => prepared,
             Err(e) => return (Err(e), None),
         };
         let prepared_at = now();
+        let written_ids: BTreeSet<TableId> = prepared.tables.iter().map(|t| t.id).collect();
         // The written LSM tables, whose storage tasks this commit
         // wakes after publishing if a memtable froze (only with background maintenance).
         let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
@@ -235,9 +238,30 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
-            Ok(section) => section,
-            Err(e) => return (Err(e), None),
+        let mut section = loop {
+            let section = match crate::commit_fence::CommitFence::enter_txn(engine) {
+                Ok(section) => section,
+                Err(e) => return (Err(e), None),
+            };
+            if engine
+                .bitmap_segments
+                .has_unprepared_indexes(&written_ids, &prepared.bitmap_deltas)
+            {
+                drop(section);
+                match engine.bitmap_segments.prepare_for_writes(
+                    &self.writes,
+                    self.snapshot.read_ts,
+                    |tid| self.table_def_unguarded(tid),
+                    |tid| Ok(self.reader_of(tid)),
+                ) {
+                    Ok(deltas) => {
+                        prepared.bitmap_deltas = deltas;
+                        continue;
+                    }
+                    Err(e) => return (Err(e), None),
+                }
+            }
+            break section;
         };
         let entered_at = now();
         let trace = CommitTrace {
@@ -270,6 +294,7 @@ impl<'e> Txn<'e> {
             prepared.tables,
             prepared.deltas,
             prepared.tuples,
+            prepared.bitmap_deltas,
             prepared.fts_deltas,
             prepared.jbm_deltas,
         ) {
@@ -442,6 +467,12 @@ impl<'e> Txn<'e> {
             }
             deltas.push(row_deltas);
         }
+        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
+            &self.writes,
+            self.snapshot.read_ts,
+            |tid| self.table_def_unguarded(tid),
+            |tid| Ok(self.reader_of(tid)),
+        )?;
         let fts_deltas = self.engine.fts.prepare_commit(&mutations, &images);
         let jbm_deltas = self.engine.json_bitmaps.prepare_commit(&mutations, &images);
         Ok(Prepared {
@@ -452,6 +483,7 @@ impl<'e> Txn<'e> {
             tables,
             deltas,
             tuples,
+            bitmap_deltas,
             fts_deltas,
             jbm_deltas,
         })
@@ -722,6 +754,7 @@ impl<'e> Txn<'e> {
         tables: Vec<Arc<Table>>,
         deltas: Vec<Vec<crate::authority::IndexDelta>>,
         tuples: rizzdb_index::ordered::WriteIndexes,
+        bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
         fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
         jbm_deltas: crate::sidecar::PreparedSidecarCommit<
             rizzdb_index::json_bitmap::JsonBitmapIndex,
@@ -812,6 +845,7 @@ impl<'e> Txn<'e> {
             prevs,
             images,
             deltas,
+            bitmap_deltas,
             fts_deltas,
             jbm_deltas,
             tables,
@@ -1219,6 +1253,7 @@ impl<'e> Txn<'e> {
             prevs: Vec::new(),
             images: Vec::new(),
             deltas: Vec::new(),
+            bitmap_deltas: Default::default(),
             fts_deltas: Default::default(),
             jbm_deltas: Default::default(),
             tables,

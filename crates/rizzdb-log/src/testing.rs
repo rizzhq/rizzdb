@@ -610,6 +610,7 @@ impl FixtureBuilder {
             },
             tables,
             derived,
+            index_segments: BTreeMap::new(),
         };
         let name = manifest_name(manifest.n);
         let bytes = manifest

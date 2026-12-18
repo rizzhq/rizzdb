@@ -209,13 +209,21 @@ fn recovered_entries(
     let recovered =
         rizzdb_txn::testing::recovered_manifest(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>))
             .expect("durable manifest");
-    let persisted = recovered
+    let mut persisted: BTreeSet<rizzdb_log::manifest::RepKey> = recovered
         .manifest
         .derived
         .iter()
         .filter(|(_, d)| matches!(d, rizzdb_log::manifest::DerivedState::Persisted(_)))
         .map(|(k, _)| *k)
         .collect();
+    persisted.extend(
+        recovered
+            .manifest
+            .index_segments
+            .keys()
+            .copied()
+            .map(rizzdb_log::manifest::RepKey::Index),
+    );
     (recovered, persisted)
 }
 

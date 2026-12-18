@@ -240,6 +240,7 @@ fn manifest(large: bool, max_tables: usize, max_runs: usize) -> impl Strategy<Va
                             (k, s)
                         })
                         .collect(),
+                    index_segments: BTreeMap::new(),
                 };
                 let mut next = 1;
                 for (i, f) in file_refs_mut(&mut m).into_iter().enumerate() {
@@ -415,6 +416,7 @@ fn base() -> ManifestV2 {
                 DerivedState::RebuildRequired,
             ),
         ]),
+        index_segments: BTreeMap::new(),
     }
 }
 
@@ -542,8 +544,8 @@ fn byte_level_rules_are_named() {
     );
 
     let mut p = split(&m);
-    p.entries[1].0 = 6;
-    rejects(&join(&p), "entry 1: unknown kind 6");
+    p.entries[1].0 = 7;
+    rejects(&join(&p), "entry 1: unknown kind 7");
     let mut p = split(&m);
     p.entries[1].1 = 2;
     rejects(&join(&p), "entry 1: unknown kind_version 2 of kind 2");
@@ -913,10 +915,10 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let mut p = split(&m);
     p.entries[4].0 = 9;
     cases.push((join(&p), newer("entry 4: unknown kind 9")));
-    // Kind 5 is known; the next kind is a newer binary's.
+    // Kind 6 is known; the next kind is a newer binary's.
     let mut p = split(&m);
-    p.entries[4].0 = 6;
-    cases.push((join(&p), newer("entry 4: unknown kind 6")));
+    p.entries[4].0 = 7;
+    cases.push((join(&p), newer("entry 4: unknown kind 7")));
     // A derived entry with an unknown `rep` (kind 4 or 5) or an unknown kind 4 `state` is a
     // newer binary's too.
     let mut p = split(&m);
@@ -1457,9 +1459,108 @@ fn edits_apply_to_the_current_entry() {
         },
         tables: BTreeMap::from([(t, second)]),
         derived: BTreeMap::new(),
+        index_segments: BTreeMap::new(),
     };
     assert_eq!(
         ManifestV2::decode(&manifest_name(1), &m.encode(SALT).unwrap()),
         Some(m)
+    );
+}
+
+#[test]
+fn index_segments_round_trip_and_validation() {
+    use crate::manifest::entries::{IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry};
+
+    let seg = |id: u64, is_base: bool, min_ts: u64, max_ts: u64, rows: u64| IndexSegmentRef {
+        file: FileRef {
+            id: FileId(id),
+            len: 256,
+            footer_crc: id as u32,
+        },
+        is_base,
+        min_ts: Timestamp::new(min_ts),
+        max_ts: Timestamp::new(max_ts),
+        row_count: rows,
+    };
+    let mut m = base();
+    m.index_segments.insert(
+        IndexId::new(11),
+        IndexSegmentsEntry {
+            index: IndexId::new(11),
+            table: TableId::new(4),
+            family: IndexSegmentFamily::Bitmap,
+            replay_from: Timestamp::new(7),
+            base: Some(seg(20, true, 0, 5, 1000)),
+            deltas: vec![seg(21, false, 6, 6, 15), seg(22, false, 7, 7, 8)],
+        },
+    );
+    m.index_segments.insert(
+        IndexId::new(12),
+        IndexSegmentsEntry {
+            index: IndexId::new(12),
+            table: TableId::new(4),
+            family: IndexSegmentFamily::JsonBitmap,
+            replay_from: Timestamp::new(9),
+            base: None,
+            deltas: vec![seg(23, false, 1, 9, 5)],
+        },
+    );
+    m.index_segments.insert(
+        IndexId::new(13),
+        IndexSegmentsEntry {
+            index: IndexId::new(13),
+            table: TableId::new(4),
+            family: IndexSegmentFamily::Fulltext,
+            replay_from: Timestamp::new(10),
+            base: None,
+            deltas: Vec::new(),
+        },
+    );
+
+    let encoded = m.encode(SALT).expect("valid index_segments manifest");
+    let decoded = ManifestV2::decode_checked(&manifest_name(m.n), &encoded).unwrap();
+    assert_eq!(decoded, m);
+    // min_replay_from picks up index 11's replay_from = 7 (below system 10 and table 8).
+    assert_eq!(m.min_replay_from(), Timestamp::new(7));
+    assert_eq!(m.max_replay_from(), Timestamp::new(20));
+    let seg_files: Vec<FileId> = m
+        .files()
+        .filter(|(k, _)| *k == FileKind::IndexSegment)
+        .map(|(_, f)| f.id)
+        .collect();
+    assert_eq!(
+        seg_files,
+        vec![FileId(20), FileId(21), FileId(22), FileId(23)]
+    );
+
+    // Validation: duplicate FileId across base and delta is rejected.
+    let mut dup = m.clone();
+    dup.index_segments
+        .get_mut(&IndexId::new(11))
+        .unwrap()
+        .deltas[0]
+        .file
+        .id = FileId(20);
+    assert!(dup.validate().is_err());
+
+    // Validation: overlapping delta min_ts <= prev max_ts is rejected.
+    let mut overlap = m.clone();
+    overlap
+        .index_segments
+        .get_mut(&IndexId::new(11))
+        .unwrap()
+        .deltas[1]
+        .min_ts = Timestamp::new(6);
+    assert!(overlap.validate().is_err());
+
+    // Unknown family tag in kind 6 entry is classified as NewerBinary (Unsupported).
+    let mut p = split(&m);
+    let idx6 = p.entries.iter().position(|(k, _, _)| *k == 6).unwrap();
+    // Body layout: index(4) + table(4) + family(1)
+    p.entries[idx6].2[8] = 9;
+    let err = ManifestV2::decode_checked(&manifest_name(m.n), &join(&p)).unwrap_err();
+    assert!(
+        err.contains("written by a newer binary") && err.contains("unknown family 9"),
+        "{err}"
     );
 }

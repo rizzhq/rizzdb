@@ -648,11 +648,13 @@ fn lock_stats_cover_every_class() {
         .unwrap();
         let (t, _) = e.create_table(kv("kv")).unwrap();
         e.create_index("i", t, ColumnId::ZERO).unwrap();
+        let (_, _, sub) = e.subscribe_at_current().unwrap();
         let mut tx = e.begin();
         for k in 0..50 {
             tx.insert(t, row(k, "x")).unwrap();
         }
         tx.commit().unwrap();
+        drop(sub);
         e.maintain();
         e.maintain();
         let _ = e.begin().scan(t).unwrap();
@@ -665,9 +667,9 @@ fn lock_stats_cover_every_class() {
             continue;
         }
         for (class, s) in &stats {
-            if *class == LockClass::Lsm {
-                // No LSM table here (`RowStorage::Reference`): covered by
-                // `tests/lsm.rs::lsm_holds_are_recorded`.
+            if matches!(*class, LockClass::Lsm | LockClass::Index) {
+                // No LSM table here (`RowStorage::Reference`) and segmented bitmap indexes use
+                // lock-free published snapshots instead of the legacy `IndexShared` lock class.
                 continue;
             }
             assert!(s.count > 0, "{class:?} recorded no hold");

@@ -1811,6 +1811,7 @@ impl<'e> Txn<'e> {
                     prep.images,
                     prep.deltas,
                     prep.tuples,
+                    prep.bitmap_deltas,
                 )),
                 commit_ts,
             )
@@ -1834,6 +1835,15 @@ impl<'e> Txn<'e> {
         let mut created_lsm_tables: Vec<TableId> = Vec::new();
         let mut new_bitmap_reps: Vec<(IndexId, rizzdb_sync::sync::Arc<index::IndexShared>)> =
             Vec::new();
+        let mut pending_bitmap_builds: Vec<(
+            IndexDef,
+            TableDef,
+            Arc<crate::bitmap_segments::LiveBitmapIndex>,
+        )> = Vec::new();
+        let mut pending_empty_bitmaps: Vec<(
+            IndexDef,
+            Arc<crate::bitmap_segments::LiveBitmapIndex>,
+        )> = Vec::new();
         let mut dropped_indexes: Vec<IndexDef> = Vec::new();
         let mut pending_ordered_builds: Vec<(IndexDef, TableDef)> = Vec::new();
         let mut pending_fts_builds: Vec<(
@@ -1950,18 +1960,24 @@ impl<'e> Txn<'e> {
                             }
                         }
                         IndexKind::Bitmap { .. } => {
-                            let defaults: Vec<Value> = idx_def
-                                .bitmap_positions()
-                                .iter()
-                                .map(|p| table_def.default_of(p.column).clone())
-                                .collect();
-                            new_bitmap_reps.push((
-                                idx_def.id,
-                                rizzdb_sync::sync::Arc::new(index::IndexShared::new(
-                                    idx_def.clone(),
-                                    defaults,
-                                )),
-                            ));
+                            let positions = rizzdb_index::file::IndexFileHeader::positions_of(
+                                idx_def, &table_def,
+                            );
+                            let has_table_writes = self
+                                .writes
+                                .range((idx_def.table, RowId::new(0))..)
+                                .next()
+                                .is_some_and(|((t, _), _)| *t == idx_def.table);
+                            let live = engine.bitmap_segments.register_building(
+                                idx_def.clone(),
+                                positions,
+                                final_ts,
+                            );
+                            if is_created && !has_table_writes {
+                                pending_empty_bitmaps.push((idx_def.clone(), live));
+                            } else {
+                                pending_bitmap_builds.push((idx_def.clone(), table_def, live));
+                            }
                         }
                         IndexKind::Fulltext { columns } => {
                             let has_table_writes = self
@@ -2053,6 +2069,8 @@ impl<'e> Txn<'e> {
                     pending_ordered_builds.retain(|(d, _)| d.id != *index);
                     pending_fts_builds.retain(|(id, ..)| *id != *index);
                     pending_jbm_builds.retain(|(id, ..)| *id != *index);
+                    pending_bitmap_builds.retain(|(d, ..)| d.id != *index);
+                    pending_empty_bitmaps.retain(|(d, _)| d.id != *index);
                     new_bitmap_reps.retain(|(id, _)| *id != *index);
                     next_snap.catalog.add_lifecycle(LifecycleEntry {
                         commit_ts: cat_ts,
@@ -2126,8 +2144,12 @@ impl<'e> Txn<'e> {
         section.publish(&cat_record, &[]);
 
         let mut mutated_lsm_tables: Vec<crate::table::LsmStorage> = Vec::new();
+        let mut bitmap_needs_maint = false;
+        let mut retired_bitmap_snaps = Vec::new();
         let had_dml = commit_record.is_some();
-        if let Some((commit_rec, keys, prevs, images, deltas, tuples)) = commit_record {
+        if let Some((commit_rec, keys, prevs, images, deltas, tuples, bitmap_deltas)) =
+            commit_record
+        {
             let commit_ts = commit_rec.commit_ts;
             let written_ids: Vec<TableId> = {
                 let mut ids: Vec<TableId> = commit_rec.mutations.iter().map(|m| m.table).collect();
@@ -2139,6 +2161,11 @@ impl<'e> Txn<'e> {
                 .map(|t| section.catalog.table(*t).clone())
                 .collect();
             crate::catalog::apply_commit(&real_tables, &commit_rec, &prevs, &images, &deltas);
+            let (r, m) = engine
+                .bitmap_segments
+                .apply_prepared(commit_ts, bitmap_deltas);
+            retired_bitmap_snaps = r;
+            bitmap_needs_maint = m;
             let freed_pks: Vec<(TableId, Key)> = self
                 .writes
                 .iter()
@@ -2192,18 +2219,18 @@ impl<'e> Txn<'e> {
             .visible_ts
             .store(final_ts.get(), Ordering::Release);
 
-        // Pin `final_ts` while still holding `CommitSection` if any FTS/JsonBitmap backfill runs.
-        let build_pin =
-            (!pending_fts_builds.is_empty() || !pending_jbm_builds.is_empty()).then(|| {
-                crate::registry::SnapshotRegistry::pin_current(
-                    &engine.snapshots.registry,
-                    &engine.commit.visible_ts,
-                    crate::registry::PinKind::Maintenance(
-                        crate::registry::MaintenancePurpose::Build,
-                    ),
-                    &*engine.config.clock,
-                )
-            });
+        // Pin `final_ts` while still holding `CommitSection` if any FTS/JsonBitmap/Bitmap backfill runs.
+        let build_pin = (!pending_fts_builds.is_empty()
+            || !pending_jbm_builds.is_empty()
+            || !pending_bitmap_builds.is_empty())
+        .then(|| {
+            crate::registry::SnapshotRegistry::pin_current(
+                &engine.snapshots.registry,
+                &engine.commit.visible_ts,
+                crate::registry::PinKind::Maintenance(crate::registry::MaintenancePurpose::Build),
+                &*engine.config.clock,
+            )
+        });
 
         // Unfence any unique indexes or tables dropped in this batch, and unconditionally fence
         // every staged `CREATE UNIQUE INDEX` on an existing table inside `CommitSection` until it
@@ -2234,10 +2261,11 @@ impl<'e> Txn<'e> {
                 .is_some_and(|e| e.concurrent_workers() > 0);
         drop(section);
         drop(previous);
+        drop(retired_bitmap_snaps);
         // Release this transaction's own snapshot pin before reaping dropped tables so
         // `reap_dropped_tables()` sees the updated version horizon immediately (mirroring
-        // `Txn::commit_traced`). FTS/JBM backfills hold `build_pin` at `final_ts`, and ordered
-        // builds hold their own maintenance pins.
+        // `Txn::commit_traced`). FTS/JBM/Bitmap backfills hold `build_pin` at `final_ts`, and
+        // ordered builds hold their own maintenance pins.
         self.release_row_locks();
         drop(self.pin);
 
@@ -2266,6 +2294,9 @@ impl<'e> Txn<'e> {
             }
             engine.remove_rep(RepId::Index(old_idx.id));
             engine.end_dropped_build(old_idx.id);
+            if matches!(old_idx.kind, IndexKind::Bitmap { .. }) {
+                engine.bitmap_segments.remove(old_idx.id);
+            }
             if matches!(old_idx.kind, IndexKind::Fulltext { .. }) {
                 engine.remove_fts_index(old_idx.id);
             }
@@ -2295,17 +2326,89 @@ impl<'e> Txn<'e> {
         if !mutated_lsm_tables.is_empty() {
             engine.wake_after_commit(&mutated_lsm_tables);
         }
+        if bitmap_needs_maint {
+            engine.wake_bitmap_indexes();
+        }
 
         // Register ALL pending ordered builds before waiting on any of them so no build is
-        // orphaned even if an earlier FTS/JsonBitmap/ordered step hits a transient error.
+        // orphaned even if an earlier FTS/JsonBitmap/Bitmap/ordered step hits a transient error.
         for (idx_def, table_def) in &pending_ordered_builds {
             engine.register_build(idx_def, table_def, cat_ts);
         }
 
-        // Complete ALL FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`.
-        // The catalog and DML records are already durably committed and published at `final_ts`,
-        // so post-commit catch-up degrades cleanly to in-memory or scan-fallback rather than
-        // detaching committed indexes or falsely reporting commit failure.
+        for (idx_def, live) in pending_empty_bitmaps {
+            if let Ok(true) = engine.bitmap_segments.install_created_manifest(
+                &live,
+                &idx_def,
+                None,
+                final_ts,
+                engine.vfs.as_ref(),
+                &engine.checkpoint.manifest,
+            ) {
+                engine
+                    .bitmap_segments
+                    .finish_building(&live, None, final_ts);
+                engine.add_rep(RepId::Index(idx_def.id));
+                engine.spawn_task(RepId::Index(idx_def.id));
+                if engine.bitmap_segments.get(idx_def.id).is_none() {
+                    engine.remove_rep(RepId::Index(idx_def.id));
+                }
+            }
+        }
+
+        // Complete ALL Bitmap / FTS / JsonBitmap builds synchronously while `build_pin` holds `final_ts`.
+        for (idx_def, table_def, live) in pending_bitmap_builds {
+            let reader = engine
+                .catalog_snapshot()
+                .table(idx_def.table)
+                .reader
+                .clone();
+            match engine.bitmap_segments.build_base_segment(
+                &idx_def,
+                &table_def,
+                reader.as_ref(),
+                final_ts,
+                engine.vfs.as_ref(),
+                &engine.checkpoint.manifest,
+                engine.config.test_work_batch().max(1),
+            ) {
+                Ok(base_reader) => {
+                    let seg_ref = base_reader.as_ref().map(|r| r.segment_ref());
+                    match engine.bitmap_segments.install_created_manifest(
+                        &live,
+                        &idx_def,
+                        seg_ref,
+                        final_ts,
+                        engine.vfs.as_ref(),
+                        &engine.checkpoint.manifest,
+                    ) {
+                        Ok(true) => {
+                            engine
+                                .bitmap_segments
+                                .finish_building(&live, base_reader, final_ts);
+                            engine.add_rep(RepId::Index(idx_def.id));
+                            engine.spawn_task(RepId::Index(idx_def.id));
+                            if engine.bitmap_segments.get(idx_def.id).is_none() {
+                                engine.remove_rep(RepId::Index(idx_def.id));
+                            }
+                        }
+                        Ok(false) | Err(_) => {
+                            drop(base_reader);
+                            if let Some(sr) = seg_ref {
+                                let _ = engine.vfs.remove(&rizzdb_log::files::file_name(
+                                    sr.file.id,
+                                    rizzdb_log::files::FileKind::IndexSegment,
+                                ));
+                            }
+                            engine.bitmap_segments.remove(idx_def.id);
+                        }
+                    }
+                }
+                Err(_) => {
+                    engine.bitmap_segments.remove(idx_def.id);
+                }
+            }
+        }
         for (idx_id, table_id, columns, live) in pending_fts_builds {
             let _ = engine.finish_staged_fts_build(idx_id, table_id, &columns, final_ts, &live);
         }
@@ -2426,6 +2529,16 @@ impl<'e> Txn<'e> {
             let row_deltas = self.indexes.deltas(ixs, def, *id, after, &mut tuples);
             deltas.push(row_deltas);
         }
+        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
+            &self.writes,
+            self.snapshot.read_ts,
+            |tid| {
+                // Only existing tables have live bitmap indexes; newly created tables' indexes
+                // are built from the authority at `final_ts`.
+                self.table_def_unguarded(tid)
+            },
+            |tid| Ok(self.reader_of(tid)),
+        )?;
         Ok(PreparedDdlDml {
             keys,
             mutations,
@@ -2433,6 +2546,7 @@ impl<'e> Txn<'e> {
             images,
             deltas,
             tuples,
+            bitmap_deltas,
         })
     }
 
@@ -2512,6 +2626,7 @@ struct PreparedDdlDml {
     images: Vec<Option<Row>>,
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
     tuples: rizzdb_index::ordered::WriteIndexes,
+    bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
 }
 
 fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, table: TableId) -> u64 {

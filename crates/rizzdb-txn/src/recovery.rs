@@ -26,14 +26,20 @@
 //!    then the engine starts with the catalog history the replay extended (not rebuilt from
 //!    the meta state) and attaches the loaded writers (P4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rizzdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp};
+use rizzdb_core::{
+    ColumnId, Error, IndexDef, IndexId, Key, Result, RowId, TableDef, TableId, Timestamp, Value,
+};
 #[cfg(feature = "testing")]
 use rizzdb_log::Phase;
-use rizzdb_log::files::corrupted;
-use rizzdb_log::manifest::{DerivedState, RepKey};
+use rizzdb_log::files::{FileKind, corrupted, file_name};
+use rizzdb_log::manifest::{
+    DerivedState, EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit,
+    IndexSegmentsEntry, ManifestEdit, RepKey,
+};
+use rizzdb_log::record::MutationOp;
 use rizzdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, ResolvedRows, RowLookup,
     extend_lease_before_replay, validate_commit_rows,
@@ -41,13 +47,99 @@ use rizzdb_log::recovery::{
 use rizzdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
-use crate::lsm::LsmEnv;
-use crate::{
-    CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, write_and_install,
+use crate::bitmap_segments::{
+    BlockCacheAdapter, DEFAULT_MAX_DELTA_BYTES, RecoveredBitmapLive, alloc_segment_file_id,
+    build_base_segment_with_cache,
 };
-use rizzdb_index::persist::{CapturedRep, PersistState, RepCapture};
+use crate::lsm::LsmEnv;
+use crate::table::Projection;
+use crate::{
+    CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table,
+    write_and_install_with_bitmaps,
+};
+use rizzdb_index::file::{IndexFileHeader, PositionHeader};
+use rizzdb_index::persist::PersistState;
 use rizzdb_index::recovery::{DerivedReport, LoadOptions, LoadedRep, RepStates};
+use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader};
+use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
+use rizzdb_index::segment::merge::flush_delta_to_segment;
 use rizzdb_sync::locks::LockStats;
+
+/// One recovered segmented bitmap index (`ADR-0083`) loaded from `manifest.index_segments` before
+/// WAL replay, accumulating replayed WAL tail mutations in `delta` (spilling to `.seg` if
+/// `delta.approx_bytes() >= max_delta_bytes` while the pre-replay lease has room).
+struct RecoveredBitmapSeg {
+    def: IndexDef,
+    positions: Vec<PositionHeader>,
+    base: Option<Arc<BitmapSegmentReader>>,
+    deltas: Vec<Arc<BitmapSegmentReader>>,
+    delta: BitmapDelta,
+    spilled: Vec<(IndexSegmentRef, Arc<BitmapSegmentReader>)>,
+    replay_from: Timestamp,
+    replayed: bool,
+    lower: Timestamp,
+    upper: Timestamp,
+    bytes_read: u64,
+}
+
+fn open_bitmap_entry(
+    def: &IndexDef,
+    table_def: &TableDef,
+    entry: &IndexSegmentsEntry,
+    vfs: &dyn Vfs,
+    cache: &Arc<dyn SegmentCache>,
+) -> Result<RecoveredBitmapSeg> {
+    let positions = IndexFileHeader::positions_of(def, table_def);
+    let expect = BitmapSegmentExpect {
+        def: def.clone(),
+        positions: positions.clone(),
+    };
+    let mut bytes_read = 0u64;
+    let mut lower = entry.replay_from;
+    let base = match entry.base {
+        Some(seg_ref) => {
+            let r = Arc::new(BitmapSegmentReader::open(
+                vfs,
+                &seg_ref,
+                &expect,
+                Arc::clone(cache),
+            )?);
+            bytes_read = bytes_read.saturating_add(seg_ref.file.len);
+            lower = r.meta().lower_ts;
+            Some(r)
+        }
+        None => None,
+    };
+    let mut deltas = Vec::with_capacity(entry.deltas.len());
+    for seg_ref in &entry.deltas {
+        let r = Arc::new(BitmapSegmentReader::open(
+            vfs,
+            seg_ref,
+            &expect,
+            Arc::clone(cache),
+        )?);
+        bytes_read = bytes_read.saturating_add(seg_ref.file.len);
+        if base.is_none() && deltas.is_empty() {
+            lower = r.meta().lower_ts;
+        }
+        deltas.push(r);
+    }
+    let num_pos = positions.len();
+    Ok(RecoveredBitmapSeg {
+        def: def.clone(),
+        positions,
+        base,
+        deltas,
+        delta: BitmapDelta::empty(num_pos),
+        spilled: Vec::new(),
+        replay_from: entry.replay_from,
+        replayed: false,
+        lower,
+        upper: entry.replay_from,
+        bytes_read,
+    })
+}
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
 /// for a table created in the replayed tail) and its storage (`Table::storage` spills).
@@ -99,16 +191,23 @@ pub(crate) struct EngineReplay<'a> {
     manifest: String,
     locks: &'a Arc<LockStats>,
     env: &'a Arc<LsmEnv>,
+    vfs: &'a dyn Vfs,
+    seg_cache: Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
     checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
     tables: BTreeMap<TableId, RecoveredTable>,
     /// Per table, the last replayed commit that mutated it (the engine's last-mutation
     /// timestamps start here; 0 for a table without one).
     last_mutation: BTreeMap<TableId, Timestamp>,
-    /// Recovery step 2: the representations loaded from kind 5 entries (private writers;
-    /// replay feeds them, the engine start attaches them).
+    /// Segmented bitmap indexes opened from `manifest.index_segments` (`ADR-0083`).
+    bitmap_segs: BTreeMap<IndexId, RecoveredBitmapSeg>,
+    /// Manifest `index_segments` entries for bitmap indexes created after `checkpoint_ts`
+    /// (attached when WAL replay encounters their `CreateIndex`).
+    uncreated_bitmap_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
+    /// Legacy kind-5 derived representations (empty for bitmap indexes under `ADR-0083`).
     loaded: BTreeMap<RepKey, LoadedRep>,
-    /// The shared states of the catalog's representations (the loaded writers hold them).
+    /// The shared states of legacy representations.
     states: RepStates,
     /// Reasons and counters for `RecoveryReport`'s derived fields.
     derived: DerivedReport,
@@ -127,7 +226,7 @@ impl<'a> EngineReplay<'a> {
         locks: &'a Arc<LockStats>,
         env: &'a Arc<LsmEnv>,
         checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
-        vfs: &dyn Vfs,
+        vfs: &'a dyn Vfs,
     ) -> Result<Self> {
         let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
         let manifest = rizzdb_log::checkpoint::manifest_name(plan.manifest.n);
@@ -273,21 +372,61 @@ impl<'a> EngineReplay<'a> {
             }
             tables.insert(id, table);
         }
-        // Recovery step 2: open the derived components (P3: a failed load makes that
-        // representation rebuild, it never fails the open).
+        // Recovery step 2: open manifest-registered bitmap index segments (`ADR-0083`, P3: a
+        // corrupt or missing `.seg` falls back to rebuilding that index from its table rather than
+        // failing open).
+        let seg_cache: Arc<dyn SegmentCache> = Arc::new(BlockCacheAdapter(env.cache.clone()));
+        let max_delta_bytes =
+            ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
         let mut derived = DerivedReport::default();
-        let (states, loaded) =
-            rizzdb_index::recovery::load(plan, &load_options(config), vfs, &mut derived);
+        let mut bitmap_segs = BTreeMap::new();
+        let mut uncreated_bitmap_segments = BTreeMap::new();
+        if config.test_load_representations() {
+            for (&idx_id, entry) in &plan.manifest.index_segments {
+                if entry.family != IndexSegmentFamily::Bitmap {
+                    continue;
+                }
+                if let Some((def, _created)) = catalog.indexes.get(&idx_id) {
+                    if catalog.lifecycle.index_dropped.contains_key(&idx_id)
+                        || catalog.lifecycle.index_failed.contains_key(&idx_id)
+                        || !matches!(def.kind, rizzdb_core::IndexKind::Bitmap { .. })
+                        || def.table != entry.table
+                    {
+                        continue;
+                    }
+                    let Some(t) = tables.get(&entry.table) else {
+                        continue;
+                    };
+                    match open_bitmap_entry(def, &t.def, entry, vfs, &seg_cache) {
+                        Ok(seg) => {
+                            bitmap_segs.insert(idx_id, seg);
+                        }
+                        Err(e) => {
+                            derived
+                                .rebuilt
+                                .push((RepKey::Index(idx_id), format!("segment load failed: {e}")));
+                        }
+                    }
+                } else {
+                    uncreated_bitmap_segments.insert(idx_id, entry.clone());
+                }
+            }
+        }
         Ok(Self {
             config,
             manifest,
             locks,
             env,
+            vfs,
+            seg_cache,
+            max_delta_bytes,
             checkpointer,
             tables,
             last_mutation: BTreeMap::new(),
-            loaded,
-            states,
+            bitmap_segs,
+            uncreated_bitmap_segments,
+            loaded: BTreeMap::new(),
+            states: RepStates::default(),
             derived,
         })
     }
@@ -399,11 +538,14 @@ impl RowLookup for EngineReplay<'_> {
         self.table(table).table.sink.supports_updates()
     }
 
-    /// A table with attached ordered indexes keeps the superseded row of every mutation, so
-    /// `apply` builds the old entries of its deltas.
+    /// A table with attached ordered indexes or loaded segmented bitmap indexes keeps the
+    /// superseded row of every mutation, so `apply` builds the old entries of its deltas without
+    /// extra storage lookups.
     fn keep_row(&self, table: TableId) -> bool {
         let t = self.table(table);
-        !t.indexes.is_empty() || !t.pending.is_empty()
+        !t.indexes.is_empty()
+            || !t.pending.is_empty()
+            || self.bitmap_segs.values().any(|b| b.def.table == table)
     }
 }
 
@@ -412,10 +554,20 @@ impl ReplayTarget for EngineReplay<'_> {
         self.tables.get(&table).map(|t| t.replay_from)
     }
 
-    /// The lowest `replay_from` of the loaded representations over `table` (replay routing); a
-    /// representation dropped by P3 holds nothing.
+    /// The lowest `replay_from` of the loaded segmented bitmap indexes (and any legacy loaded
+    /// representations) over `table` (replay routing).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
-        rizzdb_index::recovery::derived_replay_from(&self.loaded, table)
+        let seg_min = self
+            .bitmap_segs
+            .values()
+            .filter(|b| b.def.table == table)
+            .map(|b| b.replay_from)
+            .min();
+        let legacy_min = rizzdb_index::recovery::derived_replay_from(&self.loaded, table);
+        match (seg_min, legacy_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -449,37 +601,69 @@ impl ReplayTarget for EngineReplay<'_> {
         Ok(())
     }
 
-    /// An ordered index created in the replayed tail.
+    /// An index created in the replayed tail.
     fn create_index(&mut self, def: &rizzdb_core::IndexDef, ts: Timestamp) -> Result<()> {
-        let manifest = self.manifest.clone();
-        let table = self.tables.get_mut(&def.table).ok_or_else(|| {
-            corrupted(
-                &manifest,
-                format!("replayed CreateIndex for unknown table {}", def.table),
-            )
-        })?;
-        // An install at or above `T0` named every tree of the table, so an LSM entry with
-        // `replay_from ≥ T0` that lacks the index's tree is corrupt (an empty tree would lose
-        // the flushed entries), unless replay meets its `DropIndex` (the end of replay checks).
-        if ts <= table.replay_from
-            && table
-                .entry_indexes
-                .as_ref()
-                .is_some_and(|listed| !listed.contains(&def.id))
-        {
-            table.missing_trees.push((def.id, ts));
+        if def.is_ordered() {
+            let manifest = self.manifest.clone();
+            let table = self.tables.get_mut(&def.table).ok_or_else(|| {
+                corrupted(
+                    &manifest,
+                    format!("replayed CreateIndex for unknown table {}", def.table),
+                )
+            })?;
+            // An install at or above `T0` named every tree of the table, so an LSM entry with
+            // `replay_from ≥ T0` that lacks the index's tree is corrupt (an empty tree would lose
+            // the flushed entries), unless replay meets its `DropIndex` (the end of replay checks).
+            if ts <= table.replay_from
+                && table
+                    .entry_indexes
+                    .as_ref()
+                    .is_some_and(|listed| !listed.contains(&def.id))
+            {
+                table.missing_trees.push((def.id, ts));
+            }
+            table.uncreated_trees.retain(|i| *i != def.id);
+            table.table.sink.index_added(def, &table.def, ts)?;
+            table
+                .indexes
+                .push((rizzdb_index::ordered::OrderedIx::new(def, &table.def), ts));
+            return Ok(());
         }
-        table.uncreated_trees.retain(|i| *i != def.id);
-        table.table.sink.index_added(def, &table.def, ts)?;
-        table
-            .indexes
-            .push((rizzdb_index::ordered::OrderedIx::new(def, &table.def), ts));
+        if matches!(def.kind, rizzdb_core::IndexKind::Bitmap { .. })
+            && self.config.test_load_representations()
+            && let Some(entry) = self.uncreated_bitmap_segments.remove(&def.id)
+            && entry.table == def.table
+            && let Some(table) = self.tables.get(&def.table)
+        {
+            match open_bitmap_entry(def, &table.def, &entry, self.vfs, &self.seg_cache) {
+                Ok(seg) => {
+                    self.bitmap_segs.insert(def.id, seg);
+                }
+                Err(e) => {
+                    self.derived
+                        .rebuilt
+                        .push((RepKey::Index(def.id), format!("segment load failed: {e}")));
+                }
+            }
+        }
         Ok(())
     }
 
     /// An index dropped in the replayed tail.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
         self.loaded.remove(&RepKey::Index(index));
+        if let Some(seg) = self.bitmap_segs.remove(&index) {
+            let fids: Vec<rizzdb_log::files::FileId> =
+                seg.spilled.iter().map(|(r, _)| r.file.id).collect();
+            drop(seg);
+            for fid in fids {
+                let _ = self.vfs.remove(&rizzdb_log::files::file_name(
+                    fid,
+                    rizzdb_log::files::FileKind::IndexSegment,
+                ));
+            }
+        }
+        self.uncreated_bitmap_segments.remove(&index);
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
             table.missing_trees.retain(|(i, _)| *i != index);
@@ -495,6 +679,27 @@ impl ReplayTarget for EngineReplay<'_> {
     /// for it.
     fn drop_table(&mut self, table: TableId, _ts: Timestamp) {
         self.loaded.retain(|_, r| r.table != table);
+        let dropped_ids: Vec<rizzdb_core::IndexId> = self
+            .bitmap_segs
+            .iter()
+            .filter(|(_, b)| b.def.table == table)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in dropped_ids {
+            if let Some(seg) = self.bitmap_segs.remove(&id) {
+                let fids: Vec<rizzdb_log::files::FileId> =
+                    seg.spilled.iter().map(|(r, _)| r.file.id).collect();
+                drop(seg);
+                for fid in fids {
+                    let _ = self.vfs.remove(&rizzdb_log::files::file_name(
+                        fid,
+                        rizzdb_log::files::FileKind::IndexSegment,
+                    ));
+                }
+            }
+        }
+        self.uncreated_bitmap_segments
+            .retain(|_, e| e.table != table);
         self.tables.remove(&table);
     }
 
@@ -614,7 +819,203 @@ impl ReplayTarget for EngineReplay<'_> {
                 lsm.spill(self.checkpointer, &allowed)?;
             }
         }
-        // Recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
+        // Recovery step 3 (segmented bitmaps): apply WAL tail mutations above each index's
+        // `replay_from` into its in-memory `BitmapDelta`, spilling if it reaches `max_delta_bytes`.
+        if !self.bitmap_segs.is_empty() {
+            let mut run_at = 0;
+            for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+                let run_prevs = &prevs[run_at..run_at + run.len()];
+                let run_images = &rows.images[run_at..run_at + run.len()];
+                run_at += run.len();
+                let table_id = run[0].table;
+                let target_ids: Vec<IndexId> = self
+                    .bitmap_segs
+                    .iter()
+                    .filter(|(_, b)| b.def.table == table_id && b.replay_from < ts)
+                    .map(|(&id, _)| id)
+                    .collect();
+                if target_ids.is_empty() {
+                    continue;
+                }
+                let table_replayed = self.applies(ts)(table_id);
+                let Some(t) = self.tables.get(&table_id) else {
+                    continue;
+                };
+                let table_def = t.def.clone();
+                let reader = t.table.reader.clone();
+
+                // When the table itself already flushed `ts` (`idx.replay_from < ts <= table.replay_from`),
+                // read pre-images (at `ts - 1`) and patch after-images (at `ts`) via projected
+                // `multi_get` over the union of bitmap-indexed columns.
+                let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
+                for &idx_id in &target_ids {
+                    for p in self.bitmap_segs[&idx_id].def.bitmap_positions() {
+                        col_set.insert(p.column);
+                    }
+                }
+                let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
+                let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
+                let mut after_patch_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
+                if !table_replayed {
+                    let prev_ts = Timestamp::new(ts.get().saturating_sub(1));
+                    let all_ids: Vec<RowId> = run.iter().map(|m| m.row_id).collect();
+                    if prev_ts > Timestamp::ZERO {
+                        for chunk in all_ids.chunks(4096) {
+                            let batch = reader
+                                .multi_get(
+                                    prev_ts,
+                                    chunk,
+                                    Projection::Columns {
+                                        def: &table_def,
+                                        columns: &proj_cols,
+                                    },
+                                )?
+                                .into_batch()
+                                .expect("projected read");
+                            for (j, &rid) in batch.row_ids.iter().enumerate() {
+                                old_by_row
+                                    .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
+                            }
+                        }
+                    }
+                    let patch_ids: Vec<RowId> = run
+                        .iter()
+                        .filter(|m| matches!(m.op, MutationOp::Patch { .. }))
+                        .map(|m| m.row_id)
+                        .collect();
+                    for chunk in patch_ids.chunks(4096) {
+                        let batch = reader
+                            .multi_get(
+                                ts,
+                                chunk,
+                                Projection::Columns {
+                                    def: &table_def,
+                                    columns: &proj_cols,
+                                },
+                            )?
+                            .into_batch()
+                            .expect("projected read");
+                        for (j, &rid) in batch.row_ids.iter().enumerate() {
+                            after_patch_by_row
+                                .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
+                        }
+                    }
+                }
+
+                for idx_id in target_ids {
+                    let seg = self
+                        .bitmap_segs
+                        .get_mut(&idx_id)
+                        .expect("target bitmap seg exists");
+                    let positions = seg.def.bitmap_positions();
+                    let pos_proj_idx: Vec<usize> = positions
+                        .iter()
+                        .map(|p| {
+                            proj_cols
+                                .binary_search(&p.column)
+                                .expect("bitmap column in projection")
+                        })
+                        .collect();
+                    let mut changes = Vec::with_capacity(run.len());
+                    for (i, m) in run.iter().enumerate() {
+                        let old_codes = if table_replayed {
+                            run_prevs[i].as_ref().and_then(|p| p.row.as_ref()).map(|r| {
+                                positions
+                                    .iter()
+                                    .map(|p| p.code_of(r.slot(&table_def, p.column)))
+                                    .collect::<Vec<Value>>()
+                            })
+                        } else {
+                            old_by_row.get(&m.row_id).map(|vals| {
+                                positions
+                                    .iter()
+                                    .zip(&pos_proj_idx)
+                                    .map(|(p, &pi)| p.code_of(&vals[pi]))
+                                    .collect::<Vec<Value>>()
+                            })
+                        };
+                        let new_codes = if table_replayed {
+                            Applied::new(m, run_images[i].as_ref(), None).row.map(|r| {
+                                positions
+                                    .iter()
+                                    .map(|p| p.code_of(r.slot(&table_def, p.column)))
+                                    .collect::<Vec<Value>>()
+                            })
+                        } else {
+                            match &m.op {
+                                MutationOp::Put(r) => Some(
+                                    positions
+                                        .iter()
+                                        .map(|p| p.code_of(r.slot(&table_def, p.column)))
+                                        .collect::<Vec<Value>>(),
+                                ),
+                                MutationOp::Delete => None,
+                                MutationOp::Patch { .. } => {
+                                    after_patch_by_row.get(&m.row_id).map(|vals| {
+                                        positions
+                                            .iter()
+                                            .zip(&pos_proj_idx)
+                                            .map(|(p, &pi)| p.code_of(&vals[pi]))
+                                            .collect::<Vec<Value>>()
+                                    })
+                                }
+                            }
+                        };
+                        if old_codes == new_codes {
+                            continue;
+                        }
+                        changes.push(BitmapRowChange {
+                            row_seq: m.row_id.sequence,
+                            old_codes,
+                            new_codes,
+                        });
+                    }
+                    if !changes.is_empty() {
+                        seg.delta.apply_batch(ts, &changes);
+                        seg.replayed = true;
+                        seg.upper = seg.upper.max(ts);
+                        if seg.delta.approx_bytes() >= self.max_delta_bytes {
+                            let can_spill = {
+                                let (c, _rank) = lock_manifest(self.checkpointer);
+                                c.next_id().get() < c.current().next_file_id.get()
+                            };
+                            if can_spill {
+                                let fid = alloc_segment_file_id(self.checkpointer)?;
+                                let as_base = seg.base.is_none()
+                                    && seg.deltas.is_empty()
+                                    && seg.spilled.is_empty()
+                                    && seg.delta.live_del.is_empty()
+                                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
+                                let seg_ref = flush_delta_to_segment(
+                                    self.vfs,
+                                    fid,
+                                    seg.def.id,
+                                    seg.def.table,
+                                    seg.positions.clone(),
+                                    &seg.delta,
+                                    as_base,
+                                    seg.lower,
+                                    ts,
+                                )?;
+                                let expect = BitmapSegmentExpect {
+                                    def: seg.def.clone(),
+                                    positions: seg.positions.clone(),
+                                };
+                                let seg_reader = Arc::new(BitmapSegmentReader::open(
+                                    self.vfs,
+                                    &seg_ref,
+                                    &expect,
+                                    Arc::clone(&self.seg_cache),
+                                )?);
+                                seg.spilled.push((seg_ref, seg_reader));
+                                seg.delta = BitmapDelta::empty(seg.positions.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Legacy kind-5 writers (empty for bitmap indexes under `ADR-0083`).
         rizzdb_index::recovery::apply(
             &mut self.loaded,
             record,
@@ -627,6 +1028,7 @@ impl ReplayTarget for EngineReplay<'_> {
 }
 
 /// What loading the persisted representations takes from `config`.
+#[allow(dead_code)]
 fn load_options(config: &EngineConfig) -> LoadOptions {
     LoadOptions {
         load: config.test_load_representations(),
@@ -699,21 +1101,12 @@ pub(crate) fn open(
     target.end_replay(replayed.visible_ts)?;
     drop(replay_guard);
     env.reconcile_caches();
-    // Recovery step 4, after the authorities: the after-replay sequence checks and the index
-    // settles.
+
+    let visible_ts = replayed.visible_ts;
     let mut derived = std::mem::take(&mut target.derived);
-    let ready = {
-        let tables = &target.tables;
-        let authority = |t: TableId| tables[&t].table.reader.clone();
-        rizzdb_index::recovery::end_replay(
-            std::mem::take(&mut target.loaded),
-            &replayed.meta,
-            &authority,
-            &load_options(&config),
-            &mut derived,
-        )
-    };
-    rizzdb_index::recovery::finish_report(&plan, &replayed.meta, &mut derived);
+    let mut bitmap_segs = std::mem::take(&mut target.bitmap_segs);
+    let seg_cache = Arc::clone(&target.seg_cache);
+    let max_delta_bytes = target.max_delta_bytes;
     let states = std::mem::take(&mut target.states);
     let history = Arc::new(std::mem::take(&mut plan.history));
 
@@ -722,12 +1115,225 @@ pub(crate) fn open(
     mark(Phase::RecoveryRepersist);
     let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let last_mutation = std::mem::take(&mut target.last_mutation);
+    let table_defs: BTreeMap<TableId, TableDef> = target
+        .tables
+        .iter()
+        .map(|(&id, t)| (id, t.def.clone()))
+        .collect();
     let tables: BTreeMap<TableId, Arc<Table>> = target
         .tables
         .into_iter()
         .map(|(id, t)| (id, t.table))
         .collect();
-    let mut bytes_written = 0;
+
+    // Finalize every live bitmap index: flush replayed deltas to `.seg` (no full rebuild) or
+    // build a fresh base `.seg` for any index absent from `manifest.index_segments` (mid-CREATE
+    // crash, P3 corrupt-segment fallback, legacy DB, or `load_representations = false`).
+    let mut extra_ops: Vec<EditOp> = Vec::new();
+    let mut staged_seg_files: Vec<rizzdb_log::files::FileId> = Vec::new();
+    let mut recovered_bitmaps: Vec<RecoveredBitmapLive> = Vec::new();
+    let mut derived_loaded: Vec<RepKey> = Vec::new();
+    let mut bytes_read: u64 = 0;
+    let mut bytes_written: u64 = 0;
+
+    let live_bitmaps: Vec<(IndexId, IndexDef)> = replayed
+        .meta
+        .bitmap_indexes()
+        .map(|(&id, (def, _))| (id, def.clone()))
+        .collect();
+
+    let cleanup_staged = |vfs: &dyn Vfs, files: &[rizzdb_log::files::FileId]| {
+        for &fid in files {
+            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+        }
+    };
+
+    for (idx_id, def) in live_bitmaps {
+        let key = RepKey::Index(idx_id);
+        if let Some(mut seg) = bitmap_segs.remove(&idx_id) {
+            bytes_read = bytes_read.saturating_add(seg.bytes_read);
+            let mut has_base = seg.base.is_some();
+            let mut has_deltas = !seg.deltas.is_empty();
+            for (seg_ref, seg_reader) in seg.spilled.drain(..) {
+                staged_seg_files.push(seg_ref.file.id);
+                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
+                if seg_ref.is_base {
+                    seg.base = Some(seg_reader);
+                    has_base = true;
+                } else {
+                    seg.deltas.push(seg_reader);
+                    has_deltas = true;
+                }
+                extra_ops.push(EditOp::IndexSegments {
+                    index: idx_id,
+                    edit: IndexSegmentsEdit::Flush {
+                        table: def.table,
+                        family: IndexSegmentFamily::Bitmap,
+                        segment: seg_ref,
+                        replay_from: seg_ref.max_ts,
+                    },
+                });
+                seg.replay_from = seg.replay_from.max(seg_ref.max_ts);
+            }
+            if !seg.delta.is_empty() {
+                let fid = match alloc_segment_file_id(&manifest) {
+                    Ok(fid) => fid,
+                    Err(e) => {
+                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                        return Err(e);
+                    }
+                };
+                let as_base = !has_base
+                    && !has_deltas
+                    && seg.delta.live_del.is_empty()
+                    && seg.delta.positions.iter().all(|p| p.del.is_empty());
+                let seg_ref = match flush_delta_to_segment(
+                    vfs.as_ref(),
+                    fid,
+                    idx_id,
+                    def.table,
+                    seg.positions.clone(),
+                    &seg.delta,
+                    as_base,
+                    visible_ts,
+                    visible_ts,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                        return Err(e);
+                    }
+                };
+                staged_seg_files.push(fid);
+                let expect = BitmapSegmentExpect {
+                    def: seg.def.clone(),
+                    positions: seg.positions.clone(),
+                };
+                let seg_reader = match BitmapSegmentReader::open(
+                    vfs.as_ref(),
+                    &seg_ref,
+                    &expect,
+                    Arc::clone(&seg_cache),
+                ) {
+                    Ok(r) => Arc::new(r),
+                    Err(e) => {
+                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                        return Err(e);
+                    }
+                };
+                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
+                if seg_ref.is_base {
+                    seg.base = Some(seg_reader);
+                } else {
+                    seg.deltas.push(seg_reader);
+                }
+                seg.delta = BitmapDelta::empty(seg.positions.len());
+                seg.replay_from = visible_ts;
+                extra_ops.push(EditOp::IndexSegments {
+                    index: idx_id,
+                    edit: IndexSegmentsEdit::Flush {
+                        table: def.table,
+                        family: IndexSegmentFamily::Bitmap,
+                        segment: seg_ref,
+                        replay_from: visible_ts,
+                    },
+                });
+            } else if seg.replay_from < visible_ts {
+                seg.replay_from = visible_ts;
+                extra_ops.push(EditOp::IndexSegments {
+                    index: idx_id,
+                    edit: IndexSegmentsEdit::RaiseReplayFrom {
+                        replay_from: visible_ts,
+                    },
+                });
+            }
+            derived_loaded.push(key);
+            recovered_bitmaps.push(RecoveredBitmapLive {
+                def: seg.def,
+                positions: seg.positions,
+                base: seg.base,
+                deltas: seg.deltas,
+                active: seg.delta,
+                replay_from: seg.replay_from,
+                lower: visible_ts,
+                upper: visible_ts,
+            });
+        } else {
+            if !derived.rebuilt.iter().any(|(k, _)| *k == key) {
+                let reason = if !config.test_load_representations() {
+                    "loading disabled"
+                } else {
+                    "no manifest segment entry"
+                };
+                derived.rebuilt.push((key, reason.to_owned()));
+            }
+            let table_def = &table_defs[&def.table];
+            let positions = IndexFileHeader::positions_of(&def, table_def);
+            let base_reader = match build_base_segment_with_cache(
+                &def,
+                table_def,
+                tables[&def.table].reader.as_ref(),
+                visible_ts,
+                vfs.as_ref(),
+                &manifest,
+                &seg_cache,
+                max_delta_bytes,
+                config.test_work_batch().max(1),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                    return Err(e);
+                }
+            };
+            let base_ref = base_reader.as_ref().map(|r| {
+                let sr = r.segment_ref();
+                staged_seg_files.push(sr.file.id);
+                bytes_written = bytes_written.saturating_add(sr.file.len);
+                sr
+            });
+            extra_ops.push(EditOp::IndexSegments {
+                index: idx_id,
+                edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
+                    index: idx_id,
+                    table: def.table,
+                    family: IndexSegmentFamily::Bitmap,
+                    replay_from: visible_ts,
+                    base: base_ref,
+                    deltas: Vec::new(),
+                }),
+            });
+            if !needed && plan.manifest.derived.contains_key(&key) {
+                extra_ops.push(EditOp::Derived { key, state: None });
+            }
+            let num_pos = positions.len();
+            recovered_bitmaps.push(RecoveredBitmapLive {
+                def,
+                positions,
+                base: base_reader,
+                deltas: Vec::new(),
+                active: BitmapDelta::empty(num_pos),
+                replay_from: visible_ts,
+                lower: visible_ts,
+                upper: visible_ts,
+            });
+        }
+    }
+    // Drop any stale manifest `index_segments` entries for bitmap indexes no longer live.
+    if !needed {
+        for (&idx_id, entry) in &plan.manifest.index_segments {
+            if entry.family == IndexSegmentFamily::Bitmap
+                && !replayed.meta.bitmap_indexes().any(|(&id, _)| id == idx_id)
+            {
+                extra_ops.push(EditOp::IndexSegments {
+                    index: idx_id,
+                    edit: IndexSegmentsEdit::Remove,
+                });
+            }
+        }
+    }
+    let mut manifest_updated = false;
     if needed {
         let header = replayed.meta.clone();
         let captured = tables
@@ -741,75 +1347,48 @@ pub(crate) fn open(
                 }
             })
             .collect();
-        // Recovery step 5: a loaded writer that replayed a mutation is written from its
-        // private root at `visible_ts`, one that replayed none is raised; every other
-        // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
-        let by_key: BTreeMap<RepKey, &rizzdb_index::recovery::Ready> =
-            ready.iter().map(|r| (r.key, r)).collect();
-        let reps = header
-            .bitmap_indexes()
-            .map(|(&i, _)| RepKey::Index(i))
-            .map(|key| {
-                // The writer-side mark agrees with the table's last replayed mutation (code
-                // review of item 6, L4): the per-writer filter hands a writer exactly the
-                // records above its `replay_from` that mutate its table.
-                if let Some(r) = by_key.get(&key) {
-                    debug_assert_eq!(
-                        r.replayed,
-                        last_mutation
-                            .get(&r.table)
-                            .is_some_and(|m| *m > r.replay_from),
-                        "{key:?}: replayed mark vs the table's last mutation"
-                    );
+        let capture =
+            CheckpointCapture::for_recovery(header, history.clone(), captured, Vec::new());
+        if let Err(e) = write_and_install_with_bitmaps(
+            &manifest, &vfs, &capture, None, None, false, visible_ts, extra_ops,
+        ) {
+            cleanup_staged(vfs.as_ref(), &staged_seg_files);
+            return Err(e);
+        }
+        manifest_updated = true;
+    } else if !extra_ops.is_empty() {
+        if !staged_seg_files.is_empty()
+            && let Err(e) = vfs.sync_dir()
+        {
+            cleanup_staged(vfs.as_ref(), &staged_seg_files);
+            return Err(e);
+        }
+        let installed = {
+            let (mut c, _rank) = lock_manifest(&manifest);
+            match c.install_edit(&ManifestEdit::new(extra_ops)) {
+                Ok(outcome) => {
+                    c.retire_queue().retire_all(outcome.unreferenced);
+                    c.cleanup();
+                    Ok(())
                 }
-                let (decision, replay_from) = match by_key.get(&key) {
-                    Some(r) if r.replayed => (
-                        RepCapture::Write(r.writer.persist_root().expect("loaded writers persist")),
-                        r.replay_from,
-                    ),
-                    Some(r) => (RepCapture::Raise, r.replay_from),
-                    None => (RepCapture::RebuildRequired, Timestamp::ZERO),
-                };
-                CapturedRep {
-                    key,
-                    decision,
-                    epoch: 0,
-                    persisted: PersistState {
-                        replay_from,
-                        ..PersistState::default()
-                    },
-                    persist: None,
-                }
-            })
-            .collect::<Vec<_>>();
-        let written: Vec<RepKey> = reps
-            .iter()
-            .filter(|r| matches!(r.decision, RepCapture::Write(_)))
-            .map(|r| r.key)
-            .collect();
-        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured, reps);
-        write_and_install(&manifest, &vfs, &capture, None)?;
-        let (c, _rank) = lock_manifest(&manifest);
-        bytes_written = written
-            .iter()
-            .filter_map(|k| c.current().derived.get(k).and_then(|s| s.persisted()))
-            .map(|e| e.file.len)
-            .sum();
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = installed {
+            cleanup_staged(vfs.as_ref(), &staged_seg_files);
+            return Err(e);
+        }
+        manifest_updated = true;
     }
     plan.report.checkpointed = needed;
     #[cfg(feature = "testing")]
     mark(Phase::RecoveryRepersist);
 
-    // Recovery step 7's inputs: each loaded writer with its entry in the manifest now current
-    // (the re-persist's, else the chosen one).
-    let attach = {
-        let (c, _rank) = lock_manifest(&manifest);
-        attach_inputs(ready, &c.current().derived, &mut derived.rebuilt)
-    };
+    derived.rebuilt.sort_by_key(|(k, _)| *k);
     let report = &mut plan.report;
-    report.derived_loaded = attach.iter().map(|(k, _, _)| *k).collect();
+    report.derived_loaded = derived_loaded;
     report.derived_rebuilt = derived.rebuilt;
-    report.derived_bytes_read = derived.bytes_read;
+    report.derived_bytes_read = bytes_read;
     report.derived_bytes_written = bytes_written;
     report.settle_rows = derived.settle_rows;
     report.load_nanos = derived.load_nanos;
@@ -828,7 +1407,7 @@ pub(crate) fn open(
         &mut checkpointer,
         segment_size,
         config.durable.preallocate,
-        leased || needed,
+        leased || manifest_updated,
     )?;
     config.durable.segment_size = segment_size;
     #[cfg(feature = "testing")]
@@ -846,22 +1425,16 @@ pub(crate) fn open(
             env,
             rizzdb_index::recovery::Recovered {
                 states,
-                attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
+                attach: Vec::new(),
                 last_mutation,
             },
+            recovered_bitmaps,
         ),
         initial_names,
     ))
 }
 
-/// Recovery step 7's inputs: each ready writer with the `RepPersist` of its entry in the
-/// manifest now current (`derived`: the re-persist's, else the chosen one; `replay_wal = 0`,
-/// the epoch set at the attach). A writer whose entry is not persisted there is dropped and
-/// recorded in `rebuilt` with the reason `"rebuild-required (re-persist fallback)"`, the list
-/// kept sorted by key: that happens only when the re-persist's install fell back to kind 4 for
-/// an engine bug (release builds, code review of item 5a, L4), and the representation is then
-/// rebuilt through the handover instead of attaching a writer without an entry (code review of
-/// item 6, L1).
+#[allow(dead_code)]
 fn attach_inputs(
     ready: Vec<rizzdb_index::recovery::Ready>,
     derived: &BTreeMap<RepKey, DerivedState>,

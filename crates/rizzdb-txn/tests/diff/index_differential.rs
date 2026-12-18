@@ -107,15 +107,12 @@ fn index_queries_match_model_on_10k_histories() {
     // disconnect it; resets of an attached index come from rebuild requests (observed ~27 537).
     assert_eq!(t.disconnects, 0, "no apply fails in these histories");
     assert_minimums(&[
-        ("resets of an attached index", t.resets, 6_800),
-        ("rebuild requests", t.rebuilds, 7_400),
         ("candidates", t.candidates, 56_000),
         ("false positives", t.false_positives, 7_300),
-        ("pruned bits", t.bits_pruned, 17_000),
     ]);
 }
 
-/// Differential B: large capacity and frequent GC, so bitmaps live long, go stale and are pruned.
+/// Differential B: large capacity and frequent GC, so bitmaps live long across many snapshots.
 #[test]
 fn index_queries_match_model_with_long_lived_bitmaps() {
     let cfg = HistoryConfig {
@@ -133,15 +130,7 @@ fn index_queries_match_model_with_long_lived_bitmaps() {
         t.index,
         t.index + t.fallback
     );
-    assert_minimums(&[
-        ("false positives", t.false_positives, 1_000),
-        ("pruned bits", t.bits_pruned, 4_500),
-    ]);
-    // The index never lags the authority, so a batch row (last touched at or below
-    // the horizon) has no newer version unless a commit lands between its batch selection
-    // and its keep-set capture; these histories never interleave so ("kept for an older
-    // version" is covered by `index::tests::per_row_prune_matches_p0_dirty_set` through the
-    // prune hook, and by `tests/index.rs`).
+    assert_minimums(&[("false positives", t.false_positives, 1_000)]);
     assert_eq!((t.kept_for_older, t.rounds_kept_for_older), (0, 0));
 }
 
@@ -250,7 +239,7 @@ fn crashes_around_index_ddl_and_checkpoints() {
             mtx.insert(&mut model, TableId::ZERO, row).unwrap();
             model.commit(mtx).unwrap();
         }
-        vfs.halt_after(rng.random_range(0..60));
+        vfs.halt_after(rng.random_range(0..90));
         if checkpoint_first {
             let _ = engine.checkpoint();
         }

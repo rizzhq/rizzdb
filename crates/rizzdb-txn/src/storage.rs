@@ -900,6 +900,22 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
+        if self.tasks.executor.is_none() {
+            let version_horizon = rizzdb_core::Timestamp::new(
+                self.snapshots
+                    .version_horizon
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            if let Ok(true) = self.bitmap_segments.maintain_step(
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                &self.lsm_env,
+                version_horizon,
+            ) {
+                self.reconcile_memory_budget();
+                return Step::Progress;
+            }
+        }
         if !self.checkpoint_due() {
             return Step::Idle;
         }
@@ -1048,6 +1064,19 @@ impl EngineInner {
                     while self.storage_step(&lsm) == Step::Progress {
                         progress = true;
                     }
+                }
+                let version_horizon = rizzdb_core::Timestamp::new(
+                    self.snapshots
+                        .version_horizon
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+                if let Ok(true) = self.bitmap_segments.maintain_step(
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    &self.lsm_env,
+                    version_horizon,
+                ) {
+                    progress = true;
                 }
                 if self.has_storage_tables() && self.checkpoint_step() == Step::Progress {
                     progress = true;
