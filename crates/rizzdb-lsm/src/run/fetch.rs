@@ -1771,6 +1771,7 @@ impl RunHandle {
         dead_seqs: &mut [Vec<u64>],
         out: &mut [Option<u64>],
     ) -> Result<()> {
+        let mut entry_hint = 0usize;
         for &(k, probed) in slice {
             if out[k].is_some() {
                 continue;
@@ -1787,7 +1788,9 @@ impl RunHandle {
                 let start = if saw_any_prefix {
                     0
                 } else {
-                    blk.search(&before)
+                    let s = blk.search_from(entry_hint, &before);
+                    entry_hint = s;
+                    s
                 };
                 for i in start..blk.len() {
                     let entry_key = blk.key(i);
@@ -1801,7 +1804,7 @@ impl RunHandle {
                     }
                     let seq =
                         u64::from_be_bytes(entry_key[prefix.len()..].try_into().expect("8 bytes"));
-                    if dead_seqs[k].contains(&seq) {
+                    if !dead_seqs[k].is_empty() && dead_seqs[k].contains(&seq) {
                         continue;
                     }
                     if blk.is_put(i) {

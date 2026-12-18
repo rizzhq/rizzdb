@@ -367,43 +367,54 @@ impl KeyLogRoot {
         let mut first: Option<(u64, u64, u64)> = None;
         let mut extra: Vec<(u64, u64, u64)> = Vec::new();
         if self.sealed < self.len {
-            self.log
-                .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
-                    if k.len() != target_len || *ts > at {
-                        return;
-                    }
-                    if let (Some(a), Some(b)) = (k.first_chunk::<8>(), head)
-                        && a != b
-                    {
-                        return;
-                    }
-                    if !k.starts_with(prefix) {
-                        return;
-                    }
-                    let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
-                    if dead_seqs.contains(&seq) {
-                        return;
-                    }
-                    match &mut first {
-                        None => first = Some((seq, *ts, *owner)),
-                        Some(slot) if slot.0 == seq => {
-                            if better((slot.1, slot.2), (*ts, *owner)) {
-                                slot.1 = *ts;
-                                slot.2 = *owner;
-                            }
-                        }
-                        Some(_) => {
-                            if let Some(slot) = extra.iter_mut().find(|e| e.0 == seq) {
-                                if better((slot.1, slot.2), (*ts, *owner)) {
-                                    slot.1 = *ts;
-                                    slot.2 = *owner;
-                                }
-                            } else {
-                                extra.push((seq, *ts, *owner));
-                            }
+            let mut record = |k: &[u8], ts: u64, owner: u64| {
+                let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
+                if !dead_seqs.is_empty() && dead_seqs.contains(&seq) {
+                    return;
+                }
+                match &mut first {
+                    None => first = Some((seq, ts, owner)),
+                    Some(slot) if slot.0 == seq => {
+                        if better((slot.1, slot.2), (ts, owner)) {
+                            slot.1 = ts;
+                            slot.2 = owner;
                         }
                     }
-                });
+                    Some(_) => {
+                        if let Some(slot) = extra.iter_mut().find(|e| e.0 == seq) {
+                            if better((slot.1, slot.2), (ts, owner)) {
+                                slot.1 = ts;
+                                slot.2 = owner;
+                            }
+                        } else {
+                            extra.push((seq, ts, owner));
+                        }
+                    }
+                }
+            };
+            if let Some(head) = head {
+                let rest = &prefix[8..];
+                self.log
+                    .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                        // Reject non-matching entries on the first 8 bytes before loading `ts` or
+                        // checking the remainder of the key.
+                        if k.first_chunk::<8>() != Some(head) {
+                            return;
+                        }
+                        if k.len() != target_len || *ts > at || &k[8..prefix.len()] != rest {
+                            return;
+                        }
+                        record(k, *ts, *owner);
+                    });
+            } else {
+                self.log
+                    .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                        if k.len() != target_len || !k.starts_with(prefix) || *ts > at {
+                            return;
+                        }
+                        record(k, *ts, *owner);
+                    });
+            }
         }
         for (seq, _, owner) in first.into_iter().chain(extra) {
             if owner != TOMBSTONE {
