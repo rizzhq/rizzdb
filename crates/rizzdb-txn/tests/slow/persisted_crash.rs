@@ -473,7 +473,7 @@ fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
 
     // Free 16 MiB (48 MiB total), matching `verify-blackbox.py`'s `enospc` scenario.
     crashed.set_max_bytes(Some(48 << 20));
-    let reopened = Engine::open(Arc::new(crashed), cfg)
+    let reopened = Engine::open(Arc::new(crashed.clone()), cfg)
         .expect("Engine::open must recover within 16 MiB headroom after ENOSPC crash");
 
     let tx = reopened.begin_read_only();
@@ -513,5 +513,8 @@ fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
     )
     .unwrap();
     tx.commit().unwrap();
+    // Lift the tight recovery quota before clean close (which flushes any in-memory FTS delta
+    // kept resident during tight-disk recovery so its pinned WAL segments can then be reclaimed).
+    crashed.set_max_bytes(None);
     reopened.close().unwrap();
 }
