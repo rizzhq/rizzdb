@@ -314,29 +314,82 @@ impl Leaf {
         }
         Ok(out)
     }
+
+    /// Like [`Self::collect`], returning `Ok(None)` without latching `MemoryBudgetExceeded` if
+    /// the query budget is exceeded (allowing the join to spill; `ADR-0080`).
+    fn try_collect(
+        &self,
+        env: Env<'_>,
+        storage: &dyn Storage,
+        keys: Option<(usize, Vec<Value>)>,
+        held: &mut Reservation<'_>,
+    ) -> Result<Option<Vec<ResultBatch>>> {
+        let rows = match keys {
+            Some((slot, values)) => self.plan().rows_keyed(env, storage, slot, values)?,
+            None => self.plan().rows(env, storage)?,
+        };
+        let mut out = Vec::new();
+        let mut max_batch_bytes = 0usize;
+        for rb in rows {
+            let rb = rb?;
+            let bytes = columns_bytes(rb.columns(), rb.len());
+            max_batch_bytes = max_batch_bytes.max(bytes);
+            if !held.try_grow(bytes)? {
+                return Ok(None);
+            }
+            out.push(rb);
+            if env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < max_batch_bytes
+                    .max(env.rc.scan_batch_headroom())
+                    .saturating_add(8192)
+            }) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(out))
+    }
 }
 
 /// The leaf's rows up to `cap`, held against `held`, and the rest of its rows when there are
-/// more.
+/// more; returns `Ok(None)` without latching on budget refusal when `soft` is true.
 fn collect_upto<'a>(
     leaf: &'a Leaf,
     env: Env<'a>,
     storage: &'a dyn Storage,
     cap: usize,
     held: &mut Reservation<'_>,
-) -> Result<(Vec<ResultBatch>, Option<select::Rows<'a>>)> {
+    soft: bool,
+) -> Result<Option<(Vec<ResultBatch>, Option<select::Rows<'a>>)>> {
     let mut rows = leaf.plan().rows(env, storage)?;
     let (mut out, mut len) = (Vec::new(), 0);
+    let mut max_batch_bytes = 0usize;
     while len <= cap {
         let Some(rb) = rows.next() else {
-            return Ok((out, None));
+            return Ok(Some((out, None)));
         };
         let rb = rb?;
-        held.grow(columns_bytes(rb.columns(), rb.len()))?;
+        let bytes = columns_bytes(rb.columns(), rb.len());
+        max_batch_bytes = max_batch_bytes.max(bytes);
+        if soft {
+            if !held.try_grow(bytes)? {
+                return Ok(None);
+            }
+        } else {
+            held.grow(bytes)?;
+        }
         len += rb.len();
         out.push(rb);
+        if soft
+            && env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < max_batch_bytes
+                    .max(env.rc.scan_batch_headroom())
+                    .saturating_add(8192)
+            })
+        {
+            return Ok(None);
+        }
     }
-    Ok((out, Some(rows)))
+    Ok(Some((out, Some(rows))))
 }
 
 /// The distinct non-`NULL` values of `cols`.
@@ -615,6 +668,23 @@ impl Build {
         let table = KeyTable::new(env, &key_cols, len)?;
         held.grow(table.bytes())?;
         Ok(Self { cols, len, table })
+    }
+
+    fn try_new(
+        env: &Env<'_>,
+        cols: Vec<Column>,
+        len: usize,
+        keys: &[usize],
+        held: &mut Reservation<'_>,
+    ) -> Result<Option<Self>> {
+        let _t = profile::timer(Phase::JoinBuild);
+        profile::count(Counter::JoinBuildRows, len as u64);
+        let key_cols: Vec<&Column> = keys.iter().map(|&k| &cols[k]).collect();
+        let table = KeyTable::new(env, &key_cols, len)?;
+        if !held.try_grow(table.bytes())? {
+            return Ok(None);
+        }
+        Ok(Some(Self { cols, len, table }))
     }
 }
 
@@ -1240,6 +1310,7 @@ impl JoinPlan {
             window: None,
             steps: Vec::new(),
             held: Reservation::new(env.rc),
+            spilled_stream: None,
         };
         if let Some((order, want)) = &self.window
             && self.window_keys(&steps)
@@ -1249,31 +1320,109 @@ impl JoinPlan {
             joined.fill_window()?;
             return Ok(joined);
         }
+        let can_spill = storage.create_spill_file().is_some();
         let leaves: Vec<&Leaf> = joined.order.iter().map(|&l| &self.leaves[l]).collect();
-        let (source, build0, swapped) =
-            first_join(env, storage, &leaves, &mut steps[0], &mut held)?;
+        let orig_probe_keys0 = steps[0].probe_keys.clone();
+        let first_res = first_join(env, storage, &leaves, &mut steps[0], &mut held, can_spill)?;
+        let mut spill_needed = false;
+        let mut hashed = Vec::with_capacity(steps.len());
+        let mut source = SourceRows::Empty;
         let empty = |kind: JoinKind, b: &Build| {
             b.len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi)
         };
-        let mut source = if empty(steps[0].kind, &build0) {
-            SourceRows::Empty
-        } else {
-            source
-        };
-        let mut hashed = Vec::with_capacity(steps.len());
-        hashed.push(Hashed {
-            build: build0,
-            swapped,
-        });
-        for (j, st) in steps.iter().enumerate().skip(1) {
-            let build = build_leaf(env, storage, leaves[j + 1], &st.build_keys, None, &mut held)?;
-            if empty(st.kind, &build) {
-                source = SourceRows::Empty;
-            }
+        if let Some((src, build0, swapped)) = first_res {
+            source = if empty(steps[0].kind, &build0) {
+                SourceRows::Empty
+            } else {
+                src
+            };
             hashed.push(Hashed {
-                build,
-                swapped: false,
+                build: build0,
+                swapped,
             });
+            for (j, st) in steps.iter().enumerate().skip(1) {
+                let maybe = if can_spill {
+                    try_build_leaf(env, storage, leaves[j + 1], &st.build_keys, None, &mut held)?
+                } else {
+                    Some(build_leaf(
+                        env,
+                        storage,
+                        leaves[j + 1],
+                        &st.build_keys,
+                        None,
+                        &mut held,
+                    )?)
+                };
+                match maybe {
+                    Some(build) => {
+                        if empty(st.kind, &build) {
+                            source = SourceRows::Empty;
+                        }
+                        hashed.push(Hashed {
+                            build,
+                            swapped: false,
+                        });
+                    }
+                    None => {
+                        spill_needed = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            spill_needed = true;
+        }
+        if !spill_needed
+            && can_spill
+            && !matches!(source, SourceRows::Empty)
+            && held.bytes() > 0
+            && env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < env
+                    .rc
+                    .scan_batch_headroom()
+                    .max(held.bytes().min(64 * 1024))
+                    .saturating_add(8192)
+            })
+        {
+            spill_needed = true;
+        }
+        if spill_needed {
+            // Release all in-memory build state before building the spilling Grace hash pipeline.
+            drop(hashed);
+            drop(source);
+            drop(held);
+            steps[0].probe_keys = orig_probe_keys0;
+            let mut probe_types = leaves[0].carried_types();
+            let mut stream: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> =
+                Box::new(leaves[0].plan().rows(env, storage)?);
+            for (j, step) in steps.into_iter().enumerate() {
+                let build_leaf_ref = leaves[j + 1];
+                let build_types = build_leaf_ref.carried_types();
+                let build_key_pos: Vec<usize> = step
+                    .build_keys
+                    .iter()
+                    .map(|&k| build_leaf_ref.carried_pos(k))
+                    .collect();
+                let next_probe_types: Vec<DataType> = probe_types
+                    .iter()
+                    .copied()
+                    .chain(build_types.iter().copied())
+                    .collect();
+                let step_iter = GraceJoinStep::new(
+                    env,
+                    storage,
+                    stream,
+                    probe_types,
+                    build_leaf_ref,
+                    build_types,
+                    build_key_pos,
+                    step,
+                )?;
+                stream = Box::new(step_iter);
+                probe_types = next_probe_types;
+            }
+            joined.spilled_stream = Some(stream);
+            return Ok(joined);
         }
         joined.hashed = hashed;
         joined.source = source;
@@ -1336,6 +1485,38 @@ fn build_leaf(
     Build::new(&env, cols, len, &pos, held)
 }
 
+/// Like [`build_leaf`], returning `Ok(None)` without latching `MemoryBudgetExceeded` if the
+/// build side exceeds the query budget (`ADR-0080`).
+fn try_build_leaf(
+    env: Env<'_>,
+    storage: &dyn Storage,
+    leaf: &Leaf,
+    keys_of: &[usize],
+    keys: Option<&[&Column]>,
+    held: &mut Reservation<'_>,
+) -> Result<Option<Build>> {
+    let pos: Vec<usize> = keys_of.iter().map(|&k| leaf.carried_pos(k)).collect();
+    let batches = match keys {
+        Some(cols) => {
+            let values = key_values(cols);
+            if values.is_empty() {
+                Vec::new()
+            } else {
+                match leaf.try_collect(env, storage, Some((keys_of[0], values)), held)? {
+                    Some(b) => b,
+                    None => return Ok(None),
+                }
+            }
+        }
+        None => match leaf.try_collect(env, storage, None, held)? {
+            Some(b) => b,
+            None => return Ok(None),
+        },
+    };
+    let (cols, len) = concat(batches, &leaf.carried_types());
+    Build::try_new(&env, cols, len, &pos, held)
+}
+
 /// How the first join reads its sides.
 #[derive(PartialEq)]
 enum First {
@@ -1350,14 +1531,17 @@ enum First {
     DriveRight,
 }
 
-/// The first join's streamed rows and hashed side, and whether the sides are swapped.
+/// The first join's streamed rows and hashed side, and whether the sides are swapped. Returns
+/// `Ok(None)` without latching `MemoryBudgetExceeded` when `soft` is true and the build side
+/// exceeds the query budget.
 fn first_join<'a>(
     env: Env<'a>,
     storage: &'a dyn Storage,
     leaves: &[&'a Leaf],
     step: &mut Step,
     held: &mut Reservation<'_>,
-) -> Result<(SourceRows<'a>, Build, bool)> {
+    soft: bool,
+) -> Result<Option<(SourceRows<'a>, Build, bool)>> {
     let kind = step.kind;
     let (leaf0, leaf1) = (leaves[0], leaves[1]);
     let right_keys = step.build_keys.clone();
@@ -1394,25 +1578,49 @@ fn first_join<'a>(
     let stream = |leaf: &'a Leaf| -> Result<SourceRows<'a>> {
         Ok(SourceRows::Rows(Box::new(leaf.plan().rows(env, storage)?)))
     };
+    let build_one = |leaf: &Leaf,
+                     keys_of: &[usize],
+                     keys: Option<&[&Column]>,
+                     held: &mut Reservation<'_>|
+     -> Result<Option<Build>> {
+        if soft {
+            try_build_leaf(env, storage, leaf, keys_of, keys, held)
+        } else {
+            build_leaf(env, storage, leaf, keys_of, keys, held).map(Some)
+        }
+    };
     let (source, build, swapped) = match first {
         First::Normal => {
-            let b = build_leaf(env, storage, leaf1, &right_keys, None, held)?;
+            let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                return Ok(None);
+            };
             (stream(leaf0)?, b, false)
         }
         First::Swapped => {
-            let b = build_leaf(env, storage, leaf0, &left_keys, None, held)?;
+            let Some(b) = build_one(leaf0, &left_keys, None, held)? else {
+                return Ok(None);
+            };
             (stream(leaf1)?, b, true)
         }
         First::DriveLeft if leaf0.table.is_none() => {
-            match collect_upto(leaf0, env, storage, KEY_LOOKUP_MAX_KEYS, held)? {
+            let Some(collected) =
+                collect_upto(leaf0, env, storage, KEY_LOOKUP_MAX_KEYS, held, soft)?
+            else {
+                return Ok(None);
+            };
+            match collected {
                 (buf, None) => {
                     let key_cols: Vec<&Column> =
                         buf.iter().map(|b| &b.columns()[probe_left[0]]).collect();
-                    let b = build_leaf(env, storage, leaf1, &right_keys, Some(&key_cols), held)?;
+                    let Some(b) = build_one(leaf1, &right_keys, Some(&key_cols), held)? else {
+                        return Ok(None);
+                    };
                     (SourceRows::Batches(buf.into_iter()), b, false)
                 }
                 (buf, Some(rest)) => {
-                    let b = build_leaf(env, storage, leaf1, &right_keys, None, held)?;
+                    let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                        return Ok(None);
+                    };
                     (
                         SourceRows::Prefixed(buf.into_iter(), Box::new(rest)),
                         b,
@@ -1422,24 +1630,44 @@ fn first_join<'a>(
             }
         }
         First::DriveLeft => {
-            let buf = leaf0.collect(env, storage, None, held)?;
+            let buf = if soft {
+                let Some(b) = leaf0.try_collect(env, storage, None, held)? else {
+                    return Ok(None);
+                };
+                b
+            } else {
+                leaf0.collect(env, storage, None, held)?
+            };
             let rows: usize = buf.iter().map(ResultBatch::len).sum();
             if rows <= KEY_LOOKUP_MAX_KEYS {
                 let key_cols: Vec<&Column> =
                     buf.iter().map(|b| &b.columns()[probe_left[0]]).collect();
-                let b = build_leaf(env, storage, leaf1, &right_keys, Some(&key_cols), held)?;
+                let Some(b) = build_one(leaf1, &right_keys, Some(&key_cols), held)? else {
+                    return Ok(None);
+                };
                 (SourceRows::Batches(buf.into_iter()), b, false)
             } else if kind == JoinKind::Inner && rows1.is_some_and(|r| r > rows as u64) {
                 let (cols, len) = concat(buf, &leaf0.carried_types());
-                let b = Build::new(&env, cols, len, &probe_left, held)?;
+                let b = if soft {
+                    let Some(b) = Build::try_new(&env, cols, len, &probe_left, held)? else {
+                        return Ok(None);
+                    };
+                    b
+                } else {
+                    Build::new(&env, cols, len, &probe_left, held)?
+                };
                 (stream(leaf1)?, b, true)
             } else {
-                let b = build_leaf(env, storage, leaf1, &right_keys, None, held)?;
+                let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                    return Ok(None);
+                };
                 (SourceRows::Batches(buf.into_iter()), b, false)
             }
         }
         First::DriveRight => {
-            let b = build_leaf(env, storage, leaf1, &right_keys, None, held)?;
+            let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                return Ok(None);
+            };
             if b.len <= KEY_LOOKUP_MAX_KEYS {
                 let values = key_values(&[&b.cols[probe_right[0]]]);
                 if values.is_empty() {
@@ -1459,7 +1687,7 @@ fn first_join<'a>(
     if swapped {
         step.probe_keys = probe_right;
     }
-    Ok((source, build, swapped))
+    Ok(Some((source, build, swapped)))
 }
 
 /// Where the first rows come from.
@@ -1497,12 +1725,20 @@ pub(crate) struct Joined<'a> {
     out_pos: Vec<usize>,
     window: Option<(&'a [(usize, Order)], usize)>,
     held: Reservation<'a>,
+    /// Streaming Grace hash-join pipeline when any step's build side spilled to disk (`ADR-0080`).
+    spilled_stream: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
 }
 
 impl Iterator for Joined<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(sp) = &mut self.spilled_stream {
+            return match sp.next()? {
+                Ok(b) => Some(Ok(self.project(b))),
+                Err(e) => Some(Err(e)),
+            };
+        }
         if let Some(b) = self.buf.pop_front() {
             return Some(Ok(self.project(b)));
         }
@@ -1667,6 +1903,798 @@ impl Joined<'_> {
                 return Ok(());
             }
             window = window.saturating_mul(2);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spilling Grace / partitioned hash join (`ADR-0080`)
+// ---------------------------------------------------------------------------
+
+fn apply_after(env: &Env<'_>, step: &Step, b: ResultBatch) -> Result<Option<ResultBatch>> {
+    match &step.after {
+        Some(f) => match filter_batch(b, f, env)? {
+            Some(b) if !b.is_empty() => Ok(Some(b)),
+            _ => Ok(None),
+        },
+        None => Ok(Some(b)),
+    }
+}
+
+fn null_build_batch(probe: ResultBatch, build_types: &[DataType]) -> ResultBatch {
+    let n = probe.len();
+    let mut cols = probe.into_columns();
+    cols.reserve(build_types.len());
+    for &dt in build_types {
+        let mut c = Column::with_capacity(dt, n);
+        for _ in 0..n {
+            c.push_null();
+        }
+        cols.push(c);
+    }
+    ResultBatch::new(cols)
+}
+
+fn extract_key_non_null(row: &[Value], key_pos: &[usize], out: &mut Vec<Value>) -> bool {
+    out.clear();
+    for &p in key_pos {
+        let v = &row[p];
+        if *v == Value::Null {
+            return false;
+        }
+        out.push(v.clone());
+    }
+    true
+}
+
+fn read_owned_spill_batch(
+    reader: &mut rizzdb_txn::OwnedSpillReader,
+    types: &[DataType],
+    max_rows: usize,
+) -> Result<Option<ResultBatch>> {
+    let mut rows = Vec::new();
+    for _ in 0..max_rows {
+        match reader.next_row()? {
+            Some(r) => rows.push(r),
+            None => break,
+        }
+    }
+    if rows.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(crate::spill::rows_to_batch(&rows, types)))
+    }
+}
+
+fn read_spill_batch(
+    reader: &mut rizzdb_txn::SpillReader,
+    types: &[DataType],
+    max_rows: usize,
+) -> Result<Option<ResultBatch>> {
+    let mut rows = Vec::new();
+    for _ in 0..max_rows {
+        match reader.next_row()? {
+            Some(r) => rows.push(r),
+            None => break,
+        }
+    }
+    if rows.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(crate::spill::rows_to_batch(&rows, types)))
+    }
+}
+
+/// One join step in a spilling pipeline: runs in-memory if its build side fits, else runs
+/// Grace / recursive hash-partitioned hash join with chunked block-nested-loop fallback for
+/// skewed single-key or cross-join partitions (`ADR-0080`).
+enum GraceJoinStep<'a> {
+    InMemory(Box<InMemoryJoinStep<'a>>),
+    Spilled(Box<SpilledJoinState<'a>>),
+}
+
+struct InMemoryJoinStep<'a> {
+    env: Env<'a>,
+    step: Step,
+    hashed: Hashed,
+    _held: Reservation<'a>,
+    probe: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+    cur_batch: Option<(ResultBatch, usize)>,
+}
+
+struct SpilledJoinState<'a> {
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    step: Step,
+    probe_types: Vec<DataType>,
+    build_types: Vec<DataType>,
+    build_key_pos: Vec<usize>,
+    /// `(build_sf, probe_sf, depth)` — `build_sf == None` means emit `probe_sf` unmatched
+    /// (for `LEFT`/`ANTI` null-key probe rows or empty-build partitions).
+    pending: Vec<(Option<rizzdb_txn::SpillFile>, rizzdb_txn::SpillFile, usize)>,
+    active: Option<ActiveJoinPart<'a>>,
+}
+
+enum ActiveJoinPart<'a> {
+    EmitUnmatched {
+        probe: rizzdb_txn::OwnedSpillReader,
+    },
+    Hashed {
+        hashed: Hashed,
+        _held: Reservation<'a>,
+        probe: rizzdb_txn::OwnedSpillReader,
+        cur_batch: Option<(ResultBatch, usize)>,
+    },
+    ChunkedBnl(Box<ChunkedBnlPart<'a>>),
+}
+
+struct ChunkedBnlPart<'a> {
+    /// Kept alive until `build_reader` finishes so Drop deletes the file only after reading.
+    _build_sf: rizzdb_txn::SpillFile,
+    build_reader: rizzdb_txn::SpillReader,
+    pending_build_row: Option<Vec<Value>>,
+    probe_sf: rizzdb_txn::SpillFile,
+    /// Current build chunk hashed in memory (`None` when loading next chunk or in unmatched pass).
+    chunk: Option<(Hashed, Reservation<'a>)>,
+    probe_reader: Option<rizzdb_txn::SpillReader>,
+    cur_batch: Option<(ResultBatch, usize)>,
+    /// 0-based probe row index of row 0 of `cur_batch` in `probe_sf`.
+    row_base: usize,
+    /// Packed bitset of probe rows that matched at least one build row across chunks (used for
+    /// `LEFT`, `SEMI`, and `ANTI`).
+    matched: Vec<u8>,
+    _matched_held: Reservation<'a>,
+    /// True once all build chunks have been probed and we are emitting unmatched `LEFT`/`ANTI` rows.
+    unmatched_pass: bool,
+    done: bool,
+}
+
+#[inline]
+fn bit_get(bits: &[u8], idx: usize) -> bool {
+    (bits[idx >> 3] & (1u8 << (idx & 7))) != 0
+}
+
+#[inline]
+fn bit_set(bits: &mut [u8], idx: usize) {
+    bits[idx >> 3] |= 1u8 << (idx & 7);
+}
+
+impl<'a> GraceJoinStep<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        mut probe_iter: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+        probe_types: Vec<DataType>,
+        build_leaf_ref: &'a Leaf,
+        build_types: Vec<DataType>,
+        build_key_pos: Vec<usize>,
+        step: Step,
+    ) -> Result<Self> {
+        // First try keeping this step's build side in memory (e.g. a small dimension table
+        // joined after an earlier large spilled join).
+        let mut held = Reservation::new(env.rc);
+        if let Some(build) = try_build_leaf(
+            env,
+            storage,
+            build_leaf_ref,
+            &step.build_keys,
+            None,
+            &mut held,
+        )? {
+            if build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi) {
+                return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+                    env,
+                    step,
+                    hashed: Hashed {
+                        build,
+                        swapped: false,
+                    },
+                    _held: held,
+                    probe: Box::new(std::iter::empty()),
+                    cur_batch: None,
+                })));
+            }
+            return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+                env,
+                step,
+                hashed: Hashed {
+                    build,
+                    swapped: false,
+                },
+                _held: held,
+                probe: probe_iter,
+                cur_batch: None,
+            })));
+        }
+        drop(held);
+
+        // Spill both build and probe sides.
+        let mut pending = Vec::new();
+        if build_key_pos.is_empty() {
+            // Cross join or non-equijoin: single partition directly into chunked BNL.
+            let mut bsf = storage
+                .create_spill_file()
+                .expect("spill support checked by caller");
+            for batch in build_leaf_ref.plan().rows(env, storage)? {
+                env.rc.check_cancel()?;
+                let batch = batch?;
+                for i in 0..batch.len() {
+                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+                    bsf.append_row(&row)?;
+                }
+            }
+            bsf.finish_write()?;
+
+            let mut psf = storage
+                .create_spill_file()
+                .expect("spill support checked by caller");
+            for batch in &mut probe_iter {
+                env.rc.check_cancel()?;
+                let batch = batch?;
+                for i in 0..batch.len() {
+                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+                    psf.append_row(&row)?;
+                }
+            }
+            psf.finish_write()?;
+            if !psf.is_empty() {
+                if bsf.is_empty() {
+                    if matches!(step.kind, JoinKind::Left | JoinKind::Anti) {
+                        pending.push((None, psf, crate::spill::MAX_PARTITION_DEPTH));
+                    }
+                } else {
+                    pending.push((Some(bsf), psf, crate::spill::MAX_PARTITION_DEPTH));
+                }
+            }
+        } else {
+            let pcount = crate::spill::SPILL_PARTITIONS;
+            let mut build_parts = crate::spill::create_partition_files(storage, pcount)
+                .expect("spill support checked by caller");
+            let mut probe_parts = crate::spill::create_partition_files(storage, pcount)
+                .expect("spill support checked by caller");
+            let mut null_probe = storage
+                .create_spill_file()
+                .expect("spill support checked by caller")
+                .with_buffer_limit(crate::spill::PARTITION_WRITE_BUF);
+            let mut key_buf = Vec::with_capacity(build_key_pos.len());
+
+            // 1. Partition build side (rows with any NULL join key never match).
+            for batch in build_leaf_ref.plan().rows(env, storage)? {
+                env.rc.check_cancel()?;
+                let batch = batch?;
+                for i in 0..batch.len() {
+                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+                    if !extract_key_non_null(&row, &build_key_pos, &mut key_buf) {
+                        continue;
+                    }
+                    let p = crate::spill::partition_of(&key_buf, 0, pcount);
+                    build_parts[p].append_row(&row)?;
+                }
+            }
+
+            // 2. Partition probe side (NULL-key probe rows emit unmatched for LEFT/ANTI only).
+            let keep_unmatched = matches!(step.kind, JoinKind::Left | JoinKind::Anti);
+            for batch in &mut probe_iter {
+                env.rc.check_cancel()?;
+                let batch = batch?;
+                for i in 0..batch.len() {
+                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+                    if !extract_key_non_null(&row, &step.probe_keys, &mut key_buf) {
+                        if keep_unmatched {
+                            null_probe.append_row(&row)?;
+                        }
+                        continue;
+                    }
+                    let p = crate::spill::partition_of(&key_buf, 0, pcount);
+                    probe_parts[p].append_row(&row)?;
+                }
+            }
+
+            null_probe.finish_write()?;
+            if !null_probe.is_empty() {
+                pending.push((None, null_probe, 1));
+            }
+            for (mut bsf, mut psf) in build_parts.into_iter().zip(probe_parts) {
+                bsf.finish_write()?;
+                psf.finish_write()?;
+                if psf.is_empty() {
+                    continue;
+                }
+                if bsf.is_empty() {
+                    if keep_unmatched {
+                        pending.push((None, psf, 1));
+                    }
+                    continue;
+                }
+                pending.push((Some(bsf), psf, 1));
+            }
+            pending.reverse();
+        }
+
+        Ok(Self::Spilled(Box::new(SpilledJoinState {
+            env,
+            storage,
+            step,
+            probe_types,
+            build_types,
+            build_key_pos,
+            pending,
+            active: None,
+        })))
+    }
+}
+
+impl Iterator for GraceJoinStep<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::InMemory(mem) => {
+                let InMemoryJoinStep {
+                    env,
+                    step,
+                    hashed,
+                    probe,
+                    cur_batch,
+                    ..
+                } = mem.as_mut();
+                loop {
+                    if cur_batch.is_none() {
+                        match probe.next()? {
+                            Ok(b) => *cur_batch = Some((b, 0)),
+                            Err(e) => return Some(Err(e)),
+                        }
+                    }
+                    let (b, start) = cur_batch.as_mut().expect("loaded above");
+                    if *start >= b.len() {
+                        *cur_batch = None;
+                        continue;
+                    }
+                    match probe_chunk(env, step, hashed, b, start) {
+                        Ok(Some(out)) => match apply_after(env, step, out) {
+                            Ok(Some(kept)) => return Some(Ok(kept)),
+                            Ok(None) => {}
+                            Err(e) => return Some(Err(e)),
+                        },
+                        Ok(None) => {}
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+            Self::Spilled(st) => st.next_batch().transpose(),
+        }
+    }
+}
+
+impl<'a> SpilledJoinState<'a> {
+    fn try_load_build(
+        &self,
+        bsf: &rizzdb_txn::SpillFile,
+    ) -> Result<Option<(Hashed, Reservation<'a>)>> {
+        let mut held = Reservation::new(self.env.rc);
+        let mut batches = Vec::new();
+        let mut reader = bsf.reader()?;
+        while let Some(rb) =
+            read_spill_batch(&mut reader, &self.build_types, select::OUT_BATCH_ROWS)?
+        {
+            self.env.rc.check_cancel()?;
+            if !held.try_grow(columns_bytes(rb.columns(), rb.len()))? {
+                return Ok(None);
+            }
+            batches.push(rb);
+        }
+        let (cols, len) = concat(batches, &self.build_types);
+        let Some(build) = Build::try_new(&self.env, cols, len, &self.build_key_pos, &mut held)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Hashed {
+                build,
+                swapped: false,
+            },
+            held,
+        )))
+    }
+
+    fn open_next_partition(&mut self) -> Result<bool> {
+        while let Some((build_opt, psf, depth)) = self.pending.pop() {
+            self.env.rc.check_cancel()?;
+            let Some(bsf) = build_opt else {
+                self.active = Some(ActiveJoinPart::EmitUnmatched {
+                    probe: psf.into_reader()?,
+                });
+                return Ok(true);
+            };
+            if depth < crate::spill::MAX_PARTITION_DEPTH
+                && let Some((hashed, held)) = self.try_load_build(&bsf)?
+            {
+                drop(bsf);
+                self.active = Some(ActiveJoinPart::Hashed {
+                    hashed,
+                    _held: held,
+                    probe: psf.into_reader()?,
+                    cur_batch: None,
+                });
+                return Ok(true);
+            }
+            if depth < crate::spill::MAX_PARTITION_DEPTH && !self.build_key_pos.is_empty() {
+                // Re-partition both sides with the next hash seed.
+                let seed = depth as u64;
+                let pcount = crate::spill::SPILL_PARTITIONS;
+                let mut bparts = crate::spill::create_partition_files(self.storage, pcount)
+                    .expect("spill support checked");
+                let mut pparts = crate::spill::create_partition_files(self.storage, pcount)
+                    .expect("spill support checked");
+                let mut key_buf = Vec::with_capacity(self.build_key_pos.len());
+                {
+                    let mut br = bsf.into_reader()?;
+                    while let Some(row) = br.next_row()? {
+                        self.env.rc.check_cancel()?;
+                        if extract_key_non_null(&row, &self.build_key_pos, &mut key_buf) {
+                            let p = crate::spill::partition_of(&key_buf, seed, pcount);
+                            bparts[p].append_row(&row)?;
+                        }
+                    }
+                }
+                {
+                    let mut pr = psf.into_reader()?;
+                    while let Some(row) = pr.next_row()? {
+                        self.env.rc.check_cancel()?;
+                        if extract_key_non_null(&row, &self.step.probe_keys, &mut key_buf) {
+                            let p = crate::spill::partition_of(&key_buf, seed, pcount);
+                            pparts[p].append_row(&row)?;
+                        }
+                    }
+                }
+                let keep_unmatched = matches!(self.step.kind, JoinKind::Left | JoinKind::Anti);
+                let mut sub = Vec::new();
+                let mut non_empty_builds = 0usize;
+                for (mut bsub, mut psub) in bparts.into_iter().zip(pparts) {
+                    bsub.finish_write()?;
+                    psub.finish_write()?;
+                    if !bsub.is_empty() {
+                        non_empty_builds += 1;
+                    }
+                    if psub.is_empty() {
+                        continue;
+                    }
+                    if bsub.is_empty() {
+                        if keep_unmatched {
+                            sub.push((None, psub, depth + 1));
+                        }
+                        continue;
+                    }
+                    sub.push((Some(bsub), psub, depth + 1));
+                }
+                if non_empty_builds == 1 {
+                    for entry in &mut sub {
+                        if entry.0.is_some() {
+                            entry.2 = crate::spill::MAX_PARTITION_DEPTH;
+                        }
+                    }
+                }
+                sub.reverse();
+                self.pending.extend(sub);
+                continue;
+            }
+            // Skewed single-key or cross-join partition: run chunked block-nested-loop join.
+            let build_reader = bsf.reader()?;
+            let mut matched_held = Reservation::new(self.env.rc);
+            let matched = if matches!(
+                self.step.kind,
+                JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+            ) {
+                let n_probe = usize::try_from(psf.row_count()).unwrap_or(usize::MAX);
+                let byte_len = n_probe.div_ceil(8);
+                matched_held.grow(byte_len)?;
+                vec![0u8; byte_len]
+            } else {
+                Vec::new()
+            };
+            self.active = Some(ActiveJoinPart::ChunkedBnl(Box::new(ChunkedBnlPart {
+                _build_sf: bsf,
+                build_reader,
+                pending_build_row: None,
+                probe_sf: psf,
+                chunk: None,
+                probe_reader: None,
+                cur_batch: None,
+                row_base: 0,
+                matched,
+                _matched_held: matched_held,
+                unmatched_pass: false,
+                done: false,
+            })));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
+        loop {
+            self.env.rc.check_cancel()?;
+            if self.active.is_none() && !self.open_next_partition()? {
+                return Ok(None);
+            }
+            let finished = match self.active.as_mut().expect("opened above") {
+                ActiveJoinPart::EmitUnmatched { probe } => {
+                    match read_owned_spill_batch(probe, &self.probe_types, select::OUT_BATCH_ROWS)?
+                    {
+                        Some(pb) => {
+                            let joined = null_build_batch(pb, &self.build_types);
+                            if let Some(kept) = apply_after(&self.env, &self.step, joined)? {
+                                return Ok(Some(kept));
+                            }
+                            false
+                        }
+                        None => true,
+                    }
+                }
+                ActiveJoinPart::Hashed {
+                    hashed,
+                    probe,
+                    cur_batch,
+                    ..
+                } => {
+                    if cur_batch.is_none() {
+                        match read_owned_spill_batch(
+                            probe,
+                            &self.probe_types,
+                            select::OUT_BATCH_ROWS,
+                        )? {
+                            Some(pb) => *cur_batch = Some((pb, 0)),
+                            None => {
+                                self.active = None;
+                                continue;
+                            }
+                        }
+                    }
+                    let (pb, start) = cur_batch.as_mut().expect("loaded above");
+                    if *start >= pb.len() {
+                        *cur_batch = None;
+                        false
+                    } else if let Some(out) = probe_chunk(&self.env, &self.step, hashed, pb, start)?
+                    {
+                        if let Some(kept) = apply_after(&self.env, &self.step, out)? {
+                            return Ok(Some(kept));
+                        }
+                        false
+                    } else {
+                        false
+                    }
+                }
+                ActiveJoinPart::ChunkedBnl(bnl) => {
+                    match next_bnl_batch(
+                        &self.env,
+                        &self.step,
+                        &self.probe_types,
+                        &self.build_types,
+                        &self.build_key_pos,
+                        bnl,
+                    )? {
+                        Some(b) => return Ok(Some(b)),
+                        None => bnl.done,
+                    }
+                }
+            };
+            if finished {
+                self.active = None;
+            }
+        }
+    }
+}
+
+/// Reads the next memory-bounded build chunk from `bnl.build_reader` into a `Build`, reserving
+/// at most half of remaining budget (or at least 1 row) so `KeyTable` and probe buffers fit.
+fn load_next_bnl_chunk<'a>(
+    env: &Env<'a>,
+    build_types: &[DataType],
+    build_key_pos: &[usize],
+    bnl: &mut ChunkedBnlPart<'a>,
+) -> Result<bool> {
+    bnl.chunk = None;
+    let mut held = Reservation::new(env.rc);
+    let mut rows = Vec::new();
+    let target_cap = env
+        .rc
+        .remaining_bytes()
+        .map_or(4 * 1024 * 1024, |rem| (rem / 2).max(1));
+    let mut chunk_bytes = 0usize;
+    loop {
+        let next = match bnl.pending_build_row.take() {
+            Some(r) => Some(r),
+            None => bnl.build_reader.next_row()?,
+        };
+        let Some(row) = next else {
+            break;
+        };
+        env.rc.check_cancel()?;
+        // Reserve conservatively (2× row estimate) to leave headroom for `KeyTable` slots.
+        let est = crate::spill::row_bytes(&row).saturating_mul(2);
+        if !rows.is_empty()
+            && (chunk_bytes.saturating_add(est) > target_cap || !held.try_grow(est)?)
+        {
+            bnl.pending_build_row = Some(row);
+            break;
+        }
+        if rows.is_empty() {
+            held.grow(crate::spill::row_bytes(&row))?;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(est);
+        rows.push(row);
+        if chunk_bytes >= target_cap {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let batch = crate::spill::rows_to_batch(&rows, build_types);
+    let len = batch.len();
+    let cols = batch.into_columns();
+    // Reconcile held reservation to exact column bytes + KeyTable bytes.
+    held.clear();
+    let col_bytes = columns_bytes(&cols, len);
+    held.grow(col_bytes)?;
+    let build = Build::new(env, cols, len, build_key_pos, &mut held)?;
+    bnl.chunk = Some((
+        Hashed {
+            build,
+            swapped: false,
+        },
+        held,
+    ));
+    bnl.probe_reader = Some(bnl.probe_sf.reader()?);
+    bnl.cur_batch = None;
+    bnl.row_base = 0;
+    Ok(true)
+}
+
+fn next_bnl_batch<'a>(
+    env: &Env<'a>,
+    step: &Step,
+    probe_types: &[DataType],
+    build_types: &[DataType],
+    build_key_pos: &[usize],
+    bnl: &mut ChunkedBnlPart<'a>,
+) -> Result<Option<ResultBatch>> {
+    loop {
+        env.rc.check_cancel()?;
+        if bnl.done {
+            return Ok(None);
+        }
+        if bnl.unmatched_pass {
+            let Some(pr) = bnl.probe_reader.as_mut() else {
+                bnl.done = true;
+                return Ok(None);
+            };
+            let Some(pb) = read_spill_batch(pr, probe_types, select::OUT_BATCH_ROWS)? else {
+                bnl.done = true;
+                return Ok(None);
+            };
+            let base = bnl.row_base;
+            bnl.row_base += pb.len();
+            let mut keep_pi = Vec::new();
+            for i in 0..pb.len() {
+                if !bit_get(&bnl.matched, base + i) {
+                    keep_pi.push(i);
+                }
+            }
+            if keep_pi.is_empty() {
+                continue;
+            }
+            let unmatched_probe =
+                ResultBatch::new(pb.columns().iter().map(|c| c.gather(&keep_pi)).collect());
+            let out = null_build_batch(unmatched_probe, build_types);
+            if let Some(kept) = apply_after(env, step, out)? {
+                return Ok(Some(kept));
+            }
+            continue;
+        }
+
+        if bnl.chunk.is_none() && !load_next_bnl_chunk(env, build_types, build_key_pos, bnl)? {
+            if matches!(step.kind, JoinKind::Left | JoinKind::Anti) {
+                bnl.unmatched_pass = true;
+                bnl.probe_reader = Some(bnl.probe_sf.reader()?);
+                bnl.row_base = 0;
+                continue;
+            }
+            bnl.done = true;
+            return Ok(None);
+        }
+
+        if bnl.cur_batch.is_none() {
+            let pr = bnl.probe_reader.as_mut().expect("opened with chunk");
+            match read_spill_batch(pr, probe_types, select::OUT_BATCH_ROWS)? {
+                Some(pb) => {
+                    bnl.cur_batch = Some((pb, 0));
+                }
+                None => {
+                    // Finished probing this build chunk: advance to next build chunk.
+                    bnl.chunk = None;
+                    bnl.probe_reader = None;
+                    continue;
+                }
+            }
+        }
+
+        let (hashed, _) = bnl.chunk.as_ref().expect("loaded above");
+        let (pb, start) = bnl.cur_batch.as_mut().expect("loaded above");
+        if *start >= pb.len() {
+            bnl.row_base += pb.len();
+            bnl.cur_batch = None;
+            continue;
+        }
+
+        if step.kind == JoinKind::Inner {
+            if let Some(out) = probe_chunk(env, step, hashed, pb, start)?
+                && let Some(kept) = apply_after(env, step, out)?
+            {
+                return Ok(Some(kept));
+            }
+            continue;
+        }
+
+        // `LEFT`, `SEMI`, `ANTI` across multiple build chunks: find matching pairs for this
+        // sub-range of `pb`, filter by `step.residual`, update `bnl.matched`, and emit matched
+        // pairs (`LEFT`) or first-time matching probe rows (`SEMI`).
+        let keys: Vec<&Column> = step.probe_keys.iter().map(|&p| &pb.columns()[p]).collect();
+        let mut prober = Prober::new(&hashed.build.table, keys);
+        let mut pi: Vec<usize> = Vec::new();
+        let mut bi: Vec<usize> = Vec::new();
+        let begin = *start;
+        let mut i = begin;
+        loop {
+            for &r in prober.rows(i) {
+                pi.push(i);
+                bi.push(r);
+            }
+            if pi.len() < CHUNK_PAIRS && i + 1 < pb.len() {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        *start = i + 1;
+        keep_residual(env, step, hashed, pb, &mut pi, &mut bi)?;
+        if pi.is_empty() {
+            continue;
+        }
+        match step.kind {
+            JoinKind::Left => {
+                for &p_idx in &pi {
+                    bit_set(&mut bnl.matched, bnl.row_base + p_idx);
+                }
+                let out = ResultBatch::new(pair_columns(hashed, pb, &pi, &bi));
+                if let Some(kept) = apply_after(env, step, out)? {
+                    return Ok(Some(kept));
+                }
+            }
+            JoinKind::Semi => {
+                let mut emit_pi = Vec::new();
+                for &p_idx in &pi {
+                    let g_idx = bnl.row_base + p_idx;
+                    if !bit_get(&bnl.matched, g_idx) {
+                        bit_set(&mut bnl.matched, g_idx);
+                        emit_pi.push(p_idx);
+                    }
+                }
+                if !emit_pi.is_empty() {
+                    let none_bi = vec![NONE; emit_pi.len()];
+                    let out = ResultBatch::new(pair_columns(hashed, pb, &emit_pi, &none_bi));
+                    if let Some(kept) = apply_after(env, step, out)? {
+                        return Ok(Some(kept));
+                    }
+                }
+            }
+            JoinKind::Anti => {
+                for &p_idx in &pi {
+                    bit_set(&mut bnl.matched, bnl.row_base + p_idx);
+                }
+            }
+            JoinKind::Inner => unreachable!("handled above"),
         }
     }
 }

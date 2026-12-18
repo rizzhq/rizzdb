@@ -1123,8 +1123,20 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
     assert_eq!(page.rows.len(), 250);
     assert_eq!(page.commands, vec!["SELECT 250".to_owned()]);
 
-    // 5. Contrast: pipeline-breaking full sort on ~3.75 MiB still enforces the 512 KiB budget.
-    let oom = c.query("SELECT id, payload FROM big ORDER BY payload DESC");
+    // 5. Pipeline-breaking full sort on ~3.75 MiB completes under the 512 KiB budget by spilling
+    //    sorted runs to disk (ADR-0080).
+    let sorted = c.query("SELECT id, payload FROM big ORDER BY payload DESC");
+    assert!(
+        sorted.errors.is_empty(),
+        "spilling sort errors: {:?}",
+        sorted.errors
+    );
+    assert_eq!(sorted.rows.len(), 2_500);
+    assert_eq!(sorted.commands, vec!["SELECT 2500".to_owned()]);
+
+    // 6. Contrast: an unspillable single scalar allocation exceeding the 512 KiB budget still
+    //    fails cleanly with SQLSTATE 53200.
+    let oom = c.query("SELECT STRING_AGG(payload, ',') FROM big");
     assert_eq!(oom.errors.len(), 1, "expected 53200 OOM, got {oom:?}");
     assert_eq!(oom.errors[0].0, "53200");
 

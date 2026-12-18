@@ -57,6 +57,38 @@ impl AggState {
         Self(Kind::for_plan(agg))
     }
 
+    /// Whether `agg` is a `DISTINCT` aggregate (`COUNT/SUM/AVG/STRING_AGG(DISTINCT ...)`).
+    #[must_use]
+    pub(crate) fn is_distinct_plan(agg: &rizzdb_sql::PlanAgg) -> bool {
+        matches!(
+            agg,
+            rizzdb_sql::PlanAgg::Std(
+                AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct,
+                _
+            ) | rizzdb_sql::PlanAgg::StringAgg { distinct: true, .. }
+        )
+    }
+
+    /// The non-distinct equivalent of `agg`, used after external sort-deduplication has already
+    /// eliminated duplicate values per group (`ADR-0080`).
+    #[must_use]
+    pub(crate) fn for_plan_non_distinct(agg: &rizzdb_sql::PlanAgg) -> Self {
+        match agg {
+            rizzdb_sql::PlanAgg::Std(AggFunc::CountDistinct, _) => Self::new(AggFunc::Count),
+            rizzdb_sql::PlanAgg::Std(AggFunc::SumDistinct, arg) => {
+                Self::new(AggFunc::Sum).with_input(arg.as_ref().and_then(|a| a.data_type()))
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::AvgDistinct, arg) => {
+                Self::new(AggFunc::Avg).with_input(arg.as_ref().and_then(|a| a.data_type()))
+            }
+            rizzdb_sql::PlanAgg::StringAgg { .. } => Self(Kind::StringAgg {
+                distinct: None,
+                buf: None,
+            }),
+            other => Self::for_plan(other),
+        }
+    }
+
     /// The aggregate over an argument of static type `ty` (`None`: unknown).
     #[must_use]
     pub fn with_input(self, ty: Option<DataType>) -> Self {

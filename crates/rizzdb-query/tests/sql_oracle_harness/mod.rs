@@ -2079,21 +2079,27 @@ pub fn run_adversarial_never_panics_seed(seed: u64, cases: usize) {
             assert!(res.unwrap().is_err(), "expected Err on {bad_ddl}");
         }
 
-        // 2. Memory-budget bomb: materialized multi-way CROSS JOIN must be stopped cleanly by
-        //    QueryMemoryPool (`MemoryBudgetExceeded`) without panicking or leaking pool bytes.
-        let mem_bomb = "SELECT a.txt, b.txt, c.jdoc, d.jdoc \
-                        FROM t a CROSS JOIN t b CROSS JOIN t c CROSS JOIN t d \
-                        ORDER BY a.txt DESC";
-        let mem_err = catch_unwind(AssertUnwindSafe(|| {
-            execute_sql_with(&engine, mem_bomb, &pool.statement())
-        }))
-        .expect("memory bomb must not panic")
-        .expect_err("memory bomb must fail under 192 KiB QueryMemoryPool");
-        assert!(
-            matches!(mem_err, Error::MemoryBudgetExceeded { .. }),
-            "seed={seed} {storage:?}: expected MemoryBudgetExceeded, got {mem_err:?}"
-        );
-        assert_eq!(pool.used(), 0);
+        // 2. Memory-budget bombs: materialized multi-way CROSS JOIN (and a spilling 3-way
+        //    CROSS JOIN ORDER BY whose output exceeds the materialized ResultSet cap) must stop
+        //    cleanly with `MemoryBudgetExceeded` without panicking or leaking pool bytes.
+        for mem_bomb in [
+            "SELECT a.txt, b.txt, c.jdoc, d.jdoc \
+             FROM t a CROSS JOIN t b CROSS JOIN t c CROSS JOIN t d",
+            "SELECT a.txt, b.txt, c.jdoc \
+             FROM t a CROSS JOIN t b CROSS JOIN t c \
+             ORDER BY a.txt DESC",
+        ] {
+            let mem_err = catch_unwind(AssertUnwindSafe(|| {
+                execute_sql_with(&engine, mem_bomb, &pool.statement())
+            }))
+            .expect("memory bomb must not panic")
+            .expect_err("memory bomb must fail under 192 KiB QueryMemoryPool");
+            assert!(
+                matches!(mem_err, Error::MemoryBudgetExceeded { .. }),
+                "seed={seed} {storage:?}: expected MemoryBudgetExceeded on {mem_bomb}, got {mem_err:?}"
+            );
+            assert_eq!(pool.used(), 0);
+        }
 
         // 3. Time-budget bomb: 5-way CROSS JOIN aggregate must stop promptly with QueryCancelled
         //    under a 15 ms cooperative deadline.

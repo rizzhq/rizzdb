@@ -19,6 +19,7 @@ mod ordered_index;
 mod pk_pushdown;
 mod scope_limits;
 mod scope_table;
+mod spill;
 
 /// `f` as the statement `st` (ADR-0080).
 fn under<T>(

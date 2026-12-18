@@ -129,6 +129,16 @@ impl Writer {
         self.buf
     }
 
+    /// Borrow the encoded bytes written so far.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Clears the buffer while keeping its allocated capacity.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
     /// Current encoded byte length.
     pub fn byte_len(&self) -> usize {
         self.buf.len()

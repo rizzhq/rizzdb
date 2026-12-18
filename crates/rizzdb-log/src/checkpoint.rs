@@ -1312,8 +1312,41 @@ impl Checkpointer {
         let leftovers: Vec<&String> = names
             .iter()
             .filter(|n| {
-                parse_checkpoint_name(n).is_some() || is_p0_temporary(n) || is_txn_spill_name(n)
+                parse_checkpoint_name(n).is_some()
+                    || is_p0_temporary(n)
+                    || is_txn_spill_name(n)
+                    || is_query_spill_name(n)
             })
+            .collect();
+        if leftovers.is_empty() {
+            return Ok(());
+        }
+        let removed = leftovers
+            .iter()
+            .try_for_each(|n| remove_tolerant(self.vfs.as_ref(), n))
+            .and_then(|()| self.vfs.sync_dir());
+        if let Err(e) = removed {
+            self.suspended = true;
+            return Err(e);
+        }
+        self.stats.deleted += leftovers.len() as u64;
+        Ok(())
+    }
+
+    /// Removes private spill temp files (`txn-spill-*.tmp`, `query-spill-*.tmp`) left behind by
+    /// crashed processes. Safe even on a quiet reopen because spill files are never referenced by
+    /// any manifest (ADR-0080, ADR-0081).
+    ///
+    /// # Errors
+    ///
+    /// A failed `remove` or `sync_dir` (deletions are then suspended).
+    pub fn remove_spill_leftovers(&mut self, names: &[String]) -> Result<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        let leftovers: Vec<&String> = names
+            .iter()
+            .filter(|n| is_txn_spill_name(n) || is_query_spill_name(n))
             .collect();
         if leftovers.is_empty() {
             return Ok(());
@@ -1442,6 +1475,24 @@ pub fn is_txn_spill_name(name: &str) -> bool {
     txn_hex.len() == 16
         && seq_hex.len() == 8
         && txn_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && seq_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `name` is a private query-operator spill file (`query-spill-<16hex>-<8hex>.tmp`,
+/// ADR-0080).
+pub fn is_query_spill_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("query-spill-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((id_hex, seq_hex)) = rest.split_once('-') else {
+        return false;
+    };
+    id_hex.len() == 16
+        && seq_hex.len() == 8
+        && id_hex.bytes().all(|b| b.is_ascii_hexdigit())
         && seq_hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

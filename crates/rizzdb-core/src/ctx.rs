@@ -51,6 +51,15 @@ pub trait Resources {
         None
     }
 
+    /// Records the estimated full-batch byte size of an upstream scan batch so spilling
+    /// operators can leave enough headroom before pulling the next batch (ADR-0080).
+    fn observe_scan_batch(&self, _bytes: usize) {}
+
+    /// Largest estimated upstream scan batch size observed for this statement.
+    fn scan_batch_headroom(&self) -> usize {
+        0
+    }
+
     /// The statement these resources belong to, as storage holds it beyond one call (a scan's
     /// `LIKE` filters poll its cancellation); none by default.
     fn statement(&self) -> SharedResources {
@@ -113,12 +122,39 @@ impl<'a> Reservation<'a> {
         Ok(())
     }
 
+    /// Counts `bytes` more if the account has room, returning `Ok(false)` without failing when
+    /// the budget would be exceeded (allowing an operator to spill; ADR-0080).
+    ///
+    /// # Errors
+    ///
+    /// The cancel reason; nothing is counted then.
+    pub fn try_grow(&mut self, bytes: usize) -> Result<bool> {
+        if bytes == 0 {
+            return Ok(true);
+        }
+        if self.res.try_reserve(bytes)? {
+            self.bytes = self.bytes.saturating_add(bytes);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Returns up to `bytes` of this reservation.
     pub fn shrink(&mut self, bytes: usize) {
         let n = bytes.min(self.bytes);
         if n > 0 {
             self.res.release(n);
             self.bytes -= n;
+        }
+    }
+
+    /// Returns all bytes held by this reservation.
+    pub fn clear(&mut self) {
+        let n = self.bytes;
+        if n > 0 {
+            self.res.release(n);
+            self.bytes = 0;
         }
     }
 
@@ -290,11 +326,17 @@ mod tests {
         };
         {
             let mut r = Reservation::new(&acct);
-            r.grow(60).unwrap();
+            assert!(r.try_grow(60).unwrap());
+            assert!(!r.try_grow(50).unwrap());
             assert!(r.grow(50).is_err());
             assert_eq!(r.bytes(), 60);
             r.shrink(10);
             assert_eq!(acct.held.get(), 50);
+            r.clear();
+            assert_eq!(r.bytes(), 0);
+            assert_eq!(acct.held.get(), 0);
+            assert!(r.try_grow(80).unwrap());
+            assert_eq!(acct.held.get(), 80);
         }
         assert_eq!(acct.held.get(), 0);
         assert!(Reservation::capped(&acct, 20, 10).is_err());

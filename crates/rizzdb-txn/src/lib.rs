@@ -155,7 +155,7 @@ pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
     TableProbe, TableReader,
 };
-pub use txn::spill::{IdSpillBuffer, RowSpillBuffer};
+pub use txn::spill::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader};
 pub use txn::{
     CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, StatementGuard, Txn, TxnKind, TxnSavepoint,
 };

@@ -1381,6 +1381,8 @@ pub fn finish(
         #[cfg(feature = "testing")]
         checkpointer.set_probe(probe);
     } else {
+        // Private spill temp files are never manifest-referenced, so sweep them even on quiet reopen.
+        let _ = checkpointer.remove_spill_leftovers(&names);
         report.orphans_kept = checkpointer.orphans().unwrap_or_default();
         // A quiet reopen freezes them; the first successful
         // install of this process deletes them, each re-checked (not after a newer manifest
