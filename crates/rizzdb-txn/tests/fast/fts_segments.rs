@@ -678,3 +678,168 @@ fn fts_segments_prefix_expansion_not_starved_by_dead_or_earlier_layer_terms() {
     );
     engine.close().unwrap();
 }
+
+/// Fast (`profile.ci`) space-capped `SimVfs` `ENOSPC` crash and recovery test: fills a 1 MiB
+/// quota with segmented FTS + background maintenance + 512 KiB preallocated WAL segments, then
+/// verifies two crashed snapshots:
+/// 1. Ultra-tight headroom (`384 KiB < 512 KiB` WAL segment size) exercises tight pre-open WAL
+///    reclamation and the un-preallocated initial WAL segment fallback (`Engine::open` + row/FTS
+///    recovery + post-restart commit).
+/// 2. 50% headroom (`512 KiB`, mirroring `verify-blackbox.py`'s 16 MiB headroom on 32 MiB) with
+///    `Maintenance::Background { workers: 2 }` and `WalPreallocation::On`, verifying full
+///    recovery, post-restart commit, and clean `Engine::close()`.
+#[test]
+fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
+    use std::time::Duration;
+
+    let quota = 1 << 20;
+    let vfs = SimVfs::new(0xE05E);
+    vfs.set_max_bytes(Some(quota));
+    let shared_vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let base_cfg = |maintenance: Maintenance| EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance,
+        wal_preallocation: WalPreallocation::On,
+        durable: rizzdb_log::DurableConfig {
+            segment_size: 512 << 10,
+            ..rizzdb_log::DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            stall_timeout: Duration::from_millis(20),
+            memory_budget: 1 << 20,
+            ..LsmConfig::standard()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(
+        Arc::clone(&shared_vfs),
+        base_cfg(Maintenance::Background { workers: 2 }),
+    )
+    .unwrap();
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "big_fast".into(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("pad", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    engine
+        .create_fulltext_index("big_fast_fts", t, vec![ColumnId::new(1)])
+        .unwrap();
+
+    let vocab: Vec<String> = (0..64).map(|k| format!("tok{k:02}")).collect();
+    let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut acked: Vec<i64> = Vec::new();
+    let mut first_err: Option<i64> = None;
+    let mut next_id = 0_i64;
+    for batch in 0..500_i64 {
+        let mut tx = engine.begin();
+        let mut batch_ids = Vec::with_capacity(4);
+        let mut res = Ok(());
+        for _ in 0..4 {
+            let id = next_id;
+            next_id += 1;
+            let mut pad = String::with_capacity(2080);
+            for _ in 0..340 {
+                rng_state = rng_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                pad.push_str(&vocab[(rng_state >> 33) as usize & 63]);
+                pad.push(' ');
+            }
+            pad.push_str(&format!("marker{id}"));
+            if let Err(e) = tx.insert(t, Row::new(vec![Value::Int64(id), Value::text(&pad)])) {
+                res = Err(e);
+                break;
+            }
+            batch_ids.push(id);
+        }
+        let res = res.and_then(|()| tx.commit().map(|_| ()));
+        match res {
+            Ok(()) => acked.extend(batch_ids),
+            Err(_) => {
+                first_err.get_or_insert(batch);
+                if batch > first_err.unwrap() + 2 {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(first_err.is_some(), "1 MiB quota must eventually fill");
+    assert!(
+        !acked.is_empty(),
+        "must acknowledge rows before hitting ENOSPC"
+    );
+
+    let crashed_tight = vfs.crash(0xE05F);
+    let crashed_bg = vfs.crash(0xE05F);
+    drop(engine);
+
+    let verify_recovered = |reopened: &Engine| {
+        let tx = reopened.begin_read_only();
+        let mut seen = std::collections::HashSet::new();
+        let mut after = None;
+        loop {
+            let chunk = tx.scan_chunk(t, after, 1024).unwrap();
+            for (_, _, row) in &chunk.rows {
+                if let Value::Int64(id) = row.values()[0] {
+                    seen.insert(id);
+                }
+            }
+            match chunk.resume_after {
+                Some(id) => after = Some(id),
+                None => break,
+            }
+        }
+        drop(tx);
+        let lost: Vec<i64> = acked
+            .iter()
+            .copied()
+            .filter(|id| !seen.contains(id))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} acknowledged rows lost, first {:?}",
+            lost.len(),
+            &lost[..lost.len().min(5)]
+        );
+        let probe_id = acked[acked.len() / 2];
+        let hits = reopened
+            .fts_search("big_fast_fts", &format!("marker{probe_id}"), 10)
+            .unwrap();
+        assert_eq!(hits.total_hits, 1, "FTS must recover marker{probe_id}");
+        let mut tx = reopened.begin();
+        tx.insert(
+            t,
+            Row::new(vec![Value::Int64(-1), Value::text("after restart")]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    };
+
+    // 1) Ultra-tight headroom (384 KiB < 512 KiB WAL segment size) exercises un-preallocated
+    //    initial-segment fallback on open.
+    crashed_tight.set_max_bytes(Some(quota + (384 << 10)));
+    let reopened_tight = Engine::open(
+        Arc::new(crashed_tight.clone()),
+        base_cfg(Maintenance::Manual),
+    )
+    .expect("Engine::open must recover within 384 KiB headroom after ENOSPC crash");
+    verify_recovered(&reopened_tight);
+    crashed_tight.set_max_bytes(None);
+    reopened_tight.close().unwrap();
+
+    // 2) 50% headroom (512 KiB) with background workers + WAL preallocation mirrors blackbox enospc.
+    crashed_bg.set_max_bytes(Some(quota + (512 << 10)));
+    let reopened_bg = Engine::open(
+        Arc::new(crashed_bg.clone()),
+        base_cfg(Maintenance::Background { workers: 2 }),
+    )
+    .expect("Engine::open must recover within 512 KiB headroom after ENOSPC crash");
+    verify_recovered(&reopened_bg);
+    crashed_bg.set_max_bytes(None);
+    reopened_bg.close().unwrap();
+}
