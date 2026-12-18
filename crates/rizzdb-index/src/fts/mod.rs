@@ -34,7 +34,7 @@ use roaring::RoaringBitmap;
 
 /// Immutable shared term key for in-memory FTS deltas and their per-doc forward index.
 /// Uses `std::sync::Arc` rather than the loom shim because term slices are immutable once created.
-pub(super) type TermKey = StdArc<str>;
+pub(crate) type TermKey = StdArc<str>;
 
 /// Maximum prefix terms expanded per query token (prevents 1-char prefixes from unioning the
 /// entire vocabulary).
@@ -98,10 +98,10 @@ pub(super) const MAX_POSITIONS_BLOB_LEN: usize = 64 * 1024 * 1024;
 /// Upper bound on total `.fts` sidecar file size accepted by `open_reader` (`1 GiB`).
 pub(super) const MAX_FTS_FILE_LEN: u64 = 1024 * 1024 * 1024;
 
-mod automaton;
+pub(crate) mod automaton;
 mod bulk;
-mod disk;
-mod tokenize;
+pub(crate) mod disk;
+pub(crate) mod tokenize;
 mod wand;
 
 pub use bulk::{FtsBulkBuilder, SortedFtsShard};
@@ -737,6 +737,22 @@ impl PreparedFtsDoc {
             title_count,
             approx_bytes,
         }
+    }
+
+    /// Computes only the clamped BM25 document length (`1..=u16::MAX`) for `(title, body)` without
+    /// allocating per-term position vectors. Used during commit preparation to compute exact
+    /// signed `total_doc_len_delta` on `UPDATE`/`DELETE` pre-images.
+    pub fn doc_len_of_text(title: &str, body: &str, scratch: &mut FtsInsertScratch) -> u16 {
+        scratch.tok.clear();
+        let title_slots = scratch.tok.tokenize_field(title, true, 0);
+        let body_base = if title_slots > 0 {
+            title_slots.saturating_add(FIELD_POS_GAP)
+        } else {
+            0
+        };
+        let body_slots = scratch.tok.tokenize_field(body, false, body_base);
+        let total_slots = title_slots.saturating_add(body_slots);
+        total_slots.max(1).min(u32::from(u16::MAX)) as u16
     }
 }
 

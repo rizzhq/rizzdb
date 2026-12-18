@@ -14,7 +14,7 @@ use super::{DICT_BLOCK_TERMS, FOOTER_LEN, FORMAT_VERSION, MAGIC_V5};
 
 /// Encodes a `u32` as unsigned LEB128 varint.
 #[inline]
-pub(super) fn encode_uvarint(mut v: u32, out: &mut Vec<u8>) {
+pub(crate) fn encode_uvarint(mut v: u32, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -24,7 +24,7 @@ pub(super) fn encode_uvarint(mut v: u32, out: &mut Vec<u8>) {
 
 /// Encodes a `u64` as unsigned LEB128 varint.
 #[inline]
-pub(super) fn encode_uvarint64(mut v: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_uvarint64(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -34,7 +34,7 @@ pub(super) fn encode_uvarint64(mut v: u64, out: &mut Vec<u8>) {
 
 /// Decodes an unsigned LEB128 `u32` varint, returning `None` on truncation or overflow.
 #[inline]
-pub(super) fn decode_uvarint(buf: &[u8], pos: &mut usize) -> Option<u32> {
+pub(crate) fn decode_uvarint(buf: &[u8], pos: &mut usize) -> Option<u32> {
     let mut val = 0u32;
     let mut shift = 0u32;
     for _ in 0..5 {
@@ -55,7 +55,7 @@ pub(super) fn decode_uvarint(buf: &[u8], pos: &mut usize) -> Option<u32> {
 
 /// Decodes an unsigned LEB128 `u64` varint, returning `None` on truncation or overflow.
 #[inline]
-pub(super) fn decode_uvarint64(buf: &[u8], pos: &mut usize) -> Option<u64> {
+pub(crate) fn decode_uvarint64(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let mut val = 0u64;
     let mut shift = 0u32;
     for _ in 0..10 {

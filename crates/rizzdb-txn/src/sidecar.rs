@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Generic engine-managed sidecar index lifecycle (`ADR-0063`).
 //!
 //! Unifies the concurrency, buffering, persistence, memory-budget fallback, and DDL/close

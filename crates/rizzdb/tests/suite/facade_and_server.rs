@@ -593,15 +593,18 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
         db.close().unwrap();
     }
 
-    // Verify a persisted .fts file exists on disk!
-    let fts_files: Vec<_> = std::fs::read_dir(dir.path())
+    // Verify persisted FTS `.seg` file(s) exist on disk (manifest-registered, `ADR-0083`).
+    let seg_files: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".fts"))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
         .collect();
-    assert_eq!(fts_files.len(), 1, "expected 1 persisted .fts file on disk");
+    assert!(
+        !seg_files.is_empty(),
+        "expected persisted FTS .seg file(s) on disk"
+    );
 
-    // Reopen 1: fast-path load directly from .fts file (zero table scan).
+    // Reopen 1: fast-path load directly from manifest `.seg` file(s) (zero table scan).
     {
         let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
         let r = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
@@ -610,25 +613,38 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
         db.close().unwrap();
     }
 
-    // Simulate crash/corruption by deleting the .fts file: Engine::open() must rebuild automatically!
-    std::fs::remove_file(fts_files[0].path()).unwrap();
+    // Simulate missing/corrupt segment by deleting the `.seg` file(s): Engine::open() must rebuild
+    // cleanly via P3 recovery!
+    let seg_files_to_remove: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
+        .collect();
+    assert!(!seg_files_to_remove.is_empty());
+    for f in &seg_files_to_remove {
+        std::fs::remove_file(f.path()).unwrap();
+    }
     {
         let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
         let r = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
         assert_eq!(r.total_hits, 1);
         assert_eq!(r.rows.row(0).get_i64("id").unwrap(), Some(3));
 
-        // DROP INDEX cleans up live index and removes the .fts file.
+        // DROP INDEX + checkpoint retires the manifest-registered `.seg` file(s).
         db.execute("DROP INDEX idx_art_fts").unwrap();
         assert!(db.fts_search("idx_art_fts", "wifi", 10).is_err());
+        db.checkpoint().unwrap();
         db.close().unwrap();
     }
-    let remaining_fts: Vec<_> = std::fs::read_dir(dir.path())
+    let remaining_segs: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".fts"))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
         .collect();
-    assert!(remaining_fts.is_empty(), "DROP INDEX must remove .fts file");
+    assert!(
+        remaining_segs.is_empty(),
+        "DROP INDEX + checkpoint must retire FTS .seg files, found {remaining_segs:?}"
+    );
 }
 
 #[test]
@@ -1796,13 +1812,29 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         db.close().unwrap();
     }
 
-    // 2. Plant orphan .fts/.jbm/.tmp files.
-    let fts_path = std::fs::read_dir(dir.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("fts"))
-        .expect("persisted .fts file");
+    // 2. Plant orphan legacy .fts/.jbm/.tmp files and verify an FTS `.seg` file was persisted
+    //    (RZSF footer at end - 48: meta_offset at 0..8, family byte == 2 at 36, magic at 40..44).
+    let find_fts_seg = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                if p.extension().and_then(|s| s.to_str()) != Some("seg") {
+                    return false;
+                }
+                let Ok(raw) = std::fs::read(p) else {
+                    return false;
+                };
+                if raw.len() < 48 {
+                    return false;
+                }
+                let footer = &raw[raw.len() - 48..];
+                &footer[40..44] == b"RZSF" && footer[36] == 2
+            })
+            .expect("persisted FTS .seg file")
+    };
+    let _ = find_fts_seg();
     let orphans = [
         dir.path().join("fts-00000099.fts"),
         dir.path().join("fts-00000099.fts.tmp"),
@@ -1832,14 +1864,16 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         db.close().unwrap();
     }
 
-    // 3. Corrupt an uncached dictionary block on disk (header + footer + sparse index stay valid)
+    // 3. Corrupt an uncached dictionary block on disk (header + metadata + footer stay valid)
     //    -> lazy search must return StorageCorrupted instead of silently returning 0 hits!
     {
+        // Re-locate after reopen+close because background maintenance may have merged segments.
+        let fts_path = find_fts_seg();
         let mut raw = std::fs::read(&fts_path).unwrap();
-        let footer_off = raw.len() - 76;
-        let dict_idx_off =
-            u64::from_le_bytes(raw[footer_off + 44..footer_off + 52].try_into().unwrap()) as usize;
-        let corrupt_at = dict_idx_off - 6;
+        let footer_off = raw.len() - 48;
+        let meta_off =
+            u64::from_le_bytes(raw[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+        let corrupt_at = meta_off - 6;
         raw[corrupt_at] ^= 0xff;
         std::fs::write(&fts_path, &raw).unwrap();
     }

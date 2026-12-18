@@ -682,7 +682,8 @@ impl EngineInner {
                         let rem = self
                             .bitmap_segments
                             .defer_retire_owned(&q, outcome.unreferenced);
-                        self.json_bitmaps.retire_unreferenced(&q, rem);
+                        let rem = self.json_bitmaps.defer_retire_owned(&q, rem);
+                        self.fts.retire_unreferenced(&q, rem);
                         manifest.cleanup();
                         let snap = self.catalog_snapshot();
                         for (&other_id, t) in &snap.tables {
@@ -697,6 +698,7 @@ impl EngineInner {
                             self.bitmap_segments
                                 .note_replay_from_raised(idx_id, load_ts);
                             self.json_bitmaps.note_replay_from_raised(idx_id, load_ts);
+                            self.fts.note_replay_from_raised(idx_id, load_ts);
                         }
                         match manifest.current().tables.get(&table) {
                             Some(TableComponent::Lsm(e)) => e.clone(),

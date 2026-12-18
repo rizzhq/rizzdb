@@ -694,7 +694,8 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         t_cp.join().unwrap();
 
         // Verify FTS and JSON bitmap match exact table scan at the same snapshot, and the
-        // concurrently dropped FTS index left no orphaned `.fts` file after checkpoint.
+        // concurrently dropped FTS index left no manifest entry or orphaned `.seg` file after
+        // checkpoint.
         let ro = engine.begin_read_only();
         let expected_rows = ro.scan(tid).unwrap().len();
         let hits = ro.fts_search("idx_docs_fts", "rust", None, 100).unwrap();
@@ -712,9 +713,29 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         assert_eq!(cands.len() as usize, expected_rows);
         drop(ro);
 
-        // Checkpoint and reopen must preserve exact sidecar parity.
+        // Checkpoint and reopen must preserve exact segmented parity.
         engine.checkpoint().unwrap();
-        assert!(!vfs.exists(&crate::fts::fts_filename(drop_fts_id)).unwrap());
+        let live_seg_files: std::collections::BTreeSet<String> = {
+            let (cp, _rank) = crate::authority::lock_manifest(&engine.checkpoint.manifest);
+            let m = cp.current();
+            assert!(
+                !m.index_segments.contains_key(&drop_fts_id),
+                "dropped FTS index still registered in manifest"
+            );
+            m.index_segments
+                .values()
+                .flat_map(|entry| entry.files())
+                .map(|(kind, f)| rizzdb_log::files::file_name(f.id, kind))
+                .collect()
+        };
+        for name in vfs.list().unwrap() {
+            if name.ends_with(".seg") {
+                assert!(
+                    live_seg_files.contains(&name),
+                    "orphaned .seg file {name} after drop + checkpoint"
+                );
+            }
+        }
         drop(engine);
         let reopened = Engine::open(shared(&vfs), lsm_config(LsmConfig::default())).unwrap();
         let ro2 = reopened.begin_read_only();

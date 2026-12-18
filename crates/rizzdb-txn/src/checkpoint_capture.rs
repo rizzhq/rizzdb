@@ -90,9 +90,6 @@ impl EngineInner {
             self.send_event(&event);
         }
         result?;
-        let ts = self.visible_ts();
-        self.fts
-            .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))?;
         if self.tasks.executor.is_some() {
             self.wake_bitmap_indexes();
         } else {
@@ -108,6 +105,12 @@ impl EngineInner {
                 horizon,
             );
             let _ = self.json_bitmaps.maintain_step(
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                &self.lsm_env,
+                horizon,
+            );
+            let _ = self.fts.maintain_step(
                 self.vfs.as_ref(),
                 &self.checkpoint.manifest,
                 &self.lsm_env,
@@ -255,6 +258,18 @@ impl EngineInner {
                             && b.frozen_up_to.iter().all(|f| f.max_ts <= e.replay_from)
                     })
                 });
+            let fts_unchanged = current
+                .index_segments
+                .values()
+                .filter(|e| e.family == rizzdb_log::manifest::IndexSegmentFamily::Fulltext)
+                .count()
+                == capture.fts.len()
+                && capture.fts.iter().all(|b| {
+                    current.index_segments.get(&b.live.def.id).is_some_and(|e| {
+                        e.replay_from >= capture.header.visible_ts
+                            && b.frozen_up_to.iter().all(|f| f.max_ts <= e.replay_from)
+                    })
+                });
             if current.checkpoint_ts == capture.header.visible_ts
                 && current.system.file.is_some()
                 && current.tables.len() == capture.tables.len()
@@ -266,6 +281,7 @@ impl EngineInner {
                     .all(|r| derived_unchanged(r, current, capture.header.visible_ts))
                 && bitmaps_unchanged
                 && json_bitmaps_unchanged
+                && fts_unchanged
             {
                 return manifest.install_for_deferred();
             }
@@ -290,6 +306,7 @@ impl EngineInner {
             before_read,
             Some(&self.bitmap_segments),
             Some(&self.json_bitmaps),
+            Some(&self.fts),
             kind == CheckpointKind::Help,
             Timestamp::new(
                 self.snapshots
@@ -351,18 +368,20 @@ impl EngineInner {
                 Some(CapturedTable { id, table, ticket })
             })
             .collect::<Vec<_>>();
-        // Bitmap & JSON bitmap indexes are manifest-registered segments (`ADR-0083`), frozen O(1) here.
+        // Bitmap, JSON bitmap, and FTS indexes are manifest-registered segments (`ADR-0083`), frozen O(1) here.
         let _ = kind;
-        let bitmaps = self
+        let mut bitmaps = self
             .bitmap_segments
             .freeze_for_checkpoint(header.visible_ts, true);
-        let json_bitmaps = self
+        let mut json_bitmaps = self
             .json_bitmaps
             .freeze_for_checkpoint(header.visible_ts, true);
+        let (mut fts, retired_fts) = self.fts.freeze_for_checkpoint();
         let reps = Vec::new();
         #[cfg(feature = "testing")]
         self.checkpoint.capture_steps.store(
-            u64::try_from(tables.len() + bitmaps.len() + json_bitmaps.len()).unwrap_or(u64::MAX),
+            u64::try_from(tables.len() + bitmaps.len() + json_bitmaps.len() + fts.len())
+                .unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         drop(store);
@@ -371,6 +390,32 @@ impl EngineInner {
             probe(false);
         }
         drop(section);
+        drop(retired_fts);
+        // Drop captures for indexes/tables already dropped at `header.visible_ts` (whose
+        // in-memory removal runs outside `CommitSection`) so this checkpoint never stages a
+        // `Flush` in the same `ManifestEdit` as `IndexSegmentsEdit::Remove`, which would orphan
+        // the newly written `.seg` file (`ADR-0083`, `ADR-0036`).
+        bitmaps.retain(|b| {
+            !header.lifecycle.index_dropped.contains_key(&b.live.def.id)
+                && !header
+                    .lifecycle
+                    .table_dropped
+                    .contains_key(&b.live.def.table)
+        });
+        json_bitmaps.retain(|b| {
+            !header.lifecycle.index_dropped.contains_key(&b.live.def.id)
+                && !header
+                    .lifecycle
+                    .table_dropped
+                    .contains_key(&b.live.def.table)
+        });
+        fts.retain(|b| {
+            !header.lifecycle.index_dropped.contains_key(&b.live.def.id)
+                && !header
+                    .lifecycle
+                    .table_dropped
+                    .contains_key(&b.live.def.table)
+        });
         Ok(CheckpointCapture::pinned(
             header,
             history,
@@ -379,6 +424,7 @@ impl EngineInner {
             reps,
             bitmaps,
             json_bitmaps,
+            fts,
             wal_now,
         ))
     }
@@ -565,6 +611,7 @@ pub(crate) fn write_and_install(
         before_read,
         None,
         None,
+        None,
         false,
         Timestamp::ZERO,
         Vec::new(),
@@ -579,6 +626,7 @@ pub(crate) fn write_and_install_with_bitmaps(
     before_read: Option<&dyn Fn()>,
     bitmap_store: Option<&crate::bitmap_segments::BitmapSegmentStore>,
     jbm_store: Option<&crate::json_bitmap::JsonBitmapStore>,
+    fts_store: Option<&crate::fts::FtsStore>,
     is_help: bool,
     version_horizon: Timestamp,
     extra_ops: Vec<EditOp>,
@@ -597,6 +645,7 @@ pub(crate) fn write_and_install_with_bitmaps(
         &mut attempt.installed,
         bitmap_store,
         jbm_store,
+        fts_store,
         is_help,
         version_horizon,
         extra_ops,
@@ -632,6 +681,7 @@ fn install_capture(
     installed: &mut bool,
     bitmap_store: Option<&crate::bitmap_segments::BitmapSegmentStore>,
     jbm_store: Option<&crate::json_bitmap::JsonBitmapStore>,
+    fts_store: Option<&crate::fts::FtsStore>,
     is_help: bool,
     version_horizon: Timestamp,
     extra_ops: Vec<EditOp>,
@@ -675,6 +725,7 @@ fn install_capture(
         queue: rizzdb_log::checkpoint::RetireQueue,
         bitmaps: Vec<crate::bitmap_segments::StagedBitmapCheckpoint>,
         json_bitmaps: Vec<crate::json_bitmap::StagedJsonBitmapCheckpoint>,
+        fts: Vec<crate::fts::StagedFtsCheckpoint>,
         committed: bool,
     }
     impl Drop for StagedSegmentsGuard {
@@ -694,18 +745,25 @@ fn install_capture(
                         .iter()
                         .map(|(_, r, _)| (r.file.id, rizzdb_log::files::FileKind::IndexSegment))
                 }));
+                ids.extend(self.fts.iter().flat_map(|s| {
+                    s.flushed_frozen
+                        .iter()
+                        .map(|(_, r, _)| (r.file.id, rizzdb_log::files::FileKind::IndexSegment))
+                }));
                 self.bitmaps.clear();
                 self.json_bitmaps.clear();
+                self.fts.clear();
                 self.queue.retire_all(ids);
             }
         }
     }
 
-    // Stage segmented bitmap & JSON bitmap deltas (`ADR-0083`) before syncing the directory.
+    // Stage segmented bitmap, JSON bitmap, and FTS deltas (`ADR-0083`) before syncing the directory.
     let mut staged_guard = StagedSegmentsGuard {
         queue: lock_manifest(manifest_mutex).0.retire_queue(),
         bitmaps: Vec::new(),
         json_bitmaps: Vec::new(),
+        fts: Vec::new(),
         committed: false,
     };
     // Acquire per-index `io_lock`s in ascending `IndexId` order across staging, manifest install,
@@ -723,6 +781,11 @@ fn install_capture(
             .iter()
             .map(|b| b.live.lock_io())
             .collect()
+    } else {
+        Vec::new()
+    };
+    let _fts_io_guards: Vec<_> = if fts_store.is_some() {
+        capture.fts.iter().map(|b| b.live.lock_io()).collect()
     } else {
         Vec::new()
     };
@@ -755,6 +818,18 @@ fn install_capture(
                 files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
             }
             staged_guard.json_bitmaps.push(s);
+        }
+    }
+    if let Some(store) = fts_store {
+        let cache = store.cache();
+        for b in &capture.fts {
+            files.before_read();
+            let s =
+                b.stage_for_checkpoint(c, vfs.as_ref(), manifest_mutex, &cache, version_horizon)?;
+            for (_, seg_ref, _) in &s.flushed_frozen {
+                files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
+            }
+            staged_guard.fts.push(s);
         }
     }
 
@@ -803,6 +878,9 @@ fn install_capture(
         for s in &staged_guard.json_bitmaps {
             ops.extend(s.ops.iter().cloned());
         }
+        for s in &staged_guard.fts {
+            ops.extend(s.ops.iter().cloned());
+        }
         ops.extend(extra_ops);
         // Any bitmap index still in initial `building` state at `c` has neither a staged nor an
         // existing `index_segments` entry yet; record `RebuildRequired` in `derived` so a crash
@@ -832,15 +910,16 @@ fn install_capture(
                 }
             }
         }
-        // Remove manifest `index_segments` entries ONLY for bitmap / JSON bitmap indexes actually
-        // dropped (or whose table was dropped) at or before `c`. Indexes created at `ts > c` may
-        // already have installed their `index_segments` entry before this checkpoint locked
-        // `manifest` and must never be removed!
+        // Remove manifest `index_segments` entries ONLY for derived indexes actually dropped (or
+        // whose table was dropped) at or before `c`. Indexes created at `ts > c` may already have
+        // installed their `index_segments` entry before this checkpoint locked `manifest` and must
+        // never be removed!
         for (&idx_id, entry) in &previous.index_segments {
             if matches!(
                 entry.family,
                 rizzdb_log::manifest::IndexSegmentFamily::Bitmap
                     | rizzdb_log::manifest::IndexSegmentFamily::JsonBitmap
+                    | rizzdb_log::manifest::IndexSegmentFamily::Fulltext
             ) && (capture.header.lifecycle.index_dropped.contains_key(&idx_id)
                 || capture
                     .header
@@ -927,11 +1006,18 @@ fn install_capture(
     if let Some(store) = jbm_store {
         rem = store.defer_retire_owned(&queue, rem);
     }
+    if let Some(store) = fts_store {
+        rem = store.defer_retire_owned(&queue, rem);
+    }
     if !rem.is_empty() {
         queue.retire_all(rem);
     }
     manifest.cleanup();
     drop(manifest);
+    drop(_rank);
+    let had_staged_segments = !staged_guard.bitmaps.is_empty()
+        || !staged_guard.json_bitmaps.is_empty()
+        || !staged_guard.fts.is_empty();
     if let Some(store) = bitmap_store {
         for s in staged_guard.bitmaps.drain(..) {
             s.commit_in_memory(store, c);
@@ -942,8 +1028,17 @@ fn install_capture(
             s.commit_in_memory(store, c);
         }
     }
+    if let Some(store) = fts_store {
+        for s in staged_guard.fts.drain(..) {
+            s.commit_in_memory(store, c);
+        }
+    }
+    drop(_fts_io_guards);
     drop(_jbm_io_guards);
     drop(_bitmap_io_guards);
+    if had_staged_segments {
+        lock_manifest(manifest_mutex).0.cleanup();
+    }
     Ok(())
 }
 
@@ -1055,6 +1150,8 @@ mod capture {
         pub bitmaps: Vec<crate::bitmap_segments::CapturedBitmapIndex>,
         /// Every segmented JSON bitmap index captured at `header.visible_ts` (`ADR-0083`).
         pub json_bitmaps: Vec<crate::json_bitmap::CapturedJsonBitmapIndex>,
+        /// Every segmented FTS index captured at `header.visible_ts` (`ADR-0083`).
+        pub fts: Vec<crate::fts::CapturedFtsIndex>,
         /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
         pub wal_now: u64,
     }
@@ -1070,6 +1167,7 @@ mod capture {
             reps: Vec<CapturedRep>,
             bitmaps: Vec<crate::bitmap_segments::CapturedBitmapIndex>,
             json_bitmaps: Vec<crate::json_bitmap::CapturedJsonBitmapIndex>,
+            fts: Vec<crate::fts::CapturedFtsIndex>,
             wal_now: u64,
         ) -> Self {
             debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
@@ -1081,6 +1179,7 @@ mod capture {
                 reps,
                 bitmaps,
                 json_bitmaps,
+                fts,
                 wal_now,
             }
         }
@@ -1110,6 +1209,7 @@ mod capture {
                 reps,
                 bitmaps: Vec::new(),
                 json_bitmaps: Vec::new(),
+                fts: Vec::new(),
                 wal_now: 0,
             }
         }

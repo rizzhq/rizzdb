@@ -233,6 +233,15 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     let t_idx = Instant::now();
     db.execute("CREATE INDEX idx_products_fts ON products USING FULLTEXT (title, description)")
         .expect("create fts");
+    let fts_disk_bytes: u64 = std::fs::read_dir(dir)
+        .expect("read dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".seg") || name.ends_with(".fts")
+        })
+        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+        .sum();
     db.execute(
         "CREATE INDEX idx_products_facets ON products USING BITMAP (category_id, brand, in_stock)",
     )
@@ -240,13 +249,6 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
     db.checkpoint().expect("checkpoint after seed");
     db.close().expect("close after seed");
-
-    let fts_disk_bytes: u64 = std::fs::read_dir(dir)
-        .expect("read dir")
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".fts"))
-        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum();
 
     let t_open = Instant::now();
     let db = Database::open_with(dir, cfg).expect("reopen db");

@@ -10,7 +10,7 @@ use super::tokenize::within_edit_distance_one;
 
 /// Size of each per-block Bloom filter in bytes (`1024` bits / 128 terms = 8 bits/term, ~2.17%
 /// false-positive rate with `BLOOM_HASHES = 5`).
-pub(super) const BLOCK_BLOOM_BYTES: usize = 128;
+pub(crate) const BLOCK_BLOOM_BYTES: usize = 128;
 
 const BLOOM_BITS: u32 = (BLOCK_BLOOM_BYTES * 8) as u32;
 const BLOOM_MASK: u32 = BLOOM_BITS - 1;
@@ -21,7 +21,7 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Fixed-size 1024-bit Bloom filter attached to each 128-term front-coded dictionary block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct BlockBloom(pub(super) [u8; BLOCK_BLOOM_BYTES]);
+pub(crate) struct BlockBloom(pub(crate) [u8; BLOCK_BLOOM_BYTES]);
 
 impl Default for BlockBloom {
     fn default() -> Self {
@@ -47,7 +47,7 @@ fn hash_term32_alt(bytes: &[u8]) -> u32 {
 
 impl BlockBloom {
     #[inline]
-    pub(super) fn insert_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn insert_bytes(&mut self, bytes: &[u8]) {
         let h1 = hash_term32(bytes);
         let h2 = hash_term32_alt(bytes);
         for i in 0..BLOOM_HASHES {
@@ -57,12 +57,12 @@ impl BlockBloom {
     }
 
     #[inline]
-    pub(super) fn insert(&mut self, term: &str) {
+    pub(crate) fn insert(&mut self, term: &str) {
         self.insert_bytes(term.as_bytes());
     }
 
     #[inline]
-    pub(super) fn may_contain_bytes(&self, bytes: &[u8]) -> bool {
+    pub(crate) fn may_contain_bytes(&self, bytes: &[u8]) -> bool {
         let h1 = hash_term32(bytes);
         let h2 = hash_term32_alt(bytes);
         for i in 0..BLOOM_HASHES {
@@ -75,7 +75,7 @@ impl BlockBloom {
     }
 
     #[inline]
-    pub(super) fn may_contain(&self, term: &str) -> bool {
+    pub(crate) fn may_contain(&self, term: &str) -> bool {
         self.may_contain_bytes(term.as_bytes())
     }
 }
@@ -88,28 +88,28 @@ impl BlockBloom {
 /// - `trans_pos`: if `< L - 1`, we just consumed `q[trans_pos + 1]` from exact state `trans_pos`
 ///   and will reach `(trans_pos + 2, 1 edit)` on next byte `q[trans_pos]` (`u8::MAX` = none)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Lev1State {
+pub(crate) struct Lev1State {
     exact_pos: u8,
     err1_mask: u32,
     trans_pos: u8,
 }
 
 /// Zero-dependency Damerau-Levenshtein distance-1 automaton over normalized ASCII query bytes.
-pub(super) struct Lev1Automaton<'a> {
+pub(crate) struct Lev1Automaton<'a> {
     query: &'a [u8],
 }
 
 impl<'a> Lev1Automaton<'a> {
     /// Creates an automaton for `query` (returns `None` if `query.len() > 30`).
     #[inline]
-    pub(super) fn new(query: &'a [u8]) -> Option<Self> {
+    pub(crate) fn new(query: &'a [u8]) -> Option<Self> {
         (query.len() <= 30).then_some(Self { query })
     }
 
     /// Initial state before reading any input byte (includes epsilon-deletion of `q[0]` into
     /// 1-edit state `1` when `L >= 1`).
     #[inline]
-    pub(super) fn start(&self) -> Lev1State {
+    pub(crate) fn start(&self) -> Lev1State {
         let err1 = if self.query.is_empty() { 0 } else { 1u32 << 1 };
         Lev1State {
             exact_pos: 0,
@@ -120,7 +120,7 @@ impl<'a> Lev1Automaton<'a> {
 
     /// Advances `state` by one byte `ch`.
     #[inline]
-    pub(super) fn accept(&self, state: Lev1State, ch: u8) -> Lev1State {
+    pub(crate) fn accept(&self, state: Lev1State, ch: u8) -> Lev1State {
         let q = self.query;
         let len = q.len();
         let mut next_exact = u8::MAX;
@@ -178,20 +178,20 @@ impl<'a> Lev1Automaton<'a> {
 
     /// Returns `true` if any suffix from `state` can reach an accepting state.
     #[inline]
-    pub(super) fn can_match(&self, state: Lev1State) -> bool {
+    pub(crate) fn can_match(&self, state: Lev1State) -> bool {
         state.exact_pos != u8::MAX || state.err1_mask != 0 || state.trans_pos != u8::MAX
     }
 
     /// Returns `true` if `state` accepts the string consumed so far (distance ≤ 1).
     #[inline]
-    pub(super) fn is_match(&self, state: Lev1State) -> bool {
+    pub(crate) fn is_match(&self, state: Lev1State) -> bool {
         let len = self.query.len();
         (state.exact_pos as usize == len) || ((state.err1_mask & (1u32 << len)) != 0)
     }
 
     /// Evaluates whether `candidate` is within Damerau-Levenshtein distance ≤ 1 of `self.query`.
     #[cfg(test)]
-    pub(super) fn matches(&self, candidate: &[u8]) -> bool {
+    pub(crate) fn matches(&self, candidate: &[u8]) -> bool {
         let mut st = self.start();
         for &b in candidate {
             st = self.accept(st, b);
@@ -208,7 +208,7 @@ impl<'a> Lev1Automaton<'a> {
 ///
 /// Emits edits sharing `tok[0]` first (best dictionary block locality), then edits changing
 /// `tok[0]`. Stops early if `visit` returns `false`.
-pub(super) fn for_each_edit_distance_one<F>(tok: &str, mut visit: F)
+pub(crate) fn for_each_edit_distance_one<F>(tok: &str, mut visit: F)
 where
     F: FnMut(&str) -> bool,
 {
@@ -313,7 +313,7 @@ where
 
 /// Finds terms in an in-memory `BTreeMap` delta within Damerau-Levenshtein distance ≤ 1 of `tok`
 /// without scanning unrelated vocabulary buckets.
-pub(super) fn collect_btree_typo_terms<'a, V, F>(
+pub(crate) fn collect_btree_typo_terms<'a, V, F>(
     postings: &'a BTreeMap<TermKey, V>,
     tok: &str,
     mut on_match: F,

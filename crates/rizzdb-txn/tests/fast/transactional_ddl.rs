@@ -1615,11 +1615,16 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             assert_eq!(ro.index("docs_jbm"), Some(jbm_id));
         }
 
-        // Clear fault: FTS scan fallback answers accurately immediately, JBM signals NotCovered
-        // cleanly until reopen rebuilds both sidecars.
+        // Clear fault: both FTS and JBM signal NotCovered cleanly (no table-scan fallback,
+        // `ADR-0083`) until reopen rebuilds both segmented indexes from the table authority.
         faults.fail_reads(false);
-        let hits = engine.fts_search("docs_fts", "quantum", 10).unwrap();
-        assert_eq!(hits.total_hits, 1, "[{storage:?}] scan-fallback FTS search");
+        assert!(
+            matches!(
+                engine.fts_search("docs_fts", "quantum", 10),
+                Err(Error::NotCovered { .. })
+            ),
+            "[{storage:?}] failed FTS backfill must return NotCovered until reopen"
+        );
         {
             let ro = engine.begin_read_only();
             assert!(matches!(
@@ -1928,16 +1933,19 @@ fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
             }
             tx.commit().unwrap();
         }
-        let (_fts_idx, _) = e
+        let (fts_idx, _) = e
             .create_fulltext_index(
                 "fts_bounded_idx",
                 ft,
                 vec![ColumnId::new(1), ColumnId::new(2)],
             )
             .unwrap();
+        // Segmented FTS (`ADR-0083`) spills and streaming-merges its base `.seg` under tiny
+        // budgets with zero size cap and zero table-scan fallback; resident memory stays tiny
+        // (segment directory metadata only).
         assert!(
-            e.representation_bytes().fts <= 64,
-            "[{storage:?}] FTS build exceeding max_build_bytes must degrade cleanly to scan_fallback, got {} bytes",
+            e.representation_bytes().fts < 128 * 1024,
+            "[{storage:?}] segmented FTS resident memory must stay bounded, got {} bytes",
             e.representation_bytes().fts
         );
         let hits = e.fts_search("fts_bounded_idx", "needleword", 10).unwrap();
@@ -1950,8 +1958,15 @@ fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
         let reopened = Engine::open(Arc::clone(&vfs), make_cfg()).unwrap();
         verify_jbm(&reopened, "after-reopen");
         assert!(
-            reopened.representation_bytes().fts <= 64,
-            "[{storage:?}] reopened FTS rebuild exceeding max_build_bytes must degrade to scan_fallback, got {} bytes",
+            reopened
+                .recovery_report()
+                .derived_loaded
+                .contains(&rizzdb_log::manifest::RepKey::Index(fts_idx)),
+            "[{storage:?}] reopened FTS must load from manifest without rebuild"
+        );
+        assert!(
+            reopened.representation_bytes().fts < 128 * 1024,
+            "[{storage:?}] reopened segmented FTS resident memory must stay bounded, got {} bytes",
             reopened.representation_bytes().fts
         );
         let hits2 = reopened
@@ -1976,8 +1991,6 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
             maintenance: Maintenance::Manual,
             wal_preallocation: rizzdb_txn::WalPreallocation::Off,
             lsm: LsmConfig {
-                // `max_build_bytes` clamps to 256 KiB floor; live delta under Maintenance::Manual
-                // must degrade cleanly to `scan_fallback` rather than growing unboundedly.
                 memory_budget: 512 * 1024,
                 ..LsmConfig::tiny()
             },
@@ -1995,14 +2008,14 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
                 primary_key: vec![ColumnId::new(0)],
             })
             .unwrap();
-        // Create FULLTEXT index on an empty table so it starts Live (not scan_fallback).
         let (_idx, _) = e
             .create_fulltext_index("ft_live_idx", t, vec![ColumnId::new(1), ColumnId::new(2)])
             .unwrap();
 
-        // Commit batches of distinct terms under Maintenance::Manual (no checkpoints) until the
-        // live delta exceeds `max_build_bytes` (256 KiB), plus a ubiquitous term `ubiquitous`
-        // repeated across all rows to test fallback MemoryBudgetExceeded enforcement.
+        // Commit batches of distinct terms plus a ubiquitous term across 240 rows under
+        // Maintenance::Manual, then run `maintain_storage()` so frozen FTS deltas flush and merge
+        // into manifest-registered `.seg` files (`ADR-0083`), keeping resident memory bounded with
+        // zero size cap and zero table-scan fallback.
         let mut common_chunk = String::new();
         for _ in 0..30 {
             common_chunk.push_str("ubiquitous ");
@@ -2032,23 +2045,23 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
             }
             tx.commit().unwrap();
         }
+        let before_maint = e.representation_bytes().fts;
+        while e.maintain_storage() {}
+        let after_maint = e.representation_bytes().fts;
         assert!(
-            e.representation_bytes().fts <= 64,
-            "[{storage:?}] live FTS delta under Maintenance::Manual must degrade to scan_fallback past max_build_bytes, got {} bytes",
-            e.representation_bytes().fts
+            after_maint < before_maint / 2 && after_maint < 128 * 1024,
+            "[{storage:?}] segmented FTS maintenance must flush frozen deltas to disk ({before_maint} -> {after_maint})"
         );
 
-        // Selective query over the >256 KiB corpus still succeeds with exact match via
-        // query-filtered `fts_scan_fallback`.
         let hits = e.fts_search("ft_live_idx", "rarefinding", 10).unwrap();
         assert_eq!(
             hits.total_hits, 1,
-            "[{storage:?}] selective fallback search"
+            "[{storage:?}] selective segmented FTS search"
         );
         assert_eq!(hits.rows[0].1.values()[0], Value::Int64(133));
 
-        // Add enough repeated occurrences of `ubiquitous` to exceed the 256 KiB fallback query cap
-        // (240 rows * 30 occurrences + 510 rows * 150 occurrences pushes postings past 256 KiB).
+        // High-volume term (`ubiquitous` across all 750 rows) answers directly from segments
+        // without MemoryBudgetExceeded or table-scan fallback (`ADR-0083`).
         {
             let mut tx = e.begin();
             let mut dense = String::with_capacity(1800);
@@ -2068,11 +2081,13 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
             }
             tx.commit().unwrap();
         }
-        let err = e.fts_search("ft_live_idx", "ubiquitous", 10).unwrap_err();
-        assert!(
-            matches!(err, Error::MemoryBudgetExceeded { .. }),
-            "[{storage:?}] high-volume fallback query must return MemoryBudgetExceeded, got {err:?}"
+        while e.maintain_storage() {}
+        let ubiquitous_hits = e.fts_search("ft_live_idx", "ubiquitous", 10).unwrap();
+        assert_eq!(
+            ubiquitous_hits.total_hits, 750,
+            "[{storage:?}] segmented FTS must answer high-volume term without MemoryBudgetExceeded"
         );
+        assert_eq!(ubiquitous_hits.rows.len(), 10);
         e.close().unwrap();
     }
 }

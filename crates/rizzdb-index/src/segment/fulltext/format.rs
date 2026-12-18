@@ -1,0 +1,2132 @@
+//! Binary format (`RZSEG\0\0\x01`, `IndexSegmentFamily::Fulltext`), buffered writer, block-cached
+//! reader (`SegmentCache`), deferred file retirement (`ADR-0036`), delta flush, parallel shard
+//! writer, and streaming uncached k-way merge for full-text `.seg` files (`ADR-0083`).
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::{Arc, OnceLock};
+
+use rizzdb_core::{ColumnId, Error, IndexId, Result, TableId, Timestamp};
+use rizzdb_log::checkpoint::RetireQueue;
+use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
+use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
+use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
+
+use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
+use crate::fts::disk::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
+use crate::pbitmap::Candidates;
+use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
+
+use super::{
+    DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, FtsDelta, PositionList64, PostingList64,
+    SortedFtsShard64, WAND_BLOCK_SHIFT, decode_candidates, decode_positions64_blob,
+    decode_posting64_blob, encode_candidates, encode_positions64_blob, encode_posting64_blob,
+};
+
+const FOOTER_MAGIC: [u8; 4] = *b"RZSF";
+const FOOTER_LEN: usize = 48;
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// `SegmentCache` part tag for decoded 128-term dictionary blocks.
+const PART_DICT_BLOCK: u32 = 1;
+/// `SegmentCache` part tag for decoded 64-bit posting+TF blobs.
+const PART_POSTING: u32 = 2;
+/// `SegmentCache` part tag for decoded 64-bit phrase position blobs.
+const PART_POSITIONS: u32 = 3;
+/// `SegmentCache` part tag for decoded 4,096-doc document-length blocks.
+const PART_DOC_LENS: u32 = 4;
+
+const FLAG_ALL_SINGLETON: u8 = 1 << 0;
+const FLAG_HAS_TITLE: u8 = 1 << 1;
+const FLAG_TITLE_SAME_AS_ALL: u8 = 1 << 2;
+const FLAG_TITLE_SINGLETON: u8 = 1 << 3;
+
+#[inline]
+fn corrupted(file: &str, reason: impl Into<String>) -> Error {
+    Error::StorageCorrupted {
+        file: file.to_owned(),
+        offset: 0,
+        reason: reason.into(),
+    }
+}
+
+/// Expected identity checked when opening an [`FtsSegmentReader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtsSegmentExpect {
+    /// Expected index ID.
+    pub index: IndexId,
+    /// Expected table ID.
+    pub table: TableId,
+    /// Expected indexed column list (order matters: `columns[0]` is the title field).
+    pub columns: Vec<ColumnId>,
+    /// Expected base vs delta flag.
+    pub is_base: bool,
+}
+
+/// On-disk `all` posting pointer inside a decoded dictionary entry (64-bit `doc_id`s).
+#[derive(Clone, Copy, Debug)]
+pub enum FtsAllRef {
+    /// Singleton (`df == 1, tf == 1`): 64-bit `doc_id` and token position stored inline.
+    Singleton {
+        /// Matching 64-bit row sequence.
+        doc_id: u64,
+        /// Token position in the document.
+        pos: u32,
+    },
+    /// Multi-doc (or `tf >= 2`): separate CRC-32C posting+TF blob and lazy positions blob.
+    Range {
+        /// Document frequency inside this segment.
+        df: u64,
+        /// Maximum term frequency in this segment.
+        max_tf: u16,
+        /// Byte offset of the posting+TF blob.
+        offset: u64,
+        /// Byte length of the posting+TF blob (including trailing 4-byte CRC-32C).
+        len: u32,
+        /// Byte offset of the lazy positions blob.
+        pos_offset: u64,
+        /// Byte length of the lazy positions blob (including trailing 4-byte CRC-32C).
+        pos_len: u32,
+    },
+}
+
+impl FtsAllRef {
+    /// Document frequency in this segment.
+    #[inline]
+    pub fn df(self) -> u64 {
+        match self {
+            Self::Singleton { .. } => 1,
+            Self::Range { df, .. } => df,
+        }
+    }
+}
+
+/// On-disk `title` posting pointer inside a decoded dictionary entry.
+#[derive(Clone, Copy, Debug)]
+pub enum FtsTitleRef {
+    /// Identical 64-bit bitmap and `extra_tf` as `all` (zero extra bytes on disk).
+    SameAsAll,
+    /// Singleton (`df == 1, tf == 1`) stored inline.
+    Singleton(u64),
+    /// Multi-doc (or `tf >= 2`) title posting+TF blob.
+    Range {
+        /// Document frequency in title field.
+        df: u64,
+        /// Maximum title term frequency.
+        max_tf: u16,
+        /// Byte offset of the title posting+TF blob.
+        offset: u64,
+        /// Byte length of the title posting+TF blob (including trailing 4-byte CRC-32C).
+        len: u32,
+    },
+}
+
+/// One decoded term entry from a 128-term front-coded dictionary block.
+#[derive(Clone, Debug)]
+pub struct FtsDictEntry {
+    /// Normalized term string.
+    pub term: Box<str>,
+    /// All-field posting reference.
+    pub all: FtsAllRef,
+    /// Optional title-field posting reference.
+    pub title: Option<FtsTitleRef>,
+}
+
+/// Sparse index entry pointing to one 128-term front-coded dictionary block on disk, paired with
+/// a 1024-bit Bloom filter for O(1) negative lookups and typo pruning.
+#[derive(Clone, Debug)]
+pub struct FtsSparseBlockRef {
+    /// Lexicographically first term in this dictionary block.
+    pub first_term: Box<str>,
+    /// Byte offset of the dictionary block in the `.seg` file.
+    pub block_off: u64,
+    /// Byte length of the dictionary block (including trailing 4-byte CRC-32C).
+    pub block_len: u32,
+    /// 1024-bit Bloom filter over all terms in this block.
+    pub(crate) bloom: BlockBloom,
+}
+
+/// Directory entry for one chunked 4,096-doc document-length block on disk.
+#[derive(Clone, Copy, Debug)]
+pub struct DocLenBlockRef {
+    /// Smallest 64-bit `doc_id` in this block.
+    pub first_doc_id: u64,
+    /// Largest 64-bit `doc_id` in this block.
+    pub last_doc_id: u64,
+    /// Number of document entries in this block (`1..=DOC_LEN_BLOCK_DOCS`).
+    pub count: u32,
+    /// Minimum non-zero document length across this block.
+    pub min_dl: u16,
+    /// Whether this block uses dense contiguous encoding (`last - first + 1 == count`).
+    pub dense: bool,
+    /// Byte offset of the CRC-32C block in the `.seg` file.
+    pub block_off: u64,
+    /// Byte length of the CRC-32C block.
+    pub block_len: u32,
+}
+
+/// Metadata parsed from the metadata section of a full-text `.seg` file on open.
+#[derive(Clone, Debug)]
+pub struct FtsSegmentMeta {
+    /// Index ID.
+    pub index: IndexId,
+    /// Table ID.
+    pub table: TableId,
+    /// Indexed column IDs (`columns[0]` = title field).
+    pub columns: Vec<ColumnId>,
+    /// Whether this segment is a base segment (`true`) or delta segment (`false`).
+    pub is_base: bool,
+    /// Earliest commit timestamp covered by this segment.
+    pub min_ts: Timestamp,
+    /// Latest commit timestamp covered by this segment.
+    pub max_ts: Timestamp,
+    /// Minimum MVCC snapshot timestamp covered by this segment's retained dirty sets.
+    pub lower_ts: Timestamp,
+    /// Row entries counter (`doc_count` for base, mutation entries for delta; drives `plan_merge`).
+    pub row_entries: u64,
+    /// Signed document count contribution (`doc_count` for base, net delta for delta).
+    pub doc_count_delta: i64,
+    /// Signed total document length contribution (`total_doc_len` for base, net delta for delta).
+    pub total_doc_len_delta: i64,
+    /// Number of distinct terms in this segment's dictionary.
+    pub vocab_size: u64,
+    /// Minimum non-zero document length across all docs written in this segment (`0` if none).
+    pub global_min_dl: u16,
+    /// 64-bit tombstone bitmap masking older versions in earlier segments (empty on base segments).
+    pub deleted: Candidates,
+    /// 64-bit bitmap of documents written in this delta segment (empty on base segments).
+    pub written_docs: Candidates,
+    /// Retained dirty sets (`ts -> rows mutated at ts`) above `version_horizon` for MVCC reads.
+    pub dirty_by_ts: BTreeMap<Timestamp, Candidates>,
+    /// Directory of chunked document-length blocks.
+    pub doc_len_dir: Vec<DocLenBlockRef>,
+    /// Sparse directory of 128-term front-coded dictionary blocks + Bloom filters.
+    pub dict_dir: Vec<FtsSparseBlockRef>,
+}
+
+impl FtsSegmentMeta {
+    /// Approximate resident heap memory occupied by this segment's in-memory metadata directories
+    /// (excluding block-cached blocks governed by `BlockCache`).
+    pub fn memory_bytes(&self) -> u64 {
+        let dict_b: u64 = self
+            .dict_dir
+            .iter()
+            .map(|b| (b.first_term.len() as u64) + std::mem::size_of::<FtsSparseBlockRef>() as u64)
+            .sum();
+        let dl_b = (self.doc_len_dir.len() as u64)
+            .saturating_mul(std::mem::size_of::<DocLenBlockRef>() as u64);
+        let del_b = self.deleted.heap_bytes();
+        let wr_b = self.written_docs.heap_bytes();
+        let dirty_b: u64 = self
+            .dirty_by_ts
+            .values()
+            .map(|bm| bm.heap_bytes().saturating_add(32))
+            .sum();
+        dict_b
+            .saturating_add(dl_b)
+            .saturating_add(del_b)
+            .saturating_add(wr_b)
+            .saturating_add(dirty_b)
+            .saturating_add(128)
+    }
+}
+
+/// Buffered sequential writer for one immutable full-text `.seg` file.
+struct FtsSegmentWriter {
+    vfs_file: Box<dyn VfsFile>,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: Vec<ColumnId>,
+    is_base: bool,
+    min_ts: Timestamp,
+    max_ts: Timestamp,
+    lower_ts: Timestamp,
+    buf: Vec<u8>,
+    written: u64,
+    pending_dict: Vec<FtsDictEntry>,
+    dict_dir: Vec<FtsSparseBlockRef>,
+    doc_len_dir: Vec<DocLenBlockRef>,
+    vocab_size: u64,
+    global_min_dl: u16,
+    tmp: Vec<u8>,
+}
+
+impl FtsSegmentWriter {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        vfs: &dyn Vfs,
+        file_id: FileId,
+        index: IndexId,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        is_base: bool,
+        min_ts: Timestamp,
+        max_ts: Timestamp,
+        lower_ts: Timestamp,
+    ) -> Result<Self> {
+        let name = file_name(file_id, FileKind::IndexSegment);
+        let vfs_file = vfs.create(&name)?;
+        let mut w = Self {
+            vfs_file,
+            file_id,
+            index,
+            table,
+            columns,
+            is_base,
+            min_ts,
+            max_ts,
+            lower_ts,
+            buf: Vec::with_capacity(WRITE_BUFFER_BYTES),
+            written: 0,
+            pending_dict: Vec::with_capacity(DICT_BLOCK_TERMS),
+            dict_dir: Vec::new(),
+            doc_len_dir: Vec::new(),
+            vocab_size: 0,
+            global_min_dl: 0,
+            tmp: Vec::new(),
+        };
+        w.write_bytes(&FileKind::IndexSegment.magic())?;
+        Ok(w)
+    }
+
+    fn flush_buf(&mut self) -> Result<()> {
+        if !self.buf.is_empty() {
+            self.vfs_file.append(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.written = self.written.saturating_add(data.len() as u64);
+        if self.buf.len() + data.len() > WRITE_BUFFER_BYTES {
+            self.flush_buf()?;
+            if data.len() >= WRITE_BUFFER_BYTES {
+                self.vfs_file.append(data)?;
+                return Ok(());
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Writes one term's posting/position/title blobs and queues its [`FtsDictEntry`].
+    fn push_term(
+        &mut self,
+        term: &str,
+        all: &PostingList64,
+        positions: &PositionList64,
+        title: Option<&PostingList64>,
+    ) -> Result<()> {
+        if all.bm.is_empty() {
+            return Ok(());
+        }
+        let all_ref = if all.bm.len() == 1 && all.max_tf <= 1 {
+            let doc_id = all.bm.iter().next().expect("non-empty singleton");
+            let pos = positions.positions_of(doc_id).first().copied().unwrap_or(0);
+            FtsAllRef::Singleton { doc_id, pos }
+        } else {
+            let offset = self.written;
+            self.tmp.clear();
+            encode_posting64_blob(all, &mut self.tmp);
+            let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                message: "fts posting blob exceeds u32 length".to_owned(),
+            })?;
+            let blob = std::mem::take(&mut self.tmp);
+            self.write_bytes(&blob)?;
+            self.tmp = blob;
+
+            let pos_offset = self.written;
+            self.tmp.clear();
+            encode_positions64_blob(positions, &mut self.tmp);
+            let pos_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                message: "fts positions blob exceeds u32 length".to_owned(),
+            })?;
+            let pblob = std::mem::take(&mut self.tmp);
+            self.write_bytes(&pblob)?;
+            self.tmp = pblob;
+
+            FtsAllRef::Range {
+                df: all.bm.len(),
+                max_tf: all.max_tf,
+                offset,
+                len,
+                pos_offset,
+                pos_len,
+            }
+        };
+
+        let title_ref = match title {
+            None => None,
+            Some(tpl) if tpl.bm.is_empty() => None,
+            Some(tpl) => {
+                if tpl.bm.as_ref() == all.bm.as_ref() && tpl.extra_tf == all.extra_tf {
+                    Some(FtsTitleRef::SameAsAll)
+                } else if tpl.bm.len() == 1 && tpl.max_tf <= 1 {
+                    let doc_id = tpl.bm.iter().next().expect("non-empty singleton");
+                    Some(FtsTitleRef::Singleton(doc_id))
+                } else {
+                    let offset = self.written;
+                    self.tmp.clear();
+                    encode_posting64_blob(tpl, &mut self.tmp);
+                    let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                        message: "fts title posting blob exceeds u32 length".to_owned(),
+                    })?;
+                    let blob = std::mem::take(&mut self.tmp);
+                    self.write_bytes(&blob)?;
+                    self.tmp = blob;
+                    Some(FtsTitleRef::Range {
+                        df: tpl.bm.len(),
+                        max_tf: tpl.max_tf,
+                        offset,
+                        len,
+                    })
+                }
+            }
+        };
+
+        self.vocab_size = self.vocab_size.saturating_add(1);
+        self.pending_dict.push(FtsDictEntry {
+            term: Box::from(term),
+            all: all_ref,
+            title: title_ref,
+        });
+        if self.pending_dict.len() >= DICT_BLOCK_TERMS {
+            self.flush_dict_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_dict_block(&mut self) -> Result<()> {
+        if self.pending_dict.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut self.pending_dict);
+        let first_term = entries[0].term.clone();
+        let mut bloom = BlockBloom::default();
+        self.tmp.clear();
+        let count = entries.len() as u16;
+        self.tmp.extend_from_slice(&count.to_le_bytes());
+        let mut prev: &[u8] = &[];
+        for e in &entries {
+            let tb = e.term.as_bytes();
+            bloom.insert_bytes(tb);
+            let shared = prev
+                .iter()
+                .zip(tb.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = &tb[shared..];
+            self.tmp.extend_from_slice(&(shared as u16).to_le_bytes());
+            self.tmp
+                .extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+            self.tmp.extend_from_slice(suffix);
+
+            let mut flags = 0u8;
+            if matches!(e.all, FtsAllRef::Singleton { .. }) {
+                flags |= FLAG_ALL_SINGLETON;
+            }
+            if let Some(tr) = e.title {
+                flags |= FLAG_HAS_TITLE;
+                match tr {
+                    FtsTitleRef::SameAsAll => flags |= FLAG_TITLE_SAME_AS_ALL,
+                    FtsTitleRef::Singleton(_) => flags |= FLAG_TITLE_SINGLETON,
+                    FtsTitleRef::Range { .. } => {}
+                }
+            }
+            self.tmp.push(flags);
+            match e.all {
+                FtsAllRef::Singleton { doc_id, pos } => {
+                    encode_uvarint64(doc_id, &mut self.tmp);
+                    encode_uvarint(pos, &mut self.tmp);
+                }
+                FtsAllRef::Range {
+                    df,
+                    max_tf,
+                    offset,
+                    len,
+                    pos_offset,
+                    pos_len,
+                } => {
+                    encode_uvarint64(df, &mut self.tmp);
+                    self.tmp.extend_from_slice(&max_tf.to_le_bytes());
+                    self.tmp.extend_from_slice(&offset.to_le_bytes());
+                    self.tmp.extend_from_slice(&len.to_le_bytes());
+                    self.tmp.extend_from_slice(&pos_offset.to_le_bytes());
+                    self.tmp.extend_from_slice(&pos_len.to_le_bytes());
+                }
+            }
+            if let Some(tr) = e.title {
+                match tr {
+                    FtsTitleRef::SameAsAll => {}
+                    FtsTitleRef::Singleton(doc_id) => {
+                        encode_uvarint64(doc_id, &mut self.tmp);
+                    }
+                    FtsTitleRef::Range {
+                        df,
+                        max_tf,
+                        offset,
+                        len,
+                    } => {
+                        encode_uvarint64(df, &mut self.tmp);
+                        self.tmp.extend_from_slice(&max_tf.to_le_bytes());
+                        self.tmp.extend_from_slice(&offset.to_le_bytes());
+                        self.tmp.extend_from_slice(&len.to_le_bytes());
+                    }
+                }
+            }
+            prev = tb;
+        }
+        let crc = crc32c(&self.tmp);
+        self.tmp.extend_from_slice(&crc.to_le_bytes());
+        let block_off = self.written;
+        let block_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+            message: "fts dict block exceeds u32 length".to_owned(),
+        })?;
+        let blk = std::mem::take(&mut self.tmp);
+        self.write_bytes(&blk)?;
+        self.tmp = blk;
+        self.dict_dir.push(FtsSparseBlockRef {
+            first_term,
+            block_off,
+            block_len,
+            bloom,
+        });
+        Ok(())
+    }
+
+    /// Writes one chunked document-length block (up to `DOC_LEN_BLOCK_DOCS` sorted `(doc_id, dl)`
+    /// entries).
+    fn write_doc_len_block(&mut self, pairs: &[(u64, u16)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let first_doc_id = pairs[0].0;
+        let last_doc_id = pairs[pairs.len() - 1].0;
+        let (block, min_dl) = DocLenBlock::from_sorted_pairs(pairs);
+        if min_dl > 0 && (self.global_min_dl == 0 || min_dl < self.global_min_dl) {
+            self.global_min_dl = min_dl;
+        }
+        self.tmp.clear();
+        let dense = match &block {
+            DocLenBlock::Dense {
+                first_doc_id,
+                lengths,
+                sub_min_dl,
+            } => {
+                self.tmp.push(0u8); // kind = Dense
+                self.tmp.extend_from_slice(&first_doc_id.to_le_bytes());
+                self.tmp
+                    .extend_from_slice(&(lengths.len() as u32).to_le_bytes());
+                for &dl in lengths {
+                    self.tmp.extend_from_slice(&dl.to_le_bytes());
+                }
+                self.tmp
+                    .extend_from_slice(&(sub_min_dl.len() as u16).to_le_bytes());
+                for &sm in sub_min_dl {
+                    self.tmp.extend_from_slice(&sm.to_le_bytes());
+                }
+                true
+            }
+            DocLenBlock::Sparse { doc_ids, lengths } => {
+                self.tmp.push(1u8); // kind = Sparse
+                self.tmp
+                    .extend_from_slice(&(doc_ids.len() as u32).to_le_bytes());
+                let mut prev = 0u64;
+                for (i, (&d, &dl)) in doc_ids.iter().zip(lengths.iter()).enumerate() {
+                    let delta = if i == 0 { d } else { d - prev };
+                    encode_uvarint64(delta, &mut self.tmp);
+                    self.tmp.extend_from_slice(&dl.to_le_bytes());
+                    prev = d;
+                }
+                false
+            }
+        };
+        let crc = crc32c(&self.tmp);
+        self.tmp.extend_from_slice(&crc.to_le_bytes());
+        let block_off = self.written;
+        let block_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+            message: "fts doc_len block exceeds u32 length".to_owned(),
+        })?;
+        let blk = std::mem::take(&mut self.tmp);
+        self.write_bytes(&blk)?;
+        self.tmp = blk;
+        self.doc_len_dir.push(DocLenBlockRef {
+            first_doc_id,
+            last_doc_id,
+            count: pairs.len() as u32,
+            min_dl,
+            dense,
+            block_off,
+            block_len,
+        });
+        Ok(())
+    }
+
+    /// Finalizes metadata section, 48-byte `RZSF` footer, syncs file, and returns [`IndexSegmentRef`].
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        mut self,
+        row_entries: u64,
+        doc_count_delta: i64,
+        total_doc_len_delta: i64,
+        deleted: &Candidates,
+        written_docs: &Candidates,
+        dirty_by_ts: &BTreeMap<Timestamp, Candidates>,
+    ) -> Result<IndexSegmentRef> {
+        self.flush_dict_block()?;
+
+        let mut meta_buf = Vec::new();
+        meta_buf.push(IndexSegmentFamily::Fulltext as u8);
+        meta_buf.extend_from_slice(&self.index.get().to_le_bytes());
+        meta_buf.extend_from_slice(&self.table.get().to_le_bytes());
+        meta_buf.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
+        for &c in &self.columns {
+            meta_buf.extend_from_slice(&u32::from(c.get()).to_le_bytes());
+        }
+        meta_buf.push(u8::from(self.is_base));
+        meta_buf.extend_from_slice(&self.min_ts.get().to_le_bytes());
+        meta_buf.extend_from_slice(&self.max_ts.get().to_le_bytes());
+        meta_buf.extend_from_slice(&self.lower_ts.get().to_le_bytes());
+        meta_buf.extend_from_slice(&row_entries.to_le_bytes());
+        meta_buf.extend_from_slice(&doc_count_delta.to_le_bytes());
+        meta_buf.extend_from_slice(&total_doc_len_delta.to_le_bytes());
+        meta_buf.extend_from_slice(&self.vocab_size.to_le_bytes());
+        meta_buf.extend_from_slice(&self.global_min_dl.to_le_bytes());
+
+        encode_candidates(deleted, &mut meta_buf);
+        encode_candidates(written_docs, &mut meta_buf);
+
+        encode_uvarint(dirty_by_ts.len() as u32, &mut meta_buf);
+        for (&ts, bm) in dirty_by_ts {
+            meta_buf.extend_from_slice(&ts.get().to_le_bytes());
+            encode_candidates(bm, &mut meta_buf);
+        }
+
+        encode_uvarint(self.doc_len_dir.len() as u32, &mut meta_buf);
+        for d in &self.doc_len_dir {
+            meta_buf.extend_from_slice(&d.first_doc_id.to_le_bytes());
+            meta_buf.extend_from_slice(&d.last_doc_id.to_le_bytes());
+            meta_buf.extend_from_slice(&d.count.to_le_bytes());
+            meta_buf.extend_from_slice(&d.min_dl.to_le_bytes());
+            meta_buf.push(u8::from(d.dense));
+            meta_buf.extend_from_slice(&d.block_off.to_le_bytes());
+            meta_buf.extend_from_slice(&d.block_len.to_le_bytes());
+        }
+
+        encode_uvarint(self.dict_dir.len() as u32, &mut meta_buf);
+        for b in &self.dict_dir {
+            let tb = b.first_term.as_bytes();
+            meta_buf.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+            meta_buf.extend_from_slice(tb);
+            meta_buf.extend_from_slice(&b.block_off.to_le_bytes());
+            meta_buf.extend_from_slice(&b.block_len.to_le_bytes());
+            meta_buf.extend_from_slice(&b.bloom.0);
+        }
+
+        let meta_offset = self.written;
+        let meta_len = u32::try_from(meta_buf.len()).map_err(|_| Error::InvalidQuery {
+            message: "fts segment metadata exceeds u32 length".to_owned(),
+        })?;
+        let meta_crc = crc32c(&meta_buf);
+        self.write_bytes(&meta_buf)?;
+
+        let row_count = if self.is_base {
+            doc_count_delta.max(0) as u64
+        } else {
+            row_entries
+        };
+
+        let mut footer = [0u8; FOOTER_LEN];
+        footer[0..8].copy_from_slice(&meta_offset.to_le_bytes());
+        footer[8..12].copy_from_slice(&meta_len.to_le_bytes());
+        footer[12..16].copy_from_slice(&meta_crc.to_le_bytes());
+        footer[16..24].copy_from_slice(&row_count.to_le_bytes());
+        footer[24..32].copy_from_slice(&self.max_ts.get().to_le_bytes());
+        footer[32..36].copy_from_slice(&(self.dict_dir.len() as u32).to_le_bytes());
+        footer[36] = IndexSegmentFamily::Fulltext as u8;
+        footer[37] = u8::from(self.is_base);
+        footer[40..44].copy_from_slice(&FOOTER_MAGIC);
+        let footer_crc = crc32c(&footer[..44]);
+        footer[44..48].copy_from_slice(&footer_crc.to_le_bytes());
+        self.write_bytes(&footer)?;
+
+        self.flush_buf()?;
+        self.vfs_file.sync()?;
+        let file_len = self.written;
+
+        Ok(IndexSegmentRef {
+            file: FileRef {
+                id: self.file_id,
+                len: file_len,
+                footer_crc,
+            },
+            is_base: self.is_base,
+            min_ts: self.min_ts,
+            max_ts: self.max_ts,
+            row_count,
+        })
+    }
+}
+
+/// Block-cached immutable reader for one full-text `.seg` file (`IndexSegmentFamily::Fulltext`).
+///
+/// Supports deferred file retirement (`ADR-0036`): calling [`Self::defer_retire`] ensures the
+/// underlying VFS file handle closes before queuing deletion on final `Arc` drop.
+pub struct FtsSegmentReader {
+    file_name: String,
+    file_ref: FileRef,
+    file: Option<Box<dyn VfsReadFile>>,
+    meta: FtsSegmentMeta,
+    cache: Arc<dyn SegmentCache>,
+    retire: OnceLock<RetireQueue>,
+}
+
+impl std::fmt::Debug for FtsSegmentReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FtsSegmentReader")
+            .field("file_name", &self.file_name)
+            .field("file_id", &self.file_ref.id)
+            .field("is_base", &self.meta.is_base)
+            .field("vocab_size", &self.meta.vocab_size)
+            .field("doc_count_delta", &self.meta.doc_count_delta)
+            .finish()
+    }
+}
+
+impl Drop for FtsSegmentReader {
+    fn drop(&mut self) {
+        // Close the VFS file handle first (`ADR-0036`), evict directory-known cache entries,
+        // then queue deferred file deletion if retired.
+        let _ = self.file.take();
+        if !self.meta.dict_dir.is_empty() || !self.meta.doc_len_dir.is_empty() {
+            let mut keys =
+                Vec::with_capacity(self.meta.dict_dir.len() + self.meta.doc_len_dir.len());
+            for b in &self.meta.dict_dir {
+                keys.push((b.block_off, PART_DICT_BLOCK));
+            }
+            for d in &self.meta.doc_len_dir {
+                keys.push((d.block_off, PART_DOC_LENS));
+            }
+            self.cache.evict_file(self.file_ref.id, &keys);
+        }
+        if let Some(q) = self.retire.get() {
+            q.retire(self.file_ref.id, FileKind::IndexSegment);
+        }
+    }
+}
+
+impl FtsSegmentReader {
+    /// Opens and validates a full-text `.seg` file against `seg_ref` and `expect`, using `cache`
+    /// for dictionary, posting, position, and document-length block reads.
+    pub fn open(
+        vfs: &dyn Vfs,
+        seg_ref: &IndexSegmentRef,
+        expect: &FtsSegmentExpect,
+        cache: Arc<dyn SegmentCache>,
+    ) -> Result<Self> {
+        let name = file_name(seg_ref.file.id, FileKind::IndexSegment);
+        let file = vfs.open_read(&name)?;
+        let len = file.len()?;
+        let magic = FileKind::IndexSegment.magic();
+        if len != seg_ref.file.len || len < (magic.len() + FOOTER_LEN) as u64 {
+            return Err(corrupted(
+                &name,
+                format!(
+                    "unexpected segment length {len} (expected {})",
+                    seg_ref.file.len
+                ),
+            ));
+        }
+        let header = file.read_at(0, magic.len())?;
+        if header.as_slice() != magic {
+            return Err(corrupted(&name, "invalid segment magic"));
+        }
+        let footer = file.read_at(len - FOOTER_LEN as u64, FOOTER_LEN)?;
+        if footer[40..44] != FOOTER_MAGIC {
+            return Err(corrupted(&name, "invalid segment footer magic"));
+        }
+        let expected_fcrc = u32::from_le_bytes(footer[44..48].try_into().expect("4"));
+        let actual_fcrc = crc32c(&footer[..44]);
+        if actual_fcrc != expected_fcrc || expected_fcrc != seg_ref.file.footer_crc {
+            return Err(corrupted(&name, "segment footer CRC mismatch"));
+        }
+        if footer[36] != IndexSegmentFamily::Fulltext as u8 {
+            return Err(corrupted(&name, "unexpected segment family in footer"));
+        }
+        let footer_is_base = footer[37] != 0;
+        if footer_is_base != expect.is_base || footer_is_base != seg_ref.is_base {
+            return Err(corrupted(&name, "segment is_base mismatch"));
+        }
+
+        let meta_offset = u64::from_le_bytes(footer[0..8].try_into().expect("8"));
+        let meta_len = u32::from_le_bytes(footer[8..12].try_into().expect("4"));
+        let meta_crc = u32::from_le_bytes(footer[12..16].try_into().expect("4"));
+        let footer_rows = u64::from_le_bytes(footer[16..24].try_into().expect("8"));
+        let footer_max_ts =
+            Timestamp::new(u64::from_le_bytes(footer[24..32].try_into().expect("8")));
+        let footer_blocks = u32::from_le_bytes(footer[32..36].try_into().expect("4"));
+
+        if footer_rows != seg_ref.row_count || footer_max_ts != seg_ref.max_ts {
+            return Err(corrupted(
+                &name,
+                "segment footer summary differs from manifest",
+            ));
+        }
+        let meta_end = meta_offset
+            .checked_add(u64::from(meta_len))
+            .ok_or_else(|| corrupted(&name, "metadata offset overflow"))?;
+        if meta_offset < magic.len() as u64 || meta_end != len - FOOTER_LEN as u64 {
+            return Err(corrupted(&name, "metadata range out of bounds"));
+        }
+
+        let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
+        if crc32c(&meta_bytes) != meta_crc {
+            return Err(corrupted(&name, "segment metadata CRC mismatch"));
+        }
+
+        let meta = decode_meta(&name, &meta_bytes, footer_blocks, len)?;
+        if meta.index != expect.index
+            || meta.table != expect.table
+            || meta.columns != expect.columns
+            || meta.is_base != expect.is_base
+            || meta.min_ts != seg_ref.min_ts
+            || meta.max_ts != seg_ref.max_ts
+        {
+            return Err(corrupted(&name, "segment metadata identity mismatch"));
+        }
+
+        Ok(Self {
+            file_name: name,
+            file_ref: seg_ref.file,
+            file: Some(file),
+            meta,
+            cache,
+            retire: OnceLock::new(),
+        })
+    }
+
+    /// Opens a full-text `.seg` file without caching blocks (for streaming merges/spills).
+    pub fn open_uncached(
+        vfs: &dyn Vfs,
+        seg_ref: &IndexSegmentRef,
+        expect: &FtsSegmentExpect,
+    ) -> Result<Self> {
+        Self::open(vfs, seg_ref, expect, Arc::new(NoopSegmentCache))
+    }
+
+    /// Arms deferred deletion (`ADR-0036`) on final `Arc` drop.
+    pub fn defer_retire(&self, queue: RetireQueue) {
+        let _ = self.retire.set(queue);
+    }
+
+    /// Underlying `FileId`.
+    #[inline]
+    pub fn file_id(&self) -> FileId {
+        self.file_ref.id
+    }
+
+    /// Manifest `IndexSegmentRef` corresponding to this reader.
+    #[inline]
+    pub fn segment_ref(&self) -> IndexSegmentRef {
+        let row_count = if self.meta.is_base {
+            self.meta.doc_count_delta.max(0) as u64
+        } else {
+            self.meta.row_entries
+        };
+        IndexSegmentRef {
+            file: self.file_ref,
+            is_base: self.meta.is_base,
+            min_ts: self.meta.min_ts,
+            max_ts: self.meta.max_ts,
+            row_count,
+        }
+    }
+
+    /// Segment metadata.
+    #[inline]
+    pub fn meta(&self) -> &FtsSegmentMeta {
+        &self.meta
+    }
+
+    #[inline]
+    fn file_handle(&self) -> Result<&dyn VfsReadFile> {
+        self.file
+            .as_deref()
+            .ok_or_else(|| corrupted(&self.file_name, "segment file closed"))
+    }
+
+    /// Returns the dictionary block index that could contain `term`, if any.
+    #[inline]
+    pub fn block_for_term(&self, term: &str) -> Option<usize> {
+        if self.meta.dict_dir.is_empty() {
+            return None;
+        }
+        match self
+            .meta
+            .dict_dir
+            .binary_search_by(|b| b.first_term.as_ref().cmp(term))
+        {
+            Ok(i) => Some(i),
+            Err(0) => None,
+            Err(i) => Some(i - 1),
+        }
+    }
+
+    /// Returns the first dictionary block index that could contain terms starting with `prefix`.
+    #[inline]
+    pub fn first_block_for_prefix(&self, prefix: &str) -> usize {
+        match self
+            .meta
+            .dict_dir
+            .binary_search_by(|b| b.first_term.as_ref().cmp(prefix))
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// Reads (or retrieves from `SegmentCache`) decoded dictionary block `block_idx`.
+    pub fn read_dict_block(&self, block_idx: usize) -> Result<Arc<Vec<FtsDictEntry>>> {
+        let b = &self.meta.dict_dir[block_idx];
+        if let Some(hit) = get_cached::<Vec<FtsDictEntry>>(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            b.block_off,
+            PART_DICT_BLOCK,
+        ) {
+            return Ok(hit);
+        }
+        let entries = self.read_dict_block_uncached(block_idx)?;
+        let charge: u64 = entries
+            .iter()
+            .map(|e| (e.term.len() as u64) + std::mem::size_of::<FtsDictEntry>() as u64)
+            .sum::<u64>()
+            .saturating_add(64);
+        let arc = Arc::new(entries);
+        insert_cached(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            b.block_off,
+            PART_DICT_BLOCK,
+            Arc::clone(&arc),
+            charge,
+        );
+        Ok(arc)
+    }
+
+    /// Reads dictionary block `block_idx` directly from VFS without populating `SegmentCache`.
+    pub fn read_dict_block_uncached(&self, block_idx: usize) -> Result<Vec<FtsDictEntry>> {
+        let b = &self.meta.dict_dir[block_idx];
+        let raw = self
+            .file_handle()?
+            .read_at(b.block_off, b.block_len as usize)?;
+        decode_dict_block(&self.file_name, &raw, self.file_ref.len)
+    }
+
+    /// Looks up one exact term in this segment's dictionary (using the per-block Bloom filter).
+    pub fn lookup_term(&self, term: &str) -> Result<Option<FtsDictEntry>> {
+        let Some(bidx) = self.block_for_term(term) else {
+            return Ok(None);
+        };
+        if !self.meta.dict_dir[bidx].bloom.may_contain(term) {
+            return Ok(None);
+        }
+        let blk = self.read_dict_block(bidx)?;
+        match blk.binary_search_by(|e| e.term.as_ref().cmp(term)) {
+            Ok(i) => Ok(Some(blk[i].clone())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Reads (or retrieves from `SegmentCache`) the `all` [`PostingList64`] referenced by `all_ref`.
+    pub fn read_all_posting(&self, all_ref: FtsAllRef) -> Result<Arc<PostingList64>> {
+        match all_ref {
+            FtsAllRef::Singleton { doc_id, .. } => Ok(Arc::new(PostingList64::singleton(doc_id))),
+            FtsAllRef::Range { offset, len, .. } => self.read_posting_blob_cached(offset, len),
+        }
+    }
+
+    /// Reads `all` [`PostingList64`] uncached (for streaming merges).
+    pub fn read_all_posting_uncached(&self, all_ref: FtsAllRef) -> Result<PostingList64> {
+        match all_ref {
+            FtsAllRef::Singleton { doc_id, .. } => Ok(PostingList64::singleton(doc_id)),
+            FtsAllRef::Range { offset, len, .. } => self.read_posting_blob_uncached(offset, len),
+        }
+    }
+
+    /// Reads (or retrieves from `SegmentCache`) the `title` [`PostingList64`] referenced by `tr`.
+    pub fn read_title_posting(
+        &self,
+        tr: FtsTitleRef,
+        all_posting: &Arc<PostingList64>,
+    ) -> Result<Arc<PostingList64>> {
+        match tr {
+            FtsTitleRef::SameAsAll => Ok(Arc::clone(all_posting)),
+            FtsTitleRef::Singleton(doc_id) => Ok(Arc::new(PostingList64::singleton(doc_id))),
+            FtsTitleRef::Range { offset, len, .. } => self.read_posting_blob_cached(offset, len),
+        }
+    }
+
+    /// Reads `title` [`PostingList64`] uncached (for streaming merges).
+    pub fn read_title_posting_uncached(
+        &self,
+        tr: FtsTitleRef,
+        all_posting: &PostingList64,
+    ) -> Result<PostingList64> {
+        match tr {
+            FtsTitleRef::SameAsAll => Ok(all_posting.clone()),
+            FtsTitleRef::Singleton(doc_id) => Ok(PostingList64::singleton(doc_id)),
+            FtsTitleRef::Range { offset, len, .. } => self.read_posting_blob_uncached(offset, len),
+        }
+    }
+
+    fn read_posting_blob_cached(&self, offset: u64, len: u32) -> Result<Arc<PostingList64>> {
+        if let Some(hit) =
+            get_cached::<PostingList64>(self.cache.as_ref(), self.file_ref.id, offset, PART_POSTING)
+        {
+            return Ok(hit);
+        }
+        let pl = self.read_posting_blob_uncached(offset, len)?;
+        let charge = pl.approx_bytes();
+        let arc = Arc::new(pl);
+        insert_cached(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            offset,
+            PART_POSTING,
+            Arc::clone(&arc),
+            charge,
+        );
+        Ok(arc)
+    }
+
+    fn read_posting_blob_uncached(&self, offset: u64, len: u32) -> Result<PostingList64> {
+        let raw = self.file_handle()?.read_at(offset, len as usize)?;
+        decode_posting64_blob(&raw)
+            .ok_or_else(|| corrupted(&self.file_name, "corrupt fts posting blob"))
+    }
+
+    /// Reads (or retrieves from `SegmentCache`) the lazy [`PositionList64`] referenced by `all_ref`.
+    pub fn read_positions(&self, all_ref: FtsAllRef) -> Result<Arc<PositionList64>> {
+        match all_ref {
+            FtsAllRef::Singleton { doc_id, pos } => {
+                Ok(Arc::new(PositionList64::singleton(doc_id, pos)))
+            }
+            FtsAllRef::Range { pos_offset, .. } => {
+                if let Some(hit) = get_cached::<PositionList64>(
+                    self.cache.as_ref(),
+                    self.file_ref.id,
+                    pos_offset,
+                    PART_POSITIONS,
+                ) {
+                    return Ok(hit);
+                }
+                let pl = self.read_positions_uncached(all_ref)?;
+                let charge = pl.approx_bytes();
+                let arc = Arc::new(pl);
+                insert_cached(
+                    self.cache.as_ref(),
+                    self.file_ref.id,
+                    pos_offset,
+                    PART_POSITIONS,
+                    Arc::clone(&arc),
+                    charge,
+                );
+                Ok(arc)
+            }
+        }
+    }
+
+    /// Reads [`PositionList64`] uncached (for streaming merges).
+    pub fn read_positions_uncached(&self, all_ref: FtsAllRef) -> Result<PositionList64> {
+        match all_ref {
+            FtsAllRef::Singleton { doc_id, pos } => Ok(PositionList64::singleton(doc_id, pos)),
+            FtsAllRef::Range {
+                pos_offset,
+                pos_len,
+                ..
+            } => {
+                let raw = self.file_handle()?.read_at(pos_offset, pos_len as usize)?;
+                decode_positions64_blob(&raw)
+                    .ok_or_else(|| corrupted(&self.file_name, "corrupt fts positions blob"))
+            }
+        }
+    }
+
+    /// Reads (or retrieves from `SegmentCache`) chunked document-length block `idx`.
+    pub fn read_doc_len_block(&self, idx: usize) -> Result<Arc<DocLenBlock>> {
+        let d = &self.meta.doc_len_dir[idx];
+        if let Some(hit) = get_cached::<DocLenBlock>(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            d.block_off,
+            PART_DOC_LENS,
+        ) {
+            return Ok(hit);
+        }
+        let blk = self.read_doc_len_block_uncached(idx)?;
+        let charge = blk.approx_bytes();
+        let arc = Arc::new(blk);
+        insert_cached(
+            self.cache.as_ref(),
+            self.file_ref.id,
+            d.block_off,
+            PART_DOC_LENS,
+            Arc::clone(&arc),
+            charge,
+        );
+        Ok(arc)
+    }
+
+    /// Reads document-length block `idx` uncached (for streaming merges).
+    pub fn read_doc_len_block_uncached(&self, idx: usize) -> Result<DocLenBlock> {
+        let d = &self.meta.doc_len_dir[idx];
+        let raw = self
+            .file_handle()?
+            .read_at(d.block_off, d.block_len as usize)?;
+        decode_doc_len_block(&self.file_name, &raw)
+    }
+
+    /// Looks up the document length of 64-bit `doc_id` in this segment (`None` if absent).
+    pub fn doc_len(&self, doc_id: u64) -> Result<Option<u16>> {
+        let dir = &self.meta.doc_len_dir;
+        if dir.is_empty() {
+            return Ok(None);
+        }
+        let idx = match dir.binary_search_by_key(&doc_id, |b| b.first_doc_id) {
+            Ok(i) => i,
+            Err(0) => return Ok(None),
+            Err(i) => i - 1,
+        };
+        if doc_id > dir[idx].last_doc_id {
+            return Ok(None);
+        }
+        let blk = self.read_doc_len_block(idx)?;
+        Ok(blk.get(doc_id))
+    }
+
+    /// Accumulates all rows dirty strictly after `read_ts` (`ts > read_ts`) into `out`.
+    pub fn accumulate_dirty_after(&self, read_ts: Timestamp, out: &mut Candidates) {
+        for (_, bm) in self.meta.dirty_by_ts.range((
+            std::ops::Bound::Excluded(read_ts),
+            std::ops::Bound::Unbounded,
+        )) {
+            out.or_assign(bm);
+        }
+    }
+}
+
+fn decode_dict_block(file_name: &str, raw: &[u8], file_len: u64) -> Result<Vec<FtsDictEntry>> {
+    if raw.len() < 6 {
+        return Err(corrupted(file_name, "truncated fts dict block"));
+    }
+    let body_len = raw.len() - 4;
+    let expected_crc = u32::from_le_bytes(raw[body_len..].try_into().expect("4"));
+    if crc32c(&raw[..body_len]) != expected_crc {
+        return Err(corrupted(file_name, "fts dict block crc mismatch"));
+    }
+    let body = &raw[..body_len];
+    let mut pos = 0usize;
+    let read_u8 = |p: &mut usize| -> Result<u8> {
+        let v = *body
+            .get(*p)
+            .ok_or_else(|| corrupted(file_name, "truncated u8 in dict block"))?;
+        *p += 1;
+        Ok(v)
+    };
+    let read_u16 = |p: &mut usize| -> Result<u16> {
+        let end = p
+            .checked_add(2)
+            .filter(|&e| e <= body_len)
+            .ok_or_else(|| corrupted(file_name, "truncated u16 in dict block"))?;
+        let v = u16::from_le_bytes(body[*p..end].try_into().expect("2"));
+        *p = end;
+        Ok(v)
+    };
+    let read_u32 = |p: &mut usize| -> Result<u32> {
+        let end = p
+            .checked_add(4)
+            .filter(|&e| e <= body_len)
+            .ok_or_else(|| corrupted(file_name, "truncated u32 in dict block"))?;
+        let v = u32::from_le_bytes(body[*p..end].try_into().expect("4"));
+        *p = end;
+        Ok(v)
+    };
+    let read_u64 = |p: &mut usize| -> Result<u64> {
+        let end = p
+            .checked_add(8)
+            .filter(|&e| e <= body_len)
+            .ok_or_else(|| corrupted(file_name, "truncated u64 in dict block"))?;
+        let v = u64::from_le_bytes(body[*p..end].try_into().expect("8"));
+        *p = end;
+        Ok(v)
+    };
+
+    let entry_count = read_u16(&mut pos)? as usize;
+    if entry_count == 0 || entry_count > DICT_BLOCK_TERMS {
+        return Err(corrupted(file_name, "fts dict block entry_count invalid"));
+    }
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut prev_bytes: Vec<u8> = Vec::new();
+    let check_range = |off: u64, len: u32| -> Result<()> {
+        if len < 5 || off.checked_add(u64::from(len)).is_none_or(|e| e > file_len) {
+            return Err(corrupted(file_name, "fts blob range out of bounds"));
+        }
+        Ok(())
+    };
+
+    for _ in 0..entry_count {
+        let shared = read_u16(&mut pos)? as usize;
+        let suff_len = read_u16(&mut pos)? as usize;
+        if shared > prev_bytes.len() {
+            return Err(corrupted(
+                file_name,
+                "fts dict prefix exceeds previous term",
+            ));
+        }
+        let suff_end = pos
+            .checked_add(suff_len)
+            .filter(|&e| e <= body_len)
+            .ok_or_else(|| corrupted(file_name, "truncated term suffix"))?;
+        prev_bytes.truncate(shared);
+        prev_bytes.extend_from_slice(&body[pos..suff_end]);
+        pos = suff_end;
+        let term = std::str::from_utf8(&prev_bytes)
+            .map_err(|_| corrupted(file_name, "non-utf8 fts term"))?;
+
+        let flags = read_u8(&mut pos)?;
+        let all = if (flags & FLAG_ALL_SINGLETON) != 0 {
+            let doc_id = decode_uvarint64(body, &mut pos)
+                .ok_or_else(|| corrupted(file_name, "truncated singleton doc_id"))?;
+            let tok_pos = decode_uvarint(body, &mut pos)
+                .ok_or_else(|| corrupted(file_name, "truncated singleton pos"))?;
+            FtsAllRef::Singleton {
+                doc_id,
+                pos: tok_pos,
+            }
+        } else {
+            let df = decode_uvarint64(body, &mut pos)
+                .ok_or_else(|| corrupted(file_name, "truncated all df"))?;
+            let max_tf = read_u16(&mut pos)?;
+            let offset = read_u64(&mut pos)?;
+            let len = read_u32(&mut pos)?;
+            let pos_offset = read_u64(&mut pos)?;
+            let pos_len = read_u32(&mut pos)?;
+            check_range(offset, len)?;
+            check_range(pos_offset, pos_len)?;
+            FtsAllRef::Range {
+                df,
+                max_tf,
+                offset,
+                len,
+                pos_offset,
+                pos_len,
+            }
+        };
+
+        let title = if (flags & FLAG_HAS_TITLE) == 0 {
+            None
+        } else if (flags & FLAG_TITLE_SAME_AS_ALL) != 0 {
+            Some(FtsTitleRef::SameAsAll)
+        } else if (flags & FLAG_TITLE_SINGLETON) != 0 {
+            let doc_id = decode_uvarint64(body, &mut pos)
+                .ok_or_else(|| corrupted(file_name, "truncated title singleton doc_id"))?;
+            Some(FtsTitleRef::Singleton(doc_id))
+        } else {
+            let df = decode_uvarint64(body, &mut pos)
+                .ok_or_else(|| corrupted(file_name, "truncated title df"))?;
+            let max_tf = read_u16(&mut pos)?;
+            let offset = read_u64(&mut pos)?;
+            let len = read_u32(&mut pos)?;
+            check_range(offset, len)?;
+            Some(FtsTitleRef::Range {
+                df,
+                max_tf,
+                offset,
+                len,
+            })
+        };
+
+        entries.push(FtsDictEntry {
+            term: Box::from(term),
+            all,
+            title,
+        });
+    }
+    if pos != body_len {
+        return Err(corrupted(file_name, "trailing bytes in fts dict block"));
+    }
+    Ok(entries)
+}
+
+fn decode_doc_len_block(file_name: &str, raw: &[u8]) -> Result<DocLenBlock> {
+    if raw.len() < 9 {
+        return Err(corrupted(file_name, "truncated fts doc_len block"));
+    }
+    let body_len = raw.len() - 4;
+    let expected = u32::from_le_bytes(raw[body_len..].try_into().expect("4"));
+    if crc32c(&raw[..body_len]) != expected {
+        return Err(corrupted(file_name, "fts doc_len block crc mismatch"));
+    }
+    let body = &raw[..body_len];
+    let kind = body[0];
+    let mut pos = 1usize;
+    match kind {
+        0 => {
+            if body_len < 1 + 8 + 4 + 2 {
+                return Err(corrupted(file_name, "truncated dense doc_len header"));
+            }
+            let first_doc_id = u64::from_le_bytes(body[pos..pos + 8].try_into().expect("8"));
+            pos += 8;
+            let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
+            pos += 4;
+            let need = count
+                .checked_mul(2)
+                .and_then(|n| pos.checked_add(n))
+                .and_then(|n| n.checked_add(2))
+                .filter(|&e| e <= body_len)
+                .ok_or_else(|| corrupted(file_name, "dense doc_len count out of bounds"))?;
+            let _ = need;
+            let mut lengths = Vec::with_capacity(count);
+            for _ in 0..count {
+                lengths.push(u16::from_le_bytes(
+                    body[pos..pos + 2].try_into().expect("2"),
+                ));
+                pos += 2;
+            }
+            let n_sub = u16::from_le_bytes(body[pos..pos + 2].try_into().expect("2")) as usize;
+            pos += 2;
+            let expected_sub = count.div_ceil(1 << WAND_BLOCK_SHIFT);
+            if n_sub != expected_sub || pos + n_sub * 2 != body_len {
+                return Err(corrupted(file_name, "dense doc_len sub_min_dl mismatch"));
+            }
+            let mut sub_min_dl = Vec::with_capacity(n_sub);
+            for _ in 0..n_sub {
+                sub_min_dl.push(u16::from_le_bytes(
+                    body[pos..pos + 2].try_into().expect("2"),
+                ));
+                pos += 2;
+            }
+            Ok(DocLenBlock::Dense {
+                first_doc_id,
+                lengths,
+                sub_min_dl,
+            })
+        }
+        1 => {
+            if body_len < 1 + 4 {
+                return Err(corrupted(file_name, "truncated sparse doc_len header"));
+            }
+            let count = u32::from_le_bytes(body[pos..pos + 4].try_into().expect("4")) as usize;
+            pos += 4;
+            let mut doc_ids = Vec::with_capacity(count);
+            let mut lengths = Vec::with_capacity(count);
+            let mut prev = 0u64;
+            for i in 0..count {
+                let delta = decode_uvarint64(body, &mut pos)
+                    .ok_or_else(|| corrupted(file_name, "truncated sparse doc_id"))?;
+                let d = if i == 0 {
+                    delta
+                } else {
+                    prev.checked_add(delta)
+                        .ok_or_else(|| corrupted(file_name, "sparse doc_id overflow"))?
+                };
+                if pos + 2 > body_len {
+                    return Err(corrupted(file_name, "truncated sparse dl"));
+                }
+                let dl = u16::from_le_bytes(body[pos..pos + 2].try_into().expect("2"));
+                pos += 2;
+                doc_ids.push(d);
+                lengths.push(dl);
+                prev = d;
+            }
+            if pos != body_len {
+                return Err(corrupted(
+                    file_name,
+                    "trailing bytes in sparse doc_len block",
+                ));
+            }
+            Ok(DocLenBlock::Sparse { doc_ids, lengths })
+        }
+        _ => Err(corrupted(file_name, "unknown doc_len block kind")),
+    }
+}
+
+fn decode_meta(
+    file_name: &str,
+    buf: &[u8],
+    footer_blocks: u32,
+    file_len: u64,
+) -> Result<FtsSegmentMeta> {
+    let mut pos = 0usize;
+    let read_u8 = |p: &mut usize| -> Result<u8> {
+        let v = *buf
+            .get(*p)
+            .ok_or_else(|| corrupted(file_name, "truncated meta u8"))?;
+        *p += 1;
+        Ok(v)
+    };
+    let read_u16 = |p: &mut usize| -> Result<u16> {
+        let end = p
+            .checked_add(2)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| corrupted(file_name, "truncated meta u16"))?;
+        let v = u16::from_le_bytes(buf[*p..end].try_into().expect("2"));
+        *p = end;
+        Ok(v)
+    };
+    let read_u32 = |p: &mut usize| -> Result<u32> {
+        let end = p
+            .checked_add(4)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| corrupted(file_name, "truncated meta u32"))?;
+        let v = u32::from_le_bytes(buf[*p..end].try_into().expect("4"));
+        *p = end;
+        Ok(v)
+    };
+    let read_u64 = |p: &mut usize| -> Result<u64> {
+        let end = p
+            .checked_add(8)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| corrupted(file_name, "truncated meta u64"))?;
+        let v = u64::from_le_bytes(buf[*p..end].try_into().expect("8"));
+        *p = end;
+        Ok(v)
+    };
+    let read_i64 = |p: &mut usize| -> Result<i64> { Ok(read_u64(p)? as i64) };
+
+    let family = read_u8(&mut pos)?;
+    if family != IndexSegmentFamily::Fulltext as u8 {
+        return Err(corrupted(file_name, "meta family mismatch"));
+    }
+    let index = IndexId::new(read_u32(&mut pos)?);
+    let table = TableId::new(read_u32(&mut pos)?);
+    let col_count = read_u32(&mut pos)? as usize;
+    let mut columns = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let raw_c = read_u32(&mut pos)?;
+        let c_u16 = u16::try_from(raw_c)
+            .map_err(|_| corrupted(file_name, "fts column id out of u16 range"))?;
+        columns.push(ColumnId::new(c_u16));
+    }
+    let is_base = read_u8(&mut pos)? != 0;
+    let min_ts = Timestamp::new(read_u64(&mut pos)?);
+    let max_ts = Timestamp::new(read_u64(&mut pos)?);
+    let lower_ts = Timestamp::new(read_u64(&mut pos)?);
+    let row_entries = read_u64(&mut pos)?;
+    let doc_count_delta = read_i64(&mut pos)?;
+    let total_doc_len_delta = read_i64(&mut pos)?;
+    let vocab_size = read_u64(&mut pos)?;
+    let global_min_dl = read_u16(&mut pos)?;
+
+    let deleted = decode_candidates(buf, &mut pos)
+        .ok_or_else(|| corrupted(file_name, "corrupt meta deleted bitmap"))?;
+    let written_docs = decode_candidates(buf, &mut pos)
+        .ok_or_else(|| corrupted(file_name, "corrupt meta written_docs bitmap"))?;
+
+    let dirty_n = decode_uvarint(buf, &mut pos)
+        .ok_or_else(|| corrupted(file_name, "truncated dirty_by_ts count"))?
+        as usize;
+    let mut dirty_by_ts = BTreeMap::new();
+    for _ in 0..dirty_n {
+        let ts = Timestamp::new(read_u64(&mut pos)?);
+        let bm = decode_candidates(buf, &mut pos)
+            .ok_or_else(|| corrupted(file_name, "corrupt dirty bitmap"))?;
+        dirty_by_ts.insert(ts, bm);
+    }
+
+    let dl_n = decode_uvarint(buf, &mut pos)
+        .ok_or_else(|| corrupted(file_name, "truncated doc_len_dir count"))?
+        as usize;
+    let mut doc_len_dir = Vec::with_capacity(dl_n);
+    for _ in 0..dl_n {
+        let first_doc_id = read_u64(&mut pos)?;
+        let last_doc_id = read_u64(&mut pos)?;
+        let count = read_u32(&mut pos)?;
+        let min_dl = read_u16(&mut pos)?;
+        let dense = read_u8(&mut pos)? != 0;
+        let block_off = read_u64(&mut pos)?;
+        let block_len = read_u32(&mut pos)?;
+        if block_off
+            .checked_add(u64::from(block_len))
+            .is_none_or(|e| e > file_len)
+        {
+            return Err(corrupted(file_name, "doc_len block out of bounds"));
+        }
+        doc_len_dir.push(DocLenBlockRef {
+            first_doc_id,
+            last_doc_id,
+            count,
+            min_dl,
+            dense,
+            block_off,
+            block_len,
+        });
+    }
+
+    let dict_n = decode_uvarint(buf, &mut pos)
+        .ok_or_else(|| corrupted(file_name, "truncated dict_dir count"))? as usize;
+    if dict_n != footer_blocks as usize {
+        return Err(corrupted(file_name, "dict_dir count differs from footer"));
+    }
+    let mut dict_dir = Vec::with_capacity(dict_n);
+    for _ in 0..dict_n {
+        let tlen = read_u16(&mut pos)? as usize;
+        let tend = pos
+            .checked_add(tlen)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| corrupted(file_name, "truncated dict_dir term"))?;
+        let first_term = std::str::from_utf8(&buf[pos..tend])
+            .map_err(|_| corrupted(file_name, "non-utf8 dict_dir first_term"))?;
+        pos = tend;
+        let block_off = read_u64(&mut pos)?;
+        let block_len = read_u32(&mut pos)?;
+        if block_off
+            .checked_add(u64::from(block_len))
+            .is_none_or(|e| e > file_len)
+        {
+            return Err(corrupted(file_name, "dict block out of bounds"));
+        }
+        let bend = pos
+            .checked_add(BLOCK_BLOOM_BYTES)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| corrupted(file_name, "truncated block bloom"))?;
+        let mut bloom_bytes = [0u8; BLOCK_BLOOM_BYTES];
+        bloom_bytes.copy_from_slice(&buf[pos..bend]);
+        pos = bend;
+        dict_dir.push(FtsSparseBlockRef {
+            first_term: Box::from(first_term),
+            block_off,
+            block_len,
+            bloom: BlockBloom(bloom_bytes),
+        });
+    }
+    if pos != buf.len() {
+        return Err(corrupted(
+            file_name,
+            "trailing bytes in fts segment metadata",
+        ));
+    }
+
+    Ok(FtsSegmentMeta {
+        index,
+        table,
+        columns,
+        is_base,
+        min_ts,
+        max_ts,
+        lower_ts,
+        row_entries,
+        doc_count_delta,
+        total_doc_len_delta,
+        vocab_size,
+        global_min_dl,
+        deleted,
+        written_docs,
+        dirty_by_ts,
+        doc_len_dir,
+        dict_dir,
+    })
+}
+
+/// Flushes an in-memory [`FtsDelta`] to an immutable full-text `.seg` file, pruning settled dirty
+/// entries `<= version_horizon`.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_fts_delta_to_segment(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    delta: &FtsDelta,
+    as_base: bool,
+    lower_ts: Timestamp,
+    version_horizon: Timestamp,
+) -> Result<IndexSegmentRef> {
+    let eff_lower = lower_ts.max(version_horizon).min(delta.max_ts);
+    let mut writer = FtsSegmentWriter::create(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns.to_vec(),
+        as_base,
+        delta.min_ts,
+        delta.max_ts,
+        eff_lower,
+    )?;
+
+    // Stream terms in sorted order from `delta.terms`.
+    for (term, td) in delta.terms.iter() {
+        let all = td.to_all_posting();
+        let positions = td.to_position_list();
+        let title = td.to_title_posting();
+        writer.push_term(term.as_ref(), &all, &positions, title.as_ref())?;
+    }
+
+    // Stream document lengths in sorted `doc_id: u64` order into 4,096-doc blocks.
+    let mut dl_chunk: Vec<(u64, u16)> = Vec::with_capacity(DOC_LEN_BLOCK_DOCS);
+    for (&doc_id, &dl) in delta.doc_lengths.iter() {
+        dl_chunk.push((doc_id, dl));
+        if dl_chunk.len() >= DOC_LEN_BLOCK_DOCS {
+            writer.write_doc_len_block(&dl_chunk)?;
+            dl_chunk.clear();
+        }
+    }
+    if !dl_chunk.is_empty() {
+        writer.write_doc_len_block(&dl_chunk)?;
+    }
+
+    let deleted = if as_base {
+        Candidates::new()
+    } else {
+        Candidates::from_pbitmap(&delta.deleted)
+    };
+    let written_docs = if as_base {
+        Candidates::new()
+    } else {
+        Candidates::from_pbitmap(&delta.written)
+    };
+    let mut dirty_by_ts = BTreeMap::new();
+    for (&ts, bm) in delta.dirty_by_ts.range((
+        std::ops::Bound::Excluded(version_horizon),
+        std::ops::Bound::Unbounded,
+    )) {
+        if !bm.is_empty() {
+            dirty_by_ts.insert(ts, Candidates::from_pbitmap(bm));
+        }
+    }
+
+    let (row_entries, doc_count_delta, total_doc_len_delta) = if as_base {
+        let docs = delta.doc_lengths.len() as u64;
+        let tot: u64 = delta.doc_lengths.iter().map(|(_, &dl)| u64::from(dl)).sum();
+        (docs, docs as i64, tot as i64)
+    } else {
+        (
+            delta.row_entries,
+            delta.doc_count_delta,
+            delta.total_doc_len_delta,
+        )
+    };
+
+    writer.finish(
+        row_entries,
+        doc_count_delta,
+        total_doc_len_delta,
+        &deleted,
+        &written_docs,
+        &dirty_by_ts,
+    )
+}
+
+/// Streams one or more disjoint-document [`SortedFtsShard64`]s directly into one immutable
+/// full-text `.seg` file (used by `CREATE FULLTEXT INDEX` base build and parallel shard spills).
+#[allow(clippy::too_many_arguments)]
+pub fn write_fts_shards_to_segment(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    shards: Vec<SortedFtsShard64>,
+    as_base: bool,
+    at_ts: Timestamp,
+) -> Result<IndexSegmentRef> {
+    let mut writer = FtsSegmentWriter::create(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns.to_vec(),
+        as_base,
+        at_ts,
+        at_ts,
+        at_ts,
+    )?;
+
+    // Merge terms across shards in lexicographic order via min-heap.
+    struct ShardCursor {
+        idx: usize,
+        iter: std::vec::IntoIter<super::ShardTermEntry64>,
+        cur: Option<super::ShardTermEntry64>,
+    }
+    #[derive(Eq, PartialEq)]
+    struct HeapItem {
+        term: String,
+        shard_idx: usize,
+    }
+    impl Ord for HeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .term
+                .cmp(&self.term)
+                .then_with(|| other.shard_idx.cmp(&self.shard_idx))
+        }
+    }
+    impl PartialOrd for HeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut all_dls: Vec<(u64, u16)> = Vec::new();
+    let mut cursors: Vec<ShardCursor> = Vec::with_capacity(shards.len());
+    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
+    for (idx, shard) in shards.into_iter().enumerate() {
+        all_dls.extend(shard.doc_lengths);
+        let mut iter = shard.terms.into_iter();
+        let cur = iter.next();
+        if let Some(ref e) = cur {
+            heap.push(HeapItem {
+                term: e.term.clone(),
+                shard_idx: idx,
+            });
+        }
+        cursors.push(ShardCursor { idx, iter, cur });
+    }
+
+    while let Some(top) = heap.pop() {
+        let term = top.term;
+        let mut entries: Vec<super::ShardTermEntry64> = Vec::new();
+        let first_c = &mut cursors[top.shard_idx];
+        if let Some(e) = first_c.cur.take() {
+            entries.push(e);
+        }
+        first_c.cur = first_c.iter.next();
+        if let Some(ref next_e) = first_c.cur {
+            heap.push(HeapItem {
+                term: next_e.term.clone(),
+                shard_idx: first_c.idx,
+            });
+        }
+        while let Some(peek) = heap.peek() {
+            if peek.term != term {
+                break;
+            }
+            let same = heap.pop().expect("peeked");
+            let c = &mut cursors[same.shard_idx];
+            if let Some(e) = c.cur.take() {
+                entries.push(e);
+            }
+            c.cur = c.iter.next();
+            if let Some(ref next_e) = c.cur {
+                heap.push(HeapItem {
+                    term: next_e.term.clone(),
+                    shard_idx: c.idx,
+                });
+            }
+        }
+        if entries.len() == 1 {
+            let e = entries.pop().expect("len 1");
+            writer.push_term(&e.term, &e.all, &e.positions, e.title.as_ref())?;
+        } else {
+            let mut merged_all = entries[0].all.clone();
+            let mut merged_pos = entries[0].positions.clone();
+            let mut merged_title = entries[0].title.clone();
+            for e in entries.into_iter().skip(1) {
+                merged_all = merged_all.merge_disjoint(&e.all);
+                merged_pos = PositionList64::merge_disjoint(&merged_pos, &e.positions);
+                merged_title = match (merged_title, e.title) {
+                    (None, None) => None,
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (Some(a), Some(b)) => Some(a.merge_disjoint(&b)),
+                };
+            }
+            writer.push_term(&term, &merged_all, &merged_pos, merged_title.as_ref())?;
+        }
+    }
+
+    // Write sorted document lengths in 4,096-doc chunks.
+    all_dls.sort_unstable_by_key(|&(d, _)| d);
+    all_dls.dedup_by(|a, b| a.0 == b.0);
+    let doc_count = all_dls.len() as u64;
+    let total_dl: u64 = all_dls.iter().map(|&(_, dl)| u64::from(dl)).sum();
+    let mut written_docs = Candidates::new();
+    for chunk in all_dls.chunks(DOC_LEN_BLOCK_DOCS) {
+        writer.write_doc_len_block(chunk)?;
+        if !as_base {
+            for &(d, _) in chunk {
+                written_docs.insert(d);
+            }
+        }
+    }
+
+    writer.finish(
+        doc_count,
+        doc_count as i64,
+        total_dl as i64,
+        &Candidates::new(),
+        &written_docs,
+        &BTreeMap::new(),
+    )
+}
+
+/// Streaming uncached term cursor over one [`FtsSegmentReader`].
+struct FtsTermCursor<'a> {
+    reader: &'a FtsSegmentReader,
+    next_block: usize,
+    entries: std::vec::IntoIter<FtsDictEntry>,
+}
+
+impl<'a> FtsTermCursor<'a> {
+    fn new(reader: &'a FtsSegmentReader) -> Self {
+        Self {
+            reader,
+            next_block: 0,
+            entries: Vec::new().into_iter(),
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<FtsDictEntry>> {
+        loop {
+            if let Some(e) = self.entries.next() {
+                return Ok(Some(e));
+            }
+            if self.next_block >= self.reader.meta.dict_dir.len() {
+                return Ok(None);
+            }
+            let blk = self.reader.read_dict_block_uncached(self.next_block)?;
+            self.next_block += 1;
+            self.entries = blk.into_iter();
+        }
+    }
+}
+
+/// Streaming uncached `(doc_id, dl)` cursor over one [`FtsSegmentReader`].
+struct FtsDocLenCursor<'a> {
+    reader: &'a FtsSegmentReader,
+    next_block: usize,
+    pairs: std::vec::IntoIter<(u64, u16)>,
+}
+
+impl<'a> FtsDocLenCursor<'a> {
+    fn new(reader: &'a FtsSegmentReader) -> Self {
+        Self {
+            reader,
+            next_block: 0,
+            pairs: Vec::new().into_iter(),
+        }
+    }
+
+    fn next_pair(&mut self) -> Result<Option<(u64, u16)>> {
+        loop {
+            if let Some(p) = self.pairs.next() {
+                return Ok(Some(p));
+            }
+            if self.next_block >= self.reader.meta.doc_len_dir.len() {
+                return Ok(None);
+            }
+            let blk = self.reader.read_doc_len_block_uncached(self.next_block)?;
+            self.next_block += 1;
+            let vec: Vec<(u64, u16)> = match blk {
+                DocLenBlock::Dense {
+                    first_doc_id,
+                    lengths,
+                    ..
+                } => lengths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, dl)| (first_doc_id + i as u64, dl))
+                    .collect(),
+                DocLenBlock::Sparse { doc_ids, lengths } => {
+                    doc_ids.into_iter().zip(lengths).collect()
+                }
+            };
+            self.pairs = vec.into_iter();
+        }
+    }
+}
+
+/// Streaming uncached k-way merge of `base` (optional) and `deltas` (chronological, oldest first)
+/// into a single new base (`into_base = true`) or merged delta (`into_base = false`) `.seg` file.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_fts_segments(
+    vfs: &dyn Vfs,
+    file_id: FileId,
+    index: IndexId,
+    table: TableId,
+    columns: &[ColumnId],
+    base: Option<&FtsSegmentReader>,
+    deltas: &[Arc<FtsSegmentReader>],
+    into_base: bool,
+    version_horizon: Timestamp,
+) -> Result<IndexSegmentRef> {
+    if base.is_some() && !into_base {
+        return Err(Error::InvalidQuery {
+            message: "merge_fts_segments cannot include base segment when into_base is false"
+                .to_owned(),
+        });
+    }
+    let mut inputs: Vec<&FtsSegmentReader> =
+        Vec::with_capacity(deltas.len() + usize::from(base.is_some()));
+    if let Some(b) = base {
+        inputs.push(b);
+    }
+    for d in deltas {
+        inputs.push(d.as_ref());
+    }
+    if inputs.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: "merge_fts_segments called with zero inputs".to_owned(),
+        });
+    }
+
+    let n = inputs.len();
+    // Compute `mask_above[i]`: documents deleted or rewritten in any strictly newer segment `j > i`.
+    let mut mask_above: Vec<Candidates> = vec![Candidates::new(); n];
+    let mut running = Candidates::new();
+    for i in (0..n).rev() {
+        mask_above[i] = running.clone();
+        running.or_assign(&inputs[i].meta.deleted);
+        running.or_assign(&inputs[i].meta.written_docs);
+    }
+
+    let min_ts = inputs
+        .iter()
+        .map(|r| r.meta.min_ts)
+        .filter(|&t| t != Timestamp::ZERO)
+        .min()
+        .unwrap_or(Timestamp::ZERO);
+    let max_ts = inputs
+        .iter()
+        .map(|r| r.meta.max_ts)
+        .max()
+        .unwrap_or(Timestamp::ZERO);
+    let max_lower = inputs
+        .iter()
+        .map(|r| r.meta.lower_ts)
+        .max()
+        .unwrap_or(Timestamp::ZERO);
+    let eff_lower = max_lower.max(version_horizon).min(max_ts);
+
+    let mut writer = FtsSegmentWriter::create(
+        vfs,
+        file_id,
+        index,
+        table,
+        columns.to_vec(),
+        into_base,
+        min_ts,
+        max_ts,
+        eff_lower,
+    )?;
+
+    // 1. Streaming k-way term merge (oldest -> newest so newer entries override masked older ones).
+    #[derive(Eq, PartialEq)]
+    struct TermHeapItem {
+        term: String,
+        src: usize,
+    }
+    impl Ord for TermHeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .term
+                .cmp(&self.term)
+                .then_with(|| other.src.cmp(&self.src))
+        }
+    }
+    impl PartialOrd for TermHeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut term_cursors: Vec<(FtsTermCursor<'_>, Option<FtsDictEntry>)> = Vec::with_capacity(n);
+    let mut term_heap: BinaryHeap<TermHeapItem> = BinaryHeap::new();
+    for (src, &reader) in inputs.iter().enumerate() {
+        let mut cur = FtsTermCursor::new(reader);
+        let next = cur.next_entry()?;
+        if let Some(ref e) = next {
+            term_heap.push(TermHeapItem {
+                term: e.term.to_string(),
+                src,
+            });
+        }
+        term_cursors.push((cur, next));
+    }
+
+    while let Some(top) = term_heap.pop() {
+        let term = top.term;
+        let mut srcs: Vec<(usize, FtsDictEntry)> = Vec::new();
+        {
+            let (cur, slot) = &mut term_cursors[top.src];
+            if let Some(e) = slot.take() {
+                srcs.push((top.src, e));
+            }
+            *slot = cur.next_entry()?;
+            if let Some(ref e) = *slot {
+                term_heap.push(TermHeapItem {
+                    term: e.term.to_string(),
+                    src: top.src,
+                });
+            }
+        }
+        while let Some(peek) = term_heap.peek() {
+            if peek.term != term {
+                break;
+            }
+            let same = term_heap.pop().expect("peeked");
+            let (cur, slot) = &mut term_cursors[same.src];
+            if let Some(e) = slot.take() {
+                srcs.push((same.src, e));
+            }
+            *slot = cur.next_entry()?;
+            if let Some(ref e) = *slot {
+                term_heap.push(TermHeapItem {
+                    term: e.term.to_string(),
+                    src: same.src,
+                });
+            }
+        }
+        // Sort ascending by `src` (oldest -> newest).
+        srcs.sort_unstable_by_key(|(s, _)| *s);
+
+        let mut merged_all: Option<PostingList64> = None;
+        let mut merged_pos: Option<PositionList64> = None;
+        let mut merged_title: Option<PostingList64> = None;
+
+        for (src, entry) in srcs {
+            let reader = inputs[src];
+            let mask = &mask_above[src];
+            let raw_all = reader.read_all_posting_uncached(entry.all)?;
+            let Some(filtered_all) = raw_all.subtract_docs(mask) else {
+                continue;
+            };
+            let raw_pos = reader.read_positions_uncached(entry.all)?;
+            let filtered_pos = raw_pos.filter_out(mask);
+            let filtered_title = match entry.title {
+                Some(tr) => {
+                    let raw_t = reader.read_title_posting_uncached(tr, &raw_all)?;
+                    raw_t.subtract_docs(mask)
+                }
+                None => None,
+            };
+            merged_all = Some(match merged_all {
+                None => filtered_all,
+                Some(acc) => acc.merge_disjoint(&filtered_all),
+            });
+            merged_pos = Some(match merged_pos {
+                None => filtered_pos,
+                Some(acc) => PositionList64::merge_disjoint(&acc, &filtered_pos),
+            });
+            if let Some(ft) = filtered_title {
+                merged_title = Some(match merged_title {
+                    None => ft,
+                    Some(acc) => acc.merge_disjoint(&ft),
+                });
+            }
+        }
+        if let (Some(all), Some(pos)) = (merged_all, merged_pos) {
+            writer.push_term(&term, &all, &pos, merged_title.as_ref())?;
+        }
+    }
+
+    // 2. Streaming k-way document-length merge in sorted 64-bit `doc_id` order.
+    #[derive(Eq, PartialEq)]
+    struct DlHeapItem {
+        doc_id: u64,
+        src: usize,
+        dl: u16,
+    }
+    impl Ord for DlHeapItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .doc_id
+                .cmp(&self.doc_id)
+                .then_with(|| other.src.cmp(&self.src))
+        }
+    }
+    impl PartialOrd for DlHeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut dl_cursors: Vec<FtsDocLenCursor<'_>> =
+        inputs.iter().map(|&r| FtsDocLenCursor::new(r)).collect();
+    let mut dl_heap: BinaryHeap<DlHeapItem> = BinaryHeap::new();
+    for (src, cur) in dl_cursors.iter_mut().enumerate() {
+        if let Some((doc_id, dl)) = cur.next_pair()? {
+            dl_heap.push(DlHeapItem { doc_id, src, dl });
+        }
+    }
+
+    let mut dl_chunk: Vec<(u64, u16)> = Vec::with_capacity(DOC_LEN_BLOCK_DOCS);
+    let mut surviving_docs: u64 = 0;
+    let mut surviving_total_dl: u64 = 0;
+    let mut written_docs = Candidates::new();
+
+    while let Some(item) = dl_heap.pop() {
+        if let Some((next_d, next_dl)) = dl_cursors[item.src].next_pair()? {
+            dl_heap.push(DlHeapItem {
+                doc_id: next_d,
+                src: item.src,
+                dl: next_dl,
+            });
+        }
+        if mask_above[item.src].contains(item.doc_id) {
+            continue;
+        }
+        surviving_docs = surviving_docs.saturating_add(1);
+        surviving_total_dl = surviving_total_dl.saturating_add(u64::from(item.dl));
+        if !into_base {
+            written_docs.insert(item.doc_id);
+        }
+        dl_chunk.push((item.doc_id, item.dl));
+        if dl_chunk.len() >= DOC_LEN_BLOCK_DOCS {
+            writer.write_doc_len_block(&dl_chunk)?;
+            dl_chunk.clear();
+        }
+    }
+    if !dl_chunk.is_empty() {
+        writer.write_doc_len_block(&dl_chunk)?;
+    }
+
+    // 3. Combine tombstones, dirty sets (pruned above `version_horizon`), and signed stats.
+    let mut deleted = Candidates::new();
+    if !into_base {
+        for r in &inputs {
+            deleted.or_assign(&r.meta.deleted);
+        }
+    }
+    let mut dirty_by_ts: BTreeMap<Timestamp, Candidates> = BTreeMap::new();
+    for r in &inputs {
+        for (&ts, bm) in r.meta.dirty_by_ts.range((
+            std::ops::Bound::Excluded(version_horizon),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !bm.is_empty() {
+                dirty_by_ts
+                    .entry(ts)
+                    .and_modify(|acc| acc.or_assign(bm))
+                    .or_insert_with(|| bm.clone());
+            }
+        }
+    }
+
+    let (row_entries, doc_count_delta, total_doc_len_delta) = if into_base {
+        (
+            surviving_docs,
+            surviving_docs as i64,
+            surviving_total_dl as i64,
+        )
+    } else {
+        let re: u64 = inputs.iter().map(|r| r.meta.row_entries).sum();
+        let dc: i64 = inputs.iter().map(|r| r.meta.doc_count_delta).sum();
+        let dl: i64 = inputs.iter().map(|r| r.meta.total_doc_len_delta).sum();
+        (re, dc, dl)
+    };
+
+    writer.finish(
+        row_entries,
+        doc_count_delta,
+        total_doc_len_delta,
+        &deleted,
+        &written_docs,
+        &dirty_by_ts,
+    )
+}

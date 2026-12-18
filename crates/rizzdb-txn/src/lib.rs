@@ -286,9 +286,17 @@ pub(crate) struct CommitGuard<'a> {
     /// a manifest edit atomically without racing commits (dropped after the commit mutex).
     _bulk: Option<rizzdb_sync::sync::RwLockReadGuard<'a, ()>>,
     _bulk_rank: Option<rizzdb_sync::locks::RankGuard>,
+    /// Retired derived-index snapshots deferred until after `CommitSection` is released so
+    /// closing segment file handles / evicting cache entries never runs inside the commit section.
+    retired_snaps: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl CommitGuard<'_> {
+    /// Defers dropping a retired snapshot value until after `CommitSection` is released.
+    pub(crate) fn defer_drop<T: Send + 'static>(&mut self, val: T) {
+        self.retired_snaps.push(Box::new(val));
+    }
+
     /// Labels the hold for the anatomy (no-op with lock statistics off).
     pub(crate) fn set_kind(&mut self, kind: anatomy::SectionKind) {
         if let Some((r, _)) = &mut self.anatomy {
@@ -344,6 +352,7 @@ impl Drop for CommitGuard<'_> {
             .anatomy
             .take()
             .map(|(recorder, stats)| (recorder.finish(), stats));
+        let retired_snaps = std::mem::take(&mut self.retired_snaps);
         drop(self.timed.take());
         drop(self.flag.take());
         drop(self._bulk.take());
@@ -352,6 +361,7 @@ impl Drop for CommitGuard<'_> {
             stats.record(&anatomy);
         }
         drop(retired);
+        drop(retired_snaps);
     }
 }
 
@@ -433,8 +443,14 @@ impl Engine {
         assert!(fresh, "an LSM environment serves one engine");
         inner.reconcile_memory_budget();
         if let Some(initial_names) = initial_names {
-            inner.load_or_rebuild_fts(initial_names)?;
             let empty = std::collections::HashSet::new();
+            crate::sidecar::sweep_orphan_sidecars(
+                inner.vfs.as_ref(),
+                initial_names,
+                "fts-",
+                ".fts",
+                &empty,
+            )?;
             crate::sidecar::sweep_orphan_sidecars(
                 inner.vfs.as_ref(),
                 initial_names,
@@ -447,6 +463,9 @@ impl Engine {
             inner.add_rep(RepId::Index(live.def.id));
         }
         for live in inner.json_bitmaps.all_indexes() {
+            inner.add_rep(RepId::Index(live.def.id));
+        }
+        for live in inner.fts.all_indexes() {
             inner.add_rep(RepId::Index(live.def.id));
         }
         for rep in inner.rep_ids() {
@@ -546,6 +565,7 @@ impl Engine {
                 vfs,
                 env,
                 rizzdb_index::recovery::Recovered::default(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -1017,6 +1037,7 @@ impl EngineInner {
             anatomy,
             _bulk,
             _bulk_rank,
+            retired_snaps: Vec::new(),
         })
     }
 
@@ -1237,7 +1258,7 @@ impl EngineInner {
             "injected authority panic"
         );
 
-        // 0. Prepare segmented bitmap & JSON bitmap deltas outside `CommitGuard` against
+        // 0. Prepare segmented bitmap, JSON bitmap, and FTS deltas outside `CommitGuard` against
         //    pre-commit state (`commit_ts - 1`) before streaming mutations into the authorities.
         let bitmap_deltas = match self.prepare_chunked_bitmap_deltas(&tables, &ch) {
             Ok(d) => d,
@@ -1253,6 +1274,13 @@ impl EngineInner {
                 return;
             }
         };
+        let fts_deltas = match self.prepare_chunked_fts_deltas(&tables, &ch) {
+            Ok(d) => d,
+            Err(_) => {
+                self.poison();
+                return;
+            }
+        };
 
         // 1. Stream mutations in bounded batches into each table's LSM authority, flushing frozen
         //    memtables as `spill_only` L0 runs so RAM stays bounded by `memtable_bytes` and
@@ -1262,7 +1290,7 @@ impl EngineInner {
             return;
         }
 
-        // 2. If any sync representation, sidecar, or subscription is attached, read the consumer
+        // 2. If any sync representation or subscription is attached, read the consumer
         //    batches BEFORE entering `CommitGuard` so no spill-file disk I/O happens inside the
         //    commit section (`CheckedVfs` invariant).
         let consumer_batches = if has_consumers {
@@ -1279,8 +1307,7 @@ impl EngineInner {
 
         // 3. Re-acquire the commit section (without `bulk_gate` so a concurrent
         //    `commit_section_under_bulk_gate` waiting on `chunked_publish` cannot deadlock) to
-        //    update sync representations, sidecars, subscriptions, and atomically publish
-        //    `visible_ts`.
+        //    update sync representations, subscriptions, and atomically publish `visible_ts`.
         let Some(mut section) = self.lock_section_mode(false) else {
             return;
         };
@@ -1291,6 +1318,7 @@ impl EngineInner {
             consumer_batches,
             bitmap_deltas,
             jbm_deltas,
+            fts_deltas,
         );
         if let Some(hold) = ch.wal_hold {
             hold.retain_until_flushed(commit_ts);
@@ -1537,6 +1565,102 @@ impl EngineInner {
         })
     }
 
+    /// Computes signed FTS index deltas for a chunked commit outside `CommitGuard`,
+    /// reading pre-images at `ch.commit_ts - 1` only for touched tables with live FTS indexes.
+    fn prepare_chunked_fts_deltas(
+        &self,
+        tables: &[std::sync::Arc<Table>],
+        ch: &pipeline::PendingChunked,
+    ) -> Result<fts::PreparedFtsCommit> {
+        let any_indexed = tables.iter().any(|t| self.fts.has_table_indexes(t.id));
+        if !any_indexed {
+            return Ok(fts::PreparedFtsCommit::default());
+        }
+        let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
+        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+            tables.iter().map(|t| (t.id, t)).collect();
+        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut combined: std::collections::BTreeMap<
+            rizzdb_core::IndexId,
+            rizzdb_index::segment::fulltext::FtsDelta,
+        > = std::collections::BTreeMap::new();
+        let mut batch: std::collections::BTreeMap<
+            (TableId, rizzdb_core::RowId),
+            crate::txn::WriteOp,
+        > = std::collections::BTreeMap::new();
+        const CHUNK: usize = 4_096;
+        let commit_ts = ch.commit_ts;
+
+        let flush_batch =
+            |batch: &mut std::collections::BTreeMap<
+                (TableId, rizzdb_core::RowId),
+                crate::txn::WriteOp,
+            >,
+             prepared_indexes: &mut std::collections::BTreeSet<rizzdb_core::IndexId>,
+             combined: &mut std::collections::BTreeMap<
+                rizzdb_core::IndexId,
+                rizzdb_index::segment::fulltext::FtsDelta,
+            >|
+             -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let prep = self.fts.prepare_for_writes(
+                    batch,
+                    prev_ts,
+                    |tid| {
+                        ch.defs
+                            .get(&tid)
+                            .cloned()
+                            .map(std::sync::Arc::new)
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                    |tid| {
+                        table_map
+                            .get(&tid)
+                            .map(|t| t.reader.clone())
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                )?;
+                prepared_indexes.extend(prep.prepared_indexes);
+                for (idx_id, changes) in prep.by_index {
+                    let entry = combined.entry(idx_id).or_default();
+                    entry.apply_batch(commit_ts, &changes);
+                }
+                batch.clear();
+                Ok(())
+            };
+
+        if let Some(spilled) = &ch.spilled {
+            let mut iter = spilled.merged_iter(&ch.writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                if !self.fts.has_table_indexes(t) || matches!(op, crate::txn::WriteOp::Cancelled) {
+                    continue;
+                }
+                batch.insert((t, id), op);
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        } else {
+            for (&(t, id), op) in &ch.writes {
+                if !self.fts.has_table_indexes(t) || matches!(op, crate::txn::WriteOp::Cancelled) {
+                    continue;
+                }
+                batch.insert((t, id), op.clone());
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        }
+        flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+        Ok(fts::PreparedFtsCommit {
+            prepared_indexes,
+            by_index: Vec::new(),
+            prebuilt_deltas: combined.into_iter().collect(),
+        })
+    }
+
     /// Reads `ch`'s mutations in bounded batches outside the commit section for downstream
     /// synchronous representations, sidecars, and subscriptions.
     fn collect_chunked_consumer_batches(
@@ -1736,10 +1860,12 @@ impl EngineInner {
         consumer_batches: Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
         bitmap_deltas: bitmap_segments::PreparedBitmapCommit,
         jbm_deltas: json_bitmap::PreparedJsonCommit,
+        fts_deltas: fts::PreparedFtsCommit,
     ) -> bool {
         let mut needs_maint = false;
         let mut retired = Vec::new();
         let mut retired_jbm = Vec::new();
+        let mut retired_fts = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -1754,21 +1880,28 @@ impl EngineInner {
                 let (rj, mj) = self.json_bitmaps.apply_prepared(commit_ts, jbm_deltas);
                 retired_jbm = rj;
                 needs_maint |= mj;
+                let (rf, mf) = self.fts.apply_prepared(commit_ts, fts_deltas);
+                retired_fts = rf;
+                needs_maint |= mf;
                 for (rec, images) in &consumer_batches {
                     section
                         .sync
                         .apply(rec, images, &self.locks, &self.reps.sync_stats);
-                    if let rizzdb_log::Record::Commit(c) = rec {
-                        self.fts.apply_commit(c, images);
-                    }
                     section.publish(rec, images);
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.mark(anatomy::CommitPhase::Subscription);
             },
         );
-        drop(retired);
-        drop(retired_jbm);
+        if !retired.is_empty() {
+            section.defer_drop(retired);
+        }
+        if !retired_jbm.is_empty() {
+            section.defer_drop(retired_jbm);
+        }
+        if !retired_fts.is_empty() {
+            section.defer_drop(retired_fts);
+        }
         needs_maint
     }
 
@@ -1804,6 +1937,7 @@ impl EngineInner {
         let mut needs_maint = false;
         let mut retired = Vec::new();
         let mut retired_jbm = Vec::new();
+        let mut retired_fts = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -1826,30 +1960,40 @@ impl EngineInner {
                 let (rj, mj) = self.json_bitmaps.apply_prepared(commit_ts, jbm_deltas);
                 retired_jbm = rj;
                 needs_maint |= mj;
+                let (rf, mf) = self.fts.apply_prepared(commit_ts, fts_deltas);
+                retired_fts = rf;
+                needs_maint |= mf;
                 section
                     .sync
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
-                if let Record::Commit(c) = &record {
-                    self.fts.apply_prepared_commit(c, &images, fts_deltas);
-                }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);
             },
         );
-        drop(retired);
-        drop(retired_jbm);
+        if !retired.is_empty() {
+            section.defer_drop(retired);
+        }
+        if !retired_jbm.is_empty() {
+            section.defer_drop(retired_jbm);
+        }
+        if !retired_fts.is_empty() {
+            section.defer_drop(retired_fts);
+        }
         if needs_maint {
             self.wake_bitmap_indexes();
         }
     }
 
-    /// Wakes the maintenance task of every live segmented bitmap and JSON bitmap index.
+    /// Wakes the maintenance task of every live segmented bitmap, JSON bitmap, and FTS index.
     pub(crate) fn wake_bitmap_indexes(&self) {
         for live in self.bitmap_segments.all_indexes() {
             self.wake_rep(RepId::Index(live.def.id), None);
         }
         for live in self.json_bitmaps.all_indexes() {
+            self.wake_rep(RepId::Index(live.def.id), None);
+        }
+        for live in self.fts.all_indexes() {
             self.wake_rep(RepId::Index(live.def.id), None);
         }
     }
@@ -2026,9 +2170,12 @@ impl EngineInner {
             ) {
                 first.get_or_insert(e);
             }
-            if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
-                self.lsm_env.make_durable(t)
-            }) {
+            if let Err(e) = self.fts.flush_all_for_close(
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                close_ts,
+                version_horizon,
+            ) {
                 first.get_or_insert(e);
             }
             if let Err(e) = self.json_bitmaps.flush_all_for_close(

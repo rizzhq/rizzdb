@@ -356,7 +356,7 @@ impl EngineInner {
     pub fn representation_bytes(&self) -> RepresentationBytes {
         let mut out = RepresentationBytes {
             indexes: usize::try_from(self.bitmap_segments.memory_bytes()).unwrap_or(usize::MAX),
-            fts: self.fts.memory_bytes(),
+            fts: usize::try_from(self.fts.memory_bytes()).unwrap_or(usize::MAX),
             json_bitmap: usize::try_from(self.json_bitmaps.memory_bytes()).unwrap_or(usize::MAX),
         };
         for i in self.index_states() {

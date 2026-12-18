@@ -837,15 +837,11 @@ impl EngineInner {
     }
 
     /// Whether more WAL bytes were appended since the last capture than
-    /// `checkpoint_wal_bytes`, or dirty FTS in-memory deltas exceed a quarter of
-    /// `write_buffer_bytes` (the checkpoint task's volume rule).
+    /// `checkpoint_wal_bytes` (the checkpoint task's volume rule).
     pub(crate) fn checkpoint_volume_due(&self) -> bool {
         let appended = self.commit.wal_appended.load(RELAXED);
         let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
-        let fts_due = self
-            .fts
-            .checkpoint_volume_due(self.config.lsm.write_buffer_bytes() / 4);
-        appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes || fts_due
+        appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
     }
 
     /// When the table's storage task retries a failed flush or compaction (the earliest
@@ -868,9 +864,8 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether the checkpoint task has work: a requested checkpoint, more WAL bytes
-    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018), or dirty FTS
-    /// in-memory deltas exceeding a quarter of `write_buffer_bytes`.
+    /// Whether the checkpoint task has work: a requested checkpoint or more WAL bytes
+    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018).
     fn checkpoint_due(&self) -> bool {
         self.lsm_env
             .counters
@@ -924,7 +919,16 @@ impl EngineInner {
                     version_horizon,
                 )
                 .unwrap_or(false);
-            if bm_did || jbm_did {
+            let fts_did = self
+                .fts
+                .maintain_step(
+                    self.vfs.as_ref(),
+                    &self.checkpoint.manifest,
+                    &self.lsm_env,
+                    version_horizon,
+                )
+                .unwrap_or(false);
+            if bm_did || jbm_did || fts_did {
                 self.reconcile_memory_budget();
                 return Step::Progress;
             }
@@ -1018,35 +1022,8 @@ impl EngineInner {
         };
         drop(_run);
         drop(_rank);
-        let mut step = step;
-        let mut event = event;
         if ok {
-            let ts = self.visible_ts();
-            let fts_threshold = self.config.lsm.write_buffer_bytes() / 4;
-            let fts_was_due = self.fts.checkpoint_volume_due(fts_threshold);
-            let sidecar_err = self
-                .fts
-                .persist_dirty(self.vfs.as_ref(), ts, |t| self.lsm_env.make_durable(t))
-                .err();
             self.reconcile_memory_budget();
-            if let Some(e) = sidecar_err {
-                counters.task_checkpoint_failures.fetch_add(1, RELAXED);
-                let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
-                *counters
-                    .checkpoint_retry_at
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
-                    self.config.clock.now(),
-                    self.config.rebuild_backoff,
-                    failures,
-                ));
-                step = Step::Idle;
-                event = Some(self.note_failure(crate::TaskName::Checkpoint, e, 0));
-            } else if fts_was_due && self.fts.checkpoint_volume_due(fts_threshold) {
-                // Concurrent commits kept FTS deltas above threshold after persist; yield to avoid
-                // spinning `maintain_storage()` / `settle()`.
-                step = Step::Idle;
-            }
         }
         if let Some(event) = event {
             self.send_event(&event);
