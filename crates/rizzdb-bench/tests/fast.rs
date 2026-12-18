@@ -1,6 +1,7 @@
-//! Fast-tier (`[profile.ci]`) crash smoke for `rizzdb-bench`: runs a 1-seed multi-writer crash
-//! cycle on every push so `SimHaltClock`, concurrent group commit, and post-crash index recovery
-//! across all four index families are exercised before `nightly.yml`.
+//! Fast-tier (`[profile.ci]`) smoke tests for `rizzdb-bench`: a 1-seed multi-writer crash cycle
+//! (`multi_writer_crash_smoke`) and a small-scale larger-than-memory oracle smoke
+//! (`ltm_oracle_smoke`) exercising row/column LSM, out-of-row blobs, all five secondary index
+//! families, OLTP, search, all four spilling analytical operators, and reopen.
 
 use rizzdb_seed as seed;
 
@@ -24,4 +25,27 @@ fn multi_writer_crash_smoke() {
             "seed {s}: index oracle coverage: {stats:?}"
         );
     });
+}
+
+#[test]
+fn ltm_oracle_smoke() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let opts = rizzdb_bench::ltm_oracle::LtmOracleOptions {
+        dir: tmp.path().to_path_buf(),
+        budget_bytes: 2_560 << 10,
+        data_bytes: 4 << 20,
+        oltp_ops: 24,
+        // Debug test binary includes nextest/test harness overhead; the >= 10x data ratio and
+        // tight RSS multiple bound are enforced on the dedicated 64 MiB / 2 GiB release nightly run.
+        max_rss_multiple: 64.0,
+        require_min_ratio: 1.0,
+        require_spills: true,
+        seed: 1,
+    };
+    let report = rizzdb_bench::ltm_oracle::run_ltm_oracle(&opts, &|| 0);
+    assert!(
+        report.passed,
+        "ltm_oracle_smoke failed: {:?}\n{report:#?}",
+        report.failures
+    );
 }

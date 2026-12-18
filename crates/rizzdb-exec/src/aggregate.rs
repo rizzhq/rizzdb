@@ -430,6 +430,9 @@ impl Aggregate {
         }
         let (out, _) = match agg.finish() {
             Ok(v) => v,
+            Err(Error::MemoryBudgetExceeded { .. }) if mem.budget_exceeded() => {
+                return Ok(KernelOutcome::Spill);
+            }
             Err(Error::NumericOverflow) => return Ok(KernelOutcome::Overflow),
             Err(e) => return Err(e),
         };

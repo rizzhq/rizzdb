@@ -478,3 +478,32 @@ fn spill_cleans_up_on_cancellation_and_recovery_sweeps_orphaned_query_spill_file
     assert_no_query_spill_files(&vfs, "recovery sweep of orphaned query-spill file");
     drop(reopened);
 }
+
+#[test]
+fn sparse_int_group_by_spills_when_finish_exceeds_budget() {
+    let vfs = Arc::new(SimVfs::new(4911));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nums (id INT PRIMARY KEY, grp INT NOT NULL, amt INT NOT NULL)",
+    )
+    .unwrap();
+    let vals: Vec<String> = (0..12_000_i64)
+        .map(|i| format!("({i}, {}, {})", i % 6_000, (i * 13) % 1000))
+        .collect();
+    insert_chunked(&engine, "nums", &vals);
+
+    let sql = "SELECT grp, COUNT(*), SUM(amt) FROM nums GROUP BY grp";
+    let mut expected = query_rows(&engine, sql);
+    sort_rows_canonical(&mut expected);
+
+    let pool = QueryMemoryPool::new(512 * 1024);
+    let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+    sort_rows_canonical(&mut got);
+    assert_eq!(got, expected);
+    assert!(
+        spill_bytes > 0 && spill_files > 0,
+        "expected sparse integer GROUP BY to spill (bytes={spill_bytes}, files={spill_files})"
+    );
+    assert_no_query_spill_files(&vfs, sql);
+}
