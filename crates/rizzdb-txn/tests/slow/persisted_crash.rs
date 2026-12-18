@@ -410,6 +410,10 @@ fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
         row_storage: RowStorage::Lsm,
         maintenance: rizzdb_txn::Maintenance::Background { workers: 2 },
         wal_preallocation: rizzdb_txn::WalPreallocation::On,
+        lsm: LsmConfig {
+            stall_timeout: Duration::from_millis(200),
+            ..LsmConfig::standard()
+        },
         ..EngineConfig::default()
     };
     let engine = Engine::create(Arc::clone(&shared_vfs), cfg.clone()).unwrap();
@@ -457,7 +461,7 @@ fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
             Ok(_) => acked.push(i),
             Err(_) => {
                 first_err.get_or_insert(i);
-                if i > first_err.unwrap() + 30 {
+                if i > first_err.unwrap() + 10 {
                     break;
                 }
             }

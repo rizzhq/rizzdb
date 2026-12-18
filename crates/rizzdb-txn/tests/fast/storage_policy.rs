@@ -878,8 +878,9 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
     );
 }
 
-/// Forwards to a worker pool but keeps the checkpoint task idle while `hold` is set, so a test can
-/// build up state that a checkpoint would release (memtables, dirty full-text indexes).
+/// Forwards to a worker pool but keeps checkpoint and index maintenance tasks idle while `hold` is
+/// set, so a test can build up state that a checkpoint or delta flush would release (memtables,
+/// dirty full-text indexes).
 struct HoldCheckpoint {
     pool: Arc<WorkerPool>,
     hold: Arc<AtomicBool>,
@@ -887,7 +888,7 @@ struct HoldCheckpoint {
 
 impl Executor for HoldCheckpoint {
     fn spawn(&self, name: TaskName, mut task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
-        if name == TaskName::Checkpoint {
+        if matches!(name, TaskName::Checkpoint | TaskName::Index(_)) {
             let hold = Arc::clone(&self.hold);
             let gated = move || {
                 if hold.load(Ordering::Acquire) {

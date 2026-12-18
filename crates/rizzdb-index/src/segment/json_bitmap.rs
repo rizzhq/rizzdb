@@ -1811,6 +1811,38 @@ impl JsonBitmapSegmentReader {
         let block = self.read_block(entry)?;
         Ok(block.get(key).cloned())
     }
+
+    /// Point lookup of `(overflow_key, scalar_key)` for one path, reading a shared data block from
+    /// `BlockCache` at most once.
+    pub fn get_path_overflow_and_key(
+        &self,
+        polarity: Polarity,
+        ov_key: &JsonKey,
+        key: &JsonKey,
+    ) -> Result<(Option<Candidates>, Option<Candidates>)> {
+        let dir = self.blocks(polarity);
+        let ov_idx = dir.partition_point(|b| &b.last_key < ov_key);
+        let ov_entry = dir.get(ov_idx).filter(|e| ov_key >= &e.first_key);
+        let key_idx = dir.partition_point(|b| &b.last_key < key);
+        let key_entry = dir.get(key_idx).filter(|e| key >= &e.first_key);
+        match (ov_entry, key_entry) {
+            (Some(oe), Some(_)) if ov_idx == key_idx => {
+                let block = self.read_block(oe)?;
+                Ok((block.get(ov_key).cloned(), block.get(key).cloned()))
+            }
+            (oe, ke) => {
+                let ov = match oe {
+                    Some(e) => self.read_block(e)?.get(ov_key).cloned(),
+                    None => None,
+                };
+                let val = match ke {
+                    Some(e) => self.read_block(e)?.get(key).cloned(),
+                    None => None,
+                };
+                Ok((ov, val))
+            }
+        }
+    }
 }
 
 /// Flushes an in-memory [`JsonBitmapDelta`] into an immutable `.seg` file.
@@ -2274,25 +2306,38 @@ impl JsonBitmapSnapshot {
         let mut ov = self
             .base
             .as_ref()
+            .filter(|b| !b.meta().overflow_any_add.is_empty())
             .map(|b| b.meta().overflow_any_add.clone())
             .unwrap_or_default();
         for d in &self.deltas {
-            ov.and_not_assign(&d.meta().overflow_any_del);
-            ov.or_assign(&d.meta().overflow_any_add);
-            if !d.meta().live_del.is_empty() {
+            if !ov.is_empty() && !d.meta().overflow_any_del.is_empty() {
+                ov.and_not_assign(&d.meta().overflow_any_del);
+            }
+            if !d.meta().overflow_any_add.is_empty() {
+                ov.or_assign(&d.meta().overflow_any_add);
+            }
+            if !ov.is_empty() && !d.meta().live_del.is_empty() {
                 ov.and_not_assign(&d.meta().live_del);
             }
         }
         for f in &self.frozen {
-            ov.and_not_assign_pbitmap(&f.overflow_any_del);
-            ov.or_assign_pbitmap(&f.overflow_any_add);
-            if !f.live_del.is_empty() {
+            if !ov.is_empty() && !f.overflow_any_del.is_empty() {
+                ov.and_not_assign_pbitmap(&f.overflow_any_del);
+            }
+            if !f.overflow_any_add.is_empty() {
+                ov.or_assign_pbitmap(&f.overflow_any_add);
+            }
+            if !ov.is_empty() && !f.live_del.is_empty() {
                 ov.and_not_assign_pbitmap(&f.live_del);
             }
         }
-        ov.and_not_assign_pbitmap(&self.active.overflow_any_del);
-        ov.or_assign_pbitmap(&self.active.overflow_any_add);
-        if !self.active.live_del.is_empty() {
+        if !ov.is_empty() && !self.active.overflow_any_del.is_empty() {
+            ov.and_not_assign_pbitmap(&self.active.overflow_any_del);
+        }
+        if !self.active.overflow_any_add.is_empty() {
+            ov.or_assign_pbitmap(&self.active.overflow_any_add);
+        }
+        if !ov.is_empty() && !self.active.live_del.is_empty() {
             ov.and_not_assign_pbitmap(&self.active.live_del);
         }
         ov
@@ -2338,8 +2383,9 @@ impl JsonBitmapSnapshot {
         Ok(bm)
     }
 
-    /// Conservative union of scalar type bits present across `base + deltas + frozen + active`
-    /// for `path` (reads only block directory metadata and in-memory deltas, zero data blocks).
+    /// Conservative union of scalar and overflow type bits present across
+    /// `base + deltas + frozen + active` for `path` (reads only block directory metadata and
+    /// in-memory deltas, zero data blocks).
     fn path_type_mask(&self, path: &str) -> u8 {
         let mut mask = 0u8;
         if let Some(b) = &self.base {
@@ -2373,6 +2419,94 @@ impl JsonBitmapSnapshot {
         Ok(unc)
     }
 
+    /// Exact `(key_hits_at_upper, path_uncertain_at_upper)` for one `(path, scalar)` key, reusing
+    /// one `BlockCache` lookup per segment when overflow and scalar share a block.
+    fn effective_key_and_uncertain(
+        &self,
+        path: &str,
+        key: &JsonKey,
+    ) -> Result<(Candidates, Candidates)> {
+        let ov_key = JsonKey::overflow(path);
+        let mut unc = self.overflow_any_at_upper();
+        let (mut path_ov, mut bm) = match &self.base {
+            Some(b) => {
+                let (ov, val) = b.get_path_overflow_and_key(Polarity::Add, &ov_key, key)?;
+                (ov.unwrap_or_default(), val.unwrap_or_default())
+            }
+            None => (Candidates::new(), Candidates::new()),
+        };
+        for d in &self.deltas {
+            let (ov_del, k_del) = d.get_path_overflow_and_key(Polarity::Del, &ov_key, key)?;
+            if let Some(del) = ov_del {
+                path_ov.and_not_assign(&del);
+            }
+            if let Some(del) = k_del {
+                bm.and_not_assign(&del);
+            }
+            let (ov_add, k_add) = d.get_path_overflow_and_key(Polarity::Add, &ov_key, key)?;
+            if let Some(add) = ov_add {
+                path_ov.or_assign(&add);
+            }
+            if let Some(add) = k_add {
+                bm.or_assign(&add);
+            }
+            if !d.meta().live_del.is_empty() {
+                if !path_ov.is_empty() {
+                    path_ov.and_not_assign(&d.meta().live_del);
+                }
+                if !bm.is_empty() {
+                    bm.and_not_assign(&d.meta().live_del);
+                }
+            }
+        }
+        for f in &self.frozen {
+            if let Some(del) = f.del.get(&ov_key) {
+                path_ov.and_not_assign_pbitmap(del);
+            }
+            if let Some(add) = f.add.get(&ov_key) {
+                path_ov.or_assign_pbitmap(add);
+            }
+            if let Some(del) = f.del.get(key) {
+                bm.and_not_assign_pbitmap(del);
+            }
+            if let Some(add) = f.add.get(key) {
+                bm.or_assign_pbitmap(add);
+            }
+            if !f.live_del.is_empty() {
+                if !path_ov.is_empty() {
+                    path_ov.and_not_assign_pbitmap(&f.live_del);
+                }
+                if !bm.is_empty() {
+                    bm.and_not_assign_pbitmap(&f.live_del);
+                }
+            }
+        }
+        if let Some(del) = self.active.del.get(&ov_key) {
+            path_ov.and_not_assign_pbitmap(del);
+        }
+        if let Some(add) = self.active.add.get(&ov_key) {
+            path_ov.or_assign_pbitmap(add);
+        }
+        if let Some(del) = self.active.del.get(key) {
+            bm.and_not_assign_pbitmap(del);
+        }
+        if let Some(add) = self.active.add.get(key) {
+            bm.or_assign_pbitmap(add);
+        }
+        if !self.active.live_del.is_empty() {
+            if !path_ov.is_empty() {
+                path_ov.and_not_assign_pbitmap(&self.active.live_del);
+            }
+            if !bm.is_empty() {
+                bm.and_not_assign_pbitmap(&self.active.live_del);
+            }
+        }
+        if !path_ov.is_empty() {
+            unc.or_assign(&path_ov);
+        }
+        Ok((bm, unc))
+    }
+
     /// Collects exact effective bitmaps at `self.upper` for every scalar value of `path` matching
     /// `predicate`, applying `base -> deltas -> frozen -> active` chronologically per value so
     /// deletions cancel cleanly.
@@ -2381,6 +2515,28 @@ impl JsonBitmapSnapshot {
         path: &str,
         predicate: impl Fn(&Value) -> bool,
     ) -> Result<Candidates> {
+        let has_overlays = !self.deltas.is_empty()
+            || !self.frozen.is_empty()
+            || !self.active.live_del.is_empty()
+            || self.active.path_add_entries(path).next().is_some()
+            || self.active.path_del_entries(path).next().is_some();
+        if !has_overlays {
+            let mut hits = Candidates::new();
+            if let Some(b) = &self.base {
+                for entry in b.blocks_for_path(Polarity::Add, path) {
+                    let block = b.read_block(entry)?;
+                    for (k, bm) in block.entries_for_path(path) {
+                        if let JsonSubKey::Scalar(v) = &k.sub
+                            && predicate(v)
+                        {
+                            hits.or_assign(bm);
+                        }
+                    }
+                }
+            }
+            return Ok(hits);
+        }
+
         let mut by_val: BTreeMap<Value, Candidates> = BTreeMap::new();
 
         if let Some(b) = &self.base {
@@ -2478,19 +2634,36 @@ impl JsonBitmapSnapshot {
     /// rules exactly).
     pub fn match_values(&self, path: &str, values: &[Value]) -> Result<(Candidates, Candidates)> {
         let path = normalize_json_path(path);
-        let uncertain = self.path_uncertain_at_upper(path)?;
         if values.is_empty() {
-            return Ok((Candidates::new(), uncertain));
+            return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
         }
         let type_mask = self.path_type_mask(path);
-        let mut hits = Candidates::new();
+        if values.len() == 1 {
+            let v = &values[0];
+            let no_extra = match v {
+                Value::Float64(_) => (type_mask & TYPE_INT64) == 0,
+                Value::Text(_) => (type_mask & !TYPE_TEXT) == 0,
+                _ => true,
+            };
+            if no_extra {
+                return self.effective_key_and_uncertain(path, &JsonKey::scalar(path, v.clone()));
+            }
+        }
+        let uncertain = self.path_uncertain_at_upper(path)?;
+        if type_mask == 0 {
+            return Ok((Candidates::new(), uncertain));
+        }
+        let mut hits: Option<Candidates> = None;
         let mut need_text_coercion: Vec<&Value> = Vec::new();
         let mut need_float_i64_ranges: Vec<(i64, i64, rizzdb_core::F64)> = Vec::new();
 
         for v in values {
             let key = JsonKey::scalar(path, v.clone());
             let bm = self.effective_key_at_upper(&key)?;
-            hits.or_assign(&bm);
+            match &mut hits {
+                Some(acc) => acc.or_assign(&bm),
+                None => hits = Some(bm),
+            }
             match v {
                 Value::Float64(f) if (type_mask & TYPE_INT64) != 0 => {
                     if let Some((lo, hi)) = rizzdb_core::f64_rounding_i64_range(*f) {
@@ -2500,7 +2673,9 @@ impl JsonBitmapSnapshot {
                                     path,
                                     Value::Int64(lo),
                                 ))?;
-                                hits.or_assign(&bm);
+                                if let Some(acc) = &mut hits {
+                                    acc.or_assign(&bm);
+                                }
                             }
                         } else {
                             need_float_i64_ranges.push((lo, hi, *f));
@@ -2514,6 +2689,7 @@ impl JsonBitmapSnapshot {
             }
         }
 
+        let mut hits = hits.unwrap_or_default();
         if !need_float_i64_ranges.is_empty() || !need_text_coercion.is_empty() {
             let extra = self.collect_matching_path_values(path, |k| {
                 if let Value::Int64(iv) = k
@@ -2546,17 +2722,24 @@ impl JsonBitmapSnapshot {
         range: &ValueRange,
     ) -> Result<(Candidates, Candidates)> {
         let path = normalize_json_path(path);
-        let uncertain = self.path_uncertain_at_upper(path)?;
         let type_mask = self.path_type_mask(path);
         if type_mask == 0 {
-            return Ok((Candidates::new(), uncertain));
+            return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
         }
 
         match target_type {
             DataType::Int64 => {
                 if (type_mask & TYPE_INT64) == 0 {
-                    return Ok((Candidates::new(), uncertain));
+                    return Ok((Candidates::new(), self.path_uncertain_at_upper(path)?));
                 }
+                if let (Bound::Included(lo), Bound::Included(hi)) = (&range.lower, &range.upper)
+                    && lo == hi
+                    && matches!(lo, Value::Int64(_))
+                {
+                    return self
+                        .effective_key_and_uncertain(path, &JsonKey::scalar(path, lo.clone()));
+                }
+                let uncertain = self.path_uncertain_at_upper(path)?;
                 let lo = match &range.lower {
                     Bound::Unbounded => Bound::Included(Value::Int64(i64::MIN)),
                     Bound::Included(v) => Bound::Included(v.clone()),
@@ -2576,6 +2759,7 @@ impl JsonBitmapSnapshot {
                 Ok((hits, uncertain))
             }
             DataType::Bool => {
+                let uncertain = self.path_uncertain_at_upper(path)?;
                 if (type_mask & TYPE_BOOL) == 0 {
                     return Ok((Candidates::new(), uncertain));
                 }
@@ -2591,6 +2775,14 @@ impl JsonBitmapSnapshot {
             }
             DataType::Text => {
                 if (type_mask & !TYPE_TEXT) == 0 {
+                    if let (Bound::Included(lo), Bound::Included(hi)) = (&range.lower, &range.upper)
+                        && lo == hi
+                        && matches!(lo, Value::Text(_))
+                    {
+                        return self
+                            .effective_key_and_uncertain(path, &JsonKey::scalar(path, lo.clone()));
+                    }
+                    let uncertain = self.path_uncertain_at_upper(path)?;
                     if lower_exceeds_upper(&range.lower, &range.upper) {
                         return Ok((Candidates::new(), uncertain));
                     }
@@ -2599,6 +2791,7 @@ impl JsonBitmapSnapshot {
                     })?;
                     Ok((hits, uncertain))
                 } else {
+                    let uncertain = self.path_uncertain_at_upper(path)?;
                     let hits = self.collect_matching_path_values(path, |k| {
                         let coerced = coerce_shredded_scalar(k, DataType::Text);
                         coerced != Value::Null
@@ -2608,13 +2801,14 @@ impl JsonBitmapSnapshot {
                 }
             }
             DataType::Float64 => {
+                let uncertain = self.path_uncertain_at_upper(path)?;
                 let hits = self.collect_matching_path_values(path, |k| {
                     let coerced = coerce_shredded_scalar(k, DataType::Float64);
                     coerced != Value::Null && value_in_range(&coerced, &range.lower, &range.upper)
                 })?;
                 Ok((hits, uncertain))
             }
-            _ => Ok((Candidates::new(), uncertain)),
+            _ => Ok((Candidates::new(), self.path_uncertain_at_upper(path)?)),
         }
     }
 
