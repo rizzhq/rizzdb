@@ -959,9 +959,8 @@ impl<'e> Txn<'e> {
         }
         let ids = sorted_ids(ids);
         let ixs = self.ordered_of(t)?;
-        let cache_preimages = self.spilled.is_none()
-            && (self.engine.bitmap_segments.has_table_indexes(t)
-                || self.engine.json_bitmaps.has_table_indexes(t));
+        let cache_preimages =
+            self.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t);
         let conform = Conformer::of(&def);
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
@@ -1220,10 +1219,7 @@ impl<'e> Txn<'e> {
                     write_checked = true;
                 }
                 self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs)?;
-                if self.spilled.is_none()
-                    && (self.engine.bitmap_segments.has_table_indexes(t)
-                        || self.engine.json_bitmaps.has_table_indexes(t))
-                {
+                if self.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t) {
                     self.delete_preimages.insert((t, id), current);
                 }
                 affected += 1;
@@ -1351,8 +1347,7 @@ impl<'e> Txn<'e> {
         )?;
         let key = self.def_of(t)?.key_of(&current);
         let preimage = if prev_len.is_some()
-            && (self.engine.bitmap_segments.has_table_indexes(t)
-                || self.engine.json_bitmaps.has_table_indexes(t))
+            && self.engine.bitmap_segments.has_table_indexes(t)
             && !self.has_write(t, id)?
         {
             Some(current)

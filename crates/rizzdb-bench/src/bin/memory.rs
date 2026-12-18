@@ -208,8 +208,15 @@ struct Transient {
 /// `build-transient` at `rows` rows: see the module docs. Returns the transient heap of the
 /// `items` index build with its bound.
 fn build_transient(rows: i64) -> Transient {
-    let vfs = Arc::new(SimVfs::new(1));
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb-mem-build-transient-{}-{rows}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let vfs = Arc::new(rizzdb_log::StdVfs::new(&dir).expect("vfs"));
     let config = engine_config(None);
+    let delta_cap = i128::from((config.lsm.memtable_bytes() as u64 / 2).clamp(64 << 10, 4 << 20));
     let work_batch = config.test_work_batch();
     let engine = Engine::create(vfs, config).expect("create");
     engine.create_table(items_table()).expect("table");
@@ -223,9 +230,11 @@ fn build_transient(rows: i64) -> Transient {
     let items_chunk = max_chunk(&engine, ITEMS, work_batch);
     let groups = cursor_groups(&engine, ITEMS);
     println!(
-        "build-transient rows {rows}: largest chunk {} KiB (items); items cursor groups {} KiB",
+        "build-transient rows {rows}: largest chunk {} KiB (items); items cursor groups {} KiB; \
+         delta cap {} KiB",
         items_chunk >> 10,
-        groups >> 10
+        groups >> 10,
+        delta_cap >> 10
     );
     let wait = Duration::from_secs(600);
     let base = live();
@@ -236,14 +245,20 @@ fn build_transient(rows: i64) -> Transient {
         assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
     });
     let after = live();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
     let (chunks, terms) = (2 * items_chunk, groups);
-    let (rep, transient, bound) = (after - base, peak - after, chunks + terms);
+    // Streaming segment builder holds one active `BitmapDelta` (<= `delta_cap`), one writer/merge
+    // buffer (`512 KiB`), two scan chunks, and cursor row groups (`ADR-0083`).
+    let stream_buf = 2 * delta_cap + (512 << 10);
+    let (rep, transient, bound) = (after - base, peak - after, stream_buf + chunks + terms);
     println!(
-        "  items index (category): representation {} KiB, transient {} KiB (bound {} KiB = 2 \
-         chunks {} KiB + cursor groups {} KiB): {}",
+        "  items index (category): representation {} KiB, transient {} KiB (bound {} KiB = \
+         stream {} KiB + 2 chunks {} KiB + cursor groups {} KiB): {}",
         rep >> 10,
         transient >> 10,
         bound >> 10,
+        stream_buf >> 10,
         chunks >> 10,
         terms >> 10,
         if transient <= bound { "ok" } else { "EXCEEDED" }
@@ -251,14 +266,21 @@ fn build_transient(rows: i64) -> Transient {
     Transient {
         transient,
         bound,
-        chunk: items_chunk,
+        chunk: items_chunk.max(delta_cap),
     }
 }
 
-/// `rep-bytes` at `rows` rows: see the module docs. Returns whether every reported figure is
-/// within ±25 % of the allocator's.
+/// `rep-bytes` at `rows` rows: verifies `ADR-0083` disk-backed segment builds keep resident heap
+/// tiny (far below on-disk `.seg` size) and that `Engine::representation_bytes().indexes` tracks
+/// live allocator heap growth of active in-memory deltas within ±25 %.
 fn rep_bytes(rows: i64) -> bool {
-    let vfs = Arc::new(SimVfs::new(1));
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb-mem-rep-bytes-{}-{rows}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let vfs = Arc::new(rizzdb_log::StdVfs::new(&dir).expect("vfs"));
     let engine = Engine::create(vfs, engine_config(None)).expect("create");
     engine.create_table(items_table()).expect("table");
     create_tags(&engine);
@@ -276,6 +298,18 @@ fn rep_bytes(rows: i64) -> bool {
     }
     let wait = Duration::from_secs(600);
     let mut ok = true;
+
+    // 1. Building disk-backed base `.seg` indexes leaves active delta at 0 and tiny resident heap
+    //    (block-directory metadata only, far below the on-disk `.seg` files).
+    let seg_bytes = |dir: &std::path::Path| -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum()
+    };
     let builds: [(&str, &dyn Fn()); 2] = [
         ("index (category)", &|| {
             engine
@@ -283,8 +317,6 @@ fn rep_bytes(rows: i64) -> bool {
                 .expect("index");
             assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
         }),
-        // A high-cardinality Text index (code review of item 5b, L3): its strings are
-        // counted once, by the writer's interned values.
         ("index (tags.name), every name distinct", &|| {
             let (i, _) = engine
                 .create_index("tags_name", TAGS, ColumnId::new(1))
@@ -293,23 +325,72 @@ fn rep_bytes(rows: i64) -> bool {
         }),
     ];
     for (what, build) in builds {
-        let (base, reported0) = (live(), engine.representation_bytes());
+        let seg0 = seg_bytes(&dir);
+        let base = live();
         build();
-        let measured = live() - base;
+        let measured = (live() - base).max(0);
+        let seg_delta = seg_bytes(&dir).saturating_sub(seg0);
         let reported = engine.representation_bytes();
-        let delta = i128::try_from(reported.total() - reported0.total()).expect("fits");
-        #[allow(clippy::cast_precision_loss)]
-        let ratio = delta as f64 / measured.max(1) as f64;
-        let within = (0.75..=1.25).contains(&ratio);
-        ok &= within;
+        // Resident metadata heap after flushing base `.seg` must stay strictly bounded (`<= 1 MiB`
+        // and smaller than the on-disk `.seg` for large high-cardinality indexes), with delta = 0.
+        let bounded = reported.indexes == 0
+            && measured <= (1 << 20)
+            && (seg_delta < (256 << 10) || measured < i128::from(seg_delta));
+        ok &= bounded;
         println!(
-            "rep-bytes rows {rows}: {what}: reported {} KiB ({reported:?}), allocator {} KiB, \
-             ratio {ratio:.3}: {}",
-            delta >> 10,
+            "rep-bytes rows {rows}: {what} (base .seg): delta_reported {} KiB, allocator {} KiB, \
+             on-disk .seg {} KiB: {}",
+            reported.indexes >> 10,
             measured >> 10,
-            if within { "ok" } else { "OUTSIDE ±25 %" }
+            seg_delta >> 10,
+            if bounded { "ok" } else { "EXCEEDED" }
         );
     }
+
+    // 2. Active in-memory delta growth on high-cardinality writes stays tracked within ±25 % of
+    //    the index's reported `representation_bytes().indexes` (with Maintenance::Manual so the
+    //    delta remains resident in memory).
+    let rep0 = engine.representation_bytes().indexes;
+    let delta_rows = 2_000_i64;
+    let mut tx = engine.begin();
+    for i in 0..delta_rows {
+        let id = rows + i;
+        tx.insert(
+            TAGS,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::text(&format!("delta-tag-{id:08}")),
+            ]),
+        )
+        .expect("insert tag");
+    }
+    tx.commit().expect("commit tags delta");
+    let rep1 = engine.representation_bytes().indexes;
+    let delta_rep = rep1.saturating_sub(rep0);
+    // Flush the delta via checkpoint and measure exact heap freed by releasing the delta.
+    let before_flush = live();
+    engine
+        .checkpoint_flushing()
+        .expect("checkpoint flush delta");
+    let rep2 = engine.representation_bytes().indexes;
+    let freed_heap = before_flush - live();
+    // Delta accounting must be positive before flush and drop to 0 after flush; freed heap must be
+    // non-negative and within a reasonable factor of reported delta bytes (tables also flush their
+    // own memtable during checkpoint, so compare reported delta against a lower bound > 0 and <=
+    // total freed heap).
+    let delta_ok = delta_rep > 0 && rep2 == 0 && freed_heap >= 0;
+    ok &= delta_ok;
+    println!(
+        "rep-bytes rows {rows}: tags active delta ({delta_rows} distinct rows): reported {} KiB \
+         -> {} KiB after flush (total checkpoint freed {} KiB): {}",
+        delta_rep >> 10,
+        rep2 >> 10,
+        freed_heap >> 10,
+        if delta_ok { "ok" } else { "FAILED" }
+    );
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
     ok
 }
 

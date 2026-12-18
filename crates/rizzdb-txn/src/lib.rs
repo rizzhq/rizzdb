@@ -1900,6 +1900,30 @@ impl EngineInner {
             },
             || {
                 section.mark(anatomy::CommitPhase::Authority);
+                let has_sync = !bitmap_deltas.is_empty()
+                    || !jbm_deltas.is_empty()
+                    || !fts_deltas.by_index.is_empty()
+                    || !fts_deltas.prebuilt_deltas.is_empty();
+                let sync_started = has_sync.then(|| self.config.clock.now());
+                let sync_muts: u64 = bitmap_deltas
+                    .by_index
+                    .iter()
+                    .map(|(_, c, _)| c.len() as u64)
+                    .sum::<u64>()
+                    .saturating_add(
+                        jbm_deltas
+                            .by_index
+                            .iter()
+                            .map(|(_, c)| c.len() as u64)
+                            .sum(),
+                    )
+                    .saturating_add(
+                        fts_deltas
+                            .by_index
+                            .iter()
+                            .map(|(_, c)| c.len() as u64)
+                            .sum(),
+                    );
                 let (r, m) = self
                     .bitmap_segments
                     .apply_prepared(commit_ts, bitmap_deltas);
@@ -1911,6 +1935,23 @@ impl EngineInner {
                 let (rf, mf) = self.fts.apply_prepared(commit_ts, fts_deltas);
                 retired_fts = rf;
                 needs_maint |= mf;
+                if let Some(t0) = sync_started {
+                    let nanos =
+                        u64::try_from(self.config.clock.now().saturating_since(t0).as_nanos())
+                            .unwrap_or(u64::MAX);
+                    self.reps
+                        .sync_stats
+                        .applies
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.reps
+                        .sync_stats
+                        .apply_mutations
+                        .fetch_add(sync_muts, std::sync::atomic::Ordering::Relaxed);
+                    self.reps
+                        .sync_stats
+                        .apply_nanos
+                        .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+                }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);

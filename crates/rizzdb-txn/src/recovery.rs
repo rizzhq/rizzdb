@@ -213,6 +213,9 @@ pub(crate) struct EngineReplay<'a> {
     vfs: &'a dyn Vfs,
     seg_cache: Arc<dyn SegmentCache>,
     max_delta_bytes: u64,
+    /// Spill threshold for derived index deltas during WAL replay (scaled with `memory_budget`
+    /// so recovery avoids fragmenting disk space with many tiny unmerged `.seg` files).
+    replay_spill_bytes: u64,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
     checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
     tables: BTreeMap<TableId, RecoveredTable>,
@@ -401,6 +404,8 @@ impl<'a> EngineReplay<'a> {
         let seg_cache: Arc<dyn SegmentCache> = Arc::new(BlockCacheAdapter(env.cache.clone()));
         let max_delta_bytes =
             ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
+        let replay_spill_bytes =
+            max_delta_bytes.max((config.lsm.memory_budget / 2).min(128 * 1024 * 1024));
         let mut derived = DerivedReport::default();
         let mut bitmap_segs = BTreeMap::new();
         let mut uncreated_bitmap_segments = BTreeMap::new();
@@ -503,6 +508,7 @@ impl<'a> EngineReplay<'a> {
             vfs,
             seg_cache,
             max_delta_bytes,
+            replay_spill_bytes,
             checkpointer,
             tables,
             last_mutation: BTreeMap::new(),
@@ -1166,7 +1172,7 @@ impl ReplayTarget for EngineReplay<'_> {
                         seg.delta.apply_batch(ts, &changes);
                         seg.replayed = true;
                         seg.upper = seg.upper.max(ts);
-                        if seg.delta.approx_bytes() >= self.max_delta_bytes {
+                        if seg.delta.approx_bytes() >= self.replay_spill_bytes {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
@@ -1178,7 +1184,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     && seg.spilled.is_empty()
                                     && seg.delta.live_del.is_empty()
                                     && seg.delta.positions.iter().all(|p| p.del.is_empty());
-                                let seg_ref = flush_delta_to_segment(
+                                match flush_delta_to_segment(
                                     self.vfs,
                                     fid,
                                     seg.def.id,
@@ -1188,19 +1194,42 @@ impl ReplayTarget for EngineReplay<'_> {
                                     as_base,
                                     seg.lower,
                                     ts,
-                                )?;
-                                let expect = BitmapSegmentExpect {
-                                    def: seg.def.clone(),
-                                    positions: seg.positions.clone(),
-                                };
-                                let seg_reader = Arc::new(BitmapSegmentReader::open(
-                                    self.vfs,
-                                    &seg_ref,
-                                    &expect,
-                                    Arc::clone(&self.seg_cache),
-                                )?);
-                                seg.spilled.push((seg_ref, seg_reader));
-                                seg.delta = BitmapDelta::empty(seg.positions.len());
+                                ) {
+                                    Ok(seg_ref) => {
+                                        let expect = BitmapSegmentExpect {
+                                            def: seg.def.clone(),
+                                            positions: seg.positions.clone(),
+                                        };
+                                        match BitmapSegmentReader::open(
+                                            self.vfs,
+                                            &seg_ref,
+                                            &expect,
+                                            Arc::clone(&self.seg_cache),
+                                        ) {
+                                            Ok(r) => {
+                                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                                seg.delta = BitmapDelta::empty(seg.positions.len());
+                                            }
+                                            Err(e) => {
+                                                let _ = self.vfs.remove(&file_name(
+                                                    fid,
+                                                    FileKind::IndexSegment,
+                                                ));
+                                                if !matches!(e, Error::Io { .. }) {
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = self
+                                            .vfs
+                                            .remove(&file_name(fid, FileKind::IndexSegment));
+                                        if !matches!(e, Error::Io { .. }) {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1331,7 +1360,7 @@ impl ReplayTarget for EngineReplay<'_> {
                     }
                     if !changes.is_empty() {
                         seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.max_delta_bytes {
+                        if seg.active.approx_bytes() >= self.replay_spill_bytes {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
@@ -1344,7 +1373,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     && seg.active.live_del.is_empty()
                                     && seg.active.overflow_any_del.is_empty()
                                     && seg.active.del.is_empty();
-                                let seg_ref = flush_json_delta_to_segment(
+                                match flush_json_delta_to_segment(
                                     self.vfs,
                                     fid,
                                     seg.def.id,
@@ -1354,21 +1383,44 @@ impl ReplayTarget for EngineReplay<'_> {
                                     as_base,
                                     seg.lower,
                                     ts,
-                                )?;
-                                let expect = JsonSegmentExpect {
-                                    index: seg.def.id,
-                                    table: seg.def.table,
-                                    column: seg.column,
-                                    is_base: seg_ref.is_base,
-                                };
-                                let seg_reader = Arc::new(JsonBitmapSegmentReader::open(
-                                    self.vfs,
-                                    &seg_ref,
-                                    &expect,
-                                    Arc::clone(&self.seg_cache),
-                                )?);
-                                seg.spilled.push((seg_ref, seg_reader));
-                                seg.active = JsonBitmapDelta::empty();
+                                ) {
+                                    Ok(seg_ref) => {
+                                        let expect = JsonSegmentExpect {
+                                            index: seg.def.id,
+                                            table: seg.def.table,
+                                            column: seg.column,
+                                            is_base: seg_ref.is_base,
+                                        };
+                                        match JsonBitmapSegmentReader::open(
+                                            self.vfs,
+                                            &seg_ref,
+                                            &expect,
+                                            Arc::clone(&self.seg_cache),
+                                        ) {
+                                            Ok(r) => {
+                                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                                seg.active = JsonBitmapDelta::empty();
+                                            }
+                                            Err(e) => {
+                                                let _ = self.vfs.remove(&file_name(
+                                                    fid,
+                                                    FileKind::IndexSegment,
+                                                ));
+                                                if !matches!(e, Error::Io { .. }) {
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = self
+                                            .vfs
+                                            .remove(&file_name(fid, FileKind::IndexSegment));
+                                        if !matches!(e, Error::Io { .. }) {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1574,7 +1626,7 @@ impl ReplayTarget for EngineReplay<'_> {
                     }
                     if !changes.is_empty() {
                         seg.active.apply_batch(ts, &changes);
-                        if seg.active.approx_bytes() >= self.max_delta_bytes {
+                        if seg.active.approx_bytes() >= self.replay_spill_bytes {
                             let can_spill = {
                                 let (c, _rank) = lock_manifest(self.checkpointer);
                                 c.next_id().get() < c.current().next_file_id.get()
@@ -1586,7 +1638,7 @@ impl ReplayTarget for EngineReplay<'_> {
                                     && seg.spilled.is_empty()
                                     && seg.active.deleted.is_empty()
                                     && seg.active.doc_count_delta >= 0;
-                                let seg_ref = flush_fts_delta_to_segment(
+                                match flush_fts_delta_to_segment(
                                     self.vfs,
                                     fid,
                                     seg.def.id,
@@ -1596,21 +1648,44 @@ impl ReplayTarget for EngineReplay<'_> {
                                     as_base,
                                     seg.lower,
                                     ts,
-                                )?;
-                                let expect = FtsSegmentExpect {
-                                    index: seg.def.id,
-                                    table: seg.def.table,
-                                    columns: seg.columns.clone(),
-                                    is_base: seg_ref.is_base,
-                                };
-                                let seg_reader = Arc::new(FtsSegmentReader::open(
-                                    self.vfs,
-                                    &seg_ref,
-                                    &expect,
-                                    Arc::clone(&self.seg_cache),
-                                )?);
-                                seg.spilled.push((seg_ref, seg_reader));
-                                seg.active = FtsDelta::empty();
+                                ) {
+                                    Ok(seg_ref) => {
+                                        let expect = FtsSegmentExpect {
+                                            index: seg.def.id,
+                                            table: seg.def.table,
+                                            columns: seg.columns.clone(),
+                                            is_base: seg_ref.is_base,
+                                        };
+                                        match FtsSegmentReader::open(
+                                            self.vfs,
+                                            &seg_ref,
+                                            &expect,
+                                            Arc::clone(&self.seg_cache),
+                                        ) {
+                                            Ok(r) => {
+                                                seg.spilled.push((seg_ref, Arc::new(r)));
+                                                seg.active = FtsDelta::empty();
+                                            }
+                                            Err(e) => {
+                                                let _ = self.vfs.remove(&file_name(
+                                                    fid,
+                                                    FileKind::IndexSegment,
+                                                ));
+                                                if !matches!(e, Error::Io { .. }) {
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = self
+                                            .vfs
+                                            .remove(&file_name(fid, FileKind::IndexSegment));
+                                        if !matches!(e, Error::Io { .. }) {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1668,9 +1743,20 @@ pub(crate) fn open(
         config.durable.segment_size
     };
     let spill_unit = spilling.then(|| (config.lsm.memtable_bytes() as u64 / 4).max(1));
+    let mut pre_replay_orphans = Vec::new();
     let leased = {
         let (mut c, _rank) = lock_manifest(&manifest);
-        extend_lease_before_replay(&plan, &mut c, spill_unit)?
+        let leased = extend_lease_before_replay(&plan, &mut c, spill_unit)?;
+        if leased && !plan.newer_manifest_exists {
+            // `extend_lease_before_replay` durably installed a new manifest (`ADR-0018`), so dead
+            // pre-crash orphans and `.tmp` leftovers can be reclaimed before WAL replay writes
+            // new runs or index segments (preserving headroom after an `ENOSPC` crash).
+            let _ = c.remove_leftovers(plan.names());
+            if let Ok(removed) = c.remove_orphans() {
+                pre_replay_orphans = removed;
+            }
+        }
+        leased
     };
     // Account for WAL replay's active segment buffer and replay working state against
     // `MemoryManager` (`MaintenanceRecovery`) so evictable caches shrink proportionally during
@@ -1717,6 +1803,61 @@ pub(crate) fn open(
         .into_iter()
         .map(|(id, t)| (id, t.table))
         .collect();
+
+    // Step 5a: when both table replay checkpointing and live derived indexes are present,
+    // persist the tables first and immediately reclaim WAL segments already covered by
+    // `min(tables=visible_ts, existing_index_segments)`. This frees obsolete WAL space before
+    // derived index deltas write new `.seg` files (critical after an `ENOSPC` crash).
+    let has_live_derived = replayed.meta.indexes.iter().any(|(&id, (def, _))| {
+        !replayed.meta.lifecycle.index_dropped.contains_key(&id)
+            && !replayed.meta.lifecycle.index_failed.contains_key(&id)
+            && tables.contains_key(&def.table)
+            && matches!(
+                def.kind,
+                rizzdb_core::IndexKind::Bitmap { .. }
+                    | rizzdb_core::IndexKind::JsonBitmap { .. }
+                    | rizzdb_core::IndexKind::Fulltext { .. }
+            )
+    });
+    let mut manifest_updated = false;
+    let mut tables_persisted = false;
+    if needed && has_live_derived {
+        let header = replayed.meta.clone();
+        let captured = tables
+            .iter()
+            .map(|(&id, t)| {
+                let next_sequence = header.tables.get(&id).map_or(0, |t| t.next_sequence);
+                CapturedTable {
+                    id,
+                    table: (*t).clone(),
+                    ticket: t.durable.begin_checkpoint(header.visible_ts, next_sequence),
+                }
+            })
+            .collect();
+        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
+        write_and_install_with_bitmaps(
+            &manifest,
+            &vfs,
+            &capture,
+            None,
+            None,
+            None,
+            None,
+            false,
+            visible_ts,
+            Vec::new(),
+        )?;
+        tables_persisted = true;
+        manifest_updated = true;
+        if replayed.truncated.is_none()
+            && let Ok(segs) = rizzdb_log::wal::list_segments(vfs.as_ref())
+        {
+            let seg_list = rizzdb_log::wal::SegmentList::new(segs);
+            let (mut c, _rank) = lock_manifest(&manifest);
+            c.set_segments(seg_list);
+            c.cleanup();
+        }
+    }
 
     // Finalize every live bitmap index: flush replayed deltas to `.seg` (no full rebuild) or
     // build a fresh base `.seg` for any index absent from `manifest.index_segments` (mid-CREATE
@@ -2175,7 +2316,7 @@ pub(crate) fn open(
                     && !has_deltas
                     && seg.active.deleted.is_empty()
                     && seg.active.doc_count_delta >= 0;
-                let seg_ref = match flush_fts_delta_to_segment(
+                match flush_fts_delta_to_segment(
                     vfs.as_ref(),
                     fid,
                     idx_id,
@@ -2186,7 +2327,59 @@ pub(crate) fn open(
                     visible_ts,
                     visible_ts,
                 ) {
-                    Ok(r) => r,
+                    Ok(seg_ref) => {
+                        staged_seg_files.push(fid);
+                        let expect = FtsSegmentExpect {
+                            index: idx_id,
+                            table: def.table,
+                            columns: columns.clone(),
+                            is_base: seg_ref.is_base,
+                        };
+                        let seg_reader = match FtsSegmentReader::open(
+                            vfs.as_ref(),
+                            &seg_ref,
+                            &expect,
+                            Arc::clone(&seg_cache),
+                        ) {
+                            Ok(r) => Arc::new(r),
+                            Err(e) => {
+                                drop(seg);
+                                drop(fts_segs);
+                                drop(recovered_fts);
+                                drop(recovered_json_bitmaps);
+                                drop(recovered_bitmaps);
+                                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                                return Err(e);
+                            }
+                        };
+                        bytes_written = bytes_written.saturating_add(seg_ref.file.len);
+                        if seg_ref.is_base {
+                            seg.base = Some(seg_reader);
+                        } else {
+                            seg.deltas.push(seg_reader);
+                        }
+                        seg.active = FtsDelta::empty();
+                        seg.replay_from = visible_ts;
+                        extra_ops.push(EditOp::IndexSegments {
+                            index: idx_id,
+                            edit: IndexSegmentsEdit::Flush {
+                                table: def.table,
+                                family: IndexSegmentFamily::Fulltext,
+                                segment: seg_ref,
+                                replay_from: visible_ts,
+                            },
+                        });
+                    }
+                    Err(e)
+                        if matches!(e, Error::Io { .. })
+                            && !replayed.torn_tail
+                            && replayed.truncated.is_none() =>
+                    {
+                        // Tight-disk recovery (e.g. after ENOSPC): leave the replayed delta
+                        // resident in memory and keep `seg.replay_from` unchanged so its WAL
+                        // segments stay retained until background maintenance flushes it.
+                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                    }
                     Err(e) => {
                         drop(seg);
                         drop(fts_segs);
@@ -2197,48 +2390,7 @@ pub(crate) fn open(
                         cleanup_staged(vfs.as_ref(), &staged_seg_files);
                         return Err(e);
                     }
-                };
-                staged_seg_files.push(fid);
-                let expect = FtsSegmentExpect {
-                    index: idx_id,
-                    table: def.table,
-                    columns: columns.clone(),
-                    is_base: seg_ref.is_base,
-                };
-                let seg_reader = match FtsSegmentReader::open(
-                    vfs.as_ref(),
-                    &seg_ref,
-                    &expect,
-                    Arc::clone(&seg_cache),
-                ) {
-                    Ok(r) => Arc::new(r),
-                    Err(e) => {
-                        drop(seg);
-                        drop(fts_segs);
-                        drop(recovered_fts);
-                        drop(recovered_json_bitmaps);
-                        drop(recovered_bitmaps);
-                        cleanup_staged(vfs.as_ref(), &staged_seg_files);
-                        return Err(e);
-                    }
-                };
-                bytes_written = bytes_written.saturating_add(seg_ref.file.len);
-                if seg_ref.is_base {
-                    seg.base = Some(seg_reader);
-                } else {
-                    seg.deltas.push(seg_reader);
                 }
-                seg.active = FtsDelta::empty();
-                seg.replay_from = visible_ts;
-                extra_ops.push(EditOp::IndexSegments {
-                    index: idx_id,
-                    edit: IndexSegmentsEdit::Flush {
-                        table: def.table,
-                        family: IndexSegmentFamily::Fulltext,
-                        segment: seg_ref,
-                        replay_from: visible_ts,
-                    },
-                });
             } else if seg.replay_from < visible_ts {
                 seg.replay_from = visible_ts;
                 extra_ops.push(EditOp::IndexSegments {
@@ -2340,8 +2492,7 @@ pub(crate) fn open(
             }
         }
     }
-    let mut manifest_updated = false;
-    if needed {
+    if needed && !tables_persisted {
         let header = replayed.meta.clone();
         let captured = tables
             .iter()
@@ -2435,7 +2586,7 @@ pub(crate) fn open(
     #[cfg(feature = "testing")]
     checkpointer.set_probe(probe.clone());
     let initial_names = plan.names().to_vec();
-    let (wal, report) = recovery::finish(
+    let (wal, mut report) = recovery::finish(
         &vfs,
         plan,
         &replayed,
@@ -2444,6 +2595,11 @@ pub(crate) fn open(
         config.durable.preallocate,
         leased || manifest_updated,
     )?;
+    if !pre_replay_orphans.is_empty() {
+        report.orphans_deleted.extend(pre_replay_orphans);
+        report.orphans_deleted.sort();
+        report.orphans_deleted.dedup();
+    }
     config.durable.segment_size = segment_size;
     #[cfg(feature = "testing")]
     let wal = wal.with_probe(probe);

@@ -396,3 +396,118 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
         },
     );
 }
+
+/// Space-capped `ENOSPC` regression test mirroring `scripts/verify-blackbox.py`'s `enospc`:
+/// fills a 32 MiB quota with random 3 KiB full-text rows (background maintenance and WAL
+/// preallocation active), crashes, frees 16 MiB (48 MiB total quota), and verifies `Engine::open`
+/// recovers every acknowledged row and answers FTS queries without hitting `ENOSPC`.
+#[test]
+fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
+    let vfs = SimVfs::new(0xE05C);
+    vfs.set_max_bytes(Some(32 << 20));
+    let shared_vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: rizzdb_txn::Maintenance::Background { workers: 2 },
+        wal_preallocation: rizzdb_txn::WalPreallocation::On,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::clone(&shared_vfs), cfg.clone()).unwrap();
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "big".into(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "pad".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    engine
+        .create_fulltext_index("big_fts", t, vec![ColumnId::new(1)])
+        .unwrap();
+
+    let alphabet = b"abcdefghij ";
+    let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut acked: Vec<i64> = Vec::new();
+    let mut first_err: Option<i64> = None;
+    for i in 0..40_000_i64 {
+        let mut pad = String::with_capacity(3020);
+        for _ in 0..3000 {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let ch = alphabet[(rng_state >> 33) as usize % alphabet.len()] as char;
+            pad.push(ch);
+        }
+        pad.push_str(&format!(" marker{i}"));
+        let mut tx = engine.begin();
+        let res = tx
+            .insert(t, Row::new(vec![Value::Int64(i), Value::text(&pad)]))
+            .and_then(|_| tx.commit());
+        match res {
+            Ok(_) => acked.push(i),
+            Err(_) => {
+                first_err.get_or_insert(i);
+                if i > first_err.unwrap() + 30 {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(first_err.is_some(), "32 MiB quota must eventually fill");
+    let crashed = vfs.crash(0xE05D);
+    drop(engine);
+
+    // Free 16 MiB (48 MiB total), matching `verify-blackbox.py`'s `enospc` scenario.
+    crashed.set_max_bytes(Some(48 << 20));
+    let reopened = Engine::open(Arc::new(crashed), cfg)
+        .expect("Engine::open must recover within 16 MiB headroom after ENOSPC crash");
+
+    let tx = reopened.begin_read_only();
+    let mut seen = std::collections::HashSet::new();
+    let mut after = None;
+    loop {
+        let chunk = tx.scan_chunk(t, after, 1024).unwrap();
+        for (_, _, row) in &chunk.rows {
+            if let Value::Int64(id) = row.values()[0] {
+                seen.insert(id);
+            }
+        }
+        match chunk.resume_after {
+            Some(id) => after = Some(id),
+            None => break,
+        }
+    }
+    drop(tx);
+    let lost: Vec<i64> = acked
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "{} acknowledged rows lost, first {:?}",
+        lost.len(),
+        &lost[..lost.len().min(5)]
+    );
+    let hits = reopened.fts_search("big_fts", "marker5", 10).unwrap();
+    let expect_hits = u64::from(seen.contains(&5));
+    assert_eq!(hits.total_hits, expect_hits);
+    let mut tx = reopened.begin();
+    tx.insert(
+        t,
+        Row::new(vec![Value::Int64(-1), Value::text("after restart")]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    reopened.close().unwrap();
+}
