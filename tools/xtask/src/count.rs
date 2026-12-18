@@ -15,9 +15,10 @@
 //!   is listed in its commit.
 //! - production: everything else.
 //!
-//! Only files tracked by git are counted, from the working tree. Errors (nothing is printed):
-//! a listed support file that git does not track; a tracked file missing from the working tree;
-//! a file that is not Rust tokens.
+//! Only files tracked by git and present in the working tree (excluding working-tree deletions)
+//! are counted. Errors (nothing is printed): a listed support file that git does not track; a
+//! tracked file passed to `count_tree` that is missing from the working tree; a file that is not
+//! Rust tokens.
 
 use crate::tokens::{Tok, attr_args, direct, items, lex, named, names_outside_not};
 use std::collections::BTreeMap;
@@ -191,29 +192,38 @@ fn count_tree(root: &Path, tracked: &[String], support_files: &[&str]) -> Result
     Ok(table)
 }
 
+/// Lists git-tracked `.rs` files under `crates/`, excluding files deleted in the working tree
+/// (`git ls-files --deleted`) so `cargo xtask count-lines` works before `git rm`.
+fn tracked_rust_files(root: &Path) -> Result<Vec<String>, String> {
+    let ls_files = |extra: &[&str]| -> Result<Vec<String>, String> {
+        let out = Command::new("git")
+            .args(["-c", "core.quotePath=false", "ls-files"])
+            .args(extra)
+            .args(["--", "crates/*.rs"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cannot run git ls-files: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+    let deleted: std::collections::HashSet<String> =
+        ls_files(&["--deleted"])?.into_iter().collect();
+    let mut tracked = ls_files(&[])?;
+    tracked.retain(|path| !deleted.contains(path));
+    Ok(tracked)
+}
+
 /// The table for the repository at `root`.
 pub(crate) fn count_lines(root: &Path) -> Result<String, String> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "ls-files",
-            "--",
-            "crates/*.rs",
-        ])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cannot run git ls-files: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let tracked: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let tracked = tracked_rust_files(root)?;
     count_tree(root, &tracked, SUPPORT_FILES)
 }
 
@@ -413,5 +423,35 @@ fn helper() {}
             err.starts_with("crates/a/src/broken.rs: not Rust tokens"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn working_tree_deleted_files_are_excluded_from_tracked_listing() {
+        let tree = Tree::new("deleted", &[("obsolete.rs", "fn dead() {}\n")]);
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&tree.root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "crates"]);
+
+        // Remove a tracked file from the working tree without `git rm`.
+        std::fs::remove_file(tree.root.join("crates/a/src/obsolete.rs")).unwrap();
+
+        let tracked = tracked_rust_files(&tree.root).unwrap();
+        assert!(
+            !tracked.iter().any(|p| p == "crates/a/src/obsolete.rs"),
+            "deleted working-tree file should be skipped: {tracked:?}"
+        );
+        assert!(
+            tracked.iter().any(|p| p == "crates/a/src/lib.rs"),
+            "live tracked file should remain: {tracked:?}"
+        );
+        let table = count_tree(&tree.root, &tracked, &["crates/a/src/support.rs"]).unwrap();
+        assert!(table.contains("total"), "{table}");
     }
 }
