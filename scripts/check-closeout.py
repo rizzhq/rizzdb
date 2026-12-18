@@ -163,8 +163,8 @@ def cfg_check_steps() -> list[Step]:
     ]
 
 
-def bench_bins_cmd() -> list[str]:
-    """Return the `rizzdb-bench` bin-target unit tests (outside `[profile.ci]`'s default filter)."""
+def bench_fast_cmd() -> list[str]:
+    """Return the `rizzdb-bench` fast-tier tests (bin unit tests + `tests/fast.rs`)."""
     return [
         "cargo",
         "nextest",
@@ -172,6 +172,8 @@ def bench_bins_cmd() -> list[str]:
         "-p",
         "rizzdb-bench",
         "--bins",
+        "--test",
+        "fast",
         "--profile",
         "ci",
         "--ignore-default-filter",
@@ -240,7 +242,12 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
         ),
         *cfg_check_steps(),
         ("nextest (ci)", ci_nextest_cmd(), sampling),
-        ("nextest (rizzdb-bench bins)", bench_bins_cmd(), sampling),
+        (
+            "cargo test (rizzdb-bench --no-run)",
+            ["cargo", "test", "-p", "rizzdb-bench", "--no-run"],
+            {},
+        ),
+        ("nextest (rizzdb-bench fast)", bench_fast_cmd(), sampling),
         ("compat smoke", [sys.executable, "scripts/compat-smoke.py"], {}),
     ]
 
@@ -283,7 +290,8 @@ def steps(
         "cargo check (loom)",
         "cargo test (shuttle)",
         "nextest (ci)",
-        "nextest (rizzdb-bench bins)",
+        "cargo test (rizzdb-bench --no-run)",
+        "nextest (rizzdb-bench fast)",
     }
     plan = [
         step
