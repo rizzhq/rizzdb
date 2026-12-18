@@ -1998,12 +1998,28 @@ impl WalWriter {
         segment_size: u64,
         preallocate: bool,
     ) -> Result<Self> {
-        let initial_size = if preallocate {
+        Self::create_with_initial_preallocate(
+            vfs,
+            first_commit_ts,
+            segment_size,
+            preallocate,
+            preallocate,
+        )
+    }
+
+    pub(crate) fn create_with_initial_preallocate(
+        vfs: Arc<dyn Vfs>,
+        first_commit_ts: Timestamp,
+        segment_size: u64,
+        preallocate_initial: bool,
+        preallocate_future: bool,
+    ) -> Result<Self> {
+        let initial_size = if preallocate_future {
             segment_size.min(ADAPTIVE_MIN_SEGMENT_SIZE)
         } else {
             segment_size
         };
-        let prealloc_len = preallocate.then_some(initial_size);
+        let prealloc_len = preallocate_initial.then_some(initial_size);
         // Leftover spares of an earlier writer are never log data; a name of another shape
         // is not the engine's and stays.
         let spares: Vec<String> = vfs
@@ -2038,7 +2054,7 @@ impl WalWriter {
             len: HEADER_LEN as u64,
             frames: 0,
             appended_through: before,
-            preallocate,
+            preallocate: preallocate_future,
             #[cfg(feature = "testing")]
             probe: None,
             shared,

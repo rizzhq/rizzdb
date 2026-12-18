@@ -41,7 +41,8 @@ use crate::record::{CatalogChange, CommitRecord, Record};
 use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
-    HEADER_LEN, WalReader, WalWriter, list_segments, parse_segment_name, segment_format_error,
+    HEADER_LEN, SegmentList, WalReader, WalWriter, list_segments, parse_segment_name,
+    segment_format_error,
 };
 
 /// What recovery found and did.
@@ -1324,12 +1325,41 @@ pub fn finish(
             reason: "recovered visible_ts at u64::MAX cannot open next WAL segment".to_owned(),
         });
     }
-    let wal = WalWriter::create_with(
+    let wal = match WalWriter::create_with(
         vfs.clone(),
         replayed.visible_ts.next(),
         segment_size,
         preallocate,
-    )?;
+    ) {
+        Ok(wal) => wal,
+        Err(Error::Io { .. }) if preallocate && wrote_manifest && !newer_manifest_exists => {
+            // Tight-disk recovery (e.g. after ENOSPC): reclaim superseded manifests, retired
+            // files, and earlier covered WAL segments (keeping the newest segment for
+            // `previous_salt`), then open the initial segment un-preallocated if needed so the
+            // post-open cleanup below can delete the remaining covered WAL segment too.
+            if let Ok(segs) = list_segments(fs) {
+                checkpointer.set_segments(SegmentList::new(segs));
+                checkpointer.cleanup();
+            }
+            match WalWriter::create_with(
+                vfs.clone(),
+                replayed.visible_ts.next(),
+                segment_size,
+                true,
+            ) {
+                Ok(wal) => wal,
+                Err(Error::Io { .. }) => WalWriter::create_with_initial_preallocate(
+                    vfs.clone(),
+                    replayed.visible_ts.next(),
+                    segment_size,
+                    false,
+                    true,
+                )?,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     for (name, first, k) in to_acknowledge {
         let done = report_name(first, k, "done");
         fs.rename(&name, &done)?;
