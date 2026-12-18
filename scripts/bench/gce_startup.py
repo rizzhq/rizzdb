@@ -506,6 +506,7 @@ ENGINE_AB = (
             "{nvme}/bench-smoke-aa",
             "--save-comparison",
             "{out}/engine-aa-deltas.json",
+            "--calibrate-noise",
         ),
     ),
     Cmd(
@@ -760,6 +761,7 @@ MS39_CLOSE = (
             "{nvme}/bench-smoke-aa",
             "--save-comparison",
             "{out}/ms39-aa-deltas.json",
+            "--calibrate-noise",
         ),
     ),
     Cmd(
@@ -848,6 +850,7 @@ MS40_CLOSE = (
             "{nvme}/bench-smoke-aa",
             "--save-comparison",
             "{out}/ms40-aa-deltas.json",
+            "--calibrate-noise",
         ),
     ),
     Cmd(
