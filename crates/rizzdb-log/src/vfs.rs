@@ -528,8 +528,11 @@ impl Vfs for StdVfs {
         let mut written = 0u64;
         while written < len {
             let n = usize::try_from((len - written).min(chunk.len() as u64)).unwrap_or(0);
-            file.write_all_at(&chunk[..n], written)
-                .map_err(|e| io_error("preallocate", name, e))?;
+            if let Err(e) = file.write_all_at(&chunk[..n], written) {
+                drop(file);
+                let _ = fs::remove_file(self.path(name));
+                return Err(io_error("preallocate", name, e));
+            }
             written += n as u64;
         }
         Ok(Box::new(StdFile {
