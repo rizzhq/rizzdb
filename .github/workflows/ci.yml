@@ -95,8 +95,12 @@ jobs:
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"
-      # The `rizzdb-bench` bin targets' unit tests (`[profile.ci]` leaves the package out).
-      - run: cargo nextest run -p rizzdb-bench --bins --profile ci --ignore-default-filter
+      # Compile-check every `rizzdb-bench` test target (`capture_bound`, `slow`, `diff`, etc.)
+      # so API breaks surface on push instead of waiting for `nightly.yml`.
+      - run: cargo test -p rizzdb-bench --no-run
+      # The `rizzdb-bench` bin unit tests and fast multi-writer crash smoke (`[profile.ci]`
+      # leaves the package out of its default filter).
+      - run: cargo nextest run -p rizzdb-bench --bins --test fast --profile ci --ignore-default-filter
         env:
           PROPTEST_CASES: "32"
           RIZZDB_SEED_CAP: "1"

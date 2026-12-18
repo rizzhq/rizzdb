@@ -60,7 +60,8 @@ class CheckCloseoutTests(unittest.TestCase):
                 "cargo check (loom)",
                 "cargo test (shuttle)",
                 "nextest (ci)",
-                "nextest (rizzdb-bench bins)",
+                "cargo test (rizzdb-bench --no-run)",
+                "nextest (rizzdb-bench fast)",
                 "compat smoke",
             ],
         )
@@ -77,7 +78,14 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(
             by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
-        self.assertIn("--ignore-default-filter", by_label["nextest (rizzdb-bench bins)"][0])
+        self.assertEqual(
+            by_label["cargo test (rizzdb-bench --no-run)"][0],
+            ["cargo", "test", "-p", "rizzdb-bench", "--no-run"],
+        )
+        bench_fast = by_label["nextest (rizzdb-bench fast)"][0]
+        self.assertIn("--ignore-default-filter", bench_fast)
+        self.assertIn("--test", bench_fast)
+        self.assertIn("fast", bench_fast)
 
     def test_caller_sampling_env_is_preserved(self) -> None:
         env = mod.ci_nextest_env({"PROPTEST_CASES": "256"})

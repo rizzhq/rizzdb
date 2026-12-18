@@ -293,3 +293,67 @@ fn escalation_above_max_row_locks_per_transaction() {
         Ok(LockOutcome::Acquired)
     );
 }
+
+#[test]
+fn wait_on_node_does_not_deadlock_on_synchronous_before_wait_advance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rizzdb_txn::{Clock, MonoTime};
+
+    /// Clock whose `before_wait` advances an inner `SimClock` synchronously (mirroring
+    /// `SimHaltClock`), triggering registered wake hooks (`WaiterNode::notify`) inside
+    /// `before_wait`. If `wait_on_node` held `node.state` across `before_wait`, this would
+    /// self-deadlock on the calling thread.
+    #[derive(Debug)]
+    struct SyncAdvanceClock {
+        sim: Arc<SimClock>,
+        step: Duration,
+        advances: AtomicUsize,
+    }
+
+    impl Clock for SyncAdvanceClock {
+        fn now(&self) -> MonoTime {
+            self.sim.now()
+        }
+
+        fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
+            self.sim.on_advance(wake);
+        }
+
+        fn before_wait(&self, _max: Duration) -> Duration {
+            self.advances.fetch_add(1, Ordering::AcqRel);
+            self.sim.advance(self.step);
+            Duration::ZERO
+        }
+    }
+
+    let clock = Arc::new(SyncAdvanceClock {
+        sim: SimClock::new(),
+        step: Duration::from_millis(20),
+        advances: AtomicUsize::new(0),
+    });
+    let cfg = EngineConfig {
+        clock: clock.clone(),
+        ..EngineConfig::default()
+    };
+    let vfs = Arc::new(SimVfs::new(9106));
+    let e = Engine::create(vfs, cfg).unwrap();
+    let (tid, _) = e.create_table(kv_table("t")).unwrap();
+    let ids = seed_rows(&e, tid, 1);
+
+    let holder = e.begin();
+    assert_eq!(
+        holder.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait),
+        Ok(LockOutcome::Acquired)
+    );
+
+    let mut waiter = e.session().begin().unwrap();
+    waiter.set_lock_timeout(Some(Duration::from_millis(50)));
+    let res = waiter.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait);
+    assert_eq!(res, Err(Error::LockNotAvailable { table: tid }));
+    assert!(
+        clock.advances.load(Ordering::Acquire) >= 3,
+        "expected >= 3 synchronous before_wait advances before 50 ms timeout"
+    );
+    drop(holder);
+}
