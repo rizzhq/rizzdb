@@ -854,8 +854,10 @@ fn alter_table_add_and_drop_column_preserves_uncommitted_blobs() {
     let cfg = cfg_for(RowStorage::Column, 64);
     let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
     let (tid, _) = e.create_table(wide_table("alter_blob")).unwrap();
-    let (_ix_tag, _) = e
+    let (ix_tag, _) = e
         .create_ordered_index("ix_tag", tid, vec![ColumnId::new(1)], false)
+        .unwrap();
+    e.wait_index_ready(ix_tag, std::time::Duration::from_secs(5))
         .unwrap();
 
     // Commit one base row with an out-of-row blob so we test BOTH Insert and Patch writes.
