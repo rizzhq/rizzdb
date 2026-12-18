@@ -189,7 +189,9 @@ impl Workload {
         for (table, def) in state.tables.values().map(|t| (t.def.id, &t.def)) {
             let expected = self.records.iter().find_map(|r| match r {
                 Record::Catalog(CatalogRecord {
-                    change: CatalogChange::CreateTable(d),
+                    change:
+                        CatalogChange::CreateTable(d)
+                        | CatalogChange::CreateTableWithIndexes { table: d, .. },
                     ..
                 }) if d.id == table => Some(d),
                 _ => None,

@@ -626,15 +626,22 @@ def enospc():
         c = srv.connect()
         c.execute("CREATE TABLE big (id int PRIMARY KEY, pad text NOT NULL)")
         c.execute("CREATE INDEX big_fts ON big USING FULLTEXT (pad)")
-        rnd, acked, first_err = random.Random(SEED), [], None
+        rnd, acked, first_err, first_err_at = random.Random(SEED), [], None, None
         for i in range(40000):
             pad = "".join(rnd.choice("abcdefghij ") for _ in range(3000)) + f" marker{i}"
             try:
                 c.execute("INSERT INTO big VALUES (%s, %s)", (i, pad))
                 acked.append(i)
             except psycopg.Error:
-                first_err = first_err if first_err is not None else i
-                if c.closed or not srv.alive() or i > first_err + 30:
+                if first_err is None:
+                    first_err = i
+                    first_err_at = time.monotonic()
+                if (
+                    c.closed
+                    or not srv.alive()
+                    or i > first_err + 30
+                    or time.monotonic() - first_err_at >= 5.0
+                ):
                     break
         assert first_err is not None, "the file system never filled"
         srv.kill9()

@@ -43,20 +43,42 @@ impl EngineInner {
     /// another caller holds its maintenance mutex or nothing was to be done. A maintenance
     /// entry point (`crate::close`): `Done` after the close.
     pub fn maintain_one(&self, rep: RepId) -> Step {
+        self.maintain_one_result(rep).unwrap_or(Step::Idle)
+    }
+
+    /// One maintenance step of one representation, returning any underlying I/O or storage error
+    /// after recording its failure event and scheduling exponential backoff retry.
+    pub(crate) fn maintain_one_result(&self, rep: RepId) -> rizzdb_core::Result<Step> {
         let Ok(_gate) = self.close.enter() else {
-            return Step::Done;
+            return Ok(Step::Done);
         };
         let Some(mutex) = self.rep_mutex(rep) else {
-            return Step::Done; // unknown representation
+            return Ok(Step::Done); // unknown representation
         };
-        let _rank = ranked(locks::rank::MAINTENANCE);
-        let _guard = match mutex.try_lock() {
-            Ok(guard) => guard,
-            // A panicked step leaves every state consistent under its own lock; keep going.
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle,
+        let RepId::Index(i) = rep;
+        if self
+            .task_retry_at(TaskName::Index(i))
+            .is_some_and(|at| self.clock().now() < at)
+        {
+            return Ok(Step::Idle);
+        }
+        let (res, event, retry_at) = {
+            let _rank = ranked(locks::rank::MAINTENANCE);
+            let _guard = match mutex.try_lock() {
+                Ok(guard) => guard,
+                // A panicked step leaves every state consistent under its own lock; keep going.
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(Step::Idle),
+            };
+            self.maintain_locked(rep)
         };
-        self.maintain_locked(rep)
+        if let Some(ev) = event {
+            self.send_event(&ev);
+        }
+        if let Some(at) = retry_at {
+            self.wake_rep(rep, Some(at));
+        }
+        res
     }
 
     /// Like [`EngineInner::maintain_one`], but waits for a concurrent caller instead of
@@ -68,37 +90,66 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done;
         };
-        let _rank = ranked(locks::rank::MAINTENANCE);
-        let _guard = mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.maintain_locked(rep)
+        let (res, event, retry_at) = {
+            let _rank = ranked(locks::rank::MAINTENANCE);
+            let _guard = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.maintain_locked(rep)
+        };
+        if let Some(ev) = event {
+            self.send_event(&ev);
+        }
+        if let Some(at) = retry_at {
+            self.wake_rep(rep, Some(at));
+        }
+        res.unwrap_or(Step::Idle)
     }
 
     /// One step of `rep`; the caller holds its maintenance mutex.
-    fn maintain_locked(&self, rep: RepId) -> Step {
+    fn maintain_locked(
+        &self,
+        rep: RepId,
+    ) -> (
+        rizzdb_core::Result<Step>,
+        Option<crate::Event>,
+        Option<crate::MonoTime>,
+    ) {
         rizzdb_sync::locks::assert_held(locks::rank::MAINTENANCE, "maintain_locked");
         let RepId::Index(i) = rep;
+        let finish = |res: rizzdb_core::Result<bool>| match res {
+            Ok(true) => {
+                self.reconcile_memory_budget();
+                self.lsm_env.progress.bump();
+                (
+                    Ok(Step::Progress),
+                    self.note_success(TaskName::Index(i)),
+                    None,
+                )
+            }
+            Ok(false) => (Ok(Step::Idle), None, None),
+            Err(e) => {
+                let (ev, at) = self.note_failure_with_backoff(
+                    TaskName::Index(i),
+                    e.clone(),
+                    self.config.rebuild_backoff,
+                );
+                (Err(e), Some(ev), Some(at))
+            }
+        };
         if let Some(live) = self.bitmap_segments.get(i) {
             let version_horizon = Timestamp::new(
                 self.snapshots
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            return match self.bitmap_segments.maintain_one(
+            return finish(self.bitmap_segments.maintain_one(
                 &live,
                 self.vfs.as_ref(),
                 &self.checkpoint.manifest,
                 &self.lsm_env,
                 version_horizon,
-            ) {
-                Ok(true) => {
-                    self.reconcile_memory_budget();
-                    self.lsm_env.progress.bump();
-                    Step::Progress
-                }
-                Ok(false) | Err(_) => Step::Idle,
-            };
+            ));
         }
         if let Some(live) = self.json_bitmaps.get(i) {
             let version_horizon = Timestamp::new(
@@ -106,20 +157,13 @@ impl EngineInner {
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            return match self.json_bitmaps.maintain_one(
+            return finish(self.json_bitmaps.maintain_one(
                 &live,
                 self.vfs.as_ref(),
                 &self.checkpoint.manifest,
                 &self.lsm_env,
                 version_horizon,
-            ) {
-                Ok(true) => {
-                    self.reconcile_memory_budget();
-                    self.lsm_env.progress.bump();
-                    Step::Progress
-                }
-                Ok(false) | Err(_) => Step::Idle,
-            };
+            ));
         }
         if let Some(live) = self.fts.get(i) {
             let version_horizon = Timestamp::new(
@@ -127,22 +171,15 @@ impl EngineInner {
                     .version_horizon
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            return match self.fts.maintain_one(
+            return finish(self.fts.maintain_one(
                 &live,
                 self.vfs.as_ref(),
                 &self.checkpoint.manifest,
                 &self.lsm_env,
                 version_horizon,
-            ) {
-                Ok(true) => {
-                    self.reconcile_memory_budget();
-                    self.lsm_env.progress.bump();
-                    Step::Progress
-                }
-                Ok(false) | Err(_) => Step::Idle,
-            };
+            ));
         }
-        Step::Idle
+        (Ok(Step::Idle), None, None)
     }
 
     /// The maintenance mutex of `rep` (map lock: a leaf).

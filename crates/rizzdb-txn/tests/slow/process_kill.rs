@@ -106,8 +106,8 @@ fn model(seed: u64, visible: u64) -> BTreeMap<i64, i64> {
         .collect()
 }
 
-const I: rizzdb_core::IndexId = rizzdb_core::IndexId::ZERO;
-const J: rizzdb_core::IndexId = rizzdb_core::IndexId::new(1);
+const I: rizzdb_core::IndexId = rizzdb_core::IndexId::new(1);
+const J: rizzdb_core::IndexId = rizzdb_core::IndexId::new(2);
 
 /// Waits until both indexes cover `visible_ts` (no executor: maintenance runs in the caller).
 fn attach(engine: &Engine) {

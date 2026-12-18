@@ -43,7 +43,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rizzdb_bench::data::{ITEMS, Zipf, items_table, load};
 use rizzdb_bench::peak::CountingAlloc;
-use rizzdb_bench::workload::{INDEX, WorkloadConfig, engine_config, setup};
+use rizzdb_bench::workload::{WorkloadConfig, engine_config, setup};
 use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use rizzdb_log::SimVfs;
 use rizzdb_txn::{Engine, WorkerPool};
@@ -244,10 +244,10 @@ fn build_transient(rows: i64) -> Transient {
     let wait = Duration::from_secs(600);
     let base = live();
     let (peak, ()) = peak_during(|| {
-        engine
+        let (i, _) = engine
             .create_index("items_category", ITEMS, ColumnId::new(1))
             .expect("index");
-        assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+        assert!(engine.wait_for_index(i, engine.visible_ts(), wait));
     });
     let after = live();
     drop(engine);
@@ -317,10 +317,10 @@ fn rep_bytes(rows: i64) -> bool {
     };
     let builds: [(&str, &dyn Fn()); 2] = [
         ("index (category)", &|| {
-            engine
+            let (i, _) = engine
                 .create_index("items_category", ITEMS, ColumnId::new(1))
                 .expect("index");
-            assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+            assert!(engine.wait_for_index(i, engine.visible_ts(), wait));
         }),
         ("index (tags.name), every name distinct", &|| {
             let (i, _) = engine
@@ -567,10 +567,10 @@ fn main() {
     let row_store = heap(&vfs);
     let wait = Duration::from_secs(600);
     // ADR-0035: no projection stage.
-    engine
+    let (i, _) = engine
         .create_index("items_category", ITEMS, ColumnId::new(1))
         .expect("index");
-    assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+    assert!(engine.wait_for_index(i, engine.visible_ts(), wait));
     engine.gc();
     let with_index = heap(&vfs);
     let per_row = |b: i128| b / i128::from(rows);

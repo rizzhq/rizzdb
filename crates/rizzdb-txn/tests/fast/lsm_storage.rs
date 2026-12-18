@@ -297,7 +297,6 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
 /// index's `replay_from` up to `visible_ts`.
 #[test]
 fn slow_a_help_checkpoint_writes_no_representation_file() {
-    use rizzdb_core::IndexId;
     for persisted_first in [false, true] {
         let mut cfg = config(4_096);
         cfg.lsm.checkpoint_wal_bytes = 1_024;
@@ -305,25 +304,17 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
         let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
         let (t, _) = e.create_table(table("t")).unwrap();
         insert(&e, t, 0..10);
-        e.create_index("p", t, ColumnId::ZERO).unwrap();
-        e.create_index("i", t, ColumnId::ZERO).unwrap();
-        for rep in [
-            rizzdb_txn::RepId::Index(IndexId::ZERO),
-            rizzdb_txn::RepId::Index(IndexId::new(1)),
-        ] {
+        let (p, _) = e.create_index("p", t, ColumnId::ZERO).unwrap();
+        let (i, _) = e.create_index("i", t, ColumnId::ZERO).unwrap();
+        let ids = [p, i];
+        for id in ids {
             for _ in 0..100 {
-                e.maintain_one(rep);
+                e.maintain_one(rizzdb_txn::RepId::Index(id));
             }
         }
-        assert_eq!(
-            e.index_lifecycle(IndexId::ZERO),
-            Some(rizzdb_txn::Lifecycle::Attached)
-        );
-        assert_eq!(
-            e.index_lifecycle(IndexId::new(1)),
-            Some(rizzdb_txn::Lifecycle::Attached)
-        );
-        let ids = [IndexId::ZERO, IndexId::new(1)];
+        for id in ids {
+            assert_eq!(e.index_lifecycle(id), Some(rizzdb_txn::Lifecycle::Attached));
+        }
         let stalled = if persisted_first {
             e.checkpoint().unwrap();
             assert!(

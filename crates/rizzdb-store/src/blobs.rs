@@ -195,6 +195,17 @@ impl BlobCatalog {
         out
     }
 
+    /// Returns `true` if any `.blb` file is tracked, pending manifest registration, or awaiting GC.
+    pub fn has_tracked_blobs(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !inner.entries.is_empty()
+            || !inner.pending_add.is_empty()
+            || !inner.observed_dead.is_empty()
+    }
+
     /// Marks `ids` as durably recorded in `MANIFEST`.
     pub fn confirm_manifested(&self, ids: &[FileId]) {
         if ids.is_empty() {

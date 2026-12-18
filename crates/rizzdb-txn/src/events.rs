@@ -92,6 +92,7 @@ pub(crate) type BackgroundErrors = rizzdb_sync::sync::Mutex<ErrorMap>;
 #[derive(Default)]
 pub(crate) struct ErrorMap {
     by_task: std::collections::BTreeMap<TaskName, (BackgroundError, u64)>,
+    retry_at: std::collections::BTreeMap<TaskName, MonoTime>,
     next_seq: u64,
 }
 
@@ -154,6 +155,7 @@ impl ErrorMap {
         {
             return None;
         }
+        self.retry_at.remove(&task);
         self.by_task
             .remove(&task)
             .map(|(b, _)| Event::TaskRecovered {
@@ -219,6 +221,31 @@ impl EngineInner {
         rizzdb_sync::sync::lock(&self.tasks.errors)
             .note_failure(task, error, extra, now)
             .1
+    }
+
+    /// Like [`Self::note_failure`], also recording an exponential retry backoff (`retry_after`)
+    /// for `task` so repeated background failures (such as `ENOSPC`) do not spin tightly.
+    pub(crate) fn note_failure_with_backoff(
+        &self,
+        task: TaskName,
+        error: Error,
+        base: std::time::Duration,
+    ) -> (Event, MonoTime) {
+        let now = self.clock().now();
+        let mut map = rizzdb_sync::sync::lock(&self.tasks.errors);
+        let (_, event) = map.note_failure(task, error, 0, now);
+        let failures = map.by_task.get(&task).map_or(1, |(b, _)| b.failures.max(1));
+        let at = crate::lsm::retry_after(now, base, failures);
+        map.retry_at.insert(task, at);
+        (event, at)
+    }
+
+    /// When a failed background task may retry after backoff, if any.
+    pub(crate) fn task_retry_at(&self, task: TaskName) -> Option<MonoTime> {
+        rizzdb_sync::sync::lock(&self.tasks.errors)
+            .retry_at
+            .get(&task)
+            .copied()
     }
 
     /// Clears `task`'s recorded failure without sending the event (see

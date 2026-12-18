@@ -159,7 +159,7 @@ impl EngineInner {
     /// online backup holds blob GC (`ADR-0089`). Also flushes any pending committed `.blb` entries
     /// into the manifest when needed.
     fn gc_blobs(&self, horizon: rizzdb_core::Timestamp) {
-        if self.close.is_closed() || self.close.is_poisoned() {
+        if self.close.is_closed() || self.close.is_poisoned() || !self.blobs.has_tracked_blobs() {
             return;
         }
         // Capture `scan_ts` BEFORE scanning live blob ids so any commit publishing after `scan_ts`
@@ -169,7 +169,13 @@ impl EngineInner {
         for table in self.tables() {
             table.gc.collect_live_blob_ids(&mut live_ids);
         }
-        let (mut manifest, _rank) = crate::authority::lock_manifest(&self.checkpoint.manifest);
+        // Best-effort: skip if a checkpoint or compaction currently holds the manifest mutex
+        // across VFS I/O (`ADR-0089`); the next `gc()` or maintenance tick will reclaim.
+        let Some((mut manifest, _rank)) =
+            crate::authority::try_lock_manifest(&self.checkpoint.manifest)
+        else {
+            return;
+        };
         let current = manifest.current();
         let pending_add: Vec<rizzdb_log::manifest::BlobEntry> = self
             .blobs

@@ -679,9 +679,10 @@ impl EngineInner {
     /// Whether the background task that clears `stall` died (it panicked).
     fn storage_task_dead(&self, stall: Stall) -> bool {
         match stall {
-            Stall::IndexDelta(_, idx) => {
-                self.background_error(crate::TaskName::Index(idx)).is_some()
-            }
+            Stall::IndexDelta(_, idx) => matches!(
+                self.background_error(crate::TaskName::Index(idx)),
+                Some(Error::TaskPanicked { .. })
+            ),
             _ => self.storage_task_dead_for(stall.table()),
         }
     }
@@ -692,7 +693,13 @@ impl EngineInner {
         match stall {
             Stall::IndexDelta(_, idx) => {
                 let _ = self.freeze_index_delta(idx);
-                self.wake_rep_to_look(crate::repr::RepId::Index(idx));
+                if let Some(at) = self.task_retry_at(crate::TaskName::Index(idx))
+                    && at > self.config.clock.now()
+                {
+                    self.wake_rep(crate::repr::RepId::Index(idx), Some(at));
+                } else {
+                    self.wake_rep_to_look(crate::repr::RepId::Index(idx));
+                }
             }
             _ => self.wake_task(crate::StorageTask::Table(stall.table())),
         }
@@ -1067,7 +1074,7 @@ impl EngineInner {
     /// When the job a failed help step of `stall` ran may be retried (its backoff).
     fn help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
         match stall {
-            Stall::IndexDelta(_, _) => None,
+            Stall::IndexDelta(_, idx) => self.task_retry_at(crate::TaskName::Index(idx)),
             Stall::Frozen(_) | Stall::Budget(_) => self.storage_of(stall.table())?.flush_retry_at(),
             Stall::LevelZero(_, tree) => self.storage_of(stall.table())?.compaction_retry_at(tree),
         }
@@ -1077,7 +1084,7 @@ impl EngineInner {
     /// flush or compaction holding the job mutex.
     fn try_help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
         match stall {
-            Stall::IndexDelta(_, _) => None,
+            Stall::IndexDelta(_, idx) => self.task_retry_at(crate::TaskName::Index(idx)),
             Stall::Frozen(_) | Stall::Budget(_) => {
                 self.storage_of(stall.table())?.try_flush_retry_at()
             }
@@ -1168,7 +1175,8 @@ impl EngineInner {
             }
             Stall::IndexDelta(_, idx) => {
                 let froze = self.freeze_index_delta(idx);
-                let stepped = self.maintain_one(crate::repr::RepId::Index(idx)) == Step::Progress;
+                let stepped =
+                    self.maintain_one_result(crate::repr::RepId::Index(idx))? == Step::Progress;
                 Ok(stepped || froze)
             }
         }
