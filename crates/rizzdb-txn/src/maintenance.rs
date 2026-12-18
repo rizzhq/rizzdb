@@ -80,6 +80,26 @@ impl EngineInner {
     fn maintain_locked(&self, rep: RepId) -> Step {
         rizzdb_sync::locks::assert_held(locks::rank::MAINTENANCE, "maintain_locked");
         let RepId::Index(i) = rep;
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let version_horizon = Timestamp::new(
+                self.snapshots
+                    .version_horizon
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            return match self.bitmap_segments.maintain_one(
+                &live,
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                &self.lsm_env,
+                version_horizon,
+            ) {
+                Ok(true) => {
+                    self.reconcile_memory_budget();
+                    Step::Progress
+                }
+                Ok(false) | Err(_) => Step::Idle,
+            };
+        }
         let progress = self
             .index_state(i)
             .is_some_and(|state| self.maintain_index(&state));
@@ -347,6 +367,16 @@ impl EngineInner {
     /// Without an executor, if maintenance stops making progress while `ts` is coverable: an
     /// engine bug.
     pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
+                return false;
+            }
+            let closed = || self.poisoned() || self.close.is_closed();
+            let Some(snap) = live.wait_ready(&closed) else {
+                return false;
+            };
+            return snap.lower <= ts && ts <= self.visible_ts();
+        }
         self.wait_until_covered(
             RepId::Index(i),
             || {

@@ -107,6 +107,7 @@ fn base() -> ManifestV2 {
                 }),
             ),
         ]),
+        index_segments: BTreeMap::new(),
     }
 }
 
@@ -332,8 +333,8 @@ fn edit_decode_classifies_failures() {
     v[0] = 0;
     unsupported(&v, "unknown payload version 0");
     let mut v = bytes.clone();
-    v[5] = 6;
-    unsupported(&v, "op 0: unknown op tag 6");
+    v[5] = 7;
+    unsupported(&v, "op 0: unknown op tag 7");
     // A `Table` op with an unknown `ComponentEdit` sub-tag.
     let mut v = one(table(
         T_LSM,
@@ -372,8 +373,8 @@ fn edit_decode_classifies_failures() {
     let replace = one(table(T_FULL, ComponentEdit::Replace(full_base()))).encode();
     let mut v = replace.clone();
     assert_eq!((v[11], v[12]), (2, 1));
-    v[11] = 6;
-    unsupported(&v, "op 0: unknown kind 6");
+    v[11] = 7;
+    unsupported(&v, "op 0: unknown kind 7");
     let mut v = replace.clone();
     v[12] = 2;
     unsupported(&v, "op 0: unknown kind_version 2 of kind 2");
@@ -1298,4 +1299,154 @@ fn unknown_op_is_unsupported() {
             other => panic!("expected Unsupported ({reason}), got {other:?}"),
         }
     }
+}
+
+#[test]
+fn index_segments_edit_apply_undo_and_codec() {
+    use crate::files::FileKind;
+    use crate::manifest::entries::{
+        IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry,
+    };
+
+    let seg = |id: u64, is_base: bool, min_ts: u64, max_ts: u64, rows: u64| IndexSegmentRef {
+        file: fref(id),
+        is_base,
+        min_ts: ts(min_ts),
+        max_ts: ts(max_ts),
+        row_count: rows,
+    };
+    let retired_of = |undo: &EditUndo, m: &ManifestV2| -> Vec<(FileKind, FileId)> {
+        let after: std::collections::BTreeSet<FileId> =
+            undo.files_after(m).into_iter().map(|(_, f)| f.id).collect();
+        undo.files_before()
+            .into_iter()
+            .filter(|(_, f)| !after.contains(&f.id))
+            .map(|(k, f)| (k, f.id))
+            .collect()
+    };
+    let idx = IndexId::new(77);
+    let mut m = base();
+
+    // 1. Set creates the entry.
+    let edit1 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Set(IndexSegmentsEntry {
+            index: idx,
+            table: T_LSM,
+            family: IndexSegmentFamily::Bitmap,
+            replay_from: ts(10),
+            base: Some(seg(20, true, 0, 10, 500)),
+            deltas: Vec::new(),
+        }),
+    });
+    assert_eq!(ManifestEdit::decode(&edit1.encode()).unwrap(), edit1);
+    let undo1 = edit1.apply_undoable(&mut m).unwrap();
+    assert!(retired_of(&undo1, &m).is_empty());
+    assert_eq!(m.index_segments[&idx].base, Some(seg(20, true, 0, 10, 500)));
+
+    // 2. Flush appends a delta segment and raises replay_from.
+    let edit2 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Flush {
+            table: T_LSM,
+            family: IndexSegmentFamily::Bitmap,
+            segment: seg(21, false, 11, 15, 10),
+            replay_from: ts(15),
+        },
+    });
+    assert_eq!(ManifestEdit::decode(&edit2.encode()).unwrap(), edit2);
+    let undo2 = edit2.apply_undoable(&mut m).unwrap();
+    assert!(retired_of(&undo2, &m).is_empty());
+    assert_eq!(
+        m.index_segments[&idx].deltas,
+        vec![seg(21, false, 11, 15, 10)]
+    );
+    assert_eq!(m.index_segments[&idx].replay_from, ts(15));
+
+    // 3. Flush a second delta, then delta-only Merge replaces both deltas and retires them.
+    let edit3 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Flush {
+            table: T_LSM,
+            family: IndexSegmentFamily::Bitmap,
+            segment: seg(22, false, 16, 20, 12),
+            replay_from: ts(20),
+        },
+    });
+    let undo3 = edit3.apply_undoable(&mut m).unwrap();
+    assert!(retired_of(&undo3, &m).is_empty());
+    let edit4 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Merge {
+            removed: vec![FileId(21), FileId(22)],
+            added: seg(23, false, 11, 20, 20),
+        },
+    });
+    assert_eq!(ManifestEdit::decode(&edit4.encode()).unwrap(), edit4);
+    let undo4 = edit4.apply_undoable(&mut m).unwrap();
+    assert_eq!(
+        retired_of(&undo4, &m),
+        vec![
+            (FileKind::IndexSegment, FileId(21)),
+            (FileKind::IndexSegment, FileId(22)),
+        ]
+    );
+    assert_eq!(m.index_segments[&idx].base, Some(seg(20, true, 0, 10, 500)));
+    assert_eq!(
+        m.index_segments[&idx].deltas,
+        vec![seg(23, false, 11, 20, 20)]
+    );
+
+    // 4. Base Merge replaces base + delta with a new base and retires both.
+    let edit5 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Merge {
+            removed: vec![FileId(20), FileId(23)],
+            added: seg(24, true, 0, 20, 515),
+        },
+    });
+    assert_eq!(ManifestEdit::decode(&edit5.encode()).unwrap(), edit5);
+    let undo5 = edit5.apply_undoable(&mut m).unwrap();
+    assert_eq!(
+        retired_of(&undo5, &m),
+        vec![
+            (FileKind::IndexSegment, FileId(20)),
+            (FileKind::IndexSegment, FileId(23)),
+        ]
+    );
+    assert_eq!(m.index_segments[&idx].base, Some(seg(24, true, 0, 20, 515)));
+    assert!(m.index_segments[&idx].deltas.is_empty());
+
+    // 5. RaiseReplayFrom advances replay_from cleanly; failing op rolls back atomically.
+    let before = m.clone();
+    let bad = ManifestEdit::new(vec![
+        EditOp::IndexSegments {
+            index: idx,
+            edit: IndexSegmentsEdit::RaiseReplayFrom {
+                replay_from: ts(25),
+            },
+        },
+        EditOp::IndexSegments {
+            index: idx,
+            edit: IndexSegmentsEdit::Merge {
+                removed: vec![FileId(999)], // missing -> fails
+                added: seg(25, true, 0, 25, 515),
+            },
+        },
+    ]);
+    assert!(bad.apply_undoable(&mut m).is_err());
+    assert_eq!(m, before);
+
+    // 6. Remove drops the entry and retires its remaining base file.
+    let edit6 = one(EditOp::IndexSegments {
+        index: idx,
+        edit: IndexSegmentsEdit::Remove,
+    });
+    assert_eq!(ManifestEdit::decode(&edit6.encode()).unwrap(), edit6);
+    let undo6 = edit6.apply_undoable(&mut m).unwrap();
+    assert_eq!(
+        retired_of(&undo6, &m),
+        vec![(FileKind::IndexSegment, FileId(24))]
+    );
+    assert!(!m.index_segments.contains_key(&idx));
 }

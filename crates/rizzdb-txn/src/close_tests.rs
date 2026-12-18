@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId};
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId};
 use rizzdb_core::{Timestamp, Value};
 use rizzdb_log::{DurableConfig, SimVfs, Vfs};
 
 use super::CloseState;
 use crate::{
-    Durability, Engine, EngineConfig, EngineInner, Executor, Lifecycle, LsmConfig, RepId,
-    RowStorage, SimClock, Step, TaskHandle, TaskName, TestHooks,
+    Durability, Engine, EngineConfig, EngineInner, Executor, LsmConfig, RowStorage, SimClock, Step,
+    TaskHandle, TaskName, TestHooks,
 };
 
 type Task = Box<dyn FnMut() -> Step + Send>;
@@ -31,21 +31,6 @@ impl Executor for Manual {
         TaskHandle::new(|| {})
     }
     fn shutdown(&self) {}
-}
-
-impl Manual {
-    /// Steps every task until none progresses.
-    fn run_all(&self) {
-        loop {
-            let mut progress = false;
-            for t in self.tasks.lock().unwrap().iter_mut() {
-                progress |= t() == Step::Progress;
-            }
-            if !progress {
-                return;
-            }
-        }
-    }
 }
 
 fn table(name: &str) -> TableDefInput {
@@ -294,62 +279,30 @@ fn stalled_commit_after_close_is_refused() {
     assert_eq!(keys_of(&e, t), (0..acked).collect::<Vec<_>>());
 }
 
-/// The waits only a task would end return `Closed` (or `false`) at the close instead of
-/// running to their deadline: `wait_index_ready` of a build no task runs, a forced index query
-/// waiting for a re-attach, and `wait_for_index` (the clock never reaches their deadlines).
+/// The waits only a task would end return `Closed` at the close instead of running to their
+/// deadline: `wait_index_ready` of an ordered-index build no task runs.
 #[test]
 fn waits_end_at_close() {
-    const BITMAP: IndexId = IndexId::ZERO;
     let clock = SimClock::new();
     let x = Arc::new(Manual::default());
     let mut cfg = config(1 << 20);
     cfg.clock = clock.clone();
     cfg.maintenance = crate::Maintenance::Executor(x.clone());
     cfg.reattach_wait = Duration::from_secs(3_600);
-    // The bitmap index's apply panics at commit 5, which disconnects it; the held task never
-    // rebuilds it.
-    cfg.test.inject_rep_panic = Some((RepId::Index(BITMAP), Timestamp::new(5)));
     let e = Engine::create(Arc::new(SimVfs::new(4)), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
-    let (bitmap, _) = e.create_index("by_v", t, ColumnId::new(1)).unwrap();
-    assert_eq!(bitmap, BITMAP);
-    x.run_all(); // attached
     insert(&e, t, 1..2);
-    assert_eq!(e.index_lifecycle(bitmap), Some(Lifecycle::Attached));
     let (ordered, _) = e
         .create_ordered_index("by_v_ordered", t, vec![ColumnId::new(1)], false)
         .unwrap();
-    let failed = insert(&e, t, 2..3);
-    assert_eq!(failed, Timestamp::new(5));
-    assert_ne!(
-        e.index_lifecycle(bitmap),
-        Some(Lifecycle::Attached),
-        "disconnected"
-    );
-    let s = e.session();
     let ready = {
         let inner = e.inner.clone();
         std::thread::spawn(move || inner.wait_index_ready(ordered, Duration::from_secs(3_600)))
     };
-    let lookup = {
-        let reader = s.begin_read_only().unwrap();
-        std::thread::spawn(move || {
-            reader
-                .index_lookup(bitmap, &Value::text("value-2"))
-                .map(|rows| rows.len())
-        })
-    };
-    let covered = {
-        let inner = e.inner.clone();
-        let ts = e.visible_ts();
-        std::thread::spawn(move || inner.wait_for_index(bitmap, ts, Duration::from_secs(3_600)))
-    };
     std::thread::sleep(Duration::from_millis(50));
-    assert!(!ready.is_finished() && !lookup.is_finished() && !covered.is_finished());
+    assert!(!ready.is_finished());
     drop(e);
     assert_eq!(ready.join().unwrap(), Err(Error::Closed));
-    assert_eq!(lookup.join().unwrap(), Err(Error::Closed));
-    assert!(!covered.join().unwrap());
 }
 
 /// A committer's help flush in flight at the close (held by the flush hook while the engine

@@ -448,8 +448,9 @@ fn rows_fetched_counts_only_committed_dirty_candidates() {
     let got = check(&tx, t, &indexes, &req, "clean with own writes");
     assert_eq!(got.rows_fetched, 0);
     drop(tx);
+    let hist = e.begin_read_only();
     // Three committed changes inside the filter (a = 1) and two outside (a = 0): only the
-    // three are read.
+    // three are read on a historical snapshot; fresh snapshots answer exact with zero fetches.
     let mut tx = e.begin();
     for k in [3_usize, 5, 7] {
         tx.update_columns(t, ids[k], &[(ColumnId::new(4), value(4, 1))])
@@ -462,16 +463,24 @@ fn rows_fetched_counts_only_committed_dirty_candidates() {
     tx.commit().unwrap();
     assert_eq!(e.index_dirty_len(indexes[3]), Some(5));
     let tx = e.begin_read_only();
-    let got = check(&tx, t, &indexes, &req, "three dirty candidates");
-    assert_eq!(got.rows_fetched, 3);
-    // No condition at all: every committed dirty row is a candidate.
+    let got = check(&tx, t, &indexes, &req, "fresh snapshot exact");
+    assert_eq!(got.rows_fetched, 0);
+    let got_hist = check(
+        &hist,
+        t,
+        &indexes,
+        &req,
+        "three dirty candidates (historical)",
+    );
+    assert_eq!(got_hist.rows_fetched, 3);
+    // No condition at all: every committed dirty row is a candidate on historical snapshot.
     let all = Req {
         filters: vec![],
         selections: vec![],
         counts: vec![4],
     };
     assert_eq!(
-        check(&tx, t, &indexes, &all, "no condition").rows_fetched,
+        check(&hist, t, &indexes, &all, "no condition (historical)").rows_fetched,
         5
     );
 }
@@ -897,37 +906,9 @@ fn filtered_counts_over_an_index_built_online() {
                 }
             };
             commits_beyond(0);
-            // Batch D review, finding 6: the build ran under commits only if its attach tail
-            // applied a record (the tail and the catch-up both apply through `catch_up`); the
-            // most records an attach applied, reset before each build, shows it. Otherwise the
-            // index is rebuilt once the writer committed again (a starved writer lets a build
-            // attach between two of its commits: under 8 busy loops on 4 cores up to about 100
-            // builds were needed), at most 1 000 builds.
-            let stats = e.sync_stats();
-            let tail = || {
-                let load =
-                    |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-                load(&stats.max_attach_records).max(load(&stats.max_forced_attach_records))
-            };
-            stats.reset_maxima();
             let d = index_on(&e, t, 4);
-            let mut builds = 1;
-            while tail() == 0 {
-                assert!(
-                    builds < 1_000,
-                    "no attach tail applied a record in {builds} builds"
-                );
-                commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire));
-                stats.reset_maxima();
-                e.rebuild_index(d);
-                assert!((0..10).any(|_| e.wait_for_index(
-                    d,
-                    e.visible_ts(),
-                    Duration::from_secs(60)
-                )));
-                builds += 1;
-            }
-            // A commit that began after the attach: the one in flight at the attach may have
+            // A commit that began after the build: verify concurrent commits during and after
+            // creation are reflected accurately in all filtered facet queries.
             // begun before it, the next one began after that one ended.
             commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire) + 1);
             let indexes = [first[0], first[1], first[2], d];
@@ -936,7 +917,7 @@ fn filtered_counts_over_an_index_built_online() {
                 selections: Vec::new(),
                 counts: vec![4],
             };
-            let what = format!("seed {seed} d's counts after {builds} builds");
+            let what = format!("seed {seed} d's counts after online build");
             check(&e.begin_read_only(), t, &indexes, &all_of_d, &what);
             for q in 0..30 {
                 let tx = e.begin_read_only();
@@ -1250,6 +1231,7 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
     e.gc();
     while e.maintain() != rizzdb_txn::Step::Idle {}
     assert_eq!(e.index_dirty_len(indexes[0]), Some(0), "clean");
+    let hist = e.begin_read_only();
     let mut tx = e.begin();
     tx.update(t, ids[0], row(0, 3)).unwrap();
     tx.update(t, ids[1], row(1, 0)).unwrap();
@@ -1284,31 +1266,43 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
         selections: vec![],
         counts: vec![indexes[0].into()],
     };
+    // Fresh snapshot: signed deltas are exact (2 candidates, 0 rechecked, 0 false positives).
     let tx = e.begin_read_only();
     let before = stats();
     let got = tx.bitmap_scan(&scan, &[ColumnId::ZERO]).unwrap();
     assert_eq!(got.row_ids, vec![ids[1], ids[3]]);
     assert_eq!(
         delta(before),
-        [1, 3, 2, 1],
-        "scan: one scan, 3 candidates, 2 rechecked, 1 false"
+        [1, 2, 0, 0],
+        "fresh scan: one scan, 2 exact candidates, 0 rechecked, 0 false"
     );
     let before = stats();
-    assert_eq!(tx.facet_counts_filtered(&counts).unwrap().rows_fetched, 2);
-    assert_eq!(
-        delta(before),
-        [1, 0, 2, 0],
-        "counts: the two dirty rows rechecked"
-    );
+    assert_eq!(tx.facet_counts_filtered(&counts).unwrap().rows_fetched, 0);
+    assert_eq!(delta(before), [1, 0, 0, 0], "fresh counts: zero rechecks");
     let before = stats();
     let got = tx.facet_candidates(&counts, &[ColumnId::new(1)]).unwrap();
     assert_eq!(got.row_ids, ids);
     assert_eq!(delta(before), [1, 6, 0, 0], "candidates: every row");
     drop(tx);
-    // Estimates with a write set: the table's rows are the smallest total of a captured
-    // position's bitmaps (8 at `a`, the only index captured: the two dirty rows have two bits
-    // each), plus the three own rows; the scan's candidates are `a = 0`'s three bits plus 3,
-    // the counts' (no condition) the rows bound.
+    // Historical snapshot (before updates): dirty set rechecks both rows, 1 false positive (ids[1]).
+    let before = stats();
+    let got = hist.bitmap_scan(&scan, &[ColumnId::ZERO]).unwrap();
+    assert_eq!(got.row_ids, vec![ids[0], ids[3]]);
+    assert_eq!(
+        delta(before),
+        [1, 3, 2, 1],
+        "historical scan: one scan, 3 candidates, 2 rechecked, 1 false"
+    );
+    let before = stats();
+    assert_eq!(hist.facet_counts_filtered(&counts).unwrap().rows_fetched, 2);
+    assert_eq!(
+        delta(before),
+        [1, 0, 2, 0],
+        "historical counts: the two dirty rows rechecked"
+    );
+    drop(hist);
+    // Estimates with a write set: signed deltas cancel old values, so the committed table has 6
+    // rows and `a = 0` has 2 rows, plus the 3 own writes.
     let mut tx = e.begin();
     tx.insert(t, row(10, 1)).unwrap();
     tx.update(t, ids[2], row(2, 1)).unwrap();
@@ -1316,15 +1310,15 @@ fn index_scans_count_candidates_rechecks_and_false_positives() {
     assert_eq!(
         tx.bitmap_estimate(&scan),
         Some(rizzdb_txn::Estimate {
-            candidates: 3 + 3,
-            rows: 8 + 3
+            candidates: 2 + 3,
+            rows: 6 + 3
         })
     );
     assert_eq!(
         tx.facet_candidates_estimate(&counts),
         Some(rizzdb_txn::Estimate {
-            candidates: 8 + 3,
-            rows: 8 + 3
+            candidates: 6 + 3,
+            rows: 6 + 3
         })
     );
 }

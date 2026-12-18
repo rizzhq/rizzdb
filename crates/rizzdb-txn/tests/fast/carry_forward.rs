@@ -230,7 +230,11 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
         file_id(&m1, t),
         "a delete dirties the table"
     );
-    assert_eq!(m2.derived.len(), 2, "rebuild-required entries");
+    assert_eq!(
+        m2.index_segments.len(),
+        2,
+        "manifest-registered bitmap entries"
+    );
     let names = vfs.list().unwrap();
     let sys = read_system_file(&vfs, &names, &m2.system.file.unwrap(), m2.checkpoint_ts).unwrap();
     assert_eq!(sys.history.records().len(), 3, "table and two indexes");

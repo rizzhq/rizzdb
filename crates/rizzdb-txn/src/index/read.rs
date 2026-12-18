@@ -6,10 +6,7 @@ use rizzdb_core::{Batch, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId,
 
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp, overlay};
-use rizzdb_index::rep::LiveRoot;
 use rizzdb_sync::sync::Ordering;
-
-use super::IndexRoot;
 
 /// Counts rows per code of `position` (its value or band), in code order (zero
 /// counts never appear).
@@ -138,13 +135,13 @@ impl Txn<'_> {
         Ok(def)
     }
 
-    /// Loads one root covering `read_ts` (ADR-0008: atomic capture; bitmaps and D of the same
-    /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
-    /// `EngineConfig::reattach_wait` for the re-attach, else `NotCovered` at once; `Closed`
-    /// when the engine closes during the wait.
-    pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
+    /// Captures the latest published [`BitmapSnapshot`] covering `read_ts` (`ADR-0083`, `ADR-0008`).
+    pub(crate) fn bitmap_capture(
+        &self,
+        def: &IndexDef,
+        wait: bool,
+    ) -> Result<std::sync::Arc<rizzdb_index::segment::eval::BitmapSnapshot>> {
         let ts = self.snapshot.read_ts;
-        // Staged indexes have virtual IndexIds and no engine-level IndexShared yet.
         if self.is_staged_index(def.id) {
             return Err(Error::NotCovered {
                 table: def.table,
@@ -152,7 +149,6 @@ impl Txn<'_> {
                 coverage: None,
             });
         }
-        // ADR-0030 decision 7: a dropped index (committed or staged in this txn) is `NotCovered`.
         if self
             .catalog_view()
             .catalog
@@ -164,59 +160,66 @@ impl Txn<'_> {
                 coverage: None,
             });
         }
-        let shared = self.engine.index_state(def.id).ok_or(Error::NotCovered {
+        let live = self
+            .engine
+            .bitmap_segments
+            .get(def.id)
+            .ok_or(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage: None,
+            })?;
+        let closed = || self.engine.close.is_closed();
+        let snap = if wait {
+            live.wait_ready(&closed)
+        } else {
+            live.load_snapshot()
+        };
+        if wait && snap.is_none() && closed() {
+            return Err(Error::Closed);
+        }
+        let snap = snap.ok_or(Error::NotCovered {
             table: def.table,
             requested: ts,
             coverage: None,
         })?;
-        let closed = || self.engine.close.is_closed();
-        let covered = if wait {
-            shared.rep.covered_or_wait(
-                &self.engine.locks,
-                ts,
-                self.engine.clock(),
-                self.engine.config.reattach_wait,
-                &closed,
-            )
+        if snap.lower <= ts {
+            Ok(snap)
         } else {
-            shared.rep.covered(&self.engine.locks, ts)
-        };
-        // A forced query waiting for a re-attach at the close returns `Closed` (no
-        // task re-attaches it any more).
-        if wait && covered.is_err() && closed() {
-            return Err(Error::Closed);
+            Err(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage: Some(rizzdb_core::SnapshotInterval {
+                    lower: snap.lower,
+                    upper: self.engine.visible_ts(),
+                }),
+            })
         }
-        covered.map_err(|coverage| Error::NotCovered {
-            table: def.table,
-            requested: ts,
-            coverage,
-        })
     }
 
     /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
-    /// transaction wrote: candidates outside the dirty set
-    /// are exact; dirty ones are rechecked against the authority.
+    /// transaction wrote: candidates outside the dirty set are exact; dirty ones are rechecked
+    /// against the authority.
     fn committed_matches(
         &self,
         def: &IndexDef,
-        captured: &IndexRoot,
+        captured: &rizzdb_index::segment::eval::BitmapSnapshot,
         value: &Value,
         authority: &dyn TableReader,
     ) -> Result<Vec<RowId>> {
-        let Some(bits) = captured.position(0).bitmaps.get(value) else {
+        let (bits, dirty_set) = captured.lookup_pos0(value, self.snapshot.read_ts)?;
+        if bits.is_empty() {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
-        };
-        // Candidates in bitmap order (ascending); the dirty ones are rechecked with one
-        // `multi_get` of the indexed column.
+        }
         let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
         let mut dirty = Vec::new();
         for seq in bits.iter() {
             let id = RowId::new(seq);
             if self.writes.contains_key(&(def.table, id)) {
-                continue; // the own write wins
+                continue;
             }
-            let is_dirty = captured.position(0).dirty.contains(seq);
+            let is_dirty = dirty_set.contains(seq);
             if is_dirty {
                 dirty.push(id);
             }
@@ -319,7 +322,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def, wait)?;
+        let captured = self.bitmap_capture(&def, wait)?;
         let ts = self.snapshot.read_ts;
         let authority = self.reader_of(def.table);
         let conform = self.conformer(def.table)?;
@@ -351,7 +354,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<Batch> {
         let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def, wait)?;
+        let captured = self.bitmap_capture(&def, wait)?;
         let table = self.table_def(def.table)?;
         let authority = self.reader_of(def.table);
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
@@ -487,75 +490,19 @@ impl Txn<'_> {
     }
 
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
-    /// through the bitmap index: cardinalities for clean rows,
-    /// rechecks for dirty ones, then the transaction's own writes.
+    /// through the segmented bitmap index (`ADR-0083`).
     pub(crate) fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let captured = self.index_capture(&def, true)?;
-        let ts = self.snapshot.read_ts;
-        let authority = self.reader_of(def.table);
-        let table = self.table_def_unguarded(def.table)?;
-        let mut counts: BTreeMap<Value, i64> = BTreeMap::new();
-        let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
-        for (value, bits) in captured.position(0).bitmaps.iter() {
-            candidates += bits.len();
-            let mut n = i64::try_from(bits.len() - bits.and_len(&captured.position(0).dirty))
-                .expect("fits");
-            // The dirty candidates (ascending) rechecked with one `multi_get`.
-            let dirty: Vec<RowId> = bits
-                .iter_and(&captured.position(0).dirty)
-                .map(RowId::new)
-                .collect();
-            let matching = self.dirty_matches(&*authority, &def, &dirty, value)?.len();
-            rechecked += dirty.len();
-            false_positives += dirty.len() - matching;
-            n += i64::try_from(matching).expect("fits");
-            *counts.entry(value.clone()).or_default() += n;
-        }
-        // The committed versions the write set replaces, with one `multi_get` (write-set
-        // order is ascending `RowId`).
-        let own: Vec<(RowId, &WriteOp)> = self
-            .writes
-            .range((def.table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == def.table)
-            .map(|((_, id), op)| (*id, op))
-            .collect();
-        let own_ids: Vec<RowId> = own.iter().map(|(id, _)| *id).collect();
-        let replaced = authority
-            .multi_get(
-                ts,
-                &own_ids,
-                Projection::Columns {
-                    def: &table,
-                    columns: &[def.bitmap_column().expect(BITMAP).column],
-                },
-            )?
-            .into_batch()
-            .expect("a projected read");
-        // Count by code (band) at the position.
-        let position = def.bitmap_positions().first().expect(BITMAP);
-        for j in 0..replaced.row_ids.len() {
-            *counts
-                .entry(position.code_of(&replaced.columns[0].get(j)))
-                .or_default() -= 1;
-        }
-        for (_, op) in own {
-            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
-                // slot: own rows have the snapshot's slot count
-                let value = position.code_of(&row.values()[position.column.index()]);
-                *counts.entry(value).or_default() += 1;
-            }
-        }
-        self.count_index_scan(
-            usize::try_from(candidates).unwrap_or(usize::MAX),
-            rechecked,
-            false_positives,
-        );
-        Ok(counts
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(v, n)| (v, usize::try_from(n).expect("positive")))
-            .collect())
+        let req = rizzdb_index::facets::FacetRequest {
+            table: def.table,
+            rows: None,
+            rows_not: None,
+            filters: Vec::new(),
+            selections: Vec::new(),
+            counts: vec![rizzdb_index::facets::IndexColumn::new(i, 0)],
+        };
+        let mut counts = self.facet_counts_filtered_unguarded(&req, true)?;
+        Ok(counts.columns.pop().unwrap_or_default())
     }
 
     /// The index lookup computed from the row store: the reference and fallback path.

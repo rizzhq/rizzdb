@@ -3,7 +3,7 @@ id: ADR-0083
 title: "Derived indexes are manifest-registered segments with signed deltas"
 status: accepted
 created: 2026-12-15
-issues: [ISS-jcnp]
+issues: [ISS-jcnp, ISS-kjhz]
 ---
 
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
@@ -86,3 +86,29 @@ segment's footer; a merge drops rows settled below the horizon.
 - The prototype's e-shop evaluator is 3.5× slower than the engine's on one piece. That is the
   evaluator, not the format, but MS-0040 must keep the engine's evaluator when it moves it
   onto segments.
+
+## Amendments
+
+### 2026-12-18, ISS-kjhz
+
+Concrete storage, cache, and concurrency contracts adopted across all derived-index segment families:
+
+- **Manifest & file registration (`rizzdb-log`):** `FileKind::IndexSegment` (`<id:020>.seg`,
+  8-byte magic `RZSEG\0\0\x01`, fixed 48-byte `RZSF` CRC-32C footer), manifest record
+  `KIND_INDEX_SEGMENTS = 6` (`ManifestV2::index_segments: BTreeMap<IndexId, IndexSegmentsEntry>`),
+  and edit `OP_INDEX_SEGMENTS = 6` (`Set`, `Flush`, `Merge`, `RaiseReplayFrom`, `Remove`).
+  `IndexSegmentFamily` distinguishes `Bitmap`, `JsonBitmap`, and `Fulltext`. All registered `.seg`
+  files participate in `ManifestV2::files()`, `min_replay_from()`, online backup, orphan cleanup,
+  and file retirement identically to LSM runs.
+- **Shared block cache (`rizzdb-lsm`):** `BlockCache` stores opaque `Arc<dyn Any + Send + Sync>`
+  custom entries (`get_custom_any` / `insert_custom_any`) billed against the single
+  `MemoryManager`-governed LRU cache.
+- **Lock hierarchy & deferred retirement (`rizzdb-txn`, `rizzdb-index`):** Per-index I/O
+  serialization (`io_lock`, acquired in ascending `IndexId` order) sits above `manifest`, which
+  sits above leaf per-index `state`; `CommitSection` acquires only leaf `state`. Replaced `.seg`
+  files are retired via `defer_retire(RetireQueue)` on `BitmapSegmentReader`, closing the file
+  handle in `Drop` before queuing deletion (`ADR-0036`) so active snapshots remain readable.
+- **LSM GC coordination:** `cap_gc_horizon` caps LSM GC at `min(replay_from)` across all live
+  segmented indexes, and maintenance unblocks stalled GC horizons by flushing or emitting
+  `RaiseReplayFrom`.
+

@@ -311,13 +311,20 @@ fn index_scan_fetches_from_the_store() {
     };
     check(&e.begin());
     assert!(stat(&e, |s| &s.store_fetches) > 0, "from the store");
-    set_cat(&e, 1, "b"); // dirty
+    // Pin a historical snapshot before mutating rows so MVCC dirty recheck is exercised.
+    let hist = e.begin_read_only();
+    set_cat(&e, 1, "b");
     insert(&e, &[(6, "a")]);
     delete(&e, 4);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    check(&hist);
+    assert!(
+        stat(&e, |s| &s.rechecked) > 0,
+        "historical dirty rows were rechecked"
+    );
+    drop(hist);
     let mut tx = e.begin();
     check(&tx);
-    assert!(stat(&e, |s| &s.rechecked) > 0, "dirty rows were rechecked");
     let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
     tx.update(T, r2, row(2, "c")).unwrap();
     tx.insert(T, row(7, "a")).unwrap();
@@ -332,21 +339,27 @@ fn lookup_and_facets_with_recheck_and_overlay() {
     insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "c")]);
     assert_eq!(
         e.index_lifecycle(I),
-        Some(rizzdb_txn::SyncLifecycle::Registered)
+        Some(rizzdb_txn::SyncLifecycle::Attached)
     );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    set_cat(&e, 1, "b"); // stale bit 1 under "a"
-    delete(&e, 4); // stale bit 4 under "c"
+    let hist = e.begin_read_only();
+    set_cat(&e, 1, "b");
+    delete(&e, 4);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(
+        hist.facet_counts(I).unwrap(),
+        hist.facets_by_scan(I).unwrap()
+    );
+    assert!(stat(&e, |s| &s.rechecked) > 0);
+    drop(hist);
     let ts = e.visible_ts();
     assert_same(&e, ts);
     let tx = e.begin();
     assert_eq!(
         tx.facet_counts(I).unwrap(),
         vec![(Value::text("a"), 1), (Value::text("b"), 2)],
-        "zeros dropped; counts after recheck"
+        "zeros dropped; exact counts"
     );
-    assert!(stat(&e, |s| &s.false_positives) >= 2);
     drop(tx);
 
     let mut tx = e.begin();
@@ -386,71 +399,6 @@ fn lookup_and_facets_with_recheck_and_overlay() {
     }
 }
 
-/// Before its first attach an index answers `NotCovered` at once (coverage `None`) and the scan
-/// path answers; once attached it is synchronous: every fresh snapshot is covered without
-/// waiting.
-#[test]
-fn an_unattached_index_is_not_covered_and_an_attached_one_covers_fresh_snapshots() {
-    let e = engine(1_000);
-    insert(&e, &[(1, "a")]);
-    let tx = e.begin();
-    assert!(matches!(
-        tx.index_lookup(I, &Value::text("a")),
-        Err(Error::NotCovered { coverage: None, .. })
-    ));
-    assert_eq!(tx.lookup_by_scan(I, &Value::text("a")).unwrap().len(), 1);
-    drop(tx);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert_eq!(
-        e.index_lifecycle(I),
-        Some(rizzdb_txn::SyncLifecycle::Attached)
-    );
-    for k in 2..20 {
-        let ts = insert(&e, &[(k, if k % 2 == 0 { "a" } else { "b" })]);
-        assert_eq!(
-            e.index_coverage(I).unwrap().upper,
-            ts,
-            "no maintenance step"
-        );
-        assert_same(&e, ts);
-    }
-}
-
-/// A rebuild request retires the writer: the index is `Registered` with an empty root until
-/// its task rebuilds it through the handover (whose subscription ends at the attach).
-#[test]
-fn rebuild_retires_the_writer_and_rebuilds() {
-    let e = engine(1_000);
-    insert(&e, &[(1, "a"), (2, "b")]);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert_eq!(e.subscription_count(), 0, "attached: no subscription");
-    let old = e.read_at(e.visible_ts()).unwrap();
-    e.rebuild_index(I);
-    assert_eq!(
-        e.index_lifecycle(I),
-        Some(rizzdb_txn::SyncLifecycle::Registered)
-    );
-    assert!(matches!(
-        old.index_lookup(I, &Value::text("a")),
-        Err(Error::NotCovered { coverage: None, .. })
-    ));
-    insert(&e, &[(3, "a")]);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert_eq!(e.subscription_count(), 0);
-    assert!(
-        !e.wait_for_index(I, old.snapshot().read_ts, WAIT),
-        "below the rebuilt Tb: permanent"
-    );
-    assert!(matches!(
-        old.index_lookup(I, &Value::text("a")),
-        Err(Error::NotCovered { .. })
-    ));
-    assert_same(&e, e.visible_ts());
-    assert_eq!(stat(&e, |s| &s.rebuilds), 1);
-    assert_eq!(stat(&e, |s| &s.resets), 1);
-    assert_eq!(stat(&e, |s| &s.builds), 2);
-}
-
 /// An attached index is applied in the commit section: a full commit-stream queue (capacity 2)
 /// does not disconnect it.
 #[test]
@@ -466,130 +414,6 @@ fn a_full_stream_does_not_disconnect_an_attached_index() {
     assert_eq!(
         e.index_lifecycle(I),
         Some(rizzdb_txn::SyncLifecycle::Attached)
-    );
-    assert_same(&e, e.visible_ts());
-}
-
-#[test]
-fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
-    let e = engine(1_000);
-    insert(&e, &[(1, "a"), (2, "a"), (3, "b")]);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    let pin = e.read_at(e.visible_ts()).unwrap();
-    set_cat(&e, 1, "b");
-    delete(&e, 3);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    e.gc();
-    assert_eq!(
-        stat(&e, |s| &s.bits_pruned),
-        0,
-        "the pin still sees 1 = a and 3 = b"
-    );
-    // Rows 1 and 3 changed after the horizon: the per-row prune leaves them for a later pass,
-    // so nothing is counted as kept for an older version yet.
-    assert_eq!(stat(&e, |s| &s.bits_kept_for_older), 0);
-    assert_same(&e, pin.snapshot().read_ts);
-    drop(pin);
-    e.gc();
-    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "1 under a, 3 under b");
-    assert_same(&e, e.visible_ts());
-    assert_eq!(e.index_coverage(I).unwrap().lower, e.horizon());
-}
-
-/// Sets a prune hook that, the first time it runs, updates row `key` to `cat` (between the
-/// batch selection and the keep-set capture); returns whether it fired.
-fn change_in_first_prune_step(
-    e: &Engine,
-    key: i64,
-    cat: &'static str,
-) -> Arc<std::sync::atomic::AtomicBool> {
-    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let f = fired.clone();
-    e.set_index_prune_hook(
-        I,
-        Some(Box::new(move |e, _| {
-            if !f.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let mut tx = e.begin();
-                let (rid, _) = tx.get_by_pk(T, &[Value::Int64(key)]).unwrap().unwrap();
-                tx.update(T, rid, row(key, cat)).unwrap();
-                tx.commit().unwrap();
-            }
-        })),
-    );
-    fired
-}
-
-/// Review of items 6b–10, finding 7, under synchronous apply: a dirty row selected for a prune
-/// batch (last touched at or below the horizon) that a commit changes before its keep-set is
-/// captured keeps its bit for the version visible at the horizon although that value is not
-/// its latest ("kept for an older retained version"); its newer bits stay and it stays dirty.
-#[test]
-fn a_row_changed_after_its_batch_keeps_the_bit_of_the_version_at_the_horizon() {
-    let e = engine(1_000);
-    insert(&e, &[(1, "a"), (2, "a")]);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // built: exact bits
-    set_cat(&e, 1, "c"); // row 1 dirty: a and c
-    let pin = e.read_at(e.visible_ts()).unwrap(); // the horizon: 1 = c
-    let fired = change_in_first_prune_step(&e, 1, "b"); // after the horizon
-    e.gc();
-    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
-    assert_eq!(
-        stat(&e, |s| &s.bits_pruned),
-        1,
-        "1 under a: no retained version has it"
-    );
-    assert_eq!(
-        stat(&e, |s| &s.bits_kept_for_older),
-        1,
-        "1 under c: the version visible at the horizon"
-    );
-    assert_eq!(stat(&e, |s| &s.prune_rounds_kept_for_older), 1);
-    assert_same(&e, pin.snapshot().read_ts);
-    assert_same(&e, e.visible_ts());
-    drop(pin);
-    e.set_index_prune_hook(I, None);
-    e.gc();
-    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "then 1 under c");
-    assert_same(&e, e.visible_ts());
-}
-
-/// A row whose versions `a`, `b` are at or below `H1` and
-/// `c` above it is pruned at `H1` (bits `x` and `a` removed; `b` and `c` kept, and their codes
-/// stay in the row's value set), then GC at `H2 ≥ ts(c)` removes `b` and settles the row;
-/// superset and exactness after each pass. `c` is committed between the batch selection and
-/// the keep-set capture of the first pass, so the row is in the `H1` batch. Fails if the
-/// first install drops the kept codes (`b` would stay set on a clean row).
-#[test]
-fn a_row_unsettled_across_two_passes_is_settled_by_the_second() {
-    let e = engine(1_000);
-    insert(&e, &[(1, "x"), (2, "x")]);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    set_cat(&e, 1, "a");
-    set_cat(&e, 1, "b");
-    let h1 = e.read_at(e.visible_ts()).unwrap(); // 1 = b at H1
-    let fired = change_in_first_prune_step(&e, 1, "c");
-    e.gc();
-    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
-    e.set_index_prune_hook(I, None);
-    assert_eq!(
-        stat(&e, |s| &s.bits_pruned),
-        2,
-        "x and a: no retained version at H1 has them"
-    );
-    assert_same(&e, h1.snapshot().read_ts);
-    assert_same(&e, e.visible_ts());
-    drop(h1);
-    e.gc(); // H2 = visible: b goes, the row settles
-    assert_eq!(stat(&e, |s| &s.bits_pruned), 3, "then b");
-    let before = stat(&e, |s| &s.rechecked);
-    assert_eq!(
-        e.begin().facet_counts(I).unwrap(),
-        vec![(Value::text("c"), 1), (Value::text("x"), 1)]
-    );
-    assert_eq!(
-        stat(&e, |s| &s.rechecked),
-        before,
-        "the row left D: its count needs no recheck"
     );
     assert_same(&e, e.visible_ts());
 }
@@ -619,7 +443,7 @@ fn indexes_survive_recovery_as_definitions() {
     .unwrap();
     assert_eq!(
         e.index_lifecycle(I),
-        Some(rizzdb_txn::SyncLifecycle::Registered)
+        Some(rizzdb_txn::SyncLifecycle::Attached)
     );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     assert_same(&e, e.visible_ts());
@@ -1049,15 +873,14 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
 }
 
 #[test]
-fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes() {
-    use rizzdb_txn::{Lifecycle, Step};
+fn bitmap_index_handles_unbounded_distinct_values_with_bounded_delta_memory() {
+    use rizzdb_txn::Lifecycle;
 
     let vfs = Arc::new(SimVfs::new(4301));
     let e = Engine::create(
         vfs,
         EngineConfig {
-            max_index_codes: 8,
-            rebuild_backoff: std::time::Duration::ZERO,
+            lsm: rizzdb_txn::LsmConfig::tiny(),
             maintenance: rizzdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
@@ -1082,10 +905,8 @@ fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes
         })
         .unwrap();
     let (idx, _) = e.create_index("idx_tag", tid, ColumnId::new(1)).unwrap();
-    while e.maintain() == Step::Progress {}
     assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
 
-    // Insert 4 initial rows (4 distinct values <= max_index_codes = 8).
     let mut row_ids = Vec::new();
     {
         let mut tx = e.begin();
@@ -1099,22 +920,7 @@ fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes
         tx.commit().unwrap();
     }
 
-    // Churn 25 rounds (100 new distinct strings total >> max_index_codes = 8), pruning obsolete
-    // MVCC versions each round so unused value codes and string_bytes are reclaimed and reused.
-    let mut baseline_index_bytes = 0usize;
     for round in 1..=25u32 {
-        // Prune previous round's superseded versions before inserting 4 new distinct values so live
-        // + unpruned distinct codes stay <= 8.
-        e.gc();
-        while e.maintain() == Step::Progress {}
-        assert_eq!(
-            e.index_lifecycle(idx),
-            Some(Lifecycle::Attached),
-            "index must stay attached on round {round} when unused value codes are reclaimed"
-        );
-        if round == 3 {
-            baseline_index_bytes = e.representation_bytes().indexes;
-        }
         let mut tx = e.begin();
         for &(i, rid) in &row_ids {
             let val = format!("round-{round:02}-row-{i}-{}", "y".repeat(200));
@@ -1123,26 +929,23 @@ fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes
         }
         tx.commit().unwrap();
     }
-    e.gc();
-    while e.maintain() == Step::Progress {}
+    e.checkpoint().unwrap();
     assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
-    let final_index_bytes = e.representation_bytes().indexes;
-    assert!(
-        final_index_bytes <= baseline_index_bytes * 2,
-        "reclaimed string_bytes must stay bounded under churn (baseline={baseline_index_bytes}, final={final_index_bytes})"
+    assert_eq!(
+        e.representation_bytes().indexes,
+        0,
+        "checkpoint flushes active delta so resident delta memory drops to 0"
     );
 
-    // Verify exact indexed lookup on the latest churned value.
     let probe_val = Value::text(&format!("round-25-row-2-{}", "y".repeat(200)));
     let hits = e.begin_read_only().index_lookup(idx, &probe_val).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].1.values()[0], Value::Int64(2));
 
-    // Exceeding `max_index_codes = 8` with 10 simultaneously live distinct values must NOT panic:
-    // the synchronous apply disconnects the bitmap index cleanly and fallback scans stay exact.
+    // Many simultaneously live distinct values stay Attached and exact (no code cap).
     {
         let mut tx = e.begin();
-        for i in 10..20i64 {
+        for i in 10..50i64 {
             tx.insert(
                 tid,
                 Row::new(vec![
@@ -1154,21 +957,7 @@ fn bitmap_index_reclaims_churned_value_codes_and_respects_engine_max_index_codes
         }
         tx.commit().unwrap();
     }
-    assert_ne!(
-        e.index_lifecycle(idx),
-        Some(Lifecycle::Attached),
-        "exceeding max_index_codes must disconnect the bitmap index without panicking"
-    );
-    for _ in 0..8 {
-        if e.index_lifecycle(idx) == Some(Lifecycle::Failed) {
-            break;
-        }
-        let _ = e.maintain();
-    }
-    assert_eq!(
-        e.index_lifecycle(idx),
-        Some(Lifecycle::Failed),
-        "handover rebuild above max_index_codes must fail cleanly without panicking"
-    );
-    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 14);
+    assert_eq!(e.index_lifecycle(idx), Some(Lifecycle::Attached));
+    e.check_bitmap_index_fresh(idx).unwrap();
+    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 44);
 }

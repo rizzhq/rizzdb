@@ -91,11 +91,28 @@ impl BuildHasher for KeyHashBuilder {
     }
 }
 
-/// A cached entry: an entries block (its charge may grow) or a checked chunk (fixed).
-#[derive(Clone, Debug)]
+/// A cached entry: an entries block (its charge may grow), a checked chunk (fixed), or a
+/// custom decoded segment block (fixed charge, e.g. derived index segment blocks, ADR-0083).
+#[derive(Clone)]
 enum Entry {
     Block(Arc<Block>),
     Chunk(Arc<CheckedChunk>),
+    Custom {
+        value: Arc<dyn std::any::Any + Send + Sync>,
+        charge: u64,
+    },
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Entry::Block(b) => f.debug_tuple("Block").field(b).finish(),
+            Entry::Chunk(c) => f.debug_tuple("Chunk").field(c).finish(),
+            Entry::Custom { charge, .. } => {
+                f.debug_struct("Custom").field("charge", charge).finish()
+            }
+        }
+    }
 }
 
 impl Entry {
@@ -103,6 +120,7 @@ impl Entry {
         match self {
             Entry::Block(b) => charge(b),
             Entry::Chunk(c) => c.charge(),
+            Entry::Custom { charge, .. } => *charge,
         }
     }
 }
@@ -466,6 +484,31 @@ impl BlockCache {
         }
     }
 
+    /// Custom typed entry cached under `(file, offset, part)` (e.g. a decoded derived-index
+    /// segment block, ADR-0083). Promotes to MRU and counts hits/misses like `get`.
+    pub fn get_custom<T: Send + Sync + 'static>(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+    ) -> Option<Arc<T>> {
+        self.get_custom_any(file, offset, part)
+            .and_then(|v| v.downcast::<T>().ok())
+    }
+
+    /// Type-erased custom entry lookup for object-safe cache traits (ADR-0083).
+    pub fn get_custom_any(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        match self.get_entry((file, offset, part)) {
+            Some(Entry::Custom { value, .. }) => Some(value),
+            _ => None,
+        }
+    }
+
     fn get_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
         let (found, evicted, before, after) = {
@@ -533,6 +576,31 @@ impl BlockCache {
     /// does a block.
     pub fn insert_chunk(&self, file: FileId, offset: u64, part: u32, chunk: Arc<CheckedChunk>) {
         self.insert_entry((file, offset, part), Entry::Chunk(chunk));
+    }
+
+    /// Caches a custom typed entry under `(file, offset, part)` with fixed byte charge `charge`
+    /// (counted in the cache's `MemoryManager` slot and evicted by LRU, ADR-0083).
+    pub fn insert_custom<T: Send + Sync + 'static>(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+        value: Arc<T>,
+        charge: u64,
+    ) {
+        self.insert_custom_any(file, offset, part, value, charge);
+    }
+
+    /// Type-erased custom entry insert for object-safe cache traits (ADR-0083).
+    pub fn insert_custom_any(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+        value: Arc<dyn std::any::Any + Send + Sync>,
+        charge: u64,
+    ) {
+        self.insert_entry((file, offset, part), Entry::Custom { value, charge });
     }
 
     fn insert_entry(&self, key: Key, entry: Entry) {
@@ -931,6 +999,30 @@ mod tests {
         assert_eq!(cache.configured_capacity(), 4 * c);
         cache.insert(f, 5, block(4));
         assert_eq!(cache.stats().blocks, 1);
+    }
+
+    #[test]
+    fn custom_entries_lru_charge_and_eviction() {
+        let cache = BlockCache::with_shards(256, 1);
+        let f = FileId(77);
+        assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
+
+        cache.insert_custom(f, 0, 1, Arc::new(vec![1u8; 64]), 100);
+        cache.insert_custom(f, 100, 1, Arc::new(vec![2u8; 64]), 100);
+        assert_eq!(cache.used_bytes(), 200);
+        assert_eq!(cache.get_custom::<Vec<u8>>(f, 0, 1).unwrap().len(), 64);
+        // Wrong type downcast returns None without corrupting the entry.
+        assert!(cache.get_custom::<String>(f, 0, 1).is_none());
+        // Inserting a 3rd 100-byte entry evicts LRU (offset 100, since offset 0 was touched).
+        cache.insert_custom(f, 200, 1, Arc::new(vec![3u8; 64]), 100);
+        assert_eq!(cache.used_bytes(), 200);
+        assert!(cache.get_custom::<Vec<u8>>(f, 100, 1).is_none());
+        assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_some());
+        assert!(cache.get_custom::<Vec<u8>>(f, 200, 1).is_some());
+
+        cache.evict_file(f, [(0, 1), (200, 1)]);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
     }
 }
 

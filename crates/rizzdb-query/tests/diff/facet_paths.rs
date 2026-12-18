@@ -597,60 +597,6 @@ fn unindexed_columns_and_request_errors() {
     ));
 }
 
-/// `NotCovered` on the automatic `Bitmap` path (the index rebuilt just before the call's
-/// capture) falls back to `Scan`, with the same counts; on the automatic `Fetch` path too.
-#[test]
-fn not_covered_on_an_automatic_bitmap_path_falls_back_to_scan() {
-    let hook = rizzdb_txn::testing::FacetCaptureHook::new();
-    let e = Arc::new(small(
-        RowStorage::Lsm,
-        rizzdb_txn::TestHooks {
-            facet_capture: Some(hook.clone()),
-            ..rizzdb_txn::TestHooks::default()
-        },
-    ));
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (weak, flag) = (Arc::downgrade(&e), armed.clone());
-    hook.set(Some(Arc::new(move |i, phase| {
-        if phase == rizzdb_txn::testing::FacetCapture::Before
-            && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            weak.upgrade().expect("the engine").rebuild_index(i);
-        }
-    })));
-    let bitmap = FacetQuery::table("t")
-        .filter(col("b").eq(lit("x0")))
-        .select("c", vec![value(3, 1), value(3, 2)])
-        .count("a")
-        .count("c");
-    // 2 candidates of 10 rows (`c = day 2`, 20 %), within the row-primary Fetch crossover (~25 %).
-    let fetch = FacetQuery::table("t")
-        .filter(col("c").eq(lit(value(3, 2))))
-        .filter(col("e").lt(lit(4_i64)))
-        .count("a")
-        .count("b");
-    for (q, planned) in [(bitmap, FacetPath::Bitmap), (fetch, FacetPath::Fetch)] {
-        let tx = e.begin_read_only();
-        assert_eq!(facets(&tx, &q).unwrap().1, planned, "{q:?}");
-        let want = facets(&tx, &q.clone().force(FacetPath::Scan)).unwrap().0;
-        armed.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (got, path) = facets(&tx, &q).unwrap();
-        assert!(
-            !armed.load(std::sync::atomic::Ordering::Relaxed),
-            "the hook fired"
-        );
-        assert_eq!(path, FacetPath::Scan, "{planned:?} fell back");
-        assert_eq!((got.matched, got.columns), (want.matched, want.columns));
-        drop(tx);
-        while e.maintain() != rizzdb_txn::Step::Idle {}
-        let ts = e.visible_ts();
-        let tx = e.begin();
-        for i in tx.indexes_of(tx.table("t").unwrap()) {
-            assert!(e.wait_for_index(i.id, ts, Duration::from_secs(60)));
-        }
-    }
-}
-
 /// `explain_facets` goldens: the path, the conditions, the selections and the filter the path
 /// evaluates.
 #[test]

@@ -41,6 +41,7 @@ fn manifest(derived: &[(RepKey, DerivedState)]) -> ManifestV2 {
         },
         tables: BTreeMap::new(),
         derived: derived.iter().copied().collect(),
+        index_segments: BTreeMap::new(),
     }
 }
 
@@ -131,73 +132,4 @@ fn a_kind_5_entry_names_a_file_of_its_kind_from_the_manifest_or_this_attempt() {
         file: other,
     });
     assert!(check(KP, state).is_err());
-}
-
-/// A `RepPersist` that disagrees with the manifest (an engine bug) fails debug builds at
-/// the install; release builds install kind 4 instead of failing every later checkpoint,
-/// and the next checkpoint writes the representation again (code review of item 5a, L4).
-#[test]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "the capture read an entry at 1")
-)]
-fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
-    use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
-    let e = crate::Engine::create(
-        std::sync::Arc::new(rizzdb_log::SimVfs::new(1)),
-        crate::EngineConfig {
-            row_storage: crate::RowStorage::Reference,
-            maintenance: crate::Maintenance::Manual,
-            ..crate::EngineConfig::default()
-        },
-    )
-    .unwrap();
-    let col = |name: &str| ColumnDef {
-        name: name.to_owned(),
-        data_type: DataType::Int64,
-        nullable: false,
-    };
-    let (t, _) = e
-        .create_table(TableDefInput {
-            name: "t".to_owned(),
-            columns: vec![col("k"), col("v")],
-            primary_key: vec![ColumnId::ZERO],
-        })
-        .unwrap();
-    let put = |k: i64| {
-        let mut tx = e.begin();
-        tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
-            .unwrap();
-        tx.commit().unwrap();
-    };
-    put(0);
-    e.create_index("i", t, ColumnId::new(1)).unwrap();
-    let wait = std::time::Duration::from_secs(10);
-    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), wait));
-    e.checkpoint().unwrap();
-    let written = e.current_manifest().derived[&KI];
-    assert!(written.persisted().is_some());
-    // The bug: `RepPersist` names another entry than the manifest's.
-    let persist = e
-        .index_state(IndexId::ZERO)
-        .unwrap()
-        .rep
-        .control()
-        .persist
-        .clone();
-    persist.set(PersistState {
-        replay_from: Timestamp::new(1),
-        ..persist.load()
-    });
-    put(1); // changed, far below the threshold: `Keep` of the entry at 1
-    e.checkpoint().unwrap(); // debug builds panic here
-    assert_eq!(
-        e.current_manifest().derived[&KI],
-        DerivedState::RebuildRequired
-    );
-    assert_eq!(persist.load(), PersistState::default());
-    assert_eq!(e.checkpoint_stats().derived_mismatches, 1, "counted");
-    e.checkpoint().unwrap();
-    let entry = *e.current_manifest().derived[&KI].persisted().unwrap();
-    assert_eq!(entry.replay_from, e.visible_ts(), "written again");
 }

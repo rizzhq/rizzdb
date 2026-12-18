@@ -13,8 +13,8 @@ use crate::reference::RefAuthority;
 #[cfg(feature = "testing")]
 use crate::{CaptureProbeCell, testing};
 use crate::{
-    CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters, RowStorage,
-    SnapshotRegistry, Table, anatomy, conflict, index, locks, lsm,
+    CommitSection, EngineConfig, EngineInner, RetentionCounters, RowStorage, SnapshotRegistry,
+    Table, anatomy, conflict, locks, lsm,
 };
 use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
@@ -52,6 +52,7 @@ impl EngineInner {
         vfs: std::sync::Arc<dyn Vfs>,
         lsm_env: std::sync::Arc<lsm::LsmEnv>,
         recovered: rizzdb_index::recovery::Recovered,
+        recovered_bitmaps: Vec<crate::bitmap_segments::RecoveredBitmapLive>,
     ) -> Self {
         let rizzdb_index::recovery::Recovered {
             states,
@@ -231,20 +232,13 @@ impl EngineInner {
         // The shared states recovery created (the loaded writers hold them), and new ones for
         // representations created in the replayed tail (or every one after `create`).
         let rizzdb_index::recovery::RepStates {
-            indexes: mut recovered_indexes,
+            indexes: _recovered_indexes,
             sync_stats,
             index_stats,
         } = states;
-        let indexes = meta
-            .bitmap_indexes()
-            .map(|(_, (def, _))| {
-                let shared = recovered_indexes.remove(&def.id).unwrap_or_else(|| {
-                    let table = &meta.tables[&def.table].def;
-                    Arc::new(index::IndexShared::of(def.clone(), table))
-                });
-                (def.id, shared)
-            })
-            .collect();
+        // Bitmap indexes are now served by `BitmapSegmentStore` (`ADR-0083`); do not spawn legacy
+        // resident `IndexWriter` tasks for them.
+        let indexes = std::collections::BTreeMap::new();
         let inject_rep_panic = config.test_inject_rep_panic();
         // Recovery step 7 (P4, ADR-0016 note): every loaded writer is attached before anything
         // can commit, in the standard attach order (root → `Attached` → `applied = visible_ts`),
@@ -276,10 +270,7 @@ impl EngineInner {
                 crate::Maintenance::Executor(x) => (Some(x), false),
             };
         let background = AtomicBool::new(executor.is_some());
-        let maintenance = meta
-            .bitmap_indexes()
-            .map(|(i, _)| (RepId::Index(*i), std::sync::Arc::default()))
-            .collect();
+        let maintenance = std::collections::BTreeMap::new();
         let mut staged_unique_building: std::collections::HashMap<
             TableId,
             std::collections::HashSet<rizzdb_core::IndexId>,
@@ -305,6 +296,7 @@ impl EngineInner {
             }
         }
         let memory_budget = usize::try_from(config.lsm.memory_budget).unwrap_or(usize::MAX);
+        let memtable_bytes = config.lsm.memtable_bytes() as u64;
         Self {
             config,
             tasks: crate::Tasks {
@@ -403,8 +395,20 @@ impl EngineInner {
             catalog: rizzdb_sync::cell::RootCell::new(locks::LockClass::Catalog, catalog),
             locks,
             recovery,
-            lsm_env,
+            lsm_env: {
+                let _ = &lsm_env;
+                lsm_env.clone()
+            },
             builds: crate::IndexBuilds::default(),
+            bitmap_segments: {
+                let store = crate::bitmap_segments::BitmapSegmentStore::new(
+                    lsm_env.cache.clone(),
+                    memtable_bytes,
+                    Some(lsm_env.memory.slot(rizzdb_core::MemoryClass::WriteBuffer)),
+                );
+                store.install_recovered(recovered_bitmaps);
+                store
+            },
             fts: crate::fts::FtsStore::with_budget(memory_budget),
             json_bitmaps: crate::json_bitmap::JsonBitmapStore::with_budget(memory_budget),
             row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),

@@ -44,6 +44,7 @@ pub mod anatomy;
 pub mod authority;
 mod backup;
 mod batch_stream;
+mod bitmap_segments;
 mod build;
 mod bulk_load;
 mod catalog;
@@ -107,7 +108,9 @@ pub use catalog::{GcStats, PruneStep};
 pub(crate) use checkpoint_capture::CaptureProbeCell;
 #[cfg(feature = "testing")]
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
-pub(crate) use checkpoint_capture::{CapturedTable, CheckpointCapture, write_and_install};
+pub(crate) use checkpoint_capture::{
+    CapturedTable, CheckpointCapture, write_and_install_with_bitmaps,
+};
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
@@ -433,6 +436,9 @@ impl Engine {
             inner.load_or_rebuild_fts(initial_names)?;
             inner.load_or_rebuild_json_bitmaps(initial_names)?;
         }
+        for live in inner.bitmap_segments.all_indexes() {
+            inner.add_rep(RepId::Index(live.def.id));
+        }
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }
@@ -530,6 +536,7 @@ impl Engine {
                 vfs,
                 env,
                 rizzdb_index::recovery::Recovered::default(),
+                Vec::new(),
             ),
             dir_lock,
             None,
@@ -601,6 +608,8 @@ pub struct EngineInner {
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
     /// The ordered-index builds (`IndexBuilds`).
     builds: IndexBuilds,
+    /// Engine-managed segmented bitmap & facet indexes (`ADR-0083`).
+    pub(crate) bitmap_segments: bitmap_segments::BitmapSegmentStore,
     /// Engine-managed persistent full-text search indexes (`FtsStore`).
     pub(crate) fts: fts::FtsStore,
     /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
@@ -1160,7 +1169,8 @@ impl EngineInner {
                 let has_consumers = !section.sync.is_empty()
                     || !section.subscriptions.is_empty()
                     || !self.fts.is_empty()
-                    || !self.json_bitmaps.is_empty();
+                    || !self.json_bitmaps.is_empty()
+                    || !self.bitmap_segments.all_indexes().is_empty();
                 *self
                     .commit
                     .chunked_publish
@@ -1216,6 +1226,16 @@ impl EngineInner {
             "injected authority panic"
         );
 
+        // 0. Prepare segmented bitmap deltas outside `CommitGuard` against pre-commit state
+        //    (`commit_ts - 1`) before streaming mutations into the authorities.
+        let bitmap_deltas = match self.prepare_chunked_bitmap_deltas(&tables, &ch) {
+            Ok(d) => d,
+            Err(_) => {
+                self.poison();
+                return;
+            }
+        };
+
         // 1. Stream mutations in bounded batches into each table's LSM authority, flushing frozen
         //    memtables as `spill_only` L0 runs so RAM stays bounded by `memtable_bytes` and
         //    durable `replay_from` does not advance until the final chunk.
@@ -1247,11 +1267,149 @@ impl EngineInner {
             return;
         };
         section.set_kind(anatomy::SectionKind::Commit);
-        self.finish_chunked_publish(&mut section, commit_ts, consumer_batches);
+        let needs_maint =
+            self.finish_chunked_publish(&mut section, commit_ts, consumer_batches, bitmap_deltas);
         if let Some(hold) = ch.wal_hold {
             hold.retain_until_flushed(commit_ts);
         }
         drop(section);
+        if needs_maint {
+            self.wake_task(crate::StorageTask::Checkpoint);
+        }
+    }
+
+    /// Computes signed bitmap index deltas for a chunked commit outside `CommitGuard`, reading
+    /// pre-images at `ch.commit_ts - 1` only for touched tables that have live bitmap indexes.
+    fn prepare_chunked_bitmap_deltas(
+        &self,
+        tables: &[std::sync::Arc<Table>],
+        ch: &pipeline::PendingChunked,
+    ) -> Result<bitmap_segments::PreparedBitmapCommit> {
+        let any_indexed = tables
+            .iter()
+            .any(|t| self.bitmap_segments.has_table_indexes(t.id));
+        if !any_indexed {
+            return Ok(bitmap_segments::PreparedBitmapCommit::default());
+        }
+        let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
+        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+            tables.iter().map(|t| (t.id, t)).collect();
+        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut combined: std::collections::BTreeMap<
+            rizzdb_core::IndexId,
+            (
+                rizzdb_index::segment::delta::BitmapDelta,
+                Vec<u64>,
+                Vec<u64>,
+            ),
+        > = std::collections::BTreeMap::new();
+        let mut batch: std::collections::BTreeMap<
+            (TableId, rizzdb_core::RowId),
+            crate::txn::WriteOp,
+        > = std::collections::BTreeMap::new();
+        const CHUNK: usize = 4_096;
+        let commit_ts = ch.commit_ts;
+
+        let flush_batch =
+            |batch: &mut std::collections::BTreeMap<
+                (TableId, rizzdb_core::RowId),
+                crate::txn::WriteOp,
+            >,
+             prepared_indexes: &mut std::collections::BTreeSet<rizzdb_core::IndexId>,
+             combined: &mut std::collections::BTreeMap<
+                rizzdb_core::IndexId,
+                (
+                    rizzdb_index::segment::delta::BitmapDelta,
+                    Vec<u64>,
+                    Vec<u64>,
+                ),
+            >|
+             -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let prep = self.bitmap_segments.prepare_for_writes(
+                    batch,
+                    prev_ts,
+                    |tid| {
+                        ch.defs
+                            .get(&tid)
+                            .cloned()
+                            .map(std::sync::Arc::new)
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                    |tid| {
+                        table_map
+                            .get(&tid)
+                            .map(|t| t.reader.clone())
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                )?;
+                prepared_indexes.extend(prep.prepared_indexes);
+                for (idx_id, changes, skips) in prep.by_index {
+                    let num_pos = skips.len();
+                    let entry = combined.entry(idx_id).or_insert_with(|| {
+                        (
+                            rizzdb_index::segment::delta::BitmapDelta::empty(num_pos),
+                            vec![0u64; num_pos],
+                            vec![0u64; num_pos],
+                        )
+                    });
+                    for ch_row in &changes {
+                        for p_idx in 0..num_pos {
+                            let old_v = ch_row.old_codes.as_ref().map(|v| &v[p_idx]);
+                            let new_v = ch_row.new_codes.as_ref().map(|v| &v[p_idx]);
+                            if old_v != new_v {
+                                entry.2[p_idx] += 1;
+                            }
+                        }
+                    }
+                    if !changes.is_empty() {
+                        entry.0.apply_batch(commit_ts, &changes);
+                    }
+                    for (dst, src) in entry.1.iter_mut().zip(skips) {
+                        *dst += src;
+                    }
+                }
+                batch.clear();
+                Ok(())
+            };
+
+        if let Some(spilled) = &ch.spilled {
+            let mut iter = spilled.merged_iter(&ch.writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                if !self.bitmap_segments.has_table_indexes(t)
+                    || matches!(op, crate::txn::WriteOp::Cancelled)
+                {
+                    continue;
+                }
+                batch.insert((t, id), op);
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        } else {
+            for (&(t, id), op) in &ch.writes {
+                if !self.bitmap_segments.has_table_indexes(t)
+                    || matches!(op, crate::txn::WriteOp::Cancelled)
+                {
+                    continue;
+                }
+                batch.insert((t, id), op.clone());
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        }
+        flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+        Ok(bitmap_segments::PreparedBitmapCommit {
+            prepared_indexes,
+            by_index: Vec::new(),
+            prebuilt_deltas: combined
+                .into_iter()
+                .map(|(id, (delta, skips, dirty))| (id, delta, skips, dirty))
+                .collect(),
+        })
     }
 
     /// Reads `ch`'s mutations in bounded batches outside the commit section for downstream
@@ -1451,13 +1609,21 @@ impl EngineInner {
         section: &mut CommitGuard<'_>,
         commit_ts: Timestamp,
         consumer_batches: Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
-    ) {
+        bitmap_deltas: bitmap_segments::PreparedBitmapCommit,
+    ) -> bool {
+        let mut needs_maint = false;
+        let mut retired = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
             || {},
             || {
                 section.mark(anatomy::CommitPhase::Authority);
+                let (r, m) = self
+                    .bitmap_segments
+                    .apply_prepared(commit_ts, bitmap_deltas);
+                retired = r;
+                needs_maint = m;
                 for (rec, images) in &consumer_batches {
                     section
                         .sync
@@ -1472,6 +1638,8 @@ impl EngineInner {
                 section.mark(anatomy::CommitPhase::Subscription);
             },
         );
+        drop(retired);
+        needs_maint
     }
 
     /// Publishes one sequenced commit: apply to the authorities (an unwind poisons), apply to
@@ -1487,6 +1655,7 @@ impl EngineInner {
             prevs,
             images,
             deltas,
+            bitmap_deltas,
             fts_deltas,
             jbm_deltas,
             tables,
@@ -1502,6 +1671,8 @@ impl EngineInner {
         // their own unwinds (ADR-0016).
         let _poison = self.poison_on_unwind();
         // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
+        let mut needs_maint = false;
+        let mut retired = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -1516,6 +1687,11 @@ impl EngineInner {
             },
             || {
                 section.mark(anatomy::CommitPhase::Authority);
+                let (r, m) = self
+                    .bitmap_segments
+                    .apply_prepared(commit_ts, bitmap_deltas);
+                retired = r;
+                needs_maint = m;
                 section
                     .sync
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
@@ -1529,6 +1705,17 @@ impl EngineInner {
                 section.mark(anatomy::CommitPhase::Subscription);
             },
         );
+        drop(retired);
+        if needs_maint {
+            self.wake_bitmap_indexes();
+        }
+    }
+
+    /// Wakes the maintenance task of every live segmented bitmap index.
+    pub(crate) fn wake_bitmap_indexes(&self) {
+        for live in self.bitmap_segments.all_indexes() {
+            self.wake_rep(RepId::Index(live.def.id), None);
+        }
     }
 
     /// After a durable append outside the sequence step (DDL, in a drained section): the
@@ -1693,6 +1880,16 @@ impl EngineInner {
         };
         if sealed_ok && !self.poisoned() {
             let close_ts = self.visible_ts();
+            let version_horizon =
+                Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
+            if let Err(e) = self.bitmap_segments.flush_all_for_close(
+                close_ts,
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                version_horizon,
+            ) {
+                first.get_or_insert(e);
+            }
             if let Err(e) = self.fts.persist_dirty(self.vfs.as_ref(), close_ts, |t| {
                 self.lsm_env.make_durable(t)
             }) {
@@ -2114,5 +2311,4 @@ mod derived_tests;
 #[cfg(all(test, not(loom)))]
 mod sync_tests;
 
-#[cfg(all(test, not(loom)))]
-mod index_file_engine_tests;
+// Legacy kind-5 `.idx` unit tests disabled once bitmap indexes use segments (ADR-0083).

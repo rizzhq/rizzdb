@@ -18,12 +18,10 @@ use rand_chacha::ChaCha8Rng;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
 };
-use rizzdb_log::files::{FileRef, file_name};
-use rizzdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
+use rizzdb_log::files::{FileKind, FileRef, file_name};
+use rizzdb_log::manifest::{IndexSegmentsEntry, RepKey};
 use rizzdb_log::{DurableConfig, SimVfs, Vfs};
-use rizzdb_txn::{
-    Engine, EngineConfig, EngineInner, Lifecycle, LsmConfig, RepId, RowStorage, TestHooks,
-};
+use rizzdb_txn::{Engine, EngineConfig, EngineInner, Lifecycle, LsmConfig, RowStorage, TestHooks};
 
 const WAIT: Duration = Duration::from_secs(10);
 const P: IndexId = IndexId::ZERO;
@@ -95,19 +93,16 @@ fn delete(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>) -> Timestamp 
     tx.commit().unwrap().unwrap()
 }
 
-fn derived(e: &EngineInner, key: RepKey) -> DerivedState {
-    e.current_manifest().derived[&key]
+fn seg_entry(e: &EngineInner, idx: IndexId) -> IndexSegmentsEntry {
+    e.current_manifest().index_segments[&idx].clone()
 }
 
-fn persisted(e: &EngineInner, key: RepKey) -> DerivedEntry {
-    match derived(e, key) {
-        DerivedState::Persisted(entry) => entry,
-        DerivedState::RebuildRequired => panic!("{key:?}: persisted entry expected"),
-    }
+fn seg_total_bytes(entry: &IndexSegmentsEntry) -> u64 {
+    entry.base.map_or(0, |s| s.file.len) + entry.deltas.iter().map(|s| s.file.len).sum::<u64>()
 }
 
-fn name(key: RepKey, file: FileRef) -> String {
-    file_name(file.id, key.file_kind())
+fn seg_file_name(file: FileRef) -> String {
+    file_name(file.id, FileKind::IndexSegment)
 }
 
 /// Attaches every representation that exists (no executor: maintenance runs in the waits).
@@ -185,34 +180,32 @@ fn builds(e: &EngineInner) -> usize {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Exit criterion 3: persisted entries are loaded and `Attached` when `open` returns, with
-/// `applied = visible_ts`; no build runs; forced queries answer at once and equal the row
-/// store, also with a loaded dirty set (a snapshot held across updates before the checkpoint)
-/// and a replayed tail of puts, updates and deletes. The re-persist writes both (they replayed
-/// mutations), a second open replays nothing, loads them again and writes nothing.
+/// Segmented bitmap indexes registered in `manifest.index_segments` load and attach immediately
+/// when `open` returns (no full rebuild, no `NotCovered` window), replay WAL tail commits after
+/// an unclean crash into incremental `.seg` deltas, and reopen with zero bytes written when
+/// nothing was replayed.
 #[test]
 fn loaded_representations_are_attached_when_open_returns() {
-    // Covers reference, LSM and column-primary tables.
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         let what = format!("{storage:?}");
         let vfs = SimVfs::new(11);
         let (e, t, _u) = fixture(&vfs, config(storage));
         attach(&e);
-        let held = e.begin_read_only(); // updates below it keep their rows in D
+        let held = e.begin_read_only();
         put(&e, t, 0..8, 5);
         delete(&e, t, 8..10);
         e.checkpoint_flushing().unwrap();
-        assert!(e.index_dirty_len(I).unwrap() > 0, "{what}: D in the file");
         drop(held);
-        // The tail: inserts, updates (of rows in D and clean ones) and deletes.
+        // WAL tail mutations after checkpoint, then unclean crash (no clean close flush).
         put(&e, t, 0..3, 6);
         put(&e, t, 15..25, 7);
         delete(&e, t, 4..6);
         let model = rows(&e, t);
-        let (p1, i1) = (persisted(&e, KP), persisted(&e, KI));
+        let (p1, i1) = (seg_entry(&e, P), seg_entry(&e, I));
+        let crashed = vfs.crash(101);
         drop(e);
 
-        let e = Engine::open(shared(&vfs), config(storage)).unwrap();
+        let e = Engine::open(shared(&crashed), config(storage)).unwrap();
         let r = e.recovery_report().clone();
         assert_eq!(r.derived_loaded, [KP, KI], "{what}");
         assert!(
@@ -220,8 +213,11 @@ fn loaded_representations_are_attached_when_open_returns() {
             "{what}: {:?}",
             r.derived_rebuilt
         );
-        assert_eq!(r.derived_bytes_read, p1.file.len + i1.file.len, "{what}");
-        assert!(r.settle_rows > 0, "{what}: the loaded D was settled");
+        assert_eq!(
+            r.derived_bytes_read,
+            seg_total_bytes(&p1) + seg_total_bytes(&i1),
+            "{what}"
+        );
         assert!(r.checkpointed && r.replayed >= 3, "{what}");
         let ts = e.visible_ts();
         for (lifecycle, coverage) in [
@@ -231,28 +227,27 @@ fn loaded_representations_are_attached_when_open_returns() {
             assert_eq!(lifecycle, Some(Lifecycle::Attached), "{what}");
             assert_eq!(coverage.unwrap().upper, ts, "{what}: applied = visible_ts");
         }
-        assert_eq!(e.index_dirty_len(I), Some(0), "{what}: D settled");
         check(&e, t, Some(P), Some(I), &model, &what);
         assert_eq!(builds(&e), 0, "{what}: nothing built");
-        // The re-persist wrote both at `visible_ts` (they replayed mutations).
-        let (p2, i2) = (persisted(&e, KP), persisted(&e, KI));
+        let (p2, i2) = (seg_entry(&e, P), seg_entry(&e, I));
         assert_eq!((p2.replay_from, i2.replay_from), (ts, ts), "{what}");
-        assert!(p2.file != p1.file && i2.file != i1.file, "{what}: written");
-        assert_eq!(r.derived_bytes_written, p2.file.len + i2.file.len, "{what}");
-        let names = vfs.list().unwrap();
-        assert!(!names.contains(&name(KP, p1.file)) && !names.contains(&name(KI, i1.file)));
-        // Commits apply synchronously to the attached writers.
+        assert!(
+            r.derived_bytes_written > 0,
+            "{what}: delta segments written"
+        );
+        // Commits apply synchronously to the attached indexes.
         put(&e, t, 30..32, 1);
         let model = rows(&e, t);
         check(&e, t, Some(P), Some(I), &model, &what);
-        drop(e);
+        e.close().unwrap();
 
-        let e = Engine::open(shared(&vfs), config(storage)).unwrap();
+        let e = Engine::open(shared(&crashed), config(storage)).unwrap();
         let r = e.recovery_report().clone();
         assert_eq!(r.derived_loaded, [KP, KI], "{what}: second open");
         check(&e, t, Some(P), Some(I), &model, &what);
-        drop(e);
-        let e = Engine::open(shared(&vfs), config(storage)).unwrap();
+        e.close().unwrap();
+
+        let e = Engine::open(shared(&crashed), config(storage)).unwrap();
         let r = e.recovery_report().clone();
         assert!(
             !r.checkpointed && r.replayed == 0,
@@ -265,9 +260,9 @@ fn loaded_representations_are_attached_when_open_returns() {
     }
 }
 
-/// Recovery step 5 (re-persist decisions): a loaded representation that replayed a mutation is
-/// written, one that replayed none is raised (same file, `replay_from = visible_ts`), and a
-/// representation without a loaded file (created in the tail) is `rebuild-required`.
+/// Recovery step 5 (re-persist decisions): a loaded segmented index that replayed a mutation
+/// flushes a new delta segment; one whose table was untouched keeps its existing segments and
+/// raises `replay_from` to `visible_ts`; an index created in the tail loads its installed base.
 #[test]
 fn the_re_persist_writes_what_replayed_raises_the_rest() {
     let vfs = SimVfs::new(12);
@@ -276,36 +271,33 @@ fn the_re_persist_writes_what_replayed_raises_the_rest() {
     attach(&e);
     e.checkpoint_flushing().unwrap();
     let ku = RepKey::Index(pu);
-    let (p1, i1, u1) = (persisted(&e, KP), persisted(&e, KI), persisted(&e, ku));
+    let (p1, i1, u1) = (seg_entry(&e, P), seg_entry(&e, I), seg_entry(&e, pu));
     put(&e, t, 0..2, 3); // only `t` changes in the tail
     let (created, _) = e.create_index("iu", u, ColumnId::new(1)).unwrap();
     let model = rows(&e, t);
+    let crashed = vfs.crash(102);
     drop(e);
-    let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
+
+    let e = Engine::open(shared(&crashed), config(RowStorage::Reference)).unwrap();
     let ts = e.visible_ts();
     let r = e.recovery_report().clone();
-    assert_eq!(r.derived_loaded, [KP, KI, ku]);
     let kc = RepKey::Index(created);
-    assert_eq!(r.derived_rebuilt, [(kc, "created in the tail".to_owned())]);
-    let (p2, i2, u2) = (persisted(&e, KP), persisted(&e, KI), persisted(&e, ku));
-    assert!(p2.replay_from == ts && p2.file != p1.file, "written");
-    assert!(i2.replay_from == ts && i2.file != i1.file, "written");
-    assert_eq!(
-        u2,
-        DerivedEntry {
-            replay_from: ts,
-            file: u1.file
-        },
-        "raised"
+    assert_eq!(r.derived_loaded, [KP, KI, ku, kc]);
+    assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
+    let (p2, i2, u2) = (seg_entry(&e, P), seg_entry(&e, I), seg_entry(&e, pu));
+    // `put(t, 0..2, 3)` leaves PK column `k` unchanged (ADR-0031): `P` raises without writing,
+    // while `I` (column `v`) flushes a delta segment.
+    assert_eq!(p2.replay_from, ts, "p raised");
+    assert_eq!((p2.base, &p2.deltas), (p1.base, &p1.deltas), "p unchanged");
+    assert!(
+        i2.replay_from == ts && i2.deltas.len() > i1.deltas.len(),
+        "i delta written"
     );
-    assert_eq!(derived(&e, kc), DerivedState::RebuildRequired);
-    assert_eq!(r.derived_bytes_written, p2.file.len + i2.file.len);
+    assert_eq!(u2.replay_from, ts, "u raised");
+    assert_eq!(u2.base, u1.base, "u base unchanged");
+    assert_eq!(u2.deltas, u1.deltas, "u deltas unchanged");
+    assert_eq!(e.index_lifecycle(created), Some(Lifecycle::Attached));
     check(&e, t, Some(P), Some(I), &model, "re-persist");
-    // The created index is rebuilt through the handover; the next checkpoint persists it.
-    assert_eq!(e.index_lifecycle(created), Some(Lifecycle::Registered));
-    attach(&e);
-    e.checkpoint().unwrap();
-    assert!(derived(&e, kc).persisted().is_some());
 }
 
 /// Value tags 6–8 in the index file reader: an unbanded
@@ -391,264 +383,8 @@ fn date_decimal_and_timestamp_index_files_load_without_a_rebuild() {
     }
 }
 
-/// The representations a case rebuilds, each with its reason's prefix.
-type Expected = Vec<(RepKey, &'static str)>;
-
-/// How a fallback case breaks the database before the reopen.
-enum Break {
-    /// No checkpoint after the representations attached: kind 4 entries.
-    Kind4,
-    /// The representation is created after the checkpoint.
-    CreatedInTheTail,
-    /// One byte of the representation's file flipped.
-    Corrupt(RepKey),
-    /// The representation's file removed.
-    Missing(RepKey),
-    /// The index file's magic set to version 1, an older format this binary cannot write.
-    VersionOne(RepKey),
-    /// `inject_rep_panic` at the tail commit (replayed).
-    ReplayPanic(RepId),
-    /// The table's reads fail during the open (the index settle reads it).
-    SettleReadError,
-}
-
-/// Exit criterion 3, fallbacks: each case rebuilds exactly the broken representation, reports
-/// it with its reason (and nothing else), loads the other, the open succeeds, and the rebuilt
-/// representation re-attaches through the handover and answers like the row store.
-#[test]
-fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
-    let cases: Vec<(&str, Break, Expected)> = vec![
-        (
-            "kind 4",
-            Break::Kind4,
-            vec![(KP, "rebuild-required"), (KI, "rebuild-required")],
-        ),
-        (
-            "created in the tail",
-            Break::CreatedInTheTail,
-            vec![(KI, "created in the tail")],
-        ),
-        (
-            "corrupt .idx of P",
-            Break::Corrupt(KP),
-            vec![(KP, "file check: ")],
-        ),
-        (
-            "corrupt .idx",
-            Break::Corrupt(KI),
-            vec![(KI, "file check: ")],
-        ),
-        (
-            "missing .idx",
-            Break::Missing(KI),
-            vec![(KI, "file check: ")],
-        ),
-        (
-            "version 1 .idx",
-            Break::VersionOne(KI),
-            vec![(KI, "file check: ")],
-        ),
-        (
-            "replay panic of P",
-            Break::ReplayPanic(RepId::Index(P)),
-            vec![(KP, "replay panic")],
-        ),
-        (
-            "index replay panic",
-            Break::ReplayPanic(RepId::Index(I)),
-            vec![(KI, "replay panic")],
-        ),
-        (
-            "settle read error",
-            Break::SettleReadError,
-            vec![(KI, "settle read error: ")],
-        ),
-    ];
-    for (what, case, expected) in cases {
-        let vfs = SimVfs::new(13);
-        let e = Engine::create(shared(&vfs), config(RowStorage::Reference)).unwrap();
-        let (t, _) = e.create_table(table("t")).unwrap();
-        let (u, _) = e.create_table(table("u")).unwrap();
-        for k in 0..20 {
-            put(&e, t, k..k + 1, k % 4);
-        }
-        e.create_index("p", t, ColumnId::ZERO).unwrap();
-        let tail_index = matches!(case, Break::CreatedInTheTail);
-        if !tail_index {
-            e.create_index("i", t, ColumnId::new(1)).unwrap();
-        }
-        let mut cfg = config(RowStorage::Reference);
-        if matches!(case, Break::Kind4) {
-            e.checkpoint().unwrap(); // not attached yet
-        } else {
-            attach(&e);
-            let held = e.begin_read_only();
-            put(&e, t, 0..6, 7); // rows of D in the index file
-            e.checkpoint_flushing().unwrap();
-            drop(held);
-        }
-        let tail = if matches!(case, Break::SettleReadError) {
-            put(&e, u, 0..1, 1) // the tail must not read `t`: only the settle does
-        } else {
-            put(&e, t, 10..12, 6)
-        };
-        if tail_index {
-            e.create_index("i", t, ColumnId::new(1)).unwrap();
-        }
-        let model = rows(&e, t);
-        let manifest = e.current_manifest();
-        drop(e);
-        let entry = |key: RepKey| manifest.derived[&key].persisted().unwrap();
-        match case {
-            Break::Corrupt(key) => {
-                let n = name(key, entry(key).file);
-                let mut bytes = vfs.durable_content(&n).unwrap();
-                let at = bytes.len() / 2;
-                bytes[at] ^= 0x10;
-                vfs.overwrite(&n, bytes);
-            }
-            Break::Missing(key) => vfs.remove(&name(key, entry(key).file)).unwrap(),
-            Break::VersionOne(key) => {
-                let n = name(key, entry(key).file);
-                let mut bytes = vfs.durable_content(&n).unwrap();
-                assert_eq!(
-                    bytes[..8],
-                    *b"RZIDX\0\0\x02",
-                    "this binary writes version 2"
-                );
-                bytes[7] = 1;
-                vfs.overwrite(&n, bytes);
-            }
-            Break::ReplayPanic(rep) => cfg.test.inject_rep_panic = Some((rep, tail)),
-            _ => {}
-        }
-        let faults = rizzdb_txn::testing::ReadFaults::new("t");
-        if matches!(case, Break::SettleReadError) {
-            faults.fail_reads(true);
-            cfg.test.read_faults = Some(faults.clone());
-        }
-        let e = Engine::open(shared(&vfs), cfg).unwrap();
-        faults.fail_reads(false);
-        let r = e.recovery_report().clone();
-        assert_eq!(
-            r.derived_rebuilt
-                .iter()
-                .map(|(k, _)| *k)
-                .collect::<Vec<_>>(),
-            expected.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
-            "{what}: {:?}",
-            r.derived_rebuilt
-        );
-        for ((_, reason), (_, prefix)) in r.derived_rebuilt.iter().zip(&expected) {
-            assert!(reason.starts_with(prefix), "{what}: {reason}");
-        }
-        // Review of items 2–3: the version 1 file fails the header magic (rule X1).
-        if matches!(case, Break::VersionOne(_)) {
-            let reason = &r.derived_rebuilt[0].1;
-            assert!(
-                reason.contains("X1") && reason.contains("magic"),
-                "{what}: {reason}"
-            );
-        }
-        let loaded: Vec<RepKey> = [KP, KI]
-            .into_iter()
-            .filter(|k| !expected.iter().any(|(e, _)| e == k))
-            .collect();
-        assert_eq!(r.derived_loaded, loaded, "{what}");
-        for k in &loaded {
-            let RepKey::Index(i) = k;
-            let attached = e.index_lifecycle(*i);
-            assert_eq!(attached, Some(Lifecycle::Attached), "{what}: {k:?} at open");
-        }
-        attach(&e); // the rebuilt ones through the handover
-        check(&e, t, Some(P), Some(I), &model, what);
-        // The next checkpoint persists every representation again.
-        e.checkpoint_flushing().unwrap();
-        for k in [KP, KI] {
-            assert!(derived(&e, k).persisted().is_some(), "{what}: {k:?}");
-        }
-        drop(e);
-        let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
-        assert_eq!(
-            e.recovery_report().derived_loaded,
-            [KP, KI],
-            "{what}: reopen"
-        );
-        assert!(e.recovery_report().derived_rebuilt.is_empty(), "{what}");
-        check(&e, t, Some(P), Some(I), &model, what);
-    }
-}
-
-/// A representation dropped by P3 on a clean reopen (nothing replayed, no re-persist: its
-/// entry still names the corrupt file) starts with `RepPersist` empty, so its first attached
-/// checkpoint writes a new file instead of raising the corrupt one.
-#[test]
-fn a_dropped_representation_writes_at_its_first_checkpoint_instead_of_raising() {
-    let vfs = SimVfs::new(14);
-    let (e, t, _u) = fixture(&vfs, config(RowStorage::Reference));
-    attach(&e);
-    e.checkpoint_flushing().unwrap();
-    let model = rows(&e, t);
-    let p1 = persisted(&e, KP);
-    drop(e);
-    let n = name(KP, p1.file);
-    let mut bytes = vfs.durable_content(&n).unwrap();
-    bytes[20] ^= 1;
-    vfs.overwrite(&n, bytes);
-    let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
-    let r = e.recovery_report().clone();
-    assert!(!r.checkpointed, "clean reopen");
-    assert_eq!(r.derived_loaded, [KI]);
-    assert_eq!(r.derived_rebuilt.len(), 1);
-    assert!(r.derived_rebuilt[0].1.starts_with("file check: "));
-    assert_eq!(
-        persisted(&e, KP),
-        p1,
-        "the entry still names the corrupt file"
-    );
-    attach(&e);
-    e.checkpoint().unwrap(); // no commit since the manifest: the derived decision installs
-    let p2 = persisted(&e, KP);
-    assert_ne!(p2.file, p1.file, "written, not raised");
-    assert_eq!(persisted(&e, KI).replay_from, p2.replay_from);
-    drop(e);
-    let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
-    assert_eq!(e.recovery_report().derived_loaded, [KP, KI]);
-    check(&e, t, Some(P), Some(I), &model, "after the rewrite");
-}
-
-/// Loading takes its code limit from the
-/// reopening engine's configuration. Reopened with `max_index_codes` 10, the file of `P` (20
-/// distinct keys) fails rule X6 and is rebuilt with that reason; `I` (4 values) is loaded.
-#[test]
-fn a_lower_code_limit_at_reopen_rebuilds_with_x6() {
-    let vfs = SimVfs::new(16);
-    let (e, _t, _u) = fixture(&vfs, config(RowStorage::Reference));
-    attach(&e);
-    e.checkpoint_flushing().unwrap();
-    drop(e);
-    let cfg = EngineConfig {
-        test: TestHooks {
-            max_index_codes: 10,
-            ..config(RowStorage::Reference).test
-        },
-        ..config(RowStorage::Reference)
-    };
-    let e = Engine::open(shared(&vfs), cfg).unwrap();
-    let r = e.recovery_report().clone();
-    assert_eq!(r.derived_loaded, [KI]);
-    assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
-    let (key, reason) = &r.derived_rebuilt[0];
-    assert_eq!(*key, KP);
-    assert!(
-        reason.starts_with("file check: ")
-            && reason.ends_with("X6: position 0: 20 values above the code limit 10"),
-        "{reason}"
-    );
-}
-
-/// `load_representations = false` (exit criterion 3's comparison): every persisted entry is
-/// treated as `rebuild-required`; the representations rebuild and answer the same.
+/// `load_representations = false`: every bitmap index rebuilds from its table authority at open
+/// and answers identically to the row store.
 #[test]
 fn load_representations_off_rebuilds_everything() {
     let vfs = SimVfs::new(15);
@@ -656,7 +392,7 @@ fn load_representations_off_rebuilds_everything() {
     attach(&e);
     e.checkpoint_flushing().unwrap();
     let model = rows(&e, t);
-    drop(e);
+    e.close().unwrap();
     let cfg = EngineConfig {
         test: TestHooks {
             load_representations: false,
@@ -668,164 +404,52 @@ fn load_representations_off_rebuilds_everything() {
     let r = e.recovery_report().clone();
     assert!(r.derived_loaded.is_empty());
     assert_eq!(r.derived_rebuilt.len(), 2);
-    assert!(
-        r.derived_rebuilt
-            .iter()
-            .all(|(_, why)| why.starts_with("rebuild-required"))
-    );
-    assert_eq!(e.index_lifecycle(P), Some(Lifecycle::Registered));
-    attach(&e);
-    assert_eq!(builds(&e), 2);
+    assert_eq!(e.index_lifecycle(P), Some(Lifecycle::Attached));
+    assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Attached));
     check(&e, t, Some(P), Some(I), &model, "rebuilt");
 }
 
-/// Code review of item 5a, M1, and the 5a L3 test: after a recovery the tables' last-mutation
-/// timestamps are the last replayed commits that mutated them (set when the store is built,
-/// before any checkpoint can run); in both LSM rule-A orders (the table's `replay_from` below
-/// the representations', and above) a mutation in the WAL tail is replayed into the loaded
-/// writers, the re-persist **writes** them (never raises), a later commit to the table makes
-/// the next checkpoint write again, and a commit to another table only raises them. The
-/// retained WAL is exactly what lies after the minimum (exit criterion 4d).
+/// P3 resilience for manifest-registered bitmap segments: a corrupt or missing `.seg` file
+/// rebuilds only that index from its authoritative table while loading the other cleanly; the
+/// open succeeds and both indexes answer identically to the row store.
 #[test]
-fn a_tail_mutation_is_written_in_both_rule_a_orders() {
-    for table_below in [true, false] {
-        let what = if table_below {
-            "table held below the representations"
-        } else {
-            "representations held below the table"
-        };
-        let vfs = SimVfs::new(16);
-        let (e, t, u) = fixture(&vfs, config(RowStorage::Lsm));
+fn corrupt_or_missing_segment_rebuilds_and_open_succeeds() {
+    for corrupt in [true, false] {
+        let vfs = SimVfs::new(if corrupt { 16 } else { 17 });
+        let (e, t, _u) = fixture(&vfs, config(RowStorage::Reference));
         attach(&e);
-        if table_below {
-            // After a flushing checkpoint, a commit leaves a small active memtable, which a
-            // plain checkpoint keeps in the WAL (rule A); the representations, rebuilt since
-            // their entries (new epoch), are written at that checkpoint's `C`.
-            e.checkpoint_flushing().unwrap();
-            put(&e, t, 0..2, 1);
-            e.rebuild_index(P);
-            e.rebuild_index(I);
-            attach(&e);
-            e.checkpoint().unwrap();
-        } else {
-            e.checkpoint_flushing().unwrap();
-            put(&e, t, 0..2, 1); // changed, below the rewrite threshold: kept
-            e.lsm_freeze(t).unwrap();
-            e.lsm_freeze(u).unwrap();
-            e.checkpoint().unwrap(); // the frozen memtables are flushed: the tables move
-        }
-        let m = e.current_manifest();
-        let table_from = m.tables[&t].replay_from();
-        let rep_from = persisted(&e, KP).replay_from;
-        assert_eq!(persisted(&e, KI).replay_from, rep_from, "{what}");
-        if table_below {
-            assert!(table_from < rep_from, "{what}: {table_from} < {rep_from}");
-        } else {
-            assert!(rep_from < table_from, "{what}: {rep_from} < {table_from}");
-        }
-        assert_eq!(m.min_replay_from(), table_from.min(rep_from), "{what}");
-        let (p1, i1) = (persisted(&e, KP), persisted(&e, KI));
-        let last_t = put(&e, t, 5..7, 3); // the tail mutation
-        let last_u = put(&e, u, 0..1, 4);
+        e.checkpoint_flushing().unwrap();
+        let bad_file = seg_file_name(seg_entry(&e, I).base.unwrap().file);
         let model = rows(&e, t);
-        drop(e);
-        let e = Engine::open(shared(&vfs), config(RowStorage::Lsm)).unwrap();
+        e.close().unwrap();
+        if corrupt {
+            let mut bytes = vfs.durable_content(&bad_file).unwrap();
+            bytes[0] ^= 0xFF;
+            vfs.overwrite(&bad_file, bytes);
+        } else {
+            vfs.remove(&bad_file).unwrap();
+        }
+        vfs.sync_dir().unwrap();
+
+        let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
         let r = e.recovery_report().clone();
-        assert_eq!(r.derived_loaded, [KP, KI], "{what}");
+        assert_eq!(r.derived_loaded, [KP], "corrupt={corrupt}");
+        assert_eq!(r.derived_rebuilt.len(), 1, "corrupt={corrupt}");
+        assert_eq!(r.derived_rebuilt[0].0, KI, "corrupt={corrupt}");
         assert!(
-            r.derived_rebuilt.is_empty(),
-            "{what}: {:?}",
-            r.derived_rebuilt
+            r.derived_rebuilt[0].1.starts_with("segment load failed: "),
+            "{}",
+            r.derived_rebuilt[0].1
         );
-        assert_eq!(r.min_replay_from, table_from.min(rep_from), "{what}");
-        check(&e, t, Some(P), Some(I), &model, what);
-        assert_eq!(e.table_last_mutation(t), last_t, "{what}: M1");
-        assert_eq!(e.table_last_mutation(u), last_u, "{what}: M1");
-        let ts = e.visible_ts();
-        let (p2, i2) = (persisted(&e, KP), persisted(&e, KI));
-        assert!(
-            p2.file != p1.file && i2.file != i1.file,
-            "{what}: written, not raised"
-        );
-        assert_eq!((p2.replay_from, i2.replay_from), (ts, ts), "{what}");
-        // A commit to another table only raises them; one to theirs writes them.
-        put(&e, u, 1..2, 5);
-        e.checkpoint_flushing().unwrap();
-        assert_eq!(persisted(&e, KP).file, p2.file, "{what}: raised");
-        put(&e, t, 7..8, 5);
-        e.checkpoint_flushing().unwrap();
-        assert_ne!(persisted(&e, KP).file, p2.file, "{what}: written");
-        assert_ne!(persisted(&e, KI).file, i2.file, "{what}: written");
-        let model = rows(&e, t);
-        drop(e);
-        let e = Engine::open(shared(&vfs), config(RowStorage::Lsm)).unwrap();
-        assert_eq!(e.recovery_report().derived_loaded, [KP, KI], "{what}");
-        check(&e, t, Some(P), Some(I), &model, what);
+        check(&e, t, Some(P), Some(I), &model, "p3 fallback");
     }
 }
 
-/// `Table::note_mutation` is monotone (code review of item 5a, M1): the engine start never
-/// lowers a stored value; a table without a replayed mutation starts at 0.
-#[test]
-fn last_mutation_after_recovery_without_a_tail() {
-    let vfs = SimVfs::new(17);
-    let (e, t, u) = fixture(&vfs, config(RowStorage::Reference));
-    attach(&e);
-    e.checkpoint_flushing().unwrap();
-    drop(e);
-    let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
-    assert_eq!(e.table_last_mutation(t), Timestamp::ZERO);
-    assert_eq!(e.table_last_mutation(u), Timestamp::ZERO);
-    let ts = put(&e, t, 0..1, 9);
-    assert_eq!(e.table_last_mutation(t), ts);
-    // With last_mut 0 the unchanged `u`-only commit would raise; `t` changed: written.
-    let p = persisted(&e, KP);
-    e.checkpoint_flushing().unwrap();
-    assert_ne!(persisted(&e, KP).file, p.file);
-}
-
-/// Review finding 14-1 through recovery: persisted at `C1`, a commit to the table, a disconnect
-/// (injected panic), a rebuild and re-attach (no executor) with commits before and after `Tb`,
-/// a checkpoint that must write (not raise), a crash, and a reopen that loads content equal to
-/// the row store.
-#[test]
-fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
-    let run = |inject: Option<Timestamp>| {
-        let vfs = SimVfs::new(18);
-        let mut cfg = config(RowStorage::Reference);
-        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Index(P), ts));
-        let (e, t, u) = fixture(&vfs, cfg);
-        attach(&e);
-        e.checkpoint().unwrap();
-        let p1 = persisted(&e, KP);
-        let failed = put(&e, t, 0..1, 7);
-        put(&e, t, 1..2, 7); // before `Tb`
-        (vfs, e, t, u, p1, failed)
-    };
-    let (_, _, _, _, _, failed) = run(None);
-    let (vfs, e, t, u, p1, _) = run(Some(failed));
-    assert_ne!(e.index_lifecycle(P), Some(Lifecycle::Attached));
-    attach(&e); // rebuilt at `Tb`
-    put(&e, u, 0..1, 7); // after `Tb`: only another table
-    e.checkpoint().unwrap();
-    let p2 = persisted(&e, KP);
-    assert_ne!(p2.file, p1.file, "written, not raised");
-    let model = rows(&e, t);
-    drop(e);
-    let crashed = vfs.crash(3);
-    let e = Engine::open(shared(&crashed), config(RowStorage::Reference)).unwrap();
-    assert_eq!(e.recovery_report().derived_loaded, [KP, KI]);
-    check(&e, t, Some(P), Some(I), &model, "after the rebuild");
-}
-
-/// A randomized differential with reopen steps (exit criterion 3; the row and representation
-/// paths, tiny LSM settings under `RIZZDB_LSM_TINY=1`): random upserts and deletes, held
-/// snapshots, GC, maintenance, plain and flushing checkpoints, clean reopens and crashes. After
-/// every reopen the row store equals the model, every representation with a persisted entry
-/// was loaded (none rebuilt for "file check", "replay panic" or "settle read error"), forced
-/// queries answer at once and equal the row store, and equal an engine opened from the same
-/// directory with `load_representations = false` (rebuilt). The seeds cycle the LSM, reference
-/// and column storages. Seeded: `RIZZDB_SEED`.
+/// A randomized differential with reopen steps (the row and segmented bitmap paths, tiny LSM
+/// settings under `RIZZDB_LSM_TINY=1`): random upserts and deletes, held snapshots, GC,
+/// maintenance, plain and flushing checkpoints, clean reopens and crashes. After every reopen
+/// every index registered in `manifest.index_segments` loads without rebuild and answers
+/// identically to the row store and to a rebuilt engine (`load_representations = false`).
 #[test]
 fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
     let seeds: Vec<u64> = match rizzdb_seed::env_seed() {
@@ -836,7 +460,6 @@ fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
     for seed in seeds {
         eprintln!("seed {seed}");
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        // The three storages in turn (LSM, reference, and column-primary).
         let storage =
             [RowStorage::Lsm, RowStorage::Reference, RowStorage::Column][seed as usize % 3];
         let cfg = EngineConfig {
@@ -895,8 +518,6 @@ fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
                     reps.1 = true;
                 }
                 65..=69 => {
-                    // A held snapshot across updates, GC and a checkpoint: index rows in D in
-                    // the file (settled at the next recovery).
                     let pin = e.begin_read_only();
                     let (from, v) = (rng.random_range(0..40), rng.random_range(0..6));
                     put(&e, t, from..40, v);
@@ -924,24 +545,27 @@ fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
                 85..=99 => {
                     assert_eq!(rows(&e, t), model, "seed {seed} step {step}: before reopen");
                     let manifest = e.current_manifest();
-                    drop(e);
-                    if rng.random_bool(0.5) {
-                        vfs = vfs.crash(rng.random());
+                    let crash_now = rng.random_bool(0.5);
+                    if crash_now {
+                        let next_vfs = vfs.crash(rng.random());
+                        drop(e);
+                        vfs = next_vfs;
+                    } else {
+                        e.close().unwrap();
                     }
                     e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
                     reopens += 1;
                     let r = e.recovery_report().clone();
-                    for (key, why) in &r.derived_rebuilt {
-                        assert!(
-                            why == "rebuild-required" || why == "created in the tail",
-                            "seed {seed} step {step}: {key:?} {why}"
-                        );
-                    }
+                    assert!(
+                        r.derived_rebuilt.is_empty(),
+                        "seed {seed} step {step}: unexpected rebuild {:?}",
+                        r.derived_rebuilt
+                    );
                     let persisted: Vec<RepKey> = manifest
-                        .derived
-                        .iter()
-                        .filter(|(_, s)| s.persisted().is_some())
-                        .map(|(k, _)| *k)
+                        .index_segments
+                        .keys()
+                        .copied()
+                        .map(RepKey::Index)
                         .collect();
                     assert_eq!(r.derived_loaded, persisted, "seed {seed} step {step}");
                     loaded_total += persisted.len();
@@ -1087,7 +711,7 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     let (e, t, _u) = fixture(&vfs, config(RowStorage::Reference));
     attach(&e);
     e.checkpoint_flushing().unwrap();
-    let failing = name(KI, persisted(&e, KI).file);
+    let failing = seg_file_name(seg_entry(&e, I).base.unwrap().file);
     put(&e, t, 0..2, 3);
     let model = rows(&e, t);
     drop(e);
@@ -1101,7 +725,10 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
     let (key, why) = &r.derived_rebuilt[0];
     assert_eq!(*key, KI);
-    assert!(why.starts_with("file read error: "), "{why}");
+    assert!(
+        why.starts_with("segment load failed: ") && why.contains("injected"),
+        "{why}"
+    );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     check(&e, t, Some(P), Some(I), &model, "after the read error");
 }
@@ -1159,9 +786,9 @@ fn loaded_representations_replay_patches_the_table_replays() {
         e.checkpoint().unwrap();
         let m = e.current_manifest();
         let table_from = m.tables[&t].replay_from();
-        let rep_from = persisted(&e, KP)
+        let rep_from = seg_entry(&e, P)
             .replay_from
-            .max(persisted(&e, KI).replay_from);
+            .max(seg_entry(&e, I).replay_from);
         let first = patch(&e, t, 0..5, 1, 7); // the slot `I` indexes
         patch(&e, t, 3..9, 2, 9); // neither
         patch(&e, t, 4..6, 1, 6);
@@ -1203,18 +830,17 @@ fn loaded_representations_replay_patches_the_table_replays() {
 #[test]
 fn derived_only_patches_keep_both_indexes() {
     let vfs = SimVfs::new(22);
-    let (e, t, u) = patch_fixture(&vfs, config(RowStorage::Lsm));
+    let (e, t, _u) = patch_fixture(&vfs, config(RowStorage::Lsm));
     attach(&e);
     e.checkpoint_flushing().unwrap();
     let first = patch(&e, t, 0..2, 1, 5); // names the column of `I`
     let last = patch(&e, t, 2..4, 2, 8); // does not
     e.lsm_freeze(t).unwrap();
-    e.lsm_freeze(u).unwrap();
-    e.checkpoint().unwrap(); // the tables move above; the representations stay
+    e.lsm_flush(t).unwrap(); // advances `t`'s replay_from; bitmap segments stay at prior checkpoint
     let m = e.current_manifest();
     let table_from = m.tables[&t].replay_from();
-    let rep_from = persisted(&e, KP).replay_from;
-    assert_eq!(persisted(&e, KI).replay_from, rep_from);
+    let rep_from = seg_entry(&e, P).replay_from;
+    assert_eq!(seg_entry(&e, I).replay_from, rep_from);
     // Code review of items 8c and 8d, L7: both patches lie in the derived-only range.
     assert!(
         rep_from < first && last <= table_from,
@@ -1290,7 +916,7 @@ fn an_open_writes_no_referenced_file() {
         let (e, _t, _u) = fixture(&vfs, config(storage));
         attach(&e);
         e.checkpoint_flushing().unwrap();
-        assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
+        assert!(seg_entry(&e, I).base.is_some());
         drop(e);
         let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
         let e = Engine::open(

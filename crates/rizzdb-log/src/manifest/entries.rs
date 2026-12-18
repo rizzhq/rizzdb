@@ -349,6 +349,184 @@ impl DerivedState {
     }
 }
 
+/// The family of a manifest-registered segmented derived index (`ADR-0083`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IndexSegmentFamily {
+    /// Scalar/banded bitmap & facet index (`tag = 1`).
+    Bitmap,
+    /// Dynamic JSON path bitmap index (`tag = 2`).
+    JsonBitmap,
+    /// Full-text inverted index (`tag = 3`).
+    Fulltext,
+}
+
+impl IndexSegmentFamily {
+    /// Persisted tag.
+    pub const fn tag(self) -> u8 {
+        match self {
+            IndexSegmentFamily::Bitmap => 1,
+            IndexSegmentFamily::JsonBitmap => 2,
+            IndexSegmentFamily::Fulltext => 3,
+        }
+    }
+
+    /// Family from a persisted tag.
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(IndexSegmentFamily::Bitmap),
+            2 => Some(IndexSegmentFamily::JsonBitmap),
+            3 => Some(IndexSegmentFamily::Fulltext),
+            _ => None,
+        }
+    }
+}
+
+/// One immutable segment file of a derived index registered in the manifest (`ADR-0083`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexSegmentRef {
+    /// The `.seg` file (`FileKind::IndexSegment`).
+    pub file: FileRef,
+    /// `true` for a base segment covering `0..=max_ts`; `false` for a signed delta segment
+    /// covering `min_ts..=max_ts`.
+    pub is_base: bool,
+    /// Smallest commit timestamp covered by this segment (`0` for an initial base).
+    pub min_ts: Timestamp,
+    /// Largest commit timestamp covered by this segment (`<= entry.replay_from`).
+    pub max_ts: Timestamp,
+    /// Live row count (for a base segment) or changed row-entry count (for a delta segment),
+    /// stored in the manifest so merge policy runs without opening files.
+    pub row_count: u64,
+}
+
+/// Manifest state of one segmented derived index (`ADR-0083`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSegmentsEntry {
+    /// The index.
+    pub index: IndexId,
+    /// The table the index belongs to.
+    pub table: TableId,
+    /// The index family (bitmap, JSON path, or full-text).
+    pub family: IndexSegmentFamily,
+    /// WAL records with `commit_ts > replay_from` are replayed into the in-memory delta.
+    pub replay_from: Timestamp,
+    /// At most one base segment (`is_base == true`).
+    pub base: Option<IndexSegmentRef>,
+    /// Signed delta segments, oldest first, with non-overlapping strictly ascending commit ranges.
+    pub deltas: Vec<IndexSegmentRef>,
+}
+
+impl IndexSegmentsEntry {
+    /// Every `.seg` file referenced by this index (base first, then deltas oldest first).
+    pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_ {
+        self.base
+            .iter()
+            .chain(&self.deltas)
+            .map(|s| (FileKind::IndexSegment, s.file))
+    }
+
+    /// Every segment ref (base first, then deltas oldest first).
+    pub fn segments(&self) -> impl Iterator<Item = &IndexSegmentRef> + '_ {
+        self.base.iter().chain(&self.deltas)
+    }
+
+    /// Validates local invariants of this index's segment list.
+    pub(super) fn check(&self) -> std::result::Result<(), String> {
+        if self.replay_from.get() == u64::MAX {
+            return Err(format!(
+                "index segments {}: replay_from at u64::MAX cannot advance",
+                self.index
+            ));
+        }
+        if let Some(base) = &self.base {
+            if !base.is_base {
+                return Err(format!(
+                    "index segments {}: base segment {} is marked as delta",
+                    self.index, base.file.id.0
+                ));
+            }
+            if base.min_ts > base.max_ts {
+                return Err(format!(
+                    "index segments {}: base segment {} min_ts {} > max_ts {}",
+                    self.index, base.file.id.0, base.min_ts, base.max_ts
+                ));
+            }
+            if base.max_ts > self.replay_from {
+                return Err(format!(
+                    "index segments {}: base segment {} max_ts {} > replay_from {}",
+                    self.index, base.file.id.0, base.max_ts, self.replay_from
+                ));
+            }
+        }
+        let mut prev_max = self.base.map(|b| b.max_ts);
+        for d in &self.deltas {
+            if d.is_base {
+                return Err(format!(
+                    "index segments {}: delta segment {} is marked as base",
+                    self.index, d.file.id.0
+                ));
+            }
+            if d.min_ts > d.max_ts {
+                return Err(format!(
+                    "index segments {}: delta segment {} min_ts {} > max_ts {}",
+                    self.index, d.file.id.0, d.min_ts, d.max_ts
+                ));
+            }
+            if d.max_ts > self.replay_from {
+                return Err(format!(
+                    "index segments {}: delta segment {} max_ts {} > replay_from {}",
+                    self.index, d.file.id.0, d.max_ts, self.replay_from
+                ));
+            }
+            if let Some(pm) = prev_max
+                && d.min_ts <= pm
+            {
+                return Err(format!(
+                    "index segments {}: delta segment {} min_ts {} not above previous max_ts {pm}",
+                    self.index, d.file.id.0, d.min_ts
+                ));
+            }
+            prev_max = Some(d.max_ts);
+        }
+        Ok(())
+    }
+}
+
+/// Atomic manifest edit operation for a single segmented derived index (`ADR-0083`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexSegmentsEdit {
+    /// Creates or replaces the full [`IndexSegmentsEntry`] (initial build / create / checkpoint).
+    Set(IndexSegmentsEntry),
+    /// Installs a newly flushed segment (as `base` if `segment.is_base && entry.base.is_none()`,
+    /// else appended to `deltas`) and advances `replay_from` to `max(entry.replay_from, replay_from)`.
+    /// Creates the entry if absent.
+    Flush {
+        /// Owning table.
+        table: TableId,
+        /// Index family.
+        family: IndexSegmentFamily,
+        /// Newly written immutable segment.
+        segment: IndexSegmentRef,
+        /// New replay watermark (`>= segment.max_ts`).
+        replay_from: Timestamp,
+    },
+    /// Atomically replaces `removed` segments (each verified present in the current entry) with
+    /// `added` (as `base` if `added.is_base`, else inserted into `deltas` in `min_ts` order),
+    /// preserving `replay_from`.
+    Merge {
+        /// File IDs of replaced base/delta segments.
+        removed: Vec<crate::files::FileId>,
+        /// Replacement merged base or delta segment.
+        added: IndexSegmentRef,
+    },
+    /// Advances `replay_from` without writing a segment (when the index was quiet at checkpoint).
+    RaiseReplayFrom {
+        /// New replay watermark (`max(current, replay_from)`).
+        replay_from: Timestamp,
+    },
+    /// Removes the index entry on `DROP INDEX` / `DROP TABLE`.
+    Remove,
+}
+
 /// Checks the rules of one LSM tree of an entry at `replay_from`.
 fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(), String> {
     if !(1..=MAX_LSM_LEVELS).contains(&tree.levels.len()) {
@@ -453,6 +631,15 @@ impl ManifestV2 {
                     self.checkpoint_ts
                 ));
             }
+        }
+        for (&idx, entry) in &self.index_segments {
+            if entry.index != idx {
+                return Err(format!(
+                    "index segments entry {} keyed as index {idx}",
+                    entry.index
+                ));
+            }
+            entry.check()?;
         }
         let mut seen = std::collections::HashSet::new();
         for (_, f) in self.files() {

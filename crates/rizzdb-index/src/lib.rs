@@ -37,6 +37,7 @@ pub mod pmap;
 pub mod recovery;
 pub mod rep;
 pub mod root;
+pub mod segment;
 pub mod shared;
 pub mod source;
 pub mod sync_rep;

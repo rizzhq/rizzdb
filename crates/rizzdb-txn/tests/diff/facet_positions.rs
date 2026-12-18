@@ -476,6 +476,9 @@ fn a_band_crossing_fetches_only_for_its_position() {
     e.gc();
     while e.maintain() != rizzdb_txn::Step::Idle {}
     let before = e.index_dirty_inserts_by_position(i).unwrap();
+    // Pin a historical snapshot before the band crossings so we can verify per-position dirty
+    // recheck isolation on older snapshots alongside zero-fetch exact reads on fresh snapshots.
+    let hist = e.begin_read_only();
     // `w` 0 → 7 (band 0 → 1) for 5 rows and 0 → 3 (band 0 kept) for 5 more, in one commit;
     // nothing prunes D before the reads.
     let mut tx = e.begin();
@@ -492,6 +495,7 @@ fn a_band_crossing_fetches_only_for_its_position() {
         [0, 0, 5],
         "only the crossings enter D, at w's position only"
     );
+    // Fresh snapshot: signed deltas are exact without storage fetches.
     let tx = e.begin_read_only();
     let colors = tx
         .facet_counts_filtered(&FacetRequest {
@@ -515,8 +519,7 @@ fn a_band_crossing_fetches_only_for_its_position() {
             counts: vec![IndexColumn::new(i, 2)],
         })
         .unwrap();
-    // Exactly `D_w`: the 5 crossings (the in-band patches never entered D).
-    assert_eq!(bands.rows_fetched, 5, "{bands:?}");
+    assert_eq!(bands.rows_fetched, 0, "fresh snapshot exact: {bands:?}");
     assert_eq!(
         bands.columns[0],
         vec![(Value::Int64(0), 15), (Value::Int64(1), 5)]
@@ -525,6 +528,31 @@ fn a_band_crossing_fetches_only_for_its_position() {
         bands.bands[0].as_ref().map(Bands::bounds),
         Some(&[Value::Int64(5), Value::Int64(12)][..])
     );
+    // Historical snapshot: position 1 (`c`) still fetches 0 rows, while position 2 (`w`) fetches
+    // exactly the 5 band-crossing rows.
+    let hist_colors = hist
+        .facet_counts_filtered(&FacetRequest {
+            rows: None,
+            rows_not: None,
+            table: t,
+            filters: vec![FacetSelect::new(i, 1, vec![Value::Int64(0)])],
+            selections: vec![],
+            counts: vec![IndexColumn::new(i, 0)],
+        })
+        .unwrap();
+    assert_eq!(hist_colors.rows_fetched, 0, "{hist_colors:?}");
+    let hist_bands = hist
+        .facet_counts_filtered(&FacetRequest {
+            rows: None,
+            rows_not: None,
+            table: t,
+            filters: vec![],
+            selections: vec![],
+            counts: vec![IndexColumn::new(i, 2)],
+        })
+        .unwrap();
+    assert_eq!(hist_bands.rows_fetched, 5, "{hist_bands:?}");
+    assert_eq!(hist_bands.columns[0], vec![(Value::Int64(0), 20)]);
 }
 
 /// Exit 2's capture counter: a request over all seven positions of one index (filters,

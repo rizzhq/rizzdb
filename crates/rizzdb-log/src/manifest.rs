@@ -17,9 +17,7 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-use rizzdb_core::IndexId;
-use rizzdb_core::{Error, FormatKind, Result, TableId, Timestamp};
+use rizzdb_core::{Error, FormatKind, IndexId, Result, TableId, Timestamp};
 
 #[cfg(test)]
 use crate::codec::{Reader, Writer};
@@ -63,8 +61,10 @@ const KIND_DERIVED: u8 = 4;
 /// Kind 5, persisted derived: an older binary without persisted derived support refuses it
 /// as unknown (`Unsupported`).
 const KIND_PERSISTED: u8 = 5;
+/// Kind 6, manifest-registered derived index segments (`ADR-0083`).
+const KIND_INDEX_SEGMENTS: u8 = 6;
 /// The highest entry kind this binary knows.
-const KIND_LAST: u8 = KIND_PERSISTED;
+const KIND_LAST: u8 = KIND_INDEX_SEGMENTS;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
 /// The `rep` of a removed column projection's derived entry: invalid in a format 8
@@ -78,6 +78,9 @@ const SALT_AT: usize = 8;
 const FILE_REF_LEN: usize = 8 + 8 + 4;
 /// Smallest encoded `RunRef`: a `FileRef`, four `u64`s and two empty keys.
 const MIN_RUN_REF_LEN: usize = FILE_REF_LEN + 4 * 8 + 2 * 4;
+/// Fixed encoded size of one [`IndexSegmentRef`]: `FileRef` (20) + `is_base` (1) + `min_ts` (8) +
+/// `max_ts` (8) + `row_count` (8).
+const INDEX_SEGMENT_REF_LEN: usize = FILE_REF_LEN + 1 + 3 * 8;
 
 /// File name of manifest `n`.
 pub fn manifest_name(n: u64) -> String {
@@ -108,7 +111,7 @@ fn parse_number(digits: &str) -> Option<u64> {
 ///
 /// Invariants (checked by [`ManifestV2::encode`] and [`ManifestV2::decode_checked`]): the
 /// system entry's `replay_from` is `checkpoint_ts`; every encoded system and full-state entry
-/// names a file; every file id (derived files included) is in `1..next_file_id` and
+/// names a file; every file id (derived and segment files included) is in `1..next_file_id` and
 /// referenced once; LSM trees satisfy the level rules; a persisted derived entry's
 /// `replay_from` is at most `checkpoint_ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,8 +126,10 @@ pub struct ManifestV2 {
     pub system: SystemEntry,
     /// Table components by table id.
     pub tables: BTreeMap<TableId, TableComponent>,
-    /// Derived representations.
+    /// Derived representations (legacy whole-snapshot `.idx`).
     pub derived: BTreeMap<RepKey, DerivedState>,
+    /// Manifest-registered derived index segments by index id (`ADR-0083`).
+    pub index_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
 }
 
 /// What decoding a manifest file found.
@@ -299,18 +304,18 @@ impl ManifestV2 {
             .values()
             .map(TableComponent::replay_from)
             .chain(self.derived.values().filter_map(DerivedState::replay_from))
+            .chain(self.index_segments.values().map(|e| e.replay_from))
             .fold(self.system.replay_from, Timestamp::min)
     }
 
-    /// The highest replay point over the system, table and persisted derived components: a
-    /// record at or below it is held by some durable component and cannot be dropped (the
-    /// `StopBefore` rule; derived points never exceed `checkpoint_ts`, so including them
-    /// changes nothing).
+    /// The highest replay point over the system, table, persisted derived, and index segment
+    /// components: a record at or below it is held by some durable component and cannot be dropped.
     pub fn max_replay_from(&self) -> Timestamp {
         self.tables
             .values()
             .map(TableComponent::replay_from)
             .chain(self.derived.values().filter_map(DerivedState::replay_from))
+            .chain(self.index_segments.values().map(|e| e.replay_from))
             .fold(self.system.replay_from, Timestamp::max)
     }
 
@@ -321,9 +326,9 @@ impl ManifestV2 {
             .filter_map(|(k, s)| s.persisted().map(|e| (*k, e)))
     }
 
-    /// Every file the manifest references with its kind: system, full-state and run files, and
-    /// the segment and index files of persisted derived entries (cleanup,
-    /// `retire_replaced`, the orphan scan and the "referenced once" rule see them).
+    /// Every file the manifest references with its kind: system, full-state, run, index, and
+    /// index segment files (cleanup, `retire_replaced`, the orphan scan and the "referenced once"
+    /// rule see them).
     pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_ {
         self.system
             .file
@@ -333,6 +338,11 @@ impl ManifestV2 {
             .chain(
                 self.persisted_derived()
                     .map(|(k, e)| (k.file_kind(), e.file)),
+            )
+            .chain(
+                self.index_segments
+                    .values()
+                    .flat_map(IndexSegmentsEntry::files),
             )
     }
 }

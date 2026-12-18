@@ -378,6 +378,7 @@ impl EngineInner {
                 let cur = m.current();
                 cur.checkpoint_ts != t0
                     || !cur.derived.is_empty()
+                    || cur.index_segments.values().any(|e| e.replay_from != t0)
                     || cur
                         .tables
                         .iter()
@@ -433,6 +434,10 @@ impl EngineInner {
                 let cur = m.current();
                 cur.checkpoint_ts == t0
                     && cur.derived.is_empty()
+                    && cur
+                        .index_segments
+                        .values()
+                        .all(|e| e.table != table && e.replay_from == t0)
                     && !m.has_active_holds()
                     && cur
                         .tables
@@ -593,6 +598,10 @@ impl EngineInner {
                         // `Txn::insert` can collide.
                         let manifest_ready = previous.checkpoint_ts == t0
                             && previous.derived.is_empty()
+                            && previous
+                                .index_segments
+                                .values()
+                                .all(|e| e.table != table && e.replay_from == t0)
                             && !manifest.has_active_holds()
                             && previous
                                 .tables
@@ -657,11 +666,20 @@ impl EngineInner {
                                 },
                             });
                         }
+                        for &idx_id in previous.index_segments.keys() {
+                            ops.push(EditOp::IndexSegments {
+                                index: idx_id,
+                                edit: rizzdb_log::manifest::IndexSegmentsEdit::RaiseReplayFrom {
+                                    replay_from: load_ts,
+                                },
+                            });
+                        }
                         Some(ManifestEdit::new(ops))
                     },
                     |manifest, outcome| {
                         guard.installed = true;
-                        manifest.retire_queue().retire_all(outcome.unreferenced);
+                        self.bitmap_segments
+                            .retire_unreferenced(&manifest.retire_queue(), outcome.unreferenced);
                         manifest.cleanup();
                         let snap = self.catalog_snapshot();
                         for (&other_id, t) in &snap.tables {
@@ -671,6 +689,10 @@ impl EngineInner {
                                 t.durable.installed(comp);
                                 t.durable.checkpoint_installed(load_ts);
                             }
+                        }
+                        for &idx_id in manifest.current().index_segments.keys() {
+                            self.bitmap_segments
+                                .note_replay_from_raised(idx_id, load_ts);
                         }
                         match manifest.current().tables.get(&table) {
                             Some(TableComponent::Lsm(e)) => e.clone(),

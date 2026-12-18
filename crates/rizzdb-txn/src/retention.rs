@@ -201,11 +201,18 @@ impl EngineInner {
             horizon,
             ..GcStats::default()
         };
-        // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
-        // most `work_batch` change-list entries (ADR-0019).
+        // 4. Prune at the version horizon. Cap per-table GC horizon at the earliest unflushed
+        // bitmap segment `replay_from` so LSM compaction never drops pre-images needed for WAL
+        // tail replay (`ADR-0083`).
+        let mut wake_bitmap_flush = false;
         for table in self.tables() {
+            let (table_horizon, needs_flush) =
+                self.bitmap_segments.cap_gc_horizon(table.id, horizon);
+            if needs_flush {
+                wake_bitmap_flush = true;
+            }
             loop {
-                let step = table.gc.prune(horizon, self.work_batch());
+                let step = table.gc.prune(table_horizon, self.work_batch());
                 stats.versions_removed += step.stats.versions_removed;
                 stats.rows_removed += step.stats.rows_removed;
                 if !step.more {
@@ -216,7 +223,11 @@ impl EngineInner {
         self.snapshots
             .version_horizon
             .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
+        self.bitmap_segments.prune_horizon(horizon);
         self.prune_indexes(horizon);
+        if wake_bitmap_flush {
+            self.wake_bitmap_indexes();
+        }
         let retention = &self.snapshots.retention;
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         retention.gc_passes.fetch_add(1, relaxed);

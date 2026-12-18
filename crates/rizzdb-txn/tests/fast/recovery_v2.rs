@@ -1099,22 +1099,21 @@ fn a_leftover_segment_file_is_left_alone() {
         .unwrap()
         .next_file_id
         .get();
-    // Below `next_file_id`: as an `.idx` of that id would be, an orphan.
+    // Unrecognized extension: neither recognized as a component file nor deleted by orphan scan.
     let names = [
-        format!("{:020}.seg", next_id - 1),
-        format!("{:020}.seg", next_id + 5),
+        format!("{:020}.old", next_id - 1),
+        format!("{:020}.old", next_id + 5),
     ];
     for name in &names {
         let mut f = vfs.create(name).unwrap();
-        f.append(b"NXSEG\0\0\x01 a projection's segment file")
-            .unwrap();
+        f.append(b"NXSEG\0\0\x01 a legacy unknown file").unwrap();
         f.sync().unwrap();
         assert_eq!(parse_file_name(name), None, "{name}");
     }
     vfs.sync_dir().unwrap();
     let before: Vec<_> = snapshot(&vfs)
         .into_iter()
-        .filter(|(n, _)| n.ends_with(".seg"))
+        .filter(|(n, _)| n.ends_with(".old"))
         .collect();
     for k in 100..102 {
         let e = open(&vfs).unwrap();
@@ -1122,7 +1121,7 @@ fn a_leftover_segment_file_is_left_alone() {
             e.recovery_report()
                 .orphans_kept
                 .iter()
-                .all(|n| !n.ends_with(".seg"))
+                .all(|n| !n.ends_with(".old"))
         );
         let mut tx = e.begin();
         tx.insert(t(0), Row::new(vec![Value::Int64(k), Value::Int64(1)]))
@@ -1133,11 +1132,11 @@ fn a_leftover_segment_file_is_left_alone() {
     }
     let after: Vec<_> = snapshot(&vfs)
         .into_iter()
-        .filter(|(n, _)| n.ends_with(".seg"))
+        .filter(|(n, _)| n.ends_with(".old"))
         .collect();
     assert_eq!(
         after, before,
-        "the .seg files are neither deleted nor changed"
+        "the unknown .old files are neither deleted nor changed"
     );
 }
 
@@ -1921,368 +1920,6 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
             assert_eq!(state(&reopened), expected, "seed {seed}, round {round}");
             e = Some(reopened);
         }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Persisted representations through the engine
-// ---------------------------------------------------------------------------------------------
-
-const I0: rizzdb_log::manifest::RepKey = rizzdb_log::manifest::RepKey::Index(IndexId::new(0));
-const I1: rizzdb_log::manifest::RepKey = rizzdb_log::manifest::RepKey::Index(IndexId::new(1));
-
-/// A builder writing real index files (the model's representation at each
-/// entry's `written_at`).
-fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
-    FixtureBuilder::new(records).derived_files(Arc::new(rizzdb_txn::testing::write_derived_file))
-}
-
-/// The reasons criterion 5 never allows (a fallback that could hide a crash bug; "file read
-/// error" and "replay error" since the code review of item 6, L2 and L3).
-fn assert_no_content_fallback(e: &Engine, what: &str) {
-    let fallbacks = rizzdb_txn::testing::content_fallbacks(e.recovery_report());
-    assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
-}
-
-/// Every representation of the catalog answers like the row store: the `loaded` ones at once
-/// (attached when `open` returned, no wait), the others after the handover rebuilt them.
-fn check_loaded_representations(e: &Engine, loaded: &[rizzdb_log::manifest::RepKey], what: &str) {
-    use rizzdb_log::manifest::RepKey;
-    let ts = e.visible_ts();
-    for key in loaded {
-        let RepKey::Index(i) = key;
-        let (lifecycle, coverage) = (e.index_lifecycle(*i), e.index_coverage(*i));
-        assert_eq!(
-            lifecycle,
-            Some(rizzdb_txn::Lifecycle::Attached),
-            "{what}: {key:?}"
-        );
-        assert_eq!(coverage.map(|c| c.upper), Some(ts), "{what}: {key:?}");
-    }
-    let wait = std::time::Duration::from_secs(10);
-    let tx = e.begin_read_only();
-    for i in ["i0", "i1"].into_iter().filter_map(|name| tx.index(name)) {
-        if !loaded.contains(&RepKey::Index(i)) {
-            assert!(e.wait_for_index(i, ts, wait), "{what}: {i:?} rebuilt");
-        }
-        for v in 0..10 {
-            let v = Value::Int64(v);
-            assert_eq!(
-                tx.index_lookup(i, &v).unwrap(),
-                tx.lookup_by_scan(i, &v).unwrap(),
-                "{what}: {i:?} lookup of {v:?}"
-            );
-        }
-    }
-}
-
-struct DerivedCase {
-    name: &'static str,
-    builder: FixtureBuilder,
-    loaded: Vec<rizzdb_log::manifest::RepKey>,
-    rebuilt: Vec<(rizzdb_log::manifest::RepKey, &'static str)>,
-}
-
-/// The recovery matrix with derived entries and real files, each with an
-/// empty and a torn tail: a derived component behind its table and the system (records only
-/// it applies; the mixed record 12 is validated and applied to t1 and only derived-applied to
-/// the index on t0: item 3 review L3), ahead of its table (rule A holding the table), at
-/// `checkpoint_ts`, raised (`written_at < replay_from`), kind 4, and created after the
-/// manifest.
-fn derived_matrix() -> Vec<DerivedCase> {
-    let b = || derived_builder(history());
-    let mut cases = vec![
-        DerivedCase {
-            name: "derived behind its table and the system, mixed record 12",
-            builder: b()
-                .system_at(14)
-                .table_at(t(1), 8)
-                .derived_at(I0, 9)
-                .derived_at(I1, 12),
-            loaded: vec![I0, I1],
-            rebuilt: vec![],
-        },
-        DerivedCase {
-            name: "derived ahead of its table (rule A)",
-            builder: b()
-                .system_at(14)
-                .table_at(t(0), 8)
-                .derived_at(I0, 12)
-                .derived_at(I1, 14),
-            loaded: vec![I0, I1],
-            rebuilt: vec![],
-        },
-        DerivedCase {
-            name: "derived at checkpoint_ts, raised entries",
-            builder: b()
-                .system_at(16)
-                .derived_carried(I0, 13, 15)
-                .derived_carried(I1, 16, 16),
-            loaded: vec![I0, I1],
-            rebuilt: vec![],
-        },
-        DerivedCase {
-            name: "kind 4 beside a persisted entry",
-            builder: b().system_at(14).derived_at(I0, 10),
-            loaded: vec![I0],
-            rebuilt: vec![(I1, "rebuild-required")],
-        },
-        DerivedCase {
-            name: "representation created after the manifest",
-            builder: b().system_at(10).derived_at(I0, 8),
-            loaded: vec![I0],
-            rebuilt: vec![(I1, "created in the tail")],
-        },
-    ];
-    let torn: Vec<DerivedCase> = cases
-        .iter()
-        .map(|c| DerivedCase {
-            name: c.name,
-            builder: c.builder.clone().torn_tail(5),
-            loaded: c.loaded.clone(),
-            rebuilt: c.rebuilt.clone(),
-        })
-        .collect();
-    cases.extend(torn);
-    cases
-}
-
-/// Exit criterion 3 on the matrix: the model state, the persisted representations loaded and
-/// attached at open, the others rebuilt with their reasons; the re-persist leaves every
-/// component at `visible_ts` and exactly the needed files; a second open loads them again and
-/// writes nothing.
-#[test]
-fn engine_recovery_loads_derived_components_at_every_point() {
-    let records = history();
-    for (n, case) in derived_matrix().into_iter().enumerate() {
-        let what = format!("{} ({})", case.name, if n >= 5 { "torn" } else { "whole" });
-        let vfs = fixture(&case.builder, 1);
-        let e = open(&vfs).unwrap();
-        let visible = e.visible_ts().get();
-        assert_eq!(state(&e), model(&records, visible), "{what}");
-        let r = e.recovery_report().clone();
-        assert_eq!(
-            r.derived_loaded, case.loaded,
-            "{what}: {:?}",
-            r.derived_rebuilt
-        );
-        let rebuilt: Vec<_> = r
-            .derived_rebuilt
-            .iter()
-            .map(|(k, why)| (*k, why.as_str()))
-            .collect();
-        assert_eq!(rebuilt, case.rebuilt, "{what}");
-        assert!(r.derived_bytes_read > 0, "{what}");
-        check_loaded_representations(&e, &case.loaded, &what);
-        assert_eq!(
-            e.current_manifest().min_replay_from(),
-            e.visible_ts(),
-            "{what}"
-        );
-        assert_exact_directory(&vfs, &e, &what);
-        drop(e);
-        let again = open(&vfs).unwrap();
-        let r = again.recovery_report().clone();
-        assert!(!r.checkpointed, "{what}: second open");
-        assert_eq!(r.derived_loaded, case.loaded, "{what}: second open");
-        check_loaded_representations(&again, &case.loaded, &what);
-    }
-}
-
-/// The derived matrix with a crash at every operation of the first recovery (loads, replay,
-/// settle, re-persist, finish): the crashed directory recovers to the model, never falls back
-/// for a file check, a replay panic or a settle read error (files are synced before a manifest
-/// names them), loads the case's representations again and answers like the model through
-/// them (both after the crash and in the second recovery; code review of item 6, M2), a second
-/// recovery writes nothing, and the next recovery that writes a manifest leaves exactly the
-/// needed files.
-#[test]
-fn slow_engine_recovery_with_derived_components_crashed_at_every_operation() {
-    let records = history();
-    let mut ops = 0;
-    for case in derived_matrix() {
-        let opened = |vfs: &SimVfs| open(vfs).inspect(|e| assert_no_content_fallback(e, case.name));
-        let e = open(&fixture(&case.builder, 3)).unwrap();
-        let expected = model(&records, e.visible_ts().get());
-        drop(e);
-        // Code review of item 6, M2: after every crash the case's representations are
-        // loaded again (a crash before the re-persist's manifest leaves the chosen entries,
-        // one after it entries at `visible_ts`) and answer like the row store, which equals
-        // the model.
-        let check = |e: &Engine, what: &str| {
-            let what = format!("{}: {what}", case.name);
-            let r = e.recovery_report();
-            assert_eq!(
-                r.derived_loaded, case.loaded,
-                "{what}: {:?}",
-                r.derived_rebuilt
-            );
-            check_loaded_representations(e, &case.loaded, &what);
-        };
-        ops += crash_every_operation(|| fixture(&case.builder, 3), opened, &expected, check);
-    }
-    eprintln!(
-        "{ops} crash points over {} derived cases",
-        derived_matrix().len()
-    );
-}
-
-/// 10 records: t0 at 1, an index on t0's `v` at 3 and one on its `k` at 4 (two representations
-/// on one table), then updates and deletes.
-fn two_rep_history() -> Vec<Record> {
-    vec![
-        catalog(1, 1, CatalogChange::CreateTable(def(0))),
-        commit(2, 1, vec![put(0, 0, 0, 0)]),
-        catalog(
-            3,
-            2,
-            CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::new(0),
-                name: "i0".to_owned(),
-                table: t(0),
-                kind: rizzdb_core::IndexKind::Bitmap {
-                    columns: vec![rizzdb_core::BitmapColumn::plain(ColumnId::new(1))],
-                },
-            }),
-        ),
-        catalog(
-            4,
-            3,
-            CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::new(1),
-                name: "i1".to_owned(),
-                table: t(0),
-                kind: rizzdb_core::IndexKind::Bitmap {
-                    columns: vec![rizzdb_core::BitmapColumn::plain(ColumnId::ZERO)],
-                },
-            }),
-        ),
-        commit(5, 3, vec![put(0, 1, 1, 1)]),
-        commit(6, 3, vec![put(0, 0, 0, 2)]),
-        commit(7, 3, vec![del(0, 1)]),
-        commit(8, 3, vec![put(0, 2, 2, 3)]),
-        commit(9, 3, vec![put(0, 3, 3, 1)]),
-        commit(10, 3, vec![put(0, 2, 2, 0)]),
-    ]
-}
-
-/// Per-writer filtering (item 3 review L3): two derived components on one table at different
-/// points (the index `i0` at 5, `i1` at 8; the table at 9). A record is applied to a
-/// component only above its own `replay_from`: an injected panic at 7 for `i1` never
-/// fires (`i1` loads), at 9 it does ("replay panic"); at 7 for `i0` it does.
-/// Records 6–9 are derived-only (the table holds them).
-#[test]
-fn two_components_on_one_table_skip_what_their_files_hold() {
-    use rizzdb_txn::RepId;
-    let records = two_rep_history();
-    let builder = derived_builder(records.clone())
-        .system_at(9)
-        .derived_at(I0, 5)
-        .derived_at(I1, 8);
-    for (inject, loaded, panicked) in [
-        (None, vec![I0, I1], None),
-        (Some((RepId::Index(IndexId::new(1)), 7)), vec![I0, I1], None),
-        (Some((RepId::Index(IndexId::new(1)), 9)), vec![I0], Some(I1)),
-        (Some((RepId::Index(IndexId::new(0)), 7)), vec![I1], Some(I0)),
-        (
-            Some((RepId::Index(IndexId::new(0)), 10)),
-            vec![I1],
-            Some(I0),
-        ),
-    ] {
-        let what = format!("inject {inject:?}");
-        let vfs = fixture(&builder, 1);
-        let mut cfg = config(InvalidRecordPolicy::Fail);
-        cfg.test.inject_rep_panic = inject.map(|(rep, ts)| (rep, Timestamp::new(ts)));
-        let e = Engine::open(shared(&vfs), cfg).unwrap();
-        assert_eq!(state(&e), model(&records, 10), "{what}");
-        let r = e.recovery_report().clone();
-        assert_eq!(r.replayed, 5, "{what}: records 6..=10");
-        assert_eq!(r.derived_loaded, loaded, "{what}");
-        let rebuilt: Vec<_> = r.derived_rebuilt.iter().map(|(k, _)| *k).collect();
-        assert_eq!(rebuilt, panicked.into_iter().collect::<Vec<_>>(), "{what}");
-        assert!(
-            r.derived_rebuilt
-                .iter()
-                .all(|(_, why)| why.starts_with("replay panic")),
-            "{what}"
-        );
-        check_loaded_representations(&e, &loaded, &what);
-    }
-}
-
-/// A `StopBefore` (truncated) recovery with kind 5 entries (item 3 review L3): the derived
-/// components, at or below `checkpoint_ts`, are loaded and replayed up to `ts − 1`, re-persisted
-/// with the truncated state, and answer like the row store; a reopen loads them again.
-#[test]
-fn stop_before_with_persisted_derived_entries() {
-    let records = stop_records();
-    let vfs = fixture(
-        &derived_builder(records.clone())
-            .system_at(16)
-            .table_at(t(0), 12)
-            .derived_at(I0, 9)
-            .derived_at(I1, 14)
-            .records_per_segment(2),
-        5,
-    );
-    assert!(wal_corrupted(open(&vfs)).contains("delete of a missing row"));
-    let e = open_stop(&vfs).unwrap();
-    assert_eq!(state(&e), model(&records, 18));
-    let r = e.recovery_report().clone();
-    assert_eq!(
-        r.truncated.as_ref().map(|t| t.first_lost),
-        Some(Timestamp::new(19))
-    );
-    assert_eq!(r.derived_loaded, [I0, I1]);
-    assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
-    check_loaded_representations(&e, &[I0, I1], "truncated");
-    let m = e.current_manifest();
-    assert_eq!(m.min_replay_from(), Timestamp::new(18));
-    drop(e);
-    let e = open(&vfs).unwrap();
-    assert_eq!(e.recovery_report().derived_loaded, [I0, I1]);
-    check_loaded_representations(&e, &[I0, I1], "reopened");
-}
-
-/// X8 after replay: a file whose `next_sequence` is above the recovered table's (a
-/// crafted file: its rows are valid, its header names 100 more sequences than the table ever
-/// had) is dropped to rebuild ("file check"), the other loads, the open succeeds.
-#[test]
-fn a_file_sequence_above_the_recovered_table_rebuilds() {
-    for key in [I0, I1] {
-        let crafted = move |vfs: &dyn Vfs,
-                            id: rizzdb_log::files::FileId,
-                            k: rizzdb_log::manifest::RepKey,
-                            state: &DurableState| {
-            let mut state = state.clone();
-            if k == key {
-                for t in state.tables.values_mut() {
-                    t.next_sequence += 100;
-                }
-            }
-            rizzdb_txn::testing::write_derived_file(vfs, id, k, &state)
-        };
-        let builder = FixtureBuilder::new(history())
-            .derived_files(Arc::new(crafted))
-            .system_at(14)
-            .derived_at(I0, 12)
-            .derived_at(I1, 12);
-        let e = open(&fixture(&builder, 1)).unwrap();
-        let r = e.recovery_report().clone();
-        assert_eq!(
-            r.derived_rebuilt.len(),
-            1,
-            "{key:?}: {:?}",
-            r.derived_rebuilt
-        );
-        let (k, why) = &r.derived_rebuilt[0];
-        assert!(
-            *k == key && why.starts_with("file check: X8: "),
-            "{key:?}: {why}"
-        );
-        assert_eq!(r.derived_loaded.len(), 1);
-        check_loaded_representations(&e, &r.derived_loaded, &format!("{key:?}"));
     }
 }
 

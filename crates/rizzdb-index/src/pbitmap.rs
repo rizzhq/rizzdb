@@ -507,6 +507,25 @@ impl DenseCandidates {
                 .sum()
         }
     }
+
+    /// `|b ∩ self|` for a [`Candidates`] bitmap (decoded segment blocks, ADR-0083).
+    pub fn and_len_candidates(&self, b: &Candidates) -> u64 {
+        let pair = |c: &RoaringBitmap, (e, complement): &DenseChunk| match complement {
+            Some(not_e) if c.len() <= DENSE_PROBE => c.len() - c.intersection_len(not_e),
+            _ => c.intersection_len(e),
+        };
+        if self.chunks.len() <= b.chunks.len() {
+            self.chunks
+                .iter()
+                .filter_map(|(hi, e)| Some(pair(b.chunks.get(hi)?, e)))
+                .sum()
+        } else {
+            b.chunks
+                .iter()
+                .filter_map(|(hi, c)| Some(pair(c, self.chunks.get(hi)?)))
+                .sum()
+        }
+    }
 }
 
 /// A transient set of row sequences (ADR-0032, "Filtered counts"), chunked like [`PBitmap`]
@@ -774,6 +793,102 @@ impl Candidates {
                 .filter_map(|(hi, c)| Some(c.intersection_len(self.chunks.get(hi)?)))
                 .sum()
         }
+    }
+
+    /// `|other ∩ self|` for another [`Candidates`] bitmap without materializing the intersection.
+    pub fn and_len_candidates(&self, other: &Candidates) -> u64 {
+        if self.chunks.len() <= other.chunks.len() {
+            self.chunks
+                .iter()
+                .filter_map(|(hi, a)| Some(a.intersection_len(other.chunks.get(hi)?)))
+                .sum()
+        } else {
+            other
+                .chunks
+                .iter()
+                .filter_map(|(hi, b)| Some(b.intersection_len(self.chunks.get(hi)?)))
+                .sum()
+        }
+    }
+
+    /// Copies a [`PBitmap`] into an owned [`Candidates`] set.
+    pub fn from_pbitmap(b: &PBitmap) -> Self {
+        let chunks = b
+            .chunks
+            .iter()
+            .map(|(&hi, c)| (hi, (**c).clone()))
+            .collect();
+        Self { chunks }
+    }
+
+    /// In-place union: `self |= other`.
+    pub fn or_assign(&mut self, other: &Candidates) {
+        for (&hi, c) in &other.chunks {
+            *self.chunks.entry(hi).or_default() |= c;
+        }
+    }
+
+    /// In-place union from a [`PBitmap`]: `self |= other`.
+    pub fn or_assign_pbitmap(&mut self, other: &PBitmap) {
+        for (&hi, c) in other.chunks.iter() {
+            *self.chunks.entry(hi).or_default() |= &**c;
+        }
+    }
+
+    /// In-place difference: `self -= other`.
+    pub fn and_not_assign(&mut self, other: &Candidates) {
+        for (&hi, b) in &other.chunks {
+            if let Some(a) = self.chunks.get_mut(&hi) {
+                *a -= b;
+                if a.is_empty() {
+                    self.chunks.remove(&hi);
+                }
+            }
+        }
+    }
+
+    /// In-place difference from a [`PBitmap`]: `self -= other`.
+    pub fn and_not_assign_pbitmap(&mut self, other: &PBitmap) {
+        for (&hi, b) in other.chunks.iter() {
+            if let Some(a) = self.chunks.get_mut(&hi) {
+                *a -= &**b;
+                if a.is_empty() {
+                    self.chunks.remove(&hi);
+                }
+            }
+        }
+    }
+
+    /// Chunks in ascending key order: `(seq >> 16, values seq & 0xFFFF)` (never empty).
+    pub fn chunks(&self) -> impl Iterator<Item = (u64, &RoaringBitmap)> + '_ {
+        self.chunks.iter().map(|(&hi, c)| (hi, c))
+    }
+
+    /// Number of non-empty 16-bit chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Inserts a validated non-empty 16-bit chunk (`max < 2^16`).
+    pub fn push_chunk(&mut self, hi: u64, chunk: RoaringBitmap) {
+        debug_assert!(!chunk.is_empty());
+        debug_assert!(chunk.max().is_some_and(|m| m < 1 << 16));
+        self.chunks.insert(hi, chunk);
+    }
+
+    /// Estimated decoded heap bytes (for `BlockCache` charge accounting, ADR-0083).
+    pub fn heap_bytes(&self) -> u64 {
+        let mut total = (self.chunks.len() as u64) * 64;
+        for c in self.chunks.values() {
+            let s = c.statistics();
+            let stores = s.n_bytes_array_containers / 2
+                + s.n_bytes_bitset_containers / 8
+                + s.n_bytes_run_containers;
+            total += std::mem::size_of::<RoaringBitmap>() as u64
+                + 32 * u64::from(s.n_containers).max(4)
+                + stores;
+        }
+        total
     }
 
     /// The values in ascending order.

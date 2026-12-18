@@ -39,6 +39,7 @@ pub(crate) struct IndexBuild {
 #[cfg(all(test, not(loom)))]
 impl IndexBuild {
     /// The handover build of index `i` of `e` (tests: a fresh build to compare with).
+    #[allow(dead_code)]
     pub(crate) fn for_tests(e: &EngineInner, i: IndexId) -> Self {
         Self {
             shared: e.index_state(i).expect("an index"),
@@ -514,6 +515,9 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn check_bitmap_index_fresh(&self, i: IndexId) -> std::result::Result<(), String> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return self.check_segmented_bitmap_exact(&live);
+        }
         let shared = self.index_state(i).ok_or("no such index")?;
         let ts = self.visible_ts();
         let mut fresh = IndexBuild {
@@ -546,6 +550,9 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn check_bitmap_index_clean_rows(&self, i: IndexId) -> std::result::Result<(), String> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return self.check_segmented_bitmap_exact(&live);
+        }
         let shared = self.index_state(i).ok_or("no such index")?;
         let ts = self.visible_ts();
         let mut fresh = IndexBuild {
@@ -568,5 +575,93 @@ impl EngineInner {
             .and_then(|w| w.index_writer())
             .ok_or("the index is not attached")?;
         super::compare_clean_rows_with_fresh(writer, fresh, i, ts)
+    }
+
+    #[cfg(feature = "testing")]
+    fn check_segmented_bitmap_exact(
+        &self,
+        live: &crate::bitmap_segments::LiveBitmapIndex,
+    ) -> std::result::Result<(), String> {
+        let ts = self.visible_ts();
+        let snap = live
+            .load_snapshot()
+            .ok_or_else(|| "the index is not attached".to_owned())?;
+        let catalog = self.catalog_snapshot();
+        let ver = catalog.catalog.latest_catalog_version();
+        let table_def = catalog
+            .catalog
+            .table_def(ver, live.def.table)
+            .map_err(|e| format!("table def: {e}"))?;
+        let reader = &catalog.table(live.def.table).reader;
+        let mut cursor = reader
+            .scan(
+                ts,
+                crate::table::RowIdRange::all(),
+                crate::table::Projection::Rows,
+                &[],
+            )
+            .map_err(|e| format!("table scan: {e}"))?;
+        let mut expected_live = rizzdb_index::pbitmap::Candidates::new();
+        let positions = live.def.bitmap_positions();
+        let mut expected: Vec<std::collections::BTreeMap<rizzdb_core::Value, Vec<u64>>> =
+            vec![std::collections::BTreeMap::new(); positions.len()];
+        loop {
+            let chunk = cursor
+                .next_chunk(4096)
+                .map_err(|e| format!("table scan chunk: {e}"))?;
+            for (rid, _, row) in chunk.fetched.into_rows() {
+                expected_live.insert(rid.sequence);
+                for (p_idx, pos) in positions.iter().enumerate() {
+                    let code = pos.code_of(row.slot(table_def, pos.column));
+                    expected[p_idx].entry(code).or_default().push(rid.sequence);
+                }
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        let got_live = snap.live_rows_at_upper();
+        if got_live != expected_live {
+            return Err(format!(
+                "index {} live rows mismatch: got {} rows, expected {}",
+                live.def.id,
+                got_live.len(),
+                expected_live.len()
+            ));
+        }
+        let empty_dirty = rizzdb_index::pbitmap::Candidates::new();
+        let dense = rizzdb_index::pbitmap::DenseCandidates::new(&expected_live);
+        for (p_idx, exp_map) in expected.iter().enumerate() {
+            let got_counts: std::collections::BTreeMap<rizzdb_core::Value, usize> = snap
+                .clean_value_counts(p_idx, Some(&dense), &empty_dirty)
+                .map_err(|e| format!("clean_value_counts: {e}"))?
+                .into_iter()
+                .collect();
+            let exp_counts: std::collections::BTreeMap<rizzdb_core::Value, usize> =
+                exp_map.iter().map(|(v, r)| (v.clone(), r.len())).collect();
+            if got_counts != exp_counts {
+                return Err(format!(
+                    "index {} pos {p_idx} count mismatch at {ts}: got {} values, expected {}",
+                    live.def.id,
+                    got_counts.len(),
+                    exp_counts.len()
+                ));
+            }
+            for (code, exp_rows) in exp_map {
+                let bits = snap
+                    .effective_bitmap_at_upper(p_idx, code)
+                    .map_err(|e| format!("effective_bitmap_at_upper: {e}"))?;
+                let got_rows: Vec<u64> = bits.iter().collect();
+                if &got_rows != exp_rows {
+                    return Err(format!(
+                        "index {} pos {p_idx} value {code:?} mismatch at {ts}: got {} rows, expected {}",
+                        live.def.id,
+                        got_rows.len(),
+                        exp_rows.len()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }

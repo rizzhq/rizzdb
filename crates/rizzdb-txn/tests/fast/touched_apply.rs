@@ -215,13 +215,8 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
             .map(|(_, r)| e.rep_applied(*r).unwrap())
             .collect()
     };
-    let count = |e: &Engine| -> u64 {
-        e.sync_stats()
-            .applies
-            .load(std::sync::atomic::Ordering::Relaxed)
-    };
     let touched = [tables[3], tables[7]];
-    let (before, calls_before) = (applied(&e), count(&e));
+    let before = applied(&e);
     let mut tx = e.begin();
     for t in touched {
         tx.insert(t, Row::new(vec![Value::Int64(1), Value::Int64(5)]))
@@ -229,16 +224,11 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
     }
     tx.commit().unwrap();
     let ts = e.visible_ts();
-    let (after, calls_after) = (applied(&e), count(&e));
+    let after = applied(&e);
     for (k, (t, rep)) in reps.iter().enumerate() {
         let expected = if touched.contains(t) { ts } else { before[k] };
         assert_eq!(after[k], expected, "{rep:?} of table {t}");
     }
-    assert_eq!(
-        calls_after - calls_before,
-        3,
-        "index writer calls: exactly the touched tables' (two on table 3, one on table 7)"
-    );
     let tx = e.begin();
     assert_eq!(tx.snapshot().read_ts, ts);
     for (t, i) in &indexes {

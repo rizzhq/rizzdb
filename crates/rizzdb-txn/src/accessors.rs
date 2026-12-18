@@ -77,6 +77,13 @@ impl EngineInner {
     /// An index's current coverage (`None` while not built).
     pub fn index_coverage(&self, i: IndexId) -> Option<rizzdb_core::SnapshotInterval> {
         let visible = self.visible_ts();
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let snap = live.load_snapshot()?;
+            return Some(rizzdb_core::SnapshotInterval {
+                lower: snap.lower,
+                upper: visible.max(snap.upper),
+            });
+        }
         self.index_state(i)?.coverage(&self.locks, visible)
     }
 
@@ -86,17 +93,35 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     pub fn rep_applied(&self, rep: crate::RepId) -> Option<Timestamp> {
         let crate::RepId::Index(i) = rep;
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let (_, upper, ..) = live.status();
+            return Some(upper);
+        }
         Some(self.index_state(i)?.rep.applied())
     }
 
     /// An index's lifecycle state (synchronous).
     pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let (_, _, _, _, _, _, building, dropped) = live.status();
+            return Some(if dropped {
+                Lifecycle::Failed
+            } else if building {
+                Lifecycle::Building
+            } else {
+                Lifecycle::Attached
+            });
+        }
         Some(self.index_state(i)?.rep.lifecycle())
     }
 
     /// The number of rows in an index's dirty set D at its first position (`None` while not
     /// attached; measurement).
     pub fn index_dirty_len(&self, i: IndexId) -> Option<u64> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let snap = live.load_snapshot()?;
+            return Some(snap.dirty_after(0, snap.lower).len());
+        }
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
         Some(root.position(0).dirty.len())
     }
@@ -105,6 +130,14 @@ impl EngineInner {
     /// while not attached).
     #[doc(hidden)]
     pub fn index_dirty_lens_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let snap = live.load_snapshot()?;
+            return Some(
+                (0..snap.positions.len())
+                    .map(|p| snap.dirty_after(p, snap.lower).len())
+                    .collect(),
+            );
+        }
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
         Some(
             (0..root.positions.len())
@@ -118,6 +151,11 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn index_dirty_rows(&self, i: IndexId, p: usize) -> Option<Vec<u64>> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            let snap = live.load_snapshot()?;
+            return (p < snap.positions.len())
+                .then(|| snap.dirty_after(p, snap.lower).iter().collect());
+        }
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
         (p < root.positions.len()).then(|| root.position(p).dirty.iter().collect())
     }
@@ -126,6 +164,14 @@ impl EngineInner {
     /// rebuilds and handover catch-up included (`None`: no such index).
     #[doc(hidden)]
     pub fn index_dirty_inserts(&self, i: IndexId) -> Option<u64> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return Some(
+                live.dirty_inserts
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .sum(),
+            );
+        }
         Some(crate::index::IndexShared::sum(
             &self.index_state(i)?.dirty_inserts,
         ))
@@ -134,6 +180,14 @@ impl EngineInner {
     /// **Measurement only:** [`Self::index_dirty_inserts`] per position.
     #[doc(hidden)]
     pub fn index_dirty_inserts_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return Some(
+                live.dirty_inserts
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .collect(),
+            );
+        }
         Some(
             self.index_state(i)?
                 .dirty_inserts
@@ -147,6 +201,9 @@ impl EngineInner {
     /// they took out of D, since the index was registered (`None`: no such index).
     #[doc(hidden)]
     pub fn index_prunes_by_position(&self, i: IndexId) -> Option<Vec<[u64; 2]>> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return Some(vec![[0, 0]; live.positions.len()]);
+        }
         let s = self.index_state(i)?;
         let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
         Some(
@@ -161,6 +218,14 @@ impl EngineInner {
     /// **Measurement only:** [`Self::index_unchanged_skips`] per position.
     #[doc(hidden)]
     pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return Some(
+                live.unchanged_skips
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .collect(),
+            );
+        }
         Some(
             self.index_state(i)?
                 .unchanged_skips
@@ -175,6 +240,14 @@ impl EngineInner {
     /// such index).
     #[doc(hidden)]
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
+        if let Some(live) = self.bitmap_segments.get(i) {
+            return Some(
+                live.unchanged_skips
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .sum(),
+            );
+        }
         Some(crate::index::IndexShared::sum(
             &self.index_state(i)?.unchanged_skips,
         ))
@@ -282,7 +355,7 @@ impl EngineInner {
     /// (its build) and old roots readers still hold.
     pub fn representation_bytes(&self) -> RepresentationBytes {
         let mut out = RepresentationBytes {
-            indexes: 0,
+            indexes: usize::try_from(self.bitmap_segments.memory_bytes()).unwrap_or(usize::MAX),
             fts: self.fts.memory_bytes(),
             json_bitmap: self.json_bitmaps.memory_bytes(),
         };

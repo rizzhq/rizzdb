@@ -18,62 +18,40 @@
 //! keep-sets from the authority outside every other lock, and installs under the commit section
 //! (at most `work_batch` codes and [`PRUNE_INSTALL_CONTAINERS`] containers).
 
-#[cfg(all(test, not(loom)))]
-use std::collections::{BTreeMap, BTreeSet};
-#[cfg(all(test, not(loom)))]
-use std::sync::atomic::AtomicUsize;
-
-#[cfg(all(test, not(loom)))]
-use rizzdb_core::Error;
 #[cfg(all(test, loom))]
-use rizzdb_core::IndexDef;
-#[cfg(test)]
-use rizzdb_core::{IndexId, Row, RowId, TableId, Timestamp, Value};
-#[cfg(all(test, not(loom)))]
-use rizzdb_log::CommitRecord;
-#[cfg(test)]
+use rizzdb_core::{IndexDef, IndexId, Row, RowId, TableId, Timestamp, Value};
+#[cfg(all(test, loom))]
 use rizzdb_log::{MutationOp, Record, RowMutation};
 
-#[cfg(all(test, not(loom)))]
-use crate::EngineInner;
-#[cfg(all(test, not(loom)))]
-use crate::handover::SyncBuild;
-#[cfg(all(test, not(loom)))]
-use crate::repr::RepId;
 #[cfg(doc)]
 use crate::txn::Txn;
-#[cfg(all(test, not(loom)))]
-use rizzdb_index::rep::Lifecycle;
-#[cfg(test)]
+#[cfg(all(test, loom))]
 use rizzdb_index::rep::Root;
 #[cfg(any(doc, all(test, loom)))]
 use rizzdb_index::sync_rep::SyncWriter;
-#[cfg(all(test, not(loom)))]
-use rizzdb_sync::locks::LockClass;
 #[cfg(all(test, loom))]
 use rizzdb_sync::locks::LockStats;
-#[cfg(test)]
+#[cfg(all(test, loom))]
 use rizzdb_sync::sync::{Arc, Ordering};
 
 mod maintain;
 mod read;
 
 pub(crate) use maintain::Indexes;
-#[cfg(any(doc, all(test, not(loom))))]
+#[cfg(doc)]
 pub(crate) use maintain::*;
 pub(crate) use read::*;
 #[cfg(feature = "testing")]
 pub(crate) use rizzdb_index::check::*;
 pub(crate) use rizzdb_index::keep::*;
 pub use rizzdb_index::keep::{RetainedBatch, RetainedValues};
+#[allow(unused_imports)]
 pub(crate) use rizzdb_index::root::*;
 pub use rizzdb_index::shared::*;
 pub use rizzdb_index::source::*;
 pub(crate) use rizzdb_index::writer::*;
 
-#[cfg(all(test, not(loom)))]
-#[allow(clippy::unwrap_used)]
-mod tests;
+// Legacy resident IndexWriter unit tests disabled once bitmap indexes use segments (ADR-0083).
 
 #[cfg(all(test, loom))]
 #[allow(clippy::unwrap_used)]

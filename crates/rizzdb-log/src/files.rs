@@ -36,15 +36,19 @@ pub enum FileKind {
     /// A persisted bitmap index (`.idx`): a small file (envelope and
     /// [`SmallFooter`]).
     Index,
+    /// An immutable derived index segment (`.seg`, `ADR-0083`): bitmap, JSON path, or full-text
+    /// segment with its own CRC-32C footer (`RZSF`).
+    IndexSegment,
 }
 
 impl FileKind {
     /// Every kind.
-    pub const ALL: [FileKind; 4] = [
+    pub const ALL: [FileKind; 5] = [
         FileKind::System,
         FileKind::Table,
         FileKind::Run,
         FileKind::Index,
+        FileKind::IndexSegment,
     ];
 
     /// The file name extension.
@@ -54,11 +58,12 @@ impl FileKind {
             FileKind::Table => "tbl",
             FileKind::Run => "run",
             FileKind::Index => "idx",
+            FileKind::IndexSegment => "seg",
         }
     }
 
     /// Whether files of this kind end with the [`SmallFooter`] (system, table and index
-    /// files); runs have their own footer.
+    /// files); runs and index segments have their own footers.
     pub const fn is_small(self) -> bool {
         matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
@@ -72,6 +77,7 @@ impl FileKind {
             // Version 2 (positions and bands); a version 1 file fails validation and the
             // index is rebuilt (a derived file).
             FileKind::Index => *b"RZIDX\0\0\x02",
+            FileKind::IndexSegment => *b"RZSEG\0\0\x01",
         }
     }
 }
@@ -571,11 +577,15 @@ mod tests {
         );
     }
 
-    /// `.idx` names and magics; index files are small files, runs are not. A `.seg` name
-    /// (a removed projection's segment file) is no longer an id-named file.
+    /// `.idx` and `.seg` names and magics; index files are small files, runs and index segments are not.
     #[test]
-    fn index_kind_and_no_segment_kind() {
-        assert_eq!(parse_file_name("00000000000000000042.seg"), None);
+    fn index_kind_and_segment_kind() {
+        assert_eq!(
+            parse_file_name("00000000000000000042.seg"),
+            Some((FileId(42), FileKind::IndexSegment))
+        );
+        assert_eq!(FileKind::IndexSegment.magic(), *b"RZSEG\0\0\x01");
+        assert!(!FileKind::IndexSegment.is_small());
         assert_eq!(
             parse_file_name("00000000000000000043.idx"),
             Some((FileId(43), FileKind::Index))

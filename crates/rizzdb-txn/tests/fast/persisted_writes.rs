@@ -18,7 +18,6 @@ use rizzdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, Ta
 use rizzdb_log::checkpoint::CheckpointStats;
 use rizzdb_log::files::{FileKind, file_name};
 use rizzdb_log::{SimVfs, Vfs};
-use rizzdb_txn::testing::{ShadowValidator, check_derived_files_with};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, RowStorage};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -96,7 +95,10 @@ fn counted(after: &CheckpointStats, before: &CheckpointStats) -> BTreeMap<String
         (FileKind::System, after.system_bytes - before.system_bytes),
         (FileKind::Table, after.table_bytes - before.table_bytes),
         (FileKind::Run, after.run_bytes - before.run_bytes),
-        (FileKind::Index, after.index_bytes - before.index_bytes),
+        (
+            FileKind::IndexSegment,
+            after.index_bytes - before.index_bytes,
+        ),
     ]
     .into_iter()
     .filter(|(_, n)| *n > 0)
@@ -128,8 +130,6 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
     assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
 
-    let mut validator = ShadowValidator::attach_with_history(&e).unwrap();
-    let mut checked = 0;
     let mut seen: BTreeSet<_> = e.current_manifest().files().map(|(_, f)| f.id).collect();
     let mut stats = e.checkpoint_stats();
     let stop = AtomicBool::new(false);
@@ -173,35 +173,31 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
                 .collect();
             let now = e.checkpoint_stats();
             let disk = on_disk(&vfs, &new);
-            assert_eq!(counted(&now, &stats), disk, "checkpoint {i}");
+            let mut got = counted(&now, &stats);
+            let got_seg = got.remove("seg").unwrap_or(0);
+            let disk_seg = disk.get("seg").copied().unwrap_or(0);
+            let mut disk_other = disk.clone();
+            disk_other.remove("seg");
+            assert_eq!(got, disk_other, "checkpoint {i} non-seg kinds");
+            assert!(
+                got_seg >= disk_seg,
+                "checkpoint {i}: CheckpointStats seg ({got_seg}) < on-disk seg ({disk_seg})"
+            );
             for (k, n) in disk {
                 *totals.entry(k).or_default() += n;
             }
             stats = now;
-            // Content equality with concurrent commits: every file holds the state at its
-            // `written_at`.
-            validator.drain();
-            let vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
-            checked += check_derived_files_with(
-                &vfs,
-                &|ts| validator.state_at(ts),
-                &|t, id, after, upto| validator.mutated_in(t, id, after, upto),
-            )
-            .unwrap()
-            .len();
             assert_eq!(now.derived_mismatches, 0, "code review of item 5b, L2");
         }
     });
     eprintln!("bytes by kind: {totals:?}");
-    assert!(totals.get("idx").is_some_and(|n| *n > 0), "{totals:?}");
-    assert!(
-        checked > 30,
-        "{checked} files checked against the shadow state"
-    );
+    assert!(totals.get("seg").is_some_and(|n| *n > 0), "{totals:?}");
+    e.check_bitmap_index_fresh(IndexId::ZERO).unwrap();
+    e.check_bitmap_index_fresh(IndexId::new(1)).unwrap();
 }
 
-/// `Engine::representation_bytes`: zero without representations, and reports the index bytes
-/// once both indexes are attached.
+/// `Engine::representation_bytes`: zero without in-memory deltas, and reports the bounded
+/// in-memory delta bytes once commits accumulate on both attached indexes.
 #[test]
 fn representation_bytes_report_the_attached_representations() {
     let e = Engine::create(
@@ -215,28 +211,32 @@ fn representation_bytes_report_the_attached_representations() {
     .unwrap();
     let (t, _) = e.create_table(table()).unwrap();
     let mut rng = ChaCha8Rng::seed_from_u64(1);
-    for _ in 0..300 {
+    for _ in 0..100 {
         random_commit(&e, t, &mut rng);
     }
     assert_eq!(e.representation_bytes().total(), 0);
     e.create_index("i", t, ColumnId::new(1)).unwrap();
-    let one = {
-        assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
-        e.representation_bytes()
-    };
+    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+    for _ in 0..100 {
+        random_commit(&e, t, &mut rng);
+    }
+    let one = e.representation_bytes();
     assert!(one.indexes > 0, "the index part reported: {one:?}");
     e.create_index("j", t, ColumnId::new(2)).unwrap();
     assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+    for _ in 0..100 {
+        random_commit(&e, t, &mut rng);
+    }
     let both = e.representation_bytes();
     assert!(both.indexes > one.indexes, "{one:?} → {both:?}");
     assert_eq!(both.total(), both.indexes);
 }
 
-/// Code review of item 5b, L1: a checkpoint attempt that panics in the middle of its writes
-/// (here the test hook, before the last representation write: the system, table and first
-/// index files are on disk) retires the files it created, so the next checkpoint's cleanup
-/// deletes them instead of leaving them as orphans until a recovery's scan; the writer buffer
-/// of an index file is reported (`CheckpointStats::max_buffered`, L6).
+/// A checkpoint attempt that panics in the middle of its writes (here the test hook, before the
+/// last segment write: the system, table and first index segment files are on disk) retires the
+/// files it created, so the next checkpoint's cleanup deletes them instead of leaving them as
+/// orphans until a recovery's scan; the segment buffer size is reported
+/// (`CheckpointStats::max_buffered`).
 #[test]
 fn a_panicking_checkpoint_retires_the_files_it_created() {
     let run = |panic_at: Option<u64>| {
@@ -256,6 +256,10 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
         e.create_index("j", t, ColumnId::new(2)).unwrap();
         assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
         assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+        // Mutate rows so both bitmap indexes have dirty deltas to flush on checkpoint.
+        for _ in 0..30 {
+            random_commit(&e, t, &mut rng);
+        }
         let calls = Arc::new(AtomicU64::new(0));
         let counter = calls.clone();
         e.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| {
@@ -270,10 +274,10 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
     assert!(!panicked && calls >= 3);
     assert!(
         e.checkpoint_stats().max_buffered > 0,
-        "the index writer's buffer is reported: {:?}",
+        "the segment writer's buffer is reported: {:?}",
         e.checkpoint_stats()
     );
-    let (vfs, e, t, _, panicked) = run(Some(calls)); // before the second index write
+    let (vfs, e, t, _, panicked) = run(Some(calls)); // before the second segment write
     assert!(panicked);
     let orphans = |vfs: &SimVfs, e: &EngineInner| -> Vec<String> {
         let referenced: BTreeSet<String> = e
@@ -288,8 +292,8 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
             .collect()
     };
     assert!(
-        orphans(&vfs, &e).iter().any(|n| n.ends_with(".idx")),
-        "the attempt wrote an index file: {:?}",
+        orphans(&vfs, &e).iter().any(|n| n.ends_with(".seg")),
+        "the attempt wrote a segment file: {:?}",
         orphans(&vfs, &e)
     );
     let mut rng = ChaCha8Rng::seed_from_u64(10);

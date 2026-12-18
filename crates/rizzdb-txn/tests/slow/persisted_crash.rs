@@ -18,7 +18,7 @@ use std::time::Duration;
 use rizzdb_core::{
     ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
 };
-use rizzdb_log::manifest::{DerivedState, RepKey, TableComponent};
+use rizzdb_log::manifest::{RepKey, TableComponent};
 use rizzdb_log::{DurableConfig, SimVfs, Vfs};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RepId, RowStorage, TestHooks};
 
@@ -108,8 +108,8 @@ fn attach(e: &EngineInner) {
     assert!(e.wait_for_index(J, ts, WAIT));
 }
 
-fn derived(e: &EngineInner, key: RepKey) -> DerivedState {
-    e.current_manifest().derived[&key]
+fn seg_entry(e: &EngineInner, idx: IndexId) -> rizzdb_log::manifest::IndexSegmentsEntry {
+    e.current_manifest().index_segments[&idx].clone()
 }
 
 /// The representations the durable manifest of `vfs` persisted.
@@ -136,8 +136,8 @@ fn base(seed: u64, inject: Option<(RepId, Timestamp)>) -> (SimVfs, Engine, Table
     e.create_index("j", t, ColumnId::ZERO).unwrap();
     attach(&e);
     e.checkpoint().unwrap();
-    assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
-    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
+    assert!(seg_entry(&e, I).base.is_some());
+    assert!(seg_entry(&e, J).base.is_some());
     (vfs, e, t, u)
 }
 
@@ -271,13 +271,13 @@ fn expected(e: &EngineInner, t: TableId, u: TableId) -> Expected {
     }
 }
 
-/// A checkpoint that writes two new index files (both changed since the base checkpoint;
-/// `checkpoint_flushing` forces the write), replacing the old ones.
+/// A checkpoint that writes new delta segments for both indexes (`put` inserts new keys so both
+/// `I (v)` and `J (k)` change since the base checkpoint).
 #[test]
 fn a_checkpoint_writing_both_files_crashed_at_every_operation() {
     let fixture = || {
         let (vfs, e, t, u) = base(1, None);
-        for k in 0..20 {
+        for k in 40..60 {
             put(&e, t, k..k + 1, k % 7 + 1);
         }
         let exp = expected(&e, t, u);
@@ -286,62 +286,26 @@ fn a_checkpoint_writing_both_files_crashed_at_every_operation() {
     let (_, e, _) = fixture();
     let e = e.unwrap();
     let before = e.checkpoint_stats();
-    let files = |e: &EngineInner| {
-        let m = e.current_manifest();
-        (
-            m.derived[&KI].persisted().unwrap().file,
-            m.derived[&KJ].persisted().unwrap().file,
-        )
-    };
-    let old = files(&e);
+    let old = (seg_entry(&e, I), seg_entry(&e, J));
     e.checkpoint_flushing().unwrap();
     let after = e.checkpoint_stats();
     assert!(
         after.index_bytes > before.index_bytes,
-        "index files were written"
+        "index segment files were written"
     );
-    let new = files(&e);
-    assert!(old.0 != new.0 && old.1 != new.1, "both files replaced");
+    let new = (seg_entry(&e, I), seg_entry(&e, J));
+    assert!(
+        new.0.base != old.0.base || new.0.deltas != old.0.deltas,
+        "index I wrote a new segment"
+    );
+    assert!(
+        new.1.base != old.1.base || new.1.deltas != old.1.deltas,
+        "index J wrote a new segment"
+    );
     drop(e);
-    crash_at_every_operation("checkpoint writing two .idx", &fixture, &|_, e| {
+    crash_at_every_operation("checkpoint writing two .seg", &fixture, &|_, e| {
         let _ = e.unwrap().checkpoint_flushing();
     });
-}
-
-/// A checkpoint that turns the index `rebuild-required` (disconnected by an injected panic in
-/// its apply, no executor, so no handover re-attaches it first) and writes the other index.
-#[test]
-fn a_checkpoint_turning_one_rebuild_required_crashed_at_every_operation() {
-    let failing = || {
-        let (vfs, e, t, _) = base(2, None);
-        let ts = e.visible_ts().next();
-        drop((vfs, e, t));
-        ts
-    };
-    let at = failing();
-    let fixture = || {
-        let (vfs, e, t, u) = base(2, Some((RepId::Index(I), at)));
-        assert_eq!(put(&e, t, 0..5, 9), at);
-        assert_eq!(
-            e.index_lifecycle(I),
-            Some(rizzdb_txn::Lifecycle::Disconnected)
-        );
-        let exp = expected(&e, t, u);
-        (vfs, Some(e), exp)
-    };
-    let (_, e, _) = fixture();
-    let e = e.unwrap();
-    e.checkpoint_flushing().unwrap();
-    assert_eq!(derived(&e, KI), DerivedState::RebuildRequired);
-    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
-    drop(e);
-    crash_at_every_operation(
-        "checkpoint turning the index rebuild-required",
-        &fixture,
-        &|_, e| {
-            let _ = e.unwrap().checkpoint_flushing();
-        },
-    );
 }
 
 /// A checkpoint that raises both representations' `replay_from` without writing (only the
@@ -358,20 +322,14 @@ fn a_checkpoint_raising_crashed_at_every_operation() {
     };
     let (_, e, _) = fixture();
     let e = e.unwrap();
-    let old = (
-        *derived(&e, KI).persisted().unwrap(),
-        *derived(&e, KJ).persisted().unwrap(),
-    );
+    let old = (seg_entry(&e, I), seg_entry(&e, J));
     let before = e.checkpoint_stats();
     e.checkpoint_flushing().unwrap();
-    let new = (
-        *derived(&e, KI).persisted().unwrap(),
-        *derived(&e, KJ).persisted().unwrap(),
-    );
+    let new = (seg_entry(&e, I), seg_entry(&e, J));
     assert_eq!(
-        (new.0.file, new.1.file),
-        (old.0.file, old.1.file),
-        "files kept"
+        (new.0.base, &new.0.deltas, new.1.base, &new.1.deltas),
+        (old.0.base, &old.0.deltas, old.1.base, &old.1.deltas),
+        "segment files kept"
     );
     assert!(new.0.replay_from > old.0.replay_from && new.1.replay_from > old.1.replay_from);
     let after = e.checkpoint_stats();
@@ -382,11 +340,8 @@ fn a_checkpoint_raising_crashed_at_every_operation() {
     });
 }
 
-/// A recovery that loads both files, replays a tail into them, settles the index's loaded
-/// dirty set and re-persists, with rule A holding the LSM table `t` below the
-/// representations: `t` has an entry from an earlier checkpoint and its later rows stay in its
-/// memtable (in the WAL), while the representations, created after that checkpoint, have no
-/// entry and are written at the next one.
+/// A recovery that loads both segmented indexes, replays a tail into them, and re-persists,
+/// with rule A holding the LSM table `t` below the representations.
 #[test]
 fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation() {
     let fixture = || {
@@ -401,15 +356,14 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
         e.create_index("i", t, ColumnId::new(1)).unwrap();
         e.create_index("j", t, ColumnId::ZERO).unwrap();
         attach(&e);
-        // Changed index values under no GC: the index file's dirty set holds them.
         for k in 0..15 {
             put(&e, t, k..k + 1, k % 5 + 1);
         }
         e.checkpoint().unwrap();
         let m = e.current_manifest();
-        let rep_from = m.derived[&KI].replay_from().expect("the index persisted");
+        let rep_from = m.index_segments[&I].replay_from;
         assert!(
-            m.derived[&KJ].replay_from().is_some(),
+            m.index_segments.contains_key(&J),
             "the second index persisted"
         );
         let TableComponent::Lsm(entry) = &m.tables[&t] else {
@@ -432,70 +386,13 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
     let r = e.recovery_report();
     assert_eq!(r.derived_loaded, [KI, KJ]);
     assert!(r.replayed > 0, "a tail replayed");
-    assert!(r.settle_rows > 0, "a dirty set settled");
     assert!(r.checkpointed, "re-persisted");
     drop(e);
     crash_at_every_operation(
-        "recovery loading, replaying, settling, re-persisting",
+        "recovery loading, replaying, re-persisting",
         &fixture,
         &|vfs, _| {
             let _ = Engine::open(shared(vfs), config(None));
         },
-    );
-}
-
-/// A database with every derived entry kind 4 (`rebuild-required`) and a WAL tail after the
-/// checkpoint opens, rebuilds both representations through the handover (reason
-/// "rebuild-required"), persists them (kind 5) at its next checkpoint, and loads them on
-/// reopen. The fixture is written with the representations not yet attached at the checkpoint,
-/// installing kind 4 entries.
-#[test]
-fn a_13b_database_rebuilds_then_persists_its_representations() {
-    let vfs = SimVfs::new(5);
-    let e = Engine::create(shared(&vfs), config(None)).unwrap();
-    let (t, _) = e.create_table(table("t")).unwrap();
-    put(&e, t, 0..40, 0);
-    e.create_index("i", t, ColumnId::new(1)).unwrap();
-    e.create_index("j", t, ColumnId::ZERO).unwrap();
-    e.checkpoint().unwrap(); // before the builds ran: no executor, nothing attached
-    assert_eq!(derived(&e, KI), DerivedState::RebuildRequired);
-    assert_eq!(derived(&e, KJ), DerivedState::RebuildRequired);
-    put(&e, t, 0..10, 3);
-    let rows = rows_of(&e, t);
-    drop(e);
-
-    let e = Engine::open(shared(&vfs), config(None)).unwrap();
-    let r = e.recovery_report();
-    assert!(r.derived_loaded.is_empty());
-    assert_eq!(
-        r.derived_rebuilt,
-        [
-            (KI, "rebuild-required".to_owned()),
-            (KJ, "rebuild-required".to_owned())
-        ]
-    );
-    assert_eq!(rows_of(&e, t), rows);
-    attach(&e);
-    assert_eq!(
-        e.index_stats()
-            .builds
-            .load(std::sync::atomic::Ordering::Relaxed),
-        2
-    );
-    e.checkpoint().unwrap();
-    assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
-    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
-    drop(e);
-
-    let e = Engine::open(shared(&vfs), config(None)).unwrap();
-    let r = e.recovery_report();
-    assert_eq!(r.derived_loaded, [KI, KJ]);
-    assert!(r.derived_rebuilt.is_empty());
-    assert_eq!(rows_of(&e, t), rows);
-    assert_eq!(
-        e.index_stats()
-            .builds
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
     );
 }
