@@ -1899,16 +1899,19 @@ pub(crate) fn build_json_base_segment_with_cache(
     let used_shredded = if let Some(lsm) = lsm_storage
         && let Some(runs) = lsm.clean_column_runs_at(at_ts, &[slot])
         && let Ok(slot_u16) = u16::try_from(slot)
-        && runs
-            .iter()
-            .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
     {
         let mut doc_ids_u32: Vec<u32> = Vec::new();
         let mut row_ids: Vec<u64> = Vec::new();
         let mut non_null_ids: Vec<u64> = Vec::new();
         for run in &runs {
-            for g_idx in 0..run.groups().len() {
-                let g = &run.groups()[g_idx];
+            let dir = match run.groups() {
+                Ok(d) => d,
+                Err(e) => {
+                    cleanup_temps(temp_segs);
+                    return Err(e);
+                }
+            };
+            for (g_idx, g) in dir.as_slice().iter().enumerate() {
                 if let Err(e) = crate::lsm::clean_group_doc_ids(run, g_idx, g, &mut doc_ids_u32) {
                     cleanup_temps(temp_segs);
                     return Err(e);

@@ -24,6 +24,8 @@ pub(super) struct GroupSource {
     pub(super) run: usize,
     /// The group of `runs[run]` the source is at (its boundary) or in (`loaded`).
     pub(super) g: usize,
+    /// Group directory of `runs[run]`, loaded once per run and released when moving on.
+    pub(super) dir: Option<Arc<crate::run::GroupDir>>,
     pub(super) loaded: Option<Loaded>,
     /// The position in the loaded group.
     pub(super) pos: usize,
@@ -64,9 +66,8 @@ enum DictMemo {
 /// A loaded group: the chunks the scan has needed so far (read once each, released when the
 /// source leaves the group) and the merge winners waiting for their gather.
 pub(super) struct Loaded {
-    /// The group's run and its index there (the meta is read in place, not copied: its zones
-    /// are a heap slice).
-    run: Handle,
+    /// The group's hoisted directory and its index there.
+    dir: Arc<crate::run::GroupDir>,
     g: usize,
     /// The sequences chunk (`None` for a dense group: positions are computed).
     seqs: Option<Arc<CheckedChunk>>,
@@ -74,7 +75,7 @@ pub(super) struct Loaded {
     kinds: Option<Arc<CheckedChunk>>,
     /// Per scan slot (`LsmColumnScan::slots`), its chunk once read.
     chunks: Vec<Option<Arc<CheckedChunk>>>,
-    /// Per scan slot, its chunk's check across the scan's slices (item A6b).
+    /// Per scan slot, its chunk's check across the scan's slices.
     folds: Vec<Fold>,
     /// Per scan slot, its chunk's dictionary for batches of codes.
     dicts: Vec<DictMemo>,
@@ -103,12 +104,11 @@ fn take(
 
 impl Loaded {
     pub(super) fn meta(&self) -> &GroupMeta {
-        &self.run.groups()[self.g]
+        &self.dir[self.g]
     }
 }
 
-/// The check of one slot chunk of a loaded group across the scan's contiguous slices (item
-/// A6b, findings R2-H1, R3-M1, R3-M2).
+/// The check of one slot chunk of a loaded group across the scan's contiguous slices.
 #[derive(Debug, Default)]
 enum Fold {
     /// No chunk read (a constant slot, or not needed yet).
@@ -140,28 +140,43 @@ impl GroupSource {
         self.runs.get(self.run)
     }
 
-    /// The source's head: the sequence at its position, or its next group's `first_seq`.
-    pub(super) fn head(&self) -> Result<Option<u64>> {
-        let Some(h) = self.handle() else {
+    /// Loads and caches the group directory for `runs[run]` once per run.
+    pub(super) fn current_dir(&mut self) -> Result<Option<Arc<crate::run::GroupDir>>> {
+        if let Some(dir) = &self.dir {
+            return Ok(Some(Arc::clone(dir)));
+        }
+        let Some(h) = self.runs.get(self.run) else {
             return Ok(None);
         };
-        match &self.loaded {
-            Some(l) if self.pos < l.meta().entries as usize => {
-                Ok(Some(seq_at(h, self.g, l, self.pos)?))
+        let dir = h.groups()?;
+        self.dir = Some(Arc::clone(&dir));
+        Ok(Some(dir))
+    }
+
+    /// The source's head: the sequence at its position, or its next group's `first_seq`.
+    pub(super) fn head(&mut self) -> Result<Option<u64>> {
+        if self.run >= self.runs.len() {
+            return Ok(None);
+        }
+        if let Some(l) = &self.loaded {
+            if self.pos < l.meta().entries as usize {
+                return Ok(Some(seq_at(&self.runs[self.run], self.g, l, self.pos)?));
             }
             // At a loaded group's end: the next group's head (settled before it is used).
-            Some(_) => Ok(self.next_first()),
-            None => Ok(Some(h.groups()[self.g].first_seq)),
+            return Ok(self.next_first(l));
         }
+        let dir = self.current_dir()?.expect("run in bounds");
+        Ok(Some(dir[self.g].first_seq))
     }
 
     /// The first sequence of the group after the current one, if any.
-    fn next_first(&self) -> Option<u64> {
-        let h = self.handle()?;
-        if self.g + 1 < h.groups().len() {
-            return Some(h.groups()[self.g + 1].first_seq);
+    fn next_first(&self, loaded: &Loaded) -> Option<u64> {
+        if self.g + 1 < loaded.dir.len() {
+            return Some(loaded.dir[self.g + 1].first_seq);
         }
-        self.runs.get(self.run + 1).map(|r| r.groups()[0].first_seq)
+        self.runs
+            .get(self.run + 1)
+            .and_then(|r| crate::key::row_sequence(&r.props().min_key))
     }
 
     /// Moves to the next group's boundary (the loaded group must be flushed first); returns
@@ -172,9 +187,10 @@ impl GroupSource {
         self.loaded = None;
         self.pos = 0;
         self.g += 1;
-        if self.handle().is_some_and(|h| self.g >= h.groups().len()) {
+        if self.handle().is_some_and(|h| self.g >= h.group_count()) {
             self.run += 1;
             self.g = 0;
+            self.dir = None;
             self.cluster_prefetch.clear();
             self.prefetch_cluster_end = 0;
             self.prefetch_bytes = 0;
@@ -218,7 +234,7 @@ impl LsmColumnScan {
     /// by coalescing `c`'s chunks across the cluster's consecutive non-excluded groups into one
     /// bounded file read.
     fn read_loaded_chunk(&mut self, i: usize, c: ChunkId) -> Result<(Arc<CheckedChunk>, bool)> {
-        let (h, gi, keep, from_ahead, from_cluster) = {
+        let (h, dir, gi, keep, from_ahead, from_cluster) = {
             let Source::Groups(g) = &mut self.sources[i] else {
                 unreachable!("a format-2 source")
             };
@@ -226,6 +242,7 @@ impl LsmColumnScan {
             let gi = g.g;
             let keep = g.keep;
             let l = g.loaded.as_mut().expect("a loaded group");
+            let dir = Arc::clone(&l.dir);
             let from_ahead = take(&mut l.read_ahead, c);
             let from_cluster = if from_ahead.is_none() {
                 g.cluster_prefetch.remove(&(gi, c)).inspect(|buf| {
@@ -234,7 +251,7 @@ impl LsmColumnScan {
             } else {
                 None
             };
-            (h, gi, keep, from_ahead, from_cluster)
+            (h, dir, gi, keep, from_ahead, from_cluster)
         };
         if let Some(chunk) = from_ahead {
             return Ok((chunk, true));
@@ -245,7 +262,7 @@ impl LsmColumnScan {
         if let Some(chunk) = h.peek_scan_chunk(gi, c, keep) {
             return Ok((chunk, false));
         }
-        if let Some(cluster) = h.cluster_bounds(gi) {
+        if let Some(cluster) = dir.cluster_bounds(gi) {
             let n_group_sources = self
                 .sources
                 .iter()
@@ -258,7 +275,7 @@ impl LsmColumnScan {
             let mut groups = Vec::with_capacity(cluster.end - gi);
             groups.push(gi);
             for next_g in (gi + 1)..cluster.end {
-                let meta = &h.groups()[next_g];
+                let meta = &dir[next_g];
                 if !self.excludes(meta) {
                     groups.push(next_g);
                 }
@@ -309,8 +326,8 @@ impl LsmColumnScan {
                 unreachable!("a format-2 source")
             };
             let structural = !g.keep;
-            let len = g.runs[g.run].groups()[g.g].chunk_range(c).len() as u64;
             let l = g.loaded.as_mut().expect("a loaded group");
+            let len = l.meta().chunk_range(c).len() as u64;
             let cell = match c {
                 ChunkId::Sequences => &mut l.seqs,
                 ChunkId::Timestamps => &mut l.ts,
@@ -423,24 +440,28 @@ impl LsmColumnScan {
     /// scan of those columns then finds them, read and checked; a scan of more than that
     /// would turn the cache over for chunks the next scan cannot rely on, and reads as
     /// before (ADR-0034, amendment of 2026-12-05, a scan's chunks).
-    pub(super) fn keep_chunks(&self) -> bool {
+    pub(super) fn keep_chunks(&self) -> Result<bool> {
         let mut room = None;
         let mut bytes = 0u64;
         for s in &self.sources {
             let Source::Groups(g) = s else { continue };
             for run in &g.runs {
                 let room = *room.get_or_insert_with(|| run.scan_cache_room());
-                for meta in run.groups() {
+                if room == 0 {
+                    return Ok(false);
+                }
+                let dir = run.groups()?;
+                for meta in dir.as_slice() {
                     for c in self.chunk_ids(meta) {
                         bytes += u64::from(meta.chunk_lens[c.index()]);
                     }
                     if bytes > room {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
         }
-        room.is_some_and(|room| bytes <= room)
+        Ok(room.is_some_and(|room| bytes <= room))
     }
 
     /// The chunks a load of `meta`'s group may read: sequences (unless dense), timestamps
@@ -474,7 +495,7 @@ impl LsmColumnScan {
             return None;
         };
         let l = g.loaded.as_ref()?;
-        let meta = &l.run.groups()[l.g];
+        let meta = l.meta();
         let stored: usize = self.slots[..self.columns]
             .iter()
             .enumerate()
@@ -504,14 +525,22 @@ impl LsmColumnScan {
         let (mut run, mut gi) = (g.run, g.g + 1);
         let mut hints = Vec::new();
         for _ in 0..HINT_AHEAD {
-            while g.runs.get(run).is_some_and(|h| gi >= h.groups().len()) {
+            while g.runs.get(run).is_some_and(|h| gi >= h.group_count()) {
                 run += 1;
                 gi = 0;
             }
             let Some(h) = g.runs.get(run) else {
                 break;
             };
-            let meta = &h.groups()[gi];
+            let dir = if run == g.run {
+                g.dir.clone()
+            } else {
+                h.peek_dir()
+            };
+            let Some(dir) = dir else {
+                break;
+            };
+            let meta = &dir[gi];
             if (run, gi) >= g.hinted && !self.excludes(meta) {
                 hints.push((h.clone(), gi, self.chunk_ids(meta)));
             }
@@ -530,19 +559,20 @@ impl LsmColumnScan {
     /// unless the group is dense).
     pub(super) fn load(&mut self, i: usize) -> Result<()> {
         let n_slots = self.slots.len();
-        let Source::Groups(g) = &mut self.sources[i] else {
-            unreachable!("a format-2 source")
+        let (h, dir, gi, keep) = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                unreachable!("a format-2 source")
+            };
+            debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
+            let dir = g.current_dir()?.expect("dir for active group");
+            (g.runs[g.run].clone(), dir, g.g, g.keep)
         };
-        debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
-        let h = g.runs[g.run].clone();
-        let gi = g.g;
-        let keep = g.keep;
-        let meta = &h.groups()[gi];
+        let meta = &dir[gi];
         let dense = meta.dense();
         // The chunks the scan may read, read at once when they lie together (single-group
         // clusters only; multi-group clusters coalesce per column across consecutive groups in
         // `read_loaded_chunk`).
-        let read_ahead = if h.cluster_bounds(gi).is_some() {
+        let read_ahead = if dir.cluster_bounds(gi).is_some() {
             Vec::new()
         } else {
             let cs = self.chunk_ids(meta);
@@ -554,7 +584,7 @@ impl LsmColumnScan {
             unreachable!("a format-2 source")
         };
         g.loaded = Some(Loaded {
-            run: h.clone(),
+            dir,
             g: g.g,
             seqs: None,
             ts: None,
@@ -575,7 +605,7 @@ impl LsmColumnScan {
         self.stats.scan.groups_loaded += 1;
         self.stats.blocks_read += 1;
         if dense {
-            // Debug builds (G15, R3-H2): a dense group's sequences are `first_seq + i`.
+            // Debug builds (G15): a dense group's sequences are `first_seq + i`.
             #[cfg(debug_assertions)]
             h.read_chunk_unaccounted(gi, ChunkId::Sequences)?;
         } else {
@@ -1419,12 +1449,14 @@ impl LsmColumnScan {
     /// Step 3: whether source `i`, at a boundary, skips its next group whole (isolated below
     /// `b`, no continuation, the filter excluded). Counts the skip.
     pub(super) fn try_skip(&mut self, i: usize, b: Option<u64>) -> Result<bool> {
-        let Source::Groups(g) = &self.sources[i] else {
-            return Ok(false);
+        let (_h, dir, gi) = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                return Ok(false);
+            };
+            let dir = g.current_dir()?.expect("dir for active group");
+            (g.runs[g.run].clone(), dir, g.g)
         };
-        let h = g.runs[g.run].clone();
-        let gi = g.g;
-        let meta = &h.groups()[gi];
+        let meta = &dir[gi];
         // A `continues` group is never at its boundary: the merge of the previous group's
         // continued last sequence crosses into it and loads it.
         debug_assert!(!meta.continues, "a continues group at its boundary");
@@ -1432,7 +1464,7 @@ impl LsmColumnScan {
             return Ok(false);
         }
         #[cfg(debug_assertions)]
-        self.check_skipped(&h, gi)?;
+        self.check_skipped(&_h, meta, gi)?;
         self.stats.scan.groups_skipped += 1;
         self.stats.scan.rows_skipped += u64::from(meta.distinct);
         self.stats.scan.rows_examined += u64::from(meta.distinct);
@@ -1447,10 +1479,9 @@ impl LsmColumnScan {
     }
 
     /// Debug builds: a skipped group's puts really fail the filter (read without the cache or
-    /// counters, finding M8).
+    /// counters).
     #[cfg(debug_assertions)]
-    fn check_skipped(&self, h: &RunHandle, g: usize) -> Result<()> {
-        let meta = &h.groups()[g];
+    fn check_skipped(&self, h: &RunHandle, meta: &GroupMeta, g: usize) -> Result<()> {
         if let Some((k, range)) = self
             .filters
             .iter()
@@ -1507,14 +1538,14 @@ impl LsmColumnScan {
         units: usize,
         out: &mut Out,
     ) -> Result<(usize, u64)> {
-        let (p, meta) = {
+        let (p, dir, gi) = {
             let Source::Groups(g) = &self.sources[i] else {
                 unreachable!()
             };
             let l = g.loaded.as_ref().expect("loaded");
-            (g.pos, (l.run.clone(), l.g))
+            (g.pos, Arc::clone(&l.dir), l.g)
         };
-        let meta = &meta.0.groups()[meta.1];
+        let meta = &dir[gi];
         let n = meta.entries as usize;
         let mut q = match b {
             Some(bound) => self.position(i, p, bound)?.min(n),
@@ -1526,9 +1557,8 @@ impl LsmColumnScan {
             q = q.min(last_start);
         }
         // At most `units` sequences. A clean group holds one entry per sequence, so its slice
-        // is counted without walking it (item A10b: the walk cost a sequence read a row).
+        // is counted without walking it.
         let (q, distinct, last) = if meta.clean {
-            // No `p + units`: `units` is `max - examined`, up to `usize::MAX` (review of A10b).
             let q = p + units.min(q.saturating_sub(p));
             debug_assert!(
                 q > p,
@@ -1555,7 +1585,7 @@ impl LsmColumnScan {
             (end, seqs.len(), *seqs.last().expect("a sequence"))
         };
         if self.excludes(meta) {
-            // Excluded slice (finding L1): nothing emitted, no further chunk read.
+            // Excluded slice: nothing emitted, no further chunk read.
             self.stats.scan.rows_skipped += distinct as u64;
             self.stats.values_skipped += (q - p) as u64 * self.slots.len() as u64;
         } else if meta.clean && meta.max_ts <= self.ts {
@@ -1652,29 +1682,27 @@ impl LsmColumnScan {
     /// sequence of a `continued` group; the first of a `continues` group is never a head, as
     /// the merge that resolves the previous group's last sequence crosses into it and moves
     /// past that sequence).
-    pub(super) fn continued_head(&self, i: usize, s: u64) -> bool {
-        let Source::Groups(g) = &self.sources[i] else {
-            return false;
+    pub(super) fn continued_head(&mut self, i: usize, s: u64) -> Result<bool> {
+        let Source::Groups(g) = &mut self.sources[i] else {
+            return Ok(false);
         };
-        let Some(h) = g.handle() else {
-            return false;
-        };
-        match &g.loaded {
-            // At the boundary the head is the group's first sequence: continued if it is also
-            // its last and the group is continued.
-            None => {
-                let m = &h.groups()[g.g];
-                debug_assert!(!m.continues, "a continues group at its boundary");
-                m.continued && m.first_seq == m.last_seq
-            }
-            Some(l) => {
-                debug_assert!(
-                    !(l.meta().continues && s == l.meta().first_seq),
-                    "a continues group's first sequence as a head"
-                );
-                l.meta().continued && s == l.meta().last_seq
-            }
+        if g.run >= g.runs.len() {
+            return Ok(false);
         }
+        if let Some(l) = &g.loaded {
+            debug_assert!(
+                !(l.meta().continues && s == l.meta().first_seq),
+                "a continues group's first sequence as a head"
+            );
+            return Ok(l.meta().continued && s == l.meta().last_seq);
+        }
+        // At the boundary the head is the group's first sequence: continued if it is also
+        // its last and the group is continued.
+        let gi = g.g;
+        let dir = g.current_dir()?.expect("run in bounds");
+        let m = &dir[gi];
+        debug_assert!(!m.continues, "a continues group at its boundary");
+        Ok(m.continued && m.first_seq == m.last_seq)
     }
 }
 

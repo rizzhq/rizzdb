@@ -828,13 +828,16 @@ fn index_tree_runs() {
     assert_ne!(&data[28..32], &[0; 4], "format 4 header CRC");
     let h = RunHandle::open(&vfs, &run, tree, TABLE).unwrap();
     for prefix in [&b"aa"[..], b"ab", b"b"] {
-        assert!(h.may_contain_prefix(prefix, key_hash(prefix)));
+        assert!(h.may_contain_prefix(prefix, key_hash(prefix)).unwrap());
     }
     assert!(
-        !h.may_contain_prefix(b"c", key_hash(b"c")),
+        !h.may_contain_prefix(b"c", key_hash(b"c")).unwrap(),
         "beyond max_key"
     );
-    assert!(!h.may_contain_prefix(b"0", key_hash(b"0")), "below min_key");
+    assert!(
+        !h.may_contain_prefix(b"0", key_hash(b"0")).unwrap(),
+        "below min_key"
+    );
     assert_eq!(scan(&Arc::new(h)).unwrap(), 4);
     for (other, table) in [
         (Tree::Index(rizzdb_core::IndexId::new(4)), TABLE),
@@ -1191,4 +1194,152 @@ fn run_rejects_forged_entry_timestamps_and_merge_rejects_duplicate_key_ts() {
         matches!(err, Error::StorageCorrupted { .. }),
         "expected StorageCorrupted from Compaction on duplicate (key, ts), got {err:?}"
     );
+}
+
+#[test]
+fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
+    // Build a multi-block run with a non-trivial Bloom filter and block index.
+    let vfs = SimVfs::new(41);
+    let mut entries = Vec::new();
+    for i in 0..800u64 {
+        let key = format!("k{i:06}").into_bytes();
+        entries.push((key, 10, Some(RunValue::Owner(i))));
+    }
+    let run = write(&vfs, 1, Tree::Keys, &entries, 512);
+
+    // 1. Attaching a BlockCache drops pinned index & filter so `metadata_bytes()` stays O(1).
+    let pinned_h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+    let pinned_bytes = pinned_h.metadata_bytes();
+    let cache = Arc::new(BlockCache::with_shards(1 << 20, 1));
+    let cached_h = pinned_h.with_cache(cache.clone());
+    let cached_bytes = cached_h.metadata_bytes();
+    assert!(
+        cached_bytes < pinned_bytes / 2,
+        "expected cached handle to drop pinned index/filter: pinned={pinned_bytes}, cached={cached_bytes}"
+    );
+    assert_eq!(
+        cache.stats().meta_entries,
+        0,
+        "with_cache does not eagerly fill cache"
+    );
+
+    // 2. Point read loads filter + index into BlockCache; second read hits with zero disk I/O.
+    let k0 = &entries[0].0;
+    assert_eq!(
+        cached_h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        Some((Timestamp::new(10), Some(RunValue::Owner(0))))
+    );
+    assert_eq!(cache.stats().meta_entries, 2, "filter + index cached");
+    let ops_warm = vfs.ops();
+    assert_eq!(
+        cached_h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        Some((Timestamp::new(10), Some(RunValue::Owner(0))))
+    );
+    assert_eq!(
+        vfs.ops(),
+        ops_warm,
+        "warm read hits cached filter, index, and data block"
+    );
+    assert!(cache.stats().meta_hits >= 2);
+
+    // 3. Tight cache evicts metadata across many open runs while keeping memory bounded and
+    //    reloading evicted metadata cleanly on demand.
+    let tight_vfs = SimVfs::new(42);
+    let tight_cache = Arc::new(BlockCache::with_shards(4 * 1024, 1));
+    let mut handles = Vec::new();
+    for r_idx in 0..8u64 {
+        let r_entries: Vec<_> = (0..250u64)
+            .map(|i| {
+                (
+                    format!("r{r_idx:02}-k{i:04}").into_bytes(),
+                    10,
+                    Some(RunValue::Owner(i)),
+                )
+            })
+            .collect();
+        let r = write(&tight_vfs, 100 + r_idx, Tree::Keys, &r_entries, 512);
+        let h = RunHandle::open(&tight_vfs, &r, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(tight_cache.clone());
+        handles.push((h, r_entries));
+    }
+    for _round in 0..2 {
+        for (h, r_entries) in &handles {
+            let (k, _, v) = &r_entries[125];
+            assert_eq!(
+                h.get(k, key_hash(k), Timestamp::new(10)).unwrap(),
+                Some((Timestamp::new(10), v.clone()))
+            );
+            assert!(
+                tight_cache.used_bytes() <= tight_cache.capacity(),
+                "cache exceeded capacity: {} > {}",
+                tight_cache.used_bytes(),
+                tight_cache.capacity()
+            );
+        }
+    }
+    assert!(
+        tight_cache.stats().evictions > 0,
+        "tight cache must evict metadata/blocks"
+    );
+    assert!(
+        tight_cache.stats().meta_misses > handles.len() as u64,
+        "evicted metadata reloaded"
+    );
+
+    // 4. Dropping a handle evicts all its cached metadata and data blocks with zero disk I/O.
+    let ops_before_drop = vfs.ops();
+    drop(cached_h);
+    assert_eq!(
+        vfs.ops(),
+        ops_before_drop,
+        "RunHandle::drop must not perform disk I/O"
+    );
+    assert_eq!(cache.stats().meta_entries, 0);
+    assert_eq!(cache.stats().blocks, 0);
+    assert_eq!(cache.used_bytes(), 0);
+
+    // 5. Bit-rot in an evicted filter or index section is caught on reload via per-section CRC32C.
+    let raw = vfs
+        .open(&file_name(FileId(1), FileKind::Run))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let footer_at = raw.len() - 64;
+    let index_off = u64::from_le_bytes(raw[footer_at..footer_at + 8].try_into().unwrap()) as usize;
+    let filter_off =
+        u64::from_le_bytes(raw[footer_at + 12..footer_at + 20].try_into().unwrap()) as usize;
+
+    for (label, flip_at, expected_substr) in [
+        ("filter", filter_off + 2, "filter CRC"),
+        ("index", index_off + 2, "index CRC"),
+    ] {
+        let vfs_c = SimVfs::new(77);
+        let name = file_name(run.file.id, FileKind::Run);
+        let mut init_f = vfs_c.create(&name).unwrap();
+        init_f.append(&raw).unwrap();
+        init_f.sync().unwrap();
+        let cache_c = Arc::new(BlockCache::with_shards(1 << 20, 1));
+        let h_c = RunHandle::open(&vfs_c, &run, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(cache_c.clone());
+        // Warm once, then evict everything by shrinking effective capacity to 0 and restoring.
+        assert!(
+            h_c.get(k0, key_hash(k0), Timestamp::new(10))
+                .unwrap()
+                .is_some()
+        );
+        cache_c.set_effective_capacity(0);
+        cache_c.set_effective_capacity(1 << 20);
+        assert_eq!(cache_c.stats().meta_entries, 0);
+
+        // Flip 1 bit in the backing file on disk while the handle stays open.
+        assert!(vfs_c.corrupt_synced_bit(&name, flip_at, 7));
+
+        let err = h_c.get(k0, key_hash(k0), Timestamp::new(10)).unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains(expected_substr)),
+            "{label}: expected {expected_substr}, got {err:?}"
+        );
+    }
 }

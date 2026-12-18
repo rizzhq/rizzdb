@@ -1823,11 +1823,13 @@ impl LsmAuthority {
             return None;
         }
         for run in runs {
-            let groups = run.groups();
-            if groups.is_empty() {
+            if !run.is_grouped() {
                 return None;
             }
-            for g in groups {
+            let Ok(groups) = run.groups() else {
+                return None;
+            };
+            for g in groups.as_slice() {
                 if !g.clean
                     || g.continues
                     || g.continued

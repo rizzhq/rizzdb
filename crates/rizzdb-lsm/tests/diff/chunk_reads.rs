@@ -180,7 +180,7 @@ fn point_read_on_a_clean_group_reads_no_timestamps() {
     for (run, entries, seq, cost) in [(&rd, &dense, 21u64, 2u64), (&rg, &gaps, 63, 3)] {
         let cache = new_cache();
         let h = open(&vfs, run, &cache);
-        let dense_group = h.groups()[1].dense();
+        let dense_group = h.groups().unwrap()[1].dense();
         assert_eq!(dense_group, cost == 2);
         let before = chunks(&cache);
         let got = fetch(&h, &[seq], 1_000, Some(&[0, 2]));
@@ -217,7 +217,7 @@ fn point_read_reads_the_needed_chunks_only() {
     let run = write(&vfs, 1, &entries, bounds(32, 32));
     let cache = new_cache();
     let h = open(&vfs, &run, &cache);
-    assert!(!h.groups()[0].clean);
+    assert!(!h.groups().unwrap()[0].clean);
     let got = fetch(&h, &[5], 15, Some(&[1]));
     assert_eq!(chunks(&cache), 4, "sequences, timestamps, kinds, slot 1");
     assert_eq!(
@@ -337,6 +337,7 @@ fn galloping_and_linear_fetch_agree() {
 /// The groups a fetch of `ids` touches (the groups holding one of them).
 fn touched(h: &RunHandle, ids: &[u64]) -> u64 {
     h.groups()
+        .unwrap()
         .iter()
         .filter(|m| ids.iter().any(|s| m.first_seq <= *s && *s <= m.last_seq))
         .count() as u64
@@ -357,7 +358,7 @@ fn fetch_reads_at_most_three_chunks_per_touched_group() {
         let run = write(&vfs, id, &entries, bounds(target, MAX_GROUP_ENTRIES));
         let cache = new_cache();
         let h = open(&vfs, &run, &cache);
-        assert!(h.groups().iter().all(|m| m.clean && !m.dense()));
+        assert!(h.groups().unwrap().iter().all(|m| m.clean && !m.dense()));
         let ids: Vec<u64> = (0..20_000u64).step_by(37).collect();
         let got = fetch(&h, &ids, 100, Some(&[0, 1]));
         let groups = touched(&h, &ids);
@@ -390,7 +391,7 @@ fn dense_fetch_reads_no_sequences_chunk() {
     let ids: Vec<u64> = (0..1_000u64).step_by(9).collect();
     let cache = new_cache();
     let h = open(&vfs, &run, &cache);
-    assert!(h.groups().iter().all(|m| m.dense()));
+    assert!(h.groups().unwrap().iter().all(|m| m.dense()));
     fetch(&h, &ids, 5_000, Some(&[0, 1]));
     assert_eq!(chunks(&cache), 2 * touched(&h, &ids));
     // At T = 550, groups 5..9 (ts 501..1 000) have max_ts > T: timestamps read there.
@@ -400,7 +401,7 @@ fn dense_fetch_reads_no_sequences_chunk() {
     // Per touched group: the two slots where an id is visible, plus the timestamps where
     // `max_ts > T` (groups 5–9; in 6–9 no id is visible, so only the timestamps).
     let mut want = 0;
-    for m in h.groups() {
+    for m in h.groups().unwrap().iter() {
         let mine: Vec<u64> = ids
             .iter()
             .copied()
@@ -441,8 +442,17 @@ fn two_runs(vfs: &SimVfs, cache: &Arc<BlockCache>) -> (Vec<Arc<RunHandle>>, Vec<
     newer.extend((0..60u64).map(|t| (999, 100 - t, Some(row(t)))));
     let newer = sorted(newer);
     let a = open(vfs, &write(vfs, 1, &older, bounds(16, 16)), cache);
-    let b = open(vfs, &write(vfs, 2, &newer, bounds(16, 16)), cache);
-    assert!(b.groups().iter().any(|m| m.continued));
+    let b_ref = write(vfs, 2, &newer, bounds(16, 16));
+    let b_pinned = RunHandle::open_format(
+        vfs,
+        &b_ref,
+        Tree::Rows,
+        TABLE,
+        &BlockFormat::Columns(specs()),
+    )
+    .unwrap();
+    assert!(b_pinned.groups().unwrap().iter().any(|m| m.continued));
+    let b = Arc::new(b_pinned.with_cache(cache.clone()));
     let all = sorted(older.into_iter().chain(newer).collect());
     (vec![b, a], all)
 }
@@ -499,7 +509,7 @@ fn compaction_copies_values_without_rows() {
     assert!(
         outputs
             .iter()
-            .flat_map(|o| o.groups().to_vec())
+            .flat_map(|o| o.groups().unwrap().to_vec())
             .any(|m| m.continued),
         "the hot sequence continues in the output"
     );
@@ -518,7 +528,15 @@ fn compaction_and_gc_copy_a_continued_sequence() {
             .collect(),
     );
     let input = open(&vfs, &write(&vfs, 1, &entries, bounds(16, 16)), &cache);
-    assert!(input.groups().iter().filter(|m| m.continued).count() >= 5);
+    assert!(
+        input
+            .groups()
+            .unwrap()
+            .iter()
+            .filter(|m| m.continued)
+            .count()
+            >= 5
+    );
     let levels = |runs: Vec<Arc<RunHandle>>| {
         let mut l = vec![Vec::new(); rizzdb_lsm::LEVELS];
         l[0] = runs;
@@ -540,7 +558,7 @@ fn compaction_and_gc_copy_a_continued_sequence() {
         assert_eq!(got, entries);
         assert!(
             out.iter()
-                .flat_map(|o| o.groups().to_vec())
+                .flat_map(|o| o.groups().unwrap().to_vec())
                 .any(|m| m.continued)
         );
     }
@@ -673,7 +691,7 @@ fn compaction_outputs_pass_the_chunk_rules() {
     assert!(out.stats.values_nulled > 0);
     for r in &out.edit.added {
         let h = open(&vfs, r, &new_cache());
-        for (g, m) in h.groups().iter().enumerate() {
+        for (g, m) in h.groups().unwrap().iter().enumerate() {
             let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
             if !m.clean {
                 ids.push(ChunkId::Kinds);
@@ -776,7 +794,7 @@ fn dropping_a_run_evicts_its_chunks() {
     entries.push((300, 9, None));
     let cache = new_cache();
     let h = open(&vfs, &write(&vfs, 1, &entries, bounds(16, 16)), &cache);
-    for (g, m) in h.groups().iter().enumerate() {
+    for (g, m) in h.groups().unwrap().iter().enumerate() {
         let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
         if !m.clean {
             ids.push(ChunkId::Kinds);
@@ -787,7 +805,7 @@ fn dropping_a_run_evicts_its_chunks() {
         }
     }
     let s = cache.stats();
-    assert!(s.blocks > 3 * h.groups().len() as u64 && s.bytes > 0);
+    assert!(s.blocks > 3 * h.groups().unwrap().len() as u64 && s.bytes > 0);
     drop(h);
     let s = cache.stats();
     assert_eq!((s.bytes, s.blocks), (0, 0));

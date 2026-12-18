@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{Column, Error, Result, Row, Timestamp, Value};
 
-use super::{Block, RunHandle, RunValue, Seek, Tree, Values};
+use super::{Block, GroupDir, Index, RunHandle, RunValue, Seek, Tree, Values};
 #[cfg(doc)]
 use crate::bloom::key_hash;
 use crate::colblock::BlockFormat;
@@ -110,6 +110,10 @@ impl RunHandle {
         self.block_as(i, false)
     }
 
+    pub(super) fn block_with(&self, i: usize, index: &Index) -> Result<Arc<Block>> {
+        self.block_as_with(i, false, index)
+    }
+
     /// [`RunHandle::block`] for a scan cursor: a block read from the file is decoded eagerly
     /// and charged in full ([`Block::decode_eager`]), since a scan reads (almost) every value;
     /// a cached block is returned as cached, lazy or not.
@@ -121,48 +125,69 @@ impl RunHandle {
         self.block_as(i, true)
     }
 
-    /// The block a run cursor loads. For an entries run: [`RunHandle::block_for_scan`]. For a
-    /// format-2 group: an `isolated` cursor (compaction and GC inputs) reads from the file and
-    /// checks whole, neither looking up nor inserting in the cache; a row-read cursor builds
-    /// from the cached checked chunks (keys unpacked, rows built on first access), which it
-    /// shares with point reads.
-    pub(super) fn block_for_cursor(&self, i: usize, isolated: bool) -> Result<Arc<Block>> {
+    /// The block a run cursor loads, reusing its hoisted `index`.
+    pub(super) fn block_for_cursor_with(
+        &self,
+        i: usize,
+        isolated: bool,
+        index: &Index,
+        dir: Option<&GroupDir>,
+    ) -> Result<Arc<Block>> {
         if !self.grouped() {
             if isolated {
                 // Compaction and GC inputs are read once before their runs are retired: bypass
                 // `BlockCache` (matching column-format isolated cursors) so compaction neither
                 // evicts hot point-read blocks nor inflates worker-thread allocator arenas, while
                 // keeping row-tree puts in raw encoded form for zero-decode copy.
-                return Ok(Arc::new(self.read_block_as(i, self.tree != Tree::Rows)?));
+                return Ok(Arc::new(self.read_block_as_with(
+                    i,
+                    self.tree != Tree::Rows,
+                    index,
+                    None,
+                )?));
             }
-            return self.block_for_scan(i);
+            return self.block_as_with(i, true, index);
         }
+        let owned_dir;
+        let d = match dir {
+            Some(d) => d,
+            None => {
+                owned_dir = self.load_dir_with_index(!isolated, Some(index))?;
+                &owned_dir
+            }
+        };
         if isolated {
-            return Ok(Arc::new(self.read_block_as(i, true)?));
+            return Ok(Arc::new(self.read_block_as_with(
+                i,
+                true,
+                index,
+                Some(d),
+            )?));
         }
-        Ok(Arc::new(self.group_from_chunks(i)?))
+        Ok(Arc::new(self.group_from_chunks(i, index, d)?))
     }
 
     /// Group `g` as a block of cached chunks (row-read cursors): its row keys unpacked (8
     /// bytes an entry), its timestamps, kinds and slots held as checked chunks and read in
     /// place. Not counted in `chunks_read` (the point path's counter).
-    fn group_from_chunks(&self, g: usize) -> Result<Block> {
-        let m = &self.groups[g];
+    fn group_from_chunks(&self, g: usize, index: &Index, dir: &GroupDir) -> Result<Block> {
+        let m = &dir[g];
         let n = m.entries as usize;
-        let corrupt = |r: String| self.corrupt_block(g, r);
-        let seqs = self.chunk_as(g, ChunkId::Sequences, false)?;
-        let tss = self.chunk_as(g, ChunkId::Timestamps, false)?;
+        let offset = index.entry(g).offset;
+        let corrupt = |r: String| self.corrupt_at(offset, r);
+        let seqs = self.chunk_as_with(g, ChunkId::Sequences, false, index, dir)?;
+        let tss = self.chunk_as_with(g, ChunkId::Timestamps, false, index, dir)?;
         let kinds = if m.clean {
             None
         } else {
-            Some(self.chunk_as(g, ChunkId::Kinds, false)?)
+            Some(self.chunk_as_with(g, ChunkId::Kinds, false, index, dir)?)
         };
         let mut keys = Vec::with_capacity(8 * n);
         for s in seqs.keys().to_vec().map_err(corrupt)? {
             keys.extend_from_slice(&row_key(s));
         }
         let slots = (0..m.slots)
-            .map(|c| self.chunk_as(g, ChunkId::Slot(c), false))
+            .map(|c| self.chunk_as_with(g, ChunkId::Slot(c), false, index, dir))
             .collect::<Result<Vec<_>>>()?;
         let block = Block {
             encoded_len: m.encoded_len(),
@@ -177,7 +202,8 @@ impl RunHandle {
             grown: std::sync::atomic::AtomicU64::new(0),
         };
         let last = n - 1;
-        self.check_bounds(
+        self.check_bounds_with(
+            index,
             g,
             (block.key(0), block.ts(0)),
             (block.key(last), block.ts(last)),
@@ -187,20 +213,31 @@ impl RunHandle {
     }
 
     fn block_as(&self, i: usize, eager: bool) -> Result<Arc<Block>> {
+        let index = self.load_index()?;
+        self.block_as_with(i, eager, &index)
+    }
+
+    fn block_as_with(&self, i: usize, eager: bool, index: &Index) -> Result<Arc<Block>> {
         if self.grouped() {
             // The cache holds a format-2 run's chunks, never a decoded group. A group read as a
             // block (run cursors: compactions, GC, row reads; and tests) is read from the file
             // and checked whole, neither looked up nor inserted (cursors are isolated from the
             // cache).
-            return Ok(Arc::new(self.read_block_as(i, eager)?));
+            let dir = self.load_dir_with_index(true, Some(index))?;
+            return Ok(Arc::new(self.read_block_as_with(
+                i,
+                eager,
+                index,
+                Some(&dir),
+            )?));
         }
-        let offset = self.index.entry(i).offset;
+        let offset = index.entry(i).offset;
         if let Some(cache) = &self.cache
             && let Some(block) = cache.get(self.id(), offset)
         {
             return Ok(block);
         }
-        let block = Arc::new(self.read_block_as(i, eager)?);
+        let block = Arc::new(self.read_block_as_with(i, eager, index, None)?);
         if let Some(cache) = &self.cache {
             cache.insert(self.id(), offset, block.clone());
         }
@@ -214,23 +251,51 @@ impl RunHandle {
     ///
     /// `StorageCorrupted` naming the violated rule, or `Io`.
     pub fn chunk(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
-        self.chunk_as(g, c, true)
+        let index = self.load_index()?;
+        let dir = self.load_dir_with_index(true, Some(&index))?;
+        self.chunk_as_with(g, c, true, &index, &dir)
     }
 
     /// [`RunHandle::chunk`], counted in `chunks_read` if `count` (not the sequences a
     /// timestamps check reads for itself).
-    fn chunk_as(&self, g: usize, c: ChunkId, count: bool) -> Result<Arc<CheckedChunk>> {
-        let offset = self.index.entry(g).offset;
+    fn chunk_as_with(
+        &self,
+        g: usize,
+        c: ChunkId,
+        count: bool,
+        index: &Index,
+        dir: &GroupDir,
+    ) -> Result<Arc<CheckedChunk>> {
+        self.chunk_as_with_cache(g, c, count, true, index, dir)
+    }
+
+    /// Like [`Self::chunk_as_with`], peeking and skipping cache insertion when `fill_cache` is
+    /// false.
+    fn chunk_as_with_cache(
+        &self,
+        g: usize,
+        c: ChunkId,
+        count: bool,
+        fill_cache: bool,
+        index: &Index,
+        dir: &GroupDir,
+    ) -> Result<Arc<CheckedChunk>> {
+        let offset = index.entry(g).offset;
         if let Some(cache) = &self.cache {
             if count {
                 cache.count_chunk_read();
             }
-            if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
+            let hit = if fill_cache {
+                cache.get_chunk(self.id(), offset, part_of(c))
+            } else {
+                cache.peek_chunk(self.id(), offset, part_of(c))
+            };
+            if let Some(chunk) = hit {
                 return Ok(chunk);
             }
         }
-        let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
-        if let Some(cache) = &self.cache {
+        let chunk = Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, index, dir)?);
+        if fill_cache && let Some(cache) = &self.cache {
             cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
         }
         Ok(chunk)
@@ -249,7 +314,6 @@ impl RunHandle {
 
     /// [`RunHandle::chunk_for_scan`], and whether the chunk was read from the file (`true`:
     /// structurally checked, its CRC verified; `false`: peeked from the cache, fully checked).
-    /// Item A6b: the scan's `chunks_checked_structural` and `crc_bytes`.
     ///
     /// With `keep` (a scan of columns small against the cache; ADR-0034, amendment of
     /// 2026-12-05, a scan's chunks) the chunk is read through the cache as a point read's:
@@ -264,13 +328,26 @@ impl RunHandle {
         c: ChunkId,
         keep: bool,
     ) -> Result<(Arc<CheckedChunk>, bool)> {
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
+        self.chunk_for_scan_read_with(g, c, keep, &index, &dir)
+    }
+
+    fn chunk_for_scan_read_with(
+        &self,
+        g: usize,
+        c: ChunkId,
+        keep: bool,
+        index: &Index,
+        dir: &GroupDir,
+    ) -> Result<(Arc<CheckedChunk>, bool)> {
         if let Some(cache) = &self.cache {
-            let offset = self.index.entry(g).offset;
+            let offset = index.entry(g).offset;
             if keep {
                 if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
                     return Ok((chunk, false));
                 }
-                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+                let chunk = Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, index, dir)?);
                 cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 return Ok((chunk, true));
             }
@@ -278,7 +355,10 @@ impl RunHandle {
                 return Ok((chunk, false));
             }
         }
-        Ok((Arc::new(self.read_chunk(g, c, ChunkMode::Scan)?), true))
+        Ok((
+            Arc::new(self.read_chunk_with(g, c, ChunkMode::Scan, index, dir)?),
+            true,
+        ))
     }
 
     /// The chunks `cs` of group `g` a scan may read and the cache does not hold, read from the
@@ -301,10 +381,15 @@ impl RunHandle {
         cs: &[ChunkId],
         keep: bool,
     ) -> Result<Vec<(ChunkId, Arc<CheckedChunk>)>> {
-        let Some(m) = self.groups.get(g) else {
+        if !self.grouped() {
+            return Ok(Vec::new());
+        }
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
+        let Some(m) = dir.get(g) else {
             return Ok(Vec::new());
         };
-        let offset = self.index.entry(g).offset;
+        let offset = index.entry(g).offset;
         let cached = |c: ChunkId| {
             self.cache
                 .as_ref()
@@ -317,7 +402,7 @@ impl RunHandle {
             .map(|&c| (c, m.chunk_range(c)))
             .filter(|(c, r)| !r.is_empty() && !cached(*c))
             .map(|(c, r)| {
-                let at = self.chunk_at(g, c);
+                let at = dir.chunk_at(&index, g, c);
                 (c, at..at + r.len() as u64)
             })
             .collect();
@@ -343,7 +428,7 @@ impl RunHandle {
         }
         let bytes = self.file_read_at(start, span)?;
         if bytes.len() != span {
-            return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+            return Err(self.corrupt_at(offset, "G1: chunks truncated".into()));
         }
         missed
             .into_iter()
@@ -355,7 +440,7 @@ impl RunHandle {
                 } else {
                     ChunkMode::Scan
                 };
-                let chunk = Arc::new(self.check_chunk(g, c, mode, own)?);
+                let chunk = Arc::new(self.check_chunk_with(g, c, mode, own, &index, &dir)?);
                 if let (true, Some(cache)) = (keep, &self.cache) {
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
@@ -372,7 +457,8 @@ impl RunHandle {
     /// `keep` is true), without performing any file I/O.
     pub fn peek_scan_chunk(&self, g: usize, c: ChunkId, keep: bool) -> Option<Arc<CheckedChunk>> {
         let cache = self.cache.as_ref()?;
-        let offset = self.index.entry(g).offset;
+        let index = self.peek_index()?;
+        let offset = index.entry(g).offset;
         if keep {
             cache.get_chunk(self.id(), offset, part_of(c))
         } else {
@@ -401,20 +487,22 @@ impl RunHandle {
         max_bytes: usize,
     ) -> Result<Vec<(usize, Arc<[u8]>)>> {
         let cap = max_bytes.min(Self::CLUSTER_READ_MAX_BYTES);
-        if groups.len() < 2 || cap == 0 {
+        if groups.len() < 2 || cap == 0 || !self.grouped() {
             return Ok(Vec::new());
         }
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
         let first_g = groups[0];
         let mut missed: Vec<(usize, std::ops::Range<u64>)> = Vec::with_capacity(groups.len());
         for &g in groups {
-            let Some(m) = self.groups.get(g) else {
+            let Some(m) = dir.get(g) else {
                 continue;
             };
             let r = m.chunk_range(c);
             if r.is_empty() {
                 continue;
             }
-            let offset = self.index.entry(g).offset;
+            let offset = index.entry(g).offset;
             let cached = self
                 .cache
                 .as_ref()
@@ -422,7 +510,7 @@ impl RunHandle {
             if cached {
                 continue;
             }
-            let at = self.chunk_at(g, c);
+            let at = dir.chunk_at(&index, g, c);
             missed.push((g, at..at + r.len() as u64));
         }
         if missed.len() < 2 || missed[0].0 != first_g {
@@ -456,7 +544,10 @@ impl RunHandle {
         let span = usize::try_from(end - start).unwrap_or(usize::MAX);
         let bytes = self.file_read_at(start, span)?;
         if bytes.len() != span {
-            return Err(self.corrupt_block(first_g, "G1: cluster chunks truncated".into()));
+            return Err(self.corrupt_at(
+                index.entry(first_g).offset,
+                "G1: cluster chunks truncated".into(),
+            ));
         }
         Ok(missed[..take_len]
             .iter()
@@ -485,14 +576,16 @@ impl RunHandle {
         if let Some(chunk) = self.peek_scan_chunk(g, c, keep) {
             return Ok((chunk, false));
         }
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
         let mode = if keep {
             ChunkMode::Cached
         } else {
             ChunkMode::Scan
         };
-        let chunk = Arc::new(self.check_chunk(g, c, mode, own)?);
+        let chunk = Arc::new(self.check_chunk_with(g, c, mode, own, &index, &dir)?);
         if let (true, Some(cache)) = (keep, &self.cache) {
-            let offset = self.index.entry(g).offset;
+            let offset = index.entry(g).offset;
             cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
         }
         Ok((chunk, true))
@@ -501,12 +594,20 @@ impl RunHandle {
     /// A read-ahead hint for chunks `cs` of group `g` (those not cached, not empty): the file
     /// system may read them in the background ([`rizzdb_log::VfsReadFile::will_need`]), so a
     /// scan's next groups are in flight while it decodes this one (`file_hints` counts the
-    /// ranges). Nothing is read here, and an error (the file not opened) is ignored: the later read reports it.
+    /// ranges). Nothing is read here, and an error (the file not opened) is ignored: the later
+    /// read reports it.
     pub fn will_need(&self, g: usize, cs: &[ChunkId]) {
-        let Some(m) = self.groups.get(g) else {
+        let (Some(index), Some(dir)) = (self.peek_index(), self.peek_dir()) else {
             return;
         };
-        let offset = self.index.entry(g).offset;
+        self.will_need_with(&index, &dir, g, cs);
+    }
+
+    pub(super) fn will_need_with(&self, index: &Index, dir: &GroupDir, g: usize, cs: &[ChunkId]) {
+        let Some(m) = dir.get(g) else {
+            return;
+        };
+        let offset = index.entry(g).offset;
         for &c in cs {
             let r = m.chunk_range(c);
             let cached = self
@@ -515,15 +616,15 @@ impl RunHandle {
                 .is_some_and(|cache| cache.peek_chunk(self.id(), offset, part_of(c)).is_some());
             if !r.is_empty() && !cached {
                 rizzdb_core::profile::count(rizzdb_core::profile::Counter::FileHints, 1);
-                self.file_will_need(self.chunk_at(g, c), r.len() as u64);
+                self.file_will_need(dir.chunk_at(index, g, c), r.len() as u64);
             }
         }
     }
 
     /// A read-ahead hint for entries block `b` when not cached (`file_hints` counts the
     /// range), overlapping upcoming block reads on a latency-bound disk.
-    fn will_need_block(&self, b: usize) {
-        let entry = self.index.entry(b);
+    fn will_need_block_with(&self, index: &Index, b: usize) {
+        let entry = index.entry(b);
         let cached = self
             .cache
             .as_ref()
@@ -534,31 +635,44 @@ impl RunHandle {
         }
     }
 
-    /// **Test support** (corruption tests, item A6b): the file offset of chunk `c` of group
-    /// `g`.
+    /// **Test support** (corruption tests): the file offset of chunk `c` of group `g`.
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn chunk_offset(&self, g: usize, c: ChunkId) -> u64 {
-        self.chunk_at(g, c)
+        let index = self.load_index().expect("chunk_offset index");
+        let dir = self
+            .load_dir_with_index(true, Some(&index))
+            .expect("chunk_offset dir");
+        dir.chunk_at(&index, g, c)
     }
 
     /// Debug checks only: chunk `c` of group `g` read and fully checked, without the cache
-    /// and without counters (finding M8).
+    /// and without counters.
     ///
     /// # Errors
     ///
     /// As [`RunHandle::chunk`].
     #[cfg(debug_assertions)]
     pub fn read_chunk_unaccounted(&self, g: usize, c: ChunkId) -> Result<CheckedChunk> {
-        self.read_chunk(g, c, ChunkMode::Unaccounted)
+        let index = self.load_index_as(false)?;
+        let dir = self.load_dir_with_index(false, Some(&index))?;
+        self.read_chunk_with(g, c, ChunkMode::Unaccounted, &index, &dir)
     }
 
     /// Reads and checks chunk `c` of group `g` (rules G1, G3–G14 by chunk; the full check in
     /// every mode but `Scan`).
-    fn read_chunk(&self, g: usize, c: ChunkId, mode: ChunkMode) -> Result<CheckedChunk> {
-        let corrupt = |r: String| self.corrupt_block(g, format!("{r} (chunk {c:?})"));
-        let (Some(m), BlockFormat::Columns(_)) = (self.groups.get(g), &self.format) else {
-            return Err(self.corrupt_block(g, "a chunk of a run without groups".into()));
+    fn read_chunk_with(
+        &self,
+        g: usize,
+        c: ChunkId,
+        mode: ChunkMode,
+        index: &Index,
+        dir: &GroupDir,
+    ) -> Result<CheckedChunk> {
+        let offset = index.entry(g).offset;
+        let corrupt = |r: String| self.corrupt_at(offset, format!("{r} (chunk {c:?})"));
+        let (Some(m), BlockFormat::Columns(_)) = (dir.get(g), &self.format) else {
+            return Err(self.corrupt_at(offset, "a chunk of a run without groups".into()));
         };
         let range = m.chunk_range(c);
         if range.is_empty() {
@@ -566,10 +680,10 @@ impl RunHandle {
         }
         let mut bytes: Arc<[u8]> = std::iter::repeat_n(0u8, range.len()).collect();
         let buf = Arc::get_mut(&mut bytes).expect("unique chunk buffer");
-        if self.file_read_into(self.chunk_at(g, c), buf)? != range.len() {
+        if self.file_read_into(dir.chunk_at(index, g, c), buf)? != range.len() {
             return Err(corrupt("G1: chunk truncated".into()));
         }
-        self.check_chunk(g, c, mode, bytes)
+        self.check_chunk_with(g, c, mode, bytes, index, dir)
     }
 
     /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
@@ -582,7 +696,9 @@ impl RunHandle {
     ///
     /// As [`RunHandle::chunk`].
     pub fn chunks(&self, g: usize, cs: &[ChunkId]) -> Result<Vec<Arc<CheckedChunk>>> {
-        let offset = self.index.entry(g).offset;
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
+        let offset = index.entry(g).offset;
         let mut out: Vec<Option<Arc<CheckedChunk>>> = Vec::with_capacity(cs.len());
         for &c in cs {
             let hit = self.cache.as_ref().and_then(|cache| {
@@ -598,9 +714,10 @@ impl RunHandle {
                 .map(|c| c.expect("every chunk hit"))
                 .collect());
         }
-        let Some(m) = self.groups.get(g) else {
+        let Some(m) = dir.get(g) else {
             for &i in &missed {
-                let chunk = Arc::new(self.read_chunk(g, cs[i], ChunkMode::Cached)?);
+                let chunk =
+                    Arc::new(self.read_chunk_with(g, cs[i], ChunkMode::Cached, &index, &dir)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                 }
@@ -615,13 +732,14 @@ impl RunHandle {
         for &i in &missed {
             let r = m.chunk_range(cs[i]);
             if r.is_empty() {
-                let chunk = Arc::new(self.read_chunk(g, cs[i], ChunkMode::Cached)?);
+                let chunk =
+                    Arc::new(self.read_chunk_with(g, cs[i], ChunkMode::Cached, &index, &dir)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                 }
                 out[i] = Some(chunk);
             } else {
-                let at = self.chunk_at(g, cs[i]);
+                let at = dir.chunk_at(&index, g, cs[i]);
                 to_read.push((i, at..at + r.len() as u64));
             }
         }
@@ -635,12 +753,18 @@ impl RunHandle {
             for (span, bytes) in spans.into_iter().zip(buffers) {
                 let want = (span.end - span.start) as usize;
                 if bytes.len() != want {
-                    return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+                    return Err(self.corrupt_at(offset, "G1: chunks truncated".into()));
                 }
                 if span.items.len() == 1 {
                     let (i, _) = span.items[0];
-                    let chunk =
-                        Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, bytes.into())?);
+                    let chunk = Arc::new(self.check_chunk_with(
+                        g,
+                        cs[i],
+                        ChunkMode::Cached,
+                        bytes.into(),
+                        &index,
+                        &dir,
+                    )?);
                     if let Some(cache) = &self.cache {
                         cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                     }
@@ -650,7 +774,14 @@ impl RunHandle {
                         let own: Arc<[u8]> = bytes
                             [(r.start - span.start) as usize..(r.end - span.start) as usize]
                             .into();
-                        let chunk = Arc::new(self.check_chunk(g, cs[i], ChunkMode::Cached, own)?);
+                        let chunk = Arc::new(self.check_chunk_with(
+                            g,
+                            cs[i],
+                            ChunkMode::Cached,
+                            own,
+                            &index,
+                            &dir,
+                        )?);
                         if let Some(cache) = &self.cache {
                             cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                         }
@@ -667,8 +798,8 @@ impl RunHandle {
 
     /// Prefetches distinct `(group, chunk)` pairs of this column run in one greedily coalesced
     /// [`RunHandle::file_read_many`] batch. Each distinct `(g, c)` is probed in the cache once
-    /// (counted in `CacheStats::chunks_read`), validated with [`RunHandle::check_chunk`], inserted
-    /// on a miss, and returned in a map for immediate use without a second cache lookup.
+    /// (counted in `CacheStats::chunks_read`), validated with [`RunHandle::check_chunk_with`],
+    /// inserted on a miss, and returned in a map for immediate use without a second cache lookup.
     ///
     /// # Errors
     ///
@@ -677,6 +808,8 @@ impl RunHandle {
         &self,
         items: &[(usize, ChunkId)],
     ) -> Result<HashMap<(usize, ChunkId), Arc<CheckedChunk>>> {
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
         let mut seen = HashSet::with_capacity(items.len());
         let mut out = HashMap::with_capacity(items.len());
         let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
@@ -684,7 +817,7 @@ impl RunHandle {
             if !seen.insert((g, c)) {
                 continue;
             }
-            let offset = self.index.entry(g).offset;
+            let offset = index.entry(g).offset;
             if let Some(cache) = &self.cache {
                 cache.count_chunk_read();
                 if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
@@ -692,8 +825,9 @@ impl RunHandle {
                     continue;
                 }
             }
-            let Some(m) = self.groups.get(g) else {
-                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+            let Some(m) = dir.get(g) else {
+                let chunk =
+                    Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
@@ -702,14 +836,15 @@ impl RunHandle {
             };
             let r = m.chunk_range(c);
             if r.is_empty() {
-                let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+                let chunk =
+                    Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
                 if let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
                 out.insert((g, c), chunk);
                 continue;
             }
-            let at = self.chunk_at(g, c);
+            let at = dir.chunk_at(&index, g, c);
             to_read.push(((g, c), at..at + r.len() as u64));
         }
         if !to_read.is_empty() {
@@ -720,7 +855,7 @@ impl RunHandle {
                 .collect();
             let buffers = self.file_read_many(&reqs)?;
             for (span, bytes) in spans.into_iter().zip(buffers) {
-                self.finish_coalesced_chunk_span(span, bytes, &mut out)?;
+                self.finish_coalesced_chunk_span(span, bytes, &index, &dir, &mut out)?;
             }
         }
         Ok(out)
@@ -731,18 +866,27 @@ impl RunHandle {
         &self,
         span: CoalescedSpan<(usize, ChunkId)>,
         bytes: Vec<u8>,
+        index: &Index,
+        dir: &GroupDir,
         out: &mut HashMap<(usize, ChunkId), Arc<CheckedChunk>>,
     ) -> Result<()> {
         let want = (span.end - span.start) as usize;
         if bytes.len() != want {
             let g = span.items[0].0.0;
-            return Err(self.corrupt_block(g, "G1: chunks truncated".into()));
+            return Err(self.corrupt_at(index.entry(g).offset, "G1: chunks truncated".into()));
         }
         if span.items.len() == 1 {
             let ((g, c), _) = span.items[0];
-            let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, bytes.into())?);
+            let chunk = Arc::new(self.check_chunk_with(
+                g,
+                c,
+                ChunkMode::Cached,
+                bytes.into(),
+                index,
+                dir,
+            )?);
             if let Some(cache) = &self.cache {
-                let offset = self.index.entry(g).offset;
+                let offset = index.entry(g).offset;
                 cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
             }
             out.insert((g, c), chunk);
@@ -750,9 +894,10 @@ impl RunHandle {
             for ((g, c), r) in span.items {
                 let own: Arc<[u8]> =
                     bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
-                let chunk = Arc::new(self.check_chunk(g, c, ChunkMode::Cached, own)?);
+                let chunk =
+                    Arc::new(self.check_chunk_with(g, c, ChunkMode::Cached, own, index, dir)?);
                 if let Some(cache) = &self.cache {
-                    let offset = self.index.entry(g).offset;
+                    let offset = index.entry(g).offset;
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
                 out.insert((g, c), chunk);
@@ -784,9 +929,12 @@ impl RunHandle {
             .iter()
             .map(|(_, items)| HashMap::with_capacity(items.len()))
             .collect();
+        let mut run_meta: Vec<(Arc<Index>, Arc<GroupDir>)> = Vec::with_capacity(per_run.len());
         let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
         let mut pending: Vec<(usize, CoalescedSpan<(usize, ChunkId)>)> = Vec::new();
         for (run_idx, (run, items)) in per_run.iter().enumerate() {
+            let index = run.load_index()?;
+            let dir = run.load_dir_as(true)?;
             let out = &mut maps[run_idx];
             let mut seen = HashSet::with_capacity(items.len());
             let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
@@ -794,7 +942,7 @@ impl RunHandle {
                 if !seen.insert((g, c)) {
                     continue;
                 }
-                let offset = run.index.entry(g).offset;
+                let offset = index.entry(g).offset;
                 if let Some(cache) = &run.cache {
                     cache.count_chunk_read();
                     if let Some(chunk) = cache.get_chunk(run.id(), offset, part_of(c)) {
@@ -802,8 +950,9 @@ impl RunHandle {
                         continue;
                     }
                 }
-                let Some(m) = run.groups.get(g) else {
-                    let chunk = Arc::new(run.read_chunk(g, c, ChunkMode::Cached)?);
+                let Some(m) = dir.get(g) else {
+                    let chunk =
+                        Arc::new(run.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
                     if let Some(cache) = &run.cache {
                         cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
                     }
@@ -812,14 +961,15 @@ impl RunHandle {
                 };
                 let r = m.chunk_range(c);
                 if r.is_empty() {
-                    let chunk = Arc::new(run.read_chunk(g, c, ChunkMode::Cached)?);
+                    let chunk =
+                        Arc::new(run.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
                     if let Some(cache) = &run.cache {
                         cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
                     }
                     out.insert((g, c), chunk);
                     continue;
                 }
-                let at = run.chunk_at(g, c);
+                let at = dir.chunk_at(&index, g, c);
                 to_read.push(((g, c), at..at + r.len() as u64));
             }
             if !to_read.is_empty() {
@@ -833,13 +983,19 @@ impl RunHandle {
                     pending.push((run_idx, span));
                 }
             }
+            run_meta.push((index, dir));
         }
         if !reqs.is_empty() {
             let buffers = Self::file_read_many_files(&reqs)?;
             for ((run_idx, span), bytes) in pending.into_iter().zip(buffers) {
-                per_run[run_idx]
-                    .0
-                    .finish_coalesced_chunk_span(span, bytes, &mut maps[run_idx])?;
+                let (ref index, ref dir) = run_meta[run_idx];
+                per_run[run_idx].0.finish_coalesced_chunk_span(
+                    span,
+                    bytes,
+                    index,
+                    dir,
+                    &mut maps[run_idx],
+                )?;
             }
         }
         Ok(per_run
@@ -851,16 +1007,19 @@ impl RunHandle {
 
     /// Checks chunk `c` of group `g` from its `bytes` (rules G1, G3–G14 by chunk; the full
     /// check in every mode but `Scan`).
-    fn check_chunk(
+    fn check_chunk_with(
         &self,
         g: usize,
         c: ChunkId,
         mode: ChunkMode,
         bytes: Arc<[u8]>,
+        index: &Index,
+        dir: &GroupDir,
     ) -> Result<CheckedChunk> {
-        let corrupt = |r: String| self.corrupt_block(g, format!("{r} (chunk {c:?})"));
-        let (Some(m), BlockFormat::Columns(specs)) = (self.groups.get(g), &self.format) else {
-            return Err(self.corrupt_block(g, "a chunk of a run without groups".into()));
+        let offset = index.entry(g).offset;
+        let corrupt = |r: String| self.corrupt_at(offset, format!("{r} (chunk {c:?})"));
+        let (Some(m), BlockFormat::Columns(specs)) = (dir.get(g), &self.format) else {
+            return Err(self.corrupt_at(offset, "a chunk of a run without groups".into()));
         };
         if bytes.len() != m.chunk_range(c).len() {
             return Err(corrupt("G1: chunk truncated".into()));
@@ -885,12 +1044,21 @@ impl RunHandle {
                 // Within a sequence's entries the timestamps descend: they need the sequences.
                 let seqs = if m.distinct < m.entries {
                     Some(match mode {
-                        ChunkMode::Cached => self.chunk_as(g, ChunkId::Sequences, false)?,
-                        ChunkMode::Scan => self.chunk_for_scan(g, ChunkId::Sequences)?,
-                        #[cfg(debug_assertions)]
-                        ChunkMode::Unaccounted => {
-                            Arc::new(self.read_chunk(g, ChunkId::Sequences, mode)?)
+                        ChunkMode::Cached => {
+                            self.chunk_as_with(g, ChunkId::Sequences, false, index, dir)?
                         }
+                        ChunkMode::Scan => {
+                            self.chunk_for_scan_read_with(g, ChunkId::Sequences, false, index, dir)?
+                                .0
+                        }
+                        #[cfg(debug_assertions)]
+                        ChunkMode::Unaccounted => Arc::new(self.read_chunk_with(
+                            g,
+                            ChunkId::Sequences,
+                            mode,
+                            index,
+                            dir,
+                        )?),
                     })
                 } else {
                     None
@@ -899,15 +1067,13 @@ impl RunHandle {
                     .map_err(corrupt)?;
                 // G4 with the index: across a continuation the first is below the previous
                 // group's last; the last is the index entry's.
-                if m.continues
-                    && k.get(0).map_err(corrupt)? >= self.index.entry(g - 1).last_ts.get()
-                {
+                if m.continues && k.get(0).map_err(corrupt)? >= index.entry(g - 1).last_ts.get() {
                     return Err(corrupt(
                         "G4: a continuation's timestamp does not descend".into(),
                     ));
                 }
                 let last = k.get(n - 1).map_err(corrupt)?;
-                if last != self.index.entry(g).last_ts.get() {
+                if last != index.entry(g).last_ts.get() {
                     return Err(corrupt(
                         "G4: the last timestamp differs from the index".into(),
                     ));
@@ -933,16 +1099,18 @@ impl RunHandle {
     /// Group `i`'s raw bytes with its directory entry (G1 for its length), read from the file
     /// without the cache (the cache holds chunks, not groups). Column runs only.
     pub fn read_raw(&self, i: usize) -> Result<RawGroup> {
-        let e = self.index.entry(i);
+        let index = self.load_index()?;
+        let dir = self.load_dir_as(true)?;
+        let e = index.entry(i);
         let corrupt = |reason: String| Error::StorageCorrupted {
             file: self.name.clone(),
             offset: e.offset,
             reason,
         };
-        let Some(meta) = self.groups.get(i) else {
+        let Some(meta) = dir.get(i) else {
             return Err(corrupt("read_raw of an entries run".into()));
         };
-        let bytes = self.read_block_bytes(i)?;
+        let bytes = self.read_block_bytes_with(i, &index, Some(&dir))?;
         RawGroup::new(bytes.into(), meta.clone()).map_err(corrupt)
     }
 
@@ -950,19 +1118,21 @@ impl RunHandle {
     /// index entry's, the first follows the previous group's last (across a continuation too:
     /// a lower timestamp), group 0 starts at `min_key`.
     pub fn check_keys(&self, i: usize, keys: &crate::colblock::BlockKeys) -> Result<()> {
+        let index = self.load_index()?;
+        let offset = index.entry(i).offset;
         let n = keys.sequences.len();
         let (first, last) = (row_key(keys.sequences[0]), row_key(keys.sequences[n - 1]));
-        self.check_bounds(i, (&first, keys.ts[0]), (&last, keys.ts[n - 1]))
+        self.check_bounds_with(&index, i, (&first, keys.ts[0]), (&last, keys.ts[n - 1]))
             .map_err(|r| Error::StorageCorrupted {
                 file: self.name.clone(),
-                offset: self.index.entry(i).offset,
+                offset,
                 reason: format!("G4: {r}"),
             })?;
         for &ts in &keys.ts {
             self.check_ts_range(ts)
                 .map_err(|r| Error::StorageCorrupted {
                     file: self.name.clone(),
-                    offset: self.index.entry(i).offset,
+                    offset,
                     reason: format!("G4: {r}"),
                 })?;
         }
@@ -981,18 +1151,19 @@ impl RunHandle {
     /// Checks block `i`'s first and last entries against the run (rule C4): the last is the
     /// index entry's, the first follows the previous block's last, and block 0 starts at
     /// `min_key` (the last block's last key is `max_key` through the index, checked at open).
-    fn check_bounds(
+    fn check_bounds_with(
         &self,
+        index: &Index,
         i: usize,
         first: (&[u8], Timestamp),
         last: (&[u8], Timestamp),
     ) -> std::result::Result<(), &'static str> {
-        let e = self.index.entry(i);
+        let e = index.entry(i);
         if last.0 != e.last_key || last.1 != e.last_ts {
             return Err("last entry differs from the index");
         }
         if i > 0 {
-            let p = self.index.entry(i - 1);
+            let p = index.entry(i - 1);
             if entry_cmp((p.last_key, p.last_ts), first) != Ordering::Less {
                 return Err("first entry not after the previous block");
             }
@@ -1005,40 +1176,64 @@ impl RunHandle {
     /// Whether an index tree's run may hold an entry starting with `prefix` (a tuple prefix;
     /// `hash` is [`key_hash`]`(prefix)`): its key range reaches keys with the prefix and its
     /// filter, over the entries' prefixes, passes it (counted as a filter probe).
-    pub fn may_contain_prefix(&self, prefix: &[u8], hash: u64) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the Bloom filter must be reloaded and fails verification.
+    pub fn may_contain_prefix(&self, prefix: &[u8], hash: u64) -> Result<bool> {
         let p = &self.props;
         if *p.max_key < *prefix || (*p.min_key > *prefix && !p.min_key.starts_with(prefix)) {
-            return false;
+            return Ok(false);
         }
-        let passed = self.filter.may_contain(hash);
+        let filter = self.load_filter_as(true)?;
+        let passed = filter.may_contain(hash);
         if let Some(cache) = &self.cache {
             cache.count_filter_probe(passed);
         }
-        passed
+        Ok(passed)
     }
 
     /// Whether `key` may be in the run: inside `[min_key, max_key]` and passing the filter.
-    pub fn may_contain(&self, key: &[u8], hash: u64) -> bool {
-        *self.props.min_key <= *key && *key <= *self.props.max_key && self.filter.may_contain(hash)
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the Bloom filter must be reloaded and fails verification.
+    pub fn may_contain(&self, key: &[u8], hash: u64) -> Result<bool> {
+        if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
+            return Ok(false);
+        }
+        Ok(self.load_filter_as(true)?.may_contain(hash))
     }
 
     /// `StorageCorrupted` naming this run and data block `i`'s offset (a decode failure).
+    /// Peeks cached/pinned index without disk I/O (falls back to offset `0` if evicted).
     pub fn corrupt_block(&self, i: usize, reason: String) -> Error {
+        let offset = self
+            .peek_index()
+            .filter(|idx| i < idx.count)
+            .map_or(0, |idx| idx.entry(i).offset);
         Error::StorageCorrupted {
             file: self.name.clone(),
-            offset: self.index.entry(i).offset,
+            offset,
             reason,
         }
     }
 
     /// Reads data block `i` into a buffer of its index length (one read directly into the
     /// caller's buffer, with no intermediate copy).
-    fn read_block_bytes(&self, i: usize) -> Result<Vec<u8>> {
-        let e = self.index.entry(i);
+    fn read_block_bytes_with(
+        &self,
+        i: usize,
+        index: &Index,
+        dir: Option<&GroupDir>,
+    ) -> Result<Vec<u8>> {
+        let e = index.entry(i);
         let mut bytes = vec![0; e.len as usize];
-        if !self.group_is_contiguous(i) {
+        if let Some(dir) = dir
+            && !dir.group_is_contiguous(i)
+        {
             // A group of a cluster: its chunks, each from its column's place.
-            let m = &self.groups[i];
+            let m = &dir[i];
             for c in 0..m.chunk_lens.len() {
                 let c = match c {
                     0 => ChunkId::Sequences,
@@ -1051,28 +1246,41 @@ impl RunHandle {
                     continue;
                 }
                 let want = r.len();
-                if self.file_read_into(self.chunk_at(i, c), &mut bytes[r])? != want {
-                    return Err(self.corrupt_block(i, "block truncated".into()));
+                if self.file_read_into(dir.chunk_at(index, i, c), &mut bytes[r])? != want {
+                    return Err(self.corrupt_at(e.offset, "block truncated".into()));
                 }
             }
             return Ok(bytes);
         }
         let n = self.file_read_into(e.offset, &mut bytes)?;
         if n != bytes.len() {
-            return Err(self.corrupt_block(i, "block truncated".into()));
+            return Err(self.corrupt_at(e.offset, "block truncated".into()));
         }
         Ok(bytes)
     }
 
-    /// Reads and decodes data block `i` (one read, bypassing the cache); a CRC or decode failure, or a last
-    /// entry that differs from the index's, is `StorageCorrupted` with the block's offset.
+    /// Reads and decodes data block `i` (one read, bypassing the cache); a CRC or decode failure,
+    /// or a last entry that differs from the index's, is `StorageCorrupted` with the block's
+    /// offset.
     pub fn read_block(&self, i: usize) -> Result<Block> {
-        self.read_block_as(i, false)
+        let index = self.load_index()?;
+        let dir = if self.grouped() {
+            Some(self.load_dir_as(true)?)
+        } else {
+            None
+        };
+        self.read_block_as_with(i, false, &index, dir.as_deref())
     }
 
-    fn read_block_as(&self, i: usize, eager: bool) -> Result<Block> {
-        let bytes = self.read_block_bytes(i)?;
-        self.decode_block(i, bytes, eager)
+    fn read_block_as_with(
+        &self,
+        i: usize,
+        eager: bool,
+        index: &Index,
+        dir: Option<&GroupDir>,
+    ) -> Result<Block> {
+        let bytes = self.read_block_bytes_with(i, index, dir)?;
+        self.decode_block_with(i, bytes, eager, index, dir)
     }
 
     /// Data block `i` of a run of entries if the cache holds it: the lookup of
@@ -1081,9 +1289,16 @@ impl RunHandle {
         if self.grouped() {
             return None;
         }
-        self.cache
-            .as_ref()?
-            .get(self.id(), self.index.entry(i).offset)
+        let cache = self.cache.as_ref()?;
+        let index = self.peek_index()?;
+        cache.get(self.id(), index.entry(i).offset)
+    }
+
+    pub(super) fn block_if_cached_with(&self, i: usize, index: &Index) -> Option<Arc<Block>> {
+        if self.grouped() {
+            return None;
+        }
+        self.cache.as_ref()?.get(self.id(), index.entry(i).offset)
     }
 
     /// Reads into `buf` (reused between calls: grown, never shrunk here) the data blocks of a
@@ -1103,11 +1318,25 @@ impl RunHandle {
         if self.grouped() || first >= self.block_count() {
             return Ok(Vec::new());
         }
-        let start = self.index.entry(first).offset;
+        let index = self.load_index()?;
+        self.read_block_span_with(first, max, buf, &index)
+    }
+
+    pub(super) fn read_block_span_with(
+        &self,
+        first: usize,
+        max: usize,
+        buf: &mut Vec<u8>,
+        index: &Index,
+    ) -> Result<Vec<std::ops::Range<usize>>> {
+        if self.grouped() || first >= index.count {
+            return Ok(Vec::new());
+        }
+        let start = index.entry(first).offset;
         let mut ranges = Vec::new();
         let mut end = start;
-        for i in first..self.block_count() {
-            let e = self.index.entry(i);
+        for i in first..index.count {
+            let e = index.entry(i);
             let len = u64::from(e.len);
             if e.offset != end || (i > first && end - start + len > max as u64) {
                 break;
@@ -1121,7 +1350,7 @@ impl RunHandle {
             buf.resize(span, 0);
         }
         if self.file_read_into(start, &mut buf[..span])? != span {
-            return Err(self.corrupt_block(first, "block truncated".into()));
+            return Err(self.corrupt_at(start, "block truncated".into()));
         }
         Ok(ranges)
     }
@@ -1134,9 +1363,20 @@ impl RunHandle {
     ///
     /// As [`RunHandle::block`].
     pub fn block_from(&self, i: usize, bytes: Vec<u8>, keep: bool) -> Result<Arc<Block>> {
-        let block = Arc::new(self.decode_block(i, bytes, false)?);
+        let index = self.load_index()?;
+        self.block_from_with(i, bytes, keep, &index)
+    }
+
+    pub(super) fn block_from_with(
+        &self,
+        i: usize,
+        bytes: Vec<u8>,
+        keep: bool,
+        index: &Index,
+    ) -> Result<Arc<Block>> {
+        let block = Arc::new(self.decode_block_with(i, bytes, false, index, None)?);
         if keep && let Some(cache) = &self.cache {
-            cache.insert(self.id(), self.index.entry(i).offset, block.clone());
+            cache.insert(self.id(), index.entry(i).offset, block.clone());
         }
         Ok(block)
     }
@@ -1155,7 +1395,9 @@ impl RunHandle {
         out: &mut super::RowBlockScratch,
     ) -> Result<()> {
         debug_assert!(self.tree == Tree::Rows && !self.grouped());
-        let corrupt = |reason: String| self.corrupt_block(i, reason);
+        let index = self.load_index()?;
+        let offset = index.entry(i).offset;
+        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         if self.entries_format == super::ENTRIES_COMPRESSED_FORMAT {
             out.decode_into_v3(bytes).map_err(corrupt)?;
         } else {
@@ -1164,8 +1406,13 @@ impl RunHandle {
         let last = out.len() - 1;
         let first_key = crate::key::row_key(out.seqs[0]);
         let last_key = crate::key::row_key(out.seqs[last]);
-        self.check_bounds(i, (&first_key, out.ts(0)), (&last_key, out.ts(last)))
-            .map_err(|r| corrupt(r.into()))?;
+        self.check_bounds_with(
+            &index,
+            i,
+            (&first_key, out.ts(0)),
+            (&last_key, out.ts(last)),
+        )
+        .map_err(|r| corrupt(r.into()))?;
         for j in 0..out.len() {
             self.check_ts_range(out.ts(j))
                 .map_err(|r| corrupt(r.into()))?;
@@ -1180,17 +1427,6 @@ impl RunHandle {
             cache
                 .entry_values_counter()
                 .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// The stored bytes of the run's data blocks.
-    pub fn data_bytes(&self) -> u64 {
-        match self.block_count() {
-            0 => 0,
-            n => {
-                let last = self.index.entry(n - 1);
-                last.offset + u64::from(last.len) - self.index.entry(0).offset
-            }
         }
     }
 
@@ -1213,13 +1449,20 @@ impl RunHandle {
             .map_or(0, |cache| cache.scan_chunk_room())
     }
 
-    fn decode_block(&self, i: usize, bytes: Vec<u8>, eager: bool) -> Result<Block> {
-        let corrupt = |reason: String| self.corrupt_block(i, reason);
+    fn decode_block_with(
+        &self,
+        i: usize,
+        bytes: Vec<u8>,
+        eager: bool,
+        index: &Index,
+        dir: Option<&GroupDir>,
+    ) -> Result<Block> {
+        let offset = index.entry(i).offset;
+        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
-                let meta = self
-                    .groups
-                    .get(i)
+                let meta = dir
+                    .and_then(|d| d.get(i))
                     .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
                 Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
             }
@@ -1257,7 +1500,8 @@ impl RunHandle {
             }
         };
         let last = block.len() - 1;
-        self.check_bounds(
+        self.check_bounds_with(
+            index,
             i,
             (block.key(0), block.ts(0)),
             (block.key(last), block.ts(last)),
@@ -1282,10 +1526,9 @@ impl RunHandle {
         self.get_as(key, hash, at, true, None)
     }
 
-    /// [`RunHandle::get`] without the entry's timestamp (review of A5, 8; the design's step
-    /// 3): a clean format-2 group with `max_ts ≤ at` then reads no timestamps (the row-tree
-    /// point reads of `TableReader::get` and `get_by_key`, which drop the timestamp).
-    /// `Some(None)` is a tombstone, `Some(Some(v))` a put.
+    /// [`RunHandle::get`] without the entry's timestamp: a clean format-2 group with `max_ts ≤ at`
+    /// then reads no timestamps (the row-tree point reads of `TableReader::get` and `get_by_key`,
+    /// which drop the timestamp). `Some(None)` is a tombstone, `Some(Some(v))` a put.
     ///
     /// # Errors
     ///
@@ -1329,34 +1572,38 @@ impl RunHandle {
         if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
             return Ok(None);
         }
-        let passed = self.filter.may_contain(hash);
+        let filter = self.load_filter_as(true)?;
+        let passed = filter.may_contain(hash);
         if let Some(cache) = &self.cache {
             cache.count_filter_probe(passed);
         }
         if !passed {
             return Ok(None);
         }
+        let index = self.load_index()?;
         let seek = Seek::At(key, at);
         let before = seek.before();
-        let found = match self.index.search(&before) {
+        let found = match index.search(&before) {
             None => None,
             Some(g) if self.grouped() => {
+                let dir = self.load_dir_with_index(true, Some(&index))?;
                 let s = row_sequence(key).expect("row keys are 8 bytes");
-                let mut t = Touched::new(self, g, 1);
+                let mut t = Touched::new(self, &index, &dir, g, 1, true);
                 match t.find(s, at, need_ts)? {
                     Some((i, ts)) => Some((ts, t.value(i, slots)?)),
                     None => None,
                 }
             }
             Some(b) => {
-                let block = self.block(b)?;
+                let block = self.block_with(b, &index)?;
                 let i = block.search(&before);
                 if i < block.len() && block.key(i) == key {
+                    let offset = index.entry(b).offset;
                     let value = match slots {
-                        None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
+                        None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                         Some(slots) => block
                             .value_columns(i, slots)
-                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v))),
                     };
                     Some((block.ts(i), value))
@@ -1375,12 +1622,11 @@ impl RunHandle {
 }
 
 impl RunHandle {
-    /// Every entry of `key` in a format-2 run, newest first (`Levels::versions`, review of A5,
-    /// 2): by the point path, not a cursor. The key's first entry is found as a point read
-    /// finds it (a computed position in a dense group, else galloping in the sequences chunk);
-    /// its entries are read in place from the timestamps, kinds and slot chunks, into each
-    /// group it continues into. Work: the chunks of the groups holding the key, never a group
-    /// rebuilt.
+    /// Every entry of `key` in a format-2 run, newest first (`Levels::versions`): by the point
+    /// path, not a cursor. The key's first entry is found as a point read finds it (a computed
+    /// position in a dense group, else galloping in the sequences chunk); its entries are read
+    /// in place from the timestamps, kinds and slot chunks, into each group it continues into.
+    /// Work: the chunks of the groups holding the key, never a group rebuilt.
     ///
     /// # Errors
     ///
@@ -1395,15 +1641,17 @@ impl RunHandle {
         if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
             return Ok(out);
         }
+        let index = self.load_index()?;
         let s = row_sequence(key).expect("row keys are 8 bytes");
         let seek = Seek::At(key, Timestamp::new(u64::MAX));
-        let Some(mut g) = self.index.search(&seek.before()) else {
+        let Some(mut g) = index.search(&seek.before()) else {
             return Ok(out);
         };
+        let dir = self.load_dir_with_index(true, Some(&index))?;
         loop {
-            let m = &self.groups[g];
+            let m = &dir[g];
             let n = m.entries as usize;
-            let mut t = Touched::new(self, g, 1);
+            let mut t = Touched::new(self, &index, &dir, g, 1, true);
             let Some(p) = t.locate(s)? else {
                 break;
             };
@@ -1417,7 +1665,7 @@ impl RunHandle {
                 out.push((ts, t.value(i, None)?));
                 i += 1;
             }
-            if i == n && m.continued && g + 1 < self.index.count {
+            if i == n && m.continued && g + 1 < index.count {
                 g += 1;
                 continue;
             }
@@ -1427,11 +1675,11 @@ impl RunHandle {
     }
 
     /// Plans which distinct entries blocks cover `pending` keys after key-range and Bloom
-    /// checks, returning `(hit_keys, block_ranges)` where each `(b, start, end)` names block
-    /// `b` and the slice `&hit_keys[start..end]` of `(key_index, bloom_probed)` entries falling
-    /// in `b`. When a sorted key falls at or before the last entry of the block already held
-    /// (`blocks.last()`), that block will be loaded regardless, so both the Bloom probe and the
-    /// index search are skipped.
+    /// checks, returning `(index, hit_keys, block_ranges)` where each `(b, start, end)` names
+    /// block `b` and the slice `&hit_keys[start..end]` of `(key_index, bloom_probed)` entries
+    /// falling in `b`. When a sorted key falls at or before the last entry of the block already
+    /// held (`blocks.last()`), that block will be loaded regardless, so both the Bloom probe and
+    /// the index search are skipped.
     #[allow(clippy::type_complexity)]
     fn plan_entry_blocks(
         &self,
@@ -1439,16 +1687,23 @@ impl RunHandle {
         hashes: &[u64],
         pending: &[usize],
         at: Timestamp,
-    ) -> (Vec<(usize, bool)>, Vec<(usize, usize, usize)>) {
+        fill_cache: bool,
+    ) -> Result<(
+        Option<Arc<Index>>,
+        Vec<(usize, bool)>,
+        Vec<(usize, usize, usize)>,
+    )> {
         let mut hit_keys = Vec::with_capacity(pending.len());
         let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut filter: Option<Arc<crate::bloom::BloomFilter>> = None;
+        let mut index: Option<Arc<Index>> = None;
         let mut hint = 0;
-        let mut held_last: Option<(&[u8], Timestamp)> = None;
+        let mut held_last: Option<(Vec<u8>, Timestamp)> = None;
         for &k in pending {
             let key = keys[k];
             let seek = Seek::At(key, at);
             let before = seek.before();
-            if let Some((last_key, last_ts)) = held_last
+            if let Some((ref last_key, last_ts)) = held_last
                 && !before(last_key, last_ts)
             {
                 let idx = hit_keys.len();
@@ -1459,16 +1714,24 @@ impl RunHandle {
             if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
                 continue;
             }
-            let passed = self.filter.may_contain(hashes[k]);
+            let f = match &filter {
+                Some(f) => f,
+                None => filter.insert(self.load_filter_as(fill_cache)?),
+            };
+            let passed = f.may_contain(hashes[k]);
             if let Some(cache) = &self.cache {
                 cache.count_filter_probe(passed);
             }
             if !passed {
                 continue;
             }
-            match self.index.search_from(hint, &before) {
+            let idx_ref = match &index {
+                Some(idx) => idx,
+                None => index.insert(self.load_index_as(fill_cache)?),
+            };
+            match idx_ref.search_from(hint, &before) {
                 None => {
-                    hint = self.index.count;
+                    hint = idx_ref.count;
                     held_last = None;
                     if let Some(cache) = &self.cache {
                         cache.count_filter_false_positive();
@@ -1476,8 +1739,8 @@ impl RunHandle {
                 }
                 Some(b) => {
                     hint = b;
-                    let e = self.index.entry(b);
-                    held_last = Some((e.last_key, e.last_ts));
+                    let e = idx_ref.entry(b);
+                    held_last = Some((e.last_key.to_vec(), e.last_ts));
                     let idx = hit_keys.len();
                     hit_keys.push((k, true));
                     if let Some(last) = blocks.last_mut()
@@ -1490,7 +1753,7 @@ impl RunHandle {
                 }
             }
         }
-        (hit_keys, blocks)
+        Ok((index, hit_keys, blocks))
     }
 
     /// Loads distinct entries-run `block_ids` in order: hits come straight from the cache, and
@@ -1498,6 +1761,7 @@ impl RunHandle {
     /// into the cache when `fill_cache` is true, without double-probing).
     fn prefetch_entry_blocks(
         &self,
+        index: &Index,
         block_ids: &[usize],
         fill_cache: bool,
     ) -> Result<Vec<Arc<Block>>> {
@@ -1505,10 +1769,10 @@ impl RunHandle {
         let mut out: Vec<Option<Arc<Block>>> = Vec::with_capacity(block_ids.len());
         let mut missed: Vec<(usize, usize, u64, usize)> = Vec::new();
         for (pos, &b) in block_ids.iter().enumerate() {
-            if let Some(block) = self.block_if_cached(b) {
+            if let Some(block) = self.block_if_cached_with(b, index) {
                 out.push(Some(block));
             } else {
-                let e = self.index.entry(b);
+                let e = index.entry(b);
                 missed.push((pos, b, e.offset, e.len as usize));
                 out.push(None);
             }
@@ -1519,9 +1783,9 @@ impl RunHandle {
             let buffers = self.file_read_many(&reqs)?;
             for ((pos, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
                 if bytes.len() != want {
-                    return Err(self.corrupt_block(b, "block truncated".into()));
+                    return Err(self.corrupt_at(offset, "block truncated".into()));
                 }
-                let block = Arc::new(self.decode_block(b, bytes, false)?);
+                let block = Arc::new(self.decode_block_with(b, bytes, false, index, None)?);
                 if fill_cache && let Some(cache) = &self.cache {
                     cache.insert(self.id(), offset, block.clone());
                 }
@@ -1537,9 +1801,10 @@ impl RunHandle {
     /// Visits each planned `(block_id, start, end)` with its loaded [`Block`]: when the VFS
     /// supports parallel reads and at least two blocks are needed, loads uncached blocks in
     /// bounded waves of [`PARALLEL_BLOCK_WINDOW`] via [`RunHandle::prefetch_entry_blocks`];
-    /// otherwise issues [`RunHandle::will_need_block`] hints and reads block by block.
+    /// otherwise issues [`RunHandle::will_need_block_with`] hints and reads block by block.
     fn for_each_entry_block(
         &self,
+        index: &Index,
         blocks: &[(usize, usize, usize)],
         fill_cache: bool,
         mut visit: impl FnMut(usize, usize, usize, &Block) -> Result<()>,
@@ -1547,7 +1812,7 @@ impl RunHandle {
         if self.supports_parallel_reads() && blocks.len() >= 2 {
             for window in blocks.chunks(PARALLEL_BLOCK_WINDOW) {
                 let ids: Vec<usize> = window.iter().map(|&(b, ..)| b).collect();
-                let loaded = self.prefetch_entry_blocks(&ids, fill_cache)?;
+                let loaded = self.prefetch_entry_blocks(index, &ids, fill_cache)?;
                 for (&(b, start, end), block) in window.iter().zip(&loaded) {
                     visit(b, start, end, block)?;
                 }
@@ -1556,21 +1821,21 @@ impl RunHandle {
         }
         if blocks.len() > 1 {
             for &(b, ..) in blocks.iter().take(super::FETCH_HINT_AHEAD) {
-                self.will_need_block(b);
+                self.will_need_block_with(index, b);
             }
         }
         for (bi, &(b, start, end)) in blocks.iter().enumerate() {
             if blocks.len() > 1
                 && let Some(&(next_b, ..)) = blocks.get(bi + super::FETCH_HINT_AHEAD)
             {
-                self.will_need_block(next_b);
+                self.will_need_block_with(index, next_b);
             }
             let block = if fill_cache {
-                self.block(b)?
-            } else if let Some(cached) = self.block_if_cached(b) {
+                self.block_with(b, index)?
+            } else if let Some(cached) = self.block_if_cached_with(b, index) {
                 cached
             } else {
-                Arc::new(self.read_block_as(b, false)?)
+                Arc::new(self.read_block_as_with(b, false, index, None)?)
             };
             visit(b, start, end, &block)?;
         }
@@ -1620,17 +1885,31 @@ impl RunHandle {
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
         if self.grouped() {
-            return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
+            return self.get_sorted_groups(keys, hashes, pending, at, slots, fill_cache, out);
         }
-        let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
-        self.for_each_entry_block(&blocks, fill_cache, |b, start, end, block| {
-            self.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
+        let (Some(index), hit_keys, blocks) =
+            self.plan_entry_blocks(keys, hashes, pending, at, fill_cache)?
+        else {
+            return Ok(());
+        };
+        self.for_each_entry_block(&index, &blocks, fill_cache, |b, start, end, block| {
+            self.decode_entry_block_sorted(
+                &index,
+                b,
+                block,
+                &hit_keys[start..end],
+                keys,
+                at,
+                slots,
+                out,
+            )
         })
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn decode_entry_block_sorted(
         &self,
+        index: &Index,
         b: usize,
         block: &Block,
         slice: &[(usize, bool)],
@@ -1639,6 +1918,7 @@ impl RunHandle {
         slots: Option<&[usize]>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        let offset = index.entry(b).offset;
         let mut start_i = 0;
         for &(k, probed) in slice {
             let key = keys[k];
@@ -1648,10 +1928,10 @@ impl RunHandle {
             start_i = i;
             if i < block.len() && block.key(i) == key {
                 let value = match slots {
-                    None => block.build_row(i).map_err(|r| self.corrupt_block(b, r))?,
+                    None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                     Some(slots) => block
                         .value_columns(i, slots)
-                        .map_err(|r| self.corrupt_block(b, r))?
+                        .map_err(|r| self.corrupt_at(offset, r))?
                         .map(|v| RunValue::Row(sparse_row(slots, v))),
                 };
                 out[k] = Some((block.ts(i), value));
@@ -1662,13 +1942,14 @@ impl RunHandle {
         Ok(())
     }
 
-    /// Visits planned `(run, hit_keys, blocks)` across multiple entries runs, loading uncached
-    /// blocks in bounded cross-file waves of [`PARALLEL_BLOCK_WINDOW`] via
+    /// Visits planned `(run, index, hit_keys, blocks)` across multiple entries runs, loading
+    /// uncached blocks in bounded cross-file waves of [`PARALLEL_BLOCK_WINDOW`] via
     /// [`RunHandle::file_read_many_files`].
     #[allow(clippy::type_complexity)]
     fn for_each_multi_run_entry_block(
         plans: &[(
             &Arc<RunHandle>,
+            Arc<Index>,
             Vec<(usize, bool)>,
             Vec<(usize, usize, usize)>,
         )],
@@ -1676,7 +1957,7 @@ impl RunHandle {
         mut visit: impl FnMut(usize, usize, usize, usize, &Block) -> Result<()>,
     ) -> Result<()> {
         let mut flat: Vec<(usize, usize, usize, usize)> = Vec::new();
-        for (run_idx, (_, _, blocks)) in plans.iter().enumerate() {
+        for (run_idx, (_, _, _, blocks)) in plans.iter().enumerate() {
             for &(b, start, end) in blocks {
                 flat.push((run_idx, b, start, end));
             }
@@ -1691,11 +1972,11 @@ impl RunHandle {
                 vec![None; plans.len()];
             let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
             for (pos, &(run_idx, b, _, _)) in window.iter().enumerate() {
-                let run = plans[run_idx].0;
-                if let Some(block) = run.block_if_cached(b) {
+                let (run, ref index, _, _) = plans[run_idx];
+                if let Some(block) = run.block_if_cached_with(b, index) {
                     loaded.push(Some(block));
                 } else {
-                    let e = run.index.entry(b);
+                    let e = index.entry(b);
                     let file = match &run_files[run_idx] {
                         Some(f) => Arc::clone(f),
                         None => {
@@ -1712,11 +1993,11 @@ impl RunHandle {
             if !reqs.is_empty() {
                 let buffers = Self::file_read_many_files(&reqs)?;
                 for ((pos, run_idx, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
-                    let run = plans[run_idx].0;
+                    let (run, ref index, _, _) = plans[run_idx];
                     if bytes.len() != want {
-                        return Err(run.corrupt_block(b, "block truncated".into()));
+                        return Err(run.corrupt_at(offset, "block truncated".into()));
                     }
-                    let block = Arc::new(run.decode_block(b, bytes, false)?);
+                    let block = Arc::new(run.decode_block_with(b, bytes, false, index, None)?);
                     if fill_cache && let Some(cache) = &run.cache {
                         cache.insert(run.id(), offset, block.clone());
                     }
@@ -1751,20 +2032,29 @@ impl RunHandle {
         let mut entry_plans = Vec::new();
         for (run, group) in run_groups {
             if run.grouped() {
-                run.get_sorted_groups(keys, hashes, group, at, slots, out)?;
-            } else {
-                let (hit_keys, blocks) = run.plan_entry_blocks(keys, hashes, group, at);
-                if !blocks.is_empty() {
-                    entry_plans.push((*run, hit_keys, blocks));
-                }
+                run.get_sorted_groups(keys, hashes, group, at, slots, fill_cache, out)?;
+            } else if let (Some(index), hit_keys, blocks) =
+                run.plan_entry_blocks(keys, hashes, group, at, fill_cache)?
+                && !blocks.is_empty()
+            {
+                entry_plans.push((*run, index, hit_keys, blocks));
             }
         }
         Self::for_each_multi_run_entry_block(
             &entry_plans,
             fill_cache,
             |run_idx, b, start, end, block| {
-                let (run, ref hit_keys, _) = entry_plans[run_idx];
-                run.decode_entry_block_sorted(b, block, &hit_keys[start..end], keys, at, slots, out)
+                let (run, ref index, ref hit_keys, _) = entry_plans[run_idx];
+                run.decode_entry_block_sorted(
+                    index,
+                    b,
+                    block,
+                    &hit_keys[start..end],
+                    keys,
+                    at,
+                    slots,
+                    out,
+                )
             },
         )
     }
@@ -1793,10 +2083,15 @@ impl RunHandle {
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
     ) -> Result<()> {
         debug_assert!(!self.grouped(), "entries runs only");
-        let (hit_keys, blocks) = self.plan_entry_blocks(keys, hashes, pending, at);
+        let (Some(index), hit_keys, blocks) =
+            self.plan_entry_blocks(keys, hashes, pending, at, true)?
+        else {
+            return Ok(());
+        };
         let mut missing = Vec::new();
-        self.for_each_entry_block(&blocks, true, |b, start, end, block| {
+        self.for_each_entry_block(&index, &blocks, true, |b, start, end, block| {
             self.decode_entry_block_columns(
+                &index,
                 b,
                 block,
                 &hit_keys[start..end],
@@ -1833,15 +2128,18 @@ impl RunHandle {
         let mut entry_plans = Vec::with_capacity(run_groups.len());
         for (run, group) in run_groups {
             debug_assert!(!run.grouped(), "entries runs only");
-            let (hit_keys, blocks) = run.plan_entry_blocks(keys, hashes, group, at);
-            if !blocks.is_empty() {
-                entry_plans.push((*run, hit_keys, blocks));
+            if let (Some(index), hit_keys, blocks) =
+                run.plan_entry_blocks(keys, hashes, group, at, true)?
+                && !blocks.is_empty()
+            {
+                entry_plans.push((*run, index, hit_keys, blocks));
             }
         }
         let mut missing = Vec::new();
         Self::for_each_multi_run_entry_block(&entry_plans, true, |run_idx, b, start, end, block| {
-            let (run, ref hit_keys, _) = entry_plans[run_idx];
+            let (run, ref index, ref hit_keys, _) = entry_plans[run_idx];
             run.decode_entry_block_columns(
+                index,
                 b,
                 block,
                 &hit_keys[start..end],
@@ -1862,6 +2160,7 @@ impl RunHandle {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn decode_entry_block_columns(
         &self,
+        index: &Index,
         b: usize,
         block: &Block,
         slice: &[(usize, bool)],
@@ -1876,6 +2175,7 @@ impl RunHandle {
         cols: &mut [Column],
         read: &mut Vec<(usize, Timestamp, Option<RunValue>)>,
     ) -> Result<()> {
+        let offset = index.entry(b).offset;
         let mut start_i = 0;
         for &(k, probed) in slice {
             let key = keys[k];
@@ -1888,7 +2188,7 @@ impl RunHandle {
                 missing.clear();
                 if block
                     .append_columns(i, wanted, cols, missing)
-                    .map_err(|r| self.corrupt_block(b, r))?
+                    .map_err(|r| self.corrupt_at(offset, r))?
                 {
                     if missing.is_empty() {
                         resolved[k] = true;
@@ -1900,7 +2200,7 @@ impl RunHandle {
                         }
                         let value = block
                             .value_columns(i, slots)
-                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)));
                         resolved[k] = true;
                         read.push((k, block.ts(i), value));
@@ -1909,7 +2209,7 @@ impl RunHandle {
                     let value = if block.is_put(i) {
                         block
                             .value_columns(i, slots)
-                            .map_err(|r| self.corrupt_block(b, r))?
+                            .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)))
                     } else {
                         None
@@ -1926,14 +2226,13 @@ impl RunHandle {
 }
 
 impl RunHandle {
-    /// [`RunHandle::get_sorted`] over a format-2 run (item A5; spec "Point reads, `multi_get`
-    /// and fetches"): the keys are walked group by group; per touched group the chunks it
-    /// needs are read once and held while it serves its keys, then dropped (R2-H2). A key's
-    /// position is computed in a dense group, found by galloping from the previous key's
-    /// position when the group serves few keys (`k_g < distinct / 16`), and by one linear
-    /// pass over the decoded sequences otherwise (M4). A sequence continued across groups is
-    /// found in the group the index search names (its first entry at or below `at`, R2-M3).
-    #[allow(clippy::type_complexity)]
+    /// [`RunHandle::get_sorted`] over a format-2 run: the keys are walked group by group; per
+    /// touched group the chunks it needs are read once and held while it serves its keys, then
+    /// dropped. A key's position is computed in a dense group, found by galloping from the
+    /// previous key's position when the group serves few keys (`k_g < distinct / 16`), and by
+    /// one linear pass over the decoded sequences otherwise. A sequence continued across groups
+    /// is found in the group the index search names (its first entry at or below `at`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn get_sorted_groups(
         &self,
         keys: &[&[u8]],
@@ -1941,8 +2240,12 @@ impl RunHandle {
         pending: &[usize],
         at: Timestamp,
         slots: Option<&[usize]>,
+        fill_cache: bool,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        let filter_cell = std::cell::OnceCell::<Arc<crate::bloom::BloomFilter>>::new();
+        let index_cell = std::cell::OnceCell::<Arc<Index>>::new();
+        let dir_cell = std::cell::OnceCell::<Arc<GroupDir>>::new();
         let mut hint = 0;
         let mut touched: Option<Touched<'_>> = None;
         for (n, &k) in pending.iter().enumerate() {
@@ -1950,30 +2253,54 @@ impl RunHandle {
             if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
                 continue;
             }
-            let passed = self.filter.may_contain(hashes[k]);
+            let f = match filter_cell.get() {
+                Some(f) => f,
+                None => {
+                    let loaded = self.load_filter_as(fill_cache)?;
+                    let _ = filter_cell.set(loaded);
+                    filter_cell.get().expect("set above")
+                }
+            };
+            let passed = f.may_contain(hashes[k]);
             if let Some(cache) = &self.cache {
                 cache.count_filter_probe(passed);
             }
             if !passed {
                 continue;
             }
+            let idx_ref = match index_cell.get() {
+                Some(idx) => idx,
+                None => {
+                    let loaded = self.load_index_as(fill_cache)?;
+                    let _ = index_cell.set(loaded);
+                    index_cell.get().expect("set above")
+                }
+            };
+            let dir_ref = match dir_cell.get() {
+                Some(d) => d,
+                None => {
+                    let loaded = self.load_dir_with_index(fill_cache, Some(idx_ref))?;
+                    let _ = dir_cell.set(loaded);
+                    dir_cell.get().expect("set above")
+                }
+            };
             let seek = Seek::At(key, at);
             let before = seek.before();
-            let found = match self.index.search_from(hint, &before) {
+            let found = match idx_ref.search_from(hint, &before) {
                 None => {
-                    hint = self.index.count;
+                    hint = idx_ref.count;
                     None
                 }
                 Some(g) => {
                     hint = g;
                     if touched.as_ref().is_none_or(|t| t.g != g) {
                         // The keys this group may serve: the pending ones up to its last.
-                        let last = self.index.entry(g).last_key;
+                        let last = idx_ref.entry(g).last_key;
                         let k_g = pending[n..]
                             .iter()
                             .take_while(|j| keys[**j] <= last)
                             .count();
-                        touched = Some(Touched::new(self, g, k_g));
+                        touched = Some(Touched::new(self, idx_ref, dir_ref, g, k_g, fill_cache));
                     }
                     let t = touched.as_mut().expect("set above");
                     let s = row_sequence(key).expect("row keys are 8 bytes");
@@ -2055,10 +2382,13 @@ pub(super) fn count_row_materialized() {
 }
 
 /// One group touched by a point read or a fetch: the chunks it has needed so far, read once
-/// each and held while the group serves its keys (R2-H2), and the search position.
+/// each and held while the group serves its keys, and the search position.
 struct Touched<'a> {
     run: &'a RunHandle,
+    index: &'a Index,
+    dir: &'a GroupDir,
     g: usize,
+    fill_cache: bool,
     /// Whether positions are found by one linear pass (`linear`) or by galloping.
     linear_wanted: bool,
     linear: Option<Vec<u64>>,
@@ -2074,8 +2404,15 @@ struct Touched<'a> {
 
 impl<'a> Touched<'a> {
     /// Group `g` of `run`, which is to serve about `k_g` keys.
-    fn new(run: &'a RunHandle, g: usize, k_g: usize) -> Self {
-        let m = &run.groups[g];
+    fn new(
+        run: &'a RunHandle,
+        index: &'a Index,
+        dir: &'a GroupDir,
+        g: usize,
+        k_g: usize,
+        fill_cache: bool,
+    ) -> Self {
+        let m = &dir[g];
         let linear_wanted = match fetch_search() {
             FetchSearch::Auto => k_g >= (m.distinct as usize) / 16 && k_g > 1,
             FetchSearch::Gallop => false,
@@ -2083,7 +2420,10 @@ impl<'a> Touched<'a> {
         };
         Self {
             run,
+            index,
+            dir,
             g,
+            fill_cache,
             linear_wanted,
             linear: None,
             seqs: None,
@@ -2097,42 +2437,77 @@ impl<'a> Touched<'a> {
     }
 
     fn meta(&self) -> &'a GroupMeta {
-        &self.run.groups[self.g]
+        &self.dir[self.g]
     }
 
     fn corrupt(&self, reason: String) -> Error {
-        self.run.corrupt_block(self.g, reason)
+        self.run.corrupt_at(self.index.entry(self.g).offset, reason)
     }
 
     fn held(
         run: &RunHandle,
+        index: &Index,
+        dir: &GroupDir,
         g: usize,
+        fill_cache: bool,
         cell: &mut Option<Arc<CheckedChunk>>,
         c: ChunkId,
     ) -> Result<Arc<CheckedChunk>> {
         if let Some(chunk) = cell {
             return Ok(chunk.clone());
         }
-        let chunk = run.chunk(g, c)?;
+        let chunk = run.chunk_as_with_cache(g, c, true, fill_cache, index, dir)?;
         *cell = Some(chunk.clone());
         Ok(chunk)
     }
 
     fn seqs(&mut self) -> Result<Arc<CheckedChunk>> {
-        Self::held(self.run, self.g, &mut self.seqs, ChunkId::Sequences)
+        Self::held(
+            self.run,
+            self.index,
+            self.dir,
+            self.g,
+            self.fill_cache,
+            &mut self.seqs,
+            ChunkId::Sequences,
+        )
     }
 
     fn ts(&mut self) -> Result<Arc<CheckedChunk>> {
-        Self::held(self.run, self.g, &mut self.ts, ChunkId::Timestamps)
+        Self::held(
+            self.run,
+            self.index,
+            self.dir,
+            self.g,
+            self.fill_cache,
+            &mut self.ts,
+            ChunkId::Timestamps,
+        )
     }
 
     fn kinds(&mut self) -> Result<Arc<CheckedChunk>> {
-        Self::held(self.run, self.g, &mut self.kinds, ChunkId::Kinds)
+        Self::held(
+            self.run,
+            self.index,
+            self.dir,
+            self.g,
+            self.fill_cache,
+            &mut self.kinds,
+            ChunkId::Kinds,
+        )
     }
 
     fn slot(&mut self, c: usize) -> Result<Arc<CheckedChunk>> {
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit"));
-        Self::held(self.run, self.g, &mut self.slots[c], id)
+        Self::held(
+            self.run,
+            self.index,
+            self.dir,
+            self.g,
+            self.fill_cache,
+            &mut self.slots[c],
+            id,
+        )
     }
 
     /// The sequence at entry `i`.
@@ -2171,14 +2546,19 @@ impl<'a> Touched<'a> {
         seqs.keys().gallop(from, s).map_err(|r| self.corrupt(r))
     }
 
-    /// Debug builds (G15, R4-L5): a dense group's sequences are `first_seq + i`, checked once
+    /// Debug builds (G15): a dense group's sequences are `first_seq + i`, checked once
     /// per touched group by an unaccounted read of its sequences chunk (G3 with `distinct =
     /// entries` and the ends implies it).
     #[cfg(debug_assertions)]
     fn check_dense(&mut self) -> Result<()> {
         if !self.dense_checked {
-            self.run
-                .read_chunk_unaccounted(self.g, ChunkId::Sequences)?;
+            self.run.read_chunk_with(
+                self.g,
+                ChunkId::Sequences,
+                ChunkMode::Unaccounted,
+                self.index,
+                self.dir,
+            )?;
             self.dense_checked = true;
         }
         Ok(())
@@ -2214,8 +2594,8 @@ impl<'a> Touched<'a> {
 
     /// The entry of sequence `s` deciding a read at `at` in this group, with its timestamp:
     /// the first of `s`'s entries with `ts ≤ at`. A clean group with `max_ts ≤ at` reads no
-    /// timestamps and no kinds (finding L2); its timestamp is then `max_ts` unless `need_ts`
-    /// asks for the entry's own and `min_ts < max_ts` (a projected read does not use it).
+    /// timestamps and no kinds; its timestamp is then `max_ts` unless `need_ts` asks for the
+    /// entry's own and `min_ts < max_ts` (a projected read does not use it).
     fn find(&mut self, s: u64, at: Timestamp, need_ts: bool) -> Result<Option<(usize, Timestamp)>> {
         let Some(p) = self.locate(s)? else {
             return Ok(None);
@@ -2262,7 +2642,7 @@ impl<'a> Touched<'a> {
             k.rank(i)
         };
         let width = usize::from(m.slots);
-        // Item A10b: the held chunk read in place (no `Arc` clone per value).
+        // The held chunk read in place (no `Arc` clone per value).
         let get = |t: &mut Self, c: usize| -> Result<Value> {
             if t.slots[c].is_none() {
                 t.slot(c)?;
@@ -2276,7 +2656,7 @@ impl<'a> Touched<'a> {
         // A group of a cluster holds each column's chunk in another place: the chunks this
         // row still needs are hinted together, so a latency-bound disk has them in flight
         // while they are read one after another (ADR-0034, amendment of 2026-12-04).
-        if !self.run.group_is_contiguous(self.g) && self.slots.iter().any(Option::is_none) {
+        if !self.dir.group_is_contiguous(self.g) && self.slots.iter().any(Option::is_none) {
             let all: Vec<usize> = match slots {
                 None => (0..width).collect(),
                 Some(slots) => slots.iter().copied().filter(|c| *c < width).collect(),
@@ -2287,7 +2667,8 @@ impl<'a> Touched<'a> {
                 .map(|c| ChunkId::Slot(u16::try_from(c).expect("slots fit")))
                 .collect();
             if wanted.len() > 1 {
-                self.run.will_need(self.g, &wanted);
+                self.run
+                    .will_need_with(self.index, self.dir, self.g, &wanted);
             }
         }
         let (row, decoded) = match slots {
@@ -2297,8 +2678,8 @@ impl<'a> Touched<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 (Row::new(values), width)
             }
-            // Item A10b: the sparse row built in place (one allocation): as wide as the group's
-            // slots allow up to the first slot past them, `sparse_row`'s rule.
+            // The sparse row built in place (one allocation): as wide as the group's slots
+            // allow up to the first slot past them, `sparse_row`'s rule.
             Some(slots) => {
                 let row_width = slots
                     .iter()

@@ -289,10 +289,11 @@ impl MergeAllScan {
                 None
             }
         };
+        let dir = handle.groups()?;
+        let zones = dir.zones(b);
         let excluding = self.filters.iter().find(|(k, range)| {
             constant_of(*k, range).unwrap_or_else(|| {
-                zone_of(&specs, handle.zones(b), range.column.index())
-                    .is_some_and(|z| !z.may_match(range))
+                zone_of(&specs, zones, range.column.index()).is_some_and(|z| !z.may_match(range))
             })
         });
         let excluded = excluding.is_some();
@@ -310,7 +311,7 @@ impl MergeAllScan {
             columns: None,
             rows: None,
             excluded,
-            zones: handle.zones(b).map(<[_]>::to_vec),
+            zones: zones.map(<[_]>::to_vec),
         })
     }
 

@@ -112,7 +112,7 @@ fn versions(seqs: impl IntoIterator<Item = u64>, versions: u64) -> Vec<Entry> {
 
 /// Every group's directory entry, and their sizes.
 fn groups(h: &RunHandle) -> Vec<GroupMeta> {
-    h.groups().to_vec()
+    h.groups().unwrap().to_vec()
 }
 
 /// Groups split only between sequences, at `group_entries`.
@@ -251,7 +251,7 @@ proptest! {
         let vfs = SimVfs::new(1);
         let run = write(&vfs, &entries, options(target, bytes, max));
         let h = Arc::new(open(&vfs, &run).unwrap());
-        for (i, m) in h.groups().iter().enumerate() {
+        for (i, m) in h.groups().unwrap().iter().enumerate() {
             prop_assert!(m.entries as usize <= max);
             let block = h.read_block(i).unwrap();
             let g = block.column_block().unwrap();
@@ -334,7 +334,11 @@ fn slow_estimate_closes_groups_deterministically() {
         let entries: Vec<Entry> = (1..=n).map(|i| (i, 3, Some(make(i)))).collect();
         let run = write_with(&vfs, s.clone(), &entries, o);
         let h = open_with(&vfs, &run, s.clone()).unwrap();
-        h.groups().iter().map(|m| m.entries).collect::<Vec<u32>>()
+        h.groups()
+            .unwrap()
+            .iter()
+            .map(|m| m.entries)
+            .collect::<Vec<u32>>()
     };
     let shallow_lines = size_of(&lines, &*line, 20_000, false);
     assert!(
@@ -484,8 +488,8 @@ fn row_group_golden_bytes() {
     assert_eq!(&bytes[g0], &[keys, ts].concat()[..]);
     // Group 1's kinds chunk: put, tombstone → 0b01.
     let h = Arc::new(open_with(&vfs, &run, s).unwrap());
-    let g1 = h.groups()[1].chunk_range(ChunkId::Kinds);
-    let at = 32 + h.groups()[0].encoded_len();
+    let g1 = h.groups().unwrap()[1].chunk_range(ChunkId::Kinds);
+    let at = 32 + h.groups().unwrap()[0].encoded_len();
     assert_eq!(&bytes[at + g1.start..at + g1.end - 4], &[0b01]);
     assert_eq!(collect(&h), entries);
 }
@@ -546,7 +550,7 @@ fn group_rules_reject() {
         let (vfs, run, _) = setup();
         let h = open(&vfs, &run).unwrap();
         let mut e = Vec::new();
-        h.groups()[0].encode(&mut e);
+        h.groups().unwrap()[0].encode(&mut e);
         e.len()
     };
     type Edit = Box<dyn Fn(&mut Vec<u8>, usize)>;
@@ -608,7 +612,7 @@ fn group_rules_reject() {
     // descend within a sequence), G5 (the kinds' puts), the zone (G13).
     let (vfs, run, bytes) = setup();
     let h = open(&vfs, &run).unwrap();
-    let g = h.groups().to_vec();
+    let g = h.groups().unwrap().to_vec();
     let base1 = 32 + g[0].encoded_len();
     drop(h);
     let decode_err = |bytes: Vec<u8>| {
@@ -932,7 +936,7 @@ fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
         .unwrap()
         .with_cache(cache.clone());
     let (mut lookup, mut all) = (0u64, 0u64);
-    for (g, m) in h.groups().iter().enumerate() {
+    for (g, m) in h.groups().unwrap().iter().enumerate() {
         let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
         if !m.clean {
             ids.push(ChunkId::Kinds);
@@ -948,7 +952,7 @@ fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
     }
     println!(
         "{} groups: lookup chunks {lookup} bytes, all {all} bytes",
-        h.groups().len()
+        h.groups().unwrap().len()
     );
     assert!(lookup <= 8 << 20, "lookup chunks {lookup}");
     assert!(all <= 48 << 20, "all chunks {all}");
@@ -1031,7 +1035,7 @@ fn chunk_reads_check_every_rule() {
     let vfs = SimVfs::new(1);
     let run = write(&vfs, &entries, options(4, 1 << 20, 64));
     let bytes = content(&vfs);
-    let g = open(&vfs, &run).unwrap().groups().to_vec();
+    let g = open(&vfs, &run).unwrap().groups().unwrap().to_vec();
     let check = |rule: &str, b: Vec<u8>, at: (usize, ChunkId), fetch: (u64, u64, &[usize])| {
         let (chunk, fetched) = chunk_and_fetch_errors(&vfs, &run, specs(), b, at, fetch);
         assert!(chunk.starts_with(rule), "{rule} (chunk): {chunk}");
@@ -1102,7 +1106,7 @@ fn chunk_reads_check_every_rule() {
     let two: Vec<Entry> = vec![(0, 5, Some(row(0))), (1, 9, Some(row(1)))];
     let run2 = write(&vfs, &two, options(4, 1 << 20, 64));
     let mut b = content(&vfs);
-    let g2 = open(&vfs, &run2).unwrap().groups().to_vec();
+    let g2 = open(&vfs, &run2).unwrap().groups().unwrap().to_vec();
     let mut chunk = Vec::new();
     PackedU64::encode(&[9, 5], &mut chunk);
     edit_chunk(&mut b, &g2, (0, ChunkId::Timestamps), |body| {
@@ -1128,7 +1132,7 @@ fn chunk_reads_check_every_rule() {
         .collect();
     let run3 = write(&vfs, &hot, options(16, 1 << 20, 16));
     let mut b = content(&vfs);
-    let g3 = open(&vfs, &run3).unwrap().groups().to_vec();
+    let g3 = open(&vfs, &run3).unwrap().groups().unwrap().to_vec();
     assert!(g3[1].continues && g3[1].min_ts.get() == 81);
     edit_chunk(&mut b, &g3, (1, ChunkId::Timestamps), |body| {
         body[1..9].copy_from_slice(&le(82));
@@ -1170,7 +1174,7 @@ fn chunk_reads_check_every_rule() {
         h.read_raw(0).unwrap().slot(0, s[0]).unwrap().encoding(),
         Encoding::Dict
     );
-    let g4 = h.groups().to_vec();
+    let g4 = h.groups().unwrap().to_vec();
     drop(h);
     edit_chunk(&mut b, &g4, (0, ChunkId::Slot(0)), |body| {
         let n = body.len();
@@ -1225,7 +1229,7 @@ fn clusters_hold_the_same_chunks_column_by_column() {
     let plain_run = write(&plain_vfs, &entries, options(4, 1 << 20, 64));
     let plain = Arc::new(open(&plain_vfs, &plain_run).unwrap());
     let plain_bytes = content(&plain_vfs);
-    assert!(plain.groups().iter().all(|m| !m.clustered));
+    assert!(plain.groups().unwrap().iter().all(|m| !m.clustered));
 
     let vfs = SimVfs::new(1);
     let bound = 400;
@@ -1242,24 +1246,27 @@ fn clusters_hold_the_same_chunks_column_by_column() {
     // The same directory but for the flag; group 0 starts a cluster.
     let unflagged: Vec<GroupMeta> = h
         .groups()
+        .unwrap()
         .iter()
         .map(|m| GroupMeta {
             clustered: false,
             ..m.clone()
         })
         .collect();
-    assert_eq!(unflagged, plain.groups());
-    assert!(!h.groups()[0].clustered);
+    let plain_groups = plain.groups().unwrap();
+    assert_eq!(unflagged.as_slice(), plain_groups.as_slice());
+    let h_groups = h.groups().unwrap();
+    assert!(!h_groups[0].clustered);
 
     // Several clusters of several groups, none above the bound, some with a kinds chunk.
-    let cl = clusters(h.groups());
+    let cl = clusters(&h_groups);
     assert!(cl.len() > 2, "{cl:?}");
     assert!(cl.iter().any(|c| c.len() > 2), "{cl:?}");
     for c in &cl {
-        let len: usize = c.iter().map(|&g| h.groups()[g].encoded_len()).sum();
+        let len: usize = c.iter().map(|&g| h_groups[g].encoded_len()).sum();
         assert!(len <= bound || c.len() == 1, "cluster {c:?} of {len} bytes");
     }
-    assert!(h.groups().iter().any(|m| m.clustered && !m.clean));
+    assert!(h_groups.iter().any(|m| m.clustered && !m.clean));
 
     // Each chunk's place and bytes.
     let mut base = 32u64;
@@ -1267,7 +1274,7 @@ fn clusters_hold_the_same_chunks_column_by_column() {
         let mut at = base;
         let chunks = c
             .iter()
-            .map(|&g| h.groups()[g].chunk_lens.len())
+            .map(|&g| h_groups[g].chunk_lens.len())
             .max()
             .unwrap();
         for i in 0..chunks {
@@ -1278,7 +1285,7 @@ fn clusters_hold_the_same_chunks_column_by_column() {
                 s => ChunkId::Slot(u16::try_from(s - 3).unwrap()),
             };
             for &g in c {
-                let m = &h.groups()[g];
+                let m = &h_groups[g];
                 let len = m.chunk_lens.get(i).map_or(0, |l| *l as usize);
                 if len == 0 {
                     continue;
@@ -1299,6 +1306,7 @@ fn clusters_hold_the_same_chunks_column_by_column() {
     let data_end: usize = 32
         + plain
             .groups()
+            .unwrap()
             .iter()
             .map(GroupMeta::encoded_len)
             .sum::<usize>();
@@ -1307,7 +1315,7 @@ fn clusters_hold_the_same_chunks_column_by_column() {
     // Reads: the cursor (groups read whole), each chunk, a fetch.
     assert_eq!(collect(&h), entries);
     assert_eq!(collect(&h), collect(&plain));
-    for (g, m) in h.groups().iter().enumerate() {
+    for (g, m) in h.groups().unwrap().iter().enumerate() {
         for c in chunk_ids(m) {
             assert_eq!(
                 h.chunk(g, c).unwrap().charge(),
@@ -1368,7 +1376,12 @@ fn clusters_reject_a_flag_on_the_first_group_and_a_corrupt_chunk() {
     let run = write(&vfs, &entries, o);
     let bytes = content(&vfs);
     let h = open(&vfs, &run).unwrap();
-    let g = h.groups().iter().position(|m| m.clustered).unwrap();
+    let g = h
+        .groups()
+        .unwrap()
+        .iter()
+        .position(|m| m.clustered)
+        .unwrap();
     let at = h.chunk_offset(g, ChunkId::Slot(0)) as usize;
     drop(h);
 
@@ -1444,9 +1457,9 @@ fn chunks_counts_each_miss_once_and_coalesces_adjacent_subsets() {
     let run = write_with(&vfs, specs.clone(), &entries, o);
     let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
     let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
-    assert_eq!(h.groups().len(), 1);
+    assert_eq!(h.groups().unwrap().len(), 1);
     assert!(
-        h.groups()[0].chunk_range(ChunkId::Slot(2)).len() > rizzdb_lsm::run::COALESCE_SPAN,
+        h.groups().unwrap()[0].chunk_range(ChunkId::Slot(2)).len() > rizzdb_lsm::run::COALESCE_SPAN,
         "Slot(2) must exceed COALESCE_SPAN to separate Slot(0..=1) from Slot(3)"
     );
 
@@ -1526,10 +1539,10 @@ fn chunks_coalesces_adjacent_large_chunks_past_gap_limit() {
     let run = write_with(&vfs, specs.clone(), &entries, o);
     let cache = Arc::new(rizzdb_lsm::BlockCache::new(4 << 20));
     let h = open_with(&vfs, &run, specs).unwrap().with_cache(cache);
-    assert_eq!(h.groups().len(), 1);
-    let len0 = h.groups()[0].chunk_range(ChunkId::Slot(0)).len();
-    let len1 = h.groups()[0].chunk_range(ChunkId::Slot(1)).len();
-    let len2 = h.groups()[0].chunk_range(ChunkId::Slot(2)).len();
+    assert_eq!(h.groups().unwrap().len(), 1);
+    let len0 = h.groups().unwrap()[0].chunk_range(ChunkId::Slot(0)).len();
+    let len1 = h.groups().unwrap()[0].chunk_range(ChunkId::Slot(1)).len();
+    let len2 = h.groups().unwrap()[0].chunk_range(ChunkId::Slot(2)).len();
     assert!(
         len0 > rizzdb_lsm::run::COALESCE_SPAN
             && len1 > rizzdb_lsm::run::COALESCE_SPAN
@@ -1690,7 +1703,8 @@ fn single_sequence_splits_at_max_group_bytes_and_admits_single_oversized_row() {
 
     let run = write(&vfs, &entries, opts);
     let h = Arc::new(open(&vfs, &run).unwrap());
-    let seq7_groups: Vec<&GroupMeta> = h.groups().iter().filter(|g| g.first_seq == 7).collect();
+    let dir = h.groups().unwrap();
+    let seq7_groups: Vec<&GroupMeta> = dir.iter().filter(|g| g.first_seq == 7).collect();
     assert!(
         seq7_groups.len() >= 3,
         "expected sequence 7 to split across >= 3 groups, got {}",
@@ -1712,7 +1726,7 @@ fn single_sequence_splits_at_max_group_bytes_and_admits_single_oversized_row() {
         );
     }
 
-    let seq8_groups: Vec<&GroupMeta> = h.groups().iter().filter(|g| g.first_seq == 8).collect();
+    let seq8_groups: Vec<&GroupMeta> = dir.iter().filter(|g| g.first_seq == 8).collect();
     assert_eq!(
         seq8_groups.len(),
         2,
@@ -1781,4 +1795,120 @@ fn single_sequence_splits_at_max_group_bytes_and_admits_single_oversized_row() {
         let err = decode_directory(&block, &[], &[2], &[34], 2, 2).unwrap_err();
         assert!(err.contains("G2:"), "unexpected error: {err}");
     }
+}
+
+#[test]
+fn group_directory_is_evictable_and_checks_crc_on_reload() {
+    let entries: Vec<Entry> = (0..600u64).map(|i| (i, 10, Some(row(i as i64)))).collect();
+    let vfs = SimVfs::new(91);
+    let run = write(&vfs, &entries, options(32, 1 << 20, 64));
+    let pinned = open(&vfs, &run).unwrap();
+    let pinned_bytes = pinned.metadata_bytes();
+    let expected_groups = pinned.group_count();
+    assert!(
+        expected_groups >= 10,
+        "expected multi-group run, got {expected_groups}"
+    );
+
+    let cache = Arc::new(rizzdb_lsm::BlockCache::with_shards(1 << 20, 1));
+    let h = pinned.with_cache(cache.clone());
+    assert!(
+        h.metadata_bytes() < pinned_bytes / 2,
+        "cached column run should drop pinned group directory: pinned={pinned_bytes}, cached={}",
+        h.metadata_bytes()
+    );
+    assert!(h.is_grouped());
+    assert_eq!(h.group_count(), expected_groups);
+    assert_eq!(
+        cache.stats().meta_entries,
+        0,
+        "is_grouped/group_count do no I/O"
+    );
+
+    // First read loads filter, index, and group directory into BlockCache.
+    let key = rizzdb_lsm::key::row_key(300);
+    let v = h
+        .get(&key, rizzdb_lsm::bloom::key_hash(&key), Timestamp::new(10))
+        .unwrap();
+    assert!(v.is_some());
+    assert_eq!(
+        cache.stats().meta_entries,
+        3,
+        "filter + index + group dir cached"
+    );
+
+    // Evict everything and verify reload returns exact same group directory and row value.
+    cache.set_effective_capacity(0);
+    cache.set_effective_capacity(1 << 20);
+    assert_eq!(cache.stats().meta_entries, 0);
+    assert_eq!(cache.used_bytes(), 0);
+    assert_eq!(h.groups().unwrap().len(), expected_groups);
+    assert_eq!(
+        h.get(&key, rizzdb_lsm::bloom::key_hash(&key), Timestamp::new(10))
+            .unwrap(),
+        v
+    );
+
+    // Isolated cursor and uncached get_sorted_with_cache leave BlockCache untouched and hoist
+    // Index + GroupDir once per run (O(G) reads, not O(G^2)).
+    cache.set_effective_capacity(0);
+    cache.set_effective_capacity(1 << 20);
+    assert_eq!(cache.used_bytes(), 0);
+    let h_arc = Arc::new(h);
+    let ops_before_iso = vfs.ops();
+    let mut iso = RunCursor::seek_isolated(h_arc.clone(), Seek::First).unwrap();
+    let mut iso_count = 0usize;
+    while iso.entry().is_some() {
+        iso_count += 1;
+        iso.advance().unwrap();
+    }
+    let iso_ops = vfs.ops() - ops_before_iso;
+    assert_eq!(iso_count, entries.len());
+    assert_eq!(
+        cache.used_bytes(),
+        0,
+        "isolated format-2 cursor must not insert into BlockCache"
+    );
+    assert!(
+        iso_ops <= (expected_groups as u64) * 2 + 4,
+        "isolated format-2 cursor must hoist Index and GroupDir once (ops={iso_ops}, groups={expected_groups})"
+    );
+    let k0 = rizzdb_lsm::key::row_key(300);
+    let keys_slice: [&[u8]; 1] = [&k0];
+    let hashes = [rizzdb_lsm::bloom::key_hash(&k0)];
+    let mut out = vec![None];
+    h_arc
+        .get_sorted_with_cache(
+            &keys_slice,
+            &hashes,
+            &[0],
+            Timestamp::new(10),
+            None,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    assert!(out[0].is_some());
+    assert_eq!(
+        cache.used_bytes(),
+        0,
+        "uncached format-2 get_sorted_with_cache must not insert chunks or metadata"
+    );
+
+    // Corrupt 1 bit in the evicted group directory on disk and confirm reload rejects it.
+    let raw = content(&vfs);
+    let footer_at = raw.len() - 64;
+    let props_off =
+        u64::from_le_bytes(raw[footer_at + 28..footer_at + 36].try_into().unwrap()) as usize;
+    let props_len =
+        u32::from_le_bytes(raw[footer_at + 36..footer_at + 40].try_into().unwrap()) as usize;
+    let dir_off = props_off + props_len;
+    let name = file_name(run.file.id, FileKind::Run);
+    assert!(vfs.corrupt_synced_bit(&name, dir_off + 2, 6));
+
+    let err = h_arc.groups().unwrap_err();
+    assert!(
+        matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("directory CRC")),
+        "expected directory CRC error on reload, got {err:?}"
+    );
 }

@@ -151,6 +151,12 @@ impl<'a> EntryRef<'a> {
 #[derive(Debug)]
 pub struct RunCursor {
     run: Arc<RunHandle>,
+    /// Block index hoisted once per cursor lifetime so block transitions avoid repeated cache
+    /// lookups (released when the cursor drops).
+    index: Arc<super::Index>,
+    /// Format-2 group directory hoisted once per cursor lifetime (`None` for non-grouped runs) so
+    /// isolated cursors do not re-read/re-decode the directory on every group transition.
+    dir: Option<Arc<super::GroupDir>>,
     /// Whether this cursor is a compaction's or GC rewrite's input, which reads without the
     /// cache.
     isolated: bool,
@@ -228,25 +234,35 @@ impl RunCursor {
 
     fn load_block(&mut self, b: usize) -> Result<Arc<Block>> {
         if !self.lazy_values || self.run.grouped() {
-            return self.run.block_for_cursor(b, self.isolated);
+            return self.run.block_for_cursor_with(
+                b,
+                self.isolated,
+                &self.index,
+                self.dir.as_deref(),
+            );
         }
         if self.ahead.front().is_some_and(|(at, _)| *at != b) {
             self.ahead.clear();
         }
-        if let Some(block) = self.run.block_if_cached(b) {
+        if let Some(block) = self.run.block_if_cached_with(b, &self.index) {
             self.ahead.pop_front();
             return Ok(block);
         }
         if self.ahead.is_empty() {
-            let ranges = self.run.read_block_span(b, self.span_max, &mut self.span)?;
+            let ranges =
+                self.run
+                    .read_block_span_with(b, self.span_max, &mut self.span, &self.index)?;
             self.span_max = (2 * self.span_max).min(self.span_cap);
             for (k, r) in ranges.into_iter().enumerate() {
                 self.ahead.push_back((b + k, r));
             }
         }
         match self.ahead.pop_front() {
-            Some((_, range)) => self.run.block_from(b, self.span[range].to_vec(), false),
-            None => self.run.block(b),
+            Some((_, range)) => {
+                self.run
+                    .block_from_with(b, self.span[range].to_vec(), false, &self.index)
+            }
+            None => self.run.block_with(b, &self.index),
         }
     }
 
@@ -266,8 +282,15 @@ impl RunCursor {
         lazy_values: bool,
         span_cap: usize,
     ) -> Result<Self> {
+        let index = run.load_index_as(!isolated)?;
+        let dir = if run.grouped() {
+            Some(run.load_dir_with_index(!isolated, Some(&index))?)
+        } else {
+            None
+        };
         let before = to.before();
         let span_cap = span_cap.max(16 * 1024);
+        let block_count = index.count;
         let mut c = Self {
             isolated,
             lazy_values,
@@ -275,8 +298,10 @@ impl RunCursor {
             span: Vec::new(),
             span_max: (64 * 1024).min(span_cap),
             span_cap,
-            block_index: run.index.count,
+            block_index: block_count,
             run,
+            index,
+            dir,
             block: None,
             pos: 0,
             row: std::cell::OnceCell::new(),
@@ -284,7 +309,7 @@ impl RunCursor {
             #[cfg(debug_assertions)]
             scanned: matches!(to, Seek::First).then_some(0),
         };
-        if let Some(b) = c.run.index.search(&before) {
+        if let Some(b) = c.index.search(&before) {
             let block = c.load_block(b)?;
             c.pos = block.search(&before);
             debug_assert!(c.pos < block.len(), "the block's last entry is not before");
@@ -348,7 +373,10 @@ impl RunCursor {
             _ => Ok(()),
         };
         self.refused = checked.is_err();
-        checked.map_err(|r| self.run.corrupt_block(self.block_index, r))
+        checked.map_err(|r| {
+            self.run
+                .corrupt_at(self.index.entry(self.block_index).offset, r)
+        })
     }
 
     /// Moves to the next entry (reading the next block when the current one ends). At the end
@@ -374,7 +402,7 @@ impl RunCursor {
         self.block = None;
         self.pos = 0;
         self.block_index += 1;
-        if self.block_index < self.run.index.count {
+        if self.block_index < self.index.count {
             self.block = Some(self.load_block(self.block_index)?);
             if !self.lazy_values {
                 self.check_value()?;
@@ -405,6 +433,13 @@ impl RunCursor {
     ///
     /// A block's `StorageCorrupted` or `Io`.
     pub fn seek_last(run: Arc<RunHandle>, upper: std::ops::Bound<&[u8]>) -> Result<Self> {
+        let index = run.load_index()?;
+        let dir = if run.grouped() {
+            Some(run.load_dir_with_index(true, Some(&index))?)
+        } else {
+            None
+        };
+        let block_count = index.count;
         let mut c = Self {
             isolated: false,
             lazy_values: false,
@@ -412,8 +447,10 @@ impl RunCursor {
             span: Vec::new(),
             span_max: 64 * 1024,
             span_cap: Self::DEFAULT_MAX_SPAN,
-            block_index: run.index.count,
+            block_index: block_count,
             run,
+            index,
+            dir,
             block: None,
             pos: 0,
             row: std::cell::OnceCell::new(),
@@ -421,17 +458,19 @@ impl RunCursor {
             #[cfg(debug_assertions)]
             scanned: None,
         };
-        if c.run.index.count == 0 {
+        if c.index.count == 0 {
             return Ok(c);
         }
         let target: Option<(usize, Option<usize>)> = match upper {
-            std::ops::Bound::Unbounded => Some((c.run.index.count - 1, None)),
+            std::ops::Bound::Unbounded => Some((c.index.count - 1, None)),
             std::ops::Bound::Included(hi) => {
                 let before = |k: &[u8], _ts: Timestamp| k <= hi;
-                match c.run.index.search(&before) {
-                    None => Some((c.run.index.count - 1, None)),
+                match c.index.search(&before) {
+                    None => Some((c.index.count - 1, None)),
                     Some(b) => {
-                        let block = c.run.block_for_cursor(b, false)?;
+                        let block =
+                            c.run
+                                .block_for_cursor_with(b, false, &c.index, c.dir.as_deref())?;
                         let p = block.search(&before);
                         if p > 0 {
                             c.block_index = b;
@@ -446,10 +485,12 @@ impl RunCursor {
             }
             std::ops::Bound::Excluded(hi) => {
                 let before = |k: &[u8], _ts: Timestamp| k < hi;
-                match c.run.index.search(&before) {
-                    None => Some((c.run.index.count - 1, None)),
+                match c.index.search(&before) {
+                    None => Some((c.index.count - 1, None)),
                     Some(b) => {
-                        let block = c.run.block_for_cursor(b, false)?;
+                        let block =
+                            c.run
+                                .block_for_cursor_with(b, false, &c.index, c.dir.as_deref())?;
                         let p = block.search(&before);
                         if p > 0 {
                             c.block_index = b;
@@ -464,7 +505,9 @@ impl RunCursor {
             }
         };
         if let Some((b, pos_opt)) = target {
-            let block = c.run.block_for_cursor(b, false)?;
+            let block = c
+                .run
+                .block_for_cursor_with(b, false, &c.index, c.dir.as_deref())?;
             debug_assert!(!block.is_empty(), "run blocks are non-empty");
             c.block_index = b;
             c.pos = pos_opt.unwrap_or(block.len() - 1);
@@ -498,7 +541,12 @@ impl RunCursor {
         self.pos = 0;
         if self.block_index > 0 {
             self.block_index -= 1;
-            let block = self.run.block_for_cursor(self.block_index, self.isolated)?;
+            let block = self.run.block_for_cursor_with(
+                self.block_index,
+                self.isolated,
+                &self.index,
+                self.dir.as_deref(),
+            )?;
             debug_assert!(!block.is_empty(), "run blocks are non-empty");
             self.pos = block.len() - 1;
             self.block = Some(block);

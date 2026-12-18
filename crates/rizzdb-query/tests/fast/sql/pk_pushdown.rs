@@ -1358,10 +1358,11 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     assert_eq!(rs.to_rows(), expected_exact);
     assert_eq!(stats.rows_fetched, 12);
     assert_eq!(prof.counter(Counter::RowsFetched), 12);
-    // Reading 12 rows of 3 small columns (`id`, `rating`, `in_stock`) without `big_pad` (260 B/row)
-    // and without scanning 384 rows' `in_stock` chunks stays tiny in file_read_bytes.
+    // Reading 12 rows of 3 small columns (`id`, `rating`, `in_stock`) without `big_pad` (260 B/row,
+    // ~520 KiB total) and without scanning 384 rows' `in_stock` chunks stays tiny in file_read_bytes
+    // (including ~40 KiB of cold evictable index/filter/directory metadata for ~135 tiny groups).
     assert!(
-        prof.counter(Counter::FileReadBytes) < 64 * 1024,
+        prof.counter(Counter::FileReadBytes) < 96 * 1024,
         "expected projected clean-prefilter fetch to skip wide column and full-chunk predicate reads, got {} bytes",
         prof.counter(Counter::FileReadBytes)
     );

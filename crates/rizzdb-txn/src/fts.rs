@@ -2225,7 +2225,8 @@ fn build_fts_shard_from_groups64(
     let mut builder = FtsBulkBuilder64::new();
     let mut doc_ids: Vec<u32> = Vec::new();
     for (run, g_idx) in groups {
-        let g = &run.groups()[*g_idx];
+        let dir = run.groups()?;
+        let g = &dir[*g_idx];
         crate::lsm::clean_group_doc_ids(run, *g_idx, g, &mut doc_ids)?;
         if doc_ids.is_empty() {
             continue;
@@ -2361,13 +2362,10 @@ pub(crate) fn build_fts_base_segment_with_cache(
     if let Some(lsm) = lsm_storage
         && let Some(runs) = lsm.clean_column_runs_at(at_ts, &unique_slots)
         && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
-        && runs
-            .iter()
-            .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
     {
         let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
         for run in runs {
-            for g_idx in 0..run.groups().len() {
+            for g_idx in 0..run.group_count() {
                 all_groups.push((std::sync::Arc::clone(&run), g_idx));
             }
         }

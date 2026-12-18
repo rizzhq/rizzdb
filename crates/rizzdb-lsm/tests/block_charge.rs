@@ -292,8 +292,9 @@ fn slow_chunk_charge_matches_its_allocation() {
     // 600 bytes, well above the slack.
     let (_vfs, h) = group_run_of(70_000, 65_536);
     let g = 0;
-    assert!(h.groups()[g].entries >= 65_536 && !h.groups()[g].clean);
-    assert!(!h.groups()[g].clean);
+    let groups = h.groups().unwrap();
+    assert!(groups[g].entries >= 65_536 && !groups[g].clean);
+    assert!(!groups[g].clean);
     let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
     ids.extend((0..5).map(ChunkId::Slot));
     for c in ids {
@@ -361,7 +362,7 @@ fn slow_row_read_cursor_holds_17_bytes_an_entry() {
     let (_vfs, h) = group_run_of(70_000, 65_536);
     let cache = std::sync::Arc::new(rizzdb_lsm::BlockCache::new(256 << 20));
     let h = std::sync::Arc::new(h.with_cache(cache));
-    let m = h.groups()[0].clone();
+    let m = h.groups().unwrap()[0].clone();
     let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
     ids.extend((0..m.slots).map(ChunkId::Slot));
     for c in ids {
