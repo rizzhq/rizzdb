@@ -3,7 +3,7 @@ id: ADR-0080
 title: "Explicit query context, one memory-reservation interface and byte-capped batches"
 status: accepted
 created: 2026-12-15
-issues: [ISS-cm08, ISS-d0dh, ISS-zsh6]
+issues: [ISS-cm08, ISS-d0dh, ISS-zsh6, ISS-49xd]
 ---
 
 # ADR-0080 — Explicit query context, one memory-reservation interface and byte-capped batches
@@ -115,3 +115,26 @@ the statement reaches storage through the transaction instead:
   holds no per-statement state. What remains are caches, properties of a thread (worker pool,
   engine gates) and opt-in diagnostic counters (`rizzdb_core::profile`, scan stats, ordered
   entries asked), which never change a result; the counters are not moved into the context.
+
+### 2026-12-18, ISS-49xd
+
+Blocking operators (sort, hash aggregate, `DISTINCT`/`UNION`, and hash join) now spill behind
+`Reservation::try_grow` (which calls `Resources::try_reserve` without latching
+`MemoryBudgetExceeded` on the statement) instead of failing when their state exceeds the query
+memory budget:
+
+- **VFS-backed spill files (`ADR-0011`).** `Txn::create_spill_file` / `Storage::create_spill_file`
+  allocate private `query-spill-<16hex>-<8hex>.tmp` files on the engine's `Vfs`. Rows are encoded
+  with `rizzdb_log::codec::{put_row, get_row}` into CRC-32C-checked framed chunks and streamed
+  back one chunk at a time. `Drop for SpillFile` deletes the file on completion, early `LIMIT`,
+  cancellation, or error; recovery sweeps any leftover `query-spill-*.tmp` files alongside
+  `txn-spill-*.tmp` (`is_query_spill_name`).
+- **Four spilling operators.** In-memory fast paths stay unchanged when state fits in the budget.
+  On `try_grow` refusal: sort flushes sorted runs and runs bounded fan-in K-way stable merges;
+  `DISTINCT`/`UNION` hash-partition emitted keys and remaining candidates (with recursive
+  re-partitioning and external sort-distinct fallback); `HashAggregate` (now streaming via
+  `Aggregate::fold -> Iterator`) spills partial `AggState`s and remaining rows by group-key hash
+  (with external sort-deduplication fallback for ungrouped/single-group `DISTINCT` aggregates);
+  and hash join runs Grace/partitioned hash join with recursive re-partitioning and chunked
+  block-nested-loop fallback for skewed single-key or cross-join partitions.
+

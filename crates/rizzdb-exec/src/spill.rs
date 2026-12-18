@@ -1,0 +1,678 @@
+//! Disk spill primitives for blocking query operators (`ADR-0080`):
+//!
+//! - [`RunSorter`] / [`SortedRowIter`]: external merge sort with bounded fan-in K-way stable
+//!   merging over VFS-backed [`SpillFile`]s.
+//! - [`SpilledDistinctIter`]: recursive hash-partitioned `DISTINCT` / `UNION` deduplication with
+//!   external sort-distinct fallback at max recursion depth.
+//! - [`hash_key_values`] / [`partition_of`]: canonical `SqlSetKey` hashing shared by distinct,
+//!   partitioned hash aggregate, and Grace hash join.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use rizzdb_core::ast::Order;
+use rizzdb_core::ctx::{Reservation, Resources};
+use rizzdb_core::query_memory::value_bytes;
+use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
+use rizzdb_txn::{OwnedSpillReader, SpillFile};
+
+use crate::kernels::FxHasher;
+use crate::select::{OUT_BATCH_ROWS, cmp_order};
+use crate::storage::Storage;
+
+/// Number of hash partitions per spill pass for partitioned distinct, aggregate, and hash join.
+pub(crate) const SPILL_PARTITIONS: usize = 32;
+
+/// Maximum runs merged simultaneously in one K-way merge pass.
+pub(crate) const MAX_MERGE_FANIN: usize = 16;
+
+/// Maximum recursive hash re-partitioning depth before falling back to sort or nested-loop.
+pub(crate) const MAX_PARTITION_DEPTH: usize = 4;
+
+/// Per-partition write buffer size (4 KiB × 32 partitions = 128 KiB max transient buffer).
+pub(crate) const PARTITION_WRITE_BUF: usize = 4 * 1024;
+
+/// Estimated heap bytes of one materialized `Vec<Value>` row.
+#[inline]
+pub(crate) fn row_bytes(row: &[Value]) -> usize {
+    row.iter().map(value_bytes).sum::<usize>() + 24
+}
+
+/// Canonical SQL hash of `vals` (using [`SqlSetKey`] so `-0.0 == 0.0`, `NaN == NaN`, and
+/// `Decimal` scale normalization agree with `HashSet<Vec<SqlSetKey>>`), mixed with `seed`.
+pub(crate) fn hash_key_values(vals: &[Value], seed: u64) -> u64 {
+    let mut h = FxHasher::default();
+    seed.hash(&mut h);
+    vals.len().hash(&mut h);
+    for v in vals {
+        SqlSetKeyRef(v).hash(&mut h);
+    }
+    splitmix64(h.finish() ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// Partition index in `0..partitions` for key `vals` at hash `seed`.
+#[inline]
+pub(crate) fn partition_of(vals: &[Value], seed: u64, partitions: usize) -> usize {
+    (hash_key_values(vals, seed) as usize) % partitions
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Borrowed wrapper hashing a [`Value`] identically to [`SqlSetKey`] without cloning.
+struct SqlSetKeyRef<'a>(&'a Value);
+
+impl Hash for SqlSetKeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        SqlSetKey(self.0.clone()).hash(state);
+    }
+}
+
+/// Compares two rows according to `sort`.
+#[inline]
+pub(crate) fn cmp_rows(a: &[Value], b: &[Value], sort: &[(usize, Order)]) -> Ordering {
+    for (pos, order) in sort {
+        let o = cmp_order(&a[*pos], &b[*pos], *order);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Packs `rows` (taking the first `types.len()` columns of each row) into a [`ResultBatch`].
+pub(crate) fn rows_to_batch(rows: &[Vec<Value>], types: &[DataType]) -> ResultBatch {
+    let mut cols: Vec<Column> = types
+        .iter()
+        .map(|t| Column::with_capacity(*t, rows.len()))
+        .collect();
+    for row in rows {
+        for (c, v) in cols.iter_mut().zip(row) {
+            c.push(v);
+        }
+    }
+    ResultBatch::new(cols)
+}
+
+/// Creates `count` lazy partition spill files with bounded write buffers (`None` if storage does
+/// not support spill).
+pub(crate) fn create_partition_files(
+    storage: &dyn Storage,
+    count: usize,
+) -> Option<Vec<SpillFile>> {
+    let first = storage.create_spill_file()?;
+    let mut out = Vec::with_capacity(count);
+    out.push(first.with_buffer_limit(PARTITION_WRITE_BUF));
+    for _ in 1..count {
+        out.push(
+            storage
+                .create_spill_file()
+                .expect("storage supports spill")
+                .with_buffer_limit(PARTITION_WRITE_BUF),
+        );
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// External merge sort (`RunSorter` / `SortedRowIter`)
+// ---------------------------------------------------------------------------
+
+/// Accumulates rows in memory up to the statement budget, flushing sorted runs to [`SpillFile`]s
+/// when `try_grow` refuses, then produces a stable [`SortedRowIter`] via multi-pass K-way merge.
+pub(crate) struct RunSorter<'a> {
+    sort: Vec<(usize, Order)>,
+    mem: Vec<Vec<Value>>,
+    runs: Vec<SpillFile>,
+    held: Reservation<'a>,
+    rc: &'a dyn Resources,
+    storage: &'a dyn Storage,
+}
+
+impl<'a> RunSorter<'a> {
+    /// Creates an empty run sorter ordered by `sort`.
+    pub(crate) fn new(
+        sort: Vec<(usize, Order)>,
+        rc: &'a dyn Resources,
+        storage: &'a dyn Storage,
+    ) -> Self {
+        Self {
+            sort,
+            mem: Vec::new(),
+            runs: Vec::new(),
+            held: Reservation::new(rc),
+            rc,
+            storage,
+        }
+    }
+
+    /// Pushes one row, spilling the current buffered run to disk if the memory reservation refuses.
+    pub(crate) fn push(&mut self, row: Vec<Value>) -> Result<()> {
+        let bytes = row_bytes(&row);
+        if self.held.try_grow(bytes)? {
+            self.mem.push(row);
+            return Ok(());
+        }
+        if !self.mem.is_empty() && self.storage.create_spill_file().is_some() {
+            self.flush_run()?;
+            // Now reserve for this row in the fresh buffer; if a single row exceeds the entire
+            // budget, `grow` reports `MemoryBudgetExceeded`.
+            self.held.grow(bytes)?;
+            self.mem.push(row);
+            return Ok(());
+        }
+        // Unspillable storage or even the very first row does not fit in the budget.
+        self.held.grow(bytes)?;
+        self.mem.push(row);
+        Ok(())
+    }
+
+    /// Flushes the buffered run to disk if remaining statement memory is below `bytes`, leaving
+    /// headroom so the next upstream scan batch does not trip `MemoryBudgetExceeded`.
+    pub(crate) fn ensure_headroom(&mut self, bytes: usize) -> Result<()> {
+        if bytes > 0
+            && !self.mem.is_empty()
+            && self.storage.create_spill_file().is_some()
+            && self.rc.remaining_bytes().is_some_and(|rem| rem < bytes)
+        {
+            self.flush_run()?;
+        }
+        Ok(())
+    }
+
+    fn flush_run(&mut self) -> Result<()> {
+        if self.mem.is_empty() {
+            return Ok(());
+        }
+        self.rc.check_cancel()?;
+        let sort = &self.sort;
+        self.mem.sort_by(|a, b| cmp_rows(a, b, sort));
+        let mut sf = self
+            .storage
+            .create_spill_file()
+            .expect("spill support checked");
+        for row in self.mem.drain(..) {
+            sf.append_row(&row)?;
+        }
+        sf.finish_write()?;
+        self.runs.push(sf);
+        self.mem.shrink_to_fit();
+        self.held.clear();
+        Ok(())
+    }
+
+    /// Like [`Self::finish`], always flushing to disk so the returned iterator holds zero query
+    /// reservation bytes while subsequent sorters run sequentially.
+    pub(crate) fn finish_on_disk(mut self) -> Result<SortedRowIter<'a>> {
+        self.rc.check_cancel()?;
+        if self.runs.is_empty() && self.mem.is_empty() {
+            return Ok(SortedRowIter::InMemory {
+                rows: Vec::new().into_iter(),
+                _held: self.held,
+            });
+        }
+        self.flush_run()?;
+        self.finish()
+    }
+
+    /// Finishes sorting and returns a streaming iterator of rows in stable sort order.
+    pub(crate) fn finish(mut self) -> Result<SortedRowIter<'a>> {
+        self.rc.check_cancel()?;
+        if self.runs.is_empty() {
+            let sort = &self.sort;
+            self.mem.sort_by(|a, b| cmp_rows(a, b, sort));
+            return Ok(SortedRowIter::InMemory {
+                rows: self.mem.into_iter(),
+                _held: self.held,
+            });
+        }
+        self.flush_run()?;
+
+        // Multi-pass bounded fan-in merge until at most `MAX_MERGE_FANIN` runs remain.
+        let mut runs = self.runs;
+        while runs.len() > MAX_MERGE_FANIN {
+            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+            let mut it = runs.into_iter();
+            loop {
+                let group: Vec<SpillFile> = it.by_ref().take(MAX_MERGE_FANIN).collect();
+                if group.is_empty() {
+                    break;
+                }
+                if group.len() == 1 {
+                    next_runs.extend(group);
+                    continue;
+                }
+                let mut merged = self
+                    .storage
+                    .create_spill_file()
+                    .expect("spill support checked");
+                let mut iter = KWayMerge::new(group, self.sort.clone(), self.rc)?;
+                while let Some(row) = iter.next_row()? {
+                    merged.append_row(&row)?;
+                }
+                merged.finish_write()?;
+                next_runs.push(merged);
+            }
+            runs = next_runs;
+        }
+
+        let merge = KWayMerge::new(runs, self.sort, self.rc)?;
+        Ok(SortedRowIter::Merged(Box::new(merge)))
+    }
+}
+
+/// Streaming iterator of rows in stable sort order (either in-memory or K-way merged from disk).
+pub(crate) enum SortedRowIter<'a> {
+    InMemory {
+        rows: std::vec::IntoIter<Vec<Value>>,
+        _held: Reservation<'a>,
+    },
+    Merged(Box<KWayMerge<'a>>),
+}
+
+impl Iterator for SortedRowIter<'_> {
+    type Item = Result<Vec<Value>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::InMemory { rows, .. } => rows.next().map(Ok),
+            Self::Merged(m) => m.next_row().transpose(),
+        }
+    }
+}
+
+/// Stable K-way min-heap merge over finalized sorted [`SpillFile`]s.
+pub(crate) struct KWayMerge<'a> {
+    readers: Vec<OwnedSpillReader>,
+    heap: BinaryHeap<MergeEntry>,
+    sort: std::sync::Arc<[(usize, Order)]>,
+    rc: &'a dyn Resources,
+    emitted: u64,
+}
+
+struct MergeEntry {
+    row: Vec<Value>,
+    run_idx: usize,
+    sort: std::sync::Arc<[(usize, Order)]>,
+}
+
+impl PartialEq for MergeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.run_idx == other.run_idx
+            && cmp_rows(&self.row, &other.row, &self.sort) == Ordering::Equal
+    }
+}
+
+impl Eq for MergeEntry {}
+
+impl PartialOrd for MergeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MergeEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so `BinaryHeap` pops the smallest row (and lowest `run_idx` on ties
+        // for stability).
+        cmp_rows(&other.row, &self.row, &self.sort).then_with(|| other.run_idx.cmp(&self.run_idx))
+    }
+}
+
+impl<'a> KWayMerge<'a> {
+    fn new(runs: Vec<SpillFile>, sort: Vec<(usize, Order)>, rc: &'a dyn Resources) -> Result<Self> {
+        let sort: std::sync::Arc<[(usize, Order)]> = sort.into();
+        let mut readers = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len());
+        for (run_idx, sf) in runs.into_iter().enumerate() {
+            let mut r = sf.into_reader()?;
+            if let Some(row) = r.next_row()? {
+                heap.push(MergeEntry {
+                    row,
+                    run_idx,
+                    sort: std::sync::Arc::clone(&sort),
+                });
+            }
+            readers.push(r);
+        }
+        Ok(Self {
+            readers,
+            heap,
+            sort,
+            rc,
+            emitted: 0,
+        })
+    }
+
+    fn next_row(&mut self) -> Result<Option<Vec<Value>>> {
+        if self.emitted.is_multiple_of(256) {
+            self.rc.check_cancel()?;
+        }
+        let Some(entry) = self.heap.pop() else {
+            return Ok(None);
+        };
+        let run_idx = entry.run_idx;
+        if let Some(next_row) = self.readers[run_idx].next_row()? {
+            self.heap.push(MergeEntry {
+                row: next_row,
+                run_idx,
+                sort: std::sync::Arc::clone(&self.sort),
+            });
+        }
+        self.emitted += 1;
+        Ok(Some(entry.row))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spilling hash-partitioned `DISTINCT` / `UNION` (`SpilledDistinctIter`)
+// ---------------------------------------------------------------------------
+
+/// Encodes a tagged distinct record into `sf`: `[Bool(already_emitted), cols...]`.
+fn write_distinct_record(sf: &mut SpillFile, emitted: bool, cols: &[Value]) -> Result<()> {
+    let mut rec = Vec::with_capacity(cols.len() + 1);
+    rec.push(Value::Bool(emitted));
+    rec.extend_from_slice(cols);
+    sf.append_row(&rec)
+}
+
+/// Active work item for [`SpilledDistinctIter`].
+enum DistinctPart<'a> {
+    /// Streaming rows from one hash partition while inserting into an in-memory `HashSet`.
+    Hash {
+        reader: OwnedSpillReader,
+        seen: HashSet<Vec<SqlSetKey>>,
+        held: Reservation<'a>,
+        depth: usize,
+    },
+    /// Max-depth external sort-distinct fallback over one partition (`O(1)` RAM).
+    Sorted {
+        rows: SortedRowIter<'a>,
+        last_key: Option<Vec<SqlSetKey>>,
+    },
+}
+
+/// Streaming iterator finishing a `SELECT DISTINCT` or `UNION` deduplication after spilling to
+/// disk (`ADR-0080`).
+///
+/// Each partition file contains all `already_emitted = true` keys first (from earlier in-memory
+/// emission) followed by candidate rows (`already_emitted = false`). Partitions are processed
+/// lazily one at a time, recursively re-partitioned on overflow, and fall back to external
+/// sort-distinct at [`MAX_PARTITION_DEPTH`].
+pub(crate) struct SpilledDistinctIter<'a> {
+    visible: usize,
+    types: Vec<DataType>,
+    pending: Vec<(SpillFile, usize)>,
+    current: Option<DistinctPart<'a>>,
+    rc: &'a dyn Resources,
+    storage: &'a dyn Storage,
+}
+
+impl<'a> SpilledDistinctIter<'a> {
+    /// Partitions `emitted_keys` (already yielded in memory), `buffered_rows` (rows from the
+    /// triggering batch that have not yet been emitted), and all remaining batches from
+    /// `remaining` into `SPILL_PARTITIONS` spill files.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        visible: usize,
+        types: Vec<DataType>,
+        emitted_keys: HashSet<Vec<SqlSetKey>>,
+        buffered_rows: Vec<Vec<Value>>,
+        remaining: &mut dyn Iterator<Item = Result<ResultBatch>>,
+        rc: &'a dyn Resources,
+        storage: &'a dyn Storage,
+    ) -> Result<Self> {
+        let mut parts = create_partition_files(storage, SPILL_PARTITIONS)
+            .expect("spill support checked by caller");
+
+        // 1. Write all already-emitted keys first so every partition sees them before candidates.
+        for key in emitted_keys {
+            let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
+            let p = partition_of(&vals, 0, SPILL_PARTITIONS);
+            write_distinct_record(&mut parts[p], true, &vals)?;
+        }
+
+        // 2. Write buffered rows from the current batch.
+        for row in buffered_rows {
+            let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
+            write_distinct_record(&mut parts[p], false, &row)?;
+        }
+
+        // 3. Drain remaining input batches into partitions.
+        for batch in remaining {
+            rc.check_cancel()?;
+            let batch = batch?;
+            for i in 0..batch.len() {
+                let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+                let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
+                write_distinct_record(&mut parts[p], false, &row)?;
+            }
+        }
+
+        let mut pending = Vec::new();
+        for mut sf in parts {
+            sf.finish_write()?;
+            if !sf.is_empty() {
+                pending.push((sf, 1));
+            }
+        }
+        // Reverse so `pop()` visits partition 0 first.
+        pending.reverse();
+
+        Ok(Self {
+            visible,
+            types,
+            pending,
+            current: None,
+            rc,
+            storage,
+        })
+    }
+
+    fn open_next_partition(&mut self) -> Result<bool> {
+        let Some((sf, depth)) = self.pending.pop() else {
+            return Ok(false);
+        };
+        let reader = sf.into_reader()?;
+        self.current = Some(DistinctPart::Hash {
+            reader,
+            seen: HashSet::new(),
+            held: Reservation::new(self.rc),
+            depth,
+        });
+        Ok(true)
+    }
+
+    /// Re-partitions an overflowing hash partition into sub-partitions (or falls back to
+    /// external sort-distinct at `MAX_PARTITION_DEPTH`).
+    fn repartition_current(
+        &mut self,
+        seen: HashSet<Vec<SqlSetKey>>,
+        mut reader: OwnedSpillReader,
+        trigger_emitted: bool,
+        trigger_row: Vec<Value>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_PARTITION_DEPTH {
+            // Sort by key columns ascending, then `already_emitted` DESC (`true` before `false`,
+            // so `Value::Bool(true) > Value::Bool(false)` -> `Order::Desc` places already-emitted
+            // keys before candidates for identical keys!).
+            let mut sort: Vec<(usize, Order)> =
+                (1..=self.visible).map(|pos| (pos, Order::Asc)).collect();
+            sort.push((0, Order::Desc));
+            let mut sorter = RunSorter::new(sort, self.rc, self.storage);
+            for key in seen {
+                let mut rec = Vec::with_capacity(self.visible + 1);
+                rec.push(Value::Bool(true));
+                rec.extend(key.into_iter().map(|k| k.0));
+                sorter.push(rec)?;
+            }
+            let mut trig = Vec::with_capacity(trigger_row.len() + 1);
+            trig.push(Value::Bool(trigger_emitted));
+            trig.extend(trigger_row);
+            sorter.push(trig)?;
+            while let Some(rec) = reader.next_row()? {
+                self.rc.check_cancel()?;
+                sorter.push(rec)?;
+            }
+            let rows = sorter.finish()?;
+            self.current = Some(DistinctPart::Sorted {
+                rows,
+                last_key: None,
+            });
+            return Ok(());
+        }
+
+        let seed = depth as u64;
+        let mut parts =
+            create_partition_files(self.storage, SPILL_PARTITIONS).expect("spill support checked");
+        for key in seen {
+            let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
+            let p = partition_of(&vals, seed, SPILL_PARTITIONS);
+            write_distinct_record(&mut parts[p], true, &vals)?;
+        }
+        let p_trig = partition_of(&trigger_row[..self.visible], seed, SPILL_PARTITIONS);
+        write_distinct_record(&mut parts[p_trig], trigger_emitted, &trigger_row)?;
+        while let Some(rec) = reader.next_row()? {
+            self.rc.check_cancel()?;
+            let emitted = matches!(rec.first(), Some(Value::Bool(true)));
+            let row = &rec[1..];
+            let p = partition_of(&row[..self.visible], seed, SPILL_PARTITIONS);
+            write_distinct_record(&mut parts[p], emitted, row)?;
+        }
+
+        let mut non_empty = 0usize;
+        let mut sub = Vec::new();
+        for mut sf in parts {
+            sf.finish_write()?;
+            if !sf.is_empty() {
+                non_empty += 1;
+                sub.push((sf, depth + 1));
+            }
+        }
+        // If every row hashed into a single bucket (all identical keys or collision), jump
+        // directly to max depth on the next pop so we don't spin through intermediate depths.
+        if non_empty == 1 {
+            sub[0].1 = MAX_PARTITION_DEPTH;
+        }
+        sub.reverse();
+        self.pending.extend(sub);
+        self.current = None;
+        Ok(())
+    }
+
+    fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
+        let mut out_rows: Vec<Vec<Value>> = Vec::new();
+        loop {
+            self.rc.check_cancel()?;
+            if self.current.is_none() && !self.open_next_partition()? {
+                break;
+            }
+            match self.current.take().expect("opened above") {
+                DistinctPart::Hash {
+                    mut reader,
+                    mut seen,
+                    mut held,
+                    depth,
+                } => {
+                    let mut overflow: Option<(bool, Vec<Value>)> = None;
+                    let mut eof = false;
+                    while out_rows.len() < OUT_BATCH_ROWS {
+                        let Some(rec) = reader.next_row()? else {
+                            eof = true;
+                            break;
+                        };
+                        let emitted = matches!(rec.first(), Some(Value::Bool(true)));
+                        let row: Vec<Value> = rec.into_iter().skip(1).collect();
+                        let key: Vec<SqlSetKey> =
+                            row[..self.visible].iter().cloned().map(SqlSetKey).collect();
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        let bytes = row_bytes(&row[..self.visible]);
+                        if !held.try_grow(bytes)? {
+                            if seen.is_empty() {
+                                // Single key exceeds entire query budget.
+                                held.grow(bytes)?;
+                            }
+                            overflow = Some((emitted, row));
+                            break;
+                        }
+                        seen.insert(key);
+                        if !emitted {
+                            out_rows.push(row);
+                        }
+                    }
+                    if let Some((trig_emitted, trig_row)) = overflow {
+                        drop(held);
+                        self.repartition_current(seen, reader, trig_emitted, trig_row, depth)?;
+                        if !out_rows.is_empty() {
+                            return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                        }
+                        continue;
+                    }
+                    if !eof {
+                        self.current = Some(DistinctPart::Hash {
+                            reader,
+                            seen,
+                            held,
+                            depth,
+                        });
+                    }
+                    if !out_rows.is_empty() {
+                        return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                    }
+                }
+                DistinctPart::Sorted {
+                    mut rows,
+                    mut last_key,
+                } => {
+                    let mut eof = false;
+                    while out_rows.len() < OUT_BATCH_ROWS {
+                        let Some(rec) = rows.next() else {
+                            eof = true;
+                            break;
+                        };
+                        let rec = rec?;
+                        let emitted = matches!(rec.first(), Some(Value::Bool(true)));
+                        let row: Vec<Value> = rec.into_iter().skip(1).collect();
+                        let key: Vec<SqlSetKey> =
+                            row[..self.visible].iter().cloned().map(SqlSetKey).collect();
+                        if last_key.as_ref() == Some(&key) {
+                            continue;
+                        }
+                        last_key = Some(key);
+                        if !emitted {
+                            out_rows.push(row);
+                        }
+                    }
+                    if !eof {
+                        self.current = Some(DistinctPart::Sorted { rows, last_key });
+                    }
+                    if !out_rows.is_empty() {
+                        return Ok(Some(rows_to_batch(&out_rows, &self.types)));
+                    }
+                }
+            }
+        }
+        if out_rows.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(rows_to_batch(&out_rows, &self.types)))
+        }
+    }
+}
+
+impl Iterator for SpilledDistinctIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_batch().transpose()
+    }
+}

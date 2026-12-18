@@ -31,6 +31,7 @@ pub mod meter;
 mod regex;
 mod rules;
 mod select;
+mod spill;
 pub mod storage;
 mod subquery;
 pub mod vector;

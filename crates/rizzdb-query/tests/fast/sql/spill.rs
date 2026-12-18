@@ -1,0 +1,480 @@
+//! Spilling execution tests (`ADR-0080`): external merge sort, partitioned `DISTINCT` / `UNION`,
+//! partitioned/sorted `HashAggregate`, and Grace hash join with recursive re-partitioning and
+//! chunked block-nested-loop skew fallback.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rizzdb_core::profile::{Counter, capture};
+use rizzdb_core::{Error, Value};
+use rizzdb_log::{SimVfs, Vfs};
+use rizzdb_query::{QueryMemoryPool, Statement, StreamItem, execute_sql, prepare_sql};
+use rizzdb_txn::{Engine, EngineConfig};
+
+use super::query_rows;
+
+/// Streams all rows of `sql` under `pool` using `PreparedSql::stream_query` (bounded memory even
+/// when total output exceeds `pool`), returning `(rows, spill_bytes, spill_files)`.
+fn stream_under_pool(
+    engine: &Engine,
+    pool: &Arc<QueryMemoryPool>,
+    sql: &str,
+) -> (Vec<Vec<Value>>, u64, u64) {
+    let prep = prepare_sql(sql).unwrap_or_else(|e| panic!("prepare failed for {sql}: {e}"));
+    let st = Arc::new(Statement::new().metered(Some(pool)));
+    let ro = engine.begin_read_only();
+    let mut rows = Vec::new();
+    let (res, prof) = capture(|| {
+        st.run(&ro, || {
+            prep.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(batch) = item {
+                    for i in 0..batch.len() {
+                        rows.push(batch.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+    });
+    drop(ro);
+    res.unwrap_or_else(|e| panic!("stream failed for {sql}: {e}"));
+    assert_eq!(pool.used(), 0, "pool leaked bytes on {sql}");
+    (
+        rows,
+        prof.counter(Counter::SpillBytes),
+        prof.counter(Counter::SpillFiles),
+    )
+}
+
+fn insert_chunked(engine: &Engine, table: &str, vals: &[String]) {
+    for chunk in vals.chunks(1000) {
+        execute_sql(
+            engine,
+            &format!("INSERT INTO {table} VALUES {}", chunk.join(", ")),
+        )
+        .expect("chunked insert");
+    }
+}
+
+fn assert_no_query_spill_files(vfs: &SimVfs, label: &str) {
+    let leftover: Vec<String> = vfs
+        .list()
+        .expect("vfs list")
+        .into_iter()
+        .filter(|n| rizzdb_log::checkpoint::is_query_spill_name(n))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "{label}: leftover query spill files on VFS: {leftover:?}"
+    );
+}
+
+fn sort_rows_canonical(rows: &mut [Vec<Value>]) {
+    rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+}
+
+fn setup_docs(seed: u64) -> (Arc<SimVfs>, Engine) {
+    let vfs = Arc::new(SimVfs::new(seed));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE docs (id INT PRIMARY KEY, k INT, body TEXT NOT NULL)",
+    )
+    .expect("create docs");
+    let pad = "d".repeat(72);
+    let mut vals = Vec::with_capacity(6000);
+    // 6,000 rows with 3,000 distinct `(k, body)` pairs (~680 KiB unique keys > 256 KiB free + 256 KiB pool).
+    for i in 0..6000_i64 {
+        let key = i % 3000;
+        let k_sql = if key == 0 {
+            "NULL".to_owned()
+        } else {
+            key.to_string()
+        };
+        vals.push(format!("({i}, {k_sql}, 'body-{key:04}-{pad}')"));
+    }
+    insert_chunked(&engine, "docs", &vals);
+    (vfs, engine)
+}
+
+fn setup_events(seed: u64) -> (Arc<SimVfs>, Engine) {
+    let vfs = Arc::new(SimVfs::new(seed));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE events (id INT PRIMARY KEY, grp TEXT, val INT, amt DECIMAL(10, 2), tag TEXT NOT NULL)",
+    )
+    .expect("create events");
+    let pad = "a".repeat(56);
+    let mut vals = Vec::with_capacity(5000);
+    // 5,000 rows across 2,500 distinct groups (> 256 KiB free + 384 KiB pool).
+    for i in 0..5000_i64 {
+        let g = i % 2500;
+        let grp_sql = if g == 0 {
+            "NULL".to_owned()
+        } else {
+            format!("'grp-{g:04}-{pad}'")
+        };
+        let v = if i % 17 == 0 {
+            "NULL".to_owned()
+        } else {
+            ((i * 7) % 90).to_string()
+        };
+        let tag = format!("t{:04}-{pad}", i % 2400);
+        vals.push(format!(
+            "({i}, {grp_sql}, {v}, DECIMAL '{}.25', '{tag}')",
+            (i % 40) + 1
+        ));
+    }
+    insert_chunked(&engine, "events", &vals);
+    (vfs, engine)
+}
+
+fn setup_join_tables(seed: u64, with_m: bool) -> (Arc<SimVfs>, Engine) {
+    let vfs = Arc::new(SimVfs::new(seed));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).expect("create engine");
+    let tables: &[&str] = if with_m {
+        &["l", "r", "m"]
+    } else {
+        &["l", "r"]
+    };
+    for tbl in tables {
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE {tbl} (id INT PRIMARY KEY, k INT, score INT, pad TEXT NOT NULL)"
+            ),
+        )
+        .expect("create join table");
+    }
+    let pad = "j".repeat(64);
+    let l_vals: Vec<String> = (0..4500_i64)
+        .map(|i| {
+            let k = if i % 25 == 0 {
+                "NULL".to_owned()
+            } else {
+                (i % 2500).to_string()
+            };
+            format!("({i}, {k}, {}, 'L-{i:04}-{pad}')", i % 10)
+        })
+        .collect();
+    let r_vals: Vec<String> = (0..4500_i64)
+        .map(|i| {
+            let k = if i % 29 == 0 {
+                "NULL".to_owned()
+            } else {
+                ((i + 40) % 2600).to_string()
+            };
+            format!("({i}, {k}, {}, 'R-{i:04}-{pad}')", i % 10)
+        })
+        .collect();
+    insert_chunked(&engine, "l", &l_vals);
+    insert_chunked(&engine, "r", &r_vals);
+    if with_m {
+        let m_vals: Vec<String> = (0..4500_i64)
+            .map(|i| format!("({i}, {}, {}, 'M-{i:04}-{pad}')", i % 2400, i % 10))
+            .collect();
+        insert_chunked(&engine, "m", &m_vals);
+    }
+    (vfs, engine)
+}
+
+#[test]
+fn sort_spills_multi_pass_matches_in_memory_and_cleans_up_files() {
+    let vfs = Arc::new(SimVfs::new(4901));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, grp INT, score INT, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "p".repeat(64);
+    let mut vals = Vec::with_capacity(6000);
+    for i in 0..6000_i64 {
+        let grp = if i % 19 == 0 {
+            "NULL".to_owned()
+        } else {
+            ((i * 37) % 17).to_string()
+        };
+        let score = if i % 23 == 0 {
+            "NULL".to_owned()
+        } else {
+            ((i * 13) % 50).to_string()
+        };
+        vals.push(format!("({i}, {grp}, {score}, '{i:04}-{pad}')"));
+    }
+    insert_chunked(&engine, "items", &vals);
+
+    let pool = QueryMemoryPool::new(256 * 1024);
+    for sql in [
+        "SELECT id, grp, score, pad FROM items ORDER BY grp ASC NULLS FIRST, score DESC NULLS LAST, id ASC",
+        "SELECT id, grp, pad FROM items ORDER BY score DESC NULLS FIRST, id DESC LIMIT 25 OFFSET 10",
+    ] {
+        let expected = query_rows(&engine, sql);
+        let (got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        assert_eq!(got, expected, "mismatch on {sql}");
+        assert!(
+            spill_bytes > 0 && spill_files > 0,
+            "expected sort to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+        );
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn distinct_spills_and_cleans_up_on_early_limit() {
+    let (vfs, engine) = setup_docs(4902);
+    let pool = QueryMemoryPool::new(256 * 1024);
+
+    let sql = "SELECT DISTINCT k, body FROM docs";
+    let mut expected = query_rows(&engine, sql);
+    let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+    sort_rows_canonical(&mut expected);
+    sort_rows_canonical(&mut got);
+    assert_eq!(got, expected);
+    assert!(
+        spill_bytes > 0 && spill_files > 0,
+        "expected distinct to spill: bytes={spill_bytes}, files={spill_files}"
+    );
+    assert_no_query_spill_files(&vfs, sql);
+
+    let (got_lim, spill_bytes, _) = stream_under_pool(
+        &engine,
+        &pool,
+        "SELECT DISTINCT k, body FROM docs ORDER BY k ASC NULLS FIRST LIMIT 15",
+    );
+    assert_eq!(got_lim.len(), 15);
+    assert!(spill_bytes > 0);
+    assert_no_query_spill_files(&vfs, "distinct early limit");
+}
+
+#[test]
+fn union_spills_with_trailing_union_all() {
+    let (vfs, engine) = setup_docs(4903);
+    let pool = QueryMemoryPool::new(256 * 1024);
+    let sql = "SELECT k, body FROM docs WHERE id < 4000 \
+               UNION SELECT k, body FROM docs WHERE id >= 2000 \
+               UNION ALL SELECT k, body FROM docs WHERE id < 10";
+    let mut expected = query_rows(&engine, sql);
+    let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+    sort_rows_canonical(&mut expected);
+    sort_rows_canonical(&mut got);
+    assert_eq!(got, expected);
+    assert!(
+        spill_bytes > 0 && spill_files > 0,
+        "expected union to spill: bytes={spill_bytes}, files={spill_files}"
+    );
+    assert_no_query_spill_files(&vfs, sql);
+}
+
+#[test]
+fn aggregate_spills_columnar_and_streaming_output() {
+    let (vfs, engine) = setup_events(4904);
+    let pool = QueryMemoryPool::new(384 * 1024);
+    let sql = "SELECT grp, COUNT(*), COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val), SUM(amt), AVG(amt) \
+               FROM events GROUP BY grp";
+    let mut expected = query_rows(&engine, sql);
+    let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+    sort_rows_canonical(&mut expected);
+    sort_rows_canonical(&mut got);
+    assert_eq!(got, expected);
+    assert!(
+        spill_bytes > 0 && spill_files > 0,
+        "expected grouped aggregate to spill: bytes={spill_bytes}, files={spill_files}"
+    );
+    assert_no_query_spill_files(&vfs, sql);
+}
+
+#[test]
+fn aggregate_spills_distinct_string_agg_and_ungrouped() {
+    let (vfs, engine) = setup_events(4905);
+    let pool = QueryMemoryPool::new(384 * 1024);
+    for sql in [
+        "SELECT grp, COUNT(DISTINCT val), SUM(DISTINCT val), AVG(DISTINCT val), STRING_AGG(tag, ',') \
+         FROM events GROUP BY grp",
+        "SELECT COUNT(*), COUNT(DISTINCT tag), SUM(DISTINCT val), AVG(DISTINCT val) FROM events",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "mismatch on {sql}");
+        assert!(
+            spill_bytes > 0 && spill_files > 0,
+            "expected aggregate to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+        );
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn aggregate_spills_skewed_single_group_sorted_fallback() {
+    let vfs = Arc::new(SimVfs::new(4906));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE skew_agg (id INT PRIMARY KEY, grp INT NOT NULL, tok TEXT NOT NULL)",
+    )
+    .unwrap();
+    let skew_pad = "s".repeat(88);
+    let skew_vals: Vec<String> = (0..5500_i64)
+        .map(|i| format!("({i}, 1, 'tok-{:04}-{skew_pad}')", i % 4500))
+        .collect();
+    insert_chunked(&engine, "skew_agg", &skew_vals);
+
+    let pool = QueryMemoryPool::new(384 * 1024);
+    let sql = "SELECT grp, COUNT(*), COUNT(DISTINCT tok) FROM skew_agg GROUP BY grp";
+    let expected = query_rows(&engine, sql);
+    let (got, spill_bytes, _) = stream_under_pool(&engine, &pool, sql);
+    assert_eq!(got, expected);
+    assert!(spill_bytes > 0);
+    assert_no_query_spill_files(&vfs, "skewed single-group aggregate");
+}
+
+#[test]
+fn hash_join_spills_inner_and_left() {
+    let (vfs, engine) = setup_join_tables(4907, false);
+    let pool = QueryMemoryPool::new(256 * 1024);
+    for sql in [
+        "SELECT l.id, r.id, l.pad, r.pad FROM l INNER JOIN r ON l.k = r.k AND l.score <= r.score",
+        "SELECT l.id, r.id, r.pad FROM l LEFT JOIN r ON l.k = r.k AND l.score = r.score",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "mismatch on {sql}");
+        assert!(
+            spill_bytes > 0 && spill_files > 0,
+            "expected hash join to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+        );
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn hash_join_spills_semi_anti_and_three_way() {
+    let (vfs, engine) = setup_join_tables(4908, true);
+    let pool = QueryMemoryPool::new(256 * 1024);
+    for sql in [
+        "SELECT l.id, l.pad FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.score >= l.score)",
+        "SELECT l.id, l.pad FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.score = l.score)",
+        "SELECT l.id, r.id, m.id FROM l JOIN r ON l.k = r.k JOIN m ON r.k = m.k WHERE l.score = 3",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "mismatch on {sql}");
+        assert!(
+            spill_bytes > 0 && spill_files > 0,
+            "expected hash join to spill on {sql}: bytes={spill_bytes}, files={spill_files}"
+        );
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn hash_join_spills_skewed_single_key_bnl() {
+    let vfs = Arc::new(SimVfs::new(4909));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    for tbl in ["sk_l", "sk_r"] {
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, k INT, v INT, pad TEXT NOT NULL)"),
+        )
+        .unwrap();
+    }
+    let pad = "j".repeat(64);
+    let sk_l_vals: Vec<String> = (0..4500_i64)
+        .map(|i| {
+            let k = if i < 25 {
+                "42".to_owned()
+            } else if i < 35 {
+                "99".to_owned()
+            } else if i < 40 {
+                "NULL".to_owned()
+            } else {
+                (1000 + i).to_string()
+            };
+            format!("({i}, {k}, {}, 'SL-{i:04}-{pad}')", i % 5)
+        })
+        .collect();
+    let sk_r_vals: Vec<String> = (0..4500_i64)
+        .map(|i| format!("({i}, 42, {}, 'SR-{i:04}-{pad}')", i % 7))
+        .collect();
+    insert_chunked(&engine, "sk_l", &sk_l_vals);
+    insert_chunked(&engine, "sk_r", &sk_r_vals);
+
+    let pool = QueryMemoryPool::new(256 * 1024);
+    for sql in [
+        "SELECT sk_l.id, sk_r.id, sk_l.pad, sk_r.pad FROM sk_l INNER JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
+        "SELECT sk_l.id, sk_r.id, sk_r.pad FROM sk_l LEFT JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
+        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) > 0)",
+        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND NOT EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) > 0)",
+    ] {
+        let mut expected = query_rows(&engine, sql);
+        let (mut got, spill_bytes, _) = stream_under_pool(&engine, &pool, sql);
+        sort_rows_canonical(&mut expected);
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "skewed join mismatch on {sql}");
+        assert!(spill_bytes > 0, "expected skewed join to spill on {sql}");
+        assert_no_query_spill_files(&vfs, sql);
+    }
+}
+
+#[test]
+fn spill_cleans_up_on_cancellation_and_recovery_sweeps_orphaned_query_spill_files() {
+    let vfs = Arc::new(SimVfs::new(4910));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE big (id INT PRIMARY KEY, pad TEXT NOT NULL)",
+    )
+    .unwrap();
+    let pad = "c".repeat(72);
+    let vals: Vec<String> = (0..5000_i64)
+        .map(|i| format!("({i}, '{i:04}-{pad}')"))
+        .collect();
+    insert_chunked(&engine, "big", &vals);
+
+    let pool = QueryMemoryPool::new(256 * 1024);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let st = Arc::new(
+        Statement::new()
+            .metered(Some(&pool))
+            .with_cancel_flag(cancel.clone()),
+    );
+    let prep = prepare_sql("SELECT id, pad FROM big ORDER BY pad DESC").unwrap();
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || {
+            prep.stream_query(&ro, &[], |item| {
+                if matches!(item, StreamItem::Batch(_)) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        })
+        .unwrap_err();
+    drop(ro);
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+    assert_eq!(pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "cancelled spilling sort");
+
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let orphan = "query-spill-0123456789abcdef-00000001.tmp";
+    {
+        let mut f = vfs.create(orphan).unwrap();
+        f.append(b"orphaned-spill-data").unwrap();
+        f.sync().unwrap();
+    }
+    assert!(vfs.list().unwrap().contains(&orphan.to_owned()));
+    let reopened = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+    assert_no_query_spill_files(&vfs, "recovery sweep of orphaned query-spill file");
+    drop(reopened);
+}

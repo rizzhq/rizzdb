@@ -279,6 +279,13 @@ pub trait Storage {
     fn is_read_only(&self) -> bool {
         true
     }
+
+    /// Creates a private VFS-backed temporary spill file (`query-spill-*.tmp`, `ADR-0080`),
+    /// deleted automatically when dropped. Returns `None` for mock/in-memory storage without
+    /// spill support.
+    fn create_spill_file(&self) -> Option<rizzdb_txn::SpillFile> {
+        None
+    }
 }
 
 /// The conjuncts a table scan applies: value ranges of columns, and `LIKE` tests of text
@@ -657,6 +664,10 @@ impl Storage for Txn<'_> {
 
     fn is_read_only(&self) -> bool {
         self.kind() == rizzdb_txn::TxnKind::ReadOnly
+    }
+
+    fn create_spill_file(&self) -> Option<rizzdb_txn::SpillFile> {
+        Some(Txn::create_spill_file(self))
     }
 }
 

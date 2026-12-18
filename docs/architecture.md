@@ -400,8 +400,11 @@ flowchart TD
   caches (`BlockCache`, `RowCache`), write buffers, resident metadata, transaction spill buffers,
   maintenance/recovery work, and query memory under `LsmConfig::memory_budget`, shrinking caches
   under pressure before failing queries. Read queries reserve memory from a shared
-  `QueryMemoryPool` (`MemoryReservation`) attached to that `MemoryManager` and fail cleanly with
-  `MemoryBudgetExceeded` instead of OOMing. Each statement is an explicit `rizzdb_query::Statement` (memory account, deadline,
+  `QueryMemoryPool` (`MemoryReservation`) attached to that `MemoryManager`: blocking operators
+  (`ORDER BY`, `DISTINCT`/`UNION`, `HashAggregate`, and `HashJoin`) spill to CRC-32C-checked
+  `Vfs` temp files (`query-spill-*.tmp`, deleted on drop and swept on recovery) via non-latching
+  reservations when their working set exceeds the budget, and unspillable allocations fail cleanly
+  with `MemoryBudgetExceeded` instead of OOMing. Each statement is an explicit `rizzdb_query::Statement` (memory account, deadline,
   cancel flag, disconnect check, statement time) passed to the entry points and entered on the
   transaction (`Txn::enter_statement`), where storage polls it across scans, filters and
   `LIKE` matching ([ADR-0080](adr/0080-explicit-query-context-one-memory-reservation.md)); no

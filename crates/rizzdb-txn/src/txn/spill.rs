@@ -1063,3 +1063,397 @@ impl RowSpillBuffer {
         Ok(())
     }
 }
+
+/// Default write-buffer flush size for [`SpillFile`] (16 KiB).
+const QUERY_SPILL_BUF_BYTES: usize = 16 * 1024;
+/// Header length per flushed chunk in [`SpillFile`]: `payload_len: u32`, `crc32c: u32`,
+/// `row_count: u32`.
+const QUERY_SPILL_CHUNK_HDR: usize = 12;
+
+fn query_spill_filename(id: u64, seq: u32) -> String {
+    format!("query-spill-{id:016x}-{seq:08x}.tmp")
+}
+
+/// Private VFS-backed temporary file of CRC-32C-checked row chunks for query operator spill
+/// (`ADR-0080`, `ADR-0011`).
+///
+/// The backing file is created lazily on the first flushed chunk (so unused partitions create no
+/// VFS files) and deleted unconditionally when the [`SpillFile`] is dropped (including on early
+/// `LIMIT`, cancellation, or error). Any file left behind by a hard process crash is swept on
+/// recovery via `is_query_spill_name`.
+pub struct SpillFile {
+    vfs: Arc<dyn Vfs>,
+    file_name: String,
+    writer: Option<Box<dyn rizzdb_log::VfsFile>>,
+    buf: Writer,
+    buf_rows: u32,
+    write_buf_limit: usize,
+    total_rows: u64,
+    total_bytes: u64,
+    file_created: bool,
+}
+
+impl std::fmt::Debug for SpillFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillFile")
+            .field("file_name", &self.file_name)
+            .field("total_rows", &self.total_rows)
+            .field("total_bytes", &self.total_bytes)
+            .finish()
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        self.writer.take();
+        if self.file_created {
+            let _ = self.vfs.remove(&self.file_name);
+        }
+    }
+}
+
+impl SpillFile {
+    /// Creates a lazy private query spill file on `vfs`.
+    pub(crate) fn new(vfs: Arc<dyn Vfs>, id: u64, seq: u32) -> Self {
+        Self {
+            vfs,
+            file_name: query_spill_filename(id, seq),
+            writer: None,
+            buf: Writer::new(),
+            buf_rows: 0,
+            write_buf_limit: QUERY_SPILL_BUF_BYTES,
+            total_rows: 0,
+            total_bytes: 0,
+            file_created: false,
+        }
+    }
+
+    /// Sets the write-buffer flush threshold (clamped to at least 1 KiB).
+    #[must_use]
+    pub fn with_buffer_limit(mut self, bytes: usize) -> Self {
+        self.write_buf_limit = bytes.max(1024);
+        self
+    }
+
+    /// The VFS file name (useful for diagnostics and tests).
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    /// Total rows appended so far.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// Whether zero rows have been appended.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total_rows == 0
+    }
+
+    /// Total encoded bytes flushed to disk so far.
+    #[must_use]
+    pub fn bytes_written(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Appends one row of [`rizzdb_core::Value`]s to the spill file, flushing a CRC-checked chunk
+    /// whenever the write buffer reaches its threshold.
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors when flushing to disk.
+    pub fn append_row(&mut self, values: &[rizzdb_core::Value]) -> Result<()> {
+        if self.buf_rows == u32::MAX {
+            self.flush_chunk()?;
+        }
+        self.buf.len(values.len());
+        for v in values {
+            rizzdb_log::codec::put_value(&mut self.buf, v);
+        }
+        self.buf_rows += 1;
+        self.total_rows += 1;
+        if self.buf.as_bytes().len() >= self.write_buf_limit {
+            self.flush_chunk()?;
+        }
+        Ok(())
+    }
+
+    fn flush_chunk(&mut self) -> Result<()> {
+        if self.buf_rows == 0 {
+            return Ok(());
+        }
+        let bytes = self.buf.as_bytes();
+        let payload_len = u32::try_from(bytes.len()).map_err(|_| Error::InvalidQuery {
+            message: "spill chunk exceeds 4 GiB".into(),
+        })?;
+        let crc = rizzdb_log::crc32c(bytes);
+        let mut hdr = [0u8; QUERY_SPILL_CHUNK_HDR];
+        hdr[0..4].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&crc.to_le_bytes());
+        hdr[8..12].copy_from_slice(&self.buf_rows.to_le_bytes());
+        if self.writer.is_none() {
+            let f = self.vfs.create(&self.file_name)?;
+            self.file_created = true;
+            self.writer = Some(f);
+            rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillFiles, 1);
+        }
+        let w = self.writer.as_mut().expect("created above");
+        w.append(&hdr)?;
+        w.append(bytes)?;
+        let written = (QUERY_SPILL_CHUNK_HDR + bytes.len()) as u64;
+        self.total_bytes += written;
+        rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillBytes, written);
+        self.buf.clear();
+        self.buf_rows = 0;
+        Ok(())
+    }
+
+    /// Flushes any buffered rows and closes the write handle so readers can stream the file.
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors when flushing.
+    pub fn finish_write(&mut self) -> Result<()> {
+        self.flush_chunk()?;
+        self.buf = Writer::new();
+        self.writer.take();
+        Ok(())
+    }
+
+    /// Opens a streaming reader over this spill file (after [`Self::finish_write`]). The caller
+    /// must keep `self` alive until the returned [`SpillReader`] is dropped.
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors when opening the spill file.
+    pub fn reader(&self) -> Result<SpillReader> {
+        debug_assert_eq!(
+            self.buf_rows, 0,
+            "finish_write must be called before reader()"
+        );
+        if self.total_bytes == 0 {
+            return Ok(SpillReader {
+                file: None,
+                file_name: self.file_name.clone(),
+                offset: 0,
+                total: 0,
+                chunk_rows: std::collections::VecDeque::new(),
+            });
+        }
+        let file = self.vfs.open_read(&self.file_name)?;
+        Ok(SpillReader {
+            file: Some(file),
+            file_name: self.file_name.clone(),
+            offset: 0,
+            total: self.total_bytes,
+            chunk_rows: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// Finishes writing and consumes this [`SpillFile`] into an [`OwnedSpillReader`] that deletes
+    /// the backing VFS file automatically when dropped.
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors when flushing or opening for read.
+    pub fn into_reader(mut self) -> Result<OwnedSpillReader> {
+        self.finish_write()?;
+        let reader = self.reader()?;
+        Ok(OwnedSpillReader {
+            reader,
+            _file: self,
+        })
+    }
+}
+
+/// Streaming reader over a finalized [`SpillFile`], decoding one CRC-32C-checked chunk at a time.
+pub struct SpillReader {
+    file: Option<Box<dyn rizzdb_log::VfsReadFile>>,
+    file_name: String,
+    offset: u64,
+    total: u64,
+    chunk_rows: std::collections::VecDeque<Vec<rizzdb_core::Value>>,
+}
+
+impl std::fmt::Debug for SpillReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillReader")
+            .field("file_name", &self.file_name)
+            .field("offset", &self.offset)
+            .field("total", &self.total)
+            .finish()
+    }
+}
+
+impl SpillReader {
+    /// Reads the next row from the spill file, or `Ok(None)` at EOF.
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` on CRC mismatch or truncated chunk, or `Io` on read error.
+    pub fn next_row(&mut self) -> Result<Option<Vec<rizzdb_core::Value>>> {
+        if let Some(row) = self.chunk_rows.pop_front() {
+            return Ok(Some(row));
+        }
+        if self.offset >= self.total {
+            return Ok(None);
+        }
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        let hdr_off = self.offset;
+        if self.total - hdr_off < QUERY_SPILL_CHUNK_HDR as u64 {
+            return Err(spill_corrupt(
+                &self.file_name,
+                hdr_off,
+                "truncated spill chunk header",
+            ));
+        }
+        let hdr = file.read_at(hdr_off, QUERY_SPILL_CHUNK_HDR)?;
+        if hdr.len() != QUERY_SPILL_CHUNK_HDR {
+            return Err(spill_corrupt(
+                &self.file_name,
+                hdr_off,
+                "short read on spill chunk header",
+            ));
+        }
+        let payload_len = u32::from_le_bytes(hdr[0..4].try_into().expect("4 bytes")) as usize;
+        let expected_crc = u32::from_le_bytes(hdr[4..8].try_into().expect("4 bytes"));
+        let row_count = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
+        let payload_off = hdr_off + QUERY_SPILL_CHUNK_HDR as u64;
+        if (payload_len as u64) > self.total - payload_off {
+            return Err(spill_corrupt(
+                &self.file_name,
+                payload_off,
+                "spill chunk payload exceeds file length",
+            ));
+        }
+        let payload = file.read_at(payload_off, payload_len)?;
+        if payload.len() != payload_len {
+            return Err(spill_corrupt(
+                &self.file_name,
+                payload_off,
+                "short read on spill chunk payload",
+            ));
+        }
+        if rizzdb_log::crc32c(&payload) != expected_crc {
+            return Err(spill_corrupt(
+                &self.file_name,
+                payload_off,
+                "spill chunk CRC mismatch",
+            ));
+        }
+        self.offset = payload_off + payload_len as u64;
+        let mut r = Reader::new(&payload);
+        self.chunk_rows.reserve(row_count);
+        for _ in 0..row_count {
+            let ncols = r
+                .count(1)
+                .map_err(|reason| spill_corrupt(&self.file_name, payload_off, reason))?;
+            let mut row = Vec::with_capacity(ncols);
+            for _ in 0..ncols {
+                row.push(
+                    rizzdb_log::codec::get_value(&mut r)
+                        .map_err(|reason| spill_corrupt(&self.file_name, payload_off, reason))?,
+                );
+            }
+            self.chunk_rows.push_back(row);
+        }
+        if r.remaining() != 0 {
+            return Err(spill_corrupt(
+                &self.file_name,
+                payload_off,
+                "trailing bytes in spill chunk",
+            ));
+        }
+        Ok(self.chunk_rows.pop_front())
+    }
+}
+
+/// Streaming reader that owns its [`SpillFile`] and deletes it automatically when dropped.
+#[derive(Debug)]
+pub struct OwnedSpillReader {
+    reader: SpillReader,
+    _file: SpillFile,
+}
+
+impl OwnedSpillReader {
+    /// Reads the next row from the spill file, or `Ok(None)` at EOF.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillReader::next_row`].
+    pub fn next_row(&mut self) -> Result<Option<Vec<rizzdb_core::Value>>> {
+        self.reader.next_row()
+    }
+}
+
+#[cfg(test)]
+mod query_spill_tests {
+    use super::*;
+    use rizzdb_core::Value;
+    use rizzdb_log::SimVfs;
+
+    #[test]
+    fn spill_file_roundtrips_multi_chunk_checks_crc_and_deletes_on_drop() {
+        let vfs = Arc::new(SimVfs::new(4901));
+        let mut sf = SpillFile::new(vfs.clone(), 0x1234_5678_9abc_def0, 7).with_buffer_limit(1024);
+        assert!(rizzdb_log::checkpoint::is_query_spill_name(sf.file_name()));
+        assert!(sf.is_empty());
+
+        let expected: Vec<Vec<Value>> = (0..250_i64)
+            .map(|i| {
+                vec![
+                    Value::Int64(i),
+                    if i % 5 == 0 {
+                        Value::Null
+                    } else {
+                        Value::text(&format!("payload-{i:04}-{}", "x".repeat(32)))
+                    },
+                    Value::float(i as f64 * 0.25),
+                    Value::Bool(i % 2 == 0),
+                ]
+            })
+            .collect();
+        for row in &expected {
+            sf.append_row(row).unwrap();
+        }
+        sf.finish_write().unwrap();
+        assert_eq!(sf.row_count(), expected.len() as u64);
+        assert!(sf.bytes_written() > 2048);
+
+        let name = sf.file_name().to_owned();
+        assert!(vfs.list().unwrap().contains(&name));
+
+        // Streaming read matches row-for-row.
+        let mut r = sf.reader().unwrap();
+        let mut got = Vec::new();
+        while let Some(row) = r.next_row().unwrap() {
+            got.push(row);
+        }
+        assert_eq!(got, expected);
+
+        // Flip 1 bit in the first chunk payload and verify CRC catches it.
+        drop(r);
+        let mut raw = vfs.open_read(&name).unwrap().read_all().unwrap();
+        raw[QUERY_SPILL_CHUNK_HDR + 4] ^= 0x08;
+        vfs.remove(&name).unwrap();
+        let mut f = vfs.create(&name).unwrap();
+        f.append(&raw).unwrap();
+        drop(f);
+        let mut r_bad = sf.reader().unwrap();
+        let err = r_bad.next_row().unwrap_err();
+        assert!(
+            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC")),
+            "expected CRC error, got {err:?}"
+        );
+        drop(r_bad);
+
+        // Dropping SpillFile removes the backing VFS file.
+        drop(sf);
+        assert!(!vfs.list().unwrap().contains(&name));
+    }
+}

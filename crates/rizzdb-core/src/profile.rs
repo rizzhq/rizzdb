@@ -123,6 +123,10 @@ names! {
         JoinProbeRows => "join_probe_rows",
         /// Bytes the query charged to the query memory pool (its free allowance included).
         MemoryBytes => "memory_bytes",
+        /// Bytes written to temporary query spill files (`ADR-0080`).
+        SpillBytes => "spill_bytes",
+        /// Temporary query spill files created (`ADR-0080`).
+        SpillFiles => "spill_files",
     }
 }
 

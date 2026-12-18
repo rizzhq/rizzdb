@@ -276,14 +276,16 @@ impl Aggregate {
     /// The aggregate rows and the memory they hold: by the column kernels where they fold
     /// every aggregate (an overflow there, which they report where a row fold might widen,
     /// folds again row by row), else by rows in the order their groups first appear.
+    /// Executes the aggregation, streaming output batches and spilling to disk if the grouping
+    /// or `DISTINCT` state exceeds the query memory budget (`ADR-0080`).
     pub(crate) fn fold<'a>(
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
-    ) -> Result<(Vec<ResultBatch>, Reservation<'a>)> {
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         if let Some((t, ends)) = self.extremes(&env, storage)? {
             let row = self.read_extremes(t, &ends, env, storage)?;
-            return Ok((vec![row], Reservation::new(env.rc)));
+            return Ok(Box::new(std::iter::once(Ok(row))));
         }
         if let Some(n) = self.count_only(env, storage)? {
             let mut cols: Vec<Column> = self
@@ -296,15 +298,27 @@ impl Aggregate {
                 c.try_push(&n)
                     .map_err(|message| Error::InvalidQuery { message })?;
             }
-            return Ok((vec![ResultBatch::new(cols)], Reservation::new(env.rc)));
+            return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
         }
+        let can_spill = storage.create_spill_file().is_some();
         if let Some(q) = &self.kernel {
-            match self.fold_kernel(q, env, storage) {
-                Err(Error::NumericOverflow) => {}
-                done => return done,
+            match self.fold_kernel(q, env, storage, can_spill)? {
+                KernelOutcome::Done(batches, held) => {
+                    return Ok(Box::new(HeldBatches {
+                        rows: batches.into_iter(),
+                        _held: held,
+                    }));
+                }
+                KernelOutcome::Overflow => {}
+                KernelOutcome::Spill => {
+                    return self.fold_spilled(env, storage);
+                }
             }
         }
-        self.fold_rows(env, storage)
+        match self.fold_rows(env, storage, can_spill)? {
+            RowsOutcome::Done(iter) => Ok(iter),
+            RowsOutcome::Spill => self.fold_spilled(env, storage),
+        }
     }
 
     /// The ends that answer an ungrouped aggregation of `MIN` and `MAX` of columns alone.
@@ -373,16 +387,23 @@ impl Aggregate {
         q: &BoundQuery,
         env: Env<'a>,
         storage: &'a dyn Storage,
-    ) -> Result<(Vec<ResultBatch>, Reservation<'a>)> {
-        let mem = Meter::new(env.rc);
+        can_spill: bool,
+    ) -> Result<KernelOutcome<'a>> {
+        let mem = if can_spill {
+            Meter::new_spillable(env.rc)
+        } else {
+            Meter::new(env.rc)
+        };
         let layout = Layout(&self.positions);
         let mut agg = Aggregator::new(q, &mem);
         // The row positions a batch is folded with, rebuilt only when a batch's length differs
         // from the last one's.
         let mut row_ids: Vec<RowId> = Vec::new();
+        let mut max_batch_bytes = 0usize;
         for batch in self.input.rows(env, storage)? {
             let batch = batch?;
             let len = batch.len();
+            max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), len));
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, len as u64);
             if len > 0 {
@@ -397,29 +418,53 @@ impl Aggregate {
                 agg.fold_all(&layout, &batch);
                 row_ids = batch.row_ids;
             }
+            if mem.budget_exceeded()
+                || (can_spill
+                    && env.rc.remaining_bytes().is_some_and(|rem| {
+                        rem < max_batch_bytes
+                            .max(env.rc.scan_batch_headroom())
+                            .saturating_add(8192)
+                    }))
+            {
+                // Release Aggregator memory before spilling.
+                return Ok(KernelOutcome::Spill);
+            }
             mem.check()?;
         }
-        let (out, _) = agg.finish()?;
+        let (out, _) = match agg.finish() {
+            Ok(v) => v,
+            Err(Error::NumericOverflow) => return Ok(KernelOutcome::Overflow),
+            Err(e) => return Err(e),
+        };
         let mut held = Reservation::new(env.rc);
         if let Some(b) = &out
             && env.rc.metered()
         {
-            held.grow(columns_bytes(b.columns(), b.len()))?;
+            let bytes = columns_bytes(b.columns(), b.len());
+            if can_spill && !held.try_grow(bytes)? {
+                return Ok(KernelOutcome::Spill);
+            }
+            if !can_spill {
+                held.grow(bytes)?;
+            }
         }
-        Ok((out.into_iter().collect(), held))
+        Ok(KernelOutcome::Done(out.into_iter().collect(), held))
     }
 
     fn fold_rows<'a>(
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
-    ) -> Result<(Vec<ResultBatch>, Reservation<'a>)> {
+        can_spill: bool,
+    ) -> Result<RowsOutcome<'a>> {
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
         let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+        let mut max_batch_bytes = 0usize;
         for batch in self.input.rows(env, storage)? {
             let batch = batch?;
+            max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, batch.len() as u64);
             let cols = batch.columns();
@@ -436,24 +481,73 @@ impl Aggregate {
                     None => {
                         if metered {
                             let kb: usize = key.iter().map(value_bytes).sum();
-                            held.grow(GROUP_BYTES + kb * 2 + self.aggs.len() * 64)?;
+                            let bytes = GROUP_BYTES + kb * 2 + self.aggs.len() * 64;
+                            if can_spill {
+                                if !held.try_grow(bytes)? {
+                                    if !groups.is_empty() {
+                                        return Ok(RowsOutcome::Spill);
+                                    }
+                                    held.grow(bytes)?;
+                                }
+                            } else {
+                                held.grow(bytes)?;
+                            }
                         }
                         index.insert(set, groups.len());
                         groups.push((key, self.aggs.iter().map(AggState::for_plan).collect()));
                         groups.len() - 1
                     }
                 };
-                for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.args) {
-                    match (a, d) {
-                        (None, _) => state.push_star(),
-                        (Some(a), None) => state.push(cols[*a].get(i), &mut held)?,
-                        (Some(a), Some(d)) => {
-                            state.push_string_agg(cols[*a].get(i), cols[*d].get(i), &mut held)?;
+                if can_spill {
+                    let mut soft = SoftCharge {
+                        held: &mut held,
+                        hit: false,
+                    };
+                    for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.args) {
+                        let res = match (a, d) {
+                            (None, _) => {
+                                state.push_star();
+                                Ok(())
+                            }
+                            (Some(a), None) => state.push(cols[*a].get(i), &mut soft),
+                            (Some(a), Some(d)) => {
+                                state.push_string_agg(cols[*a].get(i), cols[*d].get(i), &mut soft)
+                            }
+                        };
+                        if let Err(e) = res {
+                            if soft.hit {
+                                return Ok(RowsOutcome::Spill);
+                            }
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.args) {
+                        match (a, d) {
+                            (None, _) => state.push_star(),
+                            (Some(a), None) => state.push(cols[*a].get(i), &mut held)?,
+                            (Some(a), Some(d)) => {
+                                state.push_string_agg(
+                                    cols[*a].get(i),
+                                    cols[*d].get(i),
+                                    &mut held,
+                                )?;
+                            }
                         }
                     }
                 }
             }
             env.rc.check_cancel()?;
+            if can_spill
+                && !groups.is_empty()
+                && env.rc.remaining_bytes().is_some_and(|rem| {
+                    rem < max_batch_bytes
+                        .max(env.rc.scan_batch_headroom())
+                        .saturating_add(8192)
+                })
+            {
+                return Ok(RowsOutcome::Spill);
+            }
         }
         if groups.is_empty() && self.groups == 0 {
             groups.push((
@@ -461,26 +555,573 @@ impl Aggregate {
                 self.aggs.iter().map(AggState::for_plan).collect(),
             ));
         }
-        let mut out = Vec::new();
-        let mut rest = groups.into_iter().peekable();
-        while rest.peek().is_some() {
-            let mut cols: Vec<Column> = self
-                .types
-                .iter()
-                .map(|t| Column::with_capacity(*t, select::OUT_BATCH_ROWS))
-                .collect();
-            for (key, states) in rest.by_ref().take(select::OUT_BATCH_ROWS) {
-                let mut row = key;
-                for s in states {
-                    row.push(s.finish()?);
+        Ok(RowsOutcome::Done(Box::new(FinishedGroupsIter {
+            groups: groups.into_iter(),
+            types: &self.types,
+            _held: held,
+        })))
+    }
+
+    /// Spilling aggregation: partitions raw input rows across [`SPILL_PARTITIONS`] VFS spill
+    /// files (or goes directly to external sort-aggregation for ungrouped `DISTINCT` queries),
+    /// then streams output batches partition by partition (`ADR-0080`).
+    fn fold_spilled<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        if self.groups == 0 {
+            // Ungrouped query that exceeded budget (e.g. `COUNT(DISTINCT x)` over many values):
+            // spill raw rows to one file and run external sort-distinct aggregation in O(1) RAM.
+            let mut sf = storage
+                .create_spill_file()
+                .expect("spill support checked by caller");
+            let mut saw_any = false;
+            for batch in self.input.rows(env, storage)? {
+                let batch = batch?;
+                let _t = profile::timer(Phase::Aggregate);
+                profile::count(Counter::AggregateRows, batch.len() as u64);
+                let cols = batch.columns();
+                for i in 0..batch.len() {
+                    let row: Vec<Value> = cols.iter().map(|c| c.get(i)).collect();
+                    sf.append_row(&row)?;
+                    saw_any = true;
                 }
-                for (c, v) in cols.iter_mut().zip(&row) {
-                    c.try_push(v)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+                env.rc.check_cancel()?;
+            }
+            sf.finish_write()?;
+            if !saw_any {
+                let empty_states: Vec<AggState> =
+                    self.aggs.iter().map(AggState::for_plan).collect();
+                return Ok(Box::new(FinishedGroupsIter {
+                    groups: vec![(Vec::new(), empty_states)].into_iter(),
+                    types: &self.types,
+                    _held: Reservation::new(env.rc),
+                }));
+            }
+            let sorted = SortedAggIter::new(self, sf, env.rc, storage)?;
+            return Ok(Box::new(sorted));
+        }
+
+        let mut parts =
+            crate::spill::create_partition_files(storage, crate::spill::SPILL_PARTITIONS)
+                .expect("spill support checked by caller");
+        for batch in self.input.rows(env, storage)? {
+            let batch = batch?;
+            let _t = profile::timer(Phase::Aggregate);
+            profile::count(Counter::AggregateRows, batch.len() as u64);
+            let cols = batch.columns();
+            for i in 0..batch.len() {
+                let row: Vec<Value> = cols.iter().map(|c| c.get(i)).collect();
+                if row[..self.groups]
+                    .iter()
+                    .any(|v| matches!(v, Value::Json(_)))
+                {
+                    return Err(Error::InvalidQuery {
+                        message: "GROUP BY on Json".into(),
+                    });
+                }
+                let p = crate::spill::partition_of(
+                    &row[..self.groups],
+                    0,
+                    crate::spill::SPILL_PARTITIONS,
+                );
+                parts[p].append_row(&row)?;
+            }
+            env.rc.check_cancel()?;
+        }
+
+        let mut pending = Vec::new();
+        for mut sf in parts {
+            sf.finish_write()?;
+            if !sf.is_empty() {
+                pending.push((sf, 1usize));
+            }
+        }
+        pending.reverse();
+        Ok(Box::new(SpilledAggregateIter {
+            agg: self,
+            pending,
+            current: None,
+            rc: env.rc,
+            storage,
+        }))
+    }
+}
+
+enum KernelOutcome<'a> {
+    Done(Vec<ResultBatch>, Reservation<'a>),
+    Overflow,
+    Spill,
+}
+
+enum RowsOutcome<'a> {
+    Done(Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>),
+    Spill,
+}
+
+struct SoftCharge<'a, 'b> {
+    held: &'b mut Reservation<'a>,
+    hit: bool,
+}
+
+impl crate::agg::Charge for SoftCharge<'_, '_> {
+    fn metered(&self) -> bool {
+        self.held.resources().metered()
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.held.try_grow(bytes)? {
+            Ok(())
+        } else {
+            self.hit = true;
+            Err(Error::MemoryBudgetExceeded {
+                used: self.held.bytes().saturating_add(bytes),
+                budget: self.held.bytes(),
+            })
+        }
+    }
+}
+
+struct HeldBatches<'a> {
+    rows: std::vec::IntoIter<ResultBatch>,
+    _held: Reservation<'a>,
+}
+
+impl Iterator for HeldBatches<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(Ok)
+    }
+}
+
+/// Streams finalized `(key, Vec<AggState>)` groups in [`select::OUT_BATCH_ROWS`] batches.
+struct FinishedGroupsIter<'a> {
+    groups: std::vec::IntoIter<(Vec<Value>, Vec<AggState>)>,
+    types: &'a [DataType],
+    _held: Reservation<'a>,
+}
+
+impl Iterator for FinishedGroupsIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut cols: Vec<Column> = self
+            .types
+            .iter()
+            .map(|t| Column::with_capacity(*t, select::OUT_BATCH_ROWS))
+            .collect();
+        let mut count = 0usize;
+        for (key, states) in self.groups.by_ref().take(select::OUT_BATCH_ROWS) {
+            let mut row = key;
+            for s in states {
+                match s.finish() {
+                    Ok(v) => row.push(v),
+                    Err(e) => return Some(Err(e)),
                 }
             }
-            out.push(ResultBatch::new(cols));
+            for (c, v) in cols.iter_mut().zip(&row) {
+                if let Err(message) = c.try_push(v) {
+                    return Some(Err(Error::InvalidQuery { message }));
+                }
+            }
+            count += 1;
         }
-        Ok((out, held))
+        if count == 0 {
+            None
+        } else {
+            Some(Ok(ResultBatch::new(cols)))
+        }
+    }
+}
+
+enum ActiveAggPart<'a> {
+    Groups(FinishedGroupsIter<'a>),
+    Sorted(Box<SortedAggIter<'a>>),
+}
+
+struct SpilledAggregateIter<'a> {
+    agg: &'a Aggregate,
+    pending: Vec<(rizzdb_txn::SpillFile, usize)>,
+    current: Option<ActiveAggPart<'a>>,
+    rc: &'a dyn rizzdb_core::ctx::Resources,
+    storage: &'a dyn Storage,
+}
+
+impl<'a> SpilledAggregateIter<'a> {
+    fn open_next(&mut self) -> Result<bool> {
+        while let Some((sf, depth)) = self.pending.pop() {
+            self.rc.check_cancel()?;
+            if depth >= crate::spill::MAX_PARTITION_DEPTH {
+                let iter = SortedAggIter::new(self.agg, sf, self.rc, self.storage)?;
+                self.current = Some(ActiveAggPart::Sorted(Box::new(iter)));
+                return Ok(true);
+            }
+            match self.try_fold_partition(&sf)? {
+                Some(iter) => {
+                    drop(sf);
+                    self.current = Some(ActiveAggPart::Groups(iter));
+                    return Ok(true);
+                }
+                None => {
+                    // Partition still exceeded budget: re-partition with next seed.
+                    let seed = depth as u64;
+                    let mut parts = crate::spill::create_partition_files(
+                        self.storage,
+                        crate::spill::SPILL_PARTITIONS,
+                    )
+                    .expect("spill support checked");
+                    let mut reader = sf.into_reader()?;
+                    while let Some(row) = reader.next_row()? {
+                        self.rc.check_cancel()?;
+                        let p = crate::spill::partition_of(
+                            &row[..self.agg.groups],
+                            seed,
+                            crate::spill::SPILL_PARTITIONS,
+                        );
+                        parts[p].append_row(&row)?;
+                    }
+                    let mut sub = Vec::new();
+                    for mut pfile in parts {
+                        pfile.finish_write()?;
+                        if !pfile.is_empty() {
+                            sub.push((pfile, depth + 1));
+                        }
+                    }
+                    if sub.len() == 1 {
+                        // Pure key skew (all rows hashed to one bucket): jump directly to
+                        // external sort-aggregation on the next pop.
+                        sub[0].1 = crate::spill::MAX_PARTITION_DEPTH;
+                    }
+                    sub.reverse();
+                    self.pending.extend(sub);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_fold_partition(
+        &self,
+        sf: &rizzdb_txn::SpillFile,
+    ) -> Result<Option<FinishedGroupsIter<'a>>> {
+        let mut held = Reservation::new(self.rc);
+        let metered = self.rc.metered();
+        let mut index: HashMap<Vec<SqlSetKey>, usize> = HashMap::new();
+        let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+        let mut reader = sf.reader()?;
+        let mut rows_seen = 0u64;
+        while let Some(row) = reader.next_row()? {
+            if rows_seen.is_multiple_of(256) {
+                self.rc.check_cancel()?;
+            }
+            rows_seen += 1;
+            let key: Vec<Value> = row[..self.agg.groups].to_vec();
+            let set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
+            let gid = match index.get(&set) {
+                Some(g) => *g,
+                None => {
+                    if metered {
+                        let kb: usize = key.iter().map(value_bytes).sum();
+                        let bytes = GROUP_BYTES + kb * 2 + self.agg.aggs.len() * 64;
+                        if !held.try_grow(bytes)? {
+                            return Ok(None);
+                        }
+                    }
+                    index.insert(set, groups.len());
+                    groups.push((key, self.agg.aggs.iter().map(AggState::for_plan).collect()));
+                    groups.len() - 1
+                }
+            };
+            let mut soft = SoftCharge {
+                held: &mut held,
+                hit: false,
+            };
+            for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.agg.args) {
+                let res = match (a, d) {
+                    (None, _) => {
+                        state.push_star();
+                        Ok(())
+                    }
+                    (Some(a), None) => state.push(row[*a].clone(), &mut soft),
+                    (Some(a), Some(d)) => {
+                        state.push_string_agg(row[*a].clone(), row[*d].clone(), &mut soft)
+                    }
+                };
+                if let Err(e) = res {
+                    if soft.hit {
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Some(FinishedGroupsIter {
+            groups: groups.into_iter(),
+            types: &self.agg.types,
+            _held: held,
+        }))
+    }
+}
+
+impl Iterator for SpilledAggregateIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.current.is_none() {
+                match self.open_next() {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            let next_item = match self.current.as_mut().expect("opened above") {
+                ActiveAggPart::Groups(g) => g.next(),
+                ActiveAggPart::Sorted(s) => s.next(),
+            };
+            match next_item {
+                Some(item) => return Some(item),
+                None => self.current = None,
+            }
+        }
+    }
+}
+
+/// External sort-based aggregation over one spilled partition (`O(1)` RAM per group).
+///
+/// Sorts raw rows by `group_key` for non-distinct aggregates, and sorts `(group_key, arg_val)`
+/// separately for each `DISTINCT` aggregate so duplicate values per group are eliminated in
+/// streaming `O(1)` memory without any `HashSet`.
+struct SortedAggIter<'a> {
+    agg: &'a Aggregate,
+    /// Sorted raw rows stream (for group discovery and all non-distinct aggregates).
+    base: std::iter::Peekable<crate::spill::SortedRowIter<'a>>,
+    /// One sorted `(group_key..., arg_val[, delim_val])` stream per `DISTINCT` aggregate index.
+    distinct_streams: Vec<(usize, std::iter::Peekable<crate::spill::SortedRowIter<'a>>)>,
+    rc: &'a dyn rizzdb_core::ctx::Resources,
+}
+
+impl<'a> SortedAggIter<'a> {
+    fn new(
+        agg: &'a Aggregate,
+        sf: rizzdb_txn::SpillFile,
+        rc: &'a dyn rizzdb_core::ctx::Resources,
+        storage: &'a dyn Storage,
+    ) -> Result<Self> {
+        use rizzdb_core::ast::Order;
+        let key_sort: Vec<(usize, Order)> = (0..agg.groups).map(|i| (i, Order::Asc)).collect();
+
+        // 1. Sort base raw rows by `group_key` alone, flushing to disk so subsequent DISTINCT
+        //    sorters get the full query memory budget.
+        let mut base_sorter = crate::spill::RunSorter::new(key_sort.clone(), rc, storage);
+        {
+            let mut reader = sf.reader()?;
+            let mut seen = 0u64;
+            while let Some(row) = reader.next_row()? {
+                if seen.is_multiple_of(256) {
+                    rc.check_cancel()?;
+                }
+                seen += 1;
+                base_sorter.push(row)?;
+            }
+        }
+        let base = base_sorter.finish_on_disk()?.peekable();
+
+        // 2. For each DISTINCT aggregate, sort `(group_key..., arg_val[, delim_val])` one at a
+        //    time so each sorter has the full budget and holds zero reservation bytes after finish.
+        let mut distinct_streams = Vec::new();
+        for (agg_idx, (plan_agg, (arg_pos, delim_pos))) in
+            agg.aggs.iter().zip(&agg.args).enumerate()
+        {
+            if !AggState::is_distinct_plan(plan_agg) {
+                continue;
+            }
+            let Some(arg_col) = *arg_pos else {
+                continue;
+            };
+            let mut dsort = key_sort.clone();
+            dsort.push((agg.groups, Order::Asc));
+            let mut dsorter = crate::spill::RunSorter::new(dsort, rc, storage);
+            {
+                let mut reader = sf.reader()?;
+                let mut seen = 0u64;
+                while let Some(row) = reader.next_row()? {
+                    if seen.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
+                    seen += 1;
+                    let val = &row[arg_col];
+                    if *val == Value::Null {
+                        continue;
+                    }
+                    let mut drow = Vec::with_capacity(agg.groups + 2);
+                    drow.extend_from_slice(&row[..agg.groups]);
+                    drow.push(val.clone());
+                    if let Some(dp) = delim_pos {
+                        drow.push(row[*dp].clone());
+                    }
+                    dsorter.push(drow)?;
+                }
+            }
+            distinct_streams.push((agg_idx, dsorter.finish_on_disk()?.peekable()));
+        }
+        drop(sf);
+        Ok(Self {
+            agg,
+            base,
+            distinct_streams,
+            rc,
+        })
+    }
+
+    fn next_group_row(&mut self) -> Result<Option<Vec<Value>>> {
+        let Some(first) = self.base.next() else {
+            return Ok(None);
+        };
+        let first = first?;
+        let g = self.agg.groups;
+        let key: Vec<Value> = first[..g].to_vec();
+        let key_set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
+        let mut states: Vec<AggState> = self
+            .agg
+            .aggs
+            .iter()
+            .map(AggState::for_plan_non_distinct)
+            .collect();
+        let mut held = Reservation::new(self.rc);
+
+        // Helper closure to fold non-distinct aggregates from one raw row.
+        let mut fold_non_distinct = |row: &[Value], states: &mut [AggState]| -> Result<()> {
+            for ((plan_agg, state), (a, d)) in self
+                .agg
+                .aggs
+                .iter()
+                .zip(states.iter_mut())
+                .zip(&self.agg.args)
+            {
+                if AggState::is_distinct_plan(plan_agg) {
+                    continue;
+                }
+                match (a, d) {
+                    (None, _) => state.push_star(),
+                    (Some(a), None) => state.push(row[*a].clone(), &mut held)?,
+                    (Some(a), Some(d)) => {
+                        state.push_string_agg(row[*a].clone(), row[*d].clone(), &mut held)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        fold_non_distinct(&first, &mut states)?;
+        while let Some(peeked) = self.base.peek() {
+            match peeked {
+                Ok(r)
+                    if r[..g]
+                        .iter()
+                        .cloned()
+                        .map(SqlSetKey)
+                        .eq(key_set.iter().cloned()) =>
+                {
+                    let row = self.base.next().expect("peeked")?;
+                    fold_non_distinct(&row, &mut states)?;
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    let _ = self.base.next().expect("peeked")?;
+                }
+            }
+        }
+
+        // Advance each DISTINCT stream for this group, deduplicating consecutive values in O(1).
+        for (agg_idx, stream) in &mut self.distinct_streams {
+            let is_string_agg = matches!(self.agg.aggs[*agg_idx], PlanAgg::StringAgg { .. });
+            let mut last_val: Option<SqlSetKey> = None;
+            let mut last_str: Option<String> = None;
+            while let Some(peeked) = stream.peek() {
+                match peeked {
+                    Ok(r)
+                        if r[..g]
+                            .iter()
+                            .cloned()
+                            .map(SqlSetKey)
+                            .eq(key_set.iter().cloned()) =>
+                    {
+                        let row = stream.next().expect("peeked")?;
+                        let val = row[g].clone();
+                        if is_string_agg {
+                            let s = match &val {
+                                Value::Text(t) => t.to_string(),
+                                other => other.format_text().unwrap_or_default(),
+                            };
+                            if last_str.as_deref() == Some(s.as_str()) {
+                                continue;
+                            }
+                            last_str = Some(s);
+                            let delim = row.get(g + 1).cloned().unwrap_or(Value::Null);
+                            states[*agg_idx].push_string_agg(val, delim, &mut held)?;
+                        } else {
+                            let vk = SqlSetKey(val.clone());
+                            if last_val.as_ref() == Some(&vk) {
+                                continue;
+                            }
+                            last_val = Some(vk);
+                            states[*agg_idx].push(val, &mut held)?;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        let _ = stream.next().expect("peeked")?;
+                    }
+                }
+            }
+        }
+
+        let mut out = key;
+        for s in states {
+            out.push(s.finish()?);
+        }
+        Ok(Some(out))
+    }
+}
+
+impl Iterator for SortedAggIter<'_> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut cols: Vec<Column> = self
+            .agg
+            .types
+            .iter()
+            .map(|t| Column::with_capacity(*t, select::OUT_BATCH_ROWS))
+            .collect();
+        let mut count = 0usize;
+        for _ in 0..select::OUT_BATCH_ROWS {
+            if let Err(e) = self.rc.check_cancel() {
+                return Some(Err(e));
+            }
+            match self.next_group_row() {
+                Ok(Some(row)) => {
+                    for (c, v) in cols.iter_mut().zip(&row) {
+                        if let Err(message) = c.try_push(v) {
+                            return Some(Err(Error::InvalidQuery { message }));
+                        }
+                    }
+                    count += 1;
+                }
+                Ok(None) => break,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(Ok(ResultBatch::new(cols)))
+        }
     }
 }

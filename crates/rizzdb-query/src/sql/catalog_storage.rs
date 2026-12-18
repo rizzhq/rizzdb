@@ -216,4 +216,8 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
     fn is_read_only(&self) -> bool {
         self.txn.is_read_only()
     }
+
+    fn create_spill_file(&self) -> Option<rizzdb_txn::SpillFile> {
+        self.txn.create_spill_file()
+    }
 }

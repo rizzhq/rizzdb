@@ -695,7 +695,7 @@ impl SelectPlan {
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
         } else {
-            Box::new(Sorted::new(rows, self)?)
+            Box::new(Sorted::new(rows, self, storage)?)
         };
         Ok(Box::new(Emit {
             rows,
@@ -747,8 +747,8 @@ impl SelectPlan {
         let visible_types = &self.types[..self.visible];
 
         if !self.sort.is_empty() {
-            let mut held = Reservation::new(env.rc);
-            let mut all: Vec<(RowId, Vec<Value>)> = Vec::new();
+            let mut sorter = crate::spill::RunSorter::new(self.sort.clone(), env.rc, storage);
+            let mut max_batch_bytes = 0usize;
             for batch in batches {
                 env.rc.check_cancel()?;
                 let Batch { row_ids, columns } = batch?;
@@ -760,6 +760,8 @@ impl SelectPlan {
                 } else {
                     ResultBatch::new(columns)
                 };
+                max_batch_bytes =
+                    max_batch_bytes.max(columns_bytes(input_rb.columns(), input_rb.len()));
                 let (filtered_rb, filtered_ids) = match compiled.filter.as_deref() {
                     Some(f) => match crate::vector::filter_selection(&input_rb, f, &env)? {
                         None => (input_rb, row_ids),
@@ -775,31 +777,35 @@ impl SelectPlan {
                 };
                 let proj = project(&compiled, filtered_rb, &env)?;
                 for (i, &row_id) in filtered_ids.iter().enumerate() {
-                    let row: Vec<Value> = proj.columns().iter().map(|c| c.get(i)).collect();
-                    held.grow(row_bytes(&row) + std::mem::size_of::<RowId>())?;
-                    all.push((row_id, row));
+                    let mut row: Vec<Value> = proj.columns().iter().map(|c| c.get(i)).collect();
+                    // Append the RowId sequence as the trailing slot (outside `self.sort` and
+                    // `self.visible`) so external merge sort carries it without changing sort keys.
+                    row.push(Value::Int64(row_id.sequence as i64));
+                    sorter.push(row)?;
                 }
+                sorter.ensure_headroom(
+                    max_batch_bytes
+                        .max(env.rc.scan_batch_headroom())
+                        .saturating_add(8192),
+                )?;
             }
-            env.rc.check_cancel()?;
-            all.sort_by(|(_, a), (_, b)| {
-                for (pos, order) in &self.sort {
-                    let o = cmp_order(&a[*pos], &b[*pos], *order);
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
-                Ordering::Equal
-            });
+            let sorted = sorter.finish()?;
             let mut cols: Vec<Column> = visible_types
                 .iter()
-                .map(|dt| Column::with_capacity(*dt, all.len().min(OUT_BATCH_ROWS)))
+                .map(|dt| Column::with_capacity(*dt, OUT_BATCH_ROWS))
                 .collect();
             let mut skipped_offset = 0usize;
             let mut emitted = 0usize;
-            for (row_id, row) in all {
+            for item in sorted {
                 if limit.is_some_and(|l| emitted >= l) {
                     break;
                 }
+                let mut row = item?;
+                let seq = match row.pop() {
+                    Some(Value::Int64(v)) => v as u64,
+                    _ => unreachable!("RowId sequence appended above"),
+                };
+                let row_id = RowId::new(seq);
                 env.rc.check_cancel()?;
                 match storage.lock_row(lock.table, row_id, lock.mode, lock.wait)? {
                     rizzdb_core::LockOutcome::Skipped => continue,
@@ -909,9 +915,12 @@ impl SelectPlan {
             distinct: self.distinct,
             compiled,
             env,
+            storage,
             input,
             seen: HashSet::new(),
             held: Reservation::new(env.rc),
+            max_batch_bytes: 0,
+            spilled: None,
         })
     }
 
@@ -1119,7 +1128,7 @@ impl SelectPlan {
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
             Box::new(rows)
         } else {
-            Box::new(Sorted::new(rows, self)?)
+            Box::new(Sorted::new(rows, self, storage)?)
         };
         Ok(Box::new(Emit {
             rows,
@@ -1472,18 +1481,13 @@ impl SelectPlan {
                     storage,
                     seen: HashSet::new(),
                     held: Reservation::new(env.rc),
+                    max_batch_bytes: 0,
+                    spilled: None,
                 };
                 return Ok((Input::Derived(Box::new(rows)), false));
             }
             Source::Aggregate(a) => {
-                let (rows, held) = a.fold(*env, storage)?;
-                return Ok((
-                    Input::Rows {
-                        rows: rows.into_iter(),
-                        _held: held,
-                    },
-                    false,
-                ));
+                return Ok((Input::Derived(a.fold(*env, storage)?), false));
             }
         };
         let columns: &'a [ColumnId] = &t.columns;
@@ -1792,11 +1796,6 @@ enum Input<'a> {
     Join(Box<crate::join::Joined<'a>>),
     /// Batches of output rows of another plan.
     Derived(Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>),
-    /// Rows already made, and the memory they hold.
-    Rows {
-        rows: std::vec::IntoIter<ResultBatch>,
-        _held: Reservation<'a>,
-    },
 }
 
 impl Iterator for Input<'_> {
@@ -1806,7 +1805,6 @@ impl Iterator for Input<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Input::OneRow(left) => std::mem::take(left).then(|| Ok(nulls(1))),
-            Input::Rows { rows, .. } => rows.next().map(Ok),
             Input::Join(j) => j.next(),
             Input::Derived(d) => loop {
                 match d.next()? {
@@ -1842,6 +1840,8 @@ struct UnionRows<'a> {
     storage: &'a dyn Storage,
     seen: HashSet<Vec<SqlSetKey>>,
     held: Reservation<'a>,
+    max_batch_bytes: usize,
+    spilled: Option<crate::spill::SpilledDistinctIter<'a>>,
 }
 
 impl Iterator for UnionRows<'_> {
@@ -1849,6 +1849,15 @@ impl Iterator for UnionRows<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Some(sp) = &mut self.spilled {
+                match sp.next() {
+                    Some(item) => return Some(item),
+                    None => {
+                        self.spilled = None;
+                        continue;
+                    }
+                }
+            }
             if self.current.is_none() {
                 let arm = self.arms.get(self.next)?;
                 self.next += 1;
@@ -1878,8 +1887,57 @@ impl Iterator for UnionRows<'_> {
 }
 
 impl UnionRows<'_> {
-    /// The rows of `batch` not seen before.
+    fn start_spill(&mut self, types: Vec<DataType>, buffered_rows: Vec<Vec<Value>>) -> Result<()> {
+        let visible = types.len();
+        let emitted_keys = std::mem::take(&mut self.seen);
+        self.held.clear();
+
+        // Drain remaining batches of the distinct arms (leaving trailing UNION ALL arms
+        // intact for normal streaming once `spilled` finishes).
+        let arms = self.arms;
+        let distinct_arms = self.distinct_arms;
+        let env = self.env;
+        let storage = self.storage;
+        let next_arm = &mut self.next;
+        let current_arm = &mut self.current;
+        let mut remaining = std::iter::from_fn(|| {
+            loop {
+                if current_arm.is_none() {
+                    if *next_arm >= distinct_arms {
+                        return None;
+                    }
+                    let arm = &arms[*next_arm];
+                    *next_arm += 1;
+                    match arm.run(env, storage) {
+                        Ok(rows) => *current_arm = Some(rows),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                match current_arm.as_mut().and_then(Iterator::next) {
+                    Some(item) => return Some(item),
+                    None => *current_arm = None,
+                }
+            }
+        });
+        let sp = crate::spill::SpilledDistinctIter::new(
+            visible,
+            types,
+            emitted_keys,
+            buffered_rows,
+            &mut remaining,
+            self.env.rc,
+            self.storage,
+        )?;
+        self.spilled = Some(sp);
+        Ok(())
+    }
+
+    /// The rows of `batch` not seen before, spilling to partitioned hash distinct if `seen`
+    /// exceeds the query memory budget.
     fn distinct(&mut self, batch: ResultBatch) -> Result<Option<ResultBatch>> {
+        self.max_batch_bytes = self
+            .max_batch_bytes
+            .max(columns_bytes(batch.columns(), batch.len()));
         let mut new = Vec::new();
         for i in 0..batch.len() {
             let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
@@ -1887,9 +1945,38 @@ impl UnionRows<'_> {
             if self.seen.contains(&key) {
                 continue;
             }
-            self.held.grow(row_bytes(&row))?;
+            let bytes = row_bytes(&row);
+            if self.held.try_grow(bytes)? {
+                self.seen.insert(key);
+                new.push(i);
+                continue;
+            }
+            if !self.seen.is_empty() && self.storage.create_spill_file().is_some() {
+                let types: Vec<DataType> = batch.columns().iter().map(Column::data_type).collect();
+                let mut buffered_rows = Vec::with_capacity(batch.len() - i);
+                buffered_rows.push(row);
+                for j in (i + 1)..batch.len() {
+                    buffered_rows.push(batch.columns().iter().map(|c| c.get(j)).collect());
+                }
+                self.start_spill(types, buffered_rows)?;
+                break;
+            }
+            self.held.grow(bytes)?;
             self.seen.insert(key);
             new.push(i);
+        }
+        if self.spilled.is_none()
+            && !self.seen.is_empty()
+            && self.storage.create_spill_file().is_some()
+            && self.env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < self
+                    .max_batch_bytes
+                    .max(self.env.rc.scan_batch_headroom())
+                    .saturating_add(8192)
+            })
+        {
+            let types: Vec<DataType> = batch.columns().iter().map(Column::data_type).collect();
+            self.start_spill(types, Vec::new())?;
         }
         Ok(match new.len() {
             0 => None,
@@ -1915,9 +2002,12 @@ pub(crate) struct Rows<'a> {
     distinct: bool,
     compiled: Arc<Compiled>,
     env: Env<'a>,
+    storage: &'a dyn Storage,
     input: Input<'a>,
     seen: HashSet<Vec<SqlSetKey>>,
     held: Reservation<'a>,
+    max_batch_bytes: usize,
+    spilled: Option<crate::spill::SpilledDistinctIter<'a>>,
 }
 
 impl Iterator for Rows<'_> {
@@ -1925,6 +2015,9 @@ impl Iterator for Rows<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Some(sp) = &mut self.spilled {
+                return sp.next();
+            }
             let input = match self.input.next()? {
                 Ok(b) => b,
                 Err(e) => return Some(Err(e)),
@@ -1939,8 +2032,51 @@ impl Iterator for Rows<'_> {
 }
 
 impl Rows<'_> {
+    fn start_spill(&mut self, types: Vec<DataType>, buffered_rows: Vec<Vec<Value>>) -> Result<()> {
+        let emitted_keys = std::mem::take(&mut self.seen);
+        self.held.clear();
+
+        let compiled = Arc::clone(&self.compiled);
+        let env = self.env;
+        let input_iter = &mut self.input;
+        let mut remaining = std::iter::from_fn(|| {
+            loop {
+                let raw = match input_iter.next()? {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if let Err(e) = env.rc.check_cancel() {
+                    return Some(Err(e));
+                }
+                let filtered = match compiled.filter.as_deref() {
+                    Some(f) => match filter_batch(raw, f, &env) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => continue,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => raw,
+                };
+                return Some(project(&compiled, filtered, &env));
+            }
+        });
+        let sp = crate::spill::SpilledDistinctIter::new(
+            self.visible,
+            types,
+            emitted_keys,
+            buffered_rows,
+            &mut remaining,
+            self.env.rc,
+            self.storage,
+        )?;
+        self.spilled = Some(sp);
+        Ok(())
+    }
+
     fn project(&mut self, input: ResultBatch) -> Result<Option<ResultBatch>> {
         self.env.rc.check_cancel()?;
+        self.max_batch_bytes = self
+            .max_batch_bytes
+            .max(columns_bytes(input.columns(), input.len()));
         let c = &*self.compiled;
         let batch = match c.filter.as_deref() {
             Some(f) => match filter_batch(input, f, &self.env)? {
@@ -1963,9 +2099,37 @@ impl Rows<'_> {
             if self.seen.contains(&key) {
                 continue;
             }
-            self.held.grow(row_bytes(&row))?;
+            let bytes = row_bytes(&row);
+            if self.held.try_grow(bytes)? {
+                self.seen.insert(key);
+                new.push(i);
+                continue;
+            }
+            if !self.seen.is_empty() && self.storage.create_spill_file().is_some() {
+                let types: Vec<DataType> = out.columns().iter().map(Column::data_type).collect();
+                let mut buffered_rows = Vec::with_capacity(out.len() - i);
+                for j in i..out.len() {
+                    buffered_rows.push(out.columns().iter().map(|col| col.get(j)).collect());
+                }
+                self.start_spill(types, buffered_rows)?;
+                break;
+            }
+            self.held.grow(bytes)?;
             self.seen.insert(key);
             new.push(i);
+        }
+        if self.spilled.is_none()
+            && !self.seen.is_empty()
+            && self.storage.create_spill_file().is_some()
+            && self.env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < self
+                    .max_batch_bytes
+                    .max(self.env.rc.scan_batch_headroom())
+                    .saturating_add(8192)
+            })
+        {
+            let types: Vec<DataType> = out.columns().iter().map(Column::data_type).collect();
+            self.start_spill(types, Vec::new())?;
         }
         Ok(match new.len() {
             0 => None,
@@ -2009,21 +2173,22 @@ fn row_bytes(row: &[Value]) -> usize {
 }
 
 /// Every row of its input, sorted by the plan's keys (a stable sort keeps input order among
-/// equal keys), in batches of the visible columns.
+/// equal keys, spilling sorted runs to disk when exceeding the memory budget; ADR-0080), in
+/// batches of the visible columns.
 struct Sorted<'a> {
-    rows: std::vec::IntoIter<Vec<Value>>,
+    rows: crate::spill::SortedRowIter<'a>,
     types: Vec<DataType>,
-    _held: Reservation<'a>,
 }
 
 impl<'a> Sorted<'a> {
-    fn new(input: Rows<'a>, plan: &'a SelectPlan) -> Result<Self> {
+    fn new(input: Rows<'a>, plan: &'a SelectPlan, storage: &'a dyn Storage) -> Result<Self> {
         let rc = input.env.rc;
-        let mut held = Reservation::new(rc);
-        let mut all = Vec::new();
+        let mut sorter = crate::spill::RunSorter::new(plan.sort.clone(), rc, storage);
         let mut types = Vec::new();
+        let mut max_batch_bytes = 0usize;
         for batch in input {
             let batch = batch?;
+            max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
             if types.is_empty() {
                 types = batch.columns()[..plan.visible]
                     .iter()
@@ -2032,25 +2197,16 @@ impl<'a> Sorted<'a> {
             }
             for i in 0..batch.len() {
                 let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                held.grow(row_bytes(&row))?;
-                all.push(row);
+                sorter.push(row)?;
             }
+            sorter.ensure_headroom(
+                max_batch_bytes
+                    .max(rc.scan_batch_headroom())
+                    .saturating_add(8192),
+            )?;
         }
-        rc.check_cancel()?;
-        all.sort_by(|a, b| {
-            for (pos, order) in &plan.sort {
-                let o = cmp_order(&a[*pos], &b[*pos], *order);
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            Ordering::Equal
-        });
-        Ok(Self {
-            rows: all.into_iter(),
-            types,
-            _held: held,
-        })
+        let rows = sorter.finish()?;
+        Ok(Self { rows, types })
     }
 }
 
@@ -2058,21 +2214,18 @@ impl Iterator for Sorted<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let rows: Vec<Vec<Value>> = self.rows.by_ref().take(OUT_BATCH_ROWS).collect();
+        let mut rows = Vec::with_capacity(OUT_BATCH_ROWS);
+        for _ in 0..OUT_BATCH_ROWS {
+            match self.rows.next() {
+                Some(Ok(r)) => rows.push(r),
+                Some(Err(e)) => return Some(Err(e)),
+                None => break,
+            }
+        }
         if rows.is_empty() {
             return None;
         }
-        let mut cols: Vec<Column> = self
-            .types
-            .iter()
-            .map(|t| Column::with_capacity(*t, rows.len()))
-            .collect();
-        for row in &rows {
-            for (c, v) in cols.iter_mut().zip(row) {
-                c.push(v);
-            }
-        }
-        Some(Ok(ResultBatch::new(cols)))
+        Some(Ok(crate::spill::rows_to_batch(&rows, &self.types)))
     }
 }
 
@@ -2262,7 +2415,25 @@ fn stop_read(
 fn charged<'a>(batches: Batches<'a>, rc: &'a dyn rizzdb_core::ctx::Resources) -> Batches<'a> {
     Box::new(batches.map(move |b| {
         let b = b?;
-        Reservation::new(rc).grow(rizzdb_core::query_memory::batch_bytes(&b))?;
+        let bytes = rizzdb_core::query_memory::batch_bytes(&b);
+        let rows = b.len();
+        if rows > 0 {
+            // A dictionary-encoded run batch omits `VALUE_OVERHEAD` per row, while a later
+            // memtable batch of the same table uses plain `Text`; include that expansion in the
+            // headroom estimate so blocking operators spill before switching sources.
+            let dict_cols = b
+                .columns
+                .iter()
+                .filter(|c| matches!(c.data(), rizzdb_core::ColumnVec::Dict(_)))
+                .count();
+            let worst = bytes.saturating_add(
+                rows.saturating_mul(dict_cols)
+                    .saturating_mul(rizzdb_core::query_memory::VALUE_OVERHEAD + 32),
+            );
+            let full = worst.saturating_mul(1024).div_ceil(rows).max(worst);
+            rc.observe_scan_batch(full);
+        }
+        Reservation::new(rc).grow(bytes)?;
         Ok(b)
     }))
 }

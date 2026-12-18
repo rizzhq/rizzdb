@@ -11,6 +11,7 @@ use rizzdb_core::{Error, Result};
 pub struct QueryCtx {
     limit: usize,
     used: AtomicUsize,
+    max_scan_batch: AtomicUsize,
     cancelled: AtomicBool,
     micros: OnceLock<i64>,
     /// Reads the statement time when there is no statement to ask.
@@ -33,6 +34,7 @@ impl QueryCtx {
         Self {
             limit,
             used: AtomicUsize::new(0),
+            max_scan_batch: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             micros: OnceLock::from(micros),
             clock: None,
@@ -113,6 +115,28 @@ impl Resources for QueryCtx {
         Ok(())
     }
 
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            self.check_cancel()?;
+        }
+        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if used > self.limit {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Ok(false);
+        }
+        match self.statement.get().try_reserve(bytes) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(e) => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
     fn release(&self, bytes: usize) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
         self.statement.get().release(bytes);
@@ -128,6 +152,14 @@ impl Resources for QueryCtx {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    fn observe_scan_batch(&self, bytes: usize) {
+        self.max_scan_batch.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    fn scan_batch_headroom(&self) -> usize {
+        self.max_scan_batch.load(Ordering::Relaxed)
     }
 
     fn statement(&self) -> SharedResources {

@@ -15,6 +15,10 @@ pub struct Meter<'a> {
     res: &'a dyn Resources,
     held: Cell<usize>,
     refused: RefCell<Option<Error>>,
+    /// When true, uses `try_reserve` so a budget refusal signals spill without latching
+    /// `MemoryBudgetExceeded` on the underlying statement.
+    soft: bool,
+    budget_hit: Cell<bool>,
 }
 
 impl<'a> Meter<'a> {
@@ -24,7 +28,27 @@ impl<'a> Meter<'a> {
             res,
             held: Cell::new(0),
             refused: RefCell::new(None),
+            soft: false,
+            budget_hit: Cell::new(false),
         }
+    }
+
+    /// A spillable meter drawing on `res` via `try_reserve` so exceeding the budget sets
+    /// [`Self::budget_exceeded`] without latching `MemoryBudgetExceeded` on `res`.
+    pub fn new_spillable(res: &'a dyn Resources) -> Self {
+        Self {
+            res,
+            held: Cell::new(0),
+            refused: RefCell::new(None),
+            soft: true,
+            budget_hit: Cell::new(false),
+        }
+    }
+
+    /// Whether a spillable meter encountered a budget refusal.
+    #[must_use]
+    pub fn budget_exceeded(&self) -> bool {
+        self.budget_hit.get()
     }
 
     /// Whether charges count against a limit (a caller may skip measuring them).
@@ -34,7 +58,15 @@ impl<'a> Meter<'a> {
 
     /// Counts `bytes`; a refusal is kept for [`Meter::check`].
     pub fn charge(&self, bytes: usize) {
-        if bytes == 0 || self.refused.borrow().is_some() {
+        if bytes == 0 || self.budget_hit.get() || self.refused.borrow().is_some() {
+            return;
+        }
+        if self.soft {
+            match self.res.try_reserve(bytes) {
+                Ok(true) => self.held.set(self.held.get().saturating_add(bytes)),
+                Ok(false) => self.budget_hit.set(true),
+                Err(e) => *self.refused.borrow_mut() = Some(e),
+            }
             return;
         }
         match self.res.reserve(bytes) {
@@ -51,6 +83,12 @@ impl<'a> Meter<'a> {
     pub fn check(&self) -> Result<()> {
         if let Some(e) = self.refused.borrow().as_ref() {
             return Err(e.clone());
+        }
+        if self.budget_hit.get() {
+            return Err(Error::MemoryBudgetExceeded {
+                used: self.held.get(),
+                budget: self.held.get(),
+            });
         }
         self.res.check_cancel()
     }

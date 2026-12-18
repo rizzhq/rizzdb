@@ -584,6 +584,15 @@ impl<'e> Txn<'e> {
         )
     }
 
+    /// Creates a private VFS-backed query spill file (`query-spill-*.tmp`, `ADR-0080`), deleted
+    /// automatically when dropped.
+    pub fn create_spill_file(&self) -> spill::SpillFile {
+        static QUERY_SPILL_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let seq = QUERY_SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.engine.vfs.random_u64() ^ self.txn_id.get();
+        spill::SpillFile::new(self.engine.vfs.clone(), id, seq)
+    }
+
     /// Whether this transaction has any buffered or spilled writes.
     #[inline]
     pub(super) fn has_any_writes(&self) -> bool {
