@@ -13,10 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md)
-  (activation baseline `6ee6e78`): an index-versus-scan oracle (`ISS-11ja`), bitmap (`ISS-kjhz`),
-  JSON (`ISS-kbja`) and FTS (`ISS-wwe3`) segments, then deletion of the resident writer and
-  sidecar rebuild (`ISS-hxy9`).
+*(No active milestone; next up is `MS-0041` below.)*
 
 ## Next
 
@@ -219,6 +216,15 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+- [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md):
+  closed on 2026-12-18; all 6/6 exit criteria met (5/5 issues done: index-versus-scan crash oracle
+  `ISS-11ja`, segmented bitmap `ISS-kjhz`, segmented JSON path bitmap `ISS-kbja`, segmented FTS
+  `ISS-wwe3`, and deletion of resident `DerivedWriter`/sidecars/caps `ISS-hxy9` under `ADR-0083`;
+  1M -> 10M indexed-row crash recovery `26.5 -> 43.7 ms` with `derived_rebuilt = 0` on GCP
+  `50252960435`; `NDCG@10 = 1.0000` / `P@10 = 1.0000` and all `fts/*`, `sql/*`, `eshop/*`, `oltp/*`
+  within 10% of `6ee6e78` with FTS queries 12–28% faster; green `crash-campaign.yml` `50256907303`
+  and 11/11 green `nightly.yml` `50271024202`; all 6 suggestions triaged and all 4 resulting
+  tooling issues `ISS-jq9d`, `ISS-marh`, `ISS-ve2n`, `ISS-e7qs` completed before close).
 - [MS-0039 — Commit path: prepared index deltas, chunked transactions, row locks](milestones/0039-commit-path-prepared-index-deltas-chunked.md):
   closed on 2026-12-17; three of five criteria met, criteria 3 (`fts-write` 100 B vs 100 KiB raw
   throughput on 4 vCPUs) and 5 (`dml/dml_delete_range_100` `+10.5%`, `dml/dml_insert_row`
