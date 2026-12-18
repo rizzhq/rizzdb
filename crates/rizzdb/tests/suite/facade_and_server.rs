@@ -833,11 +833,18 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
     }
     let pool = db.query_memory_pool().unwrap();
     let over = |r: rizzdb::Result<rizzdb::QueryRows>| matches!(r, Err(Error::MemoryBudgetExceeded { budget, .. }) if budget == 2 * 1024 * 1024);
-    // A sort of every row, a whole result, a group per row: each over 2 MiB.
+    // Unspillable oversized result sets (each > 2 MiB materialized) still fail with
+    // `MemoryBudgetExceeded`, while spillable operators whose final output fits within 2 MiB
+    // complete by spilling (ADR-0080).
     assert!(over(db.query("SELECT id, s FROM t ORDER BY s DESC")));
     assert!(over(db.query("SELECT id, s FROM t")));
-    assert!(over(db.query("SELECT id, COUNT(*) FROM t GROUP BY id")));
+    assert!(over(
+        db.query("SELECT id, s, COUNT(*) FROM t GROUP BY id, s")
+    ));
     assert_eq!(pool.used(), 0, "a failed query frees its share");
+    let spilled_groups = db.query("SELECT id, COUNT(*) FROM t GROUP BY id").unwrap();
+    assert_eq!(spilled_groups.len(), 60_000);
+    assert_eq!(pool.used(), 0, "a spilled aggregate frees its share");
     // Streamed aggregates and small results stay within it.
     let rows = db.query("SELECT g, COUNT(*) FROM t GROUP BY g").unwrap();
     assert_eq!(rows.len(), 10);
@@ -845,15 +852,18 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
         .query("SELECT id FROM t ORDER BY id DESC LIMIT 5")
         .unwrap();
     assert_eq!(rows.len(), 5);
-    // Connection, PreparedStatement, expression scans, and DISTINCT are also metered.
+    // Connection, PreparedStatement, expression scans, and oversized DISTINCT outputs are also
+    // metered.
     let mut conn = db.connect();
     assert!(over(conn.query("SELECT id, s FROM t")));
     let stmt = db.prepare("SELECT id, s FROM t WHERE g >= $1").unwrap();
     assert!(over(stmt.query(&[Value::Int64(0)])));
     assert!(over(db.query("SELECT id + 1, s FROM t")));
     assert!(over(db.query("SELECT DISTINCT id, s FROM t")));
-    // A DISTINCT aggregate's set of values is metered too; ten values fit.
-    assert!(over(db.query("SELECT COUNT(DISTINCT s) FROM t")));
+    // A DISTINCT aggregate whose set exceeds 2 MiB completes by spilling; ten values fit in RAM.
+    let distinct_s = db.query("SELECT COUNT(DISTINCT s) AS n FROM t").unwrap();
+    assert_eq!(distinct_s.len(), 1);
+    assert_eq!(distinct_s.row(0).get_i64("n").unwrap(), Some(60_000));
     let rows = db.query("SELECT COUNT(DISTINCT g) FROM t").unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(pool.used(), 0);

@@ -215,9 +215,8 @@ impl<'e> Txn<'e> {
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let (indexed, key) = checked?;
-        let def = self.def_of(t)?.clone();
         let blob_mark = self.staged_blob_mark();
-        let (row, _) = self.externalize_row(&def, row)?;
+        let (row, _) = self.externalize_row_for(t, row)?;
         let op = WriteOp::Insert(row);
         let (next_bytes, next_total) =
             match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
@@ -504,9 +503,8 @@ impl<'e> Txn<'e> {
                 rizzdb_core::LockWait::Wait,
             )?;
         }
-        let def = self.def_of(t)?.clone();
         let blob_mark = self.staged_blob_mark();
-        let (row, _) = self.externalize_row(&def, row)?;
+        let (row, _) = self.externalize_row_for(t, row)?;
         let op = match prev_len {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
@@ -561,9 +559,8 @@ impl<'e> Txn<'e> {
                 rizzdb_core::LockWait::Wait,
             )?;
         }
-        let def = self.def_of(t)?.clone();
         let blob_mark = self.staged_blob_mark();
-        let (after, ext_slots) = self.externalize_row(&def, after)?;
+        let (after, ext_slots) = self.externalize_row_for(t, after)?;
         let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
         changed.sort_unstable();
         let existing = self.get_write(t, id)?;

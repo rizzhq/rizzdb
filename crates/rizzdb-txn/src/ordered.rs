@@ -255,6 +255,18 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// Whether ordered index `i` is its table's primary-key ordered unique index (`ADR-0090`).
+    #[inline]
+    pub fn is_primary_key_index(&self, i: IndexId) -> bool {
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        cat.index_def(version, i)
+            .ok()
+            .and_then(|idef| cat.table_def(version, idef.table).ok())
+            .and_then(|t| t.primary_key_index)
+            == Some(i)
+    }
+
     /// Reads one chunk of at most `max` rows of ordered index `i` in `range`, in index order,
     /// projected to `columns` with the transaction's write set overlaid. Returns the batch and
     /// `Some(last_key)` when more entries may remain in `range` (resume with
@@ -273,7 +285,8 @@ impl crate::Txn<'_> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let version = self.effective_catalog_version();
-            let cat = &self.catalog_view().catalog;
+            let store = self.catalog_view();
+            let cat = &store.catalog;
             let _ = cat.index_def(version, i)?;
             let dropped = self.is_ordered_index_dropped(i);
             let not_covered = || rizzdb_core::Error::NotCovered {
@@ -284,8 +297,8 @@ impl crate::Txn<'_> {
             if cat.index_ready(version, i).is_none() || dropped {
                 return Err(not_covered());
             }
-            let def = self.def_of(table)?.clone();
-            crate::chunked::column_positions(&def, columns, &[])?;
+            let def = cat.table_def(version, table)?;
+            crate::chunked::column_positions(def, columns, &[])?;
             let empty_batch = || rizzdb_core::Batch {
                 row_ids: Vec::new(),
                 columns: columns
@@ -297,14 +310,14 @@ impl crate::Txn<'_> {
                 return Ok((empty_batch(), None));
             }
             let max = max.max(1);
-            let authority = self.reader_of(table);
+            let authority = &*store.table(table).reader;
             if !self.has_writes_for_table(table) {
                 self.check_cancel()?;
                 let mut cursor = match authority.index_range(
                     self.snapshot.read_ts,
                     i,
                     range,
-                    crate::table::Projection::Columns { def: &def, columns },
+                    crate::table::Projection::Columns { def, columns },
                 ) {
                     Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                     r => r?,
@@ -343,7 +356,7 @@ impl crate::Txn<'_> {
             let committed = if committed_ids.is_empty() {
                 empty_batch()
             } else {
-                self.fetch_from_store(&*authority, &def, &committed_ids, columns)?
+                self.fetch_from_store(authority, def, &committed_ids, columns)?
             };
             let mut out_cols: Vec<rizzdb_core::Column> = columns
                 .iter()
@@ -360,7 +373,7 @@ impl crate::Txn<'_> {
                 if let Some(row) = own {
                     row_ids.push(id);
                     for (col, c) in out_cols.iter_mut().zip(columns) {
-                        let v = crate::blobs::resolve_slot_cow(&row, &def, *c, blob_reader)?;
+                        let v = crate::blobs::resolve_slot_cow(&row, def, *c, blob_reader)?;
                         col.push(&v);
                     }
                 } else {

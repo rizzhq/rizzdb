@@ -384,12 +384,45 @@ impl<'e> Txn<'e> {
         }
     }
 
+    /// Fast-path wrapper around [`Self::externalize_row`] that avoids cloning `TableDef` when no
+    /// inline `Text`/`Json`/`Bytes` value in `row` exceeds `inline_value_threshold` or
+    /// `MAX_VALUE_BYTES`.
+    #[inline]
+    pub(crate) fn externalize_row_for(&mut self, t: TableId, row: Row) -> Result<(Row, Vec<u16>)> {
+        let threshold = self.engine.config.inline_value_threshold;
+        if !Self::row_exceeds_inline_or_max(&row, threshold) {
+            return Ok((row, Vec::new()));
+        }
+        let def = self.def_of(t)?.clone();
+        self.externalize_row(&def, row)
+    }
+
+    #[inline]
+    fn row_exceeds_inline_or_max(row: &Row, threshold: usize) -> bool {
+        let cap = threshold.min(rizzdb_core::MAX_VALUE_BYTES);
+        for v in row.values() {
+            let len = match v {
+                Value::Text(s) => s.len(),
+                Value::Json(j) => j.as_str().len(),
+                Value::Bytes(b) => b.len(),
+                _ => continue,
+            };
+            if len > cap {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn externalize_row(
         &mut self,
         def: &rizzdb_core::TableDef,
         row: Row,
     ) -> Result<(Row, Vec<u16>)> {
         let threshold = self.engine.config.inline_value_threshold;
+        if !Self::row_exceeds_inline_or_max(&row, threshold) {
+            return Ok((row, Vec::new()));
+        }
         crate::blobs::check_row_value_sizes(&row)?;
         let mut pending_blob_bytes = 0u64;
         for (i, v) in row.values().iter().enumerate() {

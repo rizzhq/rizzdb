@@ -838,7 +838,7 @@ fn push_walked_value(
     first: usize,
     dups: &[(usize, usize)],
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<()> {
+) -> DecodeResult<usize> {
     let data = r.data;
     let p = r.pos;
     let rest = data.len() - p;
@@ -850,7 +850,7 @@ fn push_walked_value(
             for &(_, c) in dups {
                 cols[c].push_null();
             }
-            return Ok(());
+            return Ok(0);
         }
         Some(1) if rest >= 2 && data[p + 1] <= 1 => {
             if expected_type != DataType::Bool {
@@ -864,7 +864,7 @@ fn push_walked_value(
             for &(_, c) in dups {
                 cols[c].push_bool(b);
             }
-            return Ok(());
+            return Ok(0);
         }
         Some(2) if rest >= 9 => {
             if expected_type != DataType::Int64 {
@@ -878,7 +878,7 @@ fn push_walked_value(
             for &(_, c) in dups {
                 cols[c].push_i64(x);
             }
-            return Ok(());
+            return Ok(0);
         }
         Some(3) if rest >= 9 => {
             if expected_type != DataType::Float64 {
@@ -896,7 +896,7 @@ fn push_walked_value(
             for &(_, c) in dups {
                 cols[c].push_f64(f);
             }
-            return Ok(());
+            return Ok(0);
         }
         Some(4) if rest >= 5 => {
             if expected_type != DataType::Text {
@@ -913,17 +913,32 @@ fn push_walked_value(
                 for &(_, c) in dups {
                     cols[c].push_str(s);
                 }
-                return Ok(());
+                return Ok(0);
             }
         }
         _ => {}
     }
+    let is_blob = matches!(
+        data.get(p),
+        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES))
+    );
     let v = get_value_or_blob(r, blobs)?;
+    let extra = if is_blob {
+        let len = match &v {
+            Value::Text(s) => s.len(),
+            Value::Json(j) => j.as_str().len(),
+            Value::Bytes(b) => b.len(),
+            _ => 0,
+        };
+        len.saturating_mul(1 + dups.len())
+    } else {
+        0
+    };
     cols[first].try_push(&v)?;
     for &(_, c) in dups {
         cols[c].try_push(&v)?;
     }
-    Ok(())
+    Ok(extra)
 }
 
 /// One predicate evaluated in place by [`eval_walked_row_filters`].
@@ -1176,21 +1191,23 @@ pub fn append_walked_row_slots(
     cols: &mut [Column],
     missing: &mut Vec<usize>,
 ) -> DecodeResult<()> {
-    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None)
+    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None).map(|_| ())
 }
 
 /// Like [`append_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
-/// requested slots.
+/// requested slots. Returns total payload bytes materialized from out-of-row blobs (`0` when all
+/// requested slots are inline).
 pub fn append_walked_row_slots_with_blobs(
     r: &mut Reader<'_>,
     wanted: &[(usize, usize)],
     cols: &mut [Column],
     missing: &mut Vec<usize>,
     blobs: Option<&dyn BlobReader>,
-) -> DecodeResult<()> {
+) -> DecodeResult<usize> {
     let n = r.count(1)?;
     let mut slot = 0;
     let mut w = 0;
+    let mut blob_bytes = 0usize;
     while w < wanted.len() && wanted[w].0 < n {
         let (want, first) = wanted[w];
         while slot < want {
@@ -1201,12 +1218,18 @@ pub fn append_walked_row_slots_with_blobs(
         while end < wanted.len() && wanted[end].0 == want {
             end += 1;
         }
-        push_walked_value(r, cols, first, &wanted[w + 1..end], blobs)?;
+        blob_bytes = blob_bytes.saturating_add(push_walked_value(
+            r,
+            cols,
+            first,
+            &wanted[w + 1..end],
+            blobs,
+        )?);
         slot += 1;
         w = end;
     }
     missing.extend(wanted[w..].iter().map(|(_, c)| *c));
-    Ok(())
+    Ok(blob_bytes)
 }
 
 /// Encodes a row id: its sequence, 8 bytes (ADR-0025 decision 5).

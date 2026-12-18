@@ -448,7 +448,7 @@ impl Storage for Txn<'_> {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
-        if matches!(keep, IndexKeep::All) && !columns.is_empty() {
+        if matches!(keep, IndexKeep::All) && !columns.is_empty() && self.is_primary_key_index(i) {
             let rows = OrderedOrder {
                 txn: self,
                 index: i,

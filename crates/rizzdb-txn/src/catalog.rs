@@ -341,6 +341,7 @@ impl CatalogSnapshot {
     /// # Panics
     ///
     /// If the table has no storage (callers resolve it in the catalog first).
+    #[inline]
     pub fn table(&self, table: TableId) -> &Arc<Table> {
         self.tables
             .get(&table)
