@@ -33,6 +33,10 @@ pub(crate) const MAX_PARTITION_DEPTH: usize = 4;
 /// Per-partition write buffer size (4 KiB × 32 partitions = 128 KiB max transient buffer).
 pub(crate) const PARTITION_WRITE_BUF: usize = 4 * 1024;
 
+/// Target byte cap per streamed spill output batch so wide rows never materialize
+/// `OUT_BATCH_ROWS` multi-MiB rows in a single batch (`ADR-0080`).
+pub(crate) const OUT_BATCH_BYTES: usize = 256 * 1024;
+
 /// Estimated heap bytes of one materialized `Vec<Value>` row.
 #[inline]
 pub(crate) fn row_bytes(row: &[Value]) -> usize {
@@ -130,6 +134,7 @@ pub(crate) struct RunSorter<'a> {
     sort: Vec<(usize, Order)>,
     mem: Vec<Vec<Value>>,
     runs: Vec<SpillFile>,
+    max_row_bytes: usize,
     held: Reservation<'a>,
     rc: &'a dyn Resources,
     storage: &'a dyn Storage,
@@ -146,6 +151,7 @@ impl<'a> RunSorter<'a> {
             sort,
             mem: Vec::new(),
             runs: Vec::new(),
+            max_row_bytes: 0,
             held: Reservation::new(rc),
             rc,
             storage,
@@ -155,6 +161,7 @@ impl<'a> RunSorter<'a> {
     /// Pushes one row, spilling the current buffered run to disk if the memory reservation refuses.
     pub(crate) fn push(&mut self, row: Vec<Value>) -> Result<()> {
         let bytes = row_bytes(&row);
+        self.max_row_bytes = self.max_row_bytes.max(bytes);
         if self.held.try_grow(bytes)? {
             self.mem.push(row);
             return Ok(());
@@ -186,6 +193,18 @@ impl<'a> RunSorter<'a> {
         Ok(())
     }
 
+    fn new_run_file(&self) -> SpillFile {
+        let sf = self
+            .storage
+            .create_spill_file()
+            .expect("spill support checked");
+        if self.max_row_bytes > PARTITION_WRITE_BUF {
+            sf.with_buffer_limit(PARTITION_WRITE_BUF)
+        } else {
+            sf
+        }
+    }
+
     fn flush_run(&mut self) -> Result<()> {
         if self.mem.is_empty() {
             return Ok(());
@@ -193,10 +212,7 @@ impl<'a> RunSorter<'a> {
         self.rc.check_cancel()?;
         let sort = &self.sort;
         self.mem.sort_by(|a, b| cmp_rows(a, b, sort));
-        let mut sf = self
-            .storage
-            .create_spill_file()
-            .expect("spill support checked");
+        let mut sf = self.new_run_file();
         for row in self.mem.drain(..) {
             sf.append_row(&row)?;
         }
@@ -234,13 +250,23 @@ impl<'a> RunSorter<'a> {
         }
         self.flush_run()?;
 
-        // Multi-pass bounded fan-in merge until at most `MAX_MERGE_FANIN` runs remain.
-        let mut runs = self.runs;
-        while runs.len() > MAX_MERGE_FANIN {
-            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+        // Bound merge fan-in by remaining query memory and row width so wide rows never hold
+        // `MAX_MERGE_FANIN` multi-MiB rows simultaneously in the merge heap and chunk decoders.
+        let fanin = match self.rc.remaining_bytes() {
+            Some(rem) => {
+                let per_run = self.max_row_bytes.saturating_mul(2).max(64 * 1024);
+                (rem / 2 / per_run).clamp(2, MAX_MERGE_FANIN)
+            }
+            None => MAX_MERGE_FANIN,
+        };
+
+        // Multi-pass bounded fan-in merge until at most `fanin` runs remain.
+        let mut runs = std::mem::take(&mut self.runs);
+        while runs.len() > fanin {
+            let mut next_runs = Vec::with_capacity(runs.len().div_ceil(fanin));
             let mut it = runs.into_iter();
             loop {
-                let group: Vec<SpillFile> = it.by_ref().take(MAX_MERGE_FANIN).collect();
+                let group: Vec<SpillFile> = it.by_ref().take(fanin).collect();
                 if group.is_empty() {
                     break;
                 }
@@ -248,10 +274,7 @@ impl<'a> RunSorter<'a> {
                     next_runs.extend(group);
                     continue;
                 }
-                let mut merged = self
-                    .storage
-                    .create_spill_file()
-                    .expect("spill support checked");
+                let mut merged = self.new_run_file();
                 let mut iter = KWayMerge::new(group, self.sort.clone(), self.rc)?;
                 while let Some(row) = iter.next_row()? {
                     merged.append_row(&row)?;
@@ -569,6 +592,7 @@ impl<'a> SpilledDistinctIter<'a> {
 
     fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
+        let mut out_bytes = 0usize;
         loop {
             self.rc.check_cancel()?;
             if self.current.is_none() && !self.open_next_partition()? {
@@ -583,7 +607,7 @@ impl<'a> SpilledDistinctIter<'a> {
                 } => {
                     let mut overflow: Option<(bool, Vec<Value>)> = None;
                     let mut eof = false;
-                    while out_rows.len() < OUT_BATCH_ROWS {
+                    while out_rows.len() < OUT_BATCH_ROWS && out_bytes < OUT_BATCH_BYTES {
                         let Some(rec) = reader.next_row()? else {
                             eof = true;
                             break;
@@ -606,6 +630,7 @@ impl<'a> SpilledDistinctIter<'a> {
                         }
                         seen.insert(key);
                         if !emitted {
+                            out_bytes = out_bytes.saturating_add(row_bytes(&row));
                             out_rows.push(row);
                         }
                     }
@@ -634,7 +659,7 @@ impl<'a> SpilledDistinctIter<'a> {
                     mut last_key,
                 } => {
                     let mut eof = false;
-                    while out_rows.len() < OUT_BATCH_ROWS {
+                    while out_rows.len() < OUT_BATCH_ROWS && out_bytes < OUT_BATCH_BYTES {
                         let Some(rec) = rows.next() else {
                             eof = true;
                             break;
@@ -649,6 +674,7 @@ impl<'a> SpilledDistinctIter<'a> {
                         }
                         last_key = Some(key);
                         if !emitted {
+                            out_bytes = out_bytes.saturating_add(row_bytes(&row));
                             out_rows.push(row);
                         }
                     }

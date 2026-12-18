@@ -2213,18 +2213,31 @@ impl Iterator for Sorted<'_> {
     type Item = Result<ResultBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut rows = Vec::with_capacity(OUT_BATCH_ROWS);
-        for _ in 0..OUT_BATCH_ROWS {
+        let mut cols: Vec<Column> = self
+            .types
+            .iter()
+            .map(|t| Column::with_capacity(*t, 16))
+            .collect();
+        let mut count = 0usize;
+        let mut batch_bytes = 0usize;
+        while count < OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
             match self.rows.next() {
-                Some(Ok(r)) => rows.push(r),
+                Some(Ok(r)) => {
+                    for (c, v) in cols.iter_mut().zip(&r) {
+                        batch_bytes =
+                            batch_bytes.saturating_add(rizzdb_core::query_memory::value_bytes(v));
+                        c.push(v);
+                    }
+                    count += 1;
+                }
                 Some(Err(e)) => return Some(Err(e)),
                 None => break,
             }
         }
-        if rows.is_empty() {
+        if count == 0 {
             return None;
         }
-        Some(Ok(crate::spill::rows_to_batch(&rows, &self.types)))
+        Some(Ok(ResultBatch::new(cols)))
     }
 }
 

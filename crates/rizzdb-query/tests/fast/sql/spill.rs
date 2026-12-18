@@ -507,3 +507,92 @@ fn sparse_int_group_by_spills_when_finish_exceeds_budget() {
     );
     assert_no_query_spill_files(&vfs, sql);
 }
+
+#[test]
+fn wide_row_sort_and_join_stream_bounded_batches_under_tight_pool() {
+    let vfs = Arc::new(SimVfs::new(4913));
+    let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide (id INT PRIMARY KEY, k INT NOT NULL, v TEXT NOT NULL)",
+    )
+    .unwrap();
+    // 48 rows × 160 KiB ≈ 7.7 MiB: a single 4 MiB scan chunk fits under the 5 MiB pool while
+    // the full table forces multi-run sort spill and Grace hash-join spill.
+    let pad = "w".repeat(160 * 1024);
+    let vals: Vec<String> = (0..48_i64)
+        .map(|i| format!("({i}, {}, '{i:02}-{pad}')", i % 24))
+        .collect();
+    insert_chunked(&engine, "wide", &vals);
+
+    let pool = QueryMemoryPool::new(5 * 1024 * 1024);
+
+    // Spilled ORDER BY on wide text with LIMIT: output batches stay byte-capped and exact.
+    let sort_sql = "SELECT id, length(v) FROM wide ORDER BY v DESC LIMIT 3";
+    let expected_sort = query_rows(&engine, sort_sql);
+    let (got_sort, sort_spill_bytes, sort_spill_files) =
+        stream_under_pool(&engine, &pool, sort_sql);
+    assert_eq!(got_sort, expected_sort);
+    assert!(
+        sort_spill_bytes > 0 && sort_spill_files > 0,
+        "expected wide ORDER BY to spill (bytes={sort_spill_bytes}, files={sort_spill_files})"
+    );
+    assert_no_query_spill_files(&vfs, sort_sql);
+
+    // Spilled Grace hash join on wide rows: both sides carry `v` so the build side always spills,
+    // and streamed batches stay byte-capped by `OUT_BATCH_BYTES`.
+    let join_sql = "SELECT a.id, b.id, a.v, b.v FROM wide a JOIN wide b ON a.k = b.k";
+    let prep = prepare_sql(join_sql).unwrap();
+    let st = Arc::new(Statement::new().metered(Some(&pool)));
+    let ro = engine.begin_read_only();
+    let mut got_pairs: Vec<(i64, i64, usize, usize)> = Vec::new();
+    let mut max_batch_rows = 0usize;
+    let (res, prof) = capture(|| {
+        st.run(&ro, || {
+            prep.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(batch) = item {
+                    max_batch_rows = max_batch_rows.max(batch.len());
+                    for i in 0..batch.len() {
+                        let Value::Int64(a_id) = batch.columns()[0].get(i) else {
+                            panic!("expected Int64");
+                        };
+                        let Value::Int64(b_id) = batch.columns()[1].get(i) else {
+                            panic!("expected Int64");
+                        };
+                        let Value::Text(a_v) = batch.columns()[2].get(i) else {
+                            panic!("expected Text");
+                        };
+                        let Value::Text(b_v) = batch.columns()[3].get(i) else {
+                            panic!("expected Text");
+                        };
+                        got_pairs.push((a_id, b_id, a_v.len(), b_v.len()));
+                    }
+                }
+                Ok(())
+            })
+        })
+    });
+    drop(ro);
+    res.unwrap();
+    assert_eq!(pool.used(), 0);
+    got_pairs.sort_unstable();
+    let mut expected_pairs: Vec<(i64, i64, usize, usize)> = Vec::new();
+    let expected_len = pad.len() + 3;
+    for a in 0..48_i64 {
+        for b in 0..48_i64 {
+            if a % 24 == b % 24 {
+                expected_pairs.push((a, b, expected_len, expected_len));
+            }
+        }
+    }
+    assert_eq!(got_pairs, expected_pairs);
+    assert!(
+        prof.counter(Counter::SpillBytes) > 0 && prof.counter(Counter::SpillFiles) > 0,
+        "expected wide JOIN to spill"
+    );
+    assert!(
+        max_batch_rows <= 4,
+        "expected byte-capped wide-row join output batches, got batch of {max_batch_rows} rows"
+    );
+    assert_no_query_spill_files(&vfs, join_sql);
+}
