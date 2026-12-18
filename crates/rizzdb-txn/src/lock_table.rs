@@ -804,9 +804,17 @@ impl RowLockTable {
             } else {
                 WAIT_POLL_SLICE
             };
+            // `Clock::before_wait` may advance a `SimClock` synchronously and fire `clock_wake`
+            // (`WaiterNode::notify`), which locks `node.state`; release `guard` across the call.
+            drop(guard);
             let wait_slice = clock.before_wait(slice);
-            if wait_slice.is_zero() {
-                // Test clock advanced in `before_wait`; re-check immediately.
+            guard = engine_lock(&node.state);
+            if wait_slice.is_zero()
+                || guard.granted
+                || guard.closed
+                || self.closed.load(Ordering::Acquire)
+                || deadline.is_some_and(|dl| clock.now() >= dl)
+            {
                 continue;
             }
             let (next_guard, _) = node
