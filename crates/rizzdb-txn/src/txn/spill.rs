@@ -1204,9 +1204,14 @@ impl SpillFile {
         w.append(&hdr)?;
         w.append(bytes)?;
         let written = (QUERY_SPILL_CHUNK_HDR + bytes.len()) as u64;
+        let oversized = bytes.len() > self.write_buf_limit.saturating_mul(2);
         self.total_bytes += written;
         rizzdb_core::profile::count(rizzdb_core::profile::Counter::SpillBytes, written);
-        self.buf.clear();
+        if oversized {
+            self.buf = Writer::new();
+        } else {
+            self.buf.clear();
+        }
         self.buf_rows = 0;
         Ok(())
     }
@@ -1455,5 +1460,22 @@ mod query_spill_tests {
         // Dropping SpillFile removes the backing VFS file.
         drop(sf);
         assert!(!vfs.list().unwrap().contains(&name));
+    }
+
+    #[test]
+    fn spill_file_releases_oversized_write_buffer_after_flush() {
+        let vfs = Arc::new(SimVfs::new(4912));
+        let mut sf = SpillFile::new(vfs, 0x1234_5678_9abc_def1, 1).with_buffer_limit(4 * 1024);
+        let wide = vec![Value::Int64(1), Value::text(&"w".repeat(128 * 1024))];
+        sf.append_row(&wide).unwrap();
+        // Oversized chunk auto-flushed and dropped its backing Vec instead of retaining 128 KiB+.
+        let cap = std::mem::replace(&mut sf.buf, Writer::new())
+            .into_bytes()
+            .capacity();
+        assert_eq!(cap, 0, "oversized spill write buffer capacity was retained");
+        sf.finish_write().unwrap();
+        let mut r = sf.reader().unwrap();
+        assert_eq!(r.next_row().unwrap().as_deref(), Some(wide.as_slice()));
+        assert_eq!(r.next_row().unwrap(), None);
     }
 }

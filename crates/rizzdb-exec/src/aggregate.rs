@@ -713,10 +713,14 @@ impl Iterator for FinishedGroupsIter<'_> {
         let mut cols: Vec<Column> = self
             .types
             .iter()
-            .map(|t| Column::with_capacity(*t, select::OUT_BATCH_ROWS))
+            .map(|t| Column::with_capacity(*t, 16))
             .collect();
         let mut count = 0usize;
-        for (key, states) in self.groups.by_ref().take(select::OUT_BATCH_ROWS) {
+        let mut batch_bytes = 0usize;
+        while count < select::OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
+            let Some((key, states)) = self.groups.next() else {
+                break;
+            };
             let mut row = key;
             for s in states {
                 match s.finish() {
@@ -724,6 +728,7 @@ impl Iterator for FinishedGroupsIter<'_> {
                     Err(e) => return Some(Err(e)),
                 }
             }
+            batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&row));
             for (c, v) in cols.iter_mut().zip(&row) {
                 if let Err(message) = c.try_push(v) {
                     return Some(Err(Error::InvalidQuery { message }));
@@ -1098,15 +1103,17 @@ impl Iterator for SortedAggIter<'_> {
             .agg
             .types
             .iter()
-            .map(|t| Column::with_capacity(*t, select::OUT_BATCH_ROWS))
+            .map(|t| Column::with_capacity(*t, 16))
             .collect();
         let mut count = 0usize;
-        for _ in 0..select::OUT_BATCH_ROWS {
+        let mut batch_bytes = 0usize;
+        while count < select::OUT_BATCH_ROWS && batch_bytes < crate::spill::OUT_BATCH_BYTES {
             if let Err(e) = self.rc.check_cancel() {
                 return Some(Err(e));
             }
             match self.next_group_row() {
                 Ok(Some(row)) => {
+                    batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&row));
                     for (c, v) in cols.iter_mut().zip(&row) {
                         if let Err(message) = c.try_push(v) {
                             return Some(Err(Error::InvalidQuery { message }));

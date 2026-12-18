@@ -1952,17 +1952,28 @@ fn read_owned_spill_batch(
     types: &[DataType],
     max_rows: usize,
 ) -> Result<Option<ResultBatch>> {
-    let mut rows = Vec::new();
-    for _ in 0..max_rows {
+    let mut cols: Vec<Column> = types
+        .iter()
+        .map(|t| Column::with_capacity(*t, 16))
+        .collect();
+    let mut count = 0usize;
+    let mut batch_bytes = 0usize;
+    while count < max_rows && batch_bytes < crate::spill::OUT_BATCH_BYTES {
         match reader.next_row()? {
-            Some(r) => rows.push(r),
+            Some(r) => {
+                batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&r));
+                for (c, v) in cols.iter_mut().zip(&r) {
+                    c.push(v);
+                }
+                count += 1;
+            }
             None => break,
         }
     }
-    if rows.is_empty() {
+    if count == 0 {
         Ok(None)
     } else {
-        Ok(Some(crate::spill::rows_to_batch(&rows, types)))
+        Ok(Some(ResultBatch::new(cols)))
     }
 }
 
@@ -1971,17 +1982,28 @@ fn read_spill_batch(
     types: &[DataType],
     max_rows: usize,
 ) -> Result<Option<ResultBatch>> {
-    let mut rows = Vec::new();
-    for _ in 0..max_rows {
+    let mut cols: Vec<Column> = types
+        .iter()
+        .map(|t| Column::with_capacity(*t, 16))
+        .collect();
+    let mut count = 0usize;
+    let mut batch_bytes = 0usize;
+    while count < max_rows && batch_bytes < crate::spill::OUT_BATCH_BYTES {
         match reader.next_row()? {
-            Some(r) => rows.push(r),
+            Some(r) => {
+                batch_bytes = batch_bytes.saturating_add(crate::spill::row_bytes(&r));
+                for (c, v) in cols.iter_mut().zip(&r) {
+                    c.push(v);
+                }
+                count += 1;
+            }
             None => break,
         }
     }
-    if rows.is_empty() {
+    if count == 0 {
         Ok(None)
     } else {
-        Ok(Some(crate::spill::rows_to_batch(&rows, types)))
+        Ok(Some(ResultBatch::new(cols)))
     }
 }
 
@@ -2172,6 +2194,9 @@ impl<'a> GraceJoinStep<'a> {
                     build_parts[p].append_row(&row)?;
                 }
             }
+            for bsf in &mut build_parts {
+                bsf.finish_write()?;
+            }
 
             // 2. Partition probe side (NULL-key probe rows emit unmatched for LEFT/ANTI only).
             let keep_unmatched = matches!(step.kind, JoinKind::Left | JoinKind::Anti);
@@ -2195,8 +2220,7 @@ impl<'a> GraceJoinStep<'a> {
             if !null_probe.is_empty() {
                 pending.push((None, null_probe, 1));
             }
-            for (mut bsf, mut psf) in build_parts.into_iter().zip(probe_parts) {
-                bsf.finish_write()?;
+            for (bsf, mut psf) in build_parts.into_iter().zip(probe_parts) {
                 psf.finish_write()?;
                 if psf.is_empty() {
                     continue;
@@ -2338,6 +2362,9 @@ impl<'a> SpilledJoinState<'a> {
                         }
                     }
                 }
+                for bsub in &mut bparts {
+                    bsub.finish_write()?;
+                }
                 {
                     let mut pr = psf.into_reader()?;
                     while let Some(row) = pr.next_row()? {
@@ -2351,8 +2378,7 @@ impl<'a> SpilledJoinState<'a> {
                 let keep_unmatched = matches!(self.step.kind, JoinKind::Left | JoinKind::Anti);
                 let mut sub = Vec::new();
                 let mut non_empty_builds = 0usize;
-                for (mut bsub, mut psub) in bparts.into_iter().zip(pparts) {
-                    bsub.finish_write()?;
+                for (bsub, mut psub) in bparts.into_iter().zip(pparts) {
                     psub.finish_write()?;
                     if !bsub.is_empty() {
                         non_empty_builds += 1;
