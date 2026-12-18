@@ -109,6 +109,10 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "index-recovery",
+        &["--dir", "--rows", "--commits", "--phase", "--json"],
+    ),
+    (
         "latency",
         &[
             "--rows",
@@ -761,6 +765,23 @@ fn main() {
             let report =
                 rizzdb_bench::otel_probe::run_otel_probe(std::path::Path::new(&dir), &opts);
             print!("{}", report.render());
+        }
+        Some("index-recovery") => {
+            let dir = str_arg("--dir").expect("--dir <directory for index-recovery>");
+            let opts = rizzdb_bench::index_recovery::IndexRecoveryOpts {
+                rows: arg("--rows", 1_000_000),
+                commits: arg("--commits", 1_000),
+            };
+            if str_arg("--phase").as_deref() == Some("load-and-crash") {
+                rizzdb_bench::index_recovery::run_load_and_crash(std::path::Path::new(&dir), &opts);
+            }
+            let report =
+                rizzdb_bench::index_recovery::run_index_recovery(std::path::Path::new(&dir), &opts);
+            if flag("--json") {
+                println!("{}", report.render_json());
+            } else {
+                println!("{}", report.render());
+            }
         }
         Some("recovery") => recovery(),
         _ => usage(),

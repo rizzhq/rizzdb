@@ -781,11 +781,100 @@ MS39_CLOSE = (
     ),
 )
 
+# MS-0040 closeout measurements: exit criterion 3 (1M vs 10M indexed rows unclean-shutdown recovery
+# with bitmap + JSON + FTS segments after 1,000 uncheckpointed commits) and exit criterion 5 (four
+# MS-0032 suites A/A + A/B against activation baseline 6ee6e78).
+MS40_BASE = "6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3"
+MS40_BASE_DIR = "{nvme}/ms40-base"
+MS40_CLOSE = (
+    Cmd(
+        "index-recovery-1m",
+        (
+            EXP,
+            "index-recovery",
+            "--dir",
+            "{nvme}/idx-rec-1m",
+            "--rows",
+            "1000000",
+            "--commits",
+            "1000",
+        ),
+    ),
+    Cmd(
+        "index-recovery-10m",
+        (
+            EXP,
+            "index-recovery",
+            "--dir",
+            "{nvme}/idx-rec-10m",
+            "--rows",
+            "10000000",
+            "--commits",
+            "1000",
+        ),
+    ),
+    Cmd(
+        "ms40-base-worktree", ("git", "worktree", "add", "-f", "--detach", MS40_BASE_DIR, MS40_BASE)
+    ),
+    Cmd(
+        "ms40-base-build",
+        (
+            "cargo",
+            "build",
+            "--release",
+            "-q",
+            "--manifest-path",
+            f"{MS40_BASE_DIR}/Cargo.toml",
+            "-p",
+            "rizzdb-bench",
+            "--bin",
+            "rizzdb-experiment",
+            "--bin",
+            "rizzdb-sqlbench",
+        ),
+    ),
+    Cmd(
+        "ms40-aa",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            "{bin}",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke-aa",
+            "--save-comparison",
+            "{out}/ms40-aa-deltas.json",
+        ),
+    ),
+    Cmd(
+        "ms40-ab",
+        (
+            "python3",
+            "scripts/bench-smoke.py",
+            "--bin-dir",
+            "{bin}",
+            "--baseline-bin-dir",
+            f"{MS40_BASE_DIR}/target/release",
+            "--rounds",
+            "5",
+            "--work",
+            "{nvme}/bench-smoke",
+            "--noise",
+            "{out}/ms40-aa-deltas.json",
+        ),
+    ),
+)
+
 SUITES = {
     "compare-write": COMPARE_WRITE,
     "ms36-bitmap": MS36_BITMAP,
     "ms36-pipeline": MS36_PIPELINE,
     "ms39-close": MS39_CLOSE,
+    "ms40-close": MS40_CLOSE,
     "engine-ab": ENGINE_AB,
     "engine-profile": ENGINE_PROFILE,
     "standing-table": STANDING_TABLE,

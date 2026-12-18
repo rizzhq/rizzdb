@@ -21,6 +21,7 @@
   "ms36-bitmap",
   "ms36-pipeline",
   "ms39-close",
+  "ms40-close",
   "ops",
   "ops-pre",
   "ops-reads",
@@ -4949,6 +4950,538 @@
    ]
   },
   {
+   "suite": "ms40-close",
+   "env": {},
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "index-recovery-1m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-1m",
+      "--rows",
+      "1000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "index-recovery-10m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-10m",
+      "--rows",
+      "10000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms40-base",
+      "6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms40-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms40-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "index-recovery-10m.time": null,
+     "index-recovery-10m.txt": null,
+     "index-recovery-1m.time": null,
+     "index-recovery-1m.txt": null,
+     "ms40-aa.time": null,
+     "ms40-aa.txt": null,
+     "ms40-ab.time": null,
+     "ms40-ab.txt": null,
+     "ms40-base-build.time": null,
+     "ms40-base-build.txt": null,
+     "ms40-base-worktree.time": null,
+     "ms40-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "index-recovery-1m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-1m",
+      "--rows",
+      "1000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "index-recovery-10m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-10m",
+      "--rows",
+      "10000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms40-base",
+      "6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms40-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms40-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "index-recovery-1m exit 3\nindex-recovery-10m exit 3\nms40-base-worktree exit 3\nms40-base-build exit 3\nms40-aa exit 3\nms40-ab exit 3\n",
+     "index-recovery-10m.time": null,
+     "index-recovery-10m.txt": null,
+     "index-recovery-1m.time": null,
+     "index-recovery-1m.txt": null,
+     "ms40-aa.time": null,
+     "ms40-aa.txt": null,
+     "ms40-ab.time": null,
+     "ms40-ab.txt": null,
+     "ms40-base-build.time": null,
+     "ms40-base-build.txt": null,
+     "ms40-base-worktree.time": null,
+     "ms40-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "index-recovery-1m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
+    "index-recovery-10m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
+    "ms40-base-worktree: git worktree add -f --detach /mnt/nvme/ms40-base 6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3",
+    "ms40-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms40-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json",
+    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
+   ]
+  },
+  {
+   "suite": "ms40-close",
+   "env": {
+    "RIZZDB_LINES": "123456",
+    "RIZZDB_RATE": "77",
+    "RIZZDB_PACED_SECONDS": "33",
+    "RIZZDB_FACET_SEL_MULTI": "1",
+    "RIZZDB_DUCKDB_CURRENT": "1"
+   },
+   "run": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "index-recovery-1m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-1m",
+      "--rows",
+      "1000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "index-recovery-10m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-10m",
+      "--rows",
+      "10000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms40-base",
+      "6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms40-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms40-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "index-recovery-10m.time": null,
+     "index-recovery-10m.txt": null,
+     "index-recovery-1m.time": null,
+     "index-recovery-1m.txt": null,
+     "ms40-aa.time": null,
+     "ms40-aa.txt": null,
+     "ms40-ab.time": null,
+     "ms40-ab.txt": null,
+     "ms40-base-build.time": null,
+     "ms40-base-build.txt": null,
+     "ms40-base-worktree.time": null,
+     "ms40-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "run_failing": {
+    "exit": 0,
+    "events": [
+     [
+      "cmd",
+      "index-recovery-1m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-1m",
+      "--rows",
+      "1000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "index-recovery-10m",
+      "{root}/bin/rizzdb-experiment",
+      "index-recovery",
+      "--dir",
+      "{root}/mnt/nvme/idx-rec-10m",
+      "--rows",
+      "10000000",
+      "--commits",
+      "1000"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-worktree",
+      "git",
+      "worktree",
+      "add",
+      "-f",
+      "--detach",
+      "{root}/mnt/nvme/ms40-base",
+      "6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-base-build",
+      "cargo",
+      "build",
+      "--release",
+      "-q",
+      "--manifest-path",
+      "{root}/mnt/nvme/ms40-base/Cargo.toml",
+      "-p",
+      "rizzdb-bench",
+      "--bin",
+      "rizzdb-experiment",
+      "--bin",
+      "rizzdb-sqlbench"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-aa",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/bin",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke-aa",
+      "--save-comparison",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "cmd",
+      "ms40-ab",
+      "python3",
+      "scripts/bench-smoke.py",
+      "--bin-dir",
+      "{root}/bin",
+      "--baseline-bin-dir",
+      "{root}/mnt/nvme/ms40-base/target/release",
+      "--rounds",
+      "5",
+      "--work",
+      "{root}/mnt/nvme/bench-smoke",
+      "--noise",
+      "{root}/out/ms40-aa-deltas.json"
+     ],
+     [
+      "upload"
+     ],
+     [
+      "returned",
+      "0"
+     ]
+    ],
+    "files": {
+     "failures.txt": "index-recovery-1m exit 3\nindex-recovery-10m exit 3\nms40-base-worktree exit 3\nms40-base-build exit 3\nms40-aa exit 3\nms40-ab exit 3\n",
+     "index-recovery-10m.time": null,
+     "index-recovery-10m.txt": null,
+     "index-recovery-1m.time": null,
+     "index-recovery-1m.txt": null,
+     "ms40-aa.time": null,
+     "ms40-aa.txt": null,
+     "ms40-ab.time": null,
+     "ms40-ab.txt": null,
+     "ms40-base-build.time": null,
+     "ms40-base-build.txt": null,
+     "ms40-base-worktree.time": null,
+     "ms40-base-worktree.txt": null
+    },
+    "stdout": []
+   },
+   "dry": [
+    "index-recovery-1m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-1m --rows 1000000 --commits 1000",
+    "index-recovery-10m: /opt/nexdb/target/release/rizzdb-experiment index-recovery --dir /mnt/nvme/idx-rec-10m --rows 10000000 --commits 1000",
+    "ms40-base-worktree: git worktree add -f --detach /mnt/nvme/ms40-base 6ee6e7813f31df7edaa8a0c22b2d35460a7d4cc3",
+    "ms40-base-build: cargo build --release -q --manifest-path /mnt/nvme/ms40-base/Cargo.toml -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench",
+    "ms40-aa: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /opt/nexdb/target/release --rounds 5 --work /mnt/nvme/bench-smoke-aa --save-comparison /tmp/dry/ms40-aa-deltas.json",
+    "ms40-ab: python3 scripts/bench-smoke.py --bin-dir /opt/nexdb/target/release --baseline-bin-dir /mnt/nvme/ms40-base/target/release --rounds 5 --work /mnt/nvme/bench-smoke --noise /tmp/dry/ms40-aa-deltas.json"
+   ]
+  },
+  {
    "suite": "list",
    "env": {},
    "dry": [
@@ -4966,6 +5499,7 @@
     "ms36-bitmap",
     "ms36-pipeline",
     "ms39-close",
+    "ms40-close",
     "ops",
     "ops-pre",
     "ops-reads",
@@ -5002,6 +5536,7 @@
     "ms36-bitmap",
     "ms36-pipeline",
     "ms39-close",
+    "ms40-close",
     "ops",
     "ops-pre",
     "ops-reads",
