@@ -51,16 +51,11 @@ impl EngineInner {
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
         lsm_env: std::sync::Arc<lsm::LsmEnv>,
-        recovered: rizzdb_index::recovery::Recovered,
+        last_mutation: std::collections::BTreeMap<TableId, Timestamp>,
         recovered_bitmaps: Vec<crate::bitmap_segments::RecoveredBitmapLive>,
         recovered_json_bitmaps: Vec<crate::json_bitmap::RecoveredJsonBitmapLive>,
         recovered_fts: Vec<crate::fts::RecoveredFtsLive>,
     ) -> Self {
-        let rizzdb_index::recovery::Recovered {
-            states,
-            attach,
-            last_mutation,
-        } = recovered;
         // The manifest's volume rule (ADR-0036 decision 3).
         checkpointer.set_roll_min(config.lsm.manifest_roll_min);
         let mut authorities = tables;
@@ -231,32 +226,8 @@ impl EngineInner {
         let catalog = Arc::new(store);
         let visible = meta.visible_ts.get();
         let next_txn = meta.next_txn_id.get();
-        // The shared states recovery created (the loaded writers hold them), and new ones for
-        // representations created in the replayed tail (or every one after `create`).
-        let rizzdb_index::recovery::RepStates {
-            indexes: _recovered_indexes,
-            sync_stats,
-            index_stats,
-        } = states;
-        // Bitmap indexes are now served by `BitmapSegmentStore` (`ADR-0083`); do not spawn legacy
-        // resident `IndexWriter` tasks for them.
-        let indexes = std::collections::BTreeMap::new();
-        let inject_rep_panic = config.test_inject_rep_panic();
-        // Recovery step 7 (P4, ADR-0016 note): every loaded writer is attached before anything
-        // can commit, in the standard attach order (root → `Attached` → `applied = visible_ts`),
-        // with its `RepPersist` describing its entry in the current manifest (`replay_wal = 0`,
-        // the current epoch); no subscription, no catch-up.
-        let mut sync = rizzdb_index::sync_rep::SyncReps::new(inject_rep_panic);
-        for (mut writer, persisted) in attach {
-            let control = writer.control();
-            control.persist.set(rizzdb_index::persist::PersistState {
-                epoch: control.epoch(),
-                ..persisted
-            });
-            writer.attach(&locks, &mut sync.retired, meta.visible_ts);
-            sync.insert(writer);
-        }
-        drop(sync.take_retired());
+        let sync_stats = std::sync::Arc::new(crate::SyncStats::default());
+        let index_stats = std::sync::Arc::new(crate::IndexStats::default());
         // Who runs the tasks (ADR-0042 decision 1).
         let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
             match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {
@@ -317,13 +288,11 @@ impl EngineInner {
                 spares_seen: AtomicU64::new(0),
                 gc_task: rizzdb_sync::sync::Mutex::new(crate::retention::GcTaskState::default()),
                 errors: rizzdb_sync::sync::Mutex::new(crate::events::ErrorMap::default()),
-                coverage_clock_wake: None,
                 settle: crate::settle::SettleState::default(),
             },
             reps: crate::Representations {
                 // lock: leaf (representation maintenance mutex map)
                 maintenance: std::sync::Mutex::new(maintenance),
-                indexes: RwLock::new(indexes),
                 index_stats,
                 sync_stats,
             },
@@ -347,7 +316,6 @@ impl EngineInner {
                     durable,
                     conflicts: conflict::ConflictTable::default(),
                     subscriptions: Vec::new(),
-                    sync,
                     history,
                     queue: std::collections::VecDeque::new(),
                     catalog: catalog.clone(),

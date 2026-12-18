@@ -1452,9 +1452,9 @@ pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(
     }
 }
 
-/// The index code reads a table through [`crate::index::RowSource`], one call of the same
+/// The index code reads a table through [`rizzdb_index::source::RowSource`], one call of the same
 /// reader method each.
-impl crate::index::RowSource for dyn TableReader + '_ {
+impl rizzdb_index::source::RowSource for dyn TableReader + '_ {
     type Chunks<'a>
         = ReaderRows<'a>
     where
@@ -1506,26 +1506,26 @@ impl crate::index::RowSource for dyn TableReader + '_ {
     }
 }
 
-/// The reader's full row scan as [`crate::index::RowChunks`].
+/// The reader's full row scan as [`rizzdb_index::source::RowChunks`].
 pub struct ReaderRows<'a>(Box<dyn ChunkedRead + 'a>);
 
-impl crate::index::RowChunks for ReaderRows<'_> {
-    fn next_rows(&mut self, max: usize) -> Result<crate::index::RowChunk> {
+impl rizzdb_index::source::RowChunks for ReaderRows<'_> {
+    fn next_rows(&mut self, max: usize) -> Result<rizzdb_index::source::RowChunk> {
         let chunk = self.0.next_chunk(max)?;
-        Ok(crate::index::RowChunk {
+        Ok(rizzdb_index::source::RowChunk {
             rows: chunk.fetched.into_rows(),
             more: chunk.more,
         })
     }
 }
 
-/// The reader's projected column scan as [`crate::index::BatchChunks`].
+/// The reader's projected column scan as [`rizzdb_index::source::BatchChunks`].
 pub struct ReaderBatches<'a>(Box<dyn ChunkedRead + 'a>);
 
-impl crate::index::BatchChunks for ReaderBatches<'_> {
-    fn next_batch(&mut self, max: usize) -> Result<crate::index::BatchChunk> {
+impl rizzdb_index::source::BatchChunks for ReaderBatches<'_> {
+    fn next_batch(&mut self, max: usize) -> Result<rizzdb_index::source::BatchChunk> {
         let chunk = self.0.next_chunk(max)?;
-        Ok(crate::index::BatchChunk {
+        Ok(rizzdb_index::source::BatchChunk {
             batch: chunk
                 .fetched
                 .into_batch()

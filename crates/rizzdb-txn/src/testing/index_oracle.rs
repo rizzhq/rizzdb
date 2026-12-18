@@ -10,11 +10,12 @@ use std::time::Duration;
 use rizzdb_core::ctx::Unmetered;
 use rizzdb_core::{
     ColumnId, DataType, IndexColumn as KeyIndexColumn, IndexDef, IndexKind, Key, KeyRange,
-    MAX_JSON_FLATTEN_DEPTH, Row, RowId, TableDef, Value, ValueRange, coerce_shredded_scalar,
-    json_extract_scalar, json_extract_typed, json_flatten_scalars,
+    MAX_JSON_FLATTEN_DEPTH, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+    coerce_shredded_scalar, json_extract_scalar, json_extract_typed, json_flatten_scalars,
 };
-use rizzdb_index::fts::{FtsIndex, tokenize};
+use rizzdb_index::fts::{FtsInsertScratch, tokenize};
 use rizzdb_index::pbitmap::Candidates;
+use rizzdb_index::segment::fulltext::{FtsDelta, FtsSnapshot, prepare_fts_doc};
 
 use crate::{EngineInner, FacetRequest, FacetSelect, IndexColumn, JsonBitmapPred, Txn};
 
@@ -1054,12 +1055,10 @@ fn check_fulltext(
 ) -> usize {
     let mut queries = 0usize;
 
-    // Build an independent reference `FtsIndex` directly from the scanned rows at this snapshot,
-    // mapping arbitrary 64-bit `RowId`s to dense local `u32` doc IDs so the oracle stays valid
-    // beyond `u32::MAX`.
-    let mut ref_idx = FtsIndex::new();
-    let mut local_to_row: Vec<RowId> = Vec::with_capacity(rows.len());
-    let mut row_to_local: BTreeMap<u64, u32> = BTreeMap::new();
+    // Build an independent single-delta reference `FtsSnapshot` directly from the scanned rows at
+    // this snapshot using native 64-bit `RowId`s (no u32 remapping).
+    let mut ref_delta = FtsDelta::empty();
+    let mut scratch = FtsInsertScratch::default();
     let mut all_terms: BTreeSet<String> = BTreeSet::new();
     let mut phrases: Vec<(String, String)> = Vec::new();
     let mut co_pairs: Vec<(String, String)> = Vec::new();
@@ -1068,10 +1067,6 @@ fn check_fulltext(
     let mut body = String::new();
 
     for (rid, row) in rows {
-        let local = u32::try_from(local_to_row.len()).expect("oracle scan fits u32");
-        local_to_row.push(*rid);
-        row_to_local.insert(rid.sequence, local);
-
         title.clear();
         body.clear();
         if let Some(&c0) = columns.first() {
@@ -1080,7 +1075,8 @@ fn check_fulltext(
         for &c in columns.iter().skip(1) {
             append_fts_col(row, c, &mut body);
         }
-        ref_idx.insert_doc(local, &title, &body);
+        let doc = prepare_fts_doc(&title, &body, &mut scratch);
+        ref_delta.insert_overlay_doc(rid.sequence, &doc);
 
         let title_toks = tokenize(&title, false);
         let body_toks = tokenize(&body, false);
@@ -1111,23 +1107,21 @@ fn check_fulltext(
         }
     }
 
+    let ref_snap = FtsSnapshot {
+        index: idx.id,
+        table: idx.table,
+        columns: columns.to_vec(),
+        base: None,
+        deltas: Vec::new(),
+        frozen: Vec::new(),
+        active: ref_delta,
+        lower: Timestamp::ZERO,
+        upper: Timestamp::ZERO,
+    };
+
     let check_query = |query: &str, within: Option<&Candidates>, limit: usize, label: &str| {
-        let within_local = within.map(|w| {
-            let mut bm = roaring::RoaringBitmap::new();
-            for seq in w.iter() {
-                if let Some(&loc) = row_to_local.get(&seq) {
-                    bm.insert(loc);
-                }
-            }
-            bm
-        });
-        let want = ref_idx
-            .search(
-                query,
-                within_local.as_ref(),
-                limit,
-                &Unmetered { micros: 0 },
-            )
+        let want = ref_snap
+            .search(query, within, limit, &Unmetered { micros: 0 })
             .unwrap_or_else(|e| panic!("ref fts search {:?} ({query:?}): {e:?}", idx.name));
         let got = tx
             .fts_search(&idx.name, query, within, limit)
@@ -1146,11 +1140,7 @@ fn check_fulltext(
 
         let mut got_matched: Vec<RowId> = got.matched.iter().map(RowId::new).collect();
         got_matched.sort();
-        let mut want_matched: Vec<RowId> = want
-            .matched
-            .iter()
-            .map(|loc| local_to_row[loc as usize])
-            .collect();
+        let mut want_matched: Vec<RowId> = want.matched.iter().map(RowId::new).collect();
         want_matched.sort();
         assert_eq!(
             got_matched, want_matched,
@@ -1162,7 +1152,7 @@ fn check_fulltext(
         let want_top: Vec<(RowId, f32)> = want
             .top_docs
             .iter()
-            .map(|&(loc, sc)| (local_to_row[loc as usize], sc))
+            .map(|&(seq, sc)| (RowId::new(seq), sc))
             .collect();
         let got_top: Vec<(RowId, f32)> = got
             .ids
@@ -1171,14 +1161,7 @@ fn check_fulltext(
             .map(|(&rid, &(sc, _))| (rid, sc))
             .collect();
         assert_fts_top_k_equivalent(
-            &idx.name,
-            query,
-            label,
-            &got_top,
-            &want_top,
-            &ref_idx,
-            &row_to_local,
-            within_local.as_ref(),
+            &idx.name, query, label, &got_top, &want_top, &ref_snap, within,
         );
 
         // Also check `fts_rank_scored` (the Block-Max WAND / no-payload fast path).
@@ -1193,9 +1176,8 @@ fn check_fulltext(
             &format!("{label} (rank_scored)"),
             &got_ranked,
             &want_top,
-            &ref_idx,
-            &row_to_local,
-            within_local.as_ref(),
+            &ref_snap,
+            within,
         );
     };
 
@@ -1263,9 +1245,8 @@ fn assert_fts_top_k_equivalent(
     label: &str,
     got: &[(RowId, f32)],
     want: &[(RowId, f32)],
-    ref_idx: &FtsIndex,
-    row_to_local: &BTreeMap<u64, u32>,
-    within_local: Option<&roaring::RoaringBitmap>,
+    ref_snap: &FtsSnapshot,
+    within: Option<&Candidates>,
 ) {
     assert_eq!(
         got.len(),
@@ -1292,19 +1273,16 @@ fn assert_fts_top_k_equivalent(
     // Check that every returned RowId is distinct and matches its reference BM25 score (allowing
     // arbitrary tie-break order only among documents with equal scores within EPS).
     let mut seen = BTreeSet::new();
-    let all_ref = ref_idx
-        .search(query, within_local, usize::MAX, &Unmetered { micros: 0 })
+    let all_ref = ref_snap
+        .search(query, within, usize::MAX, &Unmetered { micros: 0 })
         .expect("ref full scores");
-    let ref_score_by_local: BTreeMap<u32, f32> = all_ref.top_docs.into_iter().collect();
+    let ref_score_by_seq: BTreeMap<u64, f32> = all_ref.top_docs.into_iter().collect();
     for &(rid, g_sc) in got {
         assert!(
             seen.insert(rid),
             "fts {index_name:?} ({query:?}, {label}) duplicate RowId {rid:?} in top-K"
         );
-        let loc = row_to_local.get(&rid.sequence).unwrap_or_else(|| {
-            panic!("fts {index_name:?} ({query:?}, {label}) returned non-existent RowId {rid:?}")
-        });
-        let ref_sc = ref_score_by_local.get(loc).unwrap_or_else(|| {
+        let ref_sc = ref_score_by_seq.get(&rid.sequence).unwrap_or_else(|| {
             panic!("fts {index_name:?} ({query:?}, {label}) returned non-matching RowId {rid:?}")
         });
         assert!(

@@ -8,7 +8,14 @@
 use rizzdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
 
 use crate::table::TableReader;
-pub(crate) use rizzdb_index::writer::put_row;
+/// The full row image of an `Insert` or `Update` mutation (`None` for `Patch` and `Delete`).
+#[inline]
+pub(crate) fn put_row(m: &rizzdb_log::RowMutation) -> Option<&rizzdb_core::Row> {
+    match &m.op {
+        rizzdb_log::MutationOp::Put(row) => Some(row),
+        rizzdb_log::MutationOp::Patch { .. } | rizzdb_log::MutationOp::Delete => None,
+    }
+}
 use rizzdb_log::components::{TableFileHeader, TableFileWriter};
 use rizzdb_log::files::{FileId, FileKind};
 pub use rizzdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
@@ -16,10 +23,35 @@ use rizzdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
 use rizzdb_sync::locks::{WORK_BOUND, rank};
 
-/// Defined beside the index code that consumes them (the keep-sets and the ordered deltas);
-/// the storage traits and the storages keep naming them here.
-pub use crate::index::{RetainedBatch, RetainedValues};
 pub use rizzdb_index::ordered::IndexDelta;
+
+/// The values one column takes among a row's retained versions at a horizon (the engine's
+/// `Gc::retained_values`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedValues {
+    /// The distinct values of the column among the retained versions that are rows.
+    pub values: std::collections::BTreeSet<rizzdb_core::Value>,
+    /// The column's value in the latest version (`None`: a tombstone).
+    pub latest: Option<rizzdb_core::Value>,
+    /// The only retained version is the one visible at the horizon.
+    pub settled: bool,
+}
+
+/// What the engine's `Gc::retained_values` found for a prefix of the requested rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedBatch {
+    /// The `applied_through` the values reflect.
+    pub applied_through: Timestamp,
+    /// The authority's prune point at the capture (its coverage lower bound): chains may be
+    /// shortened up to it, so the values are never interpreted below it.
+    pub pruned_at: Timestamp,
+    /// The length of the examined prefix of the requested rows (at least 1 if any were
+    /// requested); the caller continues after it.
+    pub examined: usize,
+    /// Per examined row the authority still holds: its values, or `None` if its retained chain
+    /// was too long to walk in the hold.
+    pub rows: Vec<(rizzdb_core::RowId, Option<RetainedValues>)>,
+}
 
 /// One mutation as applied, with what the engine knows about the version it supersedes and
 /// its full after-image.

@@ -26,10 +26,8 @@
 //! 5. **Ordered-index online builds (`IndexBuilds`, `crate::build::Phase`):**
 //!    Single leaf-locked map `IndexId -> Active(BuildJob) | Failed(Error)` tracking
 //!    `Start -> Backfill -> MergeSpills -> CatchUp -> Install -> Ready` (`ADR-0030`).
-//! 6. **Sidecar lifecycle (`crate::sidecar::SidecarPhase<Op>`):**
-//!    Shared state machine for FTS and JSON-bitmap sidecars: `Empty -> Building -> Ready | Dropped`.
-//! 7. **Bitmap representation control (`rizzdb_index::Control`):**
-//!    Async/sync bitmap representation build, catch-up, and retirement lifecycle.
+//! 6. **Derived index segment stores (`BitmapSegmentStore`, `JsonBitmapStore`, `FtsStore`):**
+//!    Manifest-registered base + delta `.seg` files and bounded signed deltas (`ADR-0083`).
 //! 8. **LSM table memtable & flush (`crate::lsm::memtable`, `crate::lsm::flush`):**
 //!    `Active -> Frozen -> Flushing -> Installed` coordinated with `Manifest` (rank 6) and
 //!    `SnapshotRegistry` horizons.
@@ -62,7 +60,6 @@ mod executor;
 mod facets;
 pub use facets::Prefilter;
 pub mod fts;
-mod handover;
 mod index;
 pub mod json_bitmap;
 pub(crate) mod lock_table;
@@ -84,7 +81,6 @@ mod row_cursor;
 mod settle;
 #[cfg(all(test, shuttle, not(loom)))]
 mod shuttle_tests;
-mod sidecar;
 #[cfg(all(test, shuttle, not(loom)))]
 mod sim_history_tests;
 mod stats;
@@ -139,14 +135,13 @@ pub use rizzdb_index::RoaringBitmap;
 pub use rizzdb_index::facets::{
     BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn,
 };
-pub use rizzdb_index::fts::{FtsIndex, FtsSearchResult, tokenize as fts_tokenize};
-pub use rizzdb_index::json_bitmap::{JsonBitmapIndex, JsonBitmapStats};
+pub use rizzdb_index::fts::tokenize as fts_tokenize;
 pub use rizzdb_index::ordered::IndexKeep;
 pub use rizzdb_index::pbitmap::Candidates;
-pub use rizzdb_index::rep::Lifecycle;
-/// The lifecycle of a synchronous representation: alias for [`Lifecycle`].
+/// The lifecycle of a derived index: alias for [`Lifecycle`].
 pub use rizzdb_index::rep::Lifecycle as SyncLifecycle;
-pub use rizzdb_index::sync_rep::SyncStats;
+pub use rizzdb_index::rep::{Lifecycle, SyncStats};
+pub use rizzdb_index::segment::json_bitmap::JsonBitmapStats;
 pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use rizzdb_sync::locks::WaitHistogram;
 pub use rizzdb_sync::stream::{Published, Subscription};
@@ -184,8 +179,6 @@ pub(crate) struct CommitSection {
     pub conflicts: conflict::ConflictTable,
     /// Commit-stream subscriptions; pushed to inside the commit section (ADR-0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
-    /// Writers of attached synchronous representations (single-writer rule).
-    pub sync: rizzdb_index::sync_rep::SyncReps,
     /// The catalog history: extended by every DDL commit after its WAL write (`Arc::make_mut`);
     /// a checkpoint's capture clones the `Arc`. A DDL commit while a checkpoint still holds the
     /// captured `Arc` deep-copies the history inside the commit section: O(DDL records),
@@ -342,7 +335,6 @@ impl std::ops::DerefMut for CommitGuard<'_> {
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
-        let retired = self.timed.as_mut().map(|t| t.sync.take_retired());
         if let Some(holds) = self.maintenance.take() {
             holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -360,7 +352,6 @@ impl Drop for CommitGuard<'_> {
         if let Some((anatomy, stats)) = anatomy {
             stats.record(&anatomy);
         }
-        drop(retired);
         drop(retired_snaps);
     }
 }
@@ -411,21 +402,6 @@ impl Engine {
         inner.dir_lock = Some(dir_lock);
         let inner = std::sync::Arc::new_cyclic(|weak: &std::sync::Weak<EngineInner>| {
             inner.tasks.weak = weak.clone();
-            // A move of the engine's clock wakes coverage waits, so they re-read the clock
-            // (`wait_until_covered`).
-            let engine = weak.clone();
-            let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
-                if let Some(e) = engine.upgrade() {
-                    for shared in e.index_states() {
-                        shared.rep.control().notify();
-                    }
-                }
-            });
-            inner
-                .config
-                .clock
-                .on_advance(std::sync::Arc::downgrade(&wake));
-            inner.tasks.coverage_clock_wake = Some(wake);
             inner
         });
         // An LSM flush makes its memtable's `freeze_ts` durable before it installs.
@@ -442,23 +418,7 @@ impl Engine {
         let fresh = inner.lsm_env.durable.set(hook).is_ok();
         assert!(fresh, "an LSM environment serves one engine");
         inner.reconcile_memory_budget();
-        if let Some(initial_names) = initial_names {
-            let empty = std::collections::HashSet::new();
-            crate::sidecar::sweep_orphan_sidecars(
-                inner.vfs.as_ref(),
-                initial_names,
-                "fts-",
-                ".fts",
-                &empty,
-            )?;
-            crate::sidecar::sweep_orphan_sidecars(
-                inner.vfs.as_ref(),
-                initial_names,
-                "jbm-",
-                ".jbm",
-                &empty,
-            )?;
-        }
+        let _ = initial_names;
         for live in inner.bitmap_segments.all_indexes() {
             inner.add_rep(RepId::Index(live.def.id));
         }
@@ -564,7 +524,7 @@ impl Engine {
                 config,
                 vfs,
                 env,
-                rizzdb_index::recovery::Recovered::default(),
+                std::collections::BTreeMap::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -721,9 +681,7 @@ struct Representations {
     maintenance: std::sync::Mutex<
         std::collections::BTreeMap<RepId, std::sync::Arc<rizzdb_sync::sync::EngineMutex<()>>>,
     >,
-    /// Bitmap indexes (map lock is a leaf).
-    pub(crate) indexes: index::Indexes,
-    /// Run-wide index counters (shared with the index writers).
+    /// Run-wide index counters.
     pub(crate) index_stats: std::sync::Arc<IndexStats>,
     /// Run-wide counters of the synchronous framework.
     pub(crate) sync_stats: std::sync::Arc<SyncStats>,
@@ -794,9 +752,6 @@ struct Tasks {
     gc_task: rizzdb_sync::sync::Mutex<retention::GcTaskState>,
     /// The tasks' unresolved failures (ADR-0042 decision 4).
     errors: events::BackgroundErrors,
-    /// Registered with the clock (`Clock::on_advance`): a move notifies every index's waits
-    /// (`wait_until_covered`). Set by `Engine::start`.
-    coverage_clock_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// What the tasks' last steps found (`Engine::settle`).
     settle: settle::SettleState,
 }
@@ -1198,8 +1153,7 @@ impl EngineInner {
                 break;
             };
             if pending.chunked.is_some() {
-                let has_consumers = !section.sync.is_empty()
-                    || !section.subscriptions.is_empty()
+                let has_consumers = !section.subscriptions.is_empty()
                     || !self.fts.is_empty()
                     || !self.json_bitmaps.is_empty()
                     || !self.bitmap_segments.all_indexes().is_empty();
@@ -1884,9 +1838,6 @@ impl EngineInner {
                 retired_fts = rf;
                 needs_maint |= mf;
                 for (rec, images) in &consumer_batches {
-                    section
-                        .sync
-                        .apply(rec, images, &self.locks, &self.reps.sync_stats);
                     section.publish(rec, images);
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
@@ -1905,9 +1856,8 @@ impl EngineInner {
         needs_maint
     }
 
-    /// Publishes one sequenced commit: apply to the authorities (an unwind poisons), apply to
-    /// the attached synchronous representations (an unwind disconnects only that one) and
-    /// advance their coverage, push to the commit stream, publish `visible_ts`.
+    /// Publishes one sequenced commit: apply to the authorities (an unwind poisons), apply
+    /// prepared derived-index deltas, push to the commit stream, and publish `visible_ts`.
     fn publish_one(&self, section: &mut CommitGuard<'_>, pending: pipeline::Pending) {
         debug_assert!(
             pending.chunked.is_none(),
@@ -1930,8 +1880,6 @@ impl EngineInner {
             self.commit.visible_ts.load(Ordering::Acquire) + 1,
             "published in commit_ts order"
         );
-        // Only an authority (or publication) failure poisons; representation applies catch
-        // their own unwinds (ADR-0016).
         let _poison = self.poison_on_unwind();
         // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         let mut needs_maint = false;
@@ -1963,9 +1911,6 @@ impl EngineInner {
                 let (rf, mf) = self.fts.apply_prepared(commit_ts, fts_deltas);
                 retired_fts = rf;
                 needs_maint |= mf;
-                section
-                    .sync
-                    .apply(&record, &images, &self.locks, &self.reps.sync_stats);
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);
@@ -2148,9 +2093,9 @@ impl EngineInner {
             executor.shutdown();
         }
         // (4) Drain any queued commits and seal the WAL first so `close_ts` reflects the true
-        // final visible timestamp before persisting `.fts`/`.jbm` sidecars. Never persist
-        // potentially inconsistent in-memory sidecars when sealing failed or the engine is
-        // poisoned.
+        // final visible timestamp before flushing remaining derived index deltas to `.seg` files.
+        // Never flush potentially inconsistent in-memory deltas when sealing failed or the engine
+        // is poisoned.
         let sealed_ok = match self.seal_on_close() {
             Ok(()) => true,
             Err(e) => {
@@ -2201,9 +2146,6 @@ impl EngineInner {
         self.row_locks.close();
         self.close.close();
         self.lsm_env.progress.bump();
-        for shared in self.index_states() {
-            shared.rep.control().notify();
-        }
     }
 
     /// Prepares the next preallocated WAL segment if none is ready (outside every lock).
@@ -2586,12 +2528,3 @@ impl EngineInner {
 #[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR-0011: a real thread holds the lock
 #[path = "lib_tests.rs"]
 mod tests;
-
-#[cfg(all(test, not(loom)))]
-#[path = "checkpoint_capture_tests.rs"]
-mod derived_tests;
-
-#[cfg(all(test, not(loom)))]
-mod sync_tests;
-
-// Legacy kind-5 `.idx` unit tests disabled once bitmap indexes use segments (ADR-0083).

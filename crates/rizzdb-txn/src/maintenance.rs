@@ -3,9 +3,8 @@
 
 use rizzdb_core::{IndexId, TableId, Timestamp};
 
-use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, TaskName, locks};
+use crate::{EngineInner, RepId, Step, StorageTask, TaskName, locks};
 use rizzdb_sync::locks::ranked;
-use rizzdb_sync::sync::Ordering;
 
 impl EngineInner {
     /// One maintenance round without an executor: advances every index, each under
@@ -140,10 +139,7 @@ impl EngineInner {
                 Ok(false) | Err(_) => Step::Idle,
             };
         }
-        let progress = self
-            .index_state(i)
-            .is_some_and(|state| self.maintain_index(&state));
-        if progress { Step::Progress } else { Step::Idle }
+        Step::Idle
     }
 
     /// The maintenance mutex of `rep` (map lock: a leaf).
@@ -214,10 +210,6 @@ impl EngineInner {
                     weak.upgrade().map_or(Step::Done, |e| {
                         e.guarded_step(TaskName::Index(i), |seen| {
                             let step = e.maintain_one(rep);
-                            // A rebuild backing off runs again at its retry time.
-                            if step == Step::Idle && e.backing_off(rep) {
-                                e.wake_rep(rep, e.rep_retry_at(rep));
-                            }
                             e.note_step(TaskName::Index(i), step, false, seen);
                             step
                         })
@@ -390,132 +382,24 @@ impl EngineInner {
             + storage
     }
 
-    /// Resets an index (its writer leaves the commit section); maintenance rebuilds it through
-    /// the handover; clears `Failed`. Not DDL. Wakes the index's task.
+    /// Wakes the maintenance task for index `i`.
     pub fn rebuild_index(&self, i: IndexId) {
-        self.request_rebuild(i);
         self.wake_rep(RepId::Index(i), None);
     }
 
     /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
-    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned or closed
-    /// (no task covers it any more). Without an executor it runs maintenance itself,
-    /// waiting for a concurrent caller.
-    ///
-    /// # Panics
-    ///
-    /// Without an executor, if maintenance stops making progress while `ts` is coverable: an
-    /// engine bug.
-    pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
+    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned or closed.
+    pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, _timeout: std::time::Duration) -> bool {
+        if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
+            return false;
+        }
+        let closed = || self.poisoned() || self.close.is_closed();
         if let Some(live) = self.bitmap_segments.get(i) {
-            if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
-                return false;
-            }
-            let closed = || self.poisoned() || self.close.is_closed();
             let Some(snap) = live.wait_ready(&closed) else {
                 return false;
             };
             return snap.lower <= ts && ts <= self.visible_ts();
         }
-        self.wait_until_covered(
-            RepId::Index(i),
-            || {
-                // A `Failed` index is not rebuilt until requested: not coverable.
-                self.index_state(i)
-                    .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
-                    .map(|s| s.coverage(&self.locks, self.visible_ts()))
-            },
-            ts,
-            timeout,
-        )
-    }
-
-    /// `coverage` returns `None` for an unknown representation, else its coverage. With a
-    /// background executor it waits on the representation's notifications (every
-    /// lifecycle store, attach and prune install, the close and a move of the engine's clock
-    /// notify them) until `ts` is covered or the deadline; a rebuild backing off waits the same
-    /// way until its retry time. No `yield_now` loop. A poisoned engine is seen at the next
-    /// notification or at the deadline.
-    fn wait_until_covered(
-        &self,
-        rep: RepId,
-        coverage: impl Fn() -> Option<Option<rizzdb_core::SnapshotInterval>>,
-        ts: Timestamp,
-        timeout: std::time::Duration,
-    ) -> bool {
-        let deadline = self.clock().now().saturating_add(timeout);
-        let RepId::Index(i) = rep;
-        // `Some(answer)` once it is decided, `None` while `ts` may still be covered.
-        let decided = || -> Option<bool> {
-            if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
-                return Some(false); // a future snapshot cannot be covered
-            }
-            let Some(coverage) = coverage() else {
-                return Some(false); // an unknown representation
-            };
-            match coverage {
-                Some(c) if c.contains(ts) => Some(true),
-                Some(c) if ts < c.lower => Some(false),
-                _ => None,
-            }
-        };
-        let mut idle = 0;
-        loop {
-            if let Some(answer) = decided() {
-                return answer;
-            }
-            let Some(state) = self.index_state(i) else {
-                return false;
-            };
-            let control = state.rep.control();
-            if self.tasks.background.load(Ordering::Acquire) {
-                return control
-                    .wait_for(&*self.config.clock, deadline, decided)
-                    .unwrap_or(false);
-            }
-            match self.maintain_blocking(rep) {
-                Step::Idle if self.backing_off(rep) => {
-                    // A rebuild waits for its backoff (clock seam) or a notification.
-                    let until = self.rep_retry_at(rep).map_or(deadline, |t| t.min(deadline));
-                    let retry = || {
-                        decided()
-                            .map(Some)
-                            .or_else(|| (!self.backing_off(rep)).then_some(None))
-                    };
-                    match control.wait_for(&*self.config.clock, until, retry) {
-                        Some(Some(answer)) => return answer,
-                        Some(None) => {}
-                        None if self.clock().now() >= deadline => return false,
-                        None => {}
-                    }
-                }
-                Step::Idle => {
-                    idle += 1;
-                    assert!(
-                        idle < 3,
-                        "{rep:?} cannot cover {ts} although maintenance is idle"
-                    );
-                }
-                _ => idle = 0,
-            }
-        }
-    }
-
-    /// Whether `rep`'s next rebuild attempt waits for its backoff deadline: a registered
-    /// representation whose `retry_at` is in the future, after a failed attempt or an attach
-    /// overflow (which counts no rebuild).
-    /// When `rep`'s next rebuild attempt may start (its backoff deadline).
-    pub(crate) fn rep_retry_at(&self, rep: RepId) -> Option<crate::clock::MonoTime> {
-        let RepId::Index(i) = rep;
-        self.index_state(i).map(|s| s.rep.control().retry_at())
-    }
-
-    pub(crate) fn backing_off(&self, rep: RepId) -> bool {
-        let backoff = |ctl: &rizzdb_index::rep::RepControl| {
-            ctl.lifecycle() == Lifecycle::Registered && self.clock().now() < ctl.retry_at()
-        };
-        let RepId::Index(i) = rep;
-        self.index_state(i)
-            .is_some_and(|s| backoff(s.rep.control()))
+        false
     }
 }

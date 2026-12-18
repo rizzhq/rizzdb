@@ -22,16 +22,46 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rizzdb_core::{Bands, ColumnId, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value};
+use rizzdb_core::{
+    Bands, ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value,
+};
 use rizzdb_log::codec::{Reader, Writer, get_data_type, get_value, put_data_type, put_value};
 use rizzdb_log::files::{FileId, FileKind, FileRef, corrupted, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 use rizzdb_log::{Vfs, VfsFile, VfsReadFile, crc32c};
 
-use crate::file::PositionHeader;
 use crate::pbitmap::Candidates;
 use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
 use crate::validate_and_deserialize_roaring;
+
+/// One indexed position's schema metadata stored inside a bitmap segment (`ADR-0083`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionHeader {
+    /// The indexed column.
+    pub column: ColumnId,
+    /// Its column data type.
+    pub data_type: DataType,
+    /// Its bands (`None`: unbanded).
+    pub bands: Option<Bands>,
+}
+
+impl PositionHeader {
+    /// Extracts the [`PositionHeader`] list of bitmap index `def` on `table`.
+    pub fn positions_of(def: &IndexDef, table: &rizzdb_core::TableDef) -> Vec<PositionHeader> {
+        debug_assert!(
+            !def.is_ordered(),
+            "a bitmap index (`bitmap_positions` is empty for an ordered one)"
+        );
+        def.bitmap_positions()
+            .iter()
+            .map(|p| PositionHeader {
+                column: p.column,
+                data_type: table.columns[p.column.index()].data_type,
+                bands: p.bands.clone(),
+            })
+            .collect()
+    }
+}
 
 fn io_err(file: &str, message: impl Into<String>) -> Error {
     Error::Io {

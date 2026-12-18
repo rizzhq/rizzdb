@@ -291,11 +291,18 @@ impl Checked {
         let _ = config;
         let checked = check_derived_files_with(&vfs, &rows_at, &mutated_in).unwrap();
         let m = rizzdb_log::testing::manifest_state(&vfs).unwrap().0;
-        for (key, written_at, _) in checked {
-            let RepKey::Index(_) = key;
+        for (key, _written_at, _) in checked {
+            let RepKey::Index(id) = key;
             self.indexes += 1;
-            if m.derived[&key].replay_from() > Some(written_at) {
-                self.raised += 1;
+            if let Some(e) = m.index_segments.get(&id) {
+                let max_seg_ts = e
+                    .segments()
+                    .map(|s| s.max_ts)
+                    .max()
+                    .unwrap_or(Timestamp::ZERO);
+                if e.replay_from > max_seg_ts {
+                    self.raised += 1;
+                }
             }
         }
     }

@@ -71,8 +71,6 @@ fn test_files(tracked: &[String]) -> Vec<&str> {
 
 /// Files whose code is behind the `testing` feature.
 const SUPPORT_FILES: &[&str] = &[
-    "crates/rizzdb-index/src/testing.rs",
-    "crates/rizzdb-index/src/testing/fixture.rs",
     "crates/rizzdb-log/src/state.rs",
     "crates/rizzdb-log/src/testing.rs",
     "crates/rizzdb-log/src/testing/full_state.rs",

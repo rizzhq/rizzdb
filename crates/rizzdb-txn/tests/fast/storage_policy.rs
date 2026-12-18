@@ -250,7 +250,7 @@ fn clock_run(storage: RowStorage, tick: Duration) -> [u64; 7] {
     [
         vfs.appended_bytes_ending(".run"),
         vfs.appended_bytes_ending(".sys"),
-        vfs.appended_bytes_ending(".idx"),
+        vfs.appended_bytes_ending(".seg"),
         vfs.appended_bytes("MANIFEST-"),
         s.flushes,
         s.compactions,

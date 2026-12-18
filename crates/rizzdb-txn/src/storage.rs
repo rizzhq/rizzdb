@@ -570,7 +570,8 @@ impl EngineInner {
             "reconcile_memory_budget must run outside CommitSection"
         );
         let idx_bytes = self
-            .cached_bitmap_index_bytes()
+            .bitmap_segments
+            .memory_bytes()
             .saturating_add(self.fts.cached_memory_bytes())
             .saturating_add(self.json_bitmaps.cached_memory_bytes());
         self.lsm_env.counters.set_index_bytes(idx_bytes);

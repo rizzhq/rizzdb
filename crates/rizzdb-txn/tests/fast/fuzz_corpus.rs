@@ -17,7 +17,6 @@ use rizzdb_txn::testing::{
     fuzz_jbm_bytes, fuzz_lsm_run_bytes, fuzz_manifest_bytes, fuzz_wal_bytes, seed_corpus_fts,
     seed_corpus_idx, seed_corpus_jbm, seed_corpus_lsm_run, seed_corpus_manifest, seed_corpus_wal,
 };
-use rizzdb_txn::{FtsIndex, JsonBitmapIndex};
 
 struct SplitMix64(u64);
 
@@ -231,11 +230,10 @@ fn fuzz_corpus_fts_decoder_replay_and_mutations() {
     let files = load_or_sync_corpus("fts_decoder", &expected);
 
     for (name, bytes) in &expected {
-        let (_, idx) = FtsIndex::decode_with_ts(name, bytes)
-            .unwrap_or_else(|e| panic!("baseline FTS seed `{name}` failed decode: {e}"));
-        let _ = idx
-            .search("alpha", None, 5, &rizzdb_core::ctx::Unmetered { micros: 0 })
-            .unwrap();
+        assert!(
+            rizzdb_txn::testing::decode_fts_seg_seed(bytes),
+            "baseline FTS .seg seed `{name}` failed full decode/query"
+        );
     }
 
     run_decoder_fuzz_suite(
@@ -253,9 +251,10 @@ fn fuzz_corpus_jbm_decoder_replay_and_mutations() {
     let files = load_or_sync_corpus("jbm_decoder", &expected);
 
     for (name, bytes) in &expected {
-        let (_, idx) = JsonBitmapIndex::decode_with_ts(bytes)
-            .unwrap_or_else(|e| panic!("baseline JBM seed `{name}` failed decode: {e}"));
-        let _ = idx.stats();
+        assert!(
+            rizzdb_txn::testing::decode_jbm_seg_seed(bytes),
+            "baseline JBM .seg seed `{name}` failed full decode/query"
+        );
     }
 
     run_decoder_fuzz_suite(
@@ -274,8 +273,8 @@ fn fuzz_corpus_idx_decoder_replay_and_mutations() {
 
     for (name, bytes) in &expected {
         assert!(
-            bytes.starts_with(b"RZIDX\0\0\x02"),
-            "baseline IDX seed `{name}` missing RZIDX v2 magic"
+            rizzdb_txn::testing::decode_idx_seg_seed(bytes),
+            "baseline bitmap .seg seed `{name}` failed full decode/query"
         );
     }
 

@@ -228,7 +228,6 @@ impl EngineInner {
         self.bitmap_segments.prune_horizon(horizon);
         self.json_bitmaps.prune_horizon(horizon);
         self.fts.prune_horizon(horizon);
-        self.prune_indexes(horizon);
         if wake_bitmap_flush {
             self.wake_bitmap_indexes();
         }
@@ -241,14 +240,12 @@ impl EngineInner {
         stats
     }
 
-    /// Retained bytes of every authority and bitmap-index dirty set between `horizons` (ADR-0017).
+    /// Retained bytes of every authority between `horizons` (ADR-0017).
     pub(crate) fn retained_bytes(&self, horizons: Horizons) -> u64 {
-        let authority_bytes: u64 = self
-            .tables()
+        self.tables()
             .iter()
             .map(|t| t.gc.retained_bytes(horizons.version, horizons.conflict))
-            .fold(0u64, u64::saturating_add);
-        authority_bytes.saturating_add(self.index_dirty_retained_bytes(horizons))
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Live data size of every authority.

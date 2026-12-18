@@ -36,8 +36,8 @@ use rizzdb_core::{
 use rizzdb_log::Phase;
 use rizzdb_log::files::{FileKind, corrupted, file_name};
 use rizzdb_log::manifest::{
-    DerivedState, EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit,
-    IndexSegmentsEntry, ManifestEdit, RepKey,
+    EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry,
+    ManifestEdit, RepKey,
 };
 use rizzdb_log::record::MutationOp;
 use rizzdb_log::recovery::{
@@ -65,11 +65,8 @@ use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table,
     write_and_install_with_bitmaps,
 };
-use rizzdb_index::file::{IndexFileHeader, PositionHeader};
 use rizzdb_index::fts::{FtsInsertScratch, PreparedFtsDoc};
-use rizzdb_index::persist::PersistState;
-use rizzdb_index::recovery::{DerivedReport, LoadOptions, LoadedRep, RepStates};
-use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader};
+use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::delta::{BitmapDelta, BitmapRowChange};
 use rizzdb_index::segment::fulltext::{
@@ -81,6 +78,12 @@ use rizzdb_index::segment::json_bitmap::{
 };
 use rizzdb_index::segment::merge::flush_delta_to_segment;
 use rizzdb_sync::locks::LockStats;
+
+/// Reasons any derived index was rebuilt during recovery (mid-CREATE crash or P3 corrupt file).
+#[derive(Default)]
+struct DerivedReport {
+    rebuilt: Vec<(RepKey, String)>,
+}
 
 /// One recovered segmented bitmap index (`ADR-0083`) loaded from `manifest.index_segments` before
 /// WAL replay, accumulating replayed WAL tail mutations in `delta` (spilling to `.seg` if
@@ -106,7 +109,7 @@ fn open_bitmap_entry(
     vfs: &dyn Vfs,
     cache: &Arc<dyn SegmentCache>,
 ) -> Result<RecoveredBitmapSeg> {
-    let positions = IndexFileHeader::positions_of(def, table_def);
+    let positions = PositionHeader::positions_of(def, table_def);
     let expect = BitmapSegmentExpect {
         def: def.clone(),
         positions: positions.clone(),
@@ -229,11 +232,7 @@ pub(crate) struct EngineReplay<'a> {
     fts_segs: BTreeMap<IndexId, RecoveredFtsSeg>,
     /// Manifest `index_segments` entries for FTS indexes created after `checkpoint_ts`.
     uncreated_fts_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
-    /// Legacy kind-5 derived representations (empty for bitmap indexes under `ADR-0083`).
-    loaded: BTreeMap<RepKey, LoadedRep>,
-    /// The shared states of legacy representations.
-    states: RepStates,
-    /// Reasons and counters for `RecoveryReport`'s derived fields.
+    /// Reasons any derived index was rebuilt during recovery.
     derived: DerivedReport,
 }
 
@@ -513,8 +512,6 @@ impl<'a> EngineReplay<'a> {
             uncreated_json_bitmap_segments,
             fts_segs,
             uncreated_fts_segments,
-            loaded: BTreeMap::new(),
-            states: RepStates::default(),
             derived,
         })
     }
@@ -644,11 +641,10 @@ impl ReplayTarget for EngineReplay<'_> {
         self.tables.get(&table).map(|t| t.replay_from)
     }
 
-    /// The lowest `replay_from` of the loaded segmented bitmap/JSON-bitmap/FTS indexes (and any
-    /// legacy loaded representations) over `table` (replay routing).
+    /// The lowest `replay_from` of the loaded segmented bitmap/JSON-bitmap/FTS indexes over
+    /// `table` (replay routing).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
-        let seg_min = self
-            .bitmap_segs
+        self.bitmap_segs
             .values()
             .filter(|b| b.def.table == table)
             .map(|b| b.replay_from)
@@ -664,12 +660,7 @@ impl ReplayTarget for EngineReplay<'_> {
                     .filter(|b| b.def.table == table)
                     .map(|b| b.replay_from),
             )
-            .min();
-        let legacy_min = rizzdb_index::recovery::derived_replay_from(&self.loaded, table);
-        match (seg_min, legacy_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+            .min()
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -789,7 +780,6 @@ impl ReplayTarget for EngineReplay<'_> {
 
     /// An index dropped in the replayed tail.
     fn drop_index(&mut self, index: rizzdb_core::IndexId, ts: Timestamp) {
-        self.loaded.remove(&RepKey::Index(index));
         if let Some(seg) = self.bitmap_segs.remove(&index) {
             let fids: Vec<rizzdb_log::files::FileId> =
                 seg.spilled.iter().map(|(r, _)| r.file.id).collect();
@@ -836,11 +826,10 @@ impl ReplayTarget for EngineReplay<'_> {
         }
     }
 
-    /// A table dropped in the replayed tail: drop its authority and any loaded derived writers
+    /// A table dropped in the replayed tail: drop its authority and any loaded derived segments
     /// so recovery re-persist omits it and `open` never keeps memtables or spawns storage tasks
     /// for it.
     fn drop_table(&mut self, table: TableId, _ts: Timestamp) {
-        self.loaded.retain(|_, r| r.table != table);
         let dropped_ids: Vec<rizzdb_core::IndexId> = self
             .bitmap_segs
             .iter()
@@ -1628,30 +1617,11 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
             }
         }
-        // Legacy kind-5 writers (empty for bitmap indexes under `ADR-0083`).
-        rizzdb_index::recovery::apply(
-            &mut self.loaded,
-            record,
-            &rows.images,
-            self.config.test_inject_rep_panic(),
-            &mut self.derived,
-        );
         Ok(())
     }
 }
 
-/// What loading the persisted representations takes from `config`.
-#[allow(dead_code)]
-fn load_options(config: &EngineConfig) -> LoadOptions {
-    LoadOptions {
-        load: config.test_load_representations(),
-        max_codes: config.test_max_index_codes(),
-        work_batch: config.test_work_batch().max(1),
-    }
-}
-
-/// `Engine::open`'s recovery (the steps in the module documentation), returning the initial
-/// directory listing captured by `recovery::plan` so sidecar orphan sweeps avoid extra `list` ops.
+/// `Engine::open`'s recovery, returning the initial directory listing captured by `recovery::plan`.
 pub(crate) fn open(
     vfs: Arc<dyn Vfs>,
     mut config: EngineConfig,
@@ -1722,7 +1692,6 @@ pub(crate) fn open(
     let mut fts_segs = std::mem::take(&mut target.fts_segs);
     let seg_cache = Arc::clone(&target.seg_cache);
     let max_delta_bytes = target.max_delta_bytes;
-    let states = std::mem::take(&mut target.states);
     let history = Arc::new(std::mem::take(&mut plan.history));
 
     // Step 5: the engine checkpoint at `visible_ts` (no pin: nothing runs concurrently).
@@ -1884,7 +1853,7 @@ pub(crate) fn open(
                 derived.rebuilt.push((key, reason.to_owned()));
             }
             let table_def = &table_defs[&def.table];
-            let positions = IndexFileHeader::positions_of(&def, table_def);
+            let positions = PositionHeader::positions_of(&def, table_def);
             let base_reader = match build_base_segment_with_cache(
                 &def,
                 table_def,
@@ -2377,8 +2346,7 @@ pub(crate) fn open(
                 }
             })
             .collect();
-        let capture =
-            CheckpointCapture::for_recovery(header, history.clone(), captured, Vec::new());
+        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
         if let Err(e) = write_and_install_with_bitmaps(
             &manifest, &vfs, &capture, None, None, None, None, false, visible_ts, extra_ops,
         ) {
@@ -2449,9 +2417,9 @@ pub(crate) fn open(
     report.derived_rebuilt = derived.rebuilt;
     report.derived_bytes_read = bytes_read;
     report.derived_bytes_written = bytes_written;
-    report.settle_rows = derived.settle_rows;
-    report.load_nanos = derived.load_nanos;
-    report.settle_nanos = derived.settle_nanos;
+    report.settle_rows = 0;
+    report.load_nanos = 0;
+    report.settle_nanos = 0;
 
     let mut checkpointer = manifest
         .into_inner()
@@ -2482,11 +2450,7 @@ pub(crate) fn open(
             config,
             vfs,
             env,
-            rizzdb_index::recovery::Recovered {
-                states,
-                attach: Vec::new(),
-                last_mutation,
-            },
+            last_mutation,
             recovered_bitmaps,
             recovered_json_bitmaps,
             recovered_fts,
@@ -2512,137 +2476,5 @@ fn extract_vals_title_body(
         if let Some(v) = vals.get(idx) {
             crate::fts::append_value_text(v, body);
         }
-    }
-}
-
-#[allow(dead_code)]
-fn attach_inputs(
-    ready: Vec<rizzdb_index::recovery::Ready>,
-    derived: &BTreeMap<RepKey, DerivedState>,
-    rebuilt: &mut Vec<(RepKey, String)>,
-) -> Vec<(
-    RepKey,
-    Box<dyn rizzdb_index::sync_rep::SyncWriter>,
-    PersistState,
-)> {
-    let mut attach = Vec::with_capacity(ready.len());
-    for r in ready {
-        match derived.get(&r.key) {
-            Some(DerivedState::Persisted(e)) => {
-                let persisted = PersistState {
-                    replay_from: e.replay_from,
-                    file_bytes: e.file.len,
-                    replay_wal: 0,
-                    epoch: 0,
-                };
-                attach.push((r.key, r.writer, persisted));
-            }
-            _ => rebuilt.push((r.key, "rebuild-required (re-persist fallback)".to_owned())),
-        }
-    }
-    rebuilt.sort_by_key(|(k, _)| *k);
-    attach
-}
-
-#[cfg(all(test, not(loom)))]
-mod tests {
-    use rizzdb_core::{IndexId, TableId, Timestamp};
-    use rizzdb_log::files::{FileId, FileRef};
-    use rizzdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
-
-    use crate::repr::RepId;
-    use rizzdb_index::recovery::Ready;
-    use rizzdb_index::testing::{LogWriter, shared};
-
-    /// Code review of item 6, L1: a loaded writer whose entry the re-persist's install turned
-    /// into kind 4 (the release fallback of item 5a L4) is dropped and listed as rebuilt, in key
-    /// order, instead of reaching an `unreachable!`; the others attach with their entry.
-    #[test]
-    fn a_writer_without_a_persisted_entry_is_rebuilt_not_attached() {
-        let ready = |key: RepKey, rep: RepId| Ready {
-            key,
-            table: TableId::ZERO,
-            replay_from: Timestamp::new(3),
-            replayed: false,
-            writer: Box::new(LogWriter::new(
-                rep,
-                TableId::ZERO,
-                shared(),
-                Timestamp::new(3),
-            )),
-        };
-        let (kp, ki) = (RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1)));
-        let file = FileRef {
-            id: FileId(9),
-            len: 77,
-            footer_crc: 1,
-        };
-        let derived = [
-            (kp, DerivedState::RebuildRequired),
-            (
-                ki,
-                DerivedState::Persisted(DerivedEntry {
-                    replay_from: Timestamp::new(5),
-                    file,
-                }),
-            ),
-        ]
-        .into_iter()
-        .collect();
-        let mut rebuilt = vec![(ki, "z".to_owned())];
-        let attach = super::attach_inputs(
-            vec![
-                ready(kp, RepId::Index(IndexId::ZERO)),
-                ready(ki, RepId::Index(IndexId::new(1))),
-            ],
-            &derived,
-            &mut rebuilt,
-        );
-        assert_eq!(attach.len(), 1);
-        let (key, _, persisted) = &attach[0];
-        assert_eq!(*key, ki);
-        assert_eq!(
-            (persisted.replay_from, persisted.file_bytes),
-            (Timestamp::new(5), 77)
-        );
-        assert_eq!(
-            rebuilt,
-            vec![
-                (kp, "rebuild-required (re-persist fallback)".to_owned()),
-                (ki, "z".to_owned())
-            ]
-        );
-    }
-
-    /// The loading options come from the reopening engine's three accessors, with the chunk
-    /// size at least 1.
-    #[test]
-    fn load_options_are_the_configurations() {
-        use crate::{EngineConfig, TestHooks};
-        use rizzdb_index::recovery::LoadOptions;
-        let config = |work_batch| EngineConfig {
-            test: TestHooks {
-                load_representations: false,
-                max_index_codes: 7,
-                work_batch,
-                ..TestHooks::default()
-            },
-            maintenance: crate::Maintenance::Manual,
-            ..EngineConfig::default()
-        };
-        let expected = |work_batch| LoadOptions {
-            load: false,
-            max_codes: 7,
-            work_batch,
-        };
-        assert_eq!(super::load_options(&config(3)), expected(3));
-        assert_eq!(super::load_options(&config(0)), expected(1));
-        assert!(
-            super::load_options(&EngineConfig {
-                maintenance: crate::Maintenance::Manual,
-                ..EngineConfig::default()
-            })
-            .load
-        );
     }
 }

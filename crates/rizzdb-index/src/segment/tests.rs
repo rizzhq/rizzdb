@@ -11,9 +11,8 @@ use rizzdb_core::{
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::{SimVfs, Vfs};
 
-use crate::file::PositionHeader;
 use crate::pbitmap::{Candidates, DenseCandidates};
-use crate::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, Polarity};
+use crate::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, Polarity, PositionHeader};
 use crate::segment::cache::{NoopSegmentCache, SegmentCache};
 use crate::segment::delta::{BitmapDelta, BitmapRowChange};
 use crate::segment::eval::BitmapSnapshot;

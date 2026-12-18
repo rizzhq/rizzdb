@@ -49,7 +49,7 @@ pub struct BackupOptions {}
 pub struct BackupReport {
     /// `T`: every commit at or below it is in the backup, and none above it.
     pub backup_ts: Timestamp,
-    /// Files of the held manifest exported (runs, `.sys`, `.idx`, `.tbl`).
+    /// Files of the held manifest exported (runs, `.sys`, `.seg`, `.tbl`).
     pub files: u64,
     /// WAL segments exported.
     pub wal_segments: u64,

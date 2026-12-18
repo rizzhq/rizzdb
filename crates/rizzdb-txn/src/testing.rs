@@ -282,50 +282,6 @@ pub struct ReadFaults {
 /// Runs inside a faulted read, before it fails (deterministic interleavings).
 pub type ReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// **Test only:** runs outside every lock immediately before each attach attempt of a synchronous
-/// representation handover (`TestHooks::before_attach`), receiving `(rep, attempt)` (`1..=3`).
-#[doc(hidden)]
-#[derive(Default)]
-pub struct BeforeAttachHook {
-    hook: std::sync::Mutex<Option<BeforeAttachFn>>,
-}
-
-/// The closure of a [`BeforeAttachHook`]: `(rep, attempt)` (`1`-indexed attach attempt).
-pub type BeforeAttachFn = std::sync::Arc<dyn Fn(crate::RepId, u32) + Send + Sync>;
-
-impl std::fmt::Debug for BeforeAttachHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BeforeAttachHook").finish_non_exhaustive()
-    }
-}
-
-impl BeforeAttachHook {
-    /// An unset hook, to pass in `TestHooks::before_attach` and configure once the engine exists.
-    pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::default()
-    }
-
-    /// Sets (`Some`) or clears (`None`) the closure.
-    pub fn set(&self, hook: Option<BeforeAttachFn>) {
-        *self
-            .hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-    }
-
-    /// Runs the closure, if set, without holding the hook's mutex.
-    pub(crate) fn run(&self, rep: crate::RepId, attempt: u32) {
-        let hook = self
-            .hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook(rep, attempt);
-        }
-    }
-}
-
 /// **Test only:** deterministic clock for simulation and crash tests that may halt `SimVfs`
 /// (`ADR-0011`, `ADR-0017`). Before `vfs.halted()`, time tracks a real [`crate::SystemClock`]
 /// plus any manual [`SimHaltClock::advance`] offset so multi-threaded background waits behave
@@ -1133,71 +1089,19 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Res
     Ok(rows)
 }
 
-/// The derived file writer of `rizzdb_log::testing::FixtureBuilder` with the real encoders
-/// (pass it as `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry
-/// gets an index file of the exact index at the entry's `written_at` (`state`, the model
-/// there: bits of every live row, D empty, `lower = written_at`), written as a checkpoint
-/// writes it.
-///
-/// # Errors
-///
-/// I/O errors.
-///
-/// # Panics
-///
-/// If `state` lacks the index or its table (the builder checks that the representation exists
-/// at `written_at`).
-pub fn write_derived_file(
-    vfs: &dyn Vfs,
-    id: rizzdb_log::files::FileId,
-    key: rizzdb_log::manifest::RepKey,
-    state: &rizzdb_log::DurableState,
-) -> Result<rizzdb_log::files::FileRef> {
-    let rizzdb_log::manifest::RepKey::Index(index) = key;
-    let (def, _) = &state.indexes[&index];
-    let table = &state.tables[&def.table];
-    // Every position, by its code (band if banded).
-    let positions = def.bitmap_positions();
-    let root = crate::index::exact_root_codes(
-        state.visible_ts,
-        positions.len(),
-        table.rows.iter().map(|(id, (_, row))| {
-            let codes = positions
-                .iter()
-                .map(|p| p.code_of(row.get_or(p.column.index(), table.def.default_of(p.column))))
-                .collect();
-            (id.sequence, codes)
-        }),
-    );
-    let header = rizzdb_index::file::IndexFileHeader {
-        written_at: state.visible_ts,
-        index,
-        table: def.table,
-        next_sequence: table.next_sequence,
-        positions: rizzdb_index::file::IndexFileHeader::positions_of(def, &table.def),
-        schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
-    };
-    rizzdb_index::file::write_index_file(vfs, id, &header, &root)
-}
-
-/// What [`check_derived_files`] checked: per persisted entry its key, its file's `written_at`
-/// and the values (index) it holds.
+/// What [`check_derived_files`] checked: per manifest `index_segments` entry its key, its
+/// `replay_from` timestamp, and the number of values/segments verified.
 pub type DerivedChecked = Vec<(rizzdb_log::manifest::RepKey, Timestamp, usize)>;
 
-/// Derived-file content equality check: decodes the file of every persisted derived entry of
-/// the newest manifest in `vfs` and checks it against `rows_at(written_at)` (the shadow state
-/// at the file's `written_at`, e.g. [`ShadowValidator::state_at`]):
-///
-/// - an index file reads (X1–X8) and its bitmaps hold every row's value at `written_at`, a
-///   row outside D has exactly the bit of its value, every row of D is below the file's
-///   `next_sequence` (it was inserted, so it has a committed mutation, at or below
-///   `written_at`), and the root's `rows` is the number of rows there; then the writer
-///   reconstruction (X9, X10) accepts it.
+/// Derived-segment content equality check: opens every `.seg` file referenced by
+/// `manifest.index_segments` in the newest manifest in `vfs` and checks bitmap segments against
+/// `rows_at(replay_from)` (the shadow state at the segment entry's `replay_from`, e.g.
+/// [`ShadowValidator::state_at`]).
 ///
 /// # Errors
 ///
-/// The first violation, naming the entry; also a load or read error, or a `written_at`
-/// that `rows_at` cannot answer.
+/// The first violation, naming the entry; also a load or read error, or a `replay_from` that
+/// `rows_at` cannot answer.
 #[allow(clippy::type_complexity)]
 pub fn check_derived_files(
     vfs: &std::sync::Arc<dyn Vfs>,
@@ -1206,152 +1110,165 @@ pub fn check_derived_files(
     check_derived_files_with(vfs, rows_at, &|_, _, _, _| None)
 }
 
-/// [`check_derived_files`] with a version history: `mutated_in(table, row, after, upto)`
-/// ([`ShadowValidator::mutated_in`]) tells whether the row has a committed version in
-/// `(after, upto]`; every row of an index file's D must have one in `(lower, written_at]` (a
-/// row enters D only through a commit above the root's lower bound), so an index root taken
-/// after `C` with a racing update of a clean row (its new bit, the row in D) is caught.
-/// `None` answers skip the check.
+/// [`check_derived_files`] with a version-history callback (retained for callers that also pass
+/// `ShadowValidator::mutated_in`).
 ///
 /// # Errors
 ///
-/// As [`check_derived_files`], and a row of D without such a version.
+/// As [`check_derived_files`].
 #[allow(clippy::type_complexity)]
 pub fn check_derived_files_with(
     vfs: &std::sync::Arc<dyn Vfs>,
     rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
-    mutated_in: &dyn Fn(TableId, RowId, Timestamp, Timestamp) -> Option<bool>,
+    _mutated_in: &dyn Fn(TableId, RowId, Timestamp, Timestamp) -> Option<bool>,
 ) -> std::result::Result<DerivedChecked, String> {
-    use rizzdb_log::manifest::{DerivedState, RepKey};
+    use rizzdb_core::IndexKind;
+    use rizzdb_index::pbitmap::Candidates;
+    use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
+    use rizzdb_index::segment::delta::BitmapDelta;
+    use rizzdb_index::segment::eval::BitmapSnapshot;
+    use rizzdb_index::segment::fulltext::{FtsSegmentExpect, FtsSegmentReader};
+    use rizzdb_index::segment::json_bitmap::{JsonBitmapSegmentReader, JsonSegmentExpect};
+    use rizzdb_log::manifest::{IndexSegmentFamily, RepKey};
+
     let (manifest, state) =
         rizzdb_log::testing::manifest_state_without_lsm_rows(vfs).map_err(|e| e.to_string())?;
-    let mut names = vfs.list().map_err(|e| e.to_string())?;
-    names.sort();
     let mut out = Vec::new();
-    for (key, derived) in &manifest.derived {
-        let DerivedState::Persisted(entry) = derived else {
-            continue;
-        };
-        let fail = |what: String| format!("{key:?} (file {}): {what}", entry.file.id.0);
-        match *key {
-            RepKey::Index(i) => {
-                let (def, _) = &state.indexes[&i];
-                let table = &state.tables[&def.table].def;
-                let expect = rizzdb_index::file::IndexFileExpect {
+    for (&idx_id, entry) in &manifest.index_segments {
+        let key = RepKey::Index(idx_id);
+        let fail = |what: String| format!("{key:?} (replay_from {}): {what}", entry.replay_from);
+        let (def, _) = state
+            .indexes
+            .get(&idx_id)
+            .ok_or_else(|| fail("missing index in catalog".to_owned()))?;
+        let table = &state.tables[&def.table].def;
+        match entry.family {
+            IndexSegmentFamily::Bitmap => {
+                let positions = PositionHeader::positions_of(def, table);
+                let expect = BitmapSegmentExpect {
                     def: def.clone(),
-                    data_types: def
-                        .columns()
-                        .iter()
-                        .map(|c| table.columns[c.index()].data_type)
-                        .collect(),
-                    column_slots: u32::try_from(table.columns.len()).expect("fits"),
-                    replay_from: entry.replay_from,
-                    max_codes: u32::MAX - 1,
+                    positions: positions.clone(),
                 };
-                let loaded =
-                    rizzdb_index::file::read_index_file(vfs.as_ref(), &names, &entry.file, &expect)
-                        .map_err(|e| fail(e.to_string()))?;
-                let at = loaded.header().written_at;
+                let mut base = None;
+                let mut deltas = Vec::new();
+                for seg in entry.segments() {
+                    let reader = std::sync::Arc::new(
+                        BitmapSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
+                            .map_err(|e| fail(format!("segment {}: {e}", seg.file.id.0)))?,
+                    );
+                    if seg.is_base {
+                        base = Some(reader);
+                    } else {
+                        deltas.push(reader);
+                    }
+                }
+                let at = entry.replay_from;
+                let snap = BitmapSnapshot {
+                    index: idx_id,
+                    table: def.table,
+                    positions,
+                    base,
+                    deltas,
+                    frozen: Vec::new(),
+                    active: BitmapDelta::empty(def.bitmap_positions().len()),
+                    lower: at,
+                    upper: at,
+                };
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
-                // Every position, by its code (band if banded).
-                let mut live_rows = 0;
-                for (p, (position, part)) in def
-                    .bitmap_positions()
-                    .iter()
-                    .zip(loaded.positions())
-                    .enumerate()
-                {
+                let live_rows = snap.live_rows_at_upper();
+                let mut expected_live = Candidates::new();
+                for (id, _) in rows.get(&def.table).into_iter().flatten() {
+                    expected_live.insert(id.sequence);
+                }
+                if live_rows != expected_live {
+                    return Err(fail(format!(
+                        "live row set mismatch at {at}: segments have {} rows, shadow has {}",
+                        live_rows.len(),
+                        expected_live.len()
+                    )));
+                }
+                let mut total_values = 0usize;
+                let empty_dirty = Candidates::new();
+                for (p, position) in def.bitmap_positions().iter().enumerate() {
                     let column = position.column.index();
                     let default = table.default_of(position.column);
-                    let live: BTreeMap<u64, rizzdb_core::Value> = rows
-                        .get(&def.table)
-                        .into_iter()
-                        .flatten()
-                        .map(|(id, (_, row))| {
-                            (id.sequence, position.code_of(row.get_or(column, default)))
-                        })
-                        .collect();
-                    live_rows = live.len();
-                    for (value, bitmap) in part.values() {
-                        for seq in bitmap.iter() {
-                            if part.dirty().contains(seq) {
-                                continue;
-                            }
-                            if live.get(&seq) != Some(value) {
-                                return Err(fail(format!(
-                                    "position {p}: row {seq} outside D has a bit for {value:?} \
-                                     but holds {:?} at {at}",
-                                    live.get(&seq)
-                                )));
-                            }
-                        }
+                    let mut expected_by_val: BTreeMap<rizzdb_core::Value, Candidates> =
+                        BTreeMap::new();
+                    for (id, (_, row)) in rows.get(&def.table).into_iter().flatten() {
+                        let code = position.code_of(row.get_or(column, default));
+                        expected_by_val.entry(code).or_default().insert(id.sequence);
                     }
-                    for (seq, value) in &live {
-                        let has = part
-                            .values()
-                            .iter()
-                            .find(|(v, _)| v == value)
-                            .is_some_and(|(_, b)| b.contains(*seq));
-                        if !has {
+                    let got_counts = snap
+                        .clean_value_counts(p, None, &empty_dirty)
+                        .map_err(|e| fail(format!("position {p} counts: {e}")))?;
+                    let want_counts: BTreeMap<rizzdb_core::Value, usize> = expected_by_val
+                        .iter()
+                        .map(|(v, bm)| (v.clone(), usize::try_from(bm.len()).expect("fits")))
+                        .collect();
+                    if got_counts != want_counts {
+                        return Err(fail(format!(
+                            "position {p} value counts differ at {at}: got {} values, want {}",
+                            got_counts.len(),
+                            want_counts.len()
+                        )));
+                    }
+                    for (val, want_bm) in &expected_by_val {
+                        let got_bm = snap
+                            .effective_bitmap_at_upper(p, val)
+                            .map_err(|e| fail(format!("position {p} value {val:?}: {e}")))?;
+                        if got_bm != *want_bm {
                             return Err(fail(format!(
-                                "position {p}: row {seq} holds {value:?} at {at} but has no \
-                                 bit for it"
+                                "position {p} value {val:?} bitmap mismatch at {at}"
                             )));
                         }
                     }
-                    if let Some(seq) = part.dirty().iter().find(|s| {
-                        let id = RowId::new(*s);
-                        mutated_in(def.table, id, loaded.lower(), at) == Some(false)
-                    }) {
-                        return Err(fail(format!(
-                            "position {p}: row {seq} of D has no committed version in (lower \
-                             {}, written_at {at}]",
-                            loaded.lower()
-                        )));
-                    }
-                    if let Some(seq) = part
-                        .dirty()
-                        .iter()
-                        .find(|s| *s >= loaded.header().next_sequence)
-                    {
-                        return Err(fail(format!(
-                            "position {p}: row {seq} of D at or above next_sequence {}",
-                            loaded.header().next_sequence
-                        )));
-                    }
+                    total_values += want_counts.len();
                 }
-                let live = vec![(); live_rows];
-                if loaded.rows() != live.len() as u64 {
-                    return Err(fail(format!(
-                        "rows {} in the file, {} live at {at}",
-                        loaded.rows(),
-                        live.len()
-                    )));
+                out.push((key, at, total_values));
+            }
+            IndexSegmentFamily::JsonBitmap => {
+                let IndexKind::JsonBitmap { column } = def.kind else {
+                    return Err(fail("catalog kind is not JsonBitmap".to_owned()));
+                };
+                for seg in entry.segments() {
+                    let expect = JsonSegmentExpect {
+                        index: idx_id,
+                        table: def.table,
+                        column,
+                        is_base: seg.is_base,
+                    };
+                    JsonBitmapSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
+                        .map_err(|e| fail(format!("json segment {}: {e}", seg.file.id.0)))?;
                 }
-                let values = loaded.positions().iter().map(|p| p.values().len()).sum();
-                crate::index::LoadedIndexWriter::from_loaded(
-                    rizzdb_sync::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
-                    std::sync::Arc::default(),
-                    expect.max_codes,
-                    loaded,
-                )
-                .map_err(fail)?;
-                out.push((*key, at, values));
+                out.push((key, entry.replay_from, entry.segments().count()));
+            }
+            IndexSegmentFamily::Fulltext => {
+                let IndexKind::Fulltext { columns } = &def.kind else {
+                    return Err(fail("catalog kind is not Fulltext".to_owned()));
+                };
+                for seg in entry.segments() {
+                    let expect = FtsSegmentExpect {
+                        index: idx_id,
+                        table: def.table,
+                        columns: columns.clone(),
+                        is_base: seg.is_base,
+                    };
+                    FtsSegmentReader::open_uncached(vfs.as_ref(), seg, &expect)
+                        .map_err(|e| fail(format!("fts segment {}: {e}", seg.file.id.0)))?;
+                }
+                out.push((key, entry.replay_from, entry.segments().count()));
             }
         }
     }
     Ok(out)
 }
 
-/// The reasons a representation may never be rebuilt for after a crash, since a crash never
-/// leaves a referenced file corrupt (files are synced before a manifest names them): a file
-/// check, a file read error, a replay panic, a replay error and a settle read error.
-pub const CONTENT_FALLBACKS: [&str; 5] = [
-    "file check",
-    "file read error",
-    "replay panic",
-    "replay error",
-    "settle read error",
+/// The reasons a derived index may never be rebuilt for after a crash, since a crash never leaves
+/// a manifest-referenced `.seg` file corrupt (files are synced before a manifest names them).
+pub const CONTENT_FALLBACKS: [&str; 3] = [
+    "segment load failed",
+    "json segment load failed",
+    "fts segment load failed",
 ];
 
 /// The durable manifest a recovery starts from. Read before `Engine::open`.

@@ -17,7 +17,6 @@ use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_man
 use crate::{EngineInner, MaintenancePurpose, PinKind, SnapshotRegistry, anatomy, locks};
 #[cfg(feature = "testing")]
 use crate::{SnapshotPin, Subscription};
-use rizzdb_index::persist::{CapturedRep, RepCapture};
 use rizzdb_sync::locks::ranked;
 
 /// Which checkpoint a capture belongs to.
@@ -25,10 +24,9 @@ use rizzdb_sync::locks::ranked;
 pub(crate) enum CheckpointKind {
     /// `Engine::checkpoint`, the checkpoint task.
     Plain,
-    /// `Engine::checkpoint_flushing`: every changed attached representation is written.
+    /// `Engine::checkpoint_flushing`: freezes active memtables before checkpointing.
     Flushing,
-    /// A stalled committer's help checkpoint (ADR-0014 amendment 12): no representation file
-    /// is written ([`rizzdb_index::persist::decide_capture`]).
+    /// A stalled committer's help checkpoint (ADR-0014 amendment 12).
     Help,
 }
 
@@ -274,15 +272,12 @@ impl EngineInner {
                 && current.system.file.is_some()
                 && current.tables.len() == capture.tables.len()
                 && capture.tables.iter().all(|t| !t.ticket.dirty)
-                && current.derived.len() == capture.reps.len()
-                && capture
-                    .reps
-                    .iter()
-                    .all(|r| derived_unchanged(r, current, capture.header.visible_ts))
+                && current.derived.is_empty()
                 && bitmaps_unchanged
                 && json_bitmaps_unchanged
                 && fts_unchanged
             {
+                manifest.cleanup();
                 return manifest.install_for_deferred();
             }
         }
@@ -377,7 +372,6 @@ impl EngineInner {
             .json_bitmaps
             .freeze_for_checkpoint(header.visible_ts, true);
         let (mut fts, retired_fts) = self.fts.freeze_for_checkpoint();
-        let reps = Vec::new();
         #[cfg(feature = "testing")]
         self.checkpoint.capture_steps.store(
             u64::try_from(tables.len() + bitmaps.len() + json_bitmaps.len() + fts.len())
@@ -421,23 +415,10 @@ impl EngineInner {
             history,
             pin,
             tables,
-            reps,
             bitmaps,
             json_bitmaps,
             fts,
-            wal_now,
         ))
-    }
-
-    /// A representation's [`rizzdb_index::persist::RepPersist`] (the map locks are leaves; taken
-    /// after the commit section).
-    #[allow(dead_code)]
-    fn rep_persist(
-        &self,
-        key: RepKey,
-    ) -> Option<std::sync::Arc<rizzdb_index::persist::RepPersist>> {
-        let RepKey::Index(i) = key;
-        self.index_state(i).map(|s| s.rep.control().persist.clone())
     }
 
     /// **Test only:** the steps of the last checkpoint capture in the commit section, one per
@@ -590,34 +571,10 @@ impl CaptureProbeCell {
 #[cfg(feature = "testing")]
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
-/// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system
-/// file, the dirty tables' files and the files of the representations decided `Write`, sync
-/// the directory, install the next manifest (derived entries by the decisions), then
-/// (manifest mutex still held) `installed` for every table, each representation's
-/// `RepPersist` set to describe its installed entry, retire the replaced files and clean up.
-/// On an error the files this attempt created are retired, the previous manifest stays in
-/// force and no `RepPersist` changes.
-#[allow(dead_code)]
-pub(crate) fn write_and_install(
-    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    vfs: &std::sync::Arc<dyn Vfs>,
-    capture: &CheckpointCapture,
-    before_read: Option<&dyn Fn()>,
-) -> Result<()> {
-    write_and_install_with_bitmaps(
-        manifest,
-        vfs,
-        capture,
-        before_read,
-        None,
-        None,
-        None,
-        false,
-        Timestamp::ZERO,
-        Vec::new(),
-    )
-}
-
+/// Checkpoint steps 4–6 (runtime checkpoints and recovery's re-persist): write the system file,
+/// dirty table files, and staged derived index `.seg` files, sync the directory, install the next
+/// manifest, commit in-memory segment state, retire superseded files, and clean up. On an error
+/// the newly created files are retired and the previous manifest stays in force.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_and_install_with_bitmaps(
     manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
@@ -704,22 +661,6 @@ fn install_capture(
             t.table.durable.write_checkpoint(&t.ticket, pin_ts, files)?,
         );
     }
-    let mut written = std::collections::BTreeMap::new();
-    for r in &capture.reps {
-        if let RepCapture::Write(root) = &r.decision {
-            let id = files.allocate(r.key.file_kind())?;
-            files.before_read();
-            let (file, buffered) = rizzdb_index::persist::write_rep_file(
-                files.vfs(),
-                id,
-                r.key,
-                &capture.header,
-                root,
-            )?;
-            files.note_buffered(buffered);
-            written.insert(r.key, file);
-        }
-    }
 
     struct StagedSegmentsGuard {
         queue: rizzdb_log::checkpoint::RetireQueue,
@@ -769,7 +710,8 @@ fn install_capture(
     // Acquire per-index `io_lock`s in ascending `IndexId` order across staging, manifest install,
     // and in-memory commit so background `flush_oldest_frozen` / `merge_if_needed` / `CREATE INDEX`
     // cannot interleave with this checkpoint's manifest edits (lock order: `io_lock` -> `manifest`
-    // -> `state`; `CommitSection` is already released).
+    // -> `state`; `CommitSection` is already released). Background `maintain_one` uses
+    // `try_lock_io()` so test hooks calling `e.maintain()` never self-deadlock on `io_lock`.
     let _bitmap_io_guards: Vec<_> = if bitmap_store.is_some() {
         capture.bitmaps.iter().map(|b| b.live.lock_io()).collect()
     } else {
@@ -839,39 +781,13 @@ fn install_capture(
     manifest.note_buffered(files.max_buffered());
     let created: std::collections::BTreeSet<_> =
         files.created().iter().map(|(id, _)| *id).collect();
-    let edit_res: Result<(ManifestEdit, usize)> = (|| {
+    let edit_res: Result<ManifestEdit> = (|| {
         let previous = manifest.current();
         let name = manifest_name(previous.n);
         let mut ops = vec![EditOp::Checkpoint {
             checkpoint_ts: c,
             system,
         }];
-        let mut fallbacks = 0;
-        for r in &capture.reps {
-            let state = match derived_entry(r, c, previous, &written) {
-                Ok(state) => state,
-                Err(reason) => {
-                    fallbacks += 1;
-                    debug_assert!(false, "{:?}: {reason}", r.key);
-                    DerivedState::RebuildRequired
-                }
-            };
-            check_derived_file(&name, r.key, state, previous, &created)?;
-            if previous.derived.get(&r.key) != Some(&state) {
-                ops.push(EditOp::Derived {
-                    key: r.key,
-                    state: Some(state),
-                });
-            }
-        }
-        for key in previous.derived.keys() {
-            if !capture.reps.iter().any(|r| r.key == *key) {
-                ops.push(EditOp::Derived {
-                    key: *key,
-                    state: None,
-                });
-            }
-        }
         for s in &staged_guard.bitmaps {
             ops.extend(s.ops.iter().cloned());
         }
@@ -884,7 +800,7 @@ fn install_capture(
         ops.extend(extra_ops);
         // Any bitmap index still in initial `building` state at `c` has neither a staged nor an
         // existing `index_segments` entry yet; record `RebuildRequired` in `derived` so a crash
-        // before `install_created_manifest` passes manifest validation and rebuilds cleanly.
+        // before `install_created_manifest` passes manifest validation and initializes cleanly.
         let mut covered_seg_ids: std::collections::BTreeSet<rizzdb_core::IndexId> =
             previous.index_segments.keys().copied().collect();
         for op in &ops {
@@ -899,15 +815,26 @@ fn install_capture(
                 }
             }
         }
-        for (&idx_id, _) in capture.header.bitmap_indexes() {
-            if !covered_seg_ids.contains(&idx_id) {
-                let key = RepKey::Index(idx_id);
-                if previous.derived.get(&key) != Some(&DerivedState::RebuildRequired) {
-                    ops.push(EditOp::Derived {
-                        key,
-                        state: Some(DerivedState::RebuildRequired),
-                    });
-                }
+        let needed_derived: std::collections::BTreeSet<RepKey> = capture
+            .header
+            .bitmap_indexes()
+            .filter(|(idx_id, _)| !covered_seg_ids.contains(idx_id))
+            .map(|(idx_id, _)| RepKey::Index(*idx_id))
+            .collect();
+        for key in previous.derived.keys() {
+            if !needed_derived.contains(key) {
+                ops.push(EditOp::Derived {
+                    key: *key,
+                    state: None,
+                });
+            }
+        }
+        for key in needed_derived {
+            if previous.derived.get(&key) != Some(&DerivedState::RebuildRequired) {
+                ops.push(EditOp::Derived {
+                    key,
+                    state: Some(DerivedState::RebuildRequired),
+                });
             }
         }
         // Remove manifest `index_segments` entries ONLY for derived indexes actually dropped (or
@@ -958,45 +885,15 @@ fn install_capture(
                 ops.push(EditOp::RemoveTable { table: *table });
             }
         }
-        Ok((ManifestEdit::new(ops), fallbacks))
+        Ok(ManifestEdit::new(ops))
     })();
-    let (edit, fallbacks) = edit_res?;
-    for _ in 0..fallbacks {
-        manifest.note_derived_mismatch();
-    }
+    let edit = edit_res?;
     let outcome = manifest.install_edit(&edit)?;
     *installed = true;
     staged_guard.committed = true;
     for t in &capture.tables {
         t.table.durable.installed(&manifest.current().tables[&t.id]);
         t.table.durable.checkpoint_installed(c);
-    }
-    let wal_now = capture.wal_now;
-    for r in &capture.reps {
-        let Some(handle) = &r.persist else {
-            continue;
-        };
-        let installed = manifest.current().derived.get(&r.key).copied();
-        match (&r.decision, installed) {
-            (RepCapture::Write(_), Some(DerivedState::Persisted(e))) => {
-                handle.set(rizzdb_index::persist::PersistState {
-                    replay_from: c,
-                    file_bytes: e.file.len,
-                    replay_wal: wal_now,
-                    epoch: r.epoch,
-                });
-            }
-            (RepCapture::Raise, Some(DerivedState::Persisted(_))) => {
-                handle.set(rizzdb_index::persist::PersistState {
-                    replay_from: c,
-                    replay_wal: wal_now,
-                    epoch: r.epoch,
-                    ..r.persisted
-                });
-            }
-            (RepCapture::Keep, Some(DerivedState::Persisted(_))) => {}
-            _ => handle.clear(),
-        }
     }
     let queue = manifest.retire_queue();
     let mut rem = outcome.unreferenced;
@@ -1042,85 +939,6 @@ fn install_capture(
     Ok(())
 }
 
-/// The derived entry a decision installs, relative to the current manifest's entry: `Write` at
-/// `c` with the file this checkpoint wrote; `Raise` to `c` with the current entry's file;
-/// `Keep` the current entry; `RebuildRequired` kind 4. `Raise` and `Keep` need the current
-/// entry to be the persisted one the capture read; an `Err` (that mismatch, or a `Write`
-/// without its file) is an engine bug, which the install turns into kind 4.
-pub(crate) fn derived_entry(
-    r: &CapturedRep,
-    c: Timestamp,
-    current: &ManifestV2,
-    written: &std::collections::BTreeMap<RepKey, rizzdb_log::files::FileRef>,
-) -> std::result::Result<DerivedState, String> {
-    let entry = || match current.derived.get(&r.key) {
-        Some(DerivedState::Persisted(e)) if e.replay_from == r.persisted.replay_from => Ok(*e),
-        other => Err(format!(
-            "the capture read an entry at {} but the current manifest has {other:?}",
-            r.persisted.replay_from
-        )),
-    };
-    Ok(match &r.decision {
-        RepCapture::Write(_) => DerivedState::Persisted(rizzdb_log::manifest::DerivedEntry {
-            replay_from: c,
-            file: *written.get(&r.key).ok_or("written file missing")?,
-        }),
-        RepCapture::Raise => DerivedState::Persisted(rizzdb_log::manifest::DerivedEntry {
-            replay_from: c,
-            ..entry()?
-        }),
-        RepCapture::Keep => DerivedState::Persisted(entry()?),
-        RepCapture::RebuildRequired => DerivedState::RebuildRequired,
-    })
-}
-
-/// The no-op rule's per-representation part: `Raise` or `Keep` leaving the entry unchanged, or
-/// `RebuildRequired` with a kind 4 entry already.
-fn derived_unchanged(r: &CapturedRep, current: &ManifestV2, c: Timestamp) -> bool {
-    match (&r.decision, current.derived.get(&r.key)) {
-        (RepCapture::Keep, Some(DerivedState::Persisted(_))) => true,
-        (RepCapture::Raise, Some(DerivedState::Persisted(e))) => e.replay_from == c,
-        (RepCapture::RebuildRequired, Some(DerivedState::RebuildRequired)) => true,
-        _ => false,
-    }
-}
-
-/// The install assertion for derived entries (release builds too): a kind 5 entry names a file
-/// of its kind that the current manifest references or that this checkpoint attempt created
-/// (per attempt, not per checkpointer).
-pub(crate) fn check_derived_file(
-    manifest: &str,
-    key: RepKey,
-    state: DerivedState,
-    current: &ManifestV2,
-    created: &std::collections::BTreeSet<rizzdb_log::files::FileId>,
-) -> Result<()> {
-    let DerivedState::Persisted(e) = state else {
-        return Ok(());
-    };
-    let kind = key.file_kind();
-    // O(1), the representation's own current entry (a file is referenced once, so no other
-    // entry can name it).
-    let same = current
-        .derived
-        .get(&key)
-        .and_then(DerivedState::persisted)
-        .is_some_and(|c| c.file == e.file);
-    if created.contains(&e.file.id) || same {
-        Ok(())
-    } else {
-        Err(corrupted(
-            manifest,
-            format!(
-                "{key:?}: file {} neither in the current manifest as {} nor written by this \
-                 checkpoint",
-                e.file.id.0,
-                kind.ext()
-            ),
-        ))
-    }
-}
-
 pub(crate) use capture::CheckpointCapture;
 
 /// The checkpoint capture in its own module so its `pin` is private: only the two
@@ -1131,7 +949,6 @@ mod capture {
 
     use crate::CapturedTable;
     use crate::registry::SnapshotPin;
-    use rizzdb_index::persist::CapturedRep;
 
     /// What a checkpoint captured in the commit section (or, for recovery's re-persist, from the
     /// recovered state).
@@ -1144,16 +961,12 @@ mod capture {
         pin: Option<SnapshotPin>,
         /// Every table of `header` with its storage and ticket.
         pub tables: Vec<CapturedTable>,
-        /// Every bitmap index of `header` with its decision.
-        pub reps: Vec<CapturedRep>,
         /// Every segmented bitmap index captured at `header.visible_ts` (`ADR-0083`).
         pub bitmaps: Vec<crate::bitmap_segments::CapturedBitmapIndex>,
         /// Every segmented JSON bitmap index captured at `header.visible_ts` (`ADR-0083`).
         pub json_bitmaps: Vec<crate::json_bitmap::CapturedJsonBitmapIndex>,
         /// Every segmented FTS index captured at `header.visible_ts` (`ADR-0083`).
         pub fts: Vec<crate::fts::CapturedFtsIndex>,
-        /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
-        pub wal_now: u64,
     }
 
     impl CheckpointCapture {
@@ -1164,11 +977,9 @@ mod capture {
             history: std::sync::Arc<CatalogHistory>,
             pin: SnapshotPin,
             tables: Vec<CapturedTable>,
-            reps: Vec<CapturedRep>,
             bitmaps: Vec<crate::bitmap_segments::CapturedBitmapIndex>,
             json_bitmaps: Vec<crate::json_bitmap::CapturedJsonBitmapIndex>,
             fts: Vec<crate::fts::CapturedFtsIndex>,
-            wal_now: u64,
         ) -> Self {
             debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
             Self {
@@ -1176,11 +987,9 @@ mod capture {
                 history,
                 pin: Some(pin),
                 tables,
-                reps,
                 bitmaps,
                 json_bitmaps,
                 fts,
-                wal_now,
             }
         }
 
@@ -1199,18 +1008,15 @@ mod capture {
             header: DurableMeta,
             history: std::sync::Arc<CatalogHistory>,
             tables: Vec<CapturedTable>,
-            reps: Vec<CapturedRep>,
         ) -> Self {
             Self {
                 header,
                 history,
                 pin: None,
                 tables,
-                reps,
                 bitmaps: Vec::new(),
                 json_bitmaps: Vec::new(),
                 fts: Vec::new(),
-                wal_now: 0,
             }
         }
     }
