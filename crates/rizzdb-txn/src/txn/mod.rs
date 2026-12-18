@@ -137,6 +137,7 @@ struct SavepointMark {
     undo_bytes: usize,
     index_undo_len: usize,
     writes_bytes: usize,
+    blobs: Option<crate::blobs::StagedBlobsMark>,
 }
 
 /// A transaction. Dropping it without committing aborts it.
@@ -200,6 +201,8 @@ pub struct Txn<'e> {
     lock_timeout: Option<std::time::Duration>,
     /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
     pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
+    /// Transaction-private staging area for out-of-row `.blb` files (`ADR-0089`).
+    pub(crate) staged_blobs: Option<crate::blobs::StagedBlobs>,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -350,7 +353,97 @@ impl<'e> Txn<'e> {
             row_locks: rizzdb_sync::sync::EngineMutex::new(None),
             lock_timeout: None,
             write_mem_guard,
+            staged_blobs: None,
         }
+    }
+
+    /// Externalizes non-PK values in `row` larger than `EngineConfig::inline_value_threshold`
+    /// into transaction-staged `.blb` files (`ADR-0089`).
+    pub(crate) fn staged_blob_bytes(&self) -> u64 {
+        self.staged_blobs
+            .as_ref()
+            .map_or(0, crate::blobs::StagedBlobs::payload_bytes)
+    }
+
+    pub(crate) fn staged_blob_mark(&self) -> Option<crate::blobs::StagedBlobsMark> {
+        self.staged_blobs
+            .as_ref()
+            .map(crate::blobs::StagedBlobs::mark)
+    }
+
+    pub(crate) fn rollback_staged_blobs(&mut self, mark: Option<crate::blobs::StagedBlobsMark>) {
+        match mark {
+            Some(m) => {
+                if let Some(staged) = self.staged_blobs.as_mut() {
+                    staged.rollback_to(m);
+                }
+            }
+            None => {
+                self.staged_blobs = None;
+            }
+        }
+    }
+
+    pub(crate) fn externalize_row(
+        &mut self,
+        def: &rizzdb_core::TableDef,
+        row: Row,
+    ) -> Result<(Row, Vec<u16>)> {
+        let threshold = self.engine.config.inline_value_threshold;
+        crate::blobs::check_row_value_sizes(&row)?;
+        let mut pending_blob_bytes = 0u64;
+        for (i, v) in row.values().iter().enumerate() {
+            let cid = ColumnId::new(u16::try_from(i).expect("columns fit u16"));
+            if !def.is_key_column(cid)
+                && !def.is_dropped(cid)
+                && let Some((_, bytes)) = crate::blobs::blob_payload(v, threshold)
+            {
+                pending_blob_bytes = pending_blob_bytes.saturating_add(bytes.len() as u64);
+            }
+        }
+        if pending_blob_bytes == 0 {
+            return Ok((row, Vec::new()));
+        }
+        if let Some(cap) = self.engine.config.max_transaction_bytes {
+            let projected = self
+                .total_write_bytes
+                .saturating_add(self.staged_blob_bytes())
+                .saturating_add(pending_blob_bytes);
+            if projected > cap {
+                return Err(Error::TransactionTooLarge {
+                    size: usize::try_from(projected).unwrap_or(usize::MAX),
+                });
+            }
+        }
+        let staged = self
+            .staged_blobs
+            .get_or_insert_with(|| crate::blobs::StagedBlobs::new(self.engine.vfs.clone()));
+        staged.externalize_row(def, row, threshold, &self.engine.checkpoint.manifest)
+    }
+
+    /// Finishes and fsyncs any transaction-staged `.blb` files outside `CommitSection`.
+    pub(crate) fn finish_staged_blobs(&mut self) -> Result<()> {
+        if let Some(staged) = self.staged_blobs.as_mut() {
+            let _ = staged.finish_and_sync()?;
+        }
+        Ok(())
+    }
+
+    /// Resolves all out-of-row blobs in `row` before returning it across a public `Txn` boundary.
+    #[inline]
+    pub(crate) fn resolve_row(&self, row: Row) -> Result<Row> {
+        crate::blobs::resolve_row_owned(row, self.engine.blob_reader.as_ref())
+    }
+
+    /// Resolves slot `c` of `row` under `def` using the engine's shared blob reader.
+    #[inline]
+    pub(crate) fn resolve_slot<'a>(
+        &self,
+        row: &'a Row,
+        def: &'a rizzdb_core::TableDef,
+        c: ColumnId,
+    ) -> Result<std::borrow::Cow<'a, Value>> {
+        crate::blobs::resolve_slot_cow(row, def, c, self.engine.blob_reader.as_ref())
     }
 
     /// Sets the `lock_timeout` used by subsequent row-lock waits in this transaction (`ADR-0082`).
@@ -524,6 +617,7 @@ impl<'e> Txn<'e> {
         self.indexes = rizzdb_index::ordered::TxnIndexes::default();
         self.key_refs.clear();
         self.staged_ddl = None;
+        self.staged_blobs = None;
         self.savepoints.clear();
         self.undo.clear();
         self.undo_bytes = 0;
@@ -808,6 +902,7 @@ impl<'e> Txn<'e> {
             undo_bytes: self.undo_bytes,
             index_undo_len: self.indexes.undo_len(),
             writes_bytes: self.writes_bytes,
+            blobs: self.staged_blob_mark(),
         });
         TxnSavepoint {
             txn_id: self.txn_id,
@@ -880,6 +975,7 @@ impl<'e> Txn<'e> {
         }
         self.undo_bytes = mark.undo_bytes;
         self.writes_bytes = mark.writes_bytes;
+        self.rollback_staged_blobs(mark.blobs);
         self.indexes.rollback_to(mark.index_undo_len);
         if self.savepoints.is_empty() {
             self.clear_undo();

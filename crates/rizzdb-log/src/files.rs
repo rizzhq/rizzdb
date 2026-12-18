@@ -39,16 +39,20 @@ pub enum FileKind {
     /// An immutable derived index segment (`.seg`, `ADR-0083`): bitmap, JSON path, or full-text
     /// segment with its own CRC-32C footer (`RZSF`).
     IndexSegment,
+    /// An immutable out-of-row blob file (`.blb`, `ADR-0089`) carrying large `Text`, `Json`, and
+    /// `Bytes` payloads in CRC-32C-checked chunks with a 32-byte `RZBF` footer.
+    Blob,
 }
 
 impl FileKind {
     /// Every kind.
-    pub const ALL: [FileKind; 5] = [
+    pub const ALL: [FileKind; 6] = [
         FileKind::System,
         FileKind::Table,
         FileKind::Run,
         FileKind::Index,
         FileKind::IndexSegment,
+        FileKind::Blob,
     ];
 
     /// The file name extension.
@@ -59,11 +63,12 @@ impl FileKind {
             FileKind::Run => "run",
             FileKind::Index => "idx",
             FileKind::IndexSegment => "seg",
+            FileKind::Blob => "blb",
         }
     }
 
     /// Whether files of this kind end with the [`SmallFooter`] (system, table and index
-    /// files); runs and index segments have their own footers.
+    /// files); runs, index segments, and blob files have their own footers.
     pub const fn is_small(self) -> bool {
         matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
@@ -78,6 +83,7 @@ impl FileKind {
             // index is rebuilt (a derived file).
             FileKind::Index => *b"RZIDX\0\0\x02",
             FileKind::IndexSegment => *b"RZSEG\0\0\x01",
+            FileKind::Blob => *b"RZBLB\0\0\x01",
         }
     }
 }

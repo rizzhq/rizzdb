@@ -143,6 +143,8 @@ pub struct ColumnScanInput {
     mems: Vec<DeltaRoot>,
     /// The version whose row runs the scan reads.
     version: Arc<Version>,
+    /// Optional out-of-row [`rizzdb_core::BlobReader`] (`ADR-0089`).
+    blobs: Option<Arc<dyn rizzdb_core::BlobReader>>,
 }
 
 impl ColumnScanInput {
@@ -162,7 +164,15 @@ impl ColumnScanInput {
             hold: Box::new(root),
             mems,
             version,
+            blobs: None,
         }
+    }
+
+    /// Attaches an out-of-row [`rizzdb_core::BlobReader`] (`ADR-0089`).
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: Arc<dyn rizzdb_core::BlobReader>) -> Self {
+        self.blobs = Some(blobs);
+        self
     }
 }
 
@@ -270,6 +280,7 @@ pub struct LsmColumnScan {
     /// Per output column (`0..columns`), dictionary state for row-primary text decoding.
     entries_dicts: Vec<EntriesTextDict>,
     sources: Vec<Source>,
+    blobs: Option<Arc<dyn rizzdb_core::BlobReader>>,
     stats: ColumnScanStats,
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
 }
@@ -489,7 +500,14 @@ impl LsmColumnScan {
             hold,
             mems,
             version,
+            blobs,
         } = input;
+        let blobs = blobs.or_else(|| {
+            version
+                .rows()
+                .runs()
+                .find_map(|(_, r)| r.blob_reader().cloned())
+        });
         let mut sources = Vec::new();
         for mem in mems {
             let mut cursor = mem.cursor(None);
@@ -598,6 +616,7 @@ impl LsmColumnScan {
             entries_missing: Vec::new(),
             entries_dicts,
             sources,
+            blobs,
             stats,
             sink,
         };
@@ -741,21 +760,21 @@ impl LsmColumnScan {
                         let width = m.root.schema.types().len();
                         self.stats.values_decoded += self.slots.len() as u64;
                         self.stats.scan.mem_values += self.slots.len() as u64;
-                        Winner::Values(
-                            self.slots
-                                .iter()
-                                .zip(&self.reads)
-                                .map(|(c, (dropped, d))| {
-                                    if *dropped {
-                                        Value::Null
-                                    } else if *c < width {
-                                        m.root.value_of(*c, e)
-                                    } else {
-                                        d.clone()
-                                    }
-                                })
-                                .collect(),
-                        )
+                        let mut vals = Vec::with_capacity(self.slots.len());
+                        for (c, (dropped, d)) in self.slots.iter().zip(&self.reads) {
+                            if *dropped {
+                                vals.push(Value::Null);
+                            } else if *c < width {
+                                vals.push(m.root.value_of_with_blobs(
+                                    *c,
+                                    e,
+                                    self.blobs.as_deref(),
+                                )?);
+                            } else {
+                                vals.push(d.clone());
+                            }
+                        }
+                        Winner::Values(vals)
                     }
                 };
                 Ok(Some((t, w)))
@@ -797,7 +816,11 @@ impl LsmColumnScan {
                             EntriesCurrent::Cached(_, block) => {
                                 if block.is_put(e.pos) {
                                     let values = block
-                                        .value_columns(e.pos, &self.slots)
+                                        .value_columns_with_blobs(
+                                            e.pos,
+                                            &self.slots,
+                                            self.blobs.as_deref(),
+                                        )
                                         .map_err(|r| {
                                             e.runs[e.run]
                                                 .corrupt_block(e.block.saturating_sub(1), r)
@@ -827,14 +850,20 @@ impl LsmColumnScan {
                                     e.scratch.put_bytes(&e.span[range.clone()], e.pos)
                                 {
                                     let mut r = rizzdb_log::codec::Reader::new(raw);
-                                    let values = rizzdb_log::codec::get_walked_row_slots(
-                                        &mut r,
-                                        &self.slots,
-                                    )
-                                    .map_err(|reason| {
-                                        e.runs[e.run]
-                                            .corrupt_block(e.block.saturating_sub(1), reason)
-                                    })?;
+                                    let values =
+                                        rizzdb_log::codec::get_walked_row_slots_with_blobs(
+                                            &mut r,
+                                            &self.slots,
+                                            self.blobs.as_deref(),
+                                        )
+                                        .map_err(
+                                            |reason| {
+                                                e.runs[e.run].corrupt_block(
+                                                    e.block.saturating_sub(1),
+                                                    reason,
+                                                )
+                                            },
+                                        )?;
                                     e.runs[e.run].count_entry_values_decoded(1);
                                     self.stats.values_decoded += self.slots.len() as u64;
                                     self.stats.scan.values_boxed += self.slots.len() as u64;
@@ -1296,7 +1325,7 @@ impl ColumnChunks for LsmColumnScan {
             }
             // Step 4: the slice below `b`, of at most the sequences whose output values fit in
             // the chunk (a group of wide rows is sliced, not decoded whole).
-            let room = self.slice_room(i, out.bytes).unwrap_or(usize::MAX);
+            let room = self.slice_room(i, out.bytes)?.unwrap_or(usize::MAX);
             let before = out.row_ids.len();
             let (units, through) = self.slice(i, b, (max - examined).min(room), &mut out)?;
             out.bytes = out

@@ -251,6 +251,9 @@ pub struct RunProps {
     pub schema_columns: u32,
     /// What wrote the run.
     pub origin: Origin,
+    /// Sorted, deduplicated out-of-row `.blb` file ids referenced by this run (`ADR-0089`).
+    /// Omitted on disk when empty.
+    pub blob_ids: Vec<u64>,
 }
 
 impl RunProps {
@@ -269,30 +272,66 @@ impl RunProps {
         w.u64(self.data_bytes);
         w.u32(self.schema_columns);
         w.u8(self.origin.tag());
+        if !self.blob_ids.is_empty() {
+            w.len(self.blob_ids.len());
+            for &id in &self.blob_ids {
+                w.u64(id);
+            }
+        }
         out.extend_from_slice(&w.into_bytes());
     }
 
     /// Decodes a properties block and checks its internal rules; total on any input.
     pub fn decode(bytes: &[u8]) -> std::result::Result<Self, String> {
         let mut r = Reader::new(bytes);
-        let props = RunProps {
-            entries: r.u64()?,
-            distinct_keys: r.u64()?,
-            tombstones: r.u64()?,
-            shadowed: r.u64()?,
-            max_shadow_ts: Timestamp::new(r.u64()?),
-            min_ts: Timestamp::new(r.u64()?),
-            max_ts: Timestamp::new(r.u64()?),
-            min_key: get_bytes(&mut r)?.into(),
-            max_key: get_bytes(&mut r)?.into(),
-            data_bytes: r.u64()?,
-            schema_columns: r.u32()?,
-            origin: {
-                let tag = r.u8()?;
-                Origin::from_tag(tag).ok_or_else(|| format!("origin {tag}"))?
-            },
+        let entries = r.u64()?;
+        let distinct_keys = r.u64()?;
+        let tombstones = r.u64()?;
+        let shadowed = r.u64()?;
+        let max_shadow_ts = Timestamp::new(r.u64()?);
+        let min_ts = Timestamp::new(r.u64()?);
+        let max_ts = Timestamp::new(r.u64()?);
+        let min_key: Box<[u8]> = get_bytes(&mut r)?.into();
+        let max_key: Box<[u8]> = get_bytes(&mut r)?.into();
+        let data_bytes = r.u64()?;
+        let schema_columns = r.u32()?;
+        let origin = {
+            let tag = r.u8()?;
+            Origin::from_tag(tag).ok_or_else(|| format!("origin {tag}"))?
         };
+        let mut blob_ids = Vec::new();
+        if r.remaining() > 0 {
+            let n = r.count(8)?;
+            if n == 0 {
+                return Err("blob_ids section must be omitted when empty".to_owned());
+            }
+            blob_ids.reserve(n);
+            let mut prev = 0u64;
+            for _ in 0..n {
+                let id = r.u64()?;
+                if id == 0 || id <= prev {
+                    return Err(format!("blob_ids not strictly ascending positive at {id}"));
+                }
+                prev = id;
+                blob_ids.push(id);
+            }
+        }
         r.finish()?;
+        let props = RunProps {
+            entries,
+            distinct_keys,
+            tombstones,
+            shadowed,
+            max_shadow_ts,
+            min_ts,
+            max_ts,
+            min_key,
+            max_key,
+            data_bytes,
+            schema_columns,
+            origin,
+            blob_ids,
+        };
         let rule = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_owned()) };
         rule(props.distinct_keys >= 1, "a run without keys")?;
         rule(
@@ -317,7 +356,7 @@ impl RunProps {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.min_key.len() + self.max_key.len()
+        self.min_key.len() + self.max_key.len() + self.blob_ids.len() * 8
     }
 }
 

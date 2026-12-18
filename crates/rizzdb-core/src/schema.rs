@@ -502,8 +502,10 @@ impl TableDef {
             values
                 .get(c.index())
                 .is_some_and(|v| !matches!(v, Value::Null))
+                || row.blob_at(c.index()).is_some()
         });
-        if values.len() == n && !dropped_set {
+        let extra_blob = row.blobs().iter().any(|(s, _, _)| usize::from(*s) >= n);
+        if values.len() == n && !dropped_set && !extra_blob {
             return Cow::Borrowed(row);
         }
         let out = (0..n)
@@ -519,7 +521,16 @@ impl TableDef {
                 }
             })
             .collect();
-        Cow::Owned(Row::new(out))
+        if !row.has_blobs() {
+            return Cow::Owned(Row::new(out));
+        }
+        let kept_blobs: Vec<_> = row
+            .blobs()
+            .iter()
+            .copied()
+            .filter(|(s, _, _)| usize::from(*s) < n && !self.is_dropped(ColumnId::new(*s)))
+            .collect();
+        Cow::Owned(Row::with_blobs(out, kept_blobs))
     }
 
     /// The definition after `change`, committed at `ts` with catalog version `version`.
@@ -789,6 +800,15 @@ impl TableDef {
             let column_id = ColumnId::new(u16::try_from(i).map_err(|_| Error::InvalidSchema {
                 message: "too many columns".to_owned(),
             })?);
+            if let Some((kind, _)) = row.blob_at(i) {
+                if self.is_dropped(column_id)
+                    || self.is_key_column(column_id)
+                    || !kind.matches_data_type(column.data_type)
+                {
+                    return Err(Error::TypeMismatch { column: column_id });
+                }
+                continue;
+            }
             if self.is_dropped(column_id) && !matches!(value, Value::Null) {
                 return Err(Error::TypeMismatch { column: column_id });
             }
@@ -1194,30 +1214,83 @@ impl IndexDef {
     }
 }
 
-/// A row: values in table column order.
+/// A row: values in table column order, with an optional out-of-row blob reference sidecar
+/// (`ADR-0089`, `None` for all inline rows and all rows returned past storage read boundaries).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Row(Arc<[Value]>);
+pub struct Row {
+    values: Arc<[Value]>,
+    blobs: Option<Arc<[(u16, crate::BlobKind, crate::BlobRef)]>>,
+}
 
 impl Row {
-    /// Creates a row from values in column order.
+    /// Creates an inline row from values in column order.
     pub fn new(values: Vec<Value>) -> Self {
-        Self(Arc::from(values))
+        Self {
+            values: Arc::from(values),
+            blobs: None,
+        }
     }
 
-    /// Returns the values.
+    /// Creates a row with out-of-row blob references (`ADR-0089`). For every `(slot, _, _)` in
+    /// `blobs`, `values[slot]` should be `Value::Null`.
+    pub fn with_blobs(
+        values: Vec<Value>,
+        mut blobs: Vec<(u16, crate::BlobKind, crate::BlobRef)>,
+    ) -> Self {
+        let blobs = if blobs.is_empty() {
+            None
+        } else {
+            blobs.sort_unstable_by_key(|(slot, _, _)| *slot);
+            Some(Arc::from(blobs))
+        };
+        Self {
+            values: Arc::from(values),
+            blobs,
+        }
+    }
+
+    /// Returns the inline values.
     pub fn values(&self) -> &[Value] {
-        &self.0
+        &self.values
     }
 
-    /// Returns one column's value, if the column exists.
+    /// Out-of-row blob references carried by this row, sorted by slot index (empty for resolved or
+    /// inline rows).
+    pub fn blobs(&self) -> &[(u16, crate::BlobKind, crate::BlobRef)] {
+        self.blobs.as_deref().unwrap_or(&[])
+    }
+
+    /// Whether this row carries any unresolved out-of-row blob references.
+    #[must_use]
+    pub fn has_blobs(&self) -> bool {
+        self.blobs.is_some()
+    }
+
+    /// The out-of-row reference at `slot`, if any.
+    #[must_use]
+    pub fn blob_at(&self, slot: usize) -> Option<(crate::BlobKind, crate::BlobRef)> {
+        let blobs = self.blobs.as_deref()?;
+        let s = u16::try_from(slot).ok()?;
+        blobs
+            .binary_search_by_key(&s, |(idx, _, _)| *idx)
+            .ok()
+            .map(|pos| (blobs[pos].1, blobs[pos].2))
+    }
+
+    /// Distinct `.blb` file ids referenced by this row.
+    pub fn blob_file_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.blobs().iter().map(|(_, _, bref)| bref.file_id)
+    }
+
+    /// Returns one column's inline value, if the column exists.
     pub fn get(&self, column: ColumnId) -> Option<&Value> {
-        self.0.get(column.index())
+        self.values.get(column.index())
     }
 
     /// Slot `index` of a stored row, or `default` if the row is too short (a row stored before
     /// the slot's `ADD`; `default` is the slot's [`TableDef::default_of`]).
     pub fn get_or<'a>(&'a self, index: usize, default: &'a Value) -> &'a Value {
-        self.0.get(index).unwrap_or(default)
+        self.values.get(index).unwrap_or(default)
     }
 
     /// Slot `c` of a row stored under `def` or an older definition of the same table: the stored
@@ -1227,7 +1300,72 @@ impl Row {
         if def.is_dropped(c) {
             return &NULL;
         }
-        self.0.get(c.index()).unwrap_or_else(|| def.default_of(c))
+        self.values
+            .get(c.index())
+            .unwrap_or_else(|| def.default_of(c))
+    }
+
+    /// Resolves slot `c` under `def`, reading an out-of-row blob through `reader` if present.
+    ///
+    /// # Errors
+    ///
+    /// Blob read or corruption errors from `reader`.
+    pub fn resolve_slot(
+        &self,
+        def: &TableDef,
+        c: ColumnId,
+        reader: &dyn crate::BlobReader,
+    ) -> Result<Value> {
+        if def.is_dropped(c) {
+            return Ok(Value::Null);
+        }
+        if let Some((kind, bref)) = self.blob_at(c.index()) {
+            return reader.read_blob(kind, bref);
+        }
+        Ok(self
+            .values
+            .get(c.index())
+            .unwrap_or_else(|| def.default_of(c))
+            .clone())
+    }
+
+    /// Materializes every out-of-row blob in this row (cloning cheaply if already resolved).
+    ///
+    /// # Errors
+    ///
+    /// Blob read or corruption errors from `reader`.
+    pub fn resolve_all(&self, reader: &dyn crate::BlobReader) -> Result<Self> {
+        let Some(blobs) = self.blobs.as_deref() else {
+            return Ok(self.clone());
+        };
+        let mut values = self.values.to_vec();
+        for &(slot, kind, bref) in blobs {
+            let idx = usize::from(slot);
+            if idx < values.len() {
+                values[idx] = reader.read_blob(kind, bref)?;
+            }
+        }
+        Ok(Self::new(values))
+    }
+
+    /// Estimated materialized heap bytes of `columns` of this row, counting out-of-row
+    /// [`crate::BlobRef::len`] for projected blob slots so wide-row scans stay byte-bounded (`ADR-0089`).
+    #[must_use]
+    pub fn projected_bytes(&self, columns: &[ColumnId]) -> usize {
+        let mut total = 16usize;
+        for &c in columns {
+            let idx = c.index();
+            if let Some((_, bref)) = self.blob_at(idx) {
+                total = total.saturating_add(
+                    (bref.len as usize)
+                        .saturating_add(crate::query_memory::VALUE_OVERHEAD)
+                        .saturating_add(std::mem::size_of::<Value>()),
+                );
+            } else if let Some(v) = self.values.get(idx) {
+                total = total.saturating_add(crate::query_memory::value_bytes(v));
+            }
+        }
+        total
     }
 }
 

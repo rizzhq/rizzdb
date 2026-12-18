@@ -311,6 +311,9 @@ pub struct EngineConfig {
     /// Maximum individual row locks one transaction may hold on a single table before escalating
     /// to one table-level lock of the same mode (default 64 000; ADR-0082).
     pub max_row_locks_per_transaction: usize,
+    /// Byte threshold above which non-key `Text`, `Json`, and `Bytes` values are stored out-of-row
+    /// in `.blb` blob files (default `4 KiB`; ADR-0089).
+    pub inline_value_threshold: usize,
     /// **Test only:** test hooks and fault injection, separate from tuning. Only with the
     /// `testing` feature: build an `EngineConfig` with `..Default::default()`; the engine
     /// reads it through the `test_*` accessors.
@@ -458,6 +461,7 @@ impl Default for EngineConfig {
             write_set_spill_bytes: DEFAULT_WRITE_SET_SPILL_BYTES,
             max_transaction_bytes: None,
             max_row_locks_per_transaction: DEFAULT_MAX_ROW_LOCKS_PER_TRANSACTION,
+            inline_value_threshold: rizzdb_core::DEFAULT_INLINE_VALUE_THRESHOLD,
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
         }
@@ -493,7 +497,8 @@ impl std::fmt::Debug for EngineConfig {
             .field(
                 "max_row_locks_per_transaction",
                 &self.max_row_locks_per_transaction,
-            );
+            )
+            .field("inline_value_threshold", &self.inline_value_threshold);
         #[cfg(feature = "testing")]
         d.field("test", &self.test);
         d.finish()

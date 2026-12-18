@@ -51,7 +51,7 @@ fn after_of(from: Bound<&[u8]>) -> Option<u64> {
 }
 
 fn row_value(root: &DeltaRoot, entry: Option<u32>) -> Option<RunValue> {
-    entry.map(|e| RunValue::Row(Row::new(root.values(e))))
+    entry.map(|e| RunValue::Row(root.row(e)))
 }
 
 impl<'a> Mem<'a> {

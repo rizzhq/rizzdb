@@ -788,6 +788,10 @@ pub trait Gc: Send + Sync {
         rows: &[RowId],
         max: usize,
     ) -> Result<RetainedBatch>;
+
+    /// Appends all `.blb` file ids currently referenced by live or retained versions in this
+    /// table (`ADR-0089`).
+    fn collect_live_blob_ids(&self, _out: &mut std::collections::HashSet<FileId>) {}
 }
 
 /// Test and measurement probes (ADR-0024 decision 1). `#[doc(hidden)] pub` in every build
@@ -1309,9 +1313,11 @@ impl LsmStorage {
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
         max_key_buf_bytes: Option<usize>,
+        inline_value_threshold: usize,
         cancel: Option<&dyn Fn() -> Result<()>>,
         files: &mut Vec<FileId>,
         spill_files: &mut Vec<FileId>,
+        blob_files: &mut Vec<FileId>,
     ) -> Result<crate::lsm::BulkLoadRuns> {
         self.0.bulk_load_write(
             def,
@@ -1321,9 +1327,11 @@ impl LsmStorage {
             retire_queue,
             executor,
             max_key_buf_bytes,
+            inline_value_threshold,
             cancel,
             files,
             spill_files,
+            blob_files,
         )
     }
 

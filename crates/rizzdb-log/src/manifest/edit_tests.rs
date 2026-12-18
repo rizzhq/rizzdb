@@ -108,6 +108,7 @@ fn base() -> ManifestV2 {
             ),
         ]),
         index_segments: BTreeMap::new(),
+        blobs: BTreeMap::new(),
     }
 }
 
@@ -333,8 +334,8 @@ fn edit_decode_classifies_failures() {
     v[0] = 0;
     unsupported(&v, "unknown payload version 0");
     let mut v = bytes.clone();
-    v[5] = 7;
-    unsupported(&v, "op 0: unknown op tag 7");
+    v[5] = 9;
+    unsupported(&v, "op 0: unknown op tag 9");
     // A `Table` op with an unknown `ComponentEdit` sub-tag.
     let mut v = one(table(
         T_LSM,
@@ -373,8 +374,8 @@ fn edit_decode_classifies_failures() {
     let replace = one(table(T_FULL, ComponentEdit::Replace(full_base()))).encode();
     let mut v = replace.clone();
     assert_eq!((v[11], v[12]), (2, 1));
-    v[11] = 7;
-    unsupported(&v, "op 0: unknown kind 7");
+    v[11] = 8;
+    unsupported(&v, "op 0: unknown kind 8");
     let mut v = replace.clone();
     v[12] = 2;
     unsupported(&v, "op 0: unknown kind_version 2 of kind 2");

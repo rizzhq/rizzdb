@@ -251,7 +251,7 @@ impl LsmAuthority {
             );
             match a.row {
                 Some(row) => {
-                    w.rows.append(m.row_id, commit_ts, Some(row.values()));
+                    w.rows.append_row(m.row_id, commit_ts, Some(row));
                     if let Some(key_enc) = self.def.key_of(row) {
                         if a.prev.is_none() {
                             if cache_active {

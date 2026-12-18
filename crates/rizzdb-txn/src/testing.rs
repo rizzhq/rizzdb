@@ -23,12 +23,23 @@ use rizzdb_sync::stream::Subscription;
 ///
 /// The subscription has unbounded capacity (it never disconnects). Harnesses call
 /// [`ShadowValidator::drain`] periodically; dropping the validator drains it once more.
-#[derive(Debug)]
 pub struct ShadowValidator {
     state: DurableState,
     subscription: std::sync::Arc<Subscription>,
+    blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     records: u64,
     history: Option<History>,
+}
+
+impl std::fmt::Debug for ShadowValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowValidator")
+            .field("state", &self.state)
+            .field("subscription", &self.subscription)
+            .field("records", &self.records)
+            .field("history", &self.history)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Per-row version chains kept by a validator (for install content checks via
@@ -76,6 +87,7 @@ impl ShadowValidator {
         Ok(Self {
             state,
             subscription,
+            blob_reader: engine.blob_reader.clone(),
             records: 0,
             history: None,
         })
@@ -202,14 +214,56 @@ impl ShadowValidator {
             if batch.is_empty() {
                 return n;
             }
-            for record in batch {
-                if let Err(reason) = self.state.validate_and_apply(&record) {
+            for published in batch {
+                let has_blobs = match &published.record {
+                    Record::Commit(c) => c
+                        .mutations
+                        .iter()
+                        .any(|m| matches!(&m.op, MutationOp::Put(r) if r.has_blobs())),
+                    Record::Catalog(_) => false,
+                } || published
+                    .images
+                    .iter()
+                    .any(|img| img.as_ref().is_some_and(Row::has_blobs));
+                let owned;
+                let resolved: &crate::Published = if has_blobs {
+                    let reader = self.blob_reader.as_ref();
+                    let mut p = crate::Published {
+                        record: published.record.clone(),
+                        images: published.images.clone(),
+                    };
+                    if let Record::Commit(c) = &mut p.record {
+                        for m in &mut c.mutations {
+                            if let MutationOp::Put(row) = &mut m.op
+                                && row.has_blobs()
+                            {
+                                *row = row
+                                    .resolve_all(reader)
+                                    .expect("shadow validator: resolve blob in Put");
+                            }
+                        }
+                    }
+                    for img in &mut p.images {
+                        if let Some(row) = img
+                            && row.has_blobs()
+                        {
+                            *row = row
+                                .resolve_all(reader)
+                                .expect("shadow validator: resolve blob in image");
+                        }
+                    }
+                    owned = p;
+                    &owned
+                } else {
+                    &published
+                };
+                if let Err(reason) = self.state.validate_and_apply(&resolved.record) {
                     panic!(
                         "shadow validator: {} violates a record rule: {reason}",
-                        record.describe()
+                        resolved.record.describe()
                     );
                 }
-                self.record_history(&record);
+                self.record_history(resolved);
                 n += 1;
                 self.records += 1;
             }
@@ -903,6 +957,12 @@ mod faulty {
         ) -> Result<RetainedBatch> {
             self.faults.check_op(ReadOp::RetainedValues)?;
             self.gc.retained_values(horizon, column, default, rows, max)
+        }
+        fn collect_live_blob_ids(
+            &self,
+            out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
+        ) {
+            self.gc.collect_live_blob_ids(out);
         }
     }
 

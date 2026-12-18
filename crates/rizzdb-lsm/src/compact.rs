@@ -1143,10 +1143,10 @@ impl Compaction {
             } else {
                 let nulled = match e.value() {
                     Some(RunValue::Row(row))
-                        if self
-                            .nulled
-                            .iter()
-                            .any(|c| row.values().get(*c).is_some_and(|v| *v != Value::Null)) =>
+                        if self.nulled.iter().any(|c| {
+                            row.values().get(*c).is_some_and(|v| *v != Value::Null)
+                                || row.blob_at(*c).is_some()
+                        }) =>
                     {
                         let mut values = row.values().to_vec();
                         for c in &self.nulled {
@@ -1155,7 +1155,18 @@ impl Compaction {
                             }
                         }
                         self.stats.values_nulled += 1;
-                        Some(RunValue::Row(rizzdb_core::Row::new(values)))
+                        let new_row = if row.has_blobs() {
+                            let kept_blobs: Vec<_> = row
+                                .blobs()
+                                .iter()
+                                .copied()
+                                .filter(|(s, _, _)| !self.nulled.contains(&usize::from(*s)))
+                                .collect();
+                            rizzdb_core::Row::with_blobs(values, kept_blobs)
+                        } else {
+                            rizzdb_core::Row::new(values)
+                        };
+                        Some(RunValue::Row(new_row))
                     }
                     _ => None,
                 };

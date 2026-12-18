@@ -126,9 +126,12 @@ impl EngineInner {
             &[],
         )?;
         let mut rows = Vec::new();
+        let reader = self.blob_reader.as_ref();
         loop {
             let chunk = cursor.next_chunk(self.work_batch())?;
-            rows.extend(chunk.fetched.into_rows());
+            for (rid, ts, row) in chunk.fetched.into_rows() {
+                rows.push((rid, ts, crate::blobs::resolve_row_owned(row, reader)?));
+            }
             if !chunk.more {
                 return Ok(rows);
             }

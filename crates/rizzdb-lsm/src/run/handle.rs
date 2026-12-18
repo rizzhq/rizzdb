@@ -633,6 +633,7 @@ impl RunHandle {
             },
             entries_format,
             parallel_reads,
+            blobs: None,
         })
     }
 
@@ -858,12 +859,33 @@ impl RunHandle {
     /// name on a later read).
     #[must_use]
     pub fn with_files(mut self, files: Arc<RunFiles>) -> Self {
+        self.blobs = Some(files.blob_reader());
         if let RunFile::Own(file) =
             std::mem::replace(&mut self.file, RunFile::Shared(files.clone()))
         {
             files.insert(self.id(), file);
         }
         self
+    }
+
+    /// Attaches an explicit [`rizzdb_core::BlobReader`] for resolving out-of-row values in
+    /// standalone handles without [`RunHandle::with_files`] (`ADR-0089`).
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: Arc<dyn rizzdb_core::BlobReader>) -> Self {
+        self.blobs = Some(blobs);
+        self
+    }
+
+    /// Returns the attached out-of-row [`rizzdb_core::BlobReader`], if any.
+    #[must_use]
+    pub fn blob_reader(&self) -> Option<&Arc<dyn rizzdb_core::BlobReader>> {
+        self.blobs.as_ref()
+    }
+
+    /// Sorted, deduplicated `.blb` file ids referenced by this run (`ADR-0089`).
+    #[must_use]
+    pub fn blob_ids(&self) -> &[u64] {
+        &self.props.blob_ids
     }
 
     /// Whether this run's VFS handle executes [`rizzdb_log::VfsReadFile::read_many`] concurrently.

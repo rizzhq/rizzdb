@@ -139,6 +139,8 @@ pub struct CheckpointStats {
     pub run_bytes: u64,
     /// Bytes of index files (persisted indexes) first referenced by an install.
     pub index_bytes: u64,
+    /// Bytes of out-of-row blob files first referenced by an install (`ADR-0089`).
+    pub blob_bytes: u64,
     /// The largest buffer a component writer reported ([`Checkpointer::note_buffered`]).
     pub max_buffered: usize,
     /// Files deleted by cleanup and the orphan scan.
@@ -159,6 +161,7 @@ impl CheckpointStats {
             FileKind::Table => self.table_bytes += len,
             FileKind::Run => self.run_bytes += len,
             FileKind::Index | FileKind::IndexSegment => self.index_bytes += len,
+            FileKind::Blob => self.blob_bytes += len,
         }
     }
 }
@@ -896,7 +899,18 @@ impl Checkpointer {
     /// naming `manifest`; I/O errors are returned as they are.
     fn check_new_file(&self, manifest: &str, kind: FileKind, f: FileRef) -> Result<()> {
         let fail = |reason: String| Err(corrupted(manifest, reason));
-        if !(self.first_id..self.allocated).contains(&f.id.0) {
+        if kind == FileKind::Blob {
+            // Blob files may be allocated either by this checkpointer (normal commits / bulk load)
+            // or by a prior process's WAL-committed transaction that crashed before a manifest
+            // edit recorded them (ADR-0089). In both cases the id must lie in 1..self.allocated
+            // and below `next_file_id`.
+            if f.id.0 == 0 || f.id.0 >= self.allocated {
+                return fail(format!(
+                    "blob file {} outside valid allocated range 1..{}",
+                    f.id.0, self.allocated
+                ));
+            }
+        } else if !(self.first_id..self.allocated).contains(&f.id.0) {
             return fail(format!(
                 "file {} was not allocated by this checkpointer",
                 f.id.0
@@ -1375,10 +1389,26 @@ impl Checkpointer {
     ///
     /// A failed `remove` or `sync_dir` (deletions are then suspended); listing errors.
     pub fn remove_orphans(&mut self) -> Result<Vec<String>> {
+        self.remove_orphans_filtered(true)
+    }
+
+    /// Pre-replay orphan scan: like [`Checkpointer::remove_orphans`], but skips `.blb` files
+    /// because WAL replay may still reference unmanifested blob files committed before the crash
+    /// (`ADR-0089`). Post-replay [`Checkpointer::remove_orphans`] sweeps any truly orphaned `.blb`
+    /// files once WAL-referenced blobs are registered.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkpointer::remove_orphans`].
+    pub fn remove_non_blob_orphans(&mut self) -> Result<Vec<String>> {
+        self.remove_orphans_filtered(false)
+    }
+
+    fn remove_orphans_filtered(&mut self, include_blobs: bool) -> Result<Vec<String>> {
         if self.suspended || !self.durable {
             return Ok(Vec::new());
         }
-        let orphans = self.orphans()?;
+        let orphans = self.orphans_filtered(include_blobs)?;
         let vfs = self.vfs.as_ref();
         if orphans.is_empty() {
             return Ok(orphans);
@@ -1403,6 +1433,10 @@ impl Checkpointer {
     ///
     /// The listing's I/O error.
     pub fn orphans(&self) -> Result<Vec<String>> {
+        self.orphans_filtered(true)
+    }
+
+    fn orphans_filtered(&self, include_blobs: bool) -> Result<Vec<String>> {
         let below = self
             .current
             .next_file_id
@@ -1414,8 +1448,9 @@ impl Checkpointer {
             .list()?
             .into_iter()
             .filter(|n| {
-                parse_file_name(n).is_some_and(|(id, _)| {
-                    id.0 < below
+                parse_file_name(n).is_some_and(|(id, kind)| {
+                    (include_blobs || kind != FileKind::Blob)
+                        && id.0 < below
                         && !self.referenced.contains_key(&id)
                         && !self.stranded.contains(&id)
                 })
@@ -1575,6 +1610,7 @@ pub(crate) fn bootstrap_with<T>(
         tables: BTreeMap::new(),
         derived: BTreeMap::new(),
         index_segments: BTreeMap::new(),
+        blobs: BTreeMap::new(),
     };
     let name = manifest_name(1);
     let bytes = manifest

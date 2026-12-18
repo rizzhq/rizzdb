@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod bands;
 pub mod batch;
+pub mod blob;
 pub mod chunk;
 pub mod ctx;
 pub mod error;
@@ -24,6 +25,9 @@ pub mod value;
 
 pub use bands::{Bands, MAX_BAND_BOUNDS};
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
+pub use blob::{
+    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, DEFAULT_INLINE_VALUE_THRESHOLD, MAX_VALUE_BYTES,
+};
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, FormatKind, Result};
 pub use ids::{

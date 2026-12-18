@@ -757,7 +757,27 @@ impl ValueChunk {
                 }
                 Ok(())
             })(),
-            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
+            Data::BlobMixed { .. } => (|| {
+                let mut slot = r.start;
+                for _ in p_start..p_end {
+                    while !self.is_valid(slot) {
+                        slot += 1;
+                    }
+                    let v = self.get(slot)?;
+                    let Value::Text(s) = &v else {
+                        return Err("G12: expected Text in BlobMixed select_text".to_owned());
+                    };
+                    if filter.matches_str(s) {
+                        kept.push(slot - r.start);
+                        if let Some(col) = out.as_deref_mut() {
+                            col.push(&v);
+                        }
+                    }
+                    slot += 1;
+                }
+                Ok(())
+            })(),
+            _ => unreachable!("Text slot has DictText, Plain, Fsst, or BlobMixed encoding"),
         };
 
         if folding && let Some(f) = fused {
@@ -929,7 +949,28 @@ impl ValueChunk {
                     }
                 }
             }
-            _ => unreachable!("Text slot has DictText, Plain, or Fsst encoding"),
+            Data::BlobMixed { .. } => {
+                for (x, &slot) in sel.iter().enumerate() {
+                    let i = slot as usize;
+                    if !self.is_valid(i) {
+                        continue;
+                    }
+                    evaluated += 1;
+                    let v = self.get(i)?;
+                    let Value::Text(s) = &v else {
+                        return Err(
+                            "G12: expected Text in BlobMixed select_text_candidates".to_owned()
+                        );
+                    };
+                    if filter.matches_str(s) {
+                        kept.push(x);
+                        if let Some(col) = out.as_deref_mut() {
+                            col.push(&v);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("Text slot has DictText, Plain, Fsst, or BlobMixed encoding"),
         }
         Ok(evaluated)
     }

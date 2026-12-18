@@ -1780,6 +1780,7 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
         tables,
         derived,
         index_segments: BTreeMap::new(),
+        blobs: BTreeMap::new(),
     };
     let snap = m.encode(salt).expect("valid snapshot");
 

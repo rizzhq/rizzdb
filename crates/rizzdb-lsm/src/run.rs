@@ -78,6 +78,8 @@ pub struct RunHandle {
     entries_format: u8,
     /// Whether the underlying [`VfsReadFile`] executes `read_many` concurrently.
     parallel_reads: bool,
+    /// Optional out-of-row blob reader (`ADR-0089`), populated automatically via [`RunFiles`].
+    blobs: Option<Arc<dyn rizzdb_core::BlobReader>>,
 }
 
 /// Where a [`RunHandle`] reads its file from (ADR-0043).

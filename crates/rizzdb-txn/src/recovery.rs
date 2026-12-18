@@ -237,6 +237,8 @@ pub(crate) struct EngineReplay<'a> {
     uncreated_fts_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
     /// Reasons any derived index was rebuilt during recovery.
     derived: DerivedReport,
+    /// Out-of-row `.blb` files discovered in WAL records during replay (`ADR-0089`).
+    wal_blobs: BTreeMap<rizzdb_log::files::FileId, (TableId, Timestamp)>,
 }
 
 impl<'a> EngineReplay<'a> {
@@ -254,6 +256,9 @@ impl<'a> EngineReplay<'a> {
         checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
         vfs: &'a dyn Vfs,
     ) -> Result<Self> {
+        for entry in plan.manifest.blobs.values() {
+            rizzdb_log::blob::validate_blob_file(vfs, entry.file)?;
+        }
         let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
         let manifest = rizzdb_log::checkpoint::manifest_name(plan.manifest.n);
         let mut tables = BTreeMap::new();
@@ -519,6 +524,7 @@ impl<'a> EngineReplay<'a> {
             fts_segs,
             uncreated_fts_segments,
             derived,
+            wal_blobs: BTreeMap::new(),
         })
     }
 
@@ -925,6 +931,14 @@ impl ReplayTarget for EngineReplay<'_> {
     fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()> {
         let prevs = &rows.prevs;
         let ts = record.commit_ts;
+        let mut blob_refs = Vec::new();
+        record.collect_blob_ids(&mut blob_refs);
+        for (table, fid) in blob_refs {
+            self.wal_blobs
+                .entry(rizzdb_log::files::FileId(fid))
+                .or_insert((table, ts));
+        }
+        let blob_reader = self.env.files.blob_reader();
         // Every mutation of a replayed record counts, including one only a derived component
         // applies (replay routing): a persisted representation replays it.
         for m in &record.mutations {
@@ -948,35 +962,63 @@ impl ReplayTarget for EngineReplay<'_> {
         let mut applied: Vec<Applied<'_>> = Vec::new();
         // Each mutation's deltas over the indexes created before the record, from the
         // superseded version and the after-image (ADR-0029 decision 5).
-        let deltas: Vec<Vec<crate::authority::IndexDelta>> = record
-            .mutations
-            .iter()
-            .zip(prevs)
-            .zip(&rows.images)
-            .map(|((m, prev), image)| {
-                let Some(t) = self.tables.get(&m.table) else {
-                    return Vec::new();
-                };
-                let live: Vec<rizzdb_index::ordered::OrderedIx> = t
-                    .indexes
-                    .iter()
-                    .filter(|(_, created)| *created < ts)
-                    .map(|(ix, _)| ix.clone())
-                    .collect();
-                if live.is_empty() {
-                    return Vec::new();
+        let mut deltas: Vec<Vec<crate::authority::IndexDelta>> =
+            Vec::with_capacity(record.mutations.len());
+        for ((m, prev), image) in record.mutations.iter().zip(prevs).zip(&rows.images) {
+            let Some(t) = self.tables.get(&m.table) else {
+                deltas.push(Vec::new());
+                continue;
+            };
+            let live: Vec<rizzdb_index::ordered::OrderedIx> = t
+                .indexes
+                .iter()
+                .filter(|(_, created)| *created < ts)
+                .map(|(ix, _)| ix.clone())
+                .collect();
+            if live.is_empty() {
+                deltas.push(Vec::new());
+                continue;
+            }
+            let after = Applied::new(m, image.as_ref(), None).row;
+            // `keep_row` kept every superseded row of this table.
+            debug_assert!(
+                prev.as_ref().is_none_or(|p| p.row.is_some()),
+                "engine bug: a superseded version of table {} without its row",
+                m.table
+            );
+            let before = prev.as_ref().and_then(|p| p.row.as_ref());
+            let mut idx_cols: Vec<ColumnId> = Vec::new();
+            for ix in &live {
+                for &c in ix.columns() {
+                    if !idx_cols.contains(&c) {
+                        idx_cols.push(c);
+                    }
                 }
-                let after = Applied::new(m, image.as_ref(), None).row;
-                // `keep_row` kept every superseded row of this table.
-                debug_assert!(
-                    prev.as_ref().is_none_or(|p| p.row.is_some()),
-                    "engine bug: a superseded version of table {} without its row",
-                    m.table
-                );
-                let before = prev.as_ref().and_then(|p| p.row.as_ref());
-                rizzdb_index::ordered::replay_deltas(&live, &t.def, m.row_id, before, after)
-            })
-            .collect();
+            }
+            let before_resolved = match before {
+                Some(r) => Some(crate::blobs::resolve_row_slots(
+                    r,
+                    &idx_cols,
+                    blob_reader.as_ref(),
+                )?),
+                None => None,
+            };
+            let after_resolved = match after {
+                Some(r) => Some(crate::blobs::resolve_row_slots(
+                    r,
+                    &idx_cols,
+                    blob_reader.as_ref(),
+                )?),
+                None => None,
+            };
+            deltas.push(rizzdb_index::ordered::replay_deltas(
+                &live,
+                &t.def,
+                m.row_id,
+                before_resolved.as_deref(),
+                after_resolved.as_deref(),
+            ));
+        }
         let mut at = 0;
         for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
             let run_prevs = &prevs[at..at + run.len()];
@@ -1117,12 +1159,21 @@ impl ReplayTarget for EngineReplay<'_> {
                     let mut changes = Vec::with_capacity(run.len());
                     for (i, m) in run.iter().enumerate() {
                         let old_codes = if table_replayed {
-                            run_prevs[i].as_ref().and_then(|p| p.row.as_ref()).map(|r| {
-                                positions
-                                    .iter()
-                                    .map(|p| p.code_of(r.slot(&table_def, p.column)))
-                                    .collect::<Vec<Value>>()
-                            })
+                            if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
+                                let mut codes = Vec::with_capacity(positions.len());
+                                for p in positions {
+                                    let val = crate::blobs::resolve_slot_cow(
+                                        r,
+                                        &table_def,
+                                        p.column,
+                                        blob_reader.as_ref(),
+                                    )?;
+                                    codes.push(p.code_of(val.as_ref()));
+                                }
+                                Some(codes)
+                            } else {
+                                None
+                            }
                         } else {
                             old_by_row.get(&m.row_id).map(|vals| {
                                 positions
@@ -1133,20 +1184,36 @@ impl ReplayTarget for EngineReplay<'_> {
                             })
                         };
                         let new_codes = if table_replayed {
-                            Applied::new(m, run_images[i].as_ref(), None).row.map(|r| {
-                                positions
-                                    .iter()
-                                    .map(|p| p.code_of(r.slot(&table_def, p.column)))
-                                    .collect::<Vec<Value>>()
-                            })
+                            if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
+                                let mut codes = Vec::with_capacity(positions.len());
+                                for p in positions {
+                                    let val = crate::blobs::resolve_slot_cow(
+                                        r,
+                                        &table_def,
+                                        p.column,
+                                        blob_reader.as_ref(),
+                                    )?;
+                                    codes.push(p.code_of(val.as_ref()));
+                                }
+                                Some(codes)
+                            } else {
+                                None
+                            }
                         } else {
                             match &m.op {
-                                MutationOp::Put(r) => Some(
-                                    positions
-                                        .iter()
-                                        .map(|p| p.code_of(r.slot(&table_def, p.column)))
-                                        .collect::<Vec<Value>>(),
-                                ),
+                                MutationOp::Put(r) => {
+                                    let mut codes = Vec::with_capacity(positions.len());
+                                    for p in positions {
+                                        let val = crate::blobs::resolve_slot_cow(
+                                            r,
+                                            &table_def,
+                                            p.column,
+                                            blob_reader.as_ref(),
+                                        )?;
+                                        codes.push(p.code_of(val.as_ref()));
+                                    }
+                                    Some(codes)
+                                }
                                 MutationOp::Delete => None,
                                 MutationOp::Patch { .. } => {
                                     after_patch_by_row.get(&m.row_id).map(|vals| {
@@ -1327,22 +1394,49 @@ impl ReplayTarget for EngineReplay<'_> {
                     let mut changes = Vec::with_capacity(run.len());
                     for (i, m) in run.iter().enumerate() {
                         let old_val = if table_replayed {
-                            run_prevs[i]
-                                .as_ref()
-                                .and_then(|p| p.row.as_ref())
-                                .map(|r| r.slot(&table_def, col).clone())
+                            if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
+                                Some(
+                                    crate::blobs::resolve_slot_cow(
+                                        r,
+                                        &table_def,
+                                        col,
+                                        blob_reader.as_ref(),
+                                    )?
+                                    .into_owned(),
+                                )
+                            } else {
+                                None
+                            }
                         } else {
                             old_by_row
                                 .get(&m.row_id)
                                 .map(|vals| vals[col_proj_idx].clone())
                         };
                         let new_val = if table_replayed {
-                            Applied::new(m, run_images[i].as_ref(), None)
-                                .row
-                                .map(|r| r.slot(&table_def, col).clone())
+                            if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
+                                Some(
+                                    crate::blobs::resolve_slot_cow(
+                                        r,
+                                        &table_def,
+                                        col,
+                                        blob_reader.as_ref(),
+                                    )?
+                                    .into_owned(),
+                                )
+                            } else {
+                                None
+                            }
                         } else {
                             match &m.op {
-                                MutationOp::Put(r) => Some(r.slot(&table_def, col).clone()),
+                                MutationOp::Put(r) => Some(
+                                    crate::blobs::resolve_slot_cow(
+                                        r,
+                                        &table_def,
+                                        col,
+                                        blob_reader.as_ref(),
+                                    )?
+                                    .into_owned(),
+                                ),
                                 MutationOp::Delete => None,
                                 MutationOp::Patch { .. } => after_patch_by_row
                                     .get(&m.row_id)
@@ -1530,8 +1624,13 @@ impl ReplayTarget for EngineReplay<'_> {
                     for (i, m) in run.iter().enumerate() {
                         let old_exists = if table_replayed {
                             if let Some(r) = run_prevs[i].as_ref().and_then(|p| p.row.as_ref()) {
-                                extract_title_body_into(
+                                let resolved = crate::blobs::resolve_row_slots(
                                     r,
+                                    &seg.columns,
+                                    blob_reader.as_ref(),
+                                )?;
+                                extract_title_body_into(
+                                    resolved.as_ref(),
                                     &table_def,
                                     &seg.columns,
                                     &mut old_title,
@@ -1559,8 +1658,13 @@ impl ReplayTarget for EngineReplay<'_> {
 
                         let new_exists = if table_replayed {
                             if let Some(r) = Applied::new(m, run_images[i].as_ref(), None).row {
-                                extract_title_body_into(
+                                let resolved = crate::blobs::resolve_row_slots(
                                     r,
+                                    &seg.columns,
+                                    blob_reader.as_ref(),
+                                )?;
+                                extract_title_body_into(
+                                    resolved.as_ref(),
                                     &table_def,
                                     &seg.columns,
                                     &mut new_title,
@@ -1575,8 +1679,13 @@ impl ReplayTarget for EngineReplay<'_> {
                         } else {
                             match &m.op {
                                 MutationOp::Put(r) => {
-                                    extract_title_body_into(
+                                    let resolved = crate::blobs::resolve_row_slots(
                                         r,
+                                        &seg.columns,
+                                        blob_reader.as_ref(),
+                                    )?;
+                                    extract_title_body_into(
+                                        resolved.as_ref(),
                                         &table_def,
                                         &seg.columns,
                                         &mut new_title,
@@ -1751,8 +1860,10 @@ pub(crate) fn open(
             // `extend_lease_before_replay` durably installed a new manifest (`ADR-0018`), so dead
             // pre-crash orphans and `.tmp` leftovers can be reclaimed before WAL replay writes
             // new runs or index segments (preserving headroom after an `ENOSPC` crash).
+            // Skip `.blb` orphans until after WAL replay registers any WAL-committed blobs
+            // (`ADR-0089`).
             let _ = c.remove_leftovers(plan.names());
-            if let Ok(removed) = c.remove_orphans() {
+            if let Ok(removed) = c.remove_non_blob_orphans() {
                 pre_replay_orphans = removed;
             }
         }
@@ -1778,6 +1889,36 @@ pub(crate) fn open(
     target.end_replay(replayed.visible_ts)?;
     drop(replay_guard);
     env.reconcile_caches();
+
+    // Validate every `.blb` file referenced by replayed WAL records or manifested LSM runs that
+    // is not yet in the manifest (`ADR-0089`), so Step 5 registers them before `recovery::finish`
+    // sweeps orphans.
+    let mut recovered_blobs: Vec<rizzdb_log::manifest::BlobEntry> = Vec::new();
+    {
+        let (c, _rank) = lock_manifest(&manifest);
+        let current_blobs = &c.current().blobs;
+        let mut discovered = std::mem::take(&mut target.wal_blobs);
+        for (&table_id, recovered) in &target.tables {
+            let mut live_ids = std::collections::HashSet::new();
+            recovered.table.gc.collect_live_blob_ids(&mut live_ids);
+            for fid in live_ids {
+                discovered
+                    .entry(fid)
+                    .or_insert((table_id, replayed.visible_ts));
+            }
+        }
+        for (fid, (table, created_ts)) in discovered {
+            if current_blobs.contains_key(&fid) {
+                continue;
+            }
+            let (file, _) = rizzdb_log::blob::validate_blob_file_unreferenced(vfs.as_ref(), fid)?;
+            recovered_blobs.push(rizzdb_log::manifest::BlobEntry {
+                table,
+                file,
+                created_ts,
+            });
+        }
+    }
 
     let visible_ts = replayed.visible_ts;
     let mut derived = std::mem::take(&mut target.derived);
@@ -1821,7 +1962,13 @@ pub(crate) fn open(
     });
     let mut manifest_updated = false;
     let mut tables_persisted = false;
+    let mut step5a_blob_ops = Vec::new();
     if needed && has_live_derived {
+        if !recovered_blobs.is_empty() {
+            step5a_blob_ops.push(EditOp::AddBlobs {
+                blobs: std::mem::take(&mut recovered_blobs),
+            });
+        }
         let header = replayed.meta.clone();
         let captured = tables
             .iter()
@@ -1843,9 +1990,10 @@ pub(crate) fn open(
             None,
             None,
             None,
+            None,
             false,
             visible_ts,
-            Vec::new(),
+            step5a_blob_ops,
         )?;
         tables_persisted = true;
         manifest_updated = true;
@@ -1863,6 +2011,11 @@ pub(crate) fn open(
     // build a fresh base `.seg` for any index absent from `manifest.index_segments` (mid-CREATE
     // crash, P3 corrupt-segment fallback, legacy DB, or `load_representations = false`).
     let mut extra_ops: Vec<EditOp> = Vec::new();
+    if !recovered_blobs.is_empty() {
+        extra_ops.push(EditOp::AddBlobs {
+            blobs: recovered_blobs,
+        });
+    }
     let mut staged_seg_files: Vec<rizzdb_log::files::FileId> = Vec::new();
     let mut recovered_bitmaps: Vec<RecoveredBitmapLive> = Vec::new();
     let mut derived_loaded: Vec<RepKey> = Vec::new();
@@ -2507,7 +2660,7 @@ pub(crate) fn open(
             .collect();
         let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
         if let Err(e) = write_and_install_with_bitmaps(
-            &manifest, &vfs, &capture, None, None, None, None, false, visible_ts, extra_ops,
+            &manifest, &vfs, &capture, None, None, None, None, None, false, visible_ts, extra_ops,
         ) {
             // Drop all open segment readers before retiring, and route through `Checkpointer`'s
             // retire queue so `stranded` / `suspended` guards prevent removing files that an

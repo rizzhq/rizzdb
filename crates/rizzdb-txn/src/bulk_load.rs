@@ -338,6 +338,7 @@ impl EngineInner {
         };
         let mut run_ids = Vec::new();
         let mut spill_ids = Vec::new();
+        let mut blob_ids = Vec::new();
         let write_res = lsm.bulk_load_write(
             &def,
             load_ts,
@@ -346,14 +347,21 @@ impl EngineInner {
             &retire_queue,
             self.tasks.executor.as_deref(),
             max_key_buf_bytes,
+            self.config.inline_value_threshold,
             cancel,
             &mut run_ids,
             &mut spill_ids,
+            &mut blob_ids,
         );
         guard.files.extend(
             run_ids
                 .into_iter()
                 .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+        );
+        guard.files.extend(
+            blob_ids
+                .into_iter()
+                .map(|id| (id, rizzdb_log::files::FileKind::Blob)),
         );
         spill_guard.files.extend(
             spill_ids
@@ -566,17 +574,23 @@ impl EngineInner {
             let published_record = if direct_ok && has_live_subs {
                 let mut mutations = Vec::with_capacity(usize::try_from(built.count).unwrap_or(0));
                 let mut seq = 0u64;
-                crate::lsm::LsmAuthority::read_bulk_rows(&version, load_ts, 5_000, |batch| {
-                    for row in batch {
-                        mutations.push(rizzdb_log::RowMutation {
-                            table,
-                            row_id: rizzdb_core::RowId::new(seq),
-                            op: rizzdb_log::MutationOp::Put(row),
-                        });
-                        seq += 1;
-                    }
-                    Ok(())
-                })?;
+                crate::lsm::LsmAuthority::read_bulk_rows(
+                    &version,
+                    load_ts,
+                    5_000,
+                    self.blob_reader.as_ref(),
+                    |batch| {
+                        for row in batch {
+                            mutations.push(rizzdb_log::RowMutation {
+                                table,
+                                row_id: rizzdb_core::RowId::new(seq),
+                                op: rizzdb_log::MutationOp::Put(row),
+                            });
+                            seq += 1;
+                        }
+                        Ok(())
+                    },
+                )?;
                 Some(rizzdb_log::Record::Commit(rizzdb_log::CommitRecord {
                     commit_ts: load_ts,
                     txn_id: bulk_txn_id,
@@ -615,6 +629,11 @@ impl EngineInner {
                             checkpoint_ts: load_ts,
                             system,
                         }];
+                        if !built.blobs.is_empty() {
+                            ops.push(EditOp::AddBlobs {
+                                blobs: built.blobs.clone(),
+                            });
+                        }
                         if previous.tables.contains_key(&table) {
                             ops.push(EditOp::Table {
                                 table,
@@ -678,6 +697,9 @@ impl EngineInner {
                     },
                     |manifest, outcome| {
                         guard.installed = true;
+                        if !built.blobs.is_empty() {
+                            self.blobs.record_manifested(built.blobs.iter().copied());
+                        }
                         let q = manifest.retire_queue();
                         let rem = self
                             .bitmap_segments
@@ -798,18 +820,24 @@ impl EngineInner {
             return Err(Error::SchemaChanged { table });
         }
         let mut total = 0usize;
-        crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, CHUNK, |batch| {
-            for row in batch {
-                if total.is_multiple_of(1024)
-                    && let Some(check) = cancel
-                {
-                    check()?;
+        crate::lsm::LsmAuthority::read_bulk_rows(
+            version,
+            load_ts,
+            CHUNK,
+            self.blob_reader.as_ref(),
+            |batch| {
+                for row in batch {
+                    if total.is_multiple_of(1024)
+                        && let Some(check) = cancel
+                    {
+                        check()?;
+                    }
+                    tx.insert(table, row)?;
+                    total += 1;
                 }
-                tx.insert(table, row)?;
-                total += 1;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         if let Some(check) = cancel {
             check()?;
         }
@@ -859,27 +887,34 @@ impl EngineInner {
     ) -> Result<usize> {
         const BATCH: usize = 5_000;
         let mut total = 0usize;
-        crate::lsm::LsmAuthority::read_bulk_rows(version, load_ts, BATCH, |batch| {
-            if let Some(check) = cancel {
-                check()?;
-            }
-            let n = batch.len();
-            let mut tx = self.begin();
-            if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp) {
-                return Err(Error::SchemaChanged { table });
-            }
-            for (i, row) in batch.into_iter().enumerate() {
-                if i.is_multiple_of(1024)
-                    && let Some(check) = cancel
-                {
+        crate::lsm::LsmAuthority::read_bulk_rows(
+            version,
+            load_ts,
+            BATCH,
+            self.blob_reader.as_ref(),
+            |batch| {
+                if let Some(check) = cancel {
                     check()?;
                 }
-                tx.insert(table, row)?;
-            }
-            tx.commit()?;
-            total += n;
-            Ok(())
-        })?;
+                let n = batch.len();
+                let mut tx = self.begin();
+                if expected_catalog_version.is_some_and(|exp| tx.snapshot().catalog_version != exp)
+                {
+                    return Err(Error::SchemaChanged { table });
+                }
+                for (i, row) in batch.into_iter().enumerate() {
+                    if i.is_multiple_of(1024)
+                        && let Some(check) = cancel
+                    {
+                        check()?;
+                    }
+                    tx.insert(table, row)?;
+                }
+                tx.commit()?;
+                total += n;
+                Ok(())
+            },
+        )?;
         Ok(total)
     }
 

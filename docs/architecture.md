@@ -342,39 +342,44 @@ versions fail fast with `Error::UnsupportedFormat`.
 | `<id:020>.tbl` | `RZTBL\0\0\x01` | Full-state table component snapshot (32 B `RZFT` footer). |
 | `<id:020>.run` | `RZRUN\0\0\x01` | Immutable LSM run file — row, key, ordered-index, or columnar (64 B `RZRF` footer). |
 | `<id:020>.seg` | `RZSEG\0\0\x01` | Immutable derived index segment file — bitmap/facet, dynamic JSON path bitmap, or 64-bit full-text (48 B `RZSF` footer). |
+| `<id:020>.blb` | `RZBLB\0\0\x01` | Immutable out-of-row blob file storing non-key `Text`/`Json`/`Bytes` values larger than `inline_value_threshold` (default 4 KiB, up to 1 GiB) in 1 MiB CRC-32C chunks (32 B `RZBF` footer; [ADR-0089](adr/0089-out-of-row-blob-storage-for-large-values.md)). |
 | `lost-*.report` / `.done` | `RZLOST\0\x01` | Recorded recovery loss report when operator policy stops before a corrupted WAL tail. |
 
 Immutable `<id:020>.<ext>` files are written in place, synced, and only become live when referenced
-by a synced manifest edit; unreferenced files are cleaned up as orphans on open or after active
-manifest holds drop.
+by a synced manifest edit (or, for `.blb` files, by a durable WAL commit until the next checkpoint
+registers them); unreferenced files are cleaned up as orphans on open or after active manifest holds
+drop.
 
 ### Crash Recovery
 
 On `Engine::open`:
 1. Acquire `LOCK` and locate the newest valid `MANIFEST-*` (falling back past an incomplete
    tail edit or torn newer manifest).
-2. Validate every referenced `.sys`, `.tbl`, `.run`, and `.seg` file against its `FileRef` length
-   and footer CRC (reading only footers and metadata sections; data blocks load lazily via
-   `BlockCache`).
+2. Validate every referenced `.sys`, `.tbl`, `.run`, `.seg`, and `.blb` file against its `FileRef`
+   length and footer CRC (reading only footers and metadata sections; data blocks and blobs load
+   lazily).
 3. Replay WAL segments from `min(replay_from)` across tables and derived index segments, validating
-   record integrity and reconstructing in-memory catalog, memtables, and index deltas (spilling to
+   record integrity, reconstructing in-memory catalog, memtables, and index deltas (spilling to
    bounded delta `.seg` files if the replayed tail exceeds the delta threshold, with no full index
-   rebuild).
+   rebuild), and validating and manifest-registering any WAL-committed `.blb` files not yet listed
+   in `MANIFEST-*`.
 4. Delete unreferenced orphan files.
 
 ### Background Maintenance & Online Backup
 
 - **Self-driving maintenance ([ADR-0037](adr/0037-change-driven-storage-policy.md),
   [ADR-0042](adr/0042-maintenance-driver.md)):** Change-volume policies schedule
-  memtable flushes, leveled L0→L6 compactions, checkpoints (truncating old WAL segments), version
-  and conflict GC, and online ordered-index builds as incremental `Step` tasks on the `Executor`.
-  Operators can also trigger explicit `CHECKPOINT` and `COMPACT` SQL statements
+  memtable flushes, leveled L0→L6 compactions (zero `.blb` reads; run headers track referenced
+  `.blb` IDs), checkpoints (truncating old WAL segments), version/conflict/blob GC, and online
+  ordered-index builds as incremental `Step` tasks on the `Executor`. Operators can also trigger
+  explicit `CHECKPOINT` and `COMPACT` SQL statements
   ([ADR-0054](adr/0054-sql-checkpoint-and-compact-maintenance.md)).
 - **Online backup ([ADR-0040](adr/0040-online-backup.md)):** Acquires a `FileHold` on the current
-  manifest `M` (preventing GC from deleting `M`'s files or WAL segments past `M.min_replay_from`),
-  seals the current WAL segment at `backup_ts = T` (coordinated against direct `bulk_load`), copies
-  all immutable files and sealed WAL segments outside engine locks, and writes `MANIFEST-*` last so
-  an interrupted backup is never mistaken for a valid database.
+  manifest `M` and a blob-GC hold (preventing GC from deleting `M`'s files, WAL-committed `.blb`
+  files, or WAL segments past `M.min_replay_from`), seals the current WAL segment at
+  `backup_ts = T` (coordinated against direct `bulk_load`), copies all immutable files (including
+  unmanifested `.blb` files committed at `≤ T`) and sealed WAL segments outside engine locks, and
+  writes `MANIFEST-*` last so an interrupted backup is never mistaken for a valid database.
 
 ## 8. SQL Frontend, Planner & Query Engine
 

@@ -153,7 +153,13 @@ impl<'t> RowCursor<'t> {
                 let authority = self.txn.reader_of(self.table);
                 self.txn.fetch_from_store(&*authority, def, ids, columns)?
             };
-            Ok(crate::index::merge_batch(committed, &own, def, columns))
+            crate::index::merge_batch(
+                committed,
+                &own,
+                def,
+                columns,
+                self.txn.engine.blob_reader.as_ref(),
+            )
         })?;
         if !batch.row_ids.is_empty() {
             let width = rizzdb_core::query_memory::batch_bytes(&batch) / batch.row_ids.len();

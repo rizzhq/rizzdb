@@ -341,12 +341,14 @@ impl LsmColumnScan {
                     let Some(raw) = e.scratch.put_bytes(block_bytes, k) else {
                         continue;
                     };
+                    let has_blob_reader = self.blobs.as_deref();
                     if has_filters {
                         let mut r = rizzdb_log::codec::Reader::new(raw);
-                        match rizzdb_log::codec::eval_walked_row_filters(
+                        match rizzdb_log::codec::eval_walked_row_filters_with_blobs(
                             &mut r,
                             &filter_specs,
                             &mut self.stats.scan.filter_evaluations,
+                            has_blob_reader,
                         ) {
                             Ok(true) => {}
                             Ok(false) => {
@@ -361,14 +363,16 @@ impl LsmColumnScan {
                         }
                     }
                     rows_decoded += 1;
+                    let row_start = out.row_ids.len();
                     if !self.entries_wanted.is_empty() {
                         let mut r = rizzdb_log::codec::Reader::new(raw);
                         self.entries_missing.clear();
-                        if let Err(reason) = rizzdb_log::codec::append_walked_row_slots(
+                        if let Err(reason) = rizzdb_log::codec::append_walked_row_slots_with_blobs(
                             &mut r,
                             &self.entries_wanted,
                             &mut out.columns,
                             &mut self.entries_missing,
+                            has_blob_reader,
                         ) {
                             result = Err(run.corrupt_block(at, reason));
                             break;
@@ -380,10 +384,11 @@ impl LsmColumnScan {
                     for &c in &self.entries_dropped_out {
                         out.columns[c].push_null();
                     }
+                    let row_bytes = super::appended_bytes(&out.columns, row_start).max(raw.len());
                     self.stats.values_decoded += all_slots;
                     self.stats.scan.values_boxed += all_slots;
                     out.row_ids.push(row_id(s));
-                    out.bytes = out.bytes.saturating_add(raw.len() + 16);
+                    out.bytes = out.bytes.saturating_add(row_bytes + 16);
                     self.stats.scan.rows_emitted += 1;
                 }
             }
@@ -410,13 +415,15 @@ impl LsmColumnScan {
                     let Some(k) = newest.filter(|&k| block.is_put(k)) else {
                         continue;
                     };
+                    let has_blob_reader = self.blobs.as_deref();
                     if let Some(raw) = block.raw_put_bytes(k) {
                         if has_filters {
                             let mut r = rizzdb_log::codec::Reader::new(raw);
-                            match rizzdb_log::codec::eval_walked_row_filters(
+                            match rizzdb_log::codec::eval_walked_row_filters_with_blobs(
                                 &mut r,
                                 &filter_specs,
                                 &mut self.stats.scan.filter_evaluations,
+                                has_blob_reader,
                             ) {
                                 Ok(true) => {}
                                 Ok(false) => {
@@ -429,15 +436,19 @@ impl LsmColumnScan {
                                 }
                             }
                         }
+                        let row_start = out.row_ids.len();
                         if !self.entries_wanted.is_empty() {
                             let mut r = rizzdb_log::codec::Reader::new(raw);
                             self.entries_missing.clear();
-                            if let Err(reason) = rizzdb_log::codec::append_walked_row_slots(
-                                &mut r,
-                                &self.entries_wanted,
-                                &mut out.columns,
-                                &mut self.entries_missing,
-                            ) {
+                            if let Err(reason) =
+                                rizzdb_log::codec::append_walked_row_slots_with_blobs(
+                                    &mut r,
+                                    &self.entries_wanted,
+                                    &mut out.columns,
+                                    &mut self.entries_missing,
+                                    has_blob_reader,
+                                )
+                            {
                                 result = Err(run.corrupt_block(at, reason));
                                 break;
                             }
@@ -448,14 +459,16 @@ impl LsmColumnScan {
                         for &c in &self.entries_dropped_out {
                             out.columns[c].push_null();
                         }
+                        let row_bytes =
+                            super::appended_bytes(&out.columns, row_start).max(raw.len());
                         self.stats.values_decoded += all_slots;
                         self.stats.scan.values_boxed += all_slots;
                         out.row_ids.push(row_id(s));
-                        out.bytes = out.bytes.saturating_add(raw.len() + 16);
+                        out.bytes = out.bytes.saturating_add(row_bytes + 16);
                         self.stats.scan.rows_emitted += 1;
                     } else {
                         // A row decoded before (a cached block's): its values as the merge reads them.
-                        match block.value_columns(k, &self.slots) {
+                        match block.value_columns_with_blobs(k, &self.slots, has_blob_reader) {
                             Ok(values) => {
                                 let values = values.expect("a put of the row tree");
                                 self.stats.values_decoded += all_slots;

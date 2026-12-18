@@ -124,7 +124,8 @@ impl EngineInner {
                 self.wake_task_at(StorageTask::Gc, Some(due));
                 return Step::Idle;
             }
-            self.gc_inner();
+            let stats = self.gc_inner();
+            self.gc_blobs(stats.horizon);
             let end = self.clock().now();
             *rizzdb_sync::sync::lock(&self.tasks.gc_task) = GcTaskState {
                 last_end: Some(end),
@@ -141,6 +142,9 @@ impl EngineInner {
     /// reclaims versions below the version horizon (ADR-0017).
     pub fn gc(&self) -> GcStats {
         let stats = self.gc_inner();
+        if let Ok(_gate) = self.close.enter() {
+            self.gc_blobs(stats.horizon);
+        }
         // Defer dropped-table reaping (which calls `TaskHandle::stop()`) if the caller is
         // re-entering `gc()` from inside a `CloseState::gate`-held entry point; the next
         // top-level `gc()`, DDL, or maintenance tick reaps it outside the gate.
@@ -148,6 +152,55 @@ impl EngineInner {
             self.reap_dropped_tables();
         }
         stats
+    }
+
+    /// Reclaims `.blb` files that are no longer referenced by any live/retained table memtable,
+    /// run, or version once `observed_dead_ts <= min(manifest.min_replay_from(), horizon)` and no
+    /// online backup holds blob GC (`ADR-0089`). Also flushes any pending committed `.blb` entries
+    /// into the manifest when needed.
+    fn gc_blobs(&self, horizon: rizzdb_core::Timestamp) {
+        if self.close.is_closed() || self.close.is_poisoned() {
+            return;
+        }
+        // Capture `scan_ts` BEFORE scanning live blob ids so any commit publishing after `scan_ts`
+        // has `created_ts > scan_ts` and is never falsely marked dead.
+        let scan_ts = self.visible_ts();
+        let mut live_ids = std::collections::HashSet::new();
+        for table in self.tables() {
+            table.gc.collect_live_blob_ids(&mut live_ids);
+        }
+        let (mut manifest, _rank) = crate::authority::lock_manifest(&self.checkpoint.manifest);
+        let current = manifest.current();
+        let pending_add: Vec<rizzdb_log::manifest::BlobEntry> = self
+            .blobs
+            .pending_add_entries()
+            .into_iter()
+            .filter(|e| !current.blobs.contains_key(&e.file.id))
+            .collect();
+        let safe_ts = current.min_replay_from().min(horizon);
+        let reclaimable =
+            self.blobs
+                .collect_reclaimable(&live_ids, scan_ts, safe_ts, &current.blobs);
+        if pending_add.is_empty() && reclaimable.is_empty() {
+            return;
+        }
+        let added_ids: Vec<rizzdb_log::files::FileId> =
+            pending_add.iter().map(|e| e.file.id).collect();
+        let mut ops = Vec::new();
+        if !pending_add.is_empty() {
+            ops.push(rizzdb_log::manifest::EditOp::AddBlobs { blobs: pending_add });
+        }
+        if !reclaimable.is_empty() {
+            ops.push(rizzdb_log::manifest::EditOp::RemoveBlobs {
+                ids: reclaimable.clone(),
+            });
+        }
+        if let Ok(outcome) = manifest.install_edit(&rizzdb_log::manifest::ManifestEdit::new(ops)) {
+            manifest.retire_queue().retire_all(outcome.unreferenced);
+            manifest.cleanup();
+            self.blobs.confirm_manifested(&added_ids);
+            self.blobs.confirm_removed(&reclaimable);
+        }
     }
 
     fn gc_inner(&self) -> GcStats {

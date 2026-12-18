@@ -35,6 +35,9 @@ pub(crate) struct LsmEnv {
     write_buffer_bytes: u64,
     /// Open run files, at most `LsmConfig::max_open_runs` (ADR-0043).
     pub files: std::sync::Arc<RunFiles>,
+    /// Shared catalog of committed `.blb` files so durable flush installs atomically register
+    /// blobs referenced by flushed L0 runs (`ADR-0089`).
+    pub blobs: std::sync::Arc<crate::blobs::BlobCatalog>,
     pub clock: std::sync::Arc<dyn Clock>,
     /// `EngineConfig::rebuild_backoff`: the first retry delay after a failed flush or
     /// compaction (doubling per consecutive failure).
@@ -124,6 +127,7 @@ impl LsmEnv {
         );
         let env = std::sync::Arc::new(Self {
             files: std::sync::Arc::new(RunFiles::new(vfs.clone(), config.lsm.max_open_runs)),
+            blobs: std::sync::Arc::default(),
             vfs,
             retire,
             memory,

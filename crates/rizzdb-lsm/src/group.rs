@@ -26,10 +26,15 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rizzdb_core::{Column, ColumnVec, Physical, PhysicalType, Row, Timestamp, Value};
+use rizzdb_core::{
+    BLOB_REF_LEN, BlobKind, BlobRef, Column, ColumnVec, Json, Physical, PhysicalType, Row,
+    Timestamp, Value,
+};
 
 use crate::colblock::{BlockKeys, ColumnSpec, Zone, zoned};
-use crate::encoding::{FusedCheck, PackedU64, ValueChunk, encode_slot};
+use crate::encoding::{
+    Encoding, FusedCheck, PackedU64, ValueChunk, encode_slot, encode_slot_blob_mixed,
+};
 
 /// The format bound of a group's entries (G2); `RunOptions::max_group_entries` is at most it.
 pub const MAX_GROUP_ENTRIES: usize = 1 << 20;
@@ -668,6 +673,8 @@ pub struct GroupBuilder {
     puts: Vec<bool>,
     /// Per slot, the puts' values.
     slots: Vec<Column>,
+    /// Per slot, out-of-row `(put_index, BlobRef)` pairs in ascending `put_index` order (`ADR-0089`).
+    slot_blobs: Vec<Vec<(usize, BlobRef)>>,
     continues: bool,
     /// Running estimate state: the key arrays' extremes (so the estimate is O(slots), not
     /// O(entries)), distinct sequences, and whether a tombstone or version was seen.
@@ -698,6 +705,7 @@ impl GroupBuilder {
         let n = specs.len();
         Self {
             slots: specs.iter().map(|s| Column::empty(s.data_type)).collect(),
+            slot_blobs: vec![Vec::new(); n],
             specs,
             s: None,
             sequences: Vec::new(),
@@ -1008,6 +1016,12 @@ impl GroupBuilder {
                 ));
             }
             for (i, (v, spec)) in values.iter().zip(self.specs.iter()).enumerate() {
+                if let Some((kind, _)) = row.blob_at(i) {
+                    if !kind.matches_data_type(spec.data_type) {
+                        return Err(format!("blob {kind:?} in {:?} column {i}", spec.data_type));
+                    }
+                    continue;
+                }
                 match v {
                     Value::Null if !spec.nullable => {
                         return Err(format!("NULL in NOT NULL column {i}"));
@@ -1024,8 +1038,22 @@ impl GroupBuilder {
                 self.begin_sequence();
             }
             for (c, v) in values.iter().enumerate() {
-                self.slots[c].push(v);
-                self.note(c, v);
+                if let Some((_, bref)) = row.blob_at(c) {
+                    let put_idx = self.slots[c].len();
+                    let placeholder = match self.specs[c].data_type.physical() {
+                        PhysicalType::Text => Value::text(""),
+                        PhysicalType::Json => Value::Json(Json::parse("null").expect("valid json")),
+                        PhysicalType::Bytes => Value::bytes(Vec::new()),
+                        other => unreachable!("blob in non-varlen column {other:?}"),
+                    };
+                    self.slots[c].push(&placeholder);
+                    self.slot_blobs[c].push((put_idx, bref));
+                    self.text_bytes[c] += BLOB_REF_LEN;
+                    self.nonnull[c] += 1;
+                } else {
+                    self.slots[c].push(v);
+                    self.note(c, v);
+                }
             }
         } else {
             if first {
@@ -1184,11 +1212,23 @@ impl GroupBuilder {
         let mut zones = Vec::new();
         for (c, spec) in self.specs.iter().enumerate().take(s) {
             let col = &self.slots[c];
-            lens.push(chunk(&mut out, &mut |o| {
-                encode_slot(*spec, col, o);
-            }));
-            if zoned(spec.data_type) {
-                zones.push(Zone::of_column(col));
+            let blobs = &self.slot_blobs[c];
+            if blobs.is_empty() {
+                lens.push(chunk(&mut out, &mut |o| {
+                    encode_slot(*spec, col, o);
+                }));
+                if zoned(spec.data_type) {
+                    zones.push(Zone::of_column(col));
+                }
+            } else {
+                lens.push(chunk(&mut out, &mut |o| {
+                    encode_slot_blob_mixed(*spec, col, blobs, o);
+                }));
+                if zoned(spec.data_type) {
+                    let nulls = u32::try_from(col.validity().iter().filter(|v| !**v).count())
+                        .expect("fits");
+                    zones.push(Zone::unbounded_text(nulls));
+                }
             }
         }
         let meta = GroupMeta {
@@ -1223,6 +1263,9 @@ impl GroupBuilder {
         self.puts.clear();
         for (slot, spec) in self.slots.iter_mut().zip(self.specs.iter()) {
             *slot = Column::empty(spec.data_type);
+        }
+        for blobs in &mut self.slot_blobs {
+            blobs.clear();
         }
         self.s = None;
         self.continues = continued;
@@ -1451,6 +1494,65 @@ impl RawGroup {
         }
         Ok(col)
     }
+
+    /// Decodes slot `c` whole, attaching `blobs` to an [`Encoding::BlobMixed`] chunk so out-of-row
+    /// values resolve on demand (`ADR-0089`).
+    pub fn decode_column_resolved(
+        &self,
+        c: usize,
+        spec: ColumnSpec,
+        zone: Option<&Zone>,
+        blobs: Option<&Arc<dyn rizzdb_core::BlobReader>>,
+    ) -> Result<Column, String> {
+        let mut chunk = self.slot(c, spec)?;
+        if chunk.encoding() == Encoding::BlobMixed
+            && let Some(reader) = blobs
+        {
+            chunk.attach_blob_reader(Arc::clone(reader));
+        }
+        let mut col = Column::with_capacity(spec.data_type, chunk.len());
+        let mut fused = FusedCheck::new(&chunk);
+        chunk
+            .decode_range(0..chunk.len(), &mut col, Some(&mut fused))
+            .map_err(|e| format!("slot {c}: {e}"))?;
+        fused
+            .finish(&chunk, zone)
+            .map_err(|e| format!("slot {c}: {e}"))?;
+        if zone.is_some()
+            && matches!(
+                spec.data_type.physical(),
+                PhysicalType::Text | PhysicalType::Json
+            )
+            && matches!(chunk.encoding(), Encoding::Plain | Encoding::Fsst)
+        {
+            chunk
+                .check_zone(zone)
+                .map_err(|e| format!("slot {c}: {e}"))?;
+        }
+        Ok(col)
+    }
+
+    /// Decodes slot `c` whole WITHOUT reading `.blb` files (`ADR-0089`): for
+    /// [`Encoding::BlobMixed`] chunks, validates the chunk (`ValueChunk::full_zoned`) and extracts
+    /// inline values alongside `(put_index, BlobKind, BlobRef)`.
+    pub fn decode_column_with_blobs(
+        &self,
+        c: usize,
+        spec: ColumnSpec,
+        zone: Option<&Zone>,
+    ) -> Result<(Column, crate::encoding::ColumnBlobs), String> {
+        let id = ChunkId::Slot(u16::try_from(c).expect("slots fit"));
+        let raw_chunk = self.chunk(id);
+        if raw_chunk.first() == Some(&(Encoding::BlobMixed as u8)) {
+            let chunk = ValueChunk::full_zoned(raw_chunk, spec, self.meta.puts, zone)
+                .map_err(|e| format!("slot {c}: {e}"))?;
+            return chunk
+                .extract_inline_and_blobs()
+                .map_err(|e| format!("slot {c}: {e}"));
+        }
+        self.decode_column(c, spec, zone)
+            .map(|col| (col, Vec::new()))
+    }
 }
 
 /// A group checked completely (keys and every slot): rows materialize from it infallibly. The
@@ -1463,6 +1565,8 @@ pub struct CheckedGroup {
     pub keys: BlockKeys,
     /// Per slot, its put values.
     pub columns: Vec<Column>,
+    /// Per slot, out-of-row `(put_index, BlobKind, BlobRef)` sorted by `put_index` (`ADR-0089`).
+    pub slot_blobs: Vec<Vec<(u32, BlobKind, BlobRef)>>,
     /// Put index of each entry (`u32::MAX` for a tombstone).
     pub put_of: Vec<u32>,
 }
@@ -1477,8 +1581,11 @@ impl CheckedGroup {
         let raw = RawGroup::new(bytes, meta.clone())?;
         let keys = raw.decode_keys_full()?;
         let mut columns = Vec::with_capacity(raw.slots());
+        let mut slot_blobs = Vec::with_capacity(raw.slots());
         for (c, spec) in specs.iter().enumerate().take(raw.slots()) {
-            columns.push(raw.decode_column(c, *spec, meta.zone(specs, c))?);
+            let (col, blobs) = raw.decode_column_with_blobs(c, *spec, meta.zone(specs, c))?;
+            columns.push(col);
+            slot_blobs.push(blobs);
         }
         let mut put_of = Vec::with_capacity(keys.puts.len());
         let mut j = 0u32;
@@ -1494,8 +1601,15 @@ impl CheckedGroup {
             raw,
             keys,
             columns,
+            slot_blobs,
             put_of,
         })
+    }
+
+    /// Whether any slot in this group carries out-of-row [`BlobRef`]s.
+    #[must_use]
+    pub fn has_blobs(&self) -> bool {
+        self.slot_blobs.iter().any(|v| !v.is_empty())
     }
 
     /// **Test support** (the directory's exactness, exit 1): the directory entry recomputed
@@ -1514,6 +1628,12 @@ impl CheckedGroup {
         let mut zones = Vec::new();
         for (c, col) in self.columns.iter().enumerate() {
             if zoned(specs[c].data_type) {
+                if !self.slot_blobs[c].is_empty() {
+                    let nulls = u32::try_from(col.validity().iter().filter(|v| !**v).count())
+                        .expect("fits");
+                    zones.push(Zone::unbounded_text(nulls));
+                    continue;
+                }
                 let present: Vec<Value> = (0..col.len())
                     .map(|j| col.get(j))
                     .filter(|v| *v != Value::Null)
@@ -1546,15 +1666,35 @@ impl CheckedGroup {
         self.put_of[i] != u32::MAX
     }
 
-    /// The row of entry `i` (`None` for a tombstone).
+    /// The row of entry `i` (`None` for a tombstone), preserving any out-of-row [`BlobRef`]s.
     pub fn row(&self, i: usize) -> Option<Row> {
         let j = self.put_of[i];
         if j == u32::MAX {
             return None;
         }
-        Some(Row::new(
-            self.columns.iter().map(|c| c.get(j as usize)).collect(),
-        ))
+        let ju = j as usize;
+        if !self.has_blobs() {
+            return Some(Row::new(self.columns.iter().map(|c| c.get(ju)).collect()));
+        }
+        let mut values = Vec::with_capacity(self.columns.len());
+        let mut blobs = Vec::new();
+        for (c, col) in self.columns.iter().enumerate() {
+            let slot_b = &self.slot_blobs[c];
+            if !slot_b.is_empty()
+                && let Ok(idx) = slot_b.binary_search_by_key(&j, |(p, _, _)| *p)
+            {
+                let (_, kind, bref) = slot_b[idx];
+                values.push(Value::Null);
+                blobs.push((u16::try_from(c).expect("slot fits u16"), kind, bref));
+            } else {
+                values.push(col.get(ju));
+            }
+        }
+        if blobs.is_empty() {
+            Some(Row::new(values))
+        } else {
+            Some(Row::with_blobs(values, blobs))
+        }
     }
 
     /// Heap bytes the decoded columns hold (the cache's charge; Text and Json values counted

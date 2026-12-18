@@ -91,6 +91,7 @@ pub struct MergeAllScan {
     /// Whether any entry of `reads` is dropped (the override runs only then).
     any_dropped: bool,
     sources: Vec<Source>,
+    blobs: Option<std::sync::Arc<dyn rizzdb_core::BlobReader>>,
     stats: ColumnScanStats,
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
 }
@@ -134,7 +135,14 @@ impl MergeAllScan {
             hold,
             mems,
             version,
+            blobs,
         } = input;
+        let blobs = blobs.or_else(|| {
+            version
+                .rows()
+                .runs()
+                .find_map(|(_, r)| r.blob_reader().cloned())
+        });
         let mut sources = Vec::new();
         for mem in mems {
             let mut cursor = mem.cursor(None);
@@ -181,6 +189,7 @@ impl MergeAllScan {
             any_dropped: reads.iter().any(|(dropped, _)| *dropped),
             reads,
             sources,
+            blobs,
             stats: ColumnScanStats::default(),
             sink,
         };
@@ -376,6 +385,7 @@ impl MergeAllScan {
             stats,
             reads,
             any_dropped,
+            blobs,
             ..
         } = self;
         let out = match &mut sources[i] {
@@ -387,19 +397,15 @@ impl MergeAllScan {
                     // A memtable generation older than an `ADD COLUMN` has fewer columns; its
                     // rows read the default there.
                     let width = m.root.schema.types().len();
-                    Candidate::Values(
-                        slots
-                            .iter()
-                            .zip(reads.iter())
-                            .map(|(c, (_, d))| {
-                                if *c < width {
-                                    m.root.value_of(*c, e)
-                                } else {
-                                    d.clone()
-                                }
-                            })
-                            .collect(),
-                    )
+                    let mut vals = Vec::with_capacity(slots.len());
+                    for (c, (_, d)) in slots.iter().zip(reads.iter()) {
+                        if *c < width {
+                            vals.push(m.root.value_of_with_blobs(*c, e, blobs.as_deref())?);
+                        } else {
+                            vals.push(d.clone());
+                        }
+                    }
+                    Candidate::Values(vals)
                 }
             },
             Source::Runs {
@@ -416,7 +422,7 @@ impl MergeAllScan {
                     // Only the scanned slots are decoded; corrupt bytes under a valid CRC are an
                     // error naming the run and the block (`block` is already the next one).
                     let values = rows
-                        .value_columns(*pos, slots)
+                        .value_columns_with_blobs(*pos, slots, blobs.as_deref())
                         .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
                         .expect("a put of the row tree");
                     stats.values_decoded += slots.len() as u64;
@@ -454,7 +460,7 @@ impl MergeAllScan {
                             // block is decoded, in release builds too.
                             let zone = zone_of(specs, b.zones.as_deref(), *c);
                             let col = raw
-                                .decode_column(*c, specs[*c], zone)
+                                .decode_column_resolved(*c, specs[*c], zone, blobs.as_ref())
                                 .map_err(|r| corrupt(&runs[*run], block.saturating_sub(1), &r))?;
                             stats.values_decoded += col.len() as u64;
                             cols.push(col);
