@@ -452,12 +452,15 @@ impl<'e> Txn<'e> {
         ephemeral_def.storage = TableStorage::Reference;
         let ephemeral = Arc::new(Table::new(
             id,
-            Arc::new(crate::reference::RefAuthority::new(
-                ephemeral_def,
-                self.snapshot.read_ts,
-                0,
-                self.engine.locks.clone(),
-            )),
+            Arc::new(
+                crate::reference::RefAuthority::new(
+                    ephemeral_def,
+                    self.snapshot.read_ts,
+                    0,
+                    self.engine.locks.clone(),
+                )
+                .with_blob_reader(self.engine.blob_reader.clone()),
+            ),
             None,
         ));
         for idx_def in &index_defs {
@@ -688,11 +691,16 @@ impl<'e> Txn<'e> {
                         | WriteOp::Patch(row, ..) => row,
                         WriteOp::Delete(..) | WriteOp::Cancelled => continue,
                     };
-                    ix.check_row_key_len(&table_def, row)?;
+                    let resolved = crate::blobs::resolve_row_slots(
+                        row,
+                        ix.columns(),
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    ix.check_row_key_len(&table_def, &resolved)?;
                     if !idx_def.is_unique() {
                         continue;
                     }
-                    let (prefix, null) = ix.prefix(&table_def, row);
+                    let (prefix, null) = ix.prefix(&table_def, &resolved);
                     if null {
                         continue;
                     }
@@ -718,16 +726,25 @@ impl<'e> Txn<'e> {
         // so `self.indexes` tracks their unique tuples and `OldEntry` tombstones across future
         // writes, savepoints, and commit (`ADR-0060`).
         let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
-            self.writes
+            let ix_cols = OrderedIx::new(&idx_def, &table_def);
+            let mut out = Vec::new();
+            for ((_, rid), op) in self
+                .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == table)
-                .filter_map(|((_, rid), op)| match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        Some((*rid, row.clone()))
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                })
-                .collect()
+            {
+                let row = match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+                };
+                let resolved = crate::blobs::resolve_row_slots(
+                    row,
+                    ix_cols.columns(),
+                    self.engine.blob_reader.as_ref(),
+                )?;
+                out.push((*rid, resolved.into_owned()));
+            }
+            out
         } else {
             Vec::new()
         };
@@ -738,6 +755,10 @@ impl<'e> Txn<'e> {
             let ix = OrderedIx::new(&idx_def, &table_def);
             let mut all_ixs = self.ordered_of(table)?;
             all_ixs.push(ix.clone());
+            let all_ix_cols: Vec<ColumnId> = all_ixs
+                .iter()
+                .flat_map(|o| o.columns().iter().copied())
+                .collect();
             let authority = self.catalog_view().table(table).clone();
             let mut entries = Vec::new();
             for ((_, rid), op) in self
@@ -750,6 +771,11 @@ impl<'e> Txn<'e> {
                 }
                 if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
                     let conformed = table_def.conform(&base_row);
+                    let resolved = crate::blobs::resolve_row_slots(
+                        &conformed,
+                        &all_ix_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?;
                     // Preserve the invariant that `has_old(table, rid) == true` implies every
                     // ordered index on `table` has its committed pre-image recorded: earlier
                     // non-indexed column updates may have taken the `skip_index` fast path.
@@ -757,11 +783,11 @@ impl<'e> Txn<'e> {
                         rizzdb_index::ordered::old_entries(
                             std::slice::from_ref(&ix),
                             &table_def,
-                            &conformed,
+                            &resolved,
                             *rid,
                         )
                     } else {
-                        rizzdb_index::ordered::old_entries(&all_ixs, &table_def, &conformed, *rid)
+                        rizzdb_index::ordered::old_entries(&all_ixs, &table_def, &resolved, *rid)
                     };
                     if !old.is_empty() {
                         entries.push((*rid, old));
@@ -1264,12 +1290,15 @@ impl<'e> Txn<'e> {
         ephemeral_def.storage = TableStorage::Reference;
         let ephemeral = Arc::new(Table::new(
             new_table_id,
-            Arc::new(crate::reference::RefAuthority::new(
-                ephemeral_def,
-                self.snapshot.read_ts,
-                0,
-                self.engine.locks.clone(),
-            )),
+            Arc::new(
+                crate::reference::RefAuthority::new(
+                    ephemeral_def,
+                    self.snapshot.read_ts,
+                    0,
+                    self.engine.locks.clone(),
+                )
+                .with_blob_reader(self.engine.blob_reader.clone()),
+            ),
             None,
         ));
         for idx_def in &new_indexes {
@@ -1393,6 +1422,7 @@ impl<'e> Txn<'e> {
         default: Value,
         type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<ColumnId> {
+        crate::blobs::check_value_size(&default)?;
         let change = match type_bound {
             Some(type_bound) => SchemaChange::AddColumnBounded {
                 column,
@@ -1404,32 +1434,86 @@ impl<'e> Txn<'e> {
         let def = self.stage_alter_table(table, change)?;
         let new_cid = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("col fits u16"));
         let normalized_default = def.default_of(new_cid).clone();
-        let rows: Vec<(RowId, WriteOp)> = self
+        let default_is_blob = crate::blobs::blob_payload(
+            &normalized_default,
+            self.engine.config.inline_value_threshold,
+        )
+        .is_some();
+        let ordered_ixs = if default_is_blob {
+            self.ordered_of(table)?
+        } else {
+            Vec::new()
+        };
+        let raw_rows: Vec<(RowId, WriteOp)> = self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
-            .filter_map(|((_, rid), op)| {
-                let next_op = match op {
-                    WriteOp::Insert(row) => {
-                        let mut vals = row.values().to_vec();
-                        vals.push(normalized_default.clone());
-                        WriteOp::Insert(Row::new(vals))
-                    }
-                    WriteOp::Update(row, prev_len) => {
-                        let mut vals = row.values().to_vec();
-                        vals.push(normalized_default.clone());
-                        WriteOp::Update(Row::new(vals), *prev_len)
-                    }
-                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
-                        let mut vals = row.values().to_vec();
-                        vals.push(normalized_default.clone());
-                        WriteOp::Patch(Row::new(vals), changed.clone(), *prev_len, *base_ts)
-                    }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => return None,
-                };
-                Some((*rid, next_op))
+            .filter_map(|((_, rid), op)| match op {
+                WriteOp::Insert(_) | WriteOp::Update(..) | WriteOp::Patch(..) => {
+                    Some((*rid, op.clone()))
+                }
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
             })
             .collect();
+        let mut patch_to_update_old: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
+            Vec::new();
+        let mut rows: Vec<(RowId, WriteOp)> = Vec::with_capacity(raw_rows.len());
+        for (rid, op) in raw_rows {
+            let next_op = match op {
+                WriteOp::Insert(row) => {
+                    let mut vals = row.values().to_vec();
+                    vals.push(normalized_default.clone());
+                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                    let (next_row, _) = self.externalize_row(&def, next_row)?;
+                    WriteOp::Insert(next_row)
+                }
+                WriteOp::Update(row, prev_len) => {
+                    let mut vals = row.values().to_vec();
+                    vals.push(normalized_default.clone());
+                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                    let (next_row, _) = self.externalize_row(&def, next_row)?;
+                    WriteOp::Update(next_row, prev_len)
+                }
+                WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                    let mut vals = row.values().to_vec();
+                    vals.push(normalized_default.clone());
+                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                    let (next_row, ext_slots) = self.externalize_row(&def, next_row)?;
+                    if !ext_slots.is_empty() {
+                        if !ordered_ixs.is_empty() && !self.indexes.has_old(table, rid) {
+                            let ix_cols: Vec<ColumnId> = ordered_ixs
+                                .iter()
+                                .flat_map(|ix| ix.columns().iter().copied())
+                                .collect();
+                            let resolved = crate::blobs::resolve_row_slots(
+                                &next_row,
+                                &ix_cols,
+                                self.engine.blob_reader.as_ref(),
+                            )?;
+                            let old = rizzdb_index::ordered::old_entries(
+                                &ordered_ixs,
+                                &def,
+                                &resolved,
+                                rid,
+                            );
+                            if !old.is_empty() {
+                                patch_to_update_old.push((rid, old));
+                            }
+                        }
+                        WriteOp::Update(next_row, prev_len)
+                    } else {
+                        WriteOp::Patch(next_row, changed, prev_len, base_ts)
+                    }
+                }
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+            };
+            rows.push((rid, next_op));
+        }
+        let record_undo = !self.savepoints.is_empty();
+        for (rid, old) in patch_to_update_old {
+            self.indexes
+                .merge_old_entries_with_undo(table, rid, old, record_undo);
+        }
         for (rid, next_op) in rows {
             self.insert_write(table, rid, next_op)?;
         }
@@ -1467,60 +1551,82 @@ impl<'e> Txn<'e> {
         let _ = self.stage_alter_table(table, SchemaChange::DropColumn { column })?;
         let table_def = self.table_def_unguarded(table)?;
         let ordered_ixs = self.ordered_of(table)?;
+        let ix_cols: Vec<ColumnId> = ordered_ixs
+            .iter()
+            .flat_map(|ix| ix.columns().iter().copied())
+            .collect();
         let mut patch_to_update_old: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
             Vec::new();
-        let rows: Vec<(RowId, WriteOp)> = self
+        let drop_slot = u16::try_from(column.index()).expect("column fits u16");
+        let strip_dropped = |row: &Row, vals: Vec<Value>| -> Row {
+            if !row.has_blobs() {
+                return Row::new(vals);
+            }
+            let kept: Vec<_> = row
+                .blobs()
+                .iter()
+                .copied()
+                .filter(|(slot, _, _)| *slot != drop_slot)
+                .collect();
+            Row::with_blobs(vals, kept)
+        };
+        let mut rows: Vec<(RowId, WriteOp)> = Vec::new();
+        for ((_, rid), op) in self
             .writes
             .range((table, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == table)
-            .filter_map(|((_, rid), op)| {
-                let next_op = match op {
-                    WriteOp::Insert(row) => {
-                        let mut vals = row.values().to_vec();
-                        if let Some(slot) = vals.get_mut(column.index()) {
-                            *slot = Value::Null;
-                        }
-                        WriteOp::Insert(Row::new(vals))
+        {
+            let next_op = match op {
+                WriteOp::Insert(row) => {
+                    let mut vals = row.values().to_vec();
+                    if let Some(slot) = vals.get_mut(column.index()) {
+                        *slot = Value::Null;
                     }
-                    WriteOp::Update(row, prev_len) => {
-                        let mut vals = row.values().to_vec();
-                        if let Some(slot) = vals.get_mut(column.index()) {
-                            *slot = Value::Null;
-                        }
-                        WriteOp::Update(Row::new(vals), *prev_len)
+                    WriteOp::Insert(strip_dropped(row, vals))
+                }
+                WriteOp::Update(row, prev_len) => {
+                    let mut vals = row.values().to_vec();
+                    if let Some(slot) = vals.get_mut(column.index()) {
+                        *slot = Value::Null;
                     }
-                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
-                        let mut vals = row.values().to_vec();
-                        if let Some(slot) = vals.get_mut(column.index()) {
-                            *slot = Value::Null;
-                        }
-                        let next_changed: Vec<ColumnId> =
-                            changed.iter().copied().filter(|c| *c != column).collect();
-                        if next_changed.is_empty() {
-                            let next_row = Row::new(vals);
-                            if !ordered_ixs.is_empty() && !self.indexes.has_old(table, *rid) {
-                                // `Patch` took `skip_index`, so none of `ordered_ixs`'s columns
-                                // changed; `next_row` holds the exact committed indexed values.
-                                let old = rizzdb_index::ordered::old_entries(
-                                    &ordered_ixs,
-                                    &table_def,
-                                    &next_row,
-                                    *rid,
-                                );
-                                if !old.is_empty() {
-                                    patch_to_update_old.push((*rid, old));
-                                }
+                    WriteOp::Update(strip_dropped(row, vals), *prev_len)
+                }
+                WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                    let mut vals = row.values().to_vec();
+                    if let Some(slot) = vals.get_mut(column.index()) {
+                        *slot = Value::Null;
+                    }
+                    let next_row = strip_dropped(row, vals);
+                    let next_changed: Vec<ColumnId> =
+                        changed.iter().copied().filter(|c| *c != column).collect();
+                    if next_changed.is_empty() {
+                        if !ordered_ixs.is_empty() && !self.indexes.has_old(table, *rid) {
+                            // `Patch` took `skip_index`, so none of `ordered_ixs`'s columns
+                            // changed; `next_row` holds the exact committed indexed values.
+                            let resolved = crate::blobs::resolve_row_slots(
+                                &next_row,
+                                &ix_cols,
+                                self.engine.blob_reader.as_ref(),
+                            )?;
+                            let old = rizzdb_index::ordered::old_entries(
+                                &ordered_ixs,
+                                &table_def,
+                                &resolved,
+                                *rid,
+                            );
+                            if !old.is_empty() {
+                                patch_to_update_old.push((*rid, old));
                             }
-                            WriteOp::Update(next_row, *prev_len)
-                        } else {
-                            WriteOp::Patch(Row::new(vals), next_changed, *prev_len, *base_ts)
                         }
+                        WriteOp::Update(next_row, *prev_len)
+                    } else {
+                        WriteOp::Patch(next_row, next_changed, *prev_len, *base_ts)
                     }
-                    WriteOp::Delete(..) | WriteOp::Cancelled => return None,
-                };
-                Some((*rid, next_op))
-            })
-            .collect();
+                }
+                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+            };
+            rows.push((*rid, next_op));
+        }
         let record_undo = !self.savepoints.is_empty();
         for (rid, old) in patch_to_update_old {
             self.indexes
@@ -1608,11 +1714,14 @@ impl<'e> Txn<'e> {
 
     /// Commits a transaction containing staged DDL (with or without buffered DML writes) inside a
     /// single drained `CommitSection` (`ADR-0060`).
-    pub(super) fn commit_with_ddl(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+    pub(super) fn commit_with_ddl(mut self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
         if let Err(e) = self.engine.close.check() {
             return (Err(e), None);
         }
         if let Err(e) = self.enter() {
+            return (Err(e), None);
+        }
+        if let Err(e) = self.finish_staged_blobs() {
             return (Err(e), None);
         }
         let staged = self
@@ -1795,13 +1904,25 @@ impl<'e> Txn<'e> {
                 mutations: prep.mutations,
             };
             // Single CRC32C WAL frame carrying BOTH `cat_rec` and `commit_rec` (`ADR-0060`).
-            if let Err(e) = crate::commit_fence::CommitFence::durable_commit_pair(
+            match crate::commit_fence::CommitFence::durable_commit_pair(
                 engine,
                 &mut section,
                 &cat_rec,
                 &commit_rec,
             ) {
-                return (Err(e), Some(trace));
+                Ok(()) => {
+                    if let Some(staged) = self.staged_blobs.as_mut() {
+                        staged.mark_handed_off();
+                        engine.blobs.record_committed(staged.entries_at(commit_ts));
+                    }
+                }
+                Err(Error::CommitOutcomeUnknown) => {
+                    if let Some(staged) = self.staged_blobs.as_mut() {
+                        staged.mark_handed_off();
+                    }
+                    return (Err(Error::CommitOutcomeUnknown), Some(trace));
+                }
+                Err(e) => return (Err(e), Some(trace)),
             }
             (
                 Some((
@@ -2562,11 +2683,51 @@ impl<'e> Txn<'e> {
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
             let def = store.catalog.table_def(ver, *t)?;
-            let row_deltas = self.indexes.deltas(ixs, def, *id, after, &mut tuples);
+            let resolved_after = match after {
+                Some(row) if row.has_blobs() => {
+                    let ix_cols: Vec<ColumnId> = ixs
+                        .iter()
+                        .flat_map(|ix| ix.columns().iter().copied())
+                        .collect();
+                    Some(crate::blobs::resolve_row_slots(
+                        row,
+                        &ix_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?)
+                }
+                _ => None,
+            };
+            let row_deltas = self.indexes.deltas(
+                ixs,
+                def,
+                *id,
+                resolved_after.as_deref().or(after),
+                &mut tuples,
+            );
             deltas.push(row_deltas);
         }
-        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
+        let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
             &self.writes,
+            |tid| {
+                let mut cols = Vec::new();
+                for live in self.engine.bitmap_segments.indexes_of_table(tid) {
+                    cols.extend(live.def.bitmap_positions().iter().map(|p| p.column));
+                }
+                for ix in self.engine.json_bitmaps.indexes_of(tid) {
+                    cols.push(ix.column);
+                }
+                for ix in self.engine.fts.indexes_of(tid) {
+                    cols.extend(ix.columns.iter().copied());
+                }
+                cols.sort();
+                cols.dedup();
+                cols
+            },
+            self.engine.blob_reader.as_ref(),
+        )?;
+        let derived_writes = resolved_derived.as_ref().unwrap_or(&self.writes);
+        let bitmap_deltas = self.engine.bitmap_segments.prepare_for_writes(
+            derived_writes,
             self.snapshot.read_ts,
             |tid| {
                 // Only existing tables have live bitmap indexes; newly created tables' indexes
@@ -2576,13 +2737,13 @@ impl<'e> Txn<'e> {
             |tid| Ok(self.reader_of(tid)),
         )?;
         let jbm_deltas = self.engine.json_bitmaps.prepare_for_writes(
-            &self.writes,
+            derived_writes,
             self.snapshot.read_ts,
             |tid| self.table_def_unguarded(tid),
             |tid| Ok(self.reader_of(tid)),
         )?;
         let fts_deltas = self.engine.fts.prepare_for_writes(
-            &self.writes,
+            derived_writes,
             self.snapshot.read_ts,
             |tid| self.table_def_unguarded(tid),
             |tid| Ok(self.reader_of(tid)),

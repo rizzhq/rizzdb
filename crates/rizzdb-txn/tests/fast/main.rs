@@ -25,6 +25,7 @@ mod lsm_storage;
 mod maintenance_driver;
 mod manifest_log;
 mod open_run_files;
+mod out_of_row_blobs;
 mod patch;
 mod persisted_recovery;
 mod persisted_writes;

@@ -188,7 +188,14 @@ impl EngineInner {
             for (rid, _, row) in chunk.fetched.into_rows() {
                 expected_live.insert(rid.sequence);
                 for (p_idx, pos) in positions.iter().enumerate() {
-                    let code = pos.code_of(row.slot(table_def, pos.column));
+                    let val = crate::blobs::resolve_slot_cow(
+                        &row,
+                        table_def,
+                        pos.column,
+                        self.blob_reader.as_ref(),
+                    )
+                    .map_err(|e| format!("blob read: {e}"))?;
+                    let code = pos.code_of(val.as_ref());
                     expected[p_idx].entry(code).or_default().push(rid.sequence);
                 }
             }
@@ -467,7 +474,15 @@ impl CheckpointSource for EngineSource<'_> {
             .table(table)
             .ok_or(Error::UnknownTable { table })?;
         self.engine.debug_assert_readable(self.ts);
-        crate::table::scan_chunk(&*t.reader, self.ts, after, self.engine.work_batch())
+        let mut chunk =
+            crate::table::scan_chunk(&*t.reader, self.ts, after, self.engine.work_batch())?;
+        let reader = self.engine.blob_reader.as_ref();
+        for (_, _, row) in &mut chunk.rows {
+            if row.has_blobs() {
+                *row = row.resolve_all(reader)?;
+            }
+        }
+        Ok(chunk)
     }
 }
 

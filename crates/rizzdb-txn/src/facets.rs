@@ -109,7 +109,14 @@ impl Txn<'_> {
         // One root per involved index, each covering `read_ts` (ADR-0032 decision 3: no common
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
-        let own = self.own_rows(r.table);
+        let own_resolved = self.own_rows_for_plan(r.table, &plan)?;
+        let own: Vec<OwnRow<'_>> = own_resolved
+            .iter()
+            .map(|(id, row)| OwnRow {
+                id: *id,
+                row: row.as_deref(),
+            })
+            .collect();
         let counts = facet_counts_segmented::<dyn TableReader>(
             &plan,
             &sets,
@@ -174,6 +181,36 @@ impl Txn<'_> {
             .collect()
     }
 
+    /// Like [`Self::own_rows`], resolving any out-of-row blobs on columns referenced by `plan`
+    /// (zero cloning when no own row holds a blob on those columns).
+    fn own_rows_for_plan(
+        &self,
+        t: TableId,
+        plan: &FacetPlan,
+    ) -> Result<Vec<(RowId, Option<std::borrow::Cow<'_, rizzdb_core::Row>>)>> {
+        let cols: Vec<ColumnId> = plan
+            .indexes()
+            .values()
+            .flat_map(|def| def.bitmap_positions().iter().map(|p| p.column))
+            .collect();
+        let reader = self.engine.blob_reader.as_ref();
+        let mut out = Vec::new();
+        for ((_, id), op) in self
+            .writes
+            .range((t, RowId::new(0))..)
+            .take_while(|((table, _), _)| *table == t)
+        {
+            let row = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    Some(crate::blobs::resolve_row_slots(row, &cols, reader)?)
+                }
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
+            };
+            out.push((*id, row));
+        }
+        Ok(out)
+    }
+
     /// Returns the rows whose values meet every condition of `s` (ADR-0032 decision 4), as a
     /// batch of `columns` (table columns, in this order), `RowId` order, at the snapshot with
     /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
@@ -216,7 +253,14 @@ impl Txn<'_> {
         let r = s.as_request();
         let (table, plan) = self.facet_plan(&r)?;
         let sets = self.facet_sets(&plan, &r, wait)?;
-        let own = self.own_rows(s.table);
+        let own_resolved = self.own_rows_for_plan(s.table, &plan)?;
+        let own: Vec<OwnRow<'_>> = own_resolved
+            .iter()
+            .map(|(id, row)| OwnRow {
+                id: *id,
+                row: row.as_deref(),
+            })
+            .collect();
         let scan = bitmap_scan_segmented::<dyn TableReader>(
             &plan,
             &sets,
@@ -235,7 +279,13 @@ impl Txn<'_> {
             usize::try_from(scan.rechecked).unwrap_or(usize::MAX),
             usize::try_from(scan.rechecked - scan.passed).unwrap_or(usize::MAX),
         );
-        Ok(merge_batch(fetched, &scan.own, &table, columns))
+        merge_batch(
+            fetched,
+            &scan.own,
+            &table,
+            columns,
+            self.engine.blob_reader.as_ref(),
+        )
     }
 
     /// The captured snapshots of `plan` without waiting, each counted in
@@ -371,7 +421,13 @@ impl Txn<'_> {
                 .expect("a projected read");
             let own = images(&own);
             self.count_index_scan(ids.len(), 0, 0);
-            Ok(merge_batch(committed, &own, &table, columns))
+            merge_batch(
+                committed,
+                &own,
+                &table,
+                columns,
+                self.engine.blob_reader.as_ref(),
+            )
         }
     }
 

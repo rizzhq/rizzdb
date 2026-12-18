@@ -2425,18 +2425,25 @@ impl crate::Txn<'_> {
     ) -> Result<(Candidates, HashMap<u64, Option<Value>>)> {
         let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        let mut record = |id: RowId, op: &WriteOp| {
+        let blob_reader = self.engine.blob_reader.as_ref();
+        let mut record = |id: RowId, op: &WriteOp| -> Result<()> {
             bm.insert(id.sequence);
             let val = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => Some(
-                    row.values()
-                        .get(column.index())
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                ),
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    let v = if let Some((kind, bref)) = row.blob_at(column.index()) {
+                        blob_reader.read_blob(kind, bref)?
+                    } else {
+                        row.values()
+                            .get(column.index())
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    Some(v)
+                }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
             map.insert(id.sequence, val);
+            Ok(())
         };
         if let Some(spilled) = &self.spilled
             && spilled.has_table(table)
@@ -2449,7 +2456,7 @@ impl crate::Txn<'_> {
                 if wt > table {
                     break;
                 }
-                record(id, &op);
+                record(id, &op)?;
             }
         } else {
             for ((_, id), op) in self
@@ -2457,7 +2464,7 @@ impl crate::Txn<'_> {
                 .range((table, RowId::new(0))..)
                 .take_while(|((t, _), _)| *t == table)
             {
-                record(*id, op);
+                record(*id, op)?;
             }
         }
         Ok((bm, map))

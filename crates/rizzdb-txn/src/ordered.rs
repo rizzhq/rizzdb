@@ -271,7 +271,12 @@ impl crate::Txn<'_> {
                         crate::txn::WriteOp::Insert(row)
                         | crate::txn::WriteOp::Update(row, _)
                         | crate::txn::WriteOp::Patch(row, ..) => {
-                            let key = ix.entry(table_def, row, *id);
+                            let resolved = crate::blobs::resolve_row_slots(
+                                row,
+                                ix.columns(),
+                                self.engine.blob_reader.as_ref(),
+                            )?;
+                            let key = ix.entry(table_def, resolved.as_ref(), *id);
                             if range.contains(&key) {
                                 own_in_range += 1;
                             }
@@ -614,7 +619,14 @@ impl crate::Txn<'_> {
                         return Ok(true);
                     }
                     let ok = match &own {
-                        Some(row) => predicate(row),
+                        Some(row) => {
+                            let resolved = crate::blobs::resolve_row_slots(
+                                row,
+                                predicate_columns,
+                                self.engine.blob_reader.as_ref(),
+                            )?;
+                            predicate(resolved.as_ref())
+                        }
                         None => true,
                     };
                     if ok {
@@ -678,7 +690,14 @@ impl crate::Txn<'_> {
                     return Ok(true);
                 }
                 let ok = match &own {
-                    Some(row) => predicate(row),
+                    Some(row) => {
+                        let resolved = crate::blobs::resolve_row_slots(
+                            row,
+                            predicate_columns,
+                            self.engine.blob_reader.as_ref(),
+                        )?;
+                        predicate(resolved.as_ref())
+                    }
                     None if dirty_if_exact.is_some_and(|dirty| !dirty.contains(id.sequence)) => {
                         true
                     }
@@ -840,12 +859,13 @@ impl crate::Txn<'_> {
                 .collect();
             ids.sort_unstable();
             let committed = self.fetch_from_store(&*authority, &def, &ids, output_columns)?;
-            Ok(crate::index::merge_batch(
+            crate::index::merge_batch(
                 committed,
                 &own,
                 &def,
                 output_columns,
-            ))
+                self.engine.blob_reader.as_ref(),
+            )
         })
     }
 
@@ -1160,7 +1180,12 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let key = ix.entry(table_def, row, *id);
+                    let resolved = crate::blobs::resolve_row_slots(
+                        row,
+                        ix.columns(),
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    let key = ix.entry(table_def, resolved.as_ref(), *id);
                     if range.contains(&key) {
                         row_ids.push(*id);
                     }
@@ -1266,7 +1291,12 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let key = ix.entry(table_def, row, *id);
+                    let resolved = crate::blobs::resolve_row_slots(
+                        row,
+                        ix.columns(),
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    let key = ix.entry(table_def, resolved.as_ref(), *id);
                     if range.contains(&key) {
                         committed.push((key, *id, Some(row.clone())));
                     }
@@ -1370,7 +1400,12 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let key = ix.entry(table_def, row, *id);
+                    let resolved = crate::blobs::resolve_row_slots(
+                        row,
+                        ix.columns(),
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    let key = ix.entry(table_def, resolved.as_ref(), *id);
                     if range.contains(&key) {
                         committed.push((key, *id, Some(row.clone())));
                     }
@@ -1422,25 +1457,30 @@ impl crate::Txn<'_> {
             let table_def = self.def_of(table)?;
             let ix = OrderedIx::new(def, table_def);
             for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
-                if let Some(row) = fetched.get(id)
-                    && ix.entry(table_def, row, *id) != *key
-                {
-                    // A pin excluded since the entry read may have read reshaped data: the
-                    // contract is `SnapshotTooOld` (batch C review, finding 3).
-                    self.pin.check_live()?;
-                    panic!(
-                        "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \
-                         row at {} has another entry",
-                        self.snapshot.read_ts
-                    );
+                if let Some(row) = fetched.get(id) {
+                    let resolved = crate::blobs::resolve_row_slots(
+                        row,
+                        ix.columns(),
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    if ix.entry(table_def, resolved.as_ref(), *id) != *key {
+                        // A pin excluded since the entry read may have read reshaped data: the
+                        // contract is `SnapshotTooOld` (batch C review, finding 3).
+                        self.pin.check_live()?;
+                        panic!(
+                            "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \
+                             row at {} has another entry",
+                            self.snapshot.read_ts
+                        );
+                    }
                 }
             }
         }
         read.into_iter()
             .map(|(_, id, own)| match own {
-                Some(row) => Ok((id, row)),
+                Some(row) => Ok((id, self.resolve_row(row)?)),
                 None => match fetched.get(&id) {
-                    Some(row) => Ok((id, row.clone())),
+                    Some(row) => Ok((id, self.resolve_row(row.clone())?)),
                     None => self.missing_index_row(id).map(|row| (id, row)),
                 },
             })

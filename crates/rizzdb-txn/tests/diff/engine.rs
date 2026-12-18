@@ -204,7 +204,10 @@ fn commit_publishes_atomically_and_conflicts() {
 #[test]
 fn transaction_too_large_does_not_poison() {
     let vfs = SimVfs::new(1);
-    let (e, t) = engine(&vfs);
+    let mut cfg = config();
+    cfg.max_transaction_bytes = Some(16 * 1024 * 1024);
+    let e = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
     let mut tx = e.begin();
     assert!(matches!(
         tx.insert(t, row(1, &"x".repeat(17 * 1024 * 1024))),

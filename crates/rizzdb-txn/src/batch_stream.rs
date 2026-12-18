@@ -332,7 +332,7 @@ impl<'t> BatchStream<'t> {
 
     /// Adds the own rows with `RowId` below `id` (`Some`) or all remaining (`None`); `through`:
     /// at or below.
-    fn merge_own(&mut self, bound: Option<RowId>, through: bool) {
+    fn merge_own(&mut self, bound: Option<RowId>, through: bool) -> Result<()> {
         while let Some((id, op)) = self.own.get(self.next_own).copied() {
             let below = match bound {
                 None => true,
@@ -340,53 +340,70 @@ impl<'t> BatchStream<'t> {
                 Some(b) => id < b,
             };
             if !below {
-                return;
+                return Ok(());
             }
             self.next_own += 1;
             let (WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) = op
             else {
                 continue;
             };
-            if self
-                .filter
-                .iter()
-                .any(|f| !f.matches(row.slot(self.def, f.column)))
-                || self
-                    .text_filters
-                    .iter()
-                    .any(|f| !f.matches(row.slot(self.def, f.column)))
-                || self
-                    .json_filters
-                    .iter()
-                    .any(|f| !f.matches(row.slot(self.def, f.column)))
-            {
+            let mut pass = true;
+            for f in self.filter {
+                let v = self.txn.resolve_slot(row, self.def, f.column)?;
+                if !f.matches(&v) {
+                    pass = false;
+                    break;
+                }
+            }
+            if !pass {
                 continue;
             }
-            self.push_row(id, row);
+            for f in self.text_filters {
+                let v = self.txn.resolve_slot(row, self.def, f.column)?;
+                if !f.matches(&v) {
+                    pass = false;
+                    break;
+                }
+            }
+            if !pass {
+                continue;
+            }
+            for f in self.json_filters {
+                let v = self.txn.resolve_slot(row, self.def, f.column)?;
+                if !f.matches(&v) {
+                    pass = false;
+                    break;
+                }
+            }
+            if !pass {
+                continue;
+            }
+            self.push_row(id, row)?;
         }
+        Ok(())
     }
 
     fn written(&self, id: RowId) -> bool {
         self.own.binary_search_by_key(&id, |(w, _)| *w).is_ok()
     }
 
-    fn push_row(&mut self, id: RowId, row: &Row) {
+    fn push_row(&mut self, id: RowId, row: &Row) -> Result<()> {
         self.current.row_ids.push(id);
         let mut bytes = 8;
         for (col, c) in self.current.columns.iter_mut().zip(&self.columns) {
-            let v = row.slot(self.def, *c);
-            bytes += rizzdb_core::query_memory::value_bytes(v);
-            col.push(v);
+            let v = self.txn.resolve_slot(row, self.def, *c)?;
+            bytes += rizzdb_core::query_memory::value_bytes(&v);
+            col.push(&v);
         }
         self.current_bytes = self.current_bytes.saturating_add(bytes);
         let base = self.columns.len();
         for (p_idx, jp) in self.json_projs.iter().enumerate() {
-            let v = jp
-                .eval(row.slot(self.def, jp.column))
-                .unwrap_or(rizzdb_core::Value::Null);
-            self.current.columns[base + p_idx].push(&v);
+            let v = self.txn.resolve_slot(row, self.def, jp.column)?;
+            let extracted = jp.eval(&v).unwrap_or(rizzdb_core::Value::Null);
+            self.current.columns[base + p_idx].push(&extracted);
         }
         self.full_check();
+        Ok(())
     }
 
     /// Whether no unmerged own write falls at or below `through` (a chunk's `examined_through`;
@@ -478,7 +495,7 @@ impl<'t> BatchStream<'t> {
             Fetched::Columns(batch) => {
                 let per_row = row_bytes(&batch);
                 for (j, id) in batch.row_ids.iter().enumerate() {
-                    self.merge_own(Some(*id), false);
+                    self.merge_own(Some(*id), false)?;
                     if self.written(*id) {
                         continue;
                     }
@@ -493,19 +510,19 @@ impl<'t> BatchStream<'t> {
             }
             Fetched::Rows(rows) => {
                 for (id, _, row) in rows {
-                    self.merge_own(Some(id), false);
+                    self.merge_own(Some(id), false)?;
                     if !self.written(id) {
                         self.stats.stream_rows_per_row += 1;
-                        self.push_row(id, &row);
+                        self.push_row(id, &row)?;
                     }
                 }
             }
         }
         if !chunk.more {
-            self.merge_own(None, false);
+            self.merge_own(None, false)?;
             self.exhausted = true;
         } else if let Some(through) = chunk.examined_through {
-            self.merge_own(Some(through), true);
+            self.merge_own(Some(through), true)?;
         }
         Ok(())
     }

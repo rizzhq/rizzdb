@@ -4,9 +4,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rizzdb_core::{Json, Physical, PhysicalType, Timestamp, Value};
+use rizzdb_core::{
+    BlobKind, BlobReader, BlobRef, Error, Json, Physical, PhysicalType, Result, Row, Timestamp,
+    Value,
+};
 
-use crate::memtable::log::{Arena, Chunk, RowSet, float_of};
+use crate::memtable::log::{Arena, BLOB_TAG_BIT, Chunk, RowSet, float_of};
 use crate::memtable::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, next_merge};
 use crate::memtable::schema::MemSchema;
 
@@ -35,10 +38,15 @@ pub struct DeltaRoot {
     pub(super) bytes_len: usize,
     pub(super) i128s: Arena<i128>,
     pub(super) i128s_len: usize,
+    pub(super) blobs: Arena<(BlobKind, BlobRef)>,
+    pub(super) blobs_len: usize,
+    /// Distinct `.blb` file ids referenced by this generation (`ADR-0089`).
+    pub(super) blob_ids: Arc<[u64]>,
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(super) rows: RowSet,
-    /// Bytes of the strings, JSON texts, byte payloads, and i128s below the arenas' lengths.
+    /// Bytes of the strings, JSON texts, byte payloads, i128s, and blob refs below the arenas'
+    /// lengths.
     pub(super) value_bytes: usize,
 }
 
@@ -102,7 +110,41 @@ impl DeltaRoot {
         self.i128s.get(raw as usize)
     }
 
-    /// Column `c` of entry `i` as a value.
+    /// The out-of-row blob reference of tagged raw slot `raw`, if tagged.
+    #[inline]
+    pub(super) fn blob_value(&self, raw: u64) -> Option<(BlobKind, BlobRef)> {
+        if raw & BLOB_TAG_BIT == 0 {
+            return None;
+        }
+        let idx = (raw & !BLOB_TAG_BIT) as usize;
+        debug_assert!(idx < self.blobs_len, "blob {idx} published");
+        Some(self.blobs.get(idx))
+    }
+
+    /// Distinct `.blb` file ids referenced by this memtable generation (`ADR-0089`).
+    #[must_use]
+    pub fn blob_ids(&self) -> &[u64] {
+        &self.blob_ids
+    }
+
+    /// Out-of-row blob reference at column `c` of put `entry`, if stored out of row.
+    #[must_use]
+    pub fn blob_of(&self, c: usize, entry: u32) -> Option<(BlobKind, BlobRef)> {
+        let i = entry as usize;
+        debug_assert!(self.put(i), "blob_of a put");
+        let t = self.schema.types()[c].physical();
+        if !matches!(
+            t,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+        ) {
+            return None;
+        }
+        let raw = self.raw(c, i)?;
+        self.blob_value(raw)
+    }
+
+    /// Column `c` of entry `i` as an inline value (panics if the slot is an unresolved blob ref;
+    /// callers that may read blobs use [`Self::row`] or [`Self::value_of_with_blobs`]).
     fn value(&self, c: usize, i: usize) -> Value {
         let Some(raw) = self.raw(c, i) else {
             return Value::Null;
@@ -115,9 +157,18 @@ impl DeltaRoot {
             PhysicalType::I128 => Value::from_physical(t, Physical::I128(self.i128_value(raw))),
             PhysicalType::F64 => Value::Float64(float_of(raw)),
             PhysicalType::Bool => Value::Bool(raw != 0),
-            PhysicalType::Text => Value::Text(self.text(raw)),
-            PhysicalType::Json => Value::Json(self.json_value(raw)),
-            PhysicalType::Bytes => Value::Bytes(self.bytes_value(raw)),
+            PhysicalType::Text => {
+                debug_assert!(raw & BLOB_TAG_BIT == 0, "unresolved blob in value()");
+                Value::Text(self.text(raw))
+            }
+            PhysicalType::Json => {
+                debug_assert!(raw & BLOB_TAG_BIT == 0, "unresolved blob in value()");
+                Value::Json(self.json_value(raw))
+            }
+            PhysicalType::Bytes => {
+                debug_assert!(raw & BLOB_TAG_BIT == 0, "unresolved blob in value()");
+                Value::Bytes(self.bytes_value(raw))
+            }
         }
     }
 
@@ -202,6 +253,34 @@ impl DeltaRoot {
         Some((Timestamp::new(ts), entry))
     }
 
+    /// Builds a [`Row`] for put `entry`, preserving any out-of-row [`BlobRef`]s without reading
+    /// `.blb` files (`ADR-0089`).
+    #[must_use]
+    pub fn row(&self, entry: u32) -> Row {
+        let i = entry as usize;
+        debug_assert!(self.put(i), "row of a put");
+        let n = self.schema.types().len();
+        if self.blobs_len == 0 {
+            let values: Vec<Value> = (0..n).map(|c| self.value(c, i)).collect();
+            return Row::new(values);
+        }
+        let mut values = Vec::with_capacity(n);
+        let mut blobs = Vec::new();
+        for c in 0..n {
+            if let Some((kind, bref)) = self.blob_of(c, entry) {
+                values.push(Value::Null);
+                blobs.push((u16::try_from(c).expect("slot fits u16"), kind, bref));
+            } else {
+                values.push(self.value(c, i));
+            }
+        }
+        if blobs.is_empty() {
+            Row::new(values)
+        } else {
+            Row::with_blobs(values, blobs)
+        }
+    }
+
     /// Every column of entry `entry` (a put of this root, from [`DeltaRoot::newest_at`],
     /// [`DeltaRoot::versions_of`] or a [`DeltaCursor`]) as values; a `Row` is built from them.
     pub fn values(&self, entry: u32) -> Vec<Value> {
@@ -217,6 +296,26 @@ impl DeltaRoot {
     pub fn value_of(&self, c: usize, entry: u32) -> Value {
         debug_assert!(self.put(entry as usize), "a value of a put");
         self.value(c, entry as usize)
+    }
+
+    /// Column `c` of entry `entry`, resolving an out-of-row [`BlobRef`] through `blobs` when
+    /// needed (`ADR-0089`).
+    pub fn value_of_with_blobs(
+        &self,
+        c: usize,
+        entry: u32,
+        blobs: Option<&dyn BlobReader>,
+    ) -> Result<Value> {
+        debug_assert!(self.put(entry as usize), "a value of a put");
+        if let Some((kind, bref)) = self.blob_of(c, entry) {
+            let reader = blobs.ok_or_else(|| Error::StorageCorrupted {
+                file: format!("{:020}.blb", bref.file_id),
+                offset: bref.offset,
+                reason: "out-of-row memtable blob read without a BlobReader".to_owned(),
+            })?;
+            return reader.read_blob(kind, bref);
+        }
+        Ok(self.value(c, entry as usize))
     }
 
     /// Every entry of row `seq`, newest first: `(ts, None)` for a tombstone, `(ts, Some(entry))`
@@ -276,6 +375,9 @@ impl DeltaRoot {
                 + self.i128s.chunks()
                     * ce
                     * std::mem::size_of::<crate::memtable::sync::SetOnce<i128>>()
+                + self.blobs.chunks()
+                    * ce
+                    * std::mem::size_of::<crate::memtable::sync::SetOnce<(BlobKind, BlobRef)>>()
                 + self.value_bytes
                 + 32 * self.text_len;
         let entry = std::mem::size_of::<RunEntry>();

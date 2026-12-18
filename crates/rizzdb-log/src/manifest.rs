@@ -63,8 +63,10 @@ const KIND_DERIVED: u8 = 4;
 const KIND_PERSISTED: u8 = 5;
 /// Kind 6, manifest-registered derived index segments (`ADR-0083`).
 const KIND_INDEX_SEGMENTS: u8 = 6;
+/// Kind 7, manifest-registered out-of-row blob files (`ADR-0089`).
+const KIND_BLOBS: u8 = 7;
 /// The highest entry kind this binary knows.
-const KIND_LAST: u8 = KIND_INDEX_SEGMENTS;
+const KIND_LAST: u8 = KIND_BLOBS;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
 /// The `rep` of a removed column projection's derived entry: invalid in a format 8
@@ -81,6 +83,8 @@ const MIN_RUN_REF_LEN: usize = FILE_REF_LEN + 4 * 8 + 2 * 4;
 /// Fixed encoded size of one [`IndexSegmentRef`]: `FileRef` (20) + `is_base` (1) + `min_ts` (8) +
 /// `max_ts` (8) + `row_count` (8).
 const INDEX_SEGMENT_REF_LEN: usize = FILE_REF_LEN + 1 + 3 * 8;
+/// Fixed encoded size of one [`BlobEntry`]: `table u32` (4) + `FileRef` (20) + `created_ts u64` (8).
+const BLOB_ENTRY_LEN: usize = 4 + FILE_REF_LEN + 8;
 
 /// File name of manifest `n`.
 pub fn manifest_name(n: u64) -> String {
@@ -111,8 +115,8 @@ fn parse_number(digits: &str) -> Option<u64> {
 ///
 /// Invariants (checked by [`ManifestV2::encode`] and [`ManifestV2::decode_checked`]): the
 /// system entry's `replay_from` is `checkpoint_ts`; every encoded system and full-state entry
-/// names a file; every file id (derived and segment files included) is in `1..next_file_id` and
-/// referenced once; LSM trees satisfy the level rules; a persisted derived entry's
+/// names a file; every file id (derived, segment, and blob files included) is in `1..next_file_id`
+/// and referenced once; LSM trees satisfy the level rules; a persisted derived entry's
 /// `replay_from` is at most `checkpoint_ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestV2 {
@@ -130,6 +134,8 @@ pub struct ManifestV2 {
     pub derived: BTreeMap<RepKey, DerivedState>,
     /// Manifest-registered derived index segments by index id (`ADR-0083`).
     pub index_segments: BTreeMap<IndexId, IndexSegmentsEntry>,
+    /// Manifest-registered out-of-row blob files by file id (`ADR-0089`).
+    pub blobs: BTreeMap<FileId, BlobEntry>,
 }
 
 /// What decoding a manifest file found.
@@ -344,6 +350,7 @@ impl ManifestV2 {
                     .values()
                     .flat_map(IndexSegmentsEntry::files),
             )
+            .chain(self.blobs.values().map(|b| (FileKind::Blob, b.file)))
     }
 }
 

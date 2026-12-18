@@ -23,7 +23,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rizzdb_core::{Error, Result};
+use rizzdb_core::{BlobReader, Error, Result};
+use rizzdb_log::blob::VfsBlobReader;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::{Vfs, VfsReadFile};
 
@@ -34,6 +35,7 @@ pub const DEFAULT_MAX_OPEN_RUNS: usize = 512;
 /// The open run files of an environment, at most `capacity` of them ([module docs](self)).
 pub struct RunFiles {
     vfs: Arc<dyn Vfs>,
+    blob_reader: Arc<dyn BlobReader>,
     capacity: usize,
     state: Mutex<State>,
     opens: AtomicU64,
@@ -75,14 +77,22 @@ impl std::fmt::Debug for RunFiles {
 impl RunFiles {
     /// A cache over `vfs` keeping at most `capacity` (at least 1) run files open.
     pub fn new(vfs: Arc<dyn Vfs>, capacity: usize) -> Self {
+        let blob_reader: Arc<dyn BlobReader> = Arc::new(VfsBlobReader::new(Arc::clone(&vfs)));
         Self {
             vfs,
+            blob_reader,
             capacity: capacity.max(1),
             // lock: leaf (RunFiles open-FD cache)
             state: Mutex::default(),
             opens: AtomicU64::new(0),
             closes: AtomicU64::new(0),
         }
+    }
+
+    /// Returns a shared [`BlobReader`] backed by this environment's VFS (`ADR-0089`).
+    #[must_use]
+    pub fn blob_reader(&self) -> Arc<dyn BlobReader> {
+        Arc::clone(&self.blob_reader)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

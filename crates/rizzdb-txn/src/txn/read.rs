@@ -55,12 +55,12 @@ impl<'e> Txn<'e> {
                     Some(
                         WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
                     ) => {
-                        out.push((id, row));
+                        out.push((id, self.resolve_row(row)?));
                     }
                     Some(WriteOp::Delete(..)) => {}
                     Some(WriteOp::Cancelled) | None => {
                         if let Some((_, _, row)) = committed.next_if(|(c, _, _)| *c == id) {
-                            out.push((id, conform.row(row)));
+                            out.push((id, self.resolve_row(conform.row(row))?));
                         }
                     }
                 }
@@ -132,7 +132,8 @@ impl<'e> Txn<'e> {
                     ) => {
                         out.row_ids.push(id);
                         for (col, c) in out.columns.iter_mut().zip(columns) {
-                            col.push(row.slot(&def, *c));
+                            let v = self.resolve_slot(&row, &def, *c)?;
+                            col.push(&v);
                         }
                     }
                     Some(WriteOp::Delete(..)) => {}
@@ -452,7 +453,7 @@ impl<'e> Txn<'e> {
                     if def.is_dropped(c) {
                         out.push(Value::Null);
                     } else {
-                        out.push(row.slot(def, c).clone());
+                        out.push(self.resolve_slot(&row, def, c)?.into_owned());
                     }
                 }
                 return Ok(Some((id, out)));
@@ -460,16 +461,14 @@ impl<'e> Txn<'e> {
             let Some((id, row)) = self.overlaid_by_key(reader, t, &encoded)? else {
                 return Ok(None);
             };
-            let out = columns
-                .iter()
-                .map(|&c| {
-                    if def.is_dropped(c) {
-                        Value::Null
-                    } else {
-                        row.slot(def, c).clone()
-                    }
-                })
-                .collect();
+            let mut out = Vec::with_capacity(columns.len());
+            for &c in columns {
+                if def.is_dropped(c) {
+                    out.push(Value::Null);
+                } else {
+                    out.push(self.resolve_slot(&row, def, c)?.into_owned());
+                }
+            }
             Ok(Some((id, out)))
         })
     }
@@ -661,6 +660,11 @@ impl<'e> Txn<'e> {
             let mut chunk =
                 crate::table::scan_chunk(&*authority.reader, self.snapshot.read_ts, after, max)?;
             conform.in_place(&mut chunk.rows);
+            for (_, _, row) in &mut chunk.rows {
+                if row.has_blobs() {
+                    *row = self.resolve_row(std::mem::replace(row, Row::new(Vec::new())))?;
+                }
+            }
             Ok(chunk)
         })
     }
@@ -685,7 +689,7 @@ impl<'e> Txn<'e> {
                 own_touched.insert(*id);
                 match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                        own_live.push((*id, row.clone()));
+                        own_live.push((*id, self.resolve_row(row.clone())?));
                     }
                     WriteOp::Delete(..) | WriteOp::Cancelled => {}
                 }
@@ -708,7 +712,7 @@ impl<'e> Txn<'e> {
                     if own_touched.contains(&id) {
                         continue;
                     }
-                    rows.push((id, conform.row(raw)));
+                    rows.push((id, self.resolve_row(conform.row(raw))?));
                 }
                 if !rows.is_empty() && !on_chunk(rows)? {
                     return Ok(());
@@ -779,7 +783,7 @@ impl<'e> Txn<'e> {
                         if let Some(k) = def.key_of(row)
                             && range.contains(&k)
                         {
-                            own_puts.push((k, *id, row.clone()));
+                            own_puts.push((k, *id, self.resolve_row(row.clone())?));
                         }
                     }
                     WriteOp::Delete(..) | WriteOp::Cancelled => {}
@@ -806,7 +810,7 @@ impl<'e> Txn<'e> {
                 let out = if own_touched.is_empty() {
                     let mut rows = Vec::with_capacity(raw_rows.len());
                     for (id, _, raw) in raw_rows {
-                        rows.push((id, conform.row(raw)));
+                        rows.push((id, self.resolve_row(conform.row(raw))?));
                     }
                     rows
                 } else {
@@ -815,7 +819,7 @@ impl<'e> Txn<'e> {
                         if own_touched.contains(&id) {
                             continue;
                         }
-                        let row = conform.row(raw);
+                        let row = self.resolve_row(conform.row(raw))?;
                         if let Some(ckey) = def.key_of(&row) {
                             while own_pos < own_puts.len() && own_puts[own_pos].0 <= ckey {
                                 let (_, oid, ref orow) = own_puts[own_pos];
@@ -1436,10 +1440,24 @@ impl<'e> Txn<'e> {
                             }
                         }
                     }
-                    entries.retain(|(_, id, own)| match own {
-                        Some(row) => predicate(row),
-                        None => pass.contains(id),
-                    });
+                    let mut kept = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let keep = match &entry.2 {
+                            Some(row) => {
+                                let resolved = crate::blobs::resolve_row_slots(
+                                    row,
+                                    predicate_columns,
+                                    self.engine.blob_reader.as_ref(),
+                                )?;
+                                predicate(&resolved)
+                            }
+                            None => pass.contains(&entry.1),
+                        };
+                        if keep {
+                            kept.push(entry);
+                        }
+                    }
+                    entries = kept;
                     let need = limit.saturating_sub(out.len());
                     if cutoff_tie.is_none() && need > 0 && entries.len() > need {
                         if full_pk {
@@ -1476,9 +1494,9 @@ impl<'e> Txn<'e> {
                     };
                     for (key, id, own) in entries {
                         let row = match own {
-                            Some(row) => row,
+                            Some(row) => self.resolve_row(row)?,
                             None => match fetched.get(&id) {
-                                Some(row) => row.clone(),
+                                Some(row) => self.resolve_row(row.clone())?,
                                 None => self.missing_index_row(id)?,
                             },
                         };
@@ -1652,12 +1670,13 @@ impl<'e> Txn<'e> {
             ids.sort_unstable();
             let committed =
                 self.fetch_from_store(&*authority.reader, &def, &ids, output_columns)?;
-            Ok(crate::index::merge_batch(
+            crate::index::merge_batch(
                 committed,
                 &own,
                 &def,
                 output_columns,
-            ))
+                self.engine.blob_reader.as_ref(),
+            )
         })
     }
 
@@ -2127,7 +2146,10 @@ impl<'e> Txn<'e> {
     /// The overlaid row with this id.
     fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-        self.overlaid(&*authority.reader, t, id, &conform)
+        match self.overlaid(&*authority.reader, t, id, &conform)? {
+            Some(row) => Ok(Some(self.resolve_row(row)?)),
+            None => Ok(None),
+        }
     }
 
     /// The overlaid row with this primary key.
@@ -2140,18 +2162,27 @@ impl<'e> Txn<'e> {
         let reader = &*store.table(t).reader;
         if !self.has_any_writes() {
             let conform = Conformer::of(def);
-            return Ok(reader
-                .get_by_key(self.snapshot.read_ts, &encoded)?
-                .map(|(id, row)| (id, conform.row(row))));
+            return match reader.get_by_key(self.snapshot.read_ts, &encoded)? {
+                Some((id, row)) => Ok(Some((id, self.resolve_row(conform.row(row))?))),
+                None => Ok(None),
+            };
         }
-        self.overlaid_by_key(reader, t, &encoded)
+        match self.overlaid_by_key(reader, t, &encoded)? {
+            Some((id, row)) => Ok(Some((id, self.resolve_row(row)?))),
+            None => Ok(None),
+        }
     }
 
     /// The overlaid view of a table, in `RowId` order.
     fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority.reader, t)?;
-        self.overlay_table(committed, t, |_| true)
+        let rows = self.overlay_table(committed, t, |_| true)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            out.push((id, self.resolve_row(row)?));
+        }
+        Ok(out)
     }
 
     /// The overlaid rows with key in `range`, in key order: catalog check, bound types,
@@ -2197,7 +2228,11 @@ impl<'e> Txn<'e> {
         // `key_range` already emits rows in primary-key order; when the transaction
         // has no buffered writes to `t`, skip both overlay and re-sorting.
         if !self.has_writes_for_table(t) {
-            return Ok(committed);
+            let mut out = Vec::with_capacity(committed.len());
+            for (id, row) in committed {
+                out.push((id, self.resolve_row(row)?));
+            }
+            return Ok(out);
         }
         let def = self.def_of(t)?;
         let mut rows = self.overlay_table(committed, t, |row| {
@@ -2213,6 +2248,10 @@ impl<'e> Txn<'e> {
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        Ok(rows)
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            out.push((id, self.resolve_row(row)?));
+        }
+        Ok(out)
     }
 }

@@ -276,6 +276,11 @@ impl EngineInner {
         }
         let memory_budget = usize::try_from(config.lsm.memory_budget).unwrap_or(usize::MAX);
         let memtable_bytes = config.lsm.memtable_bytes() as u64;
+        lsm_env
+            .blobs
+            .record_manifested(checkpointer.current().blobs.values().copied());
+        let blobs = lsm_env.blobs.clone();
+        let blob_reader = lsm_env.files.blob_reader();
         Self {
             config,
             tasks: crate::Tasks {
@@ -407,6 +412,8 @@ impl EngineInner {
                 store.install_recovered(recovered_json_bitmaps);
                 store
             },
+            blobs,
+            blob_reader,
             row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),
             close: crate::close::CloseState::default(),
             dir_lock: None,
@@ -463,6 +470,7 @@ impl EngineInner {
                 with_apply_checks(
                     config,
                     RefAuthority::new(def, created_at, next_sequence, locks)
+                        .with_blob_reader(env.files.blob_reader())
                         .with_batch(config.test_work_batch()),
                 )
                 .with_component(component),
@@ -537,6 +545,7 @@ impl EngineInner {
         let a = with_apply_checks(
             config,
             RefAuthority::new(d, created_at, entry.next_sequence, l)
+                .with_blob_reader(env.files.blob_reader())
                 .with_batch(config.test_work_batch()),
         )
         .with_component(Some(component.clone()))

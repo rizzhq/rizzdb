@@ -368,7 +368,15 @@ impl LsmAuthority {
         let fetched = if ids.is_empty() {
             None
         } else {
-            let Fetched::Columns(b) = Self::columns_in(root, &ids, ts, def, columns)? else {
+            let Fetched::Columns(b) = Self::columns_in(
+                root,
+                &ids,
+                ts,
+                def,
+                columns,
+                self.env.files.blob_reader().as_ref(),
+            )?
+            else {
                 unreachable!("columns_in gives columns")
             };
             Some(b)
@@ -380,11 +388,13 @@ impl LsmAuthority {
             })
             .collect();
         let mut row_ids = Vec::with_capacity(seqs.len());
+        let blob_reader = self.env.files.blob_reader();
         for (seq, hit) in seqs.iter().zip(cached) {
             if let Some((id, row)) = hit {
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(columns) {
-                    col.push(row.slot(def, *c));
+                    let v = crate::blobs::resolve_slot_cow(row, def, *c, blob_reader.as_ref())?;
+                    col.push(&v);
                 }
                 continue;
             }
@@ -472,6 +482,7 @@ impl LsmAuthority {
         ts: Timestamp,
         def: &TableDef,
         columns: &[ColumnId],
+        blob_reader: &dyn rizzdb_core::BlobReader,
     ) -> Result<Fetched> {
         // The slots read from storage: the columns `def` does not drop.
         let stored: Vec<usize> = columns
@@ -539,7 +550,8 @@ impl LsmAuthority {
             {
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(columns) {
-                    col.push(row.slot(def, *c));
+                    let v = crate::blobs::resolve_slot_cow(row, def, *c, blob_reader)?;
+                    col.push(&v);
                 }
             }
         }
@@ -1085,7 +1097,14 @@ impl TableReader for LsmAuthority {
         let slots = crate::chunked::projected_slots(projection)?;
         let root = self.load();
         if let Projection::Columns { def, columns } = projection {
-            return Self::columns_in(&root, ids, ts, def, columns);
+            return Self::columns_in(
+                &root,
+                ids,
+                ts,
+                def,
+                columns,
+                self.env.files.blob_reader().as_ref(),
+            );
         }
         let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
         Ok(crate::chunked::shape(rows, projection, &[]))
@@ -1105,7 +1124,14 @@ impl TableReader for LsmAuthority {
         let slots = crate::chunked::projected_slots(projection)?;
         let root = self.load();
         if let Projection::Columns { def, columns } = projection {
-            return Self::columns_in(&root, ids, ts, def, columns);
+            return Self::columns_in(
+                &root,
+                ids,
+                ts,
+                def,
+                columns,
+                self.env.files.blob_reader().as_ref(),
+            );
         }
         let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), false)?;
         Ok(crate::chunked::shape(rows, projection, &[]))
@@ -1209,7 +1235,7 @@ impl TableReader for LsmAuthority {
         {
             // The merge-all oracle for the columnar scan (tests only).
             return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
-                LsmRoot::column_scan_input(self.load()),
+                LsmRoot::column_scan_input(self.load()).with_blobs(self.env.files.blob_reader()),
                 ts,
                 &self.schema().format,
                 def,
@@ -1219,7 +1245,7 @@ impl TableReader for LsmAuthority {
             )?)));
         }
         Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_with_json(
-            LsmRoot::column_scan_input(self.load()),
+            LsmRoot::column_scan_input(self.load()).with_blobs(self.env.files.blob_reader()),
             ts,
             &self.schema().format,
             def,
@@ -1243,7 +1269,7 @@ impl TableReader for LsmAuthority {
         // A build's read: not counted among the queries' scans.
         let sink = Box::new(|_: colscan::ColumnScanStats| {});
         Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new(
-            LsmRoot::column_scan_input(self.load()),
+            LsmRoot::column_scan_input(self.load()).with_blobs(self.env.files.blob_reader()),
             ts,
             &self.schema().format,
             def,
@@ -1319,6 +1345,7 @@ fn walk_rows(
 /// pushed [`ValueRange`] predicates on projected slots before decoding non-matching rows.
 struct LsmFilteredRowScan<'a> {
     _root: rizzdb_sync::sync::Arc<LsmRoot>,
+    blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     cursor: MergeCursor,
     ts: Timestamp,
     table_id: rizzdb_core::TableId,
@@ -1365,6 +1392,7 @@ impl<'a> LsmFilteredRowScan<'a> {
         let vals_buf = Vec::with_capacity(slots.len());
         Ok(Box::new(Self {
             _root: root,
+            blob_reader: table.env.files.blob_reader(),
             cursor,
             ts,
             table_id: table.def.id,
@@ -1396,6 +1424,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
         let checks = &self.checks;
         let vals_buf = &mut self.vals_buf;
         let table_id = self.table_id;
+        let blob_reader = self.blob_reader.as_ref();
         while visited < max {
             let next = self
                 .cursor
@@ -1403,13 +1432,13 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                     if checks.is_empty() {
                         return Ok(true);
                     }
-                    let is_put = e.value_columns_into(slots, vals_buf).map_err(|reason| {
-                        Error::StorageCorrupted {
+                    let is_put = e
+                        .value_columns_into_with_blobs(slots, vals_buf, Some(blob_reader))
+                        .map_err(|reason| Error::StorageCorrupted {
                             file: format!("table {table_id}"),
                             offset: 0,
                             reason,
-                        }
-                    })?;
+                        })?;
                     if !is_put {
                         return Ok(false);
                     }
@@ -1453,6 +1482,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
 /// chunks instead of loading a root and seeking a new cursor per chunk.
 struct LsmRowScan<'a> {
     _root: rizzdb_sync::sync::Arc<LsmRoot>,
+    blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     cursor: MergeCursor,
     /// The key read past the previous chunk's end.
     pending: Option<rizzdb_lsm::KeyVersion>,
@@ -1480,6 +1510,7 @@ impl<'a> LsmRowScan<'a> {
         let cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
         Ok(Box::new(LsmRowScan {
             _root: root,
+            blob_reader: table.env.files.blob_reader(),
             cursor,
             pending: None,
             ts,
@@ -1511,7 +1542,12 @@ impl ChunkedRead for LsmRowScan<'_> {
         )?;
         self.done = !chunk.more;
         Ok(crate::table::ReadChunk {
-            fetched: crate::chunked::shape(chunk.rows, self.projection, self.filter),
+            fetched: crate::chunked::shape_with_blobs(
+                chunk.rows,
+                self.projection,
+                self.filter,
+                Some(self.blob_reader.as_ref()),
+            )?,
             examined_through: chunk.last,
             more: chunk.more,
         })
@@ -1750,7 +1786,15 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             sorted.dedup();
             sorted.into_iter().map(row_id).collect()
         };
-        let Fetched::Columns(batch) = Self::columns_in(&root, &ids, ts, def, columns)? else {
+        let Fetched::Columns(batch) = Self::columns_in(
+            &root,
+            &ids,
+            ts,
+            def,
+            columns,
+            self.env.files.blob_reader().as_ref(),
+        )?
+        else {
             unreachable!("columns_in gives columns")
         };
         if batch.row_ids.len() != ids.len() {
@@ -1786,6 +1830,10 @@ impl crate::chunked::ChunkSource for LsmAuthority {
 
     fn batch(&self) -> usize {
         self.batch
+    }
+
+    fn blob_reader(&self) -> Option<std::sync::Arc<dyn rizzdb_core::BlobReader>> {
+        Some(self.env.files.blob_reader())
     }
 }
 
@@ -1823,7 +1871,7 @@ impl LsmAuthority {
             return None;
         }
         for run in runs {
-            if !run.is_grouped() {
+            if !run.is_grouped() || !run.blob_ids().is_empty() {
                 return None;
             }
             let Ok(groups) = run.groups() else {

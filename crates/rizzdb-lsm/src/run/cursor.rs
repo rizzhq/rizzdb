@@ -111,6 +111,9 @@ impl<'a> EntryRef<'a> {
         match self.value {
             EntryValue::Group(b, i) => {
                 let g = b.column_block()?;
+                if g.has_blobs() {
+                    return None;
+                }
                 g.is_put(i).then(|| (&g.columns[..], g.put_of[i] as usize))
             }
             _ => None,
@@ -129,11 +132,39 @@ impl<'a> EntryRef<'a> {
         slots: &[usize],
         out: &mut Vec<Option<rizzdb_core::Value>>,
     ) -> std::result::Result<bool, String> {
+        self.value_columns_into_with_blobs(slots, out, None)
+    }
+
+    /// Like [`EntryRef::value_columns_into`], resolving projected out-of-row blobs through
+    /// `blobs` (`ADR-0089`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a corruption reason string if a lazy row or blob fails to decode.
+    pub fn value_columns_into_with_blobs(
+        &self,
+        slots: &[usize],
+        out: &mut Vec<Option<rizzdb_core::Value>>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> std::result::Result<bool, String> {
         match self.value {
             EntryValue::Tombstone => Ok(false),
             EntryValue::Value(RunValue::Row(row)) => {
                 out.clear();
-                out.extend(slots.iter().map(|s| row.values().get(*s).cloned()));
+                for &s in slots {
+                    if let Some((kind, bref)) = row.blob_at(s) {
+                        let reader = blobs.ok_or_else(|| {
+                            format!(
+                                "out-of-row blob ref (file {}, offset {}) read without BlobReader",
+                                bref.file_id, bref.offset
+                            )
+                        })?;
+                        let v = reader.read_blob(kind, bref).map_err(|e| e.to_string())?;
+                        out.push(Some(v));
+                    } else {
+                        out.push(row.values().get(s).cloned());
+                    }
+                }
                 Ok(true)
             }
             EntryValue::Value(RunValue::Owner(_)) => {
@@ -142,7 +173,7 @@ impl<'a> EntryRef<'a> {
             EntryValue::Group(b, i)
             | EntryValue::Built(_, b, i)
             | EntryValue::Stored(b, i)
-            | EntryValue::Lazy(b, i) => b.value_columns_into(i, slots, out),
+            | EntryValue::Lazy(b, i) => b.value_columns_into_with_blobs(i, slots, out, blobs),
         }
     }
 }

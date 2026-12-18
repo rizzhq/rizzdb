@@ -177,11 +177,21 @@ impl ResolvedRows {
 /// A patch's after-image: `base` conformed to `def` (the definition at the record's catalog
 /// version), with `slots` replaced.
 pub fn patch_image(def: &TableDef, base: &Row, slots: &[(rizzdb_core::ColumnId, Value)]) -> Row {
-    let mut values = def.conform(base).into_owned().values().to_vec();
+    let conformed = def.conform(base);
+    let mut values = conformed.values().to_vec();
     for (c, v) in slots {
         values[c.index()] = v.clone();
     }
-    Row::new(values)
+    if !conformed.has_blobs() {
+        return Row::new(values);
+    }
+    let blobs: Vec<_> = conformed
+        .blobs()
+        .iter()
+        .copied()
+        .filter(|(s, _, _)| !slots.iter().any(|(c, _)| c.get() == *s))
+        .collect();
+    Row::with_blobs(values, blobs)
 }
 
 /// The row reads of [`validate_commit_rows`]: a table's state at `ts − 1` (every table the

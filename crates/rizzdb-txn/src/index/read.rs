@@ -47,15 +47,17 @@ fn merge_by_id(
     out
 }
 
-/// Merges own rows (their values pushed) into a committed batch by `RowId`.
+/// Merges own rows (their values pushed, resolving projected out-of-row blobs) into a committed
+/// batch by `RowId`.
 pub(crate) fn merge_batch(
     committed: Batch,
     own: &[(RowId, &Row)],
     table: &rizzdb_core::TableDef,
     columns: &[ColumnId],
-) -> Batch {
+    blob_reader: &dyn rizzdb_core::BlobReader,
+) -> Result<Batch> {
     if own.is_empty() {
-        return committed;
+        return Ok(committed);
     }
     let n = committed.len() + own.len();
     // Dictionary columns stay dictionary columns, so committed codes are copied.
@@ -73,14 +75,16 @@ pub(crate) fn merge_batch(
         .collect();
     let mut row_ids = Vec::with_capacity(n);
     let mut own = own.iter().peekable();
-    let push_own = |out: &mut Vec<rizzdb_core::Column>, row: &Row| {
+    let push_own = |out: &mut Vec<rizzdb_core::Column>, row: &Row| -> Result<()> {
         for (col, c) in out.iter_mut().zip(columns) {
-            col.push(row.slot(table, *c));
+            let v = crate::blobs::resolve_slot_cow(row, table, *c, blob_reader)?;
+            col.push(&v);
         }
+        Ok(())
     };
     for (i, id) in committed.row_ids.iter().enumerate() {
         while let Some((o, row)) = own.next_if(|(o, _)| o < id) {
-            push_own(&mut out, row);
+            push_own(&mut out, row)?;
             row_ids.push(*o);
         }
         for (col, src) in out.iter_mut().zip(&committed.columns) {
@@ -89,13 +93,13 @@ pub(crate) fn merge_batch(
         row_ids.push(*id);
     }
     for (o, row) in own {
-        push_own(&mut out, row);
+        push_own(&mut out, row)?;
         row_ids.push(*o);
     }
-    Batch {
+    Ok(Batch {
         row_ids,
         columns: out,
-    }
+    })
 }
 
 /// Why an index of these reads has a first bitmap position: every read resolves it through
@@ -292,23 +296,26 @@ impl Txn<'_> {
 
     /// The transaction's own inserted and updated rows of `def`'s table whose code at its
     /// position is `value` (or the band of a banded position), in `RowId` order.
-    fn own_matches(&self, def: &IndexDef, value: &Value) -> Vec<(RowId, &Row)> {
+    fn own_matches(&self, def: &IndexDef, value: &Value) -> Result<Vec<(RowId, &Row)>> {
         let table = def.table;
+        let table_def = self.table_def(table)?;
         let position = def.bitmap_positions().first().expect(BITMAP);
-        let column = position.column.index();
-        self.writes
+        let mut out = Vec::new();
+        for ((_, id), op) in self
+            .writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
-            .filter_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
-                    // slot: own rows have the snapshot's slot count
-                    if position.code_of(&row.values()[column]) == *value =>
-                {
-                    Some((*id, row))
-                }
-                _ => None,
-            })
-            .collect()
+        {
+            let row = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
+                _ => continue,
+            };
+            let slot_val = self.resolve_slot(row, &table_def, position.column)?;
+            if position.code_of(slot_val.as_ref()) == *value {
+                out.push((*id, row));
+            }
+        }
+        Ok(out)
     }
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
@@ -332,15 +339,15 @@ impl Txn<'_> {
         if let Some(missing) = first_missing(&ids, fetched.iter().map(|(id, _, _)| *id)) {
             return Err(self.missing_index_row(missing).expect_err("never a row"));
         }
-        let committed: Vec<(RowId, Row)> = fetched
-            .into_iter()
-            .map(|(id, _, row)| (id, conform.row(row)))
-            .collect();
-        let own = self.own_matches(&def, value);
-        Ok(merge_by_id(
-            committed,
-            own.into_iter().map(|(id, r)| (id, r.clone())),
-        ))
+        let mut committed: Vec<(RowId, Row)> = Vec::with_capacity(fetched.len());
+        for (id, _, row) in fetched {
+            committed.push((id, self.resolve_row(conform.row(row))?));
+        }
+        let mut own_resolved = Vec::new();
+        for (id, r) in self.own_matches(&def, value)? {
+            own_resolved.push((id, self.resolve_row(r.clone())?));
+        }
+        Ok(merge_by_id(committed, own_resolved.into_iter()))
     }
 
     /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this
@@ -361,8 +368,14 @@ impl Txn<'_> {
         // No columns: the exact ids are the answer.
         let committed = self.fetch_from_store(&*authority, &table, &ids, columns)?;
         debug_assert_eq!(committed.row_ids, ids);
-        let own = self.own_matches(&def, value);
-        Ok(merge_batch(committed, &own, &table, columns))
+        let own = self.own_matches(&def, value)?;
+        merge_batch(
+            committed,
+            &own,
+            &table,
+            columns,
+            self.engine.blob_reader.as_ref(),
+        )
     }
 
     /// Values of `ids` (visible at `read_ts`) from the authority, typed.
@@ -485,7 +498,13 @@ impl Txn<'_> {
                     .into_batch()
                     .expect("a projected read")
             };
-            Ok(merge_batch(committed, &own, &def, columns))
+            merge_batch(
+                committed,
+                &own,
+                &def,
+                columns,
+                self.engine.blob_reader.as_ref(),
+            )
         })
     }
 
@@ -512,16 +531,37 @@ impl Txn<'_> {
         value: &Value,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
+        let table_def = self.table_def_unguarded(def.table)?;
         let position = def.bitmap_positions().first().expect(BITMAP).clone();
+        let reader = self.engine.blob_reader.as_ref();
+        // Filter by code (band) at the position, resolving out-of-row blobs when needed.
+        let mut committed = Vec::new();
+        for (rid, row) in self.scan_committed(&*self.reader_of(def.table), def.table)? {
+            let slot_val =
+                crate::blobs::resolve_slot_cow(&row, &table_def, position.column, reader)?;
+            if position.code_of(slot_val.as_ref()) == *value {
+                committed.push((rid, self.resolve_row(row)?));
+            }
+        }
+        let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
+        for ((wt, rid), op) in self
+            .writes
+            .range((def.table, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == def.table)
+        {
+            let next_op = match op {
+                WriteOp::Insert(r) => WriteOp::Insert(self.resolve_row(r.clone())?),
+                WriteOp::Update(r, l) => WriteOp::Update(self.resolve_row(r.clone())?, *l),
+                WriteOp::Patch(r, c, l, b) => {
+                    WriteOp::Patch(self.resolve_row(r.clone())?, c.clone(), *l, *b)
+                }
+                other => other.clone(),
+            };
+            resolved_writes.insert((*wt, *rid), next_op);
+        }
         let column = position.column.index();
-        // Filter by code (band) at the position.
-        let committed: Vec<(RowId, Row)> = self
-            .scan_committed(&*self.reader_of(def.table), def.table)?
-            .into_iter()
-            .filter(|(_, row)| position.code_of(&row.values()[column]) == *value) // slot: conformed
-            .collect();
-        Ok(overlay(committed, &self.writes, def.table, |row| {
-            // slot: own rows have the snapshot's slot count
+        Ok(overlay(committed, &resolved_writes, def.table, |row| {
+            // slot: own rows have the snapshot's slot count and resolved blobs
             position.code_of(&row.values()[column]) == *value
         }))
     }
@@ -529,8 +569,39 @@ impl Txn<'_> {
     /// The facet counts computed from the row store: the reference and fallback path.
     pub(crate) fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let committed = self.scan_committed(&*self.reader_of(def.table), def.table)?;
-        let rows = overlay(committed, &self.writes, def.table, |_| true);
-        Ok(facets(&rows, def.bitmap_positions().first().expect(BITMAP)))
+        let position = def.bitmap_positions().first().expect(BITMAP).clone();
+        let reader = self.engine.blob_reader.as_ref();
+        let cols = [position.column];
+        let mut committed = Vec::new();
+        for (rid, row) in self.scan_committed(&*self.reader_of(def.table), def.table)? {
+            let resolved = crate::blobs::resolve_row_slots(&row, &cols, reader)?.into_owned();
+            committed.push((rid, resolved));
+        }
+        let mut resolved_writes: BTreeMap<(rizzdb_core::TableId, RowId), WriteOp> = BTreeMap::new();
+        for ((wt, rid), op) in self
+            .writes
+            .range((def.table, RowId::new(0))..)
+            .take_while(|((wt, _), _)| *wt == def.table)
+        {
+            let next_op = match op {
+                WriteOp::Insert(r) => {
+                    WriteOp::Insert(crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned())
+                }
+                WriteOp::Update(r, l) => WriteOp::Update(
+                    crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned(),
+                    *l,
+                ),
+                WriteOp::Patch(r, c, l, b) => WriteOp::Patch(
+                    crate::blobs::resolve_row_slots(r, &cols, reader)?.into_owned(),
+                    c.clone(),
+                    *l,
+                    *b,
+                ),
+                other => other.clone(),
+            };
+            resolved_writes.insert((*wt, *rid), next_op);
+        }
+        let rows = overlay(committed, &resolved_writes, def.table, |_| true);
+        Ok(facets(&rows, &position))
     }
 }

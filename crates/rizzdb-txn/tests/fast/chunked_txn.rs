@@ -230,6 +230,9 @@ fn chunked_commit_exceeds_max_record_and_rejects_oversized_single_row() {
     let vfs = Arc::new(SimVfs::new(8103));
     let mut cfg = EngineConfig::default();
     cfg.write_set_spill_bytes = 2 * 1024 * 1024;
+    // Keep values inline in this test so it specifically exercises chunked WAL framing
+    // (`MAX_CHUNK` rejection and multi-chunk `> MAX_RECORD` commits; `ADR-0081`).
+    cfg.inline_value_threshold = 8 * 1024 * 1024;
     cfg.row_storage = RowStorage::Lsm;
     cfg.lsm = cfg.lsm.with_memtable_bytes(4 * 1024 * 1024);
     cfg.durable.preallocate = false;

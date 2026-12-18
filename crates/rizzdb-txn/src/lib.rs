@@ -43,6 +43,7 @@ pub mod authority;
 mod backup;
 mod batch_stream;
 mod bitmap_segments;
+pub(crate) mod blobs;
 mod build;
 mod bulk_load;
 mod catalog;
@@ -605,6 +606,10 @@ pub struct EngineInner {
     pub(crate) fts: fts::FtsStore,
     /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
     pub(crate) json_bitmaps: json_bitmap::JsonBitmapStore,
+    /// Engine-wide catalog of committed `.blb` out-of-row blob files (`ADR-0089`).
+    pub(crate) blobs: std::sync::Arc<blobs::BlobCatalog>,
+    /// Shared out-of-row blob reader backed by the engine's `CheckedVfs` (`ADR-0089`).
+    pub(crate) blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     /// Sharded in-memory row-lock table (`ADR-0082`).
     pub(crate) row_locks: std::sync::Arc<lock_table::RowLockTable>,
     /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
@@ -1333,8 +1338,21 @@ impl EngineInner {
                 if batch.is_empty() {
                     return Ok(());
                 }
-                let prep = self.bitmap_segments.prepare_for_writes(
+                let resolved = crate::blobs::resolve_write_ops_for_cols(
                     batch,
+                    |tid| {
+                        let mut cols = Vec::new();
+                        for live in self.bitmap_segments.indexes_of_table(tid) {
+                            cols.extend(live.def.bitmap_positions().iter().map(|p| p.column));
+                        }
+                        cols.sort();
+                        cols.dedup();
+                        cols
+                    },
+                    self.blob_reader.as_ref(),
+                )?;
+                let prep = self.bitmap_segments.prepare_for_writes(
+                    resolved.as_ref().unwrap_or(batch),
                     prev_ts,
                     |tid| {
                         ch.defs
@@ -1459,8 +1477,23 @@ impl EngineInner {
                 if batch.is_empty() {
                     return Ok(());
                 }
-                let prep = self.json_bitmaps.prepare_for_writes(
+                let resolved = crate::blobs::resolve_write_ops_for_cols(
                     batch,
+                    |tid| {
+                        let mut cols: Vec<_> = self
+                            .json_bitmaps
+                            .indexes_of(tid)
+                            .into_iter()
+                            .map(|ix| ix.column)
+                            .collect();
+                        cols.sort();
+                        cols.dedup();
+                        cols
+                    },
+                    self.blob_reader.as_ref(),
+                )?;
+                let prep = self.json_bitmaps.prepare_for_writes(
+                    resolved.as_ref().unwrap_or(batch),
                     prev_ts,
                     |tid| {
                         ch.defs
@@ -1559,8 +1592,21 @@ impl EngineInner {
                 if batch.is_empty() {
                     return Ok(());
                 }
-                let prep = self.fts.prepare_for_writes(
+                let resolved = crate::blobs::resolve_write_ops_for_cols(
                     batch,
+                    |tid| {
+                        let mut cols = Vec::new();
+                        for ix in self.fts.indexes_of(tid) {
+                            cols.extend(ix.columns.iter().copied());
+                        }
+                        cols.sort();
+                        cols.dedup();
+                        cols
+                    },
+                    self.blob_reader.as_ref(),
+                )?;
+                let prep = self.fts.prepare_for_writes(
+                    resolved.as_ref().unwrap_or(batch),
                     prev_ts,
                     |tid| {
                         ch.defs
@@ -1644,7 +1690,8 @@ impl EngineInner {
             }
             let def = &ch.defs[&t];
             let (m, _, image, _) =
-                crate::txn::commit::build_chunk_mutation(t, id, op, def, &[], &ch.indexes);
+                crate::txn::commit::build_chunk_mutation(t, id, op, def, &[], &ch.indexes, None)
+                    .expect("empty ixs never reads blobs");
             mutations.push(m);
             images.push(image);
             if mutations.len() >= REP_BATCH_ROWS {
@@ -1754,8 +1801,15 @@ impl EngineInner {
                     .get(&t)
                     .expect("engine bug: chunked commit missing TableDef");
                 let ixs = ch.ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
-                let (m, prev, image, delta) =
-                    crate::txn::commit::build_chunk_mutation(t, id, op, def, ixs, &ch.indexes);
+                let (m, prev, image, delta) = crate::txn::commit::build_chunk_mutation(
+                    t,
+                    id,
+                    op,
+                    def,
+                    ixs,
+                    &ch.indexes,
+                    Some(self.blob_reader.as_ref()),
+                )?;
                 mutations.push(m);
                 prevs.push(prev);
                 images.push(image);

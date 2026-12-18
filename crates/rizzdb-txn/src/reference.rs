@@ -206,7 +206,13 @@ impl Versions {
     /// `old` the live version's entry (`None` for an insert), `new` the after-image's (`None`
     /// for a delete), and no delta where the two are equal. Live commits and replay both apply
     /// here, so a replay that builds other deltas than the commit fails.
-    fn check_index_deltas(&self, def: &TableDef, commit_ts: Timestamp, a: &Applied<'_>) {
+    fn check_index_deltas(
+        &self,
+        def: &TableDef,
+        commit_ts: Timestamp,
+        a: &Applied<'_>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) {
         let id = a.mutation.row_id;
         let live = self
             .rows
@@ -218,8 +224,22 @@ impl Versions {
             .iter()
             .filter(|(_, idx)| idx.created < commit_ts)
             .filter_map(|(&index, idx)| {
-                let old = live.map(|r| idx.entry_of(r, id));
-                let new = a.row.map(|r| idx.entry_of(r, id));
+                let old = live.map(|r| match blobs {
+                    Some(b) => {
+                        let resolved = crate::blobs::resolve_row_slots(r, &idx.columns, b)
+                            .expect("blob readable during ref index check");
+                        idx.entry_of(resolved.as_ref(), id)
+                    }
+                    None => idx.entry_of(r, id),
+                });
+                let new = a.row.map(|r| match blobs {
+                    Some(b) => {
+                        let resolved = crate::blobs::resolve_row_slots(r, &idx.columns, b)
+                            .expect("blob readable during ref index check");
+                        idx.entry_of(resolved.as_ref(), id)
+                    }
+                    None => idx.entry_of(r, id),
+                });
                 (old != new).then_some(IndexDelta { index, old, new })
             })
             .collect();
@@ -327,6 +347,14 @@ impl Versions {
     }
 }
 
+struct OptBlobReader(Option<std::sync::Arc<dyn rizzdb_core::BlobReader>>);
+
+impl std::fmt::Debug for OptBlobReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
+}
+
 /// The P0 version map as a table storage (ADR-0024 traits).
 #[derive(Debug)]
 pub(crate) struct RefAuthority {
@@ -338,6 +366,8 @@ pub(crate) struct RefAuthority {
     /// Items per lock hold of the chunked reads (keys of a key range, ids of a `multi_get`;
     /// `TestHooks::work_batch`).
     batch: usize,
+    /// Shared out-of-row blob reader for projected/filtered scans (`ADR-0089`).
+    blob_reader: OptBlobReader,
     /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
     /// test, which commits a record breaking them on purpose; always on without `testing`).
     #[cfg(feature = "testing")]
@@ -370,6 +400,7 @@ impl RefAuthority {
             locks,
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
+            blob_reader: OptBlobReader(None),
             #[cfg(feature = "testing")]
             apply_checks: true,
             created_at,
@@ -390,6 +421,12 @@ impl RefAuthority {
             #[cfg(feature = "testing")]
             schema_changes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the engine's out-of-row blob reader (`ADR-0089`).
+    pub fn with_blob_reader(mut self, reader: std::sync::Arc<dyn rizzdb_core::BlobReader>) -> Self {
+        self.blob_reader = OptBlobReader(Some(reader));
+        self
     }
 
     /// Walks at most `batch` keys per lock hold in `scan_key_range` (tests lower it).
@@ -912,6 +949,10 @@ impl ChunkSource for RefAuthority {
     fn batch(&self) -> usize {
         self.batch
     }
+
+    fn blob_reader(&self) -> Option<std::sync::Arc<dyn rizzdb_core::BlobReader>> {
+        self.blob_reader.0.clone()
+    }
 }
 
 impl ApplySink for RefAuthority {
@@ -941,7 +982,12 @@ impl ApplySink for RefAuthority {
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         for (id, chain) in &v.rows {
             for row in chain.iter().filter_map(|version| version.row.as_ref()) {
-                idx.entries.insert(idx.entry_of(row, *id));
+                if let Some(b) = self.blob_reader.0.as_deref() {
+                    let resolved = crate::blobs::resolve_row_slots(row, &idx.columns, b)?;
+                    idx.entries.insert(idx.entry_of(resolved.as_ref(), *id));
+                } else {
+                    idx.entries.insert(idx.entry_of(row, *id));
+                }
             }
         }
         v.indexes.insert(def.id, idx);
@@ -1003,7 +1049,7 @@ impl ApplySink for RefAuthority {
                 v.check_record_rules(&self.def, applied);
             }
             if cfg!(debug_assertions) {
-                v.check_index_deltas(&self.def, commit_ts, applied);
+                v.check_index_deltas(&self.def, commit_ts, applied, self.blob_reader.0.as_deref());
             }
             // The after-image (a put's row or a patch's image); a patch keeps its key.
             debug_assert!(
@@ -1138,6 +1184,22 @@ impl Gc for RefAuthority {
         self.locks
             .read(&self.versions, LockClass::Authority)
             .live_bytes
+    }
+
+    fn collect_live_blob_ids(
+        &self,
+        out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
+    ) {
+        let v = self.locks.read(&self.versions, LockClass::Authority);
+        for chain in v.rows.values() {
+            for ver in chain {
+                if let Some(row) = &ver.row {
+                    for fid in row.blob_file_ids() {
+                        out.insert(rizzdb_log::files::FileId(fid));
+                    }
+                }
+            }
+        }
     }
 
     fn retained_values(

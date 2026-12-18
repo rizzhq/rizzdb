@@ -6,10 +6,11 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    CatalogVersion, CheckConstraint, Column, ColumnDef, ColumnId, ColumnTypeBound, DataType, Date,
-    Decimal, F64, IndexDef, IndexId, IndexKind, Json, MAX_KEY_COLUMNS, Physical, Row, RowId,
-    SchemaChange, TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp,
-    TimestampMicros, TxnId, Value, ValueRange,
+    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, CatalogVersion, CheckConstraint, Column,
+    ColumnDef, ColumnId, ColumnTypeBound, DataType, Date, Decimal, F64, IndexDef, IndexId,
+    IndexKind, Json, MAX_KEY_COLUMNS, MAX_VALUE_BYTES, Physical, Row, RowId, SchemaChange,
+    TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp, TimestampMicros,
+    TxnId, Value, ValueRange,
 };
 
 use crate::record::{
@@ -387,11 +388,83 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
     })
 }
 
+/// Value tag for an out-of-row [`Value::Text`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_TEXT: u8 = 11;
+/// Value tag for an out-of-row [`Value::Json`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_JSON: u8 = 12;
+/// Value tag for an out-of-row [`Value::Bytes`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_BYTES: u8 = 13;
+
+/// Encodes an out-of-row blob reference (`1 + 24` bytes, `ADR-0089`).
+pub fn put_blob_ref(w: &mut Writer, kind: BlobKind, bref: BlobRef) {
+    w.u8(kind.codec_tag());
+    w.raw(&bref.encode());
+}
+
+/// Decodes a 24-byte [`BlobRef`] body (after its tag byte) and checks its structural bounds.
+pub fn get_blob_ref(r: &mut Reader<'_>) -> DecodeResult<BlobRef> {
+    let raw = r.bytes(BLOB_REF_LEN)?;
+    let bref = BlobRef::decode(raw).ok_or_else(|| "invalid blob ref bytes".to_owned())?;
+    if bref.file_id == 0 {
+        return Err("blob ref file_id 0 is invalid".to_owned());
+    }
+    if bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
+        return Err(format!("blob ref len {} out of bounds", bref.len));
+    }
+    Ok(bref)
+}
+
+/// Decodes one value, resolving an out-of-row blob tag (`11..=13`) through `blobs` when present.
+pub fn get_value_or_blob(
+    r: &mut Reader<'_>,
+    blobs: Option<&dyn BlobReader>,
+) -> DecodeResult<Value> {
+    if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+        r.pos += 1;
+        let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
+        let bref = get_blob_ref(r)?;
+        let reader = blobs.ok_or_else(|| {
+            format!(
+                "out-of-row blob ref (file {}, offset {}) encountered without a BlobReader",
+                bref.file_id, bref.offset
+            )
+        })?;
+        return reader.read_blob(kind, bref).map_err(|e| e.to_string());
+    }
+    get_value(r)
+}
+
+/// Scans an encoded row and appends every referenced out-of-row `.blb` `file_id` into `out`.
+pub fn collect_blob_ids_from_row_bytes(r: &mut Reader<'_>, out: &mut Vec<u64>) -> DecodeResult<()> {
+    let n = r.count(1)?;
+    for _ in 0..n {
+        if let Some(&(TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+            r.pos += 1;
+            let bref = get_blob_ref(r)?;
+            out.push(bref.file_id);
+        } else {
+            pass_value(r)?;
+        }
+    }
+    Ok(())
+}
+
 /// Encodes a row.
 pub fn put_row(w: &mut Writer, row: &Row) {
-    w.len(row.values().len());
-    for v in row.values() {
-        put_value(w, v);
+    let values = row.values();
+    w.len(values.len());
+    if !row.has_blobs() {
+        for v in values {
+            put_value(w, v);
+        }
+        return;
+    }
+    for (idx, v) in values.iter().enumerate() {
+        if let Some((kind, bref)) = row.blob_at(idx) {
+            put_blob_ref(w, kind, bref);
+        } else {
+            put_value(w, v);
+        }
     }
 }
 
@@ -419,16 +492,45 @@ pub fn value_len(v: &Value) -> usize {
 /// The length [`put_row`] writes for `row`, without encoding it (retained and live
 /// bytes are measured in encoded sizes).
 pub fn row_len(row: &Row) -> usize {
-    4 + row.values().iter().map(value_len).sum::<usize>()
+    let values = row.values();
+    if !row.has_blobs() {
+        return 4 + values.iter().map(value_len).sum::<usize>();
+    }
+    4 + values
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            if row.blob_at(idx).is_some() {
+                1 + BLOB_REF_LEN
+            } else {
+                value_len(v)
+            }
+        })
+        .sum::<usize>()
 }
 
 /// Decodes a row.
 pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
     let n = r.count(1)?;
-    let values = (0..n)
-        .map(|_| get_value(r))
-        .collect::<DecodeResult<Vec<_>>>()?;
-    Ok(Row::new(values))
+    let mut values = Vec::with_capacity(n);
+    let mut blobs: Vec<(u16, BlobKind, BlobRef)> = Vec::new();
+    for slot in 0..n {
+        if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES)) = r.data.get(r.pos) {
+            r.pos += 1;
+            let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
+            let bref = get_blob_ref(r)?;
+            let slot_u16 = u16::try_from(slot).map_err(|_| "blob slot exceeds u16::MAX")?;
+            values.push(Value::Null);
+            blobs.push((slot_u16, kind, bref));
+        } else {
+            values.push(get_value(r)?);
+        }
+    }
+    if blobs.is_empty() {
+        Ok(Row::new(values))
+    } else {
+        Ok(Row::with_blobs(values, blobs))
+    }
 }
 
 /// Heap bytes of an `Arc<str>` of `len` bytes (counts, then the bytes, padded to 8): what a
@@ -491,6 +593,10 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             }
             Decimal::new(units, scale).map_err(|e| e.to_string())?;
             0
+        }
+        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => {
+            let _ = get_blob_ref(r)?;
+            32
         }
         t => return Err(format!("invalid value tag {t}")),
     })
@@ -631,6 +737,10 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 18;
             return Ok(());
         }
+        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES)) if rest > BLOB_REF_LEN => {
+            r.pos = p + 1 + BLOB_REF_LEN;
+            return Ok(());
+        }
         _ => {}
     }
     let n = match r.u8()? {
@@ -641,6 +751,7 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         6 => 9,
         7 => 4,
         10 => 17,
+        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => BLOB_REF_LEN,
         t => return Err(format!("invalid value tag {t}")),
     };
     r.bytes(n)?;
@@ -661,8 +772,18 @@ pub fn get_walked_row_slots(
     r: &mut Reader<'_>,
     slots: &[usize],
 ) -> DecodeResult<Vec<Option<Value>>> {
+    get_walked_row_slots_with_blobs(r, slots, None)
+}
+
+/// Like [`get_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
+/// requested slots.
+pub fn get_walked_row_slots_with_blobs(
+    r: &mut Reader<'_>,
+    slots: &[usize],
+    blobs: Option<&dyn BlobReader>,
+) -> DecodeResult<Vec<Option<Value>>> {
     let mut out = Vec::with_capacity(slots.len());
-    get_walked_row_slots_into(r, slots, &mut out)?;
+    get_walked_row_slots_into_with_blobs(r, slots, &mut out, blobs)?;
     Ok(out)
 }
 
@@ -676,6 +797,17 @@ pub fn get_walked_row_slots_into(
     slots: &[usize],
     out: &mut Vec<Option<Value>>,
 ) -> DecodeResult<()> {
+    get_walked_row_slots_into_with_blobs(r, slots, out, None)
+}
+
+/// Like [`get_walked_row_slots_into`], resolving out-of-row blob references via `blobs` only for
+/// requested slots.
+pub fn get_walked_row_slots_into_with_blobs(
+    r: &mut Reader<'_>,
+    slots: &[usize],
+    out: &mut Vec<Option<Value>>,
+    blobs: Option<&dyn BlobReader>,
+) -> DecodeResult<()> {
     let n = r.count(1)?;
     out.clear();
     out.resize(slots.len(), None);
@@ -684,7 +816,7 @@ pub fn get_walked_row_slots_into(
     };
     for slot in 0..n.min(last + 1) {
         if slots.contains(&slot) {
-            let v = get_value(r)?;
+            let v = get_value_or_blob(r, blobs)?;
             for (o, s) in out.iter_mut().zip(slots) {
                 if *s == slot {
                     *o = Some(v.clone());
@@ -705,6 +837,7 @@ fn push_walked_value(
     cols: &mut [Column],
     first: usize,
     dups: &[(usize, usize)],
+    blobs: Option<&dyn BlobReader>,
 ) -> DecodeResult<()> {
     let data = r.data;
     let p = r.pos;
@@ -785,7 +918,7 @@ fn push_walked_value(
         }
         _ => {}
     }
-    let v = get_value(r)?;
+    let v = get_value_or_blob(r, blobs)?;
     cols[first].try_push(&v)?;
     for &(_, c) in dups {
         cols[c].try_push(&v)?;
@@ -842,6 +975,17 @@ pub fn eval_walked_row_filters(
     r: &mut Reader<'_>,
     filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
     evals: &mut u64,
+) -> DecodeResult<bool> {
+    eval_walked_row_filters_with_blobs(r, filters, evals, None)
+}
+
+/// Like [`eval_walked_row_filters`], resolving out-of-row blob references via `blobs` only for
+/// filtered slots.
+pub fn eval_walked_row_filters_with_blobs(
+    r: &mut Reader<'_>,
+    filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
+    evals: &mut u64,
+    blobs: Option<&dyn BlobReader>,
 ) -> DecodeResult<bool> {
     let n = r.count(1)?;
     let mut slot = 0usize;
@@ -968,7 +1112,7 @@ pub fn eval_walked_row_filters(
                     }
                     ok
                 } else {
-                    let v = get_value(r)?;
+                    let v = get_value_or_blob(r, blobs)?;
                     for item in &filters[f..end] {
                         let expected = item.1.expected_type();
                         if v != Value::Null && !expected.admits(&v) {
@@ -989,7 +1133,7 @@ pub fn eval_walked_row_filters(
                 }
             }
             _ => {
-                let v = get_value(r)?;
+                let v = get_value_or_blob(r, blobs)?;
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
                     if v != Value::Null && !expected.admits(&v) {
@@ -1032,6 +1176,18 @@ pub fn append_walked_row_slots(
     cols: &mut [Column],
     missing: &mut Vec<usize>,
 ) -> DecodeResult<()> {
+    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None)
+}
+
+/// Like [`append_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
+/// requested slots.
+pub fn append_walked_row_slots_with_blobs(
+    r: &mut Reader<'_>,
+    wanted: &[(usize, usize)],
+    cols: &mut [Column],
+    missing: &mut Vec<usize>,
+    blobs: Option<&dyn BlobReader>,
+) -> DecodeResult<()> {
     let n = r.count(1)?;
     let mut slot = 0;
     let mut w = 0;
@@ -1045,7 +1201,7 @@ pub fn append_walked_row_slots(
         while end < wanted.len() && wanted[end].0 == want {
             end += 1;
         }
-        push_walked_value(r, cols, first, &wanted[w + 1..end])?;
+        push_walked_value(r, cols, first, &wanted[w + 1..end], blobs)?;
         slot += 1;
         w = end;
     }

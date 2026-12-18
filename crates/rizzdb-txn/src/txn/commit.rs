@@ -190,7 +190,7 @@ impl<'e> Txn<'e> {
 
     /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
-    pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+    pub fn commit_traced(mut self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
         // ADR-0039 decision 3 (point 1 of 3): after the close every commit returns
         // `Closed` with nothing written, and no stall help runs.
         if let Err(e) = self.engine.close.check() {
@@ -210,16 +210,19 @@ impl<'e> Txn<'e> {
         if self.spilled.is_some() || self.writes_bytes > rizzdb_log::wal::MAX_RECORD {
             return self.commit_chunked();
         }
+        if let Err(e) = self.finish_staged_blobs() {
+            return (Err(e), None);
+        }
         // The commit pipeline (ADR-0023): `prepare`
         // outside the commit section; the sequence step in it (validate, append unsynced,
         // record the keys, advance `assigned_ts`, queue); then outside it the wait for
         // durability and visibility, publishing what is ready under the section.
         // `prepare` fails before the commit mutex is taken and before anything is written
         // so the error is returned as is and nothing is poisoned.
-        let engine = &*self.engine;
         // Track where a commit spends its time (measurement only).
+        let locks_enabled = self.engine.locks.enabled();
         #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
-        let now = || engine.locks.enabled().then(std::time::Instant::now);
+        let now = || locks_enabled.then(std::time::Instant::now);
         let started = now();
         let mut prepared = match self.prepare() {
             Ok(prepared) => prepared,
@@ -229,7 +232,7 @@ impl<'e> Txn<'e> {
         let written_ids: BTreeSet<TableId> = prepared.tables.iter().map(|t| t.id).collect();
         // The written LSM tables, whose storage tasks this commit
         // wakes after publishing if a memtable froze (only with background maintenance).
-        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
+        let written: Vec<crate::table::LsmStorage> = if self.engine.tasks.executor.is_some() {
             prepared
                 .tables
                 .iter()
@@ -238,60 +241,31 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
+        let mut staged_blobs = self.staged_blobs.take();
         let mut section = loop {
-            let section = match crate::commit_fence::CommitFence::enter_txn(engine) {
+            let section = match crate::commit_fence::CommitFence::enter_txn(&self.engine) {
                 Ok(section) => section,
                 Err(e) => return (Err(e), None),
             };
-            if engine
+            let need_derived_retry = self
+                .engine
                 .bitmap_segments
                 .has_unprepared_indexes(&written_ids, &prepared.bitmap_deltas)
-            {
+                || self
+                    .engine
+                    .json_bitmaps
+                    .has_unprepared_indexes(&written_ids, &prepared.jbm_deltas.prepared_indexes)
+                || self
+                    .engine
+                    .fts
+                    .has_unprepared_indexes(&written_ids, &prepared.fts_deltas.prepared_indexes);
+            if need_derived_retry {
                 drop(section);
-                match engine.bitmap_segments.prepare_for_writes(
-                    &self.writes,
-                    self.snapshot.read_ts,
-                    |tid| self.table_def_unguarded(tid),
-                    |tid| Ok(self.reader_of(tid)),
-                ) {
-                    Ok(deltas) => {
-                        prepared.bitmap_deltas = deltas;
-                        continue;
-                    }
-                    Err(e) => return (Err(e), None),
-                }
-            }
-            if engine
-                .json_bitmaps
-                .has_unprepared_indexes(&written_ids, &prepared.jbm_deltas.prepared_indexes)
-            {
-                drop(section);
-                match engine.json_bitmaps.prepare_for_writes(
-                    &self.writes,
-                    self.snapshot.read_ts,
-                    |tid| self.table_def_unguarded(tid),
-                    |tid| Ok(self.reader_of(tid)),
-                ) {
-                    Ok(deltas) => {
-                        prepared.jbm_deltas = deltas;
-                        continue;
-                    }
-                    Err(e) => return (Err(e), None),
-                }
-            }
-            if engine
-                .fts
-                .has_unprepared_indexes(&written_ids, &prepared.fts_deltas.prepared_indexes)
-            {
-                drop(section);
-                match engine.fts.prepare_for_writes(
-                    &self.writes,
-                    self.snapshot.read_ts,
-                    |tid| self.table_def_unguarded(tid),
-                    |tid| Ok(self.reader_of(tid)),
-                ) {
-                    Ok(deltas) => {
-                        prepared.fts_deltas = deltas;
+                match self.prepare_derived_indexes() {
+                    Ok((bm, fts, jbm)) => {
+                        prepared.bitmap_deltas = bm;
+                        prepared.fts_deltas = fts;
+                        prepared.jbm_deltas = jbm;
                         continue;
                     }
                     Err(e) => return (Err(e), None),
@@ -301,8 +275,8 @@ impl<'e> Txn<'e> {
         };
         let entered_at = now();
         let trace = CommitTrace {
-            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
-            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
+            assigned: Timestamp::new(self.engine.commit.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(self.engine.commit.visible_ts.load(Ordering::Acquire)),
         };
         let record = match self.validate_and_assign(
             &mut section,
@@ -333,12 +307,14 @@ impl<'e> Txn<'e> {
             prepared.bitmap_deltas,
             prepared.fts_deltas,
             prepared.jbm_deltas,
+            staged_blobs.as_mut(),
         ) {
             return (Err(e), Some(trace));
         }
         drop(section);
         let sequenced_at = now();
         let times = std::cell::Cell::new(Default::default());
+        let engine = &*self.engine;
         let visible = engine.await_visible(commit_ts, started.map(|_| &times));
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
             (started, prepared_at, entered_at, sequenced_at)
@@ -486,9 +462,24 @@ impl<'e> Txn<'e> {
                 }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
+            let resolved_after = match after {
+                Some(row) if row.has_blobs() => {
+                    let ix_cols: Vec<rizzdb_core::ColumnId> = ixs
+                        .iter()
+                        .flat_map(|ix| ix.columns().iter().copied())
+                        .collect();
+                    Some(crate::blobs::resolve_row_slots(
+                        row,
+                        &ix_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?)
+                }
+                _ => None,
+            };
+            let after_ref = resolved_after.as_deref().or(after);
             let mut row_deltas =
                 self.indexes
-                    .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples);
+                    .deltas(ixs, self.def_of(*t)?, *id, after_ref, &mut tuples);
             for d in &row_deltas {
                 if let Some(new) = &d.new {
                     rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
@@ -575,13 +566,22 @@ impl<'e> Txn<'e> {
             }
 
             let mut proj_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
+            let mut all_derived_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
             for live in &bm_ixs {
                 for p in live.def.bitmap_positions() {
                     proj_cols.push(p.column);
+                    all_derived_cols.push(p.column);
                 }
+            }
+            for (ix, _) in &ready_fts {
+                all_derived_cols.extend(ix.columns.iter().copied());
             }
             for ix in &fallback_fts {
                 proj_cols.extend(ix.columns.iter().copied());
+                all_derived_cols.extend(ix.columns.iter().copied());
+            }
+            for ix in &jbm_ixs {
+                all_derived_cols.push(ix.column);
             }
             let has_jbm_update = !jbm_ixs.is_empty()
                 && ops
@@ -594,7 +594,10 @@ impl<'e> Txn<'e> {
             }
             proj_cols.sort();
             proj_cols.dedup();
+            all_derived_cols.sort();
+            all_derived_cols.dedup();
 
+            let blob_reader = self.engine.blob_reader.as_ref();
             let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
             if !proj_cols.is_empty() {
                 let mut need_old: Vec<RowId> = Vec::new();
@@ -604,13 +607,14 @@ impl<'e> Txn<'e> {
                         WriteOp::Update(..) => need_old.push(rid),
                         WriteOp::Delete(..) => {
                             if let Some(row) = self.delete_preimages.get(&(table_id, rid)) {
-                                old_by_row.insert(
-                                    rid,
-                                    proj_cols
-                                        .iter()
-                                        .map(|&c| row.slot(&def, c).clone())
-                                        .collect(),
-                                );
+                                let mut vals = Vec::with_capacity(proj_cols.len());
+                                for &c in &proj_cols {
+                                    vals.push(
+                                        crate::blobs::resolve_slot_cow(row, &def, c, blob_reader)?
+                                            .into_owned(),
+                                    );
+                                }
+                                old_by_row.insert(rid, vals);
                             } else {
                                 need_old.push(rid);
                             }
@@ -645,10 +649,56 @@ impl<'e> Txn<'e> {
                 }
             }
 
+            // Resolve any out-of-row blobs on derived-indexed columns in `ops` (zero-copy when
+            // no indexed slot is externalized).
+            let any_indexed_blob = ops.iter().any(|(_, op)| {
+                let row = match op {
+                    WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
+                    WriteOp::Delete(..) | WriteOp::Cancelled => return false,
+                };
+                row.has_blobs()
+                    && all_derived_cols
+                        .iter()
+                        .any(|c| row.blob_at(c.index()).is_some())
+            });
+            let resolved_owned: Vec<(RowId, WriteOp)> = if any_indexed_blob {
+                let mut v = Vec::with_capacity(ops.len());
+                for &(rid, op) in &ops {
+                    let resolved = match op {
+                        WriteOp::Insert(r) => WriteOp::Insert(
+                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
+                                .into_owned(),
+                        ),
+                        WriteOp::Update(r, len) => WriteOp::Update(
+                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
+                                .into_owned(),
+                            *len,
+                        ),
+                        WriteOp::Patch(r, changed, len, base) => WriteOp::Patch(
+                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
+                                .into_owned(),
+                            changed.clone(),
+                            *len,
+                            *base,
+                        ),
+                        other => other.clone(),
+                    };
+                    v.push((rid, resolved));
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let effective_ops: Vec<(RowId, &WriteOp)> = if any_indexed_blob {
+                resolved_owned.iter().map(|(rid, op)| (*rid, op)).collect()
+            } else {
+                ops
+            };
+
             if !bm_ixs.is_empty() {
                 self.engine.bitmap_segments.prepare_table_with_preimages(
                     &bm_ixs,
-                    &ops,
+                    &effective_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
@@ -659,7 +709,7 @@ impl<'e> Txn<'e> {
                 self.engine.fts.prepare_index_with_snapshot(
                     ix,
                     snap,
-                    &ops,
+                    &effective_ops,
                     &def,
                     &mut fts_deltas,
                 )?;
@@ -667,7 +717,7 @@ impl<'e> Txn<'e> {
             if !fallback_fts.is_empty() {
                 self.engine.fts.prepare_table_with_preimages(
                     &fallback_fts,
-                    &ops,
+                    &effective_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
@@ -677,7 +727,7 @@ impl<'e> Txn<'e> {
             if !jbm_ixs.is_empty() {
                 self.engine.json_bitmaps.prepare_table_with_preimages(
                     &jbm_ixs,
-                    &ops,
+                    &effective_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
@@ -968,6 +1018,7 @@ impl<'e> Txn<'e> {
         bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
         fts_deltas: crate::fts::PreparedFtsCommit,
         jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
+        staged_blobs: Option<&mut crate::blobs::StagedBlobs>,
     ) -> Result<()> {
         let engine = &*self.engine;
         // Review of items 3–4c, finding 5: one handle per table the record mutates, in
@@ -985,7 +1036,12 @@ impl<'e> Txn<'e> {
         );
         let commit_ts = record.commit_ts();
         match section.durable.append(&record) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(staged) = staged_blobs {
+                    staged.mark_handed_off();
+                    engine.blobs.record_committed(staged.entries_at(commit_ts));
+                }
+            }
             Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
             // An earlier WAL failure, nothing written: not sequenced (`Poisoned` before
             // sequencing).
@@ -994,6 +1050,9 @@ impl<'e> Txn<'e> {
                 return Err(Error::Poisoned);
             }
             Err(Error::CommitOutcomeUnknown) => {
+                if let Some(staged) = staged_blobs {
+                    staged.mark_handed_off();
+                }
                 engine.poison();
                 return Err(Error::CommitOutcomeUnknown);
             }
@@ -1074,6 +1133,9 @@ impl<'e> Txn<'e> {
         // Target encoded payload size per WAL chunk (3 MiB, safely below `MAX_CHUNK = 4 MiB`).
         const CHUNK_TARGET_BYTES: usize = 3 * 1024 * 1024;
 
+        if let Err(e) = self.finish_staged_blobs() {
+            return (Err(e), None);
+        }
         let engine = &*self.engine;
         if let Err(e) = self.enter() {
             return (Err(e), None);
@@ -1184,7 +1246,8 @@ impl<'e> Txn<'e> {
                 .entry(t)
                 .and_modify(|s| *s = (*s).max(next_seq))
                 .or_insert(next_seq);
-            let (m, _, _, _) = build_chunk_mutation(t, id, op, def, &[], &self.indexes);
+            let (m, _, _, _) = build_chunk_mutation(t, id, op, def, &[], &self.indexes, None)
+                .expect("empty ixs never reads blobs");
             chunk_mutations.push(m);
             chunk_bytes = chunk_bytes.saturating_add(est);
             true
@@ -1403,7 +1466,12 @@ impl<'e> Txn<'e> {
             .durable
             .append_txn_commit(&txn_commit, &max_seqs_slice)
         {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(staged) = self.staged_blobs.as_mut() {
+                    staged.mark_handed_off();
+                    engine.blobs.record_committed(staged.entries_at(commit_ts));
+                }
+            }
             Err(e @ Error::TransactionTooLarge { .. }) => {
                 return abort_and_return(section, wal_hold, e);
             }
@@ -1414,6 +1482,9 @@ impl<'e> Txn<'e> {
                 return (Err(Error::Poisoned), Some(trace));
             }
             Err(Error::CommitOutcomeUnknown) => {
+                if let Some(staged) = self.staged_blobs.as_mut() {
+                    staged.mark_handed_off();
+                }
                 engine.poison();
                 drop(section);
                 drop(wal_hold);
@@ -1498,6 +1569,15 @@ impl<'e> Txn<'e> {
 }
 
 /// Converts one `(TableId, RowId, WriteOp)` into its WAL `RowMutation`, optional `OwnedPrev`,
+/// Built mutation tuple returned by [`build_chunk_mutation`].
+pub(crate) type BuiltChunkMutation = (
+    RowMutation,
+    Option<OwnedPrev>,
+    Option<Row>,
+    Vec<crate::authority::IndexDelta>,
+);
+
+/// Builds one chunked WAL mutation along with its rollback-free `OwnedPrev` metadata,
 /// optional patch after-image, and ordered-index deltas (shared by chunked WAL prepare and
 /// chunked publish, `ADR-0081`).
 pub(crate) fn build_chunk_mutation(
@@ -1507,12 +1587,8 @@ pub(crate) fn build_chunk_mutation(
     def: &rizzdb_core::TableDef,
     ixs: &[OrderedIx],
     indexes: &rizzdb_index::ordered::TxnIndexes,
-) -> (
-    RowMutation,
-    Option<OwnedPrev>,
-    Option<Row>,
-    Vec<crate::authority::IndexDelta>,
-) {
+    blob_reader: Option<&dyn rizzdb_core::BlobReader>,
+) -> Result<BuiltChunkMutation> {
     let deltas = if ixs.is_empty() {
         Vec::new()
     } else {
@@ -1520,8 +1596,23 @@ pub(crate) fn build_chunk_mutation(
             WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
             WriteOp::Delete(..) | WriteOp::Cancelled => None,
         };
+        let resolved = match (new_row, blob_reader) {
+            (Some(r), Some(reader)) if r.has_blobs() => {
+                let mut cols = Vec::new();
+                for ix in ixs {
+                    for &c in ix.columns() {
+                        if !cols.contains(&c) {
+                            cols.push(c);
+                        }
+                    }
+                }
+                Some(crate::blobs::resolve_row_slots(r, &cols, reader)?)
+            }
+            (Some(r), _) => Some(std::borrow::Cow::Borrowed(r)),
+            (None, _) => None,
+        };
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
-        indexes.deltas(ixs, def, id, new_row, &mut tuples)
+        indexes.deltas(ixs, def, id, resolved.as_deref(), &mut tuples)
     };
     let prev = op.prev_len().map(|len| {
         let key = match &op {
@@ -1549,7 +1640,7 @@ pub(crate) fn build_chunk_mutation(
             unreachable!("Cancelled writes are filtered before build_chunk_mutation")
         }
     };
-    (
+    Ok((
         RowMutation {
             table: t,
             row_id: id,
@@ -1558,5 +1649,5 @@ pub(crate) fn build_chunk_mutation(
         prev,
         image,
         deltas,
-    )
+    ))
 }

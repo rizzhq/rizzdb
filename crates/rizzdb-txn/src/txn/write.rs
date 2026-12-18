@@ -49,7 +49,10 @@ pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
     match op {
         WriteOp::Delete(..) => MUTATION_HEADER,
         WriteOp::Insert(row) | WriteOp::Update(row, _) => {
-            MUTATION_HEADER + 4 + row.values().iter().map(value_bytes).sum::<usize>()
+            MUTATION_HEADER
+                + 4
+                + row.values().iter().map(value_bytes).sum::<usize>()
+                + row.blobs().len() * rizzdb_core::BLOB_REF_LEN
         }
         WriteOp::Patch(row, changed, ..) => {
             MUTATION_HEADER
@@ -85,12 +88,13 @@ impl<'e> Txn<'e> {
         {
             return Err(Error::TransactionTooLarge { size: next_mem });
         }
-        if let Some(cap) = self.engine.config.max_transaction_bytes
-            && next_total > cap
-        {
-            return Err(Error::TransactionTooLarge {
-                size: usize::try_from(next_total).unwrap_or(usize::MAX),
-            });
+        if let Some(cap) = self.engine.config.max_transaction_bytes {
+            let total_with_blobs = next_total.saturating_add(self.staged_blob_bytes());
+            if total_with_blobs > cap {
+                return Err(Error::TransactionTooLarge {
+                    size: usize::try_from(total_with_blobs).unwrap_or(usize::MAX),
+                });
+            }
         }
         Ok((next_mem, next_total))
     }
@@ -211,8 +215,18 @@ impl<'e> Txn<'e> {
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let (indexed, key) = checked?;
+        let def = self.def_of(t)?.clone();
+        let blob_mark = self.staged_blob_mark();
+        let (row, _) = self.externalize_row(&def, row)?;
         let op = WriteOp::Insert(row);
-        let (next_bytes, next_total) = self.check_write_budget(estimate_write_op_bytes(&op), 0)?;
+        let (next_bytes, next_total) =
+            match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.rollback_staged_blobs(blob_mark);
+                    return Err(e);
+                }
+            };
         let id = RowId::new(self.catalog_view().table(t).sink.allocate_sequence());
         self.record_fresh_insert_write(t, id, op, next_bytes, next_total);
         if let Some(key) = key {
@@ -277,9 +291,17 @@ impl<'e> Txn<'e> {
                 let indexed =
                     self.index_check_with(t, None, None, false, Some(&row), &authority, &ixs)?;
                 self.pin.check_live()?;
+                let blob_mark = self.staged_blob_mark();
+                let (row, _) = self.externalize_row(&def, row)?;
                 let op = WriteOp::Insert(row);
                 let (next_bytes, next_total) =
-                    self.check_write_budget(estimate_write_op_bytes(&op), 0)?;
+                    match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.rollback_staged_blobs(blob_mark);
+                            return Err(e);
+                        }
+                    };
                 let id = RowId::new(authority.sink.allocate_sequence());
                 self.record_fresh_insert_write(t, id, op, next_bytes, next_total);
                 if let Some(key) = key {
@@ -288,14 +310,24 @@ impl<'e> Txn<'e> {
                 self.indexes
                     .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             } else {
+                if let Some(key) = &key
+                    && self.get_own_key(t, key)?.is_some()
+                {
+                    self.pin.check_live()?;
+                    return Err(Error::DuplicateKey { table: t });
+                }
+                let blob_mark = self.staged_blob_mark();
+                let (row, _) = self.externalize_row(&def, row)?;
                 let op = WriteOp::Insert(row);
                 let (next_bytes, next_total) =
-                    self.check_write_budget(estimate_write_op_bytes(&op), 0)?;
+                    match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.rollback_staged_blobs(blob_mark);
+                            return Err(e);
+                        }
+                    };
                 if let Some(key) = key {
-                    if self.get_own_key(t, &key)?.is_some() {
-                        self.pin.check_live()?;
-                        return Err(Error::DuplicateKey { table: t });
-                    }
                     self.pin.check_live()?;
                     let id = RowId::new(authority.sink.allocate_sequence());
                     let own_table = self.own_keys.entry(t).or_default();
@@ -472,14 +504,22 @@ impl<'e> Txn<'e> {
                 rizzdb_core::LockWait::Wait,
             )?;
         }
+        let def = self.def_of(t)?.clone();
+        let blob_mark = self.staged_blob_mark();
+        let (row, _) = self.externalize_row(&def, row)?;
         let op = match prev_len {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
         };
         // A visible row's write is no `Delete`: a row without one enters the key count.
-        if !self.insert_write(t, id, op)?
-            && let Some(key) = key
-        {
+        let had_existing = match self.insert_write(t, id, op) {
+            Ok(b) => b,
+            Err(e) => {
+                self.rollback_staged_blobs(blob_mark);
+                return Err(e);
+            }
+        };
+        if !had_existing && let Some(key) = key {
             self.add_own_key(t, key, id);
         }
         self.indexes
@@ -521,6 +561,9 @@ impl<'e> Txn<'e> {
                 rizzdb_core::LockWait::Wait,
             )?;
         }
+        let def = self.def_of(t)?.clone();
+        let blob_mark = self.staged_blob_mark();
+        let (after, ext_slots) = self.externalize_row(&def, after)?;
         let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
         changed.sort_unstable();
         let existing = self.get_write(t, id)?;
@@ -528,15 +571,28 @@ impl<'e> Txn<'e> {
             (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
             (Some(WriteOp::Update(..)), Some(len), _) => WriteOp::Update(after, len),
             (Some(WriteOp::Patch(_, earlier, ..)), Some(len), Some(base)) => {
-                changed.extend(earlier);
-                changed.sort_unstable();
-                changed.dedup();
-                WriteOp::Patch(after, changed, len, base)
+                if !ext_slots.is_empty() {
+                    WriteOp::Update(after, len)
+                } else {
+                    changed.extend(earlier);
+                    changed.sort_unstable();
+                    changed.dedup();
+                    WriteOp::Patch(after, changed, len, base)
+                }
             }
-            (None, Some(len), Some(base)) => WriteOp::Patch(after, changed, len, base),
+            (None, Some(len), Some(base)) => {
+                if !ext_slots.is_empty() {
+                    WriteOp::Update(after, len)
+                } else {
+                    WriteOp::Patch(after, changed, len, base)
+                }
+            }
             (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
         };
-        self.insert_write(t, id, op)?;
+        if let Err(e) = self.insert_write(t, id, op) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
@@ -606,9 +662,26 @@ impl<'e> Txn<'e> {
             // slot: the current row is conformed to the snapshot's definition, which has `c`
             values[c.index()] = v.clone();
         }
-        let after = Row::new(values);
+        let after = if current.has_blobs() {
+            let kept: Vec<_> = current
+                .blobs()
+                .iter()
+                .copied()
+                .filter(|(slot, _, _)| {
+                    !changes.iter().any(|(c, _)| c.index() == usize::from(*slot))
+                })
+                .collect();
+            Row::with_blobs(values, kept)
+        } else {
+            Row::new(values)
+        };
+        let threshold = self.engine.config.inline_value_threshold;
+        let will_externalize = changes
+            .iter()
+            .any(|(_, v)| crate::blobs::blob_payload(v, threshold).is_some());
         let ixs = self.ordered_of(t)?;
         let skip_index = prev_len.is_some()
+            && !will_externalize
             && ixs.iter().all(|ix| {
                 !ix.unique
                     && !ix
@@ -707,7 +780,12 @@ impl<'e> Txn<'e> {
                 });
             }
         }
-        compute(current, new_vals)?;
+        let resolved_view = if current.has_blobs() {
+            Some(self.resolve_row(current.clone())?)
+        } else {
+            None
+        };
+        compute(resolved_view.as_ref().unwrap_or(current), new_vals)?;
         for (&c, v) in plan.changed.iter().zip(new_vals.iter()) {
             match v {
                 Value::Null if !plan.def.columns[c.index()].nullable => {
@@ -728,8 +806,25 @@ impl<'e> Txn<'e> {
         for (&c, v) in plan.changed.iter().zip(new_vals.iter()) {
             values[c.index()] = v.clone();
         }
-        let after = Row::new(values);
-        let indexed = if plan.skip_index && prev_len.is_some() {
+        let after = if current.has_blobs() {
+            let kept: Vec<_> = current
+                .blobs()
+                .iter()
+                .copied()
+                .filter(|(slot, _, _)| {
+                    !plan.changed.iter().any(|c| c.index() == usize::from(*slot))
+                })
+                .collect();
+            Row::with_blobs(values, kept)
+        } else {
+            Row::new(values)
+        };
+        let threshold = self.engine.config.inline_value_threshold;
+        let will_externalize = new_vals
+            .iter()
+            .any(|v| crate::blobs::blob_payload(v, threshold).is_some());
+        let skip_index = plan.skip_index && !will_externalize;
+        let indexed = if skip_index && prev_len.is_some() {
             IndexWrite::default()
         } else {
             let w = self.index_check_with(
@@ -746,6 +841,8 @@ impl<'e> Txn<'e> {
             }
             w
         };
+        let blob_mark = self.staged_blob_mark();
+        let (after, ext_slots) = self.externalize_row(&plan.def, after)?;
         let key = if had_write {
             None
         } else {
@@ -756,30 +853,45 @@ impl<'e> Txn<'e> {
             (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
             (Some(WriteOp::Update(..)), Some(len), _) => WriteOp::Update(after, len),
             (Some(WriteOp::Patch(_, earlier, ..)), Some(len), Some(base)) => {
-                let mut merged = plan.changed_sorted.clone();
-                merged.extend(earlier);
-                merged.sort_unstable();
-                merged.dedup();
-                WriteOp::Patch(after, merged, len, base)
+                if !ext_slots.is_empty() {
+                    WriteOp::Update(after, len)
+                } else {
+                    let mut merged = plan.changed_sorted.clone();
+                    merged.extend(earlier);
+                    merged.sort_unstable();
+                    merged.dedup();
+                    WriteOp::Patch(after, merged, len, base)
+                }
             }
             (None, Some(len), Some(base)) => {
-                WriteOp::Patch(after, plan.changed_sorted.clone(), len, base)
+                if !ext_slots.is_empty() {
+                    WriteOp::Update(after, len)
+                } else {
+                    WriteOp::Patch(after, plan.changed_sorted.clone(), len, base)
+                }
             }
             (op, _, _) => unreachable!("engine bug: batch column update over {op:?}"),
         };
-        if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
-            self.lock_row(
+        if prev_len.is_some()
+            && !self.engine.config.test_skip_dml_row_locks()
+            && let Err(e) = self.lock_row(
                 plan.t,
                 id,
                 rizzdb_core::LockMode::Exclusive,
                 rizzdb_core::LockWait::Wait,
-            )?;
+            )
+        {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
         }
-        self.insert_write(plan.t, id, op)?;
+        if let Err(e) = self.insert_write(plan.t, id, op) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
         if let Some(key) = key {
             self.add_own_key(plan.t, key, id);
         }
-        if !plan.skip_index || prev_len.is_none() {
+        if !skip_index || prev_len.is_none() {
             self.indexes
                 .record_with_undo(plan.t, id, indexed, !self.savepoints.is_empty());
         }
@@ -819,8 +931,22 @@ impl<'e> Txn<'e> {
                     )?;
                 }
                 let indexed = if !ixs.is_empty() && !self.indexes.has_old(t, id) {
+                    let ix_cols: Vec<ColumnId> = ixs
+                        .iter()
+                        .flat_map(|ix| ix.columns().iter().copied())
+                        .collect();
+                    let cur_resolved = crate::blobs::resolve_row_slots(
+                        current,
+                        &ix_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?;
                     IndexWrite {
-                        old: Some(rizzdb_index::ordered::old_entries(ixs, def, current, id)),
+                        old: Some(rizzdb_index::ordered::old_entries(
+                            ixs,
+                            def,
+                            &cur_resolved,
+                            id,
+                        )),
                         ..IndexWrite::default()
                     }
                 } else {
@@ -1092,7 +1218,12 @@ impl<'e> Txn<'e> {
                 }
                 let raw_len = encoded_len(&raw);
                 let current = conform.row(raw);
-                if !predicate(&current)? {
+                let pred_row = if current.has_blobs() {
+                    Some(self.resolve_row(current.clone())?)
+                } else {
+                    None
+                };
+                if !predicate(pred_row.as_ref().unwrap_or(&current))? {
                     continue;
                 }
                 if !write_checked {
@@ -1125,7 +1256,12 @@ impl<'e> Txn<'e> {
                 Some(WriteOp::Patch(row, _, len, base)) => (row, Some(len), Some(base)),
                 Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
             };
-            if !predicate(&current)? {
+            let pred_row = if current.has_blobs() {
+                Some(self.resolve_row(current.clone())?)
+            } else {
+                None
+            };
+            if !predicate(pred_row.as_ref().unwrap_or(&current))? {
                 continue;
             }
             if !write_checked {
@@ -1210,7 +1346,12 @@ impl<'e> Txn<'e> {
                 }
                 let raw_len = encoded_len(&raw);
                 let current = conform.row(raw);
-                if !predicate(&current)? {
+                let pred_row = if current.has_blobs() {
+                    Some(self.resolve_row(current.clone())?)
+                } else {
+                    None
+                };
+                if !predicate(pred_row.as_ref().unwrap_or(&current))? {
                     continue;
                 }
                 if !write_checked {
@@ -1238,7 +1379,12 @@ impl<'e> Txn<'e> {
                 }
                 Some(WriteOp::Delete(..) | WriteOp::Cancelled) | None => continue,
             };
-            if !predicate(&current)? {
+            let pred_row = if current.has_blobs() {
+                Some(self.resolve_row(current.clone())?)
+            } else {
+                None
+            };
+            if !predicate(pred_row.as_ref().unwrap_or(&current))? {
                 continue;
             }
             if !write_checked {
@@ -1403,6 +1549,28 @@ impl<'e> Txn<'e> {
             return Ok(IndexWrite::default());
         }
         let def = self.def_of(t)?;
+        let ix_cols: Vec<ColumnId> = ixs
+            .iter()
+            .flat_map(|ix| ix.columns().iter().copied())
+            .collect();
+        let current_resolved = match current {
+            Some(c) => Some(crate::blobs::resolve_row_slots(
+                c,
+                &ix_cols,
+                self.engine.blob_reader.as_ref(),
+            )?),
+            None => None,
+        };
+        let current = current_resolved.as_deref();
+        let after_resolved = match after {
+            Some(a) => Some(crate::blobs::resolve_row_slots(
+                a,
+                &ix_cols,
+                self.engine.blob_reader.as_ref(),
+            )?),
+            None => None,
+        };
+        let after = after_resolved.as_deref();
         let mut w = IndexWrite::default();
         if let (Some(id), Some(current)) = (id, current)
             && committed
@@ -1412,7 +1580,17 @@ impl<'e> Txn<'e> {
                 w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
             } else if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, id)? {
                 let conformed = def.conform(&base_row);
-                w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, &conformed, id));
+                let base_resolved = crate::blobs::resolve_row_slots(
+                    &conformed,
+                    &ix_cols,
+                    self.engine.blob_reader.as_ref(),
+                )?;
+                w.old = Some(rizzdb_index::ordered::old_entries(
+                    ixs,
+                    def,
+                    &base_resolved,
+                    id,
+                ));
             }
         }
         let Some(after) = after else {
@@ -1482,8 +1660,15 @@ impl<'e> Txn<'e> {
 fn chunk_len_for(fetched: &[(RowId, Timestamp, Row)], max: usize) -> usize {
     let bytes: usize = fetched
         .iter()
-        .map(|(_, _, r)| rizzdb_core::query_memory::row_entry_bytes(r))
-        .sum();
+        .map(|(_, _, r)| {
+            let blob_bytes: usize = r
+                .blobs()
+                .iter()
+                .map(|(_, _, b)| usize::try_from(b.len).unwrap_or(usize::MAX))
+                .fold(0usize, usize::saturating_add);
+            rizzdb_core::query_memory::row_entry_bytes(r).saturating_add(blob_bytes)
+        })
+        .fold(0usize, usize::saturating_add);
     let per_row = bytes.div_ceil(fetched.len()).max(1);
     (crate::chunked::CHUNK_BYTES / per_row).clamp(1, max)
 }

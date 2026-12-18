@@ -241,6 +241,7 @@ fn manifest(large: bool, max_tables: usize, max_runs: usize) -> impl Strategy<Va
                         })
                         .collect(),
                     index_segments: BTreeMap::new(),
+                    blobs: BTreeMap::new(),
                 };
                 let mut next = 1;
                 for (i, f) in file_refs_mut(&mut m).into_iter().enumerate() {
@@ -417,6 +418,7 @@ fn base() -> ManifestV2 {
             ),
         ]),
         index_segments: BTreeMap::new(),
+        blobs: BTreeMap::new(),
     }
 }
 
@@ -544,8 +546,8 @@ fn byte_level_rules_are_named() {
     );
 
     let mut p = split(&m);
-    p.entries[1].0 = 7;
-    rejects(&join(&p), "entry 1: unknown kind 7");
+    p.entries[1].0 = 8;
+    rejects(&join(&p), "entry 1: unknown kind 8");
     let mut p = split(&m);
     p.entries[1].1 = 2;
     rejects(&join(&p), "entry 1: unknown kind_version 2 of kind 2");
@@ -915,10 +917,10 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let mut p = split(&m);
     p.entries[4].0 = 9;
     cases.push((join(&p), newer("entry 4: unknown kind 9")));
-    // Kind 6 is known; the next kind is a newer binary's.
+    // Kind 7 is known; the next kind is a newer binary's.
     let mut p = split(&m);
-    p.entries[4].0 = 7;
-    cases.push((join(&p), newer("entry 4: unknown kind 7")));
+    p.entries[4].0 = 8;
+    cases.push((join(&p), newer("entry 4: unknown kind 8")));
     // A derived entry with an unknown `rep` (kind 4 or 5) or an unknown kind 4 `state` is a
     // newer binary's too.
     let mut p = split(&m);
@@ -1460,6 +1462,7 @@ fn edits_apply_to_the_current_entry() {
         tables: BTreeMap::from([(t, second)]),
         derived: BTreeMap::new(),
         index_segments: BTreeMap::new(),
+        blobs: BTreeMap::new(),
     };
     assert_eq!(
         ManifestV2::decode(&manifest_name(1), &m.encode(SALT).unwrap()),
@@ -1563,4 +1566,77 @@ fn index_segments_round_trip_and_validation() {
         err.contains("written by a newer binary") && err.contains("unknown family 9"),
         "{err}"
     );
+}
+
+#[test]
+fn blobs_round_trip_and_edits() {
+    use crate::manifest::edit::{EditOp, ManifestEdit};
+    use crate::manifest::entries::BlobEntry;
+
+    let mut m = base();
+    let b1 = BlobEntry {
+        table: TableId::new(4),
+        file: FileRef {
+            id: FileId(30),
+            len: 4096,
+            footer_crc: 0x1122_3344,
+        },
+        created_ts: Timestamp::new(10),
+    };
+    let b2 = BlobEntry {
+        table: TableId::new(4),
+        file: FileRef {
+            id: FileId(31),
+            len: 8192,
+            footer_crc: 0x5566_7788,
+        },
+        created_ts: Timestamp::new(11),
+    };
+
+    // Manifest with no blobs encodes cleanly without a KIND_BLOBS entry; adding blobs encodes
+    // KIND_BLOBS and roundtrips through encode/decode_checked.
+    let add = ManifestEdit::new(vec![EditOp::AddBlobs {
+        blobs: vec![b1, b2],
+    }]);
+    let add_bytes = add.encode();
+    let decoded_edit = ManifestEdit::decode(&add_bytes).unwrap();
+    assert_eq!(decoded_edit, add);
+
+    let undo = add.apply_undoable(&mut m).unwrap();
+    assert_eq!(m.blobs.len(), 2);
+    assert_eq!(undo.files_before(), Vec::new());
+    assert_eq!(
+        undo.files_after(&m),
+        vec![(FileKind::Blob, b1.file), (FileKind::Blob, b2.file)]
+    );
+
+    let encoded = m.encode(SALT).expect("valid blobs manifest");
+    let decoded = ManifestV2::decode_checked(&manifest_name(m.n), &encoded).unwrap();
+    assert_eq!(decoded, m);
+    let blob_files: Vec<FileId> = m
+        .files()
+        .filter(|(k, _)| *k == FileKind::Blob)
+        .map(|(_, f)| f.id)
+        .collect();
+    assert_eq!(blob_files, vec![FileId(30), FileId(31)]);
+
+    // RemoveBlobs removes b1 and records it in files_before, leaving b2.
+    let rem = ManifestEdit::new(vec![EditOp::RemoveBlobs {
+        ids: vec![FileId(30)],
+    }]);
+    let rem_bytes = rem.encode();
+    let decoded_rem = ManifestEdit::decode(&rem_bytes).unwrap();
+    assert_eq!(decoded_rem, rem);
+
+    let rem_undo = rem.apply_undoable(&mut m).unwrap();
+    assert_eq!(m.blobs.len(), 1);
+    assert!(m.blobs.contains_key(&FileId(31)));
+    assert_eq!(rem_undo.files_before(), vec![(FileKind::Blob, b1.file)]);
+    assert_eq!(rem_undo.files_after(&m), Vec::new());
+
+    // Undo restores b1.
+    rem_undo.restore(&mut m);
+    assert_eq!(m.blobs.len(), 2);
+    undo.restore(&mut m);
+    assert!(m.blobs.is_empty());
 }

@@ -217,6 +217,7 @@ const fn encoding_rank(e: Encoding) -> u8 {
         Encoding::DictFsst => 4,
         Encoding::Fsst => 5,
         Encoding::Plain => 6,
+        Encoding::BlobMixed => 7,
     }
 }
 
@@ -692,6 +693,113 @@ fn encode_slot_inner(
 /// If `values` is not of `spec`'s type, or holds a NULL for a NOT NULL column.
 pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Encoding {
     encode_slot_inner(spec, values, true, out)
+}
+
+/// Encodes one `Text`/`Json`/`Bytes` slot containing at least one out-of-row [`rizzdb_core::BlobRef`]
+/// using [`Encoding::BlobMixed`] (`ADR-0089`).
+///
+/// `blobs` holds `(put_index, BlobRef)` sorted strictly ascending by `put_index`, where each
+/// `put_index` has `values.validity()[put_index] == true`.
+///
+/// # Panics
+///
+/// If `blobs` is empty, `spec` is not `Text`/`Json`/`Bytes`, or `values` violates nullability.
+pub fn encode_slot_blob_mixed(
+    spec: ColumnSpec,
+    values: &Column,
+    blobs: &[(usize, rizzdb_core::BlobRef)],
+    out: &mut Vec<u8>,
+) -> Encoding {
+    let t = spec.data_type.physical();
+    assert!(
+        matches!(
+            t,
+            PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
+        ),
+        "BlobMixed only applies to Text/Json/Bytes, got {t:?}"
+    );
+    assert!(!blobs.is_empty(), "BlobMixed requires at least one blob");
+    assert_eq!(
+        values.data_type().physical(),
+        t,
+        "a slot of {:?}",
+        spec.data_type
+    );
+    let validity = values.validity();
+    let nulls = validity.iter().any(|v| !v);
+    assert!(!nulls || spec.nullable, "NULL in a NOT NULL slot");
+
+    let from = out.len();
+    out.push(Encoding::BlobMixed as u8);
+    out.push(u8::from(nulls));
+    if nulls {
+        put_bitmap(validity.iter().copied(), out);
+    }
+
+    // Build blob_bitmap over the `q` non-NULL puts, collect blob_refs and inline slices.
+    let mut is_blob_bits = Vec::new();
+    let mut blob_refs = Vec::with_capacity(blobs.len());
+    let mut inline_indices = Vec::new();
+    let mut bi = 0usize;
+    for (put_idx, &valid) in validity.iter().enumerate() {
+        if !valid {
+            debug_assert!(
+                blobs.get(bi).is_none_or(|(p, _)| *p != put_idx),
+                "blob put_idx {put_idx} must be valid"
+            );
+            continue;
+        }
+        if let Some(&(p, bref)) = blobs.get(bi)
+            && p == put_idx
+        {
+            is_blob_bits.push(true);
+            blob_refs.push(bref);
+            bi += 1;
+        } else {
+            is_blob_bits.push(false);
+            inline_indices.push(put_idx);
+        }
+    }
+    assert_eq!(
+        bi,
+        blobs.len(),
+        "every blob entry must correspond to a valid put"
+    );
+
+    put_bitmap(is_blob_bits, out);
+    for bref in &blob_refs {
+        out.extend_from_slice(&bref.encode());
+    }
+    if !inline_indices.is_empty() {
+        let mut raw_slices: Vec<&[u8]> = Vec::with_capacity(inline_indices.len());
+        match values.data() {
+            ColumnVec::Text(v) => {
+                for &idx in &inline_indices {
+                    raw_slices.push(v[idx].as_bytes());
+                }
+            }
+            ColumnVec::Dict(d) => {
+                for &idx in &inline_indices {
+                    raw_slices.push(d.string(d.codes[idx]).as_bytes());
+                }
+            }
+            ColumnVec::Json(v) => {
+                for &idx in &inline_indices {
+                    raw_slices.push(v[idx].as_str().as_bytes());
+                }
+            }
+            ColumnVec::Bytes(v) => {
+                for &idx in &inline_indices {
+                    raw_slices.push(&v[idx]);
+                }
+            }
+            _ => unreachable!("BlobMixed column is Text/Json/Bytes"),
+        }
+        let inline_data = offsets_and_bytes(&raw_slices);
+        out.extend_from_slice(&inline_data);
+    }
+    seal(out, from);
+    Encoding::BlobMixed
 }
 
 /// The encoded length of every admissible encoding of `values` (the writer's choice; test

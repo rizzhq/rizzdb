@@ -148,6 +148,10 @@ pub struct RunWriter {
     cluster: Vec<(Vec<u8>, Box<[u32]>)>,
     /// The bytes of `cluster`.
     cluster_len: usize,
+    /// Distinct `.blb` file ids referenced by entries pushed into this run (`ADR-0089`).
+    blob_ids: std::collections::BTreeSet<u64>,
+    /// Reusable scratch buffer for scanning raw row bytes for blob ids.
+    blob_id_scratch: Vec<u64>,
 }
 
 impl RunWriter {
@@ -259,6 +263,7 @@ impl RunWriter {
                 data_bytes: 0,
                 schema_columns,
                 origin,
+                blob_ids: Vec::new(),
             },
             last: None,
             poisoned: false,
@@ -267,6 +272,8 @@ impl RunWriter {
             continued: false,
             cluster: Vec::new(),
             cluster_len: 0,
+            blob_ids: std::collections::BTreeSet::new(),
+            blob_id_scratch: Vec::new(),
         })
     }
 
@@ -414,6 +421,26 @@ impl RunWriter {
             }
             None => false,
         };
+        if self.tree == Tree::Rows {
+            match &put {
+                Some(Put::Row(r)) if r.has_blobs() => {
+                    self.blob_ids.extend(r.blob_file_ids());
+                }
+                Some(Put::Bytes(v)) => {
+                    self.blob_id_scratch.clear();
+                    let mut r = Reader::new(v);
+                    if rizzdb_log::codec::collect_blob_ids_from_row_bytes(
+                        &mut r,
+                        &mut self.blob_id_scratch,
+                    )
+                    .is_ok()
+                    {
+                        self.blob_ids.extend(self.blob_id_scratch.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.columns.is_some() {
             self.push_column(key, ts, put)?;
         } else {
@@ -872,6 +899,12 @@ impl RunWriter {
         self.id
     }
 
+    /// Records out-of-row `.blb` file ids referenced by a pre-encoded group pushed via
+    /// [`RunWriter::push_encoded_group`] (`ADR-0089`).
+    pub fn note_blob_ids(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.blob_ids.extend(ids);
+    }
+
     /// Writes the last block, the index, filter and properties blocks, the footer, and syncs
     /// the file. Returns the manifest's reference to the run.
     ///
@@ -886,6 +919,7 @@ impl RunWriter {
         }
         self.write_cluster()?;
         self.props.max_key = self.last.take().expect("entries").0;
+        self.props.blob_ids = self.blob_ids.iter().copied().collect();
         let count = u32::try_from(self.index_offsets.len()).expect("blocks fit a u32");
         let header_len = 4 + 4 * self.index_offsets.len();
         let mut meta = Vec::with_capacity(header_len + self.index_entries.len());

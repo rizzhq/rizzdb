@@ -222,6 +222,7 @@ proptest! {
             Encoding::DictFsst => 4,
             Encoding::Fsst => 5,
             Encoding::Plain => 6,
+            Encoding::BlobMixed => 7,
         };
         let best = lengths.iter().min_by_key(|(e, l)| (*l, rank(*e))).unwrap().0;
         let mut out = Vec::new();

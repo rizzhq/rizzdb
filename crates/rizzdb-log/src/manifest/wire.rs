@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 use rizzdb_core::{Error, IndexId, TableId, Timestamp};
 
 use super::{
-    DERIVED_STATE_REBUILD_REQUIRED, DerivedEntry, DerivedState, EDIT_HEADER_LEN,
-    ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry, INDEX_SEGMENT_REF_LEN,
-    IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry, IndexTreeEntry, IndexTreeState,
-    KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LAST, KIND_LSM, KIND_PERSISTED,
-    KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V9_MAGIC, MAX_LSM_LEVELS, MIN_RUN_REF_LEN,
-    ManifestDecode, ManifestEdit, ManifestV2, REP_RETIRED_PROJECTION, RepKey, RunRef, SALT_AT,
-    SystemEntry, TableComponent, parse_manifest_name,
+    BLOB_ENTRY_LEN, BlobEntry, DERIVED_STATE_REBUILD_REQUIRED, DerivedEntry, DerivedState,
+    EDIT_HEADER_LEN, ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry,
+    INDEX_SEGMENT_REF_LEN, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry, IndexTreeEntry,
+    IndexTreeState, KIND_BLOBS, KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LAST,
+    KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V9_MAGIC, MAX_LSM_LEVELS,
+    MIN_RUN_REF_LEN, ManifestDecode, ManifestEdit, ManifestV2, REP_RETIRED_PROJECTION, RepKey,
+    RunRef, SALT_AT, SystemEntry, TableComponent, parse_manifest_name,
 };
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileRef};
@@ -550,6 +550,59 @@ fn derived_encoded_len(state: &DerivedState) -> usize {
     6 + body_len
 }
 
+pub(super) fn put_blob_entry(w: &mut Writer, b: &BlobEntry) {
+    w.u32(b.table.get());
+    put_file_ref(w, &b.file);
+    w.u64(b.created_ts.get());
+}
+
+pub(super) fn get_blob_entry(r: &mut Reader<'_>) -> std::result::Result<BlobEntry, String> {
+    Ok(BlobEntry {
+        table: TableId::new(r.u32()?),
+        file: get_file_ref(r)?,
+        created_ts: Timestamp::new(r.u64()?),
+    })
+}
+
+fn put_blobs_section(w: &mut Writer, blobs: &BTreeMap<FileId, BlobEntry>) {
+    let mut body = Writer::with_capacity(4 + blobs.len() * BLOB_ENTRY_LEN);
+    body.len(blobs.len());
+    for entry in blobs.values() {
+        put_blob_entry(&mut body, entry);
+    }
+    put_entry(w, KIND_BLOBS, ENTRY_KIND_VERSION, &body.into_bytes());
+}
+
+fn get_blobs_section(bytes: &[u8]) -> std::result::Result<BTreeMap<FileId, BlobEntry>, String> {
+    let mut b = Reader::new(bytes);
+    let n = b.count(BLOB_ENTRY_LEN)?;
+    let mut out = BTreeMap::new();
+    for _ in 0..n {
+        let entry = get_blob_entry(&mut b)?;
+        if out
+            .last_key_value()
+            .is_some_and(|(&k, _)| k >= entry.file.id)
+        {
+            return Err(format!(
+                "blob entries not strictly ascending by file id ({})",
+                entry.file.id.0
+            ));
+        }
+        out.insert(entry.file.id, entry);
+    }
+    b.finish()
+        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    Ok(out)
+}
+
+fn blobs_encoded_len(blobs: &BTreeMap<FileId, BlobEntry>) -> usize {
+    if blobs.is_empty() {
+        0
+    } else {
+        6 + 4 + blobs.len() * BLOB_ENTRY_LEN
+    }
+}
+
 impl ManifestV2 {
     /// Exact byte length of [`ManifestV2::encode`] (snapshot frame header, entries, and
     /// trailing CRC32C) without allocating a snapshot buffer (`ADR-0036`).
@@ -562,7 +615,8 @@ impl ManifestV2 {
             .values()
             .map(index_segments_encoded_len)
             .sum();
-        FIXED_LEN + system_entry + tables_len + derived_len + segs_len + 4
+        let blobs_len = blobs_encoded_len(&self.blobs);
+        FIXED_LEN + system_entry + tables_len + derived_len + segs_len + blobs_len + 4
     }
 
     /// The snapshot frame without any rule check: magic, salt, format 2's body, CRC32C over
@@ -574,7 +628,10 @@ impl ManifestV2 {
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
         w.u64(self.next_file_id.0);
-        w.len(1 + self.tables.len() + self.derived.len() + self.index_segments.len());
+        let blob_entries = usize::from(!self.blobs.is_empty());
+        w.len(
+            1 + self.tables.len() + self.derived.len() + self.index_segments.len() + blob_entries,
+        );
         let mut body = Writer::new();
         body.u64(self.system.replay_from.get());
         put_file_ref(
@@ -594,6 +651,9 @@ impl ManifestV2 {
         }
         for entry in self.index_segments.values() {
             put_index_segments(&mut w, entry);
+        }
+        if !self.blobs.is_empty() {
+            put_blobs_section(&mut w, &self.blobs);
         }
         seal(w)
     }
@@ -616,6 +676,8 @@ impl ManifestV2 {
         let mut tables: BTreeMap<TableId, TableComponent> = BTreeMap::new();
         let mut derived: BTreeMap<RepKey, DerivedState> = BTreeMap::new();
         let mut index_segments: BTreeMap<IndexId, IndexSegmentsEntry> = BTreeMap::new();
+        let mut blobs: BTreeMap<FileId, BlobEntry> = BTreeMap::new();
+        let mut seen_blobs = false;
         for i in 0..entry_count {
             let at = |e: String| format!("entry {i}: {e}");
             let kind = r.u8().map_err(at)?;
@@ -656,7 +718,7 @@ impl ManifestV2 {
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
-                    if !derived.is_empty() || !index_segments.is_empty() {
+                    if !derived.is_empty() || !index_segments.is_empty() || seen_blobs {
                         return Err(at("table entry after a derived entry".to_owned()));
                     }
                     if tables.last_key_value().is_some_and(|(&t, _)| t >= table) {
@@ -671,7 +733,7 @@ impl ManifestV2 {
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
-                    if !index_segments.is_empty() {
+                    if !index_segments.is_empty() || seen_blobs {
                         return Err(at("derived entry after an index segments entry".to_owned()));
                     }
                     if derived.last_key_value().is_some_and(|(&k, _)| k >= key) {
@@ -686,6 +748,9 @@ impl ManifestV2 {
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
+                    if seen_blobs {
+                        return Err(at("index segments entry after blobs entry".to_owned()));
+                    }
                     let idx = entry.index;
                     if index_segments
                         .last_key_value()
@@ -696,6 +761,16 @@ impl ManifestV2 {
                         )));
                     }
                     index_segments.insert(idx, entry);
+                }
+                KIND_BLOBS => {
+                    if system.is_none() {
+                        return Err(at("system entry not first".to_owned()));
+                    }
+                    if seen_blobs {
+                        return Err(at("more than one blobs entry".to_owned()));
+                    }
+                    blobs = get_blobs_section(bytes).map_err(at)?;
+                    seen_blobs = true;
                 }
                 _ => unreachable!("checked KIND_SYSTEM..=KIND_LAST above"),
             }
@@ -715,6 +790,7 @@ impl ManifestV2 {
             tables,
             derived,
             index_segments,
+            blobs,
         };
         m.validate()?;
         Ok(m)

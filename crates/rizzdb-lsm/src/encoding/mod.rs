@@ -33,8 +33,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Column, ColumnVec, DataType, F64, Json, MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, Physical,
-    PhysicalType, Value, reconstruct_json_row,
+    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, Column, ColumnVec, DataType, F64, Json,
+    MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, MAX_VALUE_BYTES, Physical, PhysicalType, Value,
+    reconstruct_json_row,
 };
 
 use crate::colblock::{ColumnSpec, Zone, packed_len, unpack_one, width_of};
@@ -75,7 +76,12 @@ pub enum Encoding {
     FloatXor = 11,
     /// Fixed-width 16-byte little-endian signed 128-bit integers (wide `Decimal` units; ADR-0026).
     Int128 = 12,
+    /// Mixed inline payloads and 24-byte out-of-row [`BlobRef`]s (`ADR-0089`).
+    BlobMixed = 13,
 }
+
+/// Out-of-row `(put_index, BlobKind, BlobRef)` positions extracted from a `BlobMixed` chunk.
+pub type ColumnBlobs = Vec<(u32, BlobKind, BlobRef)>;
 
 impl Encoding {
     fn of_byte(b: u8) -> Option<Self> {
@@ -92,6 +98,7 @@ impl Encoding {
             10 => Encoding::Delta2,
             11 => Encoding::FloatXor,
             12 => Encoding::Int128,
+            13 => Encoding::BlobMixed,
             _ => return None,
         })
     }
@@ -125,7 +132,7 @@ impl Encoding {
                         | PhysicalType::Bytes
                 )
                 | (
-                    Encoding::Plain | Encoding::Fsst | Encoding::DictFsst,
+                    Encoding::Plain | Encoding::Fsst | Encoding::DictFsst | Encoding::BlobMixed,
                     PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes
                 )
         )
@@ -152,7 +159,7 @@ mod ts_codecs;
 
 #[cfg(test)]
 pub use analyze::candidate_lengths;
-pub use analyze::encode_slot;
+pub use analyze::{encode_slot, encode_slot_blob_mixed};
 pub use for_pack::{PackedU64, put_for_u64};
 pub use fused::FusedCheck;
 
@@ -164,6 +171,16 @@ use fused::{
 use ts_codecs::{
     DELTA2_BLOCK, FLOAT_XOR_BLOCK, block_slice, decode_delta2_block, decode_float_xor_block,
 };
+
+/// Wrapper around `Arc<dyn BlobReader>` implementing `Debug` so `ValueChunk` keeps `#[derive(Debug)]`.
+#[derive(Clone)]
+struct SharedBlobReader(Arc<dyn BlobReader>);
+
+impl std::fmt::Debug for SharedBlobReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlobReader")
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Value chunks
@@ -252,6 +269,16 @@ enum Data {
     FloatXor {
         offsets: ForHdr,
         bytes: Range<usize>,
+    },
+    /// Mixed inline payloads and 24-byte out-of-row [`BlobRef`]s (`ADR-0089`).
+    BlobMixed {
+        blob_bitmap: usize,
+        blob_rank: Box<[u32]>,
+        blob_count: usize,
+        blob_refs: usize,
+        inline_offsets: Option<ForHdr>,
+        inline_bytes: Range<usize>,
+        reader: Option<SharedBlobReader>,
     },
 }
 
@@ -657,6 +684,61 @@ impl ValueChunk {
                 let bytes = at..at + len;
                 at += len;
                 Data::FloatXor { offsets, bytes }
+            }
+            Encoding::BlobMixed => {
+                if q == 0 {
+                    return Err("G7: BlobMixed requires q >= 1".to_owned());
+                }
+                let bm_len = q.div_ceil(8);
+                let bm = body
+                    .get(at..at + bm_len)
+                    .ok_or_else(|| "G7: BlobMixed bitmap truncated".to_owned())?;
+                check_bitmap_padding(body, at, q, "G7: BlobMixed bitmap")?;
+                let blob_bitmap = at;
+                at += bm_len;
+                let blocks = q.div_ceil(RANK_SLOTS);
+                let mut blob_rank = Vec::with_capacity(blocks);
+                let mut blob_count = 0usize;
+                for blk in 0..blocks {
+                    blob_rank.push(u32::try_from(blob_count).expect("fits"));
+                    let end = ((blk + 1) * RANK_SLOTS).min(q);
+                    let ones: u32 = bm[blk * RANK_SLOTS / 8..end.div_ceil(8)]
+                        .iter()
+                        .map(|byte| byte.count_ones())
+                        .sum();
+                    blob_count += ones as usize;
+                }
+                if blob_count == 0 {
+                    return Err("G7: BlobMixed requires at least one blob ref".to_owned());
+                }
+                let refs_len = blob_count
+                    .checked_mul(BLOB_REF_LEN)
+                    .ok_or_else(|| "G7: BlobMixed refs length overflow".to_owned())?;
+                if at + refs_len > body.len() {
+                    return Err("G7: BlobMixed refs truncated".to_owned());
+                }
+                let blob_refs = at;
+                at += refs_len;
+                let inline_count = q - blob_count;
+                let (inline_offsets, inline_bytes) = if inline_count > 0 {
+                    let offsets =
+                        ForHdr::parse(body, &mut at, inline_count + 1, "BlobMixed inline offsets")?;
+                    let len = plain_ends(body, &offsets, "BlobMixed inline offsets")?;
+                    let bytes = at..at + len;
+                    at += len;
+                    (Some(offsets), bytes)
+                } else {
+                    (None, at..at)
+                };
+                Data::BlobMixed {
+                    blob_bitmap,
+                    blob_rank: blob_rank.into(),
+                    blob_count,
+                    blob_refs,
+                    inline_offsets,
+                    inline_bytes,
+                    reader: None,
+                }
             }
         };
         if at > body.len() {
@@ -1352,6 +1434,53 @@ impl ValueChunk {
                 }
                 fused.finish(self, fold_zone)?;
             }
+            Data::BlobMixed {
+                blob_count,
+                blob_refs,
+                inline_offsets,
+                inline_bytes,
+                ..
+            } => {
+                for bi in 0..*blob_count {
+                    let off = *blob_refs + bi * BLOB_REF_LEN;
+                    let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN])
+                        .ok_or_else(|| "G12: invalid BlobRef".to_owned())?;
+                    if bref.file_id == 0 || bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
+                        return Err(format!(
+                            "G12: BlobRef out of bounds (file {}, len {})",
+                            bref.file_id, bref.len
+                        ));
+                    }
+                }
+                if let Some(offsets) = inline_offsets {
+                    let data_bytes = &b[inline_bytes.clone()];
+                    let total = data_bytes.len() as u64;
+                    let is_text = t.physical() == PhysicalType::Text;
+                    let is_json = t.physical() == PhysicalType::Json;
+                    let mut lo = 0usize;
+                    for_each_offset(b, offsets, |hi_u64| {
+                        if hi_u64 < lo as u64 || hi_u64 > total {
+                            return Err(format!(
+                                "G9: BlobMixed inline offsets {lo}..{hi_u64} of {total}"
+                            ));
+                        }
+                        let hi = hi_u64 as usize;
+                        if is_text && hi < data_bytes.len() && (data_bytes[hi] & 0xC0) == 0x80 {
+                            return Err("G12: invalid UTF-8".to_owned());
+                        }
+                        if is_json {
+                            check_text_bytes(t, &data_bytes[lo..hi])?;
+                        }
+                        lo = hi;
+                        Ok(())
+                    })?;
+                    if is_text {
+                        std::str::from_utf8(data_bytes)
+                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    }
+                }
+                fused.finish(self, fold_zone)?;
+            }
         }
         // The zone's presence, after the chunk's own rules (as `check_zone` after `full`).
         if check_zone && zoned != zone.is_some() {
@@ -1539,7 +1668,176 @@ impl ValueChunk {
                 }
                 total
             }
+            Data::BlobMixed { blob_rank, .. } => blob_rank.len() * 4,
             _ => 0,
+        }
+    }
+
+    /// Attaches a [`BlobReader`] to an [`Encoding::BlobMixed`] chunk so reads resolve out-of-row
+    /// values on demand (`ADR-0089`). No-op for all other encodings.
+    pub fn attach_blob_reader(&mut self, reader: Arc<dyn BlobReader>) {
+        if let Data::BlobMixed { reader: slot, .. } = &mut self.data {
+            *slot = Some(SharedBlobReader(reader));
+        }
+    }
+
+    /// Returns the out-of-row `(BlobKind, BlobRef)` stored at put slot `i`, if this chunk is
+    /// [`Encoding::BlobMixed`] and slot `i` is a blob ref (no disk I/O).
+    #[must_use]
+    pub fn blob_ref_at(&self, i: usize) -> Option<(BlobKind, BlobRef)> {
+        let Data::BlobMixed {
+            blob_bitmap,
+            blob_rank,
+            blob_refs,
+            ..
+        } = &self.data
+        else {
+            return None;
+        };
+        if !self.is_valid(i) {
+            return None;
+        }
+        let j = self.data_index(i);
+        let b = self.body();
+        if !bit(b, *blob_bitmap * 8 + j) {
+            return None;
+        }
+        let bi = Self::blob_rank_before(b, *blob_bitmap, blob_rank, j);
+        let off = *blob_refs + bi * BLOB_REF_LEN;
+        let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN])?;
+        let kind = BlobKind::for_data_type(self.spec.data_type)?;
+        Some((kind, bref))
+    }
+
+    /// Returns the logical byte length of the out-of-row blob at put slot `i`, or `0` if inline,
+    /// NULL, or not [`Encoding::BlobMixed`] (O(1), no disk I/O; used for scan batch budgeting).
+    #[must_use]
+    pub fn blob_bytes_at(&self, i: usize) -> usize {
+        self.blob_ref_at(i).map_or(0, |(_, bref)| bref.len as usize)
+    }
+
+    /// Decodes all slots of this chunk WITHOUT reading `.blb` files (`ADR-0089`): inline values
+    /// are placed in the returned [`Column`], blob slots get an empty non-NULL placeholder in the
+    /// Extracts inline values and out-of-row `(put_index, BlobKind, BlobRef)` positions without
+    /// reading `.blb` files (`ADR-0089`). Used by [`crate::group::CheckedGroup`] and compaction.
+    pub fn extract_inline_and_blobs(
+        &self,
+    ) -> Result<(Column, crate::encoding::ColumnBlobs), String> {
+        let Data::BlobMixed {
+            blob_bitmap,
+            blob_refs,
+            inline_offsets,
+            inline_bytes,
+            ..
+        } = &self.data
+        else {
+            return Ok((self.decode_all_column()?, Vec::new()));
+        };
+        let b = self.body();
+        let t = self.spec.data_type;
+        let kind =
+            BlobKind::for_data_type(t).ok_or_else(|| format!("G6: BlobMixed invalid for {t:?}"))?;
+        let mut col = Column::with_capacity(t, self.puts);
+        let mut blobs = Vec::new();
+        let placeholder = match t.physical() {
+            PhysicalType::Text => Value::text(""),
+            PhysicalType::Json => Value::Json(Json::parse("null").expect("valid json")),
+            PhysicalType::Bytes => Value::bytes(Vec::new()),
+            _ => unreachable!("BlobMixed is Text/Json/Bytes"),
+        };
+        let mut j = 0usize;
+        let mut bi = 0usize;
+        let mut ii = 0usize;
+        for put_idx in 0..self.puts {
+            if !self.is_valid(put_idx) {
+                col.push(&Value::Null);
+                continue;
+            }
+            if bit(b, *blob_bitmap * 8 + j) {
+                let off = *blob_refs + bi * BLOB_REF_LEN;
+                let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN])
+                    .ok_or_else(|| "G12: invalid BlobRef".to_owned())?;
+                if bref.file_id == 0 || bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
+                    return Err(format!(
+                        "G12: BlobRef out of bounds (file {}, len {})",
+                        bref.file_id, bref.len
+                    ));
+                }
+                col.push(&placeholder);
+                blobs.push((u32::try_from(put_idx).expect("put fits u32"), kind, bref));
+                bi += 1;
+            } else {
+                let offsets = inline_offsets
+                    .as_ref()
+                    .ok_or_else(|| "G9: BlobMixed missing inline offsets".to_owned())?;
+                let raw = slice_at(b, offsets, inline_bytes, ii, "BlobMixed inline offsets")?;
+                let v = text_value(t, raw)?;
+                col.push(&v);
+                ii += 1;
+            }
+            j += 1;
+        }
+        Ok((col, blobs))
+    }
+
+    /// Number of set bits before `j` in the `blob_bitmap` at byte offset `blob_bitmap`.
+    fn blob_rank_before(b: &[u8], blob_bitmap: usize, blob_rank: &[u32], j: usize) -> usize {
+        let blk = j / RANK_SLOTS;
+        let mut count = blob_rank[blk] as usize;
+        let start = blk * RANK_SLOTS;
+        let full_bytes = (j - start) / 8;
+        let byte_base = blob_bitmap + start / 8;
+        for byte in &b[byte_base..byte_base + full_bytes] {
+            count += byte.count_ones() as usize;
+        }
+        let rem = (j - start) % 8;
+        if rem != 0 {
+            let tail = b[byte_base + full_bytes] & ((1u8 << rem) - 1);
+            count += tail.count_ones() as usize;
+        }
+        count
+    }
+
+    /// Resolves non-NULL put `j` of a `Data::BlobMixed` chunk (either inline slice or `.blb` read).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_blob_mixed_at(
+        &self,
+        b: &[u8],
+        j: usize,
+        blob_bitmap: usize,
+        blob_rank: &[u32],
+        blob_refs: usize,
+        inline_offsets: Option<&ForHdr>,
+        inline_bytes: &Range<usize>,
+        reader: Option<&SharedBlobReader>,
+    ) -> Result<Value, String> {
+        let t = self.spec.data_type;
+        let bi = Self::blob_rank_before(b, blob_bitmap, blob_rank, j);
+        if bit(b, blob_bitmap * 8 + j) {
+            let off = blob_refs + bi * BLOB_REF_LEN;
+            let bref = BlobRef::decode(&b[off..off + BLOB_REF_LEN])
+                .ok_or_else(|| "G12: invalid BlobRef".to_owned())?;
+            if bref.file_id == 0 || bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
+                return Err(format!(
+                    "G12: BlobRef out of bounds (file {}, len {})",
+                    bref.file_id, bref.len
+                ));
+            }
+            let kind = BlobKind::for_data_type(t)
+                .ok_or_else(|| format!("G6: BlobMixed invalid for {t:?}"))?;
+            let r = reader.ok_or_else(|| {
+                format!(
+                    "G12: out-of-row BlobMixed value (file {}, offset {}) read without BlobReader",
+                    bref.file_id, bref.offset
+                )
+            })?;
+            r.0.read_blob(kind, bref).map_err(|e| e.to_string())
+        } else {
+            let ii = j - bi;
+            let offsets =
+                inline_offsets.ok_or_else(|| "G9: BlobMixed missing inline offsets".to_owned())?;
+            let raw = slice_at(b, offsets, inline_bytes, ii, "BlobMixed inline offsets")?;
+            text_value(t, raw)
         }
     }
 
@@ -1705,6 +2003,24 @@ impl ValueChunk {
                 decode_float_xor_block(slice, blk_len, &mut blk_buf)?;
                 Ok(Value::Float64(blk_buf[j - blk_start]))
             }
+            Data::BlobMixed {
+                blob_bitmap,
+                blob_rank,
+                blob_refs,
+                inline_offsets,
+                inline_bytes,
+                reader,
+                ..
+            } => self.resolve_blob_mixed_at(
+                b,
+                j,
+                *blob_bitmap,
+                blob_rank,
+                *blob_refs,
+                inline_offsets.as_ref(),
+                inline_bytes,
+                reader.as_ref(),
+            ),
         }
     }
 
@@ -1933,6 +2249,42 @@ impl ValueChunk {
                     f.fmax = Some(f.fmax.map_or(x, |m| m.max(x)));
                 }
                 v.push(x);
+            }
+            (
+                Data::BlobMixed {
+                    blob_bitmap,
+                    blob_rank,
+                    blob_refs,
+                    inline_offsets,
+                    inline_bytes,
+                    reader,
+                    ..
+                },
+                _,
+            ) => {
+                let value = self.resolve_blob_mixed_at(
+                    b,
+                    j,
+                    *blob_bitmap,
+                    blob_rank,
+                    *blob_refs,
+                    inline_offsets.as_ref(),
+                    inline_bytes,
+                    reader.as_ref(),
+                )?;
+                if bit(b, *blob_bitmap * 8 + j) {
+                    sink.charge_at_least_one(BLOB_REF_LEN)?;
+                } else {
+                    let sz = match &value {
+                        Value::Text(s) => s.len(),
+                        Value::Json(jv) => jv.as_str().len(),
+                        Value::Bytes(bs) => bs.len(),
+                        _ => 0,
+                    };
+                    sink.charge_at_least_one(sz)?;
+                }
+                validity.push(data.push_value(&value));
+                return Ok(());
             }
             (d, c) => unreachable!("chunk data {d:?} into column {c:?}"),
         }

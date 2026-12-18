@@ -596,6 +596,17 @@ pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), Str
     }
 }
 
+/// Manifest entry for one immutable out-of-row `.blb` file (`ADR-0089`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobEntry {
+    /// Owning table (used for table-scoped GC on `DROP TABLE` / `TRUNCATE` / compaction).
+    pub table: TableId,
+    /// The `.blb` file reference (`FileKind::Blob`).
+    pub file: FileRef,
+    /// Commit (or bulk-load) timestamp that made this blob file durable.
+    pub created_ts: Timestamp,
+}
+
 impl ManifestV2 {
     /// The rules an in-memory manifest can break (every rule but the byte-level ones).
     pub(super) fn validate(&self) -> std::result::Result<(), String> {
@@ -640,6 +651,14 @@ impl ManifestV2 {
                 ));
             }
             entry.check()?;
+        }
+        for (&fid, entry) in &self.blobs {
+            if entry.file.id != fid {
+                return Err(format!(
+                    "blob entry {} keyed as file {}",
+                    entry.file.id.0, fid.0
+                ));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for (_, f) in self.files() {

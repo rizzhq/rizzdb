@@ -1059,11 +1059,12 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     }));
     let e = Engine::create(shared(&vfs), cfg).unwrap();
 
-    // Direct-run bulk_load on an empty column-primary table must reject a single > 16 MiB row with
-    // `TransactionTooLarge` instead of emitting a corrupt > 64 MiB group or diverging from fallback.
+    // Direct-run bulk_load on an empty column-primary table externalizes values above
+    // `inline_value_threshold` into `.blb` files (`ADR-0089`), so a single > 16 MiB non-PK text
+    // value now succeeds cleanly and reads back intact without exceeding `MAX_GROUP_BYTES`.
     let (bulk_tbl, _) = e.create_table(table("bulk_cap")).unwrap();
     let huge = "x".repeat(rizzdb_log::wal::MAX_RECORD + 128);
-    let err = e
+    let report = e
         .bulk_load(
             bulk_tbl,
             vec![Row::new(vec![
@@ -1072,11 +1073,13 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
                 Value::text(&huge),
             ])],
         )
-        .unwrap_err();
-    assert!(
-        matches!(err, rizzdb_core::Error::TransactionTooLarge { .. }),
-        "expected TransactionTooLarge, got {err:?}"
-    );
+        .unwrap();
+    assert_eq!(report, 1);
+    let tx = e.begin();
+    let rows = tx.scan(bulk_tbl).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.values()[2], Value::text(&huge));
+    drop(tx);
 
     // Two tables both accumulate ~22 KiB active memtables (`22 + 22 = 44 KiB > 32 KiB` fixed
     // write buffer). Writing to `t2` must wake `t1` and then `t2` as `Stall::Budget` rotates,

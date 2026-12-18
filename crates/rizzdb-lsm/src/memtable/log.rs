@@ -9,15 +9,22 @@
 //! with an entry in the generation, set before the root covering the entry is published) lets
 //! a fetch skip the runs for rows the log does not hold.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use rizzdb_core::{DataType, F64, Json, Physical, PhysicalType, RowId, Timestamp, Value};
+use rizzdb_core::{
+    BLOB_REF_LEN, BlobKind, BlobRef, DataType, F64, Json, Physical, PhysicalType, Row, RowId,
+    Timestamp, Value,
+};
 
 use crate::memtable::runs::{MergedRun, RunEntry, SortedRun};
 use crate::memtable::schema::MemSchema;
 use crate::memtable::sync::{AtomicU64, Ordering, SetOnce};
 use crate::memtable::view::DeltaRoot;
+
+/// Bit 63 of a `Text`/`Json`/`Bytes` raw slot indicates an index into `DeltaRoot::blobs`
+/// (`ADR-0089`).
+pub(super) const BLOB_TAG_BIT: u64 = 1u64 << 63;
 
 /// Entries per chunk (N in production; tests and loom use 2–8).
 pub const CHUNK_ENTRIES: usize = 1_024;
@@ -400,7 +407,10 @@ pub struct DeltaWriter {
     json: ArenaWriter<Json>,
     bytes: ArenaWriter<Arc<[u8]>>,
     i128s: ArenaWriter<i128>,
-    /// Bytes of the strings, JSON texts, byte payloads, and i128s stored (heap accounting).
+    blobs: ArenaWriter<(BlobKind, BlobRef)>,
+    blob_ids: BTreeSet<u64>,
+    blob_ids_snap: Arc<[u64]>,
+    /// Bytes of the strings, JSON texts, byte payloads, i128s, and blob refs stored (heap accounting).
     value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
@@ -440,6 +450,9 @@ impl DeltaWriter {
             json: ArenaWriter::new(chunk_entries),
             bytes: ArenaWriter::new(chunk_entries),
             i128s: ArenaWriter::new(chunk_entries),
+            blobs: ArenaWriter::new(chunk_entries),
+            blob_ids: BTreeSet::new(),
+            blob_ids_snap: Arc::from([]),
             value_bytes: 0,
             rows: RowSet::default(),
             last_ts: Timestamp::ZERO,
@@ -469,6 +482,41 @@ impl DeltaWriter {
         }
         self.push(row.sequence, ts, values.is_some(), &scratch);
         self.scratch = scratch;
+    }
+
+    /// Appends a [`Row`] version (`None`: tombstone), storing any out-of-row [`BlobRef`]s in the
+    /// generation's blob arena without reading `.blb` files (`ADR-0089`).
+    pub fn append_row(&mut self, row: RowId, ts: Timestamp, image: Option<&Row>) {
+        match image {
+            None => self.append(row, ts, None),
+            Some(r) if !r.has_blobs() => self.append(row, ts, Some(r.values())),
+            Some(r) => {
+                let values = r.values();
+                assert_eq!(values.len(), self.types.len(), "one value per column");
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.clear();
+                for (c, v) in values.iter().enumerate() {
+                    let raw = if let Some((kind, bref)) = r.blob_at(c) {
+                        debug_assert!(
+                            kind.matches_data_type(self.types[c]),
+                            "blob kind {kind:?} in column {c} of type {:?}",
+                            self.types[c]
+                        );
+                        self.value_bytes += BLOB_REF_LEN;
+                        let idx = self.blobs.push((kind, bref)) as u64;
+                        if self.blob_ids.insert(bref.file_id) {
+                            self.blob_ids_snap = self.blob_ids.iter().copied().collect();
+                        }
+                        Some(BLOB_TAG_BIT | idx)
+                    } else {
+                        self.encode(c, v)
+                    };
+                    scratch.push(raw);
+                }
+                self.push(row.sequence, ts, true, &scratch);
+                self.scratch = scratch;
+            }
+        }
     }
 
     /// The raw value of `v` in column `c` (the physical value: the integer of every `I64`
@@ -580,6 +628,9 @@ impl DeltaWriter {
             bytes_len: self.bytes.len,
             i128s: self.i128s.arena.clone(),
             i128s_len: self.i128s.len,
+            blobs: self.blobs.arena.clone(),
+            blobs_len: self.blobs.len,
+            blob_ids: Arc::clone(&self.blob_ids_snap),
             rows: self.rows.clone(),
             value_bytes: self.value_bytes,
         }

@@ -77,6 +77,20 @@ pub struct CommitRecord {
     pub mutations: Vec<RowMutation>,
 }
 
+impl CommitRecord {
+    /// Appends `(table, blob_file_id)` for every out-of-row blob referenced by this commit's
+    /// mutations (`ADR-0089`).
+    pub fn collect_blob_ids(&self, out: &mut Vec<(TableId, u64)>) {
+        for m in &self.mutations {
+            if let MutationOp::Put(row) = &m.op {
+                for fid in row.blob_file_ids() {
+                    out.push((m.table, fid));
+                }
+            }
+        }
+    }
+}
+
 /// One mutation chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081).
 ///
 /// Appended during commit preparation outside the commit lock; carries no commit timestamp and

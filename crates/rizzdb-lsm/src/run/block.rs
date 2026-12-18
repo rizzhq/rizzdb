@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rizzdb_core::{Column, Physical, Row, Timestamp, Value};
-use rizzdb_log::codec::{Reader, append_walked_row_slots, skip_row_framing};
+use rizzdb_log::codec::{Reader, skip_row_framing};
 
 use super::{
     BLOCK_LZ4_FLAG, MAX_BLOCK_ENTRIES, RESTART_INTERVAL, RunValue, TRAILER_LEN, Tree,
@@ -850,12 +850,23 @@ impl Block {
                     Some(k) if k.kinds().is_put(i) => k.kinds().rank(i),
                     Some(_) => return Ok(None),
                 };
-                let values = slots
-                    .iter()
-                    .enumerate()
-                    .map(|(c, chunk)| chunk.slot().get(j).map_err(|e| format!("{e} (slot {c})")))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(Some(RunValue::Row(Row::new(values))))
+                let mut values = Vec::with_capacity(slots.len());
+                let mut blobs = Vec::new();
+                for (c, chunk) in slots.iter().enumerate() {
+                    let vc = chunk.slot();
+                    if let Some((kind, bref)) = vc.blob_ref_at(j) {
+                        values.push(Value::Null);
+                        blobs.push((u16::try_from(c).expect("slot fits u16"), kind, bref));
+                    } else {
+                        values.push(vc.get(j).map_err(|e| format!("{e} (slot {c})"))?);
+                    }
+                }
+                let row = if blobs.is_empty() {
+                    Row::new(values)
+                } else {
+                    Row::with_blobs(values, blobs)
+                };
+                Ok(Some(RunValue::Row(row)))
             }
             _ => self.value(i).map(Option::<&RunValue>::cloned),
         }
@@ -984,6 +995,19 @@ impl Block {
         cols: &mut [Column],
         missing: &mut Vec<usize>,
     ) -> std::result::Result<bool, String> {
+        self.append_columns_with_blobs(i, wanted, cols, missing, None)
+    }
+
+    /// Appends `wanted` (`(stored_slot, out_col)` sorted by `stored_slot`) of lazy row `i` into
+    /// `cols`, resolving any projected out-of-row blob via `blobs` (`ADR-0089`).
+    pub fn append_columns_with_blobs(
+        &self,
+        i: usize,
+        wanted: &[(usize, usize)],
+        cols: &mut [Column],
+        missing: &mut Vec<usize>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> std::result::Result<bool, String> {
         let Values::LazyEntries {
             raw,
             offsets,
@@ -1004,7 +1028,9 @@ impl Block {
         }
         // The block's decode walked the whole row (`skip_row_framing`).
         let mut r = Reader::new(put);
-        append_walked_row_slots(&mut r, wanted, cols, missing)?;
+        rizzdb_log::codec::append_walked_row_slots_with_blobs(
+            &mut r, wanted, cols, missing, blobs,
+        )?;
         Ok(true)
     }
 
@@ -1020,8 +1046,19 @@ impl Block {
         i: usize,
         slots: &[usize],
     ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
+        self.value_columns_with_blobs(i, slots, None)
+    }
+
+    /// Like [`Block::value_columns`], resolving projected out-of-row blobs through `blobs`
+    /// (`ADR-0089`).
+    pub fn value_columns_with_blobs(
+        &self,
+        i: usize,
+        slots: &[usize],
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
         let mut out = Vec::with_capacity(slots.len());
-        if self.value_columns_into(i, slots, &mut out)? {
+        if self.value_columns_into_with_blobs(i, slots, &mut out, blobs)? {
             Ok(Some(out))
         } else {
             Ok(None)
@@ -1036,10 +1073,37 @@ impl Block {
         slots: &[usize],
         out: &mut Vec<Option<Value>>,
     ) -> std::result::Result<bool, String> {
-        let project = |row: &Row, out: &mut Vec<Option<Value>>| {
-            out.clear();
-            out.extend(slots.iter().map(|s| row.values().get(*s).cloned()));
-        };
+        self.value_columns_into_with_blobs(i, slots, out, None)
+    }
+
+    /// Like [`Block::value_columns_into`], resolving projected out-of-row blobs through `blobs`
+    /// (`ADR-0089`).
+    pub fn value_columns_into_with_blobs(
+        &self,
+        i: usize,
+        slots: &[usize],
+        out: &mut Vec<Option<Value>>,
+        blobs: Option<&dyn rizzdb_core::BlobReader>,
+    ) -> std::result::Result<bool, String> {
+        let project =
+            |row: &Row, out: &mut Vec<Option<Value>>| -> std::result::Result<(), String> {
+                out.clear();
+                for &s in slots {
+                    if let Some((kind, bref)) = row.blob_at(s) {
+                        let reader = blobs.ok_or_else(|| {
+                            format!(
+                                "out-of-row blob ref (file {}, offset {}) read without BlobReader",
+                                bref.file_id, bref.offset
+                            )
+                        })?;
+                        let v = reader.read_blob(kind, bref).map_err(|e| e.to_string())?;
+                        out.push(Some(v));
+                    } else {
+                        out.push(row.values().get(s).cloned());
+                    }
+                }
+                Ok(())
+            };
         if let Values::LazyEntries {
             raw,
             offsets,
@@ -1053,7 +1117,7 @@ impl Block {
             if let Some(cell) = cells.get().and_then(|t| t[i].get()) {
                 match cell {
                     Ok(Some(RunValue::Row(row))) => {
-                        project(row, out);
+                        project(row, out)?;
                         return Ok(true);
                     }
                     Ok(_) => return Err("a row-tree value that is not a row".to_owned()),
@@ -1065,13 +1129,13 @@ impl Block {
             }
             let mut r = Reader::new(put);
             // The block's decode walked the whole row (`skip_row_framing`).
-            rizzdb_log::codec::get_walked_row_slots_into(&mut r, slots, out)?;
+            rizzdb_log::codec::get_walked_row_slots_into_with_blobs(&mut r, slots, out, blobs)?;
             return Ok(true);
         }
         match self.value(i)? {
             None => Ok(false),
             Some(RunValue::Row(row)) => {
-                project(row, out);
+                project(row, out)?;
                 Ok(true)
             }
             Some(RunValue::Owner(_)) => Err("value_columns of a key-tree entry".to_owned()),

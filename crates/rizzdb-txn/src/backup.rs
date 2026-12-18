@@ -145,7 +145,9 @@ impl EngineInner {
                 hook(self, &point);
             }
         };
-        // 2. The hold, before the seal.
+        // 2. The holds, before the seal: pin both manifest files and committed `.blb` files so
+        // blob GC cannot retire any `.blb` file referenced by WAL commits up to `backup_ts`.
+        let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
         #[cfg(feature = "testing")]
         at(BackupPoint::Held);
@@ -155,6 +157,14 @@ impl EngineInner {
         #[cfg(feature = "testing")]
         at(BackupPoint::Sealed);
         let held = hold.manifest();
+        // Committed `.blb` files created at or before `backup_ts` that were not yet registered in
+        // `held.blobs` (WAL tail references them, ADR-0089).
+        let extra_blobs: Vec<rizzdb_log::manifest::BlobEntry> = self
+            .blobs
+            .entries_up_to(backup_ts)
+            .into_iter()
+            .filter(|e| !held.blobs.contains_key(&e.file.id))
+            .collect();
         // 4. One listing: the segments from the one holding `min_replay_from + 1` through the
         // last one starting at or below `T` (the next one starts at `T + 1`).
         let start = hold.min_replay_from().next();
@@ -184,6 +194,14 @@ impl EngineInner {
             export(&file_name(file.id, kind), file.len, &mut report)?;
             report.files += 1;
         }
+        for entry in &extra_blobs {
+            export(
+                &file_name(entry.file.id, rizzdb_log::files::FileKind::Blob),
+                entry.file.len,
+                &mut report,
+            )?;
+            report.files += 1;
+        }
         for name in &chosen {
             // Verify header, frame lengths, CRCs, and zero tail before exporting so corrupt
             // sealed segments cannot silently produce truncated backups.
@@ -211,8 +229,15 @@ impl EngineInner {
         }
         dest.sync_dir()?;
         // 6. The manifest last.
-        let name = manifest_name(held.n);
-        let bytes = held
+        let mut dest_manifest = held.clone();
+        for entry in &extra_blobs {
+            dest_manifest.blobs.insert(entry.file.id, *entry);
+            if entry.file.id >= dest_manifest.next_file_id {
+                dest_manifest.next_file_id = FileId(entry.file.id.0.saturating_add(1));
+            }
+        }
+        let name = manifest_name(dest_manifest.n);
+        let bytes = dest_manifest
             .encode(dest.random_u64())
             .map_err(|rule| corrupted(&name, rule))?;
         // Named in `created` once its `create` succeeded: only then can it hold a snapshot, and
@@ -237,8 +262,9 @@ impl EngineInner {
             .filter(|(_, f)| !current.contains(&f.id))
             .map(|(_, f)| f.len)
             .sum();
-        // 7. The hold drops here.
+        // 7. The holds drop here.
         drop(hold);
+        drop(_blob_gc_hold);
         Ok(report)
     }
 

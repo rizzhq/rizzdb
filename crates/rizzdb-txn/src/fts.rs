@@ -2929,7 +2929,12 @@ impl crate::Txn<'_> {
                 self.check_cancel()?;
             }
             if let Some(row) = opt_row {
-                extract_title_body_into(row, table_def, columns, &mut title, &mut body);
+                let resolved = crate::blobs::resolve_row_slots(
+                    row,
+                    columns,
+                    self.engine.blob_reader.as_ref(),
+                )?;
+                extract_title_body_into(&resolved, table_def, columns, &mut title, &mut body);
                 let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
                 overlay.insert_overlay_doc(doc_id, &doc);
             }
@@ -3093,11 +3098,11 @@ impl crate::Txn<'_> {
             for (id, score) in top_docs {
                 if let Some(opt_row) = own_map.get(&id.sequence) {
                     if let Some(row) = opt_row {
-                        hits.rows.push((score, row.clone()));
+                        hits.rows.push((score, self.resolve_row(row.clone())?));
                         hits.ids.push(id);
                     }
                 } else if let Some(row) = by_id.get(&id) {
-                    hits.rows.push((score, row.clone()));
+                    hits.rows.push((score, self.resolve_row(row.clone())?));
                     hits.ids.push(id);
                 }
             }

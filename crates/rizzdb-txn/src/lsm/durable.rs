@@ -326,7 +326,44 @@ impl LsmAuthority {
                 .filter(|(t, _)| listed(t))
                 .map(|(t, r)| (t.kind(), r.clone()))
                 .collect();
+            let mut needed_blob_ids: HashSet<FileId> = HashSet::new();
+            for h in &handles {
+                if listed(&h.tree()) {
+                    for &bid in h.blob_ids() {
+                        needed_blob_ids.insert(FileId(bid));
+                    }
+                }
+            }
+            if !d.uninstalled.is_empty() {
+                let uninstalled_run_ids: HashSet<FileId> = d
+                    .uninstalled
+                    .iter()
+                    .flat_map(|u| u.runs.iter())
+                    .filter(|(t, _)| listed(t))
+                    .map(|(_, r)| r.file.id)
+                    .collect();
+                let cur = self.load();
+                for levels in cur.version.trees() {
+                    for l in 0..LEVELS {
+                        for h in levels.level(l) {
+                            if uninstalled_run_ids.contains(&h.id()) {
+                                for &bid in h.blob_ids() {
+                                    needed_blob_ids.insert(FileId(bid));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             drop(d);
+            let missing_blobs: Vec<rizzdb_log::manifest::BlobEntry> = self
+                .env
+                .blobs
+                .entries_for_ids(&needed_blob_ids)
+                .into_iter()
+                .filter(|e| !m.current().blobs.contains_key(&e.file.id))
+                .collect();
+            let added_blob_ids: Vec<FileId> = missing_blobs.iter().map(|e| e.file.id).collect();
             let edit = ComponentEdit::AddL0Runs {
                 indexes,
                 runs,
@@ -334,7 +371,27 @@ impl LsmAuthority {
                 next_sequence: f.next_sequence,
                 live_bytes: f.live_bytes,
             };
-            let entry = self.install_edit(&mut m, &edit)?;
+            let entry = if missing_blobs.is_empty() {
+                self.install_edit(&mut m, &edit)?
+            } else {
+                let ops = vec![
+                    rizzdb_log::manifest::EditOp::AddBlobs {
+                        blobs: missing_blobs,
+                    },
+                    rizzdb_log::manifest::EditOp::Table {
+                        table: id,
+                        edit: edit.clone(),
+                    },
+                ];
+                m.install_edit(&rizzdb_log::manifest::ManifestEdit::new(ops))?;
+                self.env.blobs.confirm_manifested(&added_blob_ids);
+                match &m.current().tables[&id] {
+                    TableComponent::Lsm(e) => e.clone(),
+                    TableComponent::FullState(_) => {
+                        unreachable!("an LSM edit yields an LSM entry")
+                    }
+                }
+            };
             self.replay_wal.fetch_max(f.freeze_wal, Ordering::Relaxed);
             self.installed_locked(&entry, &handles, Some(f.token));
         } else {
@@ -730,6 +787,7 @@ impl DurableComponent for LsmAuthority {
 pub(crate) struct BulkLoadRuns {
     pub(crate) rows: Vec<RunRef>,
     pub(crate) keys: Vec<RunRef>,
+    pub(crate) blobs: Vec<rizzdb_log::manifest::BlobEntry>,
     pub(crate) count: u64,
     pub(crate) live_bytes: u64,
 }
@@ -771,7 +829,8 @@ impl LsmAuthority {
     /// Streams `rows` directly into sorted `Tree::Rows` and `Tree::Keys` runs at `load_ts`
     /// using deep level group bounds (no WAL, no memtable, no L0 compaction). Validates every
     /// row against `def` and rejects duplicate primary keys before returning. Every created
-    /// `FileId` is pushed to `files` so the caller can retire them on error.
+    /// `FileId` is pushed to `files` (or `blob_files` for `.blb`) so the caller can retire them
+    /// on error.
     ///
     /// When `rows_opts` uses column format and `executor` has background workers (ADR-0011),
     /// closed row groups are encoded (`GroupBuilder::finish`) in parallel on worker threads while
@@ -786,9 +845,11 @@ impl LsmAuthority {
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn crate::Executor>,
         max_key_buf_bytes: Option<usize>,
+        inline_value_threshold: usize,
         cancel: Option<&dyn Fn() -> Result<()>>,
         files: &mut Vec<FileId>,
         spill_files: &mut Vec<FileId>,
+        blob_files: &mut Vec<FileId>,
     ) -> Result<BulkLoadRuns> {
         let schema = self.schema();
         let [_, deep] = self.group_bounds();
@@ -824,6 +885,8 @@ impl LsmAuthority {
 
         let mut row_runs = Vec::new();
         let mut row_writer: Option<rizzdb_lsm::RunWriter> = None;
+        let mut blob_writer: Option<rizzdb_log::blob::BlobFileWriter> = None;
+        let mut blob_entries: Vec<rizzdb_log::manifest::BlobEntry> = Vec::new();
         let mut key_sorter = BulkKeySorter::new(
             &*self.env.vfs,
             self.def.id,
@@ -840,6 +903,68 @@ impl LsmAuthority {
         let mut seq = 0u64;
         let mut live_bytes = 0u64;
 
+        let externalize = |row: rizzdb_core::Row,
+                           blob_writer: &mut Option<rizzdb_log::blob::BlobFileWriter>,
+                           blob_entries: &mut Vec<rizzdb_log::manifest::BlobEntry>,
+                           blob_files: &mut Vec<FileId>|
+         -> Result<rizzdb_core::Row> {
+            crate::blobs::check_row_value_sizes(&row)?;
+            let mut any = false;
+            for (i, v) in row.values().iter().enumerate() {
+                let cid = rizzdb_core::ColumnId::new(u16::try_from(i).expect("columns fit u16"));
+                if !def.is_key_column(cid)
+                    && !def.is_dropped(cid)
+                    && crate::blobs::blob_payload(v, inline_value_threshold).is_some()
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(row);
+            }
+            let mut blobs: Vec<(u16, rizzdb_core::BlobKind, rizzdb_core::BlobRef)> =
+                row.blobs().to_vec();
+            let mut values = row.values().to_vec();
+            for (i, val) in values.iter_mut().enumerate() {
+                let slot = u16::try_from(i).expect("columns fit u16");
+                let cid = rizzdb_core::ColumnId::new(slot);
+                if def.is_key_column(cid) || def.is_dropped(cid) {
+                    continue;
+                }
+                let Some((kind, bytes)) = crate::blobs::blob_payload(val, inline_value_threshold)
+                else {
+                    continue;
+                };
+                if blob_writer
+                    .as_ref()
+                    .is_some_and(|w| w.bytes_written() >= crate::blobs::BLOB_FILE_TARGET_BYTES)
+                {
+                    let w = blob_writer.take().expect("active blob writer");
+                    let file = w.finish()?;
+                    blob_entries.push(rizzdb_log::manifest::BlobEntry {
+                        table: self.def.id,
+                        file,
+                        created_ts: load_ts,
+                    });
+                }
+                if blob_writer.is_none() {
+                    let fid = Self::allocate(manifest)?;
+                    blob_files.push(fid);
+                    *blob_writer = Some(rizzdb_log::blob::BlobFileWriter::create(
+                        &*self.env.vfs,
+                        fid,
+                    )?);
+                }
+                let w = blob_writer.as_mut().expect("created above");
+                let bref = w.append_blob(kind, bytes)?;
+                *val = rizzdb_core::Value::Null;
+                blobs.retain(|(s, _, _)| *s != slot);
+                blobs.push((slot, kind, bref));
+            }
+            Ok(rizzdb_core::Row::with_blobs(values, blobs))
+        };
+
         let workers = executor.map_or(0, crate::Executor::concurrent_workers);
         if workers >= 1
             && let rizzdb_lsm::colblock::BlockFormat::Columns(ref specs) = rows_opts.format
@@ -851,12 +976,14 @@ impl LsmAuthority {
             let max_in_flight = workers.min(4);
             let mut gb = rizzdb_lsm::group::GroupBuilder::new(std::sync::Arc::clone(&gb_specs));
             let mut group_data_bytes = 0u64;
+            let mut group_blob_ids: Vec<u64> = Vec::new();
 
             type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
             struct PendingGroup {
                 rx: crate::executor::OneShotReceiver<EncodedGroup>,
                 fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,
                 data_bytes: u64,
+                blob_ids: Vec<u64>,
             }
             let mut in_flight: std::collections::VecDeque<PendingGroup> =
                 std::collections::VecDeque::with_capacity(max_in_flight + 1);
@@ -864,6 +991,7 @@ impl LsmAuthority {
             let push_encoded = |bytes: Vec<u8>,
                                 meta: rizzdb_lsm::group::GroupMeta,
                                 g_data_bytes: u64,
+                                g_blob_ids: &[u64],
                                 row_writer: &mut Option<rizzdb_lsm::RunWriter>,
                                 row_runs: &mut Vec<rizzdb_log::manifest::RunRef>,
                                 files: &mut Vec<FileId>|
@@ -881,6 +1009,9 @@ impl LsmAuthority {
                     )?);
                 }
                 let w = row_writer.as_mut().expect("created above");
+                if !g_blob_ids.is_empty() {
+                    w.note_blob_ids(g_blob_ids.iter().copied());
+                }
                 w.push_encoded_group(bytes, meta, g_data_bytes)?;
                 if w.bytes() >= target {
                     row_runs.push(row_writer.take().expect("open").finish()?);
@@ -888,7 +1019,7 @@ impl LsmAuthority {
                 Ok(())
             };
 
-            let recv_pending = |p: PendingGroup| -> Result<(EncodedGroup, u64)> {
+            let recv_pending = |p: PendingGroup| -> Result<(EncodedGroup, u64, Vec<u64>)> {
                 let stolen = p
                     .fallback
                     .lock()
@@ -901,12 +1032,13 @@ impl LsmAuthority {
                         None => return Err(Error::Poisoned),
                     },
                 };
-                Ok((encoded, p.data_bytes))
+                Ok((encoded, p.data_bytes, p.blob_ids))
             };
 
             for row in rows {
                 let row = row?;
                 def.check_row(&row)?;
+                let row = externalize(row, &mut blob_writer, &mut blob_entries, blob_files)?;
                 let rlen_usize = rizzdb_log::codec::row_len(&row);
                 // Match single-row WAL commit record framing (31-byte CommitRecord header + 17-byte
                 // Put mutation header) so direct-run bulk_load and WAL-logged fallback enforce the
@@ -932,6 +1064,7 @@ impl LsmAuthority {
                         rizzdb_lsm::group::GroupBuilder::new(std::sync::Arc::clone(&gb_specs)),
                     );
                     let g_bytes = std::mem::take(&mut group_data_bytes);
+                    let g_blobs = std::mem::take(&mut group_blob_ids);
                     // Drain any already-finished front groups without blocking.
                     while let Some(front) = in_flight.front() {
                         match front.rx.try_recv() {
@@ -941,6 +1074,7 @@ impl LsmAuthority {
                                     bytes,
                                     meta,
                                     p.data_bytes,
+                                    &p.blob_ids,
                                     &mut row_writer,
                                     &mut row_runs,
                                     files,
@@ -949,11 +1083,12 @@ impl LsmAuthority {
                             Err(crate::executor::TryRecv::Empty) => break,
                             Err(crate::executor::TryRecv::Closed) => {
                                 let p = in_flight.pop_front().expect("non-empty");
-                                let ((bytes, meta), d_bytes) = recv_pending(p)?;
+                                let ((bytes, meta), d_bytes, b_ids) = recv_pending(p)?;
                                 push_encoded(
                                     bytes,
                                     meta,
                                     d_bytes,
+                                    &b_ids,
                                     &mut row_writer,
                                     &mut row_runs,
                                     files,
@@ -967,11 +1102,12 @@ impl LsmAuthority {
                         // groups in strict FIFO order before appending ours.
                         let (my_bytes, my_meta) = full_gb.finish(false);
                         while let Some(p) = in_flight.pop_front() {
-                            let ((bytes, meta), d_bytes) = recv_pending(p)?;
+                            let ((bytes, meta), d_bytes, b_ids) = recv_pending(p)?;
                             push_encoded(
                                 bytes,
                                 meta,
                                 d_bytes,
+                                &b_ids,
                                 &mut row_writer,
                                 &mut row_runs,
                                 files,
@@ -981,6 +1117,7 @@ impl LsmAuthority {
                             my_bytes,
                             my_meta,
                             g_bytes,
+                            &g_blobs,
                             &mut row_writer,
                             &mut row_runs,
                             files,
@@ -1007,7 +1144,15 @@ impl LsmAuthority {
                             rx,
                             fallback,
                             data_bytes: g_bytes,
+                            blob_ids: g_blobs,
                         });
+                    }
+                }
+                if row.has_blobs() {
+                    for fid in row.blob_file_ids() {
+                        if !group_blob_ids.contains(&fid) {
+                            group_blob_ids.push(fid);
+                        }
                     }
                 }
                 gb.push(seq, load_ts, Some(&row))
@@ -1023,18 +1168,36 @@ impl LsmAuthority {
                 seq += 1;
             }
             // Encode the final partial group inline while workers complete earlier groups.
-            let last_group = (!gb.is_empty()).then(|| (gb.finish(false), group_data_bytes));
+            let last_group =
+                (!gb.is_empty()).then(|| (gb.finish(false), group_data_bytes, group_blob_ids));
             while let Some(p) = in_flight.pop_front() {
-                let ((bytes, meta), d_bytes) = recv_pending(p)?;
-                push_encoded(bytes, meta, d_bytes, &mut row_writer, &mut row_runs, files)?;
+                let ((bytes, meta), d_bytes, b_ids) = recv_pending(p)?;
+                push_encoded(
+                    bytes,
+                    meta,
+                    d_bytes,
+                    &b_ids,
+                    &mut row_writer,
+                    &mut row_runs,
+                    files,
+                )?;
             }
-            if let Some(((bytes, meta), d_bytes)) = last_group {
-                push_encoded(bytes, meta, d_bytes, &mut row_writer, &mut row_runs, files)?;
+            if let Some(((bytes, meta), d_bytes, b_ids)) = last_group {
+                push_encoded(
+                    bytes,
+                    meta,
+                    d_bytes,
+                    &b_ids,
+                    &mut row_writer,
+                    &mut row_runs,
+                    files,
+                )?;
             }
         } else {
             for row in rows {
                 let row = row?;
                 def.check_row(&row)?;
+                let row = externalize(row, &mut blob_writer, &mut blob_entries, blob_files)?;
                 let rlen_usize = rizzdb_log::codec::row_len(&row);
                 let single_commit_size = 48usize.saturating_add(rlen_usize);
                 if single_commit_size > rizzdb_log::wal::MAX_RECORD {
@@ -1071,10 +1234,19 @@ impl LsmAuthority {
         if let Some(w) = row_writer {
             row_runs.push(w.finish()?);
         }
+        if let Some(w) = blob_writer {
+            let file = w.finish()?;
+            blob_entries.push(rizzdb_log::manifest::BlobEntry {
+                table: self.def.id,
+                file,
+                created_ts: load_ts,
+            });
+        }
         if seq == 0 {
             return Ok(BulkLoadRuns {
                 rows: Vec::new(),
                 keys: Vec::new(),
+                blobs: Vec::new(),
                 count: 0,
                 live_bytes: 0,
             });
@@ -1085,6 +1257,7 @@ impl LsmAuthority {
         Ok(BulkLoadRuns {
             rows: row_runs,
             keys: key_runs,
+            blobs: blob_entries,
             count: seq,
             live_bytes,
         })
@@ -1136,6 +1309,7 @@ impl LsmAuthority {
         version: &Version,
         load_ts: Timestamp,
         batch_size: usize,
+        blob_reader: &dyn rizzdb_core::BlobReader,
         mut on_batch: impl FnMut(Vec<rizzdb_core::Row>) -> Result<()>,
     ) -> Result<()> {
         let mut cursor =
@@ -1143,7 +1317,7 @@ impl LsmAuthority {
         let mut batch = Vec::with_capacity(batch_size);
         while let Some(kv) = cursor.next_key(load_ts)? {
             if let Some(rizzdb_lsm::RunValue::Row(row)) = kv.visible() {
-                batch.push(row.clone());
+                batch.push(crate::blobs::resolve_row_owned(row.clone(), blob_reader)?);
                 if batch.len() >= batch_size {
                     on_batch(std::mem::replace(
                         &mut batch,

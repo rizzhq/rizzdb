@@ -490,28 +490,97 @@ impl LsmColumnScan {
     /// `None` when the group's output chunks fit whole, as nearly every group's do. The output
     /// is estimated from the chunks' stored bytes times [`DECODED_PER_STORED`] (FSST text expands
     /// at most that much), spread evenly over the group's entries.
-    pub(super) fn slice_room(&self, i: usize, used: usize) -> Option<usize> {
-        let Source::Groups(g) = &self.sources[i] else {
-            return None;
+    pub(super) fn slice_room(&mut self, i: usize, used: usize) -> Result<Option<usize>> {
+        let (has_blobs, stored, entries, pos) = {
+            let Source::Groups(g) = &self.sources[i] else {
+                return Ok(None);
+            };
+            let Some(l) = g.loaded.as_ref() else {
+                return Ok(None);
+            };
+            let meta = l.meta();
+            let stored: usize = self.slots[..self.columns]
+                .iter()
+                .enumerate()
+                .filter(|(k, c)| !self.reads[*k].0 && **c < usize::from(meta.slots))
+                .map(|(_, &c)| {
+                    let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
+                    meta.chunk_lens[id.index()] as usize
+                })
+                .sum();
+            (
+                !g.runs[g.run].blob_ids().is_empty(),
+                stored,
+                meta.entries as usize,
+                g.pos,
+            )
         };
-        let l = g.loaded.as_ref()?;
-        let meta = l.meta();
-        let stored: usize = self.slots[..self.columns]
-            .iter()
-            .enumerate()
-            .filter(|(k, c)| !self.reads[*k].0 && **c < usize::from(meta.slots))
-            .map(|(_, &c)| {
-                let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
-                meta.chunk_lens[id.index()] as usize
-            })
-            .sum();
-        let decoded = stored.saturating_mul(DECODED_PER_STORED);
         let room = super::CHUNK_BYTES.saturating_sub(used);
-        if decoded <= room {
-            return None;
+        let mut limit: Option<usize> = None;
+        let decoded = stored.saturating_mul(DECODED_PER_STORED);
+        if decoded > room {
+            limit = Some((entries.saturating_mul(room) / decoded).max(1));
         }
-        let entries = meta.entries as usize;
-        Some((entries.saturating_mul(room) / decoded).max(1))
+        if has_blobs {
+            let mut blob_chunks = Vec::new();
+            for k in 0..self.columns {
+                if self.reads[k].0 {
+                    continue;
+                }
+                if let SlotRead::Chunk(chunk) = self.slot(i, k)?
+                    && chunk.slot().encoding() == crate::encoding::Encoding::BlobMixed
+                {
+                    blob_chunks.push(chunk);
+                }
+            }
+            if !blob_chunks.is_empty() {
+                let clean = {
+                    let Source::Groups(g) = &self.sources[i] else {
+                        unreachable!();
+                    };
+                    g.loaded.as_ref().expect("loaded above").meta().clean
+                };
+                let kinds = if clean {
+                    None
+                } else {
+                    Some(self.chunk(i, ChunkId::Kinds)?)
+                };
+                let mut acc = 0usize;
+                let mut rows = 0usize;
+                let mut put_idx = match &kinds {
+                    None => pos,
+                    Some(k) => k.kinds().rank(pos),
+                };
+                for e_idx in pos..entries {
+                    let is_put = match &kinds {
+                        None => true,
+                        Some(k) => k.kinds().is_put(e_idx),
+                    };
+                    if is_put {
+                        let row_blob_bytes: usize = blob_chunks
+                            .iter()
+                            .map(|ch| ch.slot().blob_bytes_at(put_idx))
+                            .sum();
+                        put_idx += 1;
+                        if rows > 0 && acc.saturating_add(row_blob_bytes) > room {
+                            break;
+                        }
+                        acc = acc.saturating_add(row_blob_bytes);
+                        rows += 1;
+                        if acc >= room {
+                            break;
+                        }
+                    } else {
+                        rows += 1;
+                    }
+                }
+                if rows < entries.saturating_sub(pos) {
+                    let blob_limit = rows.max(1);
+                    limit = Some(limit.map_or(blob_limit, |prev| prev.min(blob_limit)));
+                }
+            }
+        }
+        Ok(limit)
     }
 
     /// Hints the chunks of source `i`'s next [`HINT_AHEAD`] groups after its current one (across
@@ -853,7 +922,9 @@ impl LsmColumnScan {
                             }
                             kept = Some(next_kept);
                         }
-                    } else if 8 * m >= r.len() {
+                    } else if 8 * m >= r.len()
+                        && vc.encoding() != crate::encoding::Encoding::BlobMixed
+                    {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.
                         let evaluated = col.validity().iter().filter(|v| **v).count();
@@ -1247,7 +1318,9 @@ impl LsmColumnScan {
                         out.columns[c] = col;
                         res?;
                         self.stats.values_decoded += r.len() as u64;
-                    } else if 8 * k >= r.len() {
+                    } else if 8 * k >= r.len()
+                        && vc.encoding() != crate::encoding::Encoding::BlobMixed
+                    {
                         // Step 2, dense enough in the range (so never for `k = 0`): decoded
                         // over it, the kept rows taken.
                         let col = self.decode_over(i, c, vc, &r)?;

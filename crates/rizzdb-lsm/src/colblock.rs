@@ -223,6 +223,19 @@ impl Zone {
         }
     }
 
+    /// Unbounded Text zone (`min = ""`, `max = None`) with exact `nulls` count, used for
+    /// [`crate::encoding::Encoding::BlobMixed`] Text columns so zone pruning never drops rows
+    /// while `IS NULL` / `IS NOT NULL` checks remain exact (`ADR-0089`).
+    #[must_use]
+    pub fn unbounded_text(nulls: u32) -> Self {
+        Self {
+            nulls,
+            min: Some(ZoneValue::Bytes(Box::from([]))),
+            max: None,
+            rounded: false,
+        }
+    }
+
     /// Computes a zone map directly over `col`'s physical vector and validity mask with zero
     /// `Value` clones or temporary `Vec` allocations.
     pub fn of_column(col: &Column) -> Self {

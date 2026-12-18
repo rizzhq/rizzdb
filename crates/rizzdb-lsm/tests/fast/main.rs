@@ -1,4 +1,5 @@
 //! Consolidated `fast` integration test binary.
+mod blobs;
 mod column_runs;
 mod compaction_gc;
 mod fuzz_corpus;

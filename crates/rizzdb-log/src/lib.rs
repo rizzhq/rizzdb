@@ -3,6 +3,7 @@
 //! v2. A manifest, WAL segment or record payload of another format is refused, never read
 //! (`Error::UnsupportedFormat`, one check per kind).
 
+pub mod blob;
 pub mod checkpoint;
 pub mod checksum;
 pub mod codec;

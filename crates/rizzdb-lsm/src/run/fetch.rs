@@ -1085,12 +1085,17 @@ impl RunHandle {
             ),
             ChunkId::Slot(slot) => {
                 let spec = specs[usize::from(slot)];
-                let v = if full {
+                let mut v = if full {
                     ValueChunk::full_zoned(bytes, spec, m.puts, m.zone(specs, usize::from(slot)))
                         .map_err(corrupt)?
                 } else {
                     ValueChunk::structural(bytes, spec, m.puts).map_err(corrupt)?
                 };
+                if v.encoding() == crate::encoding::Encoding::BlobMixed
+                    && let Some(reader) = &self.blobs
+                {
+                    v.attach_blob_reader(Arc::clone(reader));
+                }
                 CheckedChunk::Slot(v)
             }
         })
@@ -1602,7 +1607,7 @@ impl RunHandle {
                     let value = match slots {
                         None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                         Some(slots) => block
-                            .value_columns(i, slots)
+                            .value_columns_with_blobs(i, slots, self.blobs.as_deref())
                             .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v))),
                     };
@@ -1930,7 +1935,7 @@ impl RunHandle {
                 let value = match slots {
                     None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
                     Some(slots) => block
-                        .value_columns(i, slots)
+                        .value_columns_with_blobs(i, slots, self.blobs.as_deref())
                         .map_err(|r| self.corrupt_at(offset, r))?
                         .map(|v| RunValue::Row(sparse_row(slots, v))),
                 };
@@ -2187,7 +2192,7 @@ impl RunHandle {
                 let prev_len = cols.first().map_or(0, Column::len);
                 missing.clear();
                 if block
-                    .append_columns(i, wanted, cols, missing)
+                    .append_columns_with_blobs(i, wanted, cols, missing, self.blobs.as_deref())
                     .map_err(|r| self.corrupt_at(offset, r))?
                 {
                     if missing.is_empty() {
@@ -2199,7 +2204,7 @@ impl RunHandle {
                             c.truncate(prev_len);
                         }
                         let value = block
-                            .value_columns(i, slots)
+                            .value_columns_with_blobs(i, slots, self.blobs.as_deref())
                             .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)));
                         resolved[k] = true;
@@ -2208,7 +2213,7 @@ impl RunHandle {
                 } else {
                     let value = if block.is_put(i) {
                         block
-                            .value_columns(i, slots)
+                            .value_columns_with_blobs(i, slots, self.blobs.as_deref())
                             .map_err(|r| self.corrupt_at(offset, r))?
                             .map(|v| RunValue::Row(sparse_row(slots, v)))
                     } else {
@@ -2642,17 +2647,26 @@ impl<'a> Touched<'a> {
             k.rank(i)
         };
         let width = usize::from(m.slots);
-        // The held chunk read in place (no `Arc` clone per value).
-        let get = |t: &mut Self, c: usize| -> Result<Value> {
-            if t.slots[c].is_none() {
-                t.slot(c)?;
-            }
-            let chunk = t.slots[c].as_ref().expect("held above");
-            chunk
-                .slot()
-                .get(j)
-                .map_err(|r| t.corrupt(format!("{r} (slot {c})")))
-        };
+        // The held chunk read in place (no `Arc` clone per value): preserve out-of-row `BlobRef`s
+        // without reading `.blb` files (`ADR-0089`) so `update_columns` patches and `RowCache`
+        // avoid unnecessary blob I/O and resolve only at the public `Txn` read boundary.
+        let get =
+            |t: &mut Self,
+             c: usize|
+             -> Result<(Value, Option<(rizzdb_core::BlobKind, rizzdb_core::BlobRef)>)> {
+                if t.slots[c].is_none() {
+                    t.slot(c)?;
+                }
+                let chunk = t.slots[c].as_ref().expect("held above");
+                let vc = chunk.slot();
+                if let Some(b) = vc.blob_ref_at(j) {
+                    return Ok((Value::Null, Some(b)));
+                }
+                let v = vc
+                    .get(j)
+                    .map_err(|r| t.corrupt(format!("{r} (slot {c})")))?;
+                Ok((v, None))
+            };
         // A group of a cluster holds each column's chunk in another place: the chunks this
         // row still needs are hinted together, so a latency-bound disk has them in flight
         // while they are read one after another (ADR-0034, amendment of 2026-12-04).
@@ -2673,10 +2687,21 @@ impl<'a> Touched<'a> {
         }
         let (row, decoded) = match slots {
             None => {
-                let values = (0..width)
-                    .map(|c| get(self, c))
-                    .collect::<Result<Vec<_>>>()?;
-                (Row::new(values), width)
+                let mut values = Vec::with_capacity(width);
+                let mut blobs = Vec::new();
+                for c in 0..width {
+                    let (v, b) = get(self, c)?;
+                    values.push(v);
+                    if let Some((kind, bref)) = b {
+                        blobs.push((u16::try_from(c).expect("slots fit"), kind, bref));
+                    }
+                }
+                let row = if blobs.is_empty() {
+                    Row::new(values)
+                } else {
+                    Row::with_blobs(values, blobs)
+                };
+                (row, width)
             }
             // The sparse row built in place (one allocation): as wide as the group's slots
             // allow up to the first slot past them, `sparse_row`'s rule.
@@ -2688,17 +2713,26 @@ impl<'a> Touched<'a> {
                     .copied()
                     .unwrap_or_else(|| slots.iter().max().map_or(0, |m| m + 1));
                 let mut row = vec![Value::Null; row_width];
+                let mut blobs = Vec::new();
                 let mut decoded = 0;
                 for &c in slots {
                     if c < width {
-                        let v = get(self, c)?;
+                        let (v, b) = get(self, c)?;
                         if c < row_width {
                             row[c] = v;
+                            if let Some((kind, bref)) = b {
+                                blobs.push((u16::try_from(c).expect("slots fit"), kind, bref));
+                            }
                         }
                         decoded += 1;
                     }
                 }
-                (Row::new(row), decoded)
+                let row = if blobs.is_empty() {
+                    Row::new(row)
+                } else {
+                    Row::with_blobs(row, blobs)
+                };
+                (row, decoded)
             }
         };
         if let Some(cache) = &self.run.cache {

@@ -268,6 +268,12 @@ impl EngineInner {
                             && b.frozen_up_to.iter().all(|f| f.max_ts <= e.replay_from)
                     })
                 });
+            let pending_blobs: Vec<rizzdb_log::manifest::BlobEntry> = self
+                .blobs
+                .pending_add_entries()
+                .into_iter()
+                .filter(|e| !current.blobs.contains_key(&e.file.id))
+                .collect();
             if current.checkpoint_ts == capture.header.visible_ts
                 && current.system.file.is_some()
                 && current.tables.len() == capture.tables.len()
@@ -276,6 +282,7 @@ impl EngineInner {
                 && bitmaps_unchanged
                 && json_bitmaps_unchanged
                 && fts_unchanged
+                && pending_blobs.is_empty()
             {
                 manifest.cleanup();
                 return manifest.install_for_deferred();
@@ -302,6 +309,7 @@ impl EngineInner {
             Some(&self.bitmap_segments),
             Some(&self.json_bitmaps),
             Some(&self.fts),
+            Some(self.blobs.as_ref()),
             kind == CheckpointKind::Help,
             Timestamp::new(
                 self.snapshots
@@ -584,6 +592,7 @@ pub(crate) fn write_and_install_with_bitmaps(
     bitmap_store: Option<&crate::bitmap_segments::BitmapSegmentStore>,
     jbm_store: Option<&crate::json_bitmap::JsonBitmapStore>,
     fts_store: Option<&crate::fts::FtsStore>,
+    blobs: Option<&crate::blobs::BlobCatalog>,
     is_help: bool,
     version_horizon: Timestamp,
     extra_ops: Vec<EditOp>,
@@ -603,6 +612,7 @@ pub(crate) fn write_and_install_with_bitmaps(
         bitmap_store,
         jbm_store,
         fts_store,
+        blobs,
         is_help,
         version_horizon,
         extra_ops,
@@ -639,6 +649,7 @@ fn install_capture(
     bitmap_store: Option<&crate::bitmap_segments::BitmapSegmentStore>,
     jbm_store: Option<&crate::json_bitmap::JsonBitmapStore>,
     fts_store: Option<&crate::fts::FtsStore>,
+    blobs: Option<&crate::blobs::BlobCatalog>,
     is_help: bool,
     version_horizon: Timestamp,
     extra_ops: Vec<EditOp>,
@@ -781,6 +792,7 @@ fn install_capture(
     manifest.note_buffered(files.max_buffered());
     let created: std::collections::BTreeSet<_> =
         files.created().iter().map(|(id, _)| *id).collect();
+    let mut added_blob_ids: Vec<rizzdb_log::files::FileId> = Vec::new();
     let edit_res: Result<ManifestEdit> = (|| {
         let previous = manifest.current();
         let name = manifest_name(previous.n);
@@ -798,6 +810,19 @@ fn install_capture(
             ops.extend(s.ops.iter().cloned());
         }
         ops.extend(extra_ops);
+        if let Some(catalog) = blobs {
+            let pending_blobs: Vec<rizzdb_log::manifest::BlobEntry> = catalog
+                .pending_add_entries()
+                .into_iter()
+                .filter(|e| !previous.blobs.contains_key(&e.file.id))
+                .collect();
+            if !pending_blobs.is_empty() {
+                added_blob_ids = pending_blobs.iter().map(|e| e.file.id).collect();
+                ops.push(EditOp::AddBlobs {
+                    blobs: pending_blobs,
+                });
+            }
+        }
         // Any bitmap index still in initial `building` state at `c` has neither a staged nor an
         // existing `index_segments` entry yet; record `RebuildRequired` in `derived` so a crash
         // before `install_created_manifest` passes manifest validation and initializes cleanly.
@@ -889,6 +914,9 @@ fn install_capture(
     })();
     let edit = edit_res?;
     let outcome = manifest.install_edit(&edit)?;
+    if let Some(catalog) = blobs {
+        catalog.confirm_manifested(&added_blob_ids);
+    }
     *installed = true;
     staged_guard.committed = true;
     for t in &capture.tables {

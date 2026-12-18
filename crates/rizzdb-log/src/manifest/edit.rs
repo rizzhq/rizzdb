@@ -30,12 +30,12 @@
 use rizzdb_core::{IndexId, TableId, Timestamp};
 
 use super::{
-    ComponentEdit, DerivedState, EDIT_HEADER_LEN, EDIT_PAYLOAD_VERSION, IndexSegmentFamily,
-    IndexSegmentsEdit, IndexSegmentsEntry, IndexTreeState, KIND_DERIVED, KIND_FULL_STATE,
-    KIND_INDEX_SEGMENTS, KIND_LSM, KIND_PERSISTED, LsmTreeKind, MAX_MANIFEST_LEN, ManifestV2,
-    RepKey, SystemEntry, get_component, get_derived, get_file_ref, get_index_segments, get_run,
-    get_segment_ref, put_component, put_derived, put_file_ref, put_index_segments, put_run,
-    put_segment_ref, unsupported_entry_kind,
+    BLOB_ENTRY_LEN, BlobEntry, ComponentEdit, DerivedState, EDIT_HEADER_LEN, EDIT_PAYLOAD_VERSION,
+    IndexSegmentFamily, IndexSegmentsEdit, IndexSegmentsEntry, IndexTreeState, KIND_DERIVED,
+    KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LSM, KIND_PERSISTED, LsmTreeKind, MAX_MANIFEST_LEN,
+    ManifestV2, RepKey, SystemEntry, get_blob_entry, get_component, get_derived, get_file_ref,
+    get_index_segments, get_run, get_segment_ref, put_blob_entry, put_component, put_derived,
+    put_file_ref, put_index_segments, put_run, put_segment_ref, unsupported_entry_kind,
 };
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileRef};
@@ -46,6 +46,8 @@ const OP_REMOVE_TABLE: u8 = 3;
 const OP_DERIVED: u8 = 4;
 const OP_NEXT_FILE_ID: u8 = 5;
 const OP_INDEX_SEGMENTS: u8 = 6;
+const OP_ADD_BLOBS: u8 = 7;
+const OP_REMOVE_BLOBS: u8 = 8;
 
 const SUB_REPLACE: u8 = 1;
 const SUB_RAISE_REPLAY_FROM: u8 = 2;
@@ -123,6 +125,16 @@ pub enum EditOp {
         index: IndexId,
         /// The segment edit.
         edit: IndexSegmentsEdit,
+    },
+    /// Registers new immutable out-of-row `.blb` files (`ADR-0089`).
+    AddBlobs {
+        /// New blob entries (distinct ids, none already present).
+        blobs: Vec<BlobEntry>,
+    },
+    /// Unregisters dead out-of-row `.blb` files after compaction/GC (`ADR-0089`).
+    RemoveBlobs {
+        /// Blob file ids to remove (each must currently be present).
+        ids: Vec<FileId>,
     },
 }
 
@@ -251,8 +263,8 @@ impl ManifestEdit {
 }
 
 /// What an applied edit replaced: each touched part's value before the edit (the system entry
-/// and `checkpoint_ts`, `next_file_id`, table and derived entries, `None` for one the edit
-/// created). [`EditUndo::restore`] puts them back.
+/// and `checkpoint_ts`, `next_file_id`, table, derived, index-segment, and blob entries, `None`
+/// for one the edit created). [`EditUndo::restore`] puts them back.
 #[derive(Clone, Debug, Default)]
 pub struct EditUndo {
     checkpoint: Option<(Timestamp, SystemEntry)>,
@@ -260,6 +272,7 @@ pub struct EditUndo {
     tables: Vec<(TableId, Option<super::TableComponent>)>,
     derived: Vec<(RepKey, Option<DerivedState>)>,
     index_segments: Vec<(IndexId, Option<IndexSegmentsEntry>)>,
+    blobs: Vec<(FileId, Option<BlobEntry>)>,
 }
 
 impl EditUndo {
@@ -289,6 +302,21 @@ impl EditUndo {
                 if !self.index_segments.iter().any(|(i, _)| i == index) {
                     self.index_segments
                         .push((*index, m.index_segments.get(index).cloned()));
+                }
+            }
+            EditOp::AddBlobs { blobs } => {
+                for entry in blobs {
+                    let id = entry.file.id;
+                    if !self.blobs.iter().any(|(fid, _)| *fid == id) {
+                        self.blobs.push((id, m.blobs.get(&id).copied()));
+                    }
+                }
+            }
+            EditOp::RemoveBlobs { ids } => {
+                for &id in ids {
+                    if !self.blobs.iter().any(|(fid, _)| *fid == id) {
+                        self.blobs.push((id, m.blobs.get(&id).copied()));
+                    }
                 }
             }
         }
@@ -321,6 +349,12 @@ impl EditUndo {
                 None => m.index_segments.remove(&i),
             };
         }
+        for (id, b) in self.blobs {
+            match b {
+                Some(b) => m.blobs.insert(id, b),
+                None => m.blobs.remove(&id),
+            };
+        }
     }
 
     /// The files the touched parts referenced before the edit, with their kinds.
@@ -339,6 +373,9 @@ impl EditUndo {
         }
         for s in self.index_segments.iter().filter_map(|(_, s)| s.as_ref()) {
             files.extend(s.files());
+        }
+        for b in self.blobs.iter().filter_map(|(_, b)| b.as_ref()) {
+            files.push((crate::files::FileKind::Blob, b.file));
         }
         files
     }
@@ -362,6 +399,11 @@ impl EditUndo {
         for (i, _) in &self.index_segments {
             if let Some(s) = m.index_segments.get(i) {
                 files.extend(s.files());
+            }
+        }
+        for (id, _) in &self.blobs {
+            if let Some(b) = m.blobs.get(id) {
+                files.push((crate::files::FileKind::Blob, b.file));
             }
         }
         files
@@ -420,6 +462,30 @@ fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> 
             m.next_file_id = *next;
         }
         EditOp::IndexSegments { index, edit } => apply_index_segments(*index, edit, m)?,
+        EditOp::AddBlobs { blobs } => {
+            if blobs.is_empty() {
+                return Err("AddBlobs without entries".to_owned());
+            }
+            for entry in blobs {
+                if entry.file.id == FileId(0) {
+                    return Err("AddBlobs file id 0 is invalid".to_owned());
+                }
+                if m.blobs.contains_key(&entry.file.id) {
+                    return Err(format!("AddBlobs duplicate file id {}", entry.file.id.0));
+                }
+                m.blobs.insert(entry.file.id, *entry);
+            }
+        }
+        EditOp::RemoveBlobs { ids } => {
+            if ids.is_empty() {
+                return Err("RemoveBlobs without ids".to_owned());
+            }
+            for &id in ids {
+                if m.blobs.remove(&id).is_none() {
+                    return Err(format!("RemoveBlobs of unknown file id {}", id.0));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -721,6 +787,20 @@ fn put_op(w: &mut Writer, op: &EditOp) {
                 }
             }
         }
+        EditOp::AddBlobs { blobs } => {
+            w.u8(OP_ADD_BLOBS);
+            w.len(blobs.len());
+            for b in blobs {
+                put_blob_entry(w, b);
+            }
+        }
+        EditOp::RemoveBlobs { ids } => {
+            w.u8(OP_REMOVE_BLOBS);
+            w.len(ids.len());
+            for id in ids {
+                w.u64(id.0);
+            }
+        }
     }
 }
 
@@ -892,6 +972,22 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 }
             };
             EditOp::IndexSegments { index, edit }
+        }
+        OP_ADD_BLOBS => {
+            let n = r.count(BLOB_ENTRY_LEN)?;
+            let mut blobs = Vec::with_capacity(n);
+            for _ in 0..n {
+                blobs.push(get_blob_entry(r)?);
+            }
+            EditOp::AddBlobs { blobs }
+        }
+        OP_REMOVE_BLOBS => {
+            let n = r.count(8)?;
+            let mut ids = Vec::with_capacity(n);
+            for _ in 0..n {
+                ids.push(FileId(r.u64()?));
+            }
+            EditOp::RemoveBlobs { ids }
         }
         t => return Err(EditDecodeError::Unsupported(format!("unknown op tag {t}"))),
     })

@@ -187,6 +187,22 @@ impl FusedCheck {
                     self.fmax.map(|f| Value::from_physical(t, Physical::F64(f))),
                 )
             }
+            Data::BlobMixed {
+                inline_offsets,
+                inline_bytes,
+                ..
+            } => {
+                if let Some(offsets) = inline_offsets {
+                    chunk.check_plain_offsets_canonical(offsets, inline_bytes)?;
+                }
+                if let Some(z) = zone {
+                    let want = crate::colblock::Zone::unbounded_text(self.nulls);
+                    if &want != z {
+                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                    }
+                }
+                return Ok(());
+            }
         };
         if let Some(z) = zone {
             let values: Vec<&Value> = min.iter().chain(max.iter()).collect();

@@ -327,6 +327,26 @@ impl Gc for LsmAuthority {
         self.live_bytes.load(Ordering::Relaxed)
     }
 
+    fn collect_live_blob_ids(
+        &self,
+        out: &mut std::collections::HashSet<rizzdb_log::files::FileId>,
+    ) {
+        let root = self.load();
+        for &id in root.mem.rows.blob_ids() {
+            out.insert(rizzdb_log::files::FileId(id));
+        }
+        for frozen in root.frozen.iter() {
+            for &id in frozen.mem.rows.blob_ids() {
+                out.insert(rizzdb_log::files::FileId(id));
+            }
+        }
+        for (_, run) in root.version.rows().runs() {
+            for &id in run.blob_ids() {
+                out.insert(rizzdb_log::files::FileId(id));
+            }
+        }
+    }
+
     fn retained_values(
         &self,
         horizon: Timestamp,
