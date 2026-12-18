@@ -100,6 +100,26 @@ impl EngineInner {
                 Ok(false) | Err(_) => Step::Idle,
             };
         }
+        if let Some(live) = self.json_bitmaps.get(i) {
+            let version_horizon = Timestamp::new(
+                self.snapshots
+                    .version_horizon
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            return match self.json_bitmaps.maintain_one(
+                &live,
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                &self.lsm_env,
+                version_horizon,
+            ) {
+                Ok(true) => {
+                    self.reconcile_memory_budget();
+                    Step::Progress
+                }
+                Ok(false) | Err(_) => Step::Idle,
+            };
+        }
         let progress = self
             .index_state(i)
             .is_some_and(|state| self.maintain_index(&state));

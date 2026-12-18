@@ -53,6 +53,7 @@ impl EngineInner {
         lsm_env: std::sync::Arc<lsm::LsmEnv>,
         recovered: rizzdb_index::recovery::Recovered,
         recovered_bitmaps: Vec<crate::bitmap_segments::RecoveredBitmapLive>,
+        recovered_json_bitmaps: Vec<crate::json_bitmap::RecoveredJsonBitmapLive>,
     ) -> Self {
         let rizzdb_index::recovery::Recovered {
             states,
@@ -410,7 +411,16 @@ impl EngineInner {
                 store
             },
             fts: crate::fts::FtsStore::with_budget(memory_budget),
-            json_bitmaps: crate::json_bitmap::JsonBitmapStore::with_budget(memory_budget),
+            json_bitmaps: {
+                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter(
+                    lsm_env.cache.clone(),
+                ));
+                let delta_cap =
+                    crate::json_bitmap::json_max_delta_bytes(memtable_bytes, memory_budget as u64);
+                let store = crate::json_bitmap::JsonBitmapStore::new(cache, delta_cap);
+                store.install_recovered(recovered_json_bitmaps);
+                store
+            },
             row_locks: std::sync::Arc::new(crate::lock_table::RowLockTable::new()),
             close: crate::close::CloseState::default(),
             dir_lock: None,

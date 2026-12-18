@@ -811,6 +811,28 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         while e.maintain_storage() {}
     }
 
+    // Segmented JsonBitmapStore flushes deltas during `maintain_storage()`, keeping resident delta
+    // memory strictly bounded; commit one unflushed row so its live delta is also measured in
+    // `RepresentationBytes.json_bitmap` and `lsm_stats().index_bytes`.
+    assert!(
+        e.representation_bytes().json_bitmap <= 64 << 10,
+        "segmented JsonBitmapStore must stay bounded across maintain_storage()"
+    );
+    {
+        let mut tx = e.begin();
+        let meta = rizzdb_core::Json::parse(r#"{"f0":"live","b":99}"#).unwrap();
+        tx.insert(
+            docs,
+            Row::new(vec![
+                Value::Int64(99_999),
+                Value::text("live delta row"),
+                Value::Json(meta),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
     let rep = e.representation_bytes();
     assert!(rep.fts > 0, "RepresentationBytes must include FtsStore");
     assert!(

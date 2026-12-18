@@ -295,13 +295,15 @@ impl BitmapSegmentStore {
         map.insert(reader.file_ref().id, Arc::downgrade(reader));
     }
 
-    /// Routes unreferenced manifest files through deferred retirement for any `IndexSegment`
-    /// still held by an active `BitmapSegmentReader`, retiring all other files immediately.
-    pub(crate) fn retire_unreferenced(
+    /// Claims deferred retirement for any unreferenced `IndexSegment` held by a live
+    /// `BitmapSegmentReader`, returning all unclaimed files for downstream stores or immediate
+    /// retirement (`ADR-0036`).
+    pub(crate) fn defer_retire_owned(
         &self,
         queue: &RetireQueue,
         unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
-    ) {
+    ) -> Vec<(FileId, FileKind)> {
+        let mut leftover = Vec::new();
         let mut map = engine_lock(&self.open_readers);
         for (fid, kind) in unreferenced {
             if kind == FileKind::IndexSegment
@@ -311,7 +313,21 @@ impl BitmapSegmentStore {
                 reader.defer_retire(queue.clone());
                 continue;
             }
-            queue.retire(fid, kind);
+            leftover.push((fid, kind));
+        }
+        leftover
+    }
+
+    /// Routes unreferenced manifest files through deferred retirement for any `IndexSegment`
+    /// still held by an active `BitmapSegmentReader`, retiring all other files immediately.
+    pub(crate) fn retire_unreferenced(
+        &self,
+        queue: &RetireQueue,
+        unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
+    ) {
+        let leftover = self.defer_retire_owned(queue, unreferenced);
+        if !leftover.is_empty() {
+            queue.retire_all(leftover);
         }
     }
 

@@ -17,6 +17,7 @@ mod horizons;
 mod index;
 mod index_build;
 mod index_oracle;
+mod json_bitmap_segments;
 mod keys;
 mod lsm;
 mod lsm_storage;

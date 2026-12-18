@@ -434,9 +434,19 @@ impl Engine {
         inner.reconcile_memory_budget();
         if let Some(initial_names) = initial_names {
             inner.load_or_rebuild_fts(initial_names)?;
-            inner.load_or_rebuild_json_bitmaps(initial_names)?;
+            let empty = std::collections::HashSet::new();
+            crate::sidecar::sweep_orphan_sidecars(
+                inner.vfs.as_ref(),
+                initial_names,
+                "jbm-",
+                ".jbm",
+                &empty,
+            )?;
         }
         for live in inner.bitmap_segments.all_indexes() {
+            inner.add_rep(RepId::Index(live.def.id));
+        }
+        for live in inner.json_bitmaps.all_indexes() {
             inner.add_rep(RepId::Index(live.def.id));
         }
         for rep in inner.rep_ids() {
@@ -536,6 +546,7 @@ impl Engine {
                 vfs,
                 env,
                 rizzdb_index::recovery::Recovered::default(),
+                Vec::new(),
                 Vec::new(),
             ),
             dir_lock,
@@ -1226,9 +1237,16 @@ impl EngineInner {
             "injected authority panic"
         );
 
-        // 0. Prepare segmented bitmap deltas outside `CommitGuard` against pre-commit state
-        //    (`commit_ts - 1`) before streaming mutations into the authorities.
+        // 0. Prepare segmented bitmap & JSON bitmap deltas outside `CommitGuard` against
+        //    pre-commit state (`commit_ts - 1`) before streaming mutations into the authorities.
         let bitmap_deltas = match self.prepare_chunked_bitmap_deltas(&tables, &ch) {
+            Ok(d) => d,
+            Err(_) => {
+                self.poison();
+                return;
+            }
+        };
+        let jbm_deltas = match self.prepare_chunked_json_bitmap_deltas(&tables, &ch) {
             Ok(d) => d,
             Err(_) => {
                 self.poison();
@@ -1267,14 +1285,19 @@ impl EngineInner {
             return;
         };
         section.set_kind(anatomy::SectionKind::Commit);
-        let needs_maint =
-            self.finish_chunked_publish(&mut section, commit_ts, consumer_batches, bitmap_deltas);
+        let needs_maint = self.finish_chunked_publish(
+            &mut section,
+            commit_ts,
+            consumer_batches,
+            bitmap_deltas,
+            jbm_deltas,
+        );
         if let Some(hold) = ch.wal_hold {
             hold.retain_until_flushed(commit_ts);
         }
         drop(section);
         if needs_maint {
-            self.wake_task(crate::StorageTask::Checkpoint);
+            self.wake_bitmap_indexes();
         }
     }
 
@@ -1409,6 +1432,108 @@ impl EngineInner {
                 .into_iter()
                 .map(|(id, (delta, skips, dirty))| (id, delta, skips, dirty))
                 .collect(),
+        })
+    }
+
+    /// Computes signed JSON bitmap index deltas for a chunked commit outside `CommitGuard`,
+    /// reading pre-images at `ch.commit_ts - 1` only for touched tables with live JSON bitmaps.
+    fn prepare_chunked_json_bitmap_deltas(
+        &self,
+        tables: &[std::sync::Arc<Table>],
+        ch: &pipeline::PendingChunked,
+    ) -> Result<json_bitmap::PreparedJsonCommit> {
+        let any_indexed = tables
+            .iter()
+            .any(|t| self.json_bitmaps.has_table_indexes(t.id));
+        if !any_indexed {
+            return Ok(json_bitmap::PreparedJsonCommit::default());
+        }
+        let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
+        let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
+            tables.iter().map(|t| (t.id, t)).collect();
+        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut combined: std::collections::BTreeMap<
+            rizzdb_core::IndexId,
+            rizzdb_index::segment::json_bitmap::JsonBitmapDelta,
+        > = std::collections::BTreeMap::new();
+        let mut batch: std::collections::BTreeMap<
+            (TableId, rizzdb_core::RowId),
+            crate::txn::WriteOp,
+        > = std::collections::BTreeMap::new();
+        const CHUNK: usize = 4_096;
+        let commit_ts = ch.commit_ts;
+
+        let flush_batch =
+            |batch: &mut std::collections::BTreeMap<
+                (TableId, rizzdb_core::RowId),
+                crate::txn::WriteOp,
+            >,
+             prepared_indexes: &mut std::collections::BTreeSet<rizzdb_core::IndexId>,
+             combined: &mut std::collections::BTreeMap<
+                rizzdb_core::IndexId,
+                rizzdb_index::segment::json_bitmap::JsonBitmapDelta,
+            >|
+             -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let prep = self.json_bitmaps.prepare_for_writes(
+                    batch,
+                    prev_ts,
+                    |tid| {
+                        ch.defs
+                            .get(&tid)
+                            .cloned()
+                            .map(std::sync::Arc::new)
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                    |tid| {
+                        table_map
+                            .get(&tid)
+                            .map(|t| t.reader.clone())
+                            .ok_or(rizzdb_core::Error::UnknownTable { table: tid })
+                    },
+                )?;
+                prepared_indexes.extend(prep.prepared_indexes);
+                for (idx_id, changes) in prep.by_index {
+                    let entry = combined.entry(idx_id).or_default();
+                    entry.apply_batch(commit_ts, &changes);
+                }
+                batch.clear();
+                Ok(())
+            };
+
+        if let Some(spilled) = &ch.spilled {
+            let mut iter = spilled.merged_iter(&ch.writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                if !self.json_bitmaps.has_table_indexes(t)
+                    || matches!(op, crate::txn::WriteOp::Cancelled)
+                {
+                    continue;
+                }
+                batch.insert((t, id), op);
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        } else {
+            for (&(t, id), op) in &ch.writes {
+                if !self.json_bitmaps.has_table_indexes(t)
+                    || matches!(op, crate::txn::WriteOp::Cancelled)
+                {
+                    continue;
+                }
+                batch.insert((t, id), op.clone());
+                if batch.len() >= CHUNK {
+                    flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+                }
+            }
+        }
+        flush_batch(&mut batch, &mut prepared_indexes, &mut combined)?;
+        Ok(json_bitmap::PreparedJsonCommit {
+            prepared_indexes,
+            by_index: Vec::new(),
+            prebuilt_deltas: combined.into_iter().collect(),
         })
     }
 
@@ -1610,9 +1735,11 @@ impl EngineInner {
         commit_ts: Timestamp,
         consumer_batches: Vec<(rizzdb_log::Record, Vec<Option<rizzdb_core::Row>>)>,
         bitmap_deltas: bitmap_segments::PreparedBitmapCommit,
+        jbm_deltas: json_bitmap::PreparedJsonCommit,
     ) -> bool {
         let mut needs_maint = false;
         let mut retired = Vec::new();
+        let mut retired_jbm = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -1623,14 +1750,16 @@ impl EngineInner {
                     .bitmap_segments
                     .apply_prepared(commit_ts, bitmap_deltas);
                 retired = r;
-                needs_maint = m;
+                needs_maint |= m;
+                let (rj, mj) = self.json_bitmaps.apply_prepared(commit_ts, jbm_deltas);
+                retired_jbm = rj;
+                needs_maint |= mj;
                 for (rec, images) in &consumer_batches {
                     section
                         .sync
                         .apply(rec, images, &self.locks, &self.reps.sync_stats);
                     if let rizzdb_log::Record::Commit(c) = rec {
                         self.fts.apply_commit(c, images);
-                        self.json_bitmaps.apply_commit(c, images);
                     }
                     section.publish(rec, images);
                 }
@@ -1639,6 +1768,7 @@ impl EngineInner {
             },
         );
         drop(retired);
+        drop(retired_jbm);
         needs_maint
     }
 
@@ -1673,6 +1803,7 @@ impl EngineInner {
         // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         let mut needs_maint = false;
         let mut retired = Vec::new();
+        let mut retired_jbm = Vec::new();
         catalog::publish(
             &self.commit.visible_ts,
             commit_ts,
@@ -1691,14 +1822,15 @@ impl EngineInner {
                     .bitmap_segments
                     .apply_prepared(commit_ts, bitmap_deltas);
                 retired = r;
-                needs_maint = m;
+                needs_maint |= m;
+                let (rj, mj) = self.json_bitmaps.apply_prepared(commit_ts, jbm_deltas);
+                retired_jbm = rj;
+                needs_maint |= mj;
                 section
                     .sync
                     .apply(&record, &images, &self.locks, &self.reps.sync_stats);
                 if let Record::Commit(c) = &record {
                     self.fts.apply_prepared_commit(c, &images, fts_deltas);
-                    self.json_bitmaps
-                        .apply_prepared_commit(c, &images, jbm_deltas);
                 }
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
@@ -1706,14 +1838,18 @@ impl EngineInner {
             },
         );
         drop(retired);
+        drop(retired_jbm);
         if needs_maint {
             self.wake_bitmap_indexes();
         }
     }
 
-    /// Wakes the maintenance task of every live segmented bitmap index.
+    /// Wakes the maintenance task of every live segmented bitmap and JSON bitmap index.
     pub(crate) fn wake_bitmap_indexes(&self) {
         for live in self.bitmap_segments.all_indexes() {
+            self.wake_rep(RepId::Index(live.def.id), None);
+        }
+        for live in self.json_bitmaps.all_indexes() {
             self.wake_rep(RepId::Index(live.def.id), None);
         }
     }
@@ -1895,12 +2031,12 @@ impl EngineInner {
             }) {
                 first.get_or_insert(e);
             }
-            if let Err(e) = self
-                .json_bitmaps
-                .persist_dirty(self.vfs.as_ref(), close_ts, |t| {
-                    self.lsm_env.make_durable(t)
-                })
-            {
+            if let Err(e) = self.json_bitmaps.flush_all_for_close(
+                close_ts,
+                self.vfs.as_ref(),
+                &self.checkpoint.manifest,
+                version_horizon,
+            ) {
                 first.get_or_insert(e);
             }
         }

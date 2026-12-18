@@ -745,16 +745,29 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         engine.close().unwrap();
     }
 
-    // Verify jbm file exists in VFS and fast reopen works.
-    let jbm_name = vfs
-        .list()
-        .unwrap()
-        .into_iter()
-        .find(|name| name.ends_with(".jbm"))
-        .expect("persisted .jbm file");
-    {
+    // Verify manifest-registered `.seg` file exists in VFS (no legacy `.jbm` sidecar) and fast
+    // reopen loads cleanly with zero rebuilds.
+    let files = vfs.list().unwrap();
+    assert!(
+        !files.iter().any(|name| name.ends_with(".jbm")),
+        "JSON bitmap index must not write legacy .jbm files"
+    );
+    let jbm_seg_name = {
         let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+        let report = engine.recovery_report().clone();
+        assert!(
+            report.derived_rebuilt.is_empty(),
+            "clean reopen must not rebuild JSON bitmap index: {:?}",
+            report.derived_rebuilt
+        );
         let ro = engine.begin_read_only();
+        let tid = ro.table("items").unwrap();
+        let jbm_id = ro
+            .indexes_of(tid)
+            .into_iter()
+            .find(|d| d.is_json_bitmap())
+            .expect("json bitmap index")
+            .id;
         let fq = FacetQuery::table("items")
             .select_json("specs", "cpu", vec![Value::text("M4 Max")])
             .count_json("specs", "cpu");
@@ -766,19 +779,50 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             vec![(Value::text("M4 Max"), 2), (Value::text("Ryzen 9"), 1)]
         );
         drop(ro);
+        let seg_entry = engine
+            .current_manifest()
+            .index_segments
+            .get(&jbm_id)
+            .expect("manifest index_segments entry for json bitmap")
+            .clone();
+        let seg_file = seg_entry
+            .base
+            .or_else(|| seg_entry.deltas.first().copied())
+            .expect("at least one .seg file for json bitmap")
+            .file;
+        let seg_name =
+            rizzdb_log::files::file_name(seg_file.id, rizzdb_log::files::FileKind::IndexSegment);
         engine.close().unwrap();
-    }
+        seg_name
+    };
 
-    // Corrupt .jbm file -> Engine::open automatically rebuilds from table.
-    vfs.remove(&jbm_name).unwrap();
+    // Corrupt the manifest-registered `.seg` file -> P3 resilience detects corruption, logs it in
+    // `derived_rebuilt`, rebuilds only that index from the authoritative table, and succeeds.
+    vfs.remove(&jbm_seg_name).unwrap();
     {
-        let mut f = vfs.create(&jbm_name).unwrap();
+        let mut f = vfs.create(&jbm_seg_name).unwrap();
         f.append(b"corrupted-json-bitmap-bytes").unwrap();
         f.sync().unwrap();
     }
     {
         let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+        let report = engine.recovery_report().clone();
+        assert!(
+            report
+                .derived_rebuilt
+                .iter()
+                .any(|(_, reason)| reason.starts_with("json segment load failed: ")),
+            "corrupted .seg must trigger P3 rebuild: {:?}",
+            report.derived_rebuilt
+        );
         let ro = engine.begin_read_only();
+        let tid = ro.table("items").unwrap();
+        let jbm_id = ro
+            .indexes_of(tid)
+            .into_iter()
+            .find(|d| d.is_json_bitmap())
+            .expect("json bitmap index")
+            .id;
         let fq = FacetQuery::table("items")
             .select_json("specs", "cpu", vec![Value::text("M4 Max")])
             .count_json("specs", "cpu");
@@ -791,15 +835,39 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         );
         drop(ro);
 
-        // Drop the JSON bitmap index -> .jbm file removed, Scan path still answers identically.
+        let rebuilt_seg_files: Vec<String> = engine
+            .current_manifest()
+            .index_segments
+            .get(&jbm_id)
+            .map(|e| {
+                e.segments()
+                    .map(|s| {
+                        rizzdb_log::files::file_name(
+                            s.file.id,
+                            rizzdb_log::files::FileKind::IndexSegment,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(!rebuilt_seg_files.is_empty());
+
+        // Drop the JSON bitmap index -> Scan path still answers identically, and the next
+        // checkpoint retires the manifest-registered `.seg` files.
         execute_sql(&engine, "DROP INDEX idx_items_specs").unwrap();
-        assert!(!vfs.exists(&jbm_name).unwrap());
         let ro2 = engine.begin_read_only();
         let (fc2, path2) = facets(&ro2, &fq).unwrap();
         assert_eq!(path2, FacetPath::Scan);
         assert_eq!(fc2.matched, 2);
         assert_eq!(fc2.json_columns, fc.json_columns);
         drop(ro2);
+        engine.checkpoint().unwrap();
+        for name in &rebuilt_seg_files {
+            assert!(
+                !vfs.exists(name).unwrap(),
+                "checkpoint after DROP INDEX must retire .seg file {name}"
+            );
+        }
         engine.close().unwrap();
     }
 }
