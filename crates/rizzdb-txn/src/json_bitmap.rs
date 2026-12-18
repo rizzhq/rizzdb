@@ -642,9 +642,7 @@ impl JsonBitmapStore {
         for ix in indexes {
             prepared.prepared_indexes.insert(ix.def.id);
             let col = ix.column;
-            let col_idx = proj_cols
-                .binary_search(&col)
-                .expect("json bitmap column in projection");
+            let col_idx = proj_cols.binary_search(&col).ok();
             let mut changes = Vec::with_capacity(ops.len());
             for &(rid, op) in ops {
                 match op {
@@ -657,9 +655,10 @@ impl JsonBitmapStore {
                         });
                     }
                     WriteOp::Update(row, _) => {
+                        let idx = col_idx.expect("json bitmap column in projection");
                         let old_val = old_by_row
                             .get(&rid)
-                            .map(|vals| &vals[col_idx])
+                            .map(|vals| &vals[idx])
                             .unwrap_or(&Value::Null);
                         let new_val = row.slot(def, col);
                         if old_val == new_val {
@@ -675,9 +674,10 @@ impl JsonBitmapStore {
                         if !patch_cols.contains(&col) {
                             continue;
                         }
+                        let idx = col_idx.expect("json bitmap column in projection");
                         let old_val = old_by_row
                             .get(&rid)
-                            .map(|vals| &vals[col_idx])
+                            .map(|vals| &vals[idx])
                             .unwrap_or(&Value::Null);
                         let new_val = row.slot(def, col);
                         if old_val == new_val {
@@ -690,13 +690,11 @@ impl JsonBitmapStore {
                         });
                     }
                     WriteOp::Delete(..) => {
-                        let old_val = old_by_row
-                            .get(&rid)
-                            .map(|vals| &vals[col_idx])
-                            .unwrap_or(&Value::Null);
+                        // Tombstone-only delete: `JsonBitmapDelta` masks deleted rows via
+                        // `live_del` without parsing the superseded JSON document.
                         changes.push(JsonRowChange {
                             row_id: rid.sequence,
-                            old: Some(PreparedJsonKeySet::from_value(old_val)),
+                            old: Some(PreparedJsonKeySet::default()),
                             new: None,
                         });
                     }
@@ -2626,7 +2624,7 @@ impl crate::Txn<'_> {
             }
 
             let mut live_or_base = match base {
-                Some(b) => b.clone(),
+                Some(b) => b.and(&snap.live_rows_at_upper()),
                 None => snap.live_rows_at_upper(),
             };
             if let Some(not) = base_not {

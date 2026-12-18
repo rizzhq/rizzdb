@@ -228,6 +228,12 @@ impl EngineInner {
         let next_txn = meta.next_txn_id.get();
         let sync_stats = std::sync::Arc::new(crate::SyncStats::default());
         let index_stats = std::sync::Arc::new(crate::IndexStats::default());
+        if !recovery.derived_rebuilt.is_empty() {
+            index_stats.builds.fetch_add(
+                recovery.derived_rebuilt.len(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         // Who runs the tasks (ADR-0042 decision 1).
         let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
             match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {

@@ -518,21 +518,16 @@ impl JsonBitmapDelta {
                     self.apply_key_add(k, row_id);
                 }
             }
-            (Some(o), None) => {
-                let d =
-                    Self::apply_signed_bitmap_del(&mut self.live_ins, &mut self.live_del, row_id);
-                self.adjust_approx_bytes(d);
-                if o.overflow_any {
-                    let d = Self::apply_signed_bitmap_del(
-                        &mut self.overflow_any_add,
-                        &mut self.overflow_any_del,
-                        row_id,
-                    );
-                    self.adjust_approx_bytes(d);
-                }
-                for k in &o.keys {
-                    self.apply_key_del(k, row_id);
-                }
+            (Some(_), None) => {
+                // RowIds are monotonically allocated and never reused, so a row delete only needs
+                // a `live_del` tombstone (masked across queries, flushes, and merges) rather than
+                // re-parsing the old JSON value to emit per-key `del` entries.
+                let removed_ins = self.live_ins.remove(row_id);
+                let removed_ov = self.overflow_any_add.remove(row_id);
+                let added_del = self.live_del.insert(row_id);
+                let delta_b =
+                    (i64::from(added_del) - i64::from(removed_ins) - i64::from(removed_ov)) * 4;
+                self.adjust_approx_bytes(delta_b);
             }
             (Some(o), Some(n)) => {
                 if o.overflow_any && !n.overflow_any {
@@ -654,14 +649,8 @@ impl JsonBitmapDelta {
                             key_adds.entry(k).or_default().push(row_id);
                         }
                     }
-                    (Some(o), None) => {
+                    (Some(_), None) => {
                         live_del_ids.push(row_id);
-                        if o.overflow_any {
-                            ov_del_ids.push(row_id);
-                        }
-                        for k in &o.keys {
-                            key_dels.entry(k).or_default().push(row_id);
-                        }
                     }
                     (Some(o), Some(n)) => {
                         if o.overflow_any && !n.overflow_any {
@@ -693,12 +682,17 @@ impl JsonBitmapDelta {
             }
             if !live_del_ids.is_empty() {
                 let bm = PBitmap::from_sorted(live_del_ids);
-                let d = Self::apply_signed_bitmap_del_batch(
-                    &mut self.live_ins,
-                    &mut self.live_del,
-                    &bm,
-                );
-                self.adjust_approx_bytes(d);
+                let old_ins = self.live_ins.len();
+                self.live_ins = self.live_ins.andnot(&bm);
+                let removed_ins = old_ins.saturating_sub(self.live_ins.len());
+                let old_ov = self.overflow_any_add.len();
+                self.overflow_any_add = self.overflow_any_add.andnot(&bm);
+                let removed_ov = old_ov.saturating_sub(self.overflow_any_add.len());
+                let old_del = self.live_del.len();
+                self.live_del = self.live_del.or(&bm);
+                let added_del = self.live_del.len().saturating_sub(old_del);
+                let delta_b = (added_del as i64 - removed_ins as i64 - removed_ov as i64) * 4;
+                self.adjust_approx_bytes(delta_b);
             }
             if !ov_add_ids.is_empty() {
                 let bm = PBitmap::from_sorted(ov_add_ids);
@@ -853,9 +847,13 @@ impl JsonBitmapDelta {
         if other.is_empty() {
             return;
         }
-        // Live bitmaps: apply `del` then `ins` with cancellation.
+        // Live bitmaps: retain `other.live_del` so row-level tombstones continue to mask any
+        // matching keys in `self.add` as well as older segments.
         for r in other.live_del.iter() {
-            let d = Self::apply_signed_bitmap_del(&mut self.live_ins, &mut self.live_del, r);
+            let removed_ins = self.live_ins.remove(r);
+            let removed_ov = self.overflow_any_add.remove(r);
+            let added_del = self.live_del.insert(r);
+            let d = (i64::from(added_del) - i64::from(removed_ins) - i64::from(removed_ov)) * 4;
             self.adjust_approx_bytes(d);
         }
         for r in other.live_ins.iter() {
@@ -1840,8 +1838,12 @@ pub fn flush_json_delta_to_segment(
         vfs, file_id, index, table, column, as_base, min_ts, max_ts, lower_ts,
     )?;
 
+    let live_del_all = Candidates::from_pbitmap(&delta.live_del);
     for (k, bm) in delta.add.iter() {
-        let c = Candidates::from_pbitmap(bm);
+        let mut c = Candidates::from_pbitmap(bm);
+        if !live_del_all.is_empty() {
+            c.and_not_assign(&live_del_all);
+        }
         if !c.is_empty() {
             w.push(k.clone(), c)?;
         }
@@ -1860,9 +1862,12 @@ pub fn flush_json_delta_to_segment(
     let live_del = if as_base {
         Candidates::new()
     } else {
-        Candidates::from_pbitmap(&delta.live_del)
+        live_del_all.clone()
     };
-    let overflow_any_add = Candidates::from_pbitmap(&delta.overflow_any_add);
+    let mut overflow_any_add = Candidates::from_pbitmap(&delta.overflow_any_add);
+    if !live_del_all.is_empty() {
+        overflow_any_add.and_not_assign(&live_del_all);
+    }
     let overflow_any_del = if as_base {
         Candidates::new()
     } else {
@@ -2002,12 +2007,11 @@ pub fn merge_json_bitmap_segments(
             live_ins.or_assign(&m.live_ins);
             overflow_any_add.and_not_assign(&m.overflow_any_del);
             overflow_any_add.or_assign(&m.overflow_any_add);
+            overflow_any_add.and_not_assign(&m.live_del);
         } else {
-            // Signed abelian folding of live & overflow_any across deltas.
-            let cancel_del = live_ins.and(&m.live_del);
-            live_ins.and_not_assign(&cancel_del);
-            let rem_del = m.live_del.and_not(&cancel_del);
-            live_del.or_assign(&rem_del);
+            // Retain `m.live_del` so row-level tombstones continue masking base segments.
+            live_ins.and_not_assign(&m.live_del);
+            live_del.or_assign(&m.live_del);
 
             let cancel_ins = live_del.and(&m.live_ins);
             live_del.and_not_assign(&cancel_ins);
@@ -2023,6 +2027,7 @@ pub fn merge_json_bitmap_segments(
             overflow_any_del.and_not_assign(&cancel_oa);
             let rem_oa = m.overflow_any_add.and_not(&cancel_oa);
             overflow_any_add.or_assign(&rem_oa);
+            overflow_any_add.and_not_assign(&m.live_del);
 
             delta_row_entries = delta_row_entries.saturating_add(m.row_count);
         }
@@ -2105,7 +2110,7 @@ pub fn merge_json_bitmap_segments(
 
         let mut acc_add = Candidates::new();
         let mut acc_del = Candidates::new();
-        for src_i in 0..sources.len() {
+        for (src_i, src) in sources.iter().enumerate() {
             if let Some(d) = per_source_del[src_i].take() {
                 if into_base {
                     acc_add.and_not_assign(&d);
@@ -2125,6 +2130,10 @@ pub fn merge_json_bitmap_segments(
                     let rem = a.and_not(&cancel);
                     acc_add.or_assign(&rem);
                 }
+            }
+            let src_live_del = &src.meta().live_del;
+            if !src_live_del.is_empty() {
+                acc_add.and_not_assign(src_live_del);
             }
         }
 
@@ -2270,13 +2279,22 @@ impl JsonBitmapSnapshot {
         for d in &self.deltas {
             ov.and_not_assign(&d.meta().overflow_any_del);
             ov.or_assign(&d.meta().overflow_any_add);
+            if !d.meta().live_del.is_empty() {
+                ov.and_not_assign(&d.meta().live_del);
+            }
         }
         for f in &self.frozen {
             ov.and_not_assign_pbitmap(&f.overflow_any_del);
             ov.or_assign_pbitmap(&f.overflow_any_add);
+            if !f.live_del.is_empty() {
+                ov.and_not_assign_pbitmap(&f.live_del);
+            }
         }
         ov.and_not_assign_pbitmap(&self.active.overflow_any_del);
         ov.or_assign_pbitmap(&self.active.overflow_any_add);
+        if !self.active.live_del.is_empty() {
+            ov.and_not_assign_pbitmap(&self.active.live_del);
+        }
         ov
     }
 
@@ -2293,6 +2311,9 @@ impl JsonBitmapSnapshot {
             if let Some(add) = d.get_key(Polarity::Add, key)? {
                 bm.or_assign(&add);
             }
+            if !d.meta().live_del.is_empty() {
+                bm.and_not_assign(&d.meta().live_del);
+            }
         }
         for f in &self.frozen {
             if let Some(del) = f.del.get(key) {
@@ -2301,12 +2322,18 @@ impl JsonBitmapSnapshot {
             if let Some(add) = f.add.get(key) {
                 bm.or_assign_pbitmap(add);
             }
+            if !f.live_del.is_empty() {
+                bm.and_not_assign_pbitmap(&f.live_del);
+            }
         }
         if let Some(del) = self.active.del.get(key) {
             bm.and_not_assign_pbitmap(del);
         }
         if let Some(add) = self.active.add.get(key) {
             bm.or_assign_pbitmap(add);
+        }
+        if !self.active.live_del.is_empty() {
+            bm.and_not_assign_pbitmap(&self.active.live_del);
         }
         Ok(bm)
     }
@@ -2390,6 +2417,11 @@ impl JsonBitmapSnapshot {
                     }
                 }
             }
+            if !d.meta().live_del.is_empty() {
+                for dst in by_val.values_mut() {
+                    dst.and_not_assign(&d.meta().live_del);
+                }
+            }
         }
         for f in &self.frozen {
             for (k, bm) in f.path_del_entries(path) {
@@ -2407,6 +2439,11 @@ impl JsonBitmapSnapshot {
                     by_val.entry(v.clone()).or_default().or_assign_pbitmap(bm);
                 }
             }
+            if !f.live_del.is_empty() {
+                for dst in by_val.values_mut() {
+                    dst.and_not_assign_pbitmap(&f.live_del);
+                }
+            }
         }
         for (k, bm) in self.active.path_del_entries(path) {
             if let JsonSubKey::Scalar(v) = &k.sub
@@ -2421,6 +2458,11 @@ impl JsonBitmapSnapshot {
                 && predicate(v)
             {
                 by_val.entry(v.clone()).or_default().or_assign_pbitmap(bm);
+            }
+        }
+        if !self.active.live_del.is_empty() {
+            for dst in by_val.values_mut() {
+                dst.and_not_assign_pbitmap(&self.active.live_del);
             }
         }
 

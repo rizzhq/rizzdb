@@ -583,8 +583,14 @@ impl<'e> Txn<'e> {
             for ix in &fallback_fts {
                 proj_cols.extend(ix.columns.iter().copied());
             }
-            for ix in &jbm_ixs {
-                proj_cols.push(ix.column);
+            let has_jbm_update = !jbm_ixs.is_empty()
+                && ops
+                    .iter()
+                    .any(|(_, op)| matches!(op, WriteOp::Update(..) | WriteOp::Patch(..)));
+            if has_jbm_update {
+                for ix in &jbm_ixs {
+                    proj_cols.push(ix.column);
+                }
             }
             proj_cols.sort();
             proj_cols.dedup();

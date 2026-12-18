@@ -391,7 +391,13 @@ fn loaded_recovery_runs_complete_at_small_scale() {
         1,
         rizzdb_txn::RowStorage::Lsm,
     );
-    assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
+    // ADR-0083: updates committed under a held snapshot flush into delta `.seg` files, so reopen
+    // attaches the base + delta segments directly with zero rebuild and zero row-store settling.
+    assert_eq!(r.loaded.loaded, 1, "{r:?}");
+    assert!(r.loaded.rebuilt.is_empty(), "{r:?}");
+    assert_eq!(r.loaded.builds, 0, "{r:?}");
+    assert_eq!(r.rebuilt.builds, 1, "{r:?}");
+    assert!(r.ratio < 0.5, "loaded open faster than full rebuild: {r:?}");
 }
 
 /// `facet-sel` runs at a small scale: every table, sweep and point with both forced paths (whose

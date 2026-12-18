@@ -2363,6 +2363,11 @@ impl<'e> Txn<'e> {
                             engine
                                 .bitmap_segments
                                 .finish_building(&live, base_reader, final_ts);
+                            engine
+                                .reps
+                                .index_stats
+                                .builds
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             engine.add_rep(RepId::Index(idx_def.id));
                             engine.spawn_task(RepId::Index(idx_def.id));
                             if engine.bitmap_segments.get(idx_def.id).is_none() {
