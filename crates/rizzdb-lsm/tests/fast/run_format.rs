@@ -23,6 +23,7 @@ use rizzdb_lsm::{
 };
 
 const TABLE: TableId = TableId::new(7);
+const IDX: Tree = Tree::Index(rizzdb_core::IndexId::ZERO);
 
 /// A model entry: key, ts, value (`None`: tombstone), in entry order.
 type Entry = (Vec<u8>, u64, Option<RunValue>);
@@ -62,13 +63,28 @@ fn row(n: i64, s: &str) -> Row {
     Row::new(vec![Value::Int64(n), Value::text(s), Value::Null])
 }
 
+fn idx_key(prefix: &[u8], owner: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 8);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&owner.to_be_bytes());
+    out
+}
+
 fn key_entries() -> impl Strategy<Value = Vec<Entry>> {
     prop::collection::vec(
         (
             "[a-c]{0,3}".prop_map(String::into_bytes),
+            0u64..8,
             1u64..20,
-            prop::option::weighted(0.75, any::<u64>().prop_map(RunValue::Owner)),
-        ),
+            prop::bool::weighted(0.75),
+        )
+            .prop_map(|(prefix, owner, ts, put)| {
+                (
+                    idx_key(&prefix, owner),
+                    ts,
+                    put.then_some(RunValue::Owner(owner)),
+                )
+            }),
         1..120,
     )
     .prop_map(sorted)
@@ -160,9 +176,10 @@ fn check_round_trip(
         b"b".to_vec(),
     ]);
     for k in &keys {
+        let hash = key_hash(tree.filter_key(k));
         for at in 0..=21 {
             prop_assert_eq!(
-                h.get(k, key_hash(k), Timestamp::new(at)).unwrap(),
+                h.get(k, hash, Timestamp::new(at)).unwrap(),
                 model_get(entries, k, at),
                 "key {:?} at {}",
                 k,
@@ -203,10 +220,10 @@ fn check_round_trip(
 proptest! {
     #![proptest_config(ProptestConfig { cases: 128, ..rizzdb_seed::proptest_config() })]
 
-    /// Key-tree runs round-trip: properties, point reads, cursors.
+    /// Index-tree runs round-trip: properties, point reads, cursors.
     #[test]
     fn slow_key_runs_round_trip(entries in key_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..200, Just(4096usize)]) {
-        check_round_trip(Tree::Keys, &entries, block_bytes)?;
+        check_round_trip(IDX, &entries, block_bytes)?;
     }
 
 }
@@ -229,14 +246,14 @@ proptest! {
     #[test]
     fn decoders_are_total(bytes in prop::collection::vec(any::<u8>(), 0..300), count in 0u32..40) {
         let _ = Block::decode(&bytes, Tree::Rows);
-        let _ = Block::decode(&bytes, Tree::Keys);
+        let _ = Block::decode(&bytes, IDX);
         let _ = RunProps::decode(&bytes);
         let mut b = bytes.clone();
         b.extend_from_slice(&count.to_le_bytes());
         let crc = rizzdb_log::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         let _ = Block::decode(&b, Tree::Rows);
-        let _ = Block::decode(&b, Tree::Keys);
+        let _ = Block::decode(&b, IDX);
     }
 
     /// A run whose block or meta region was changed and whose CRCs (block, meta, footer) were
@@ -249,7 +266,7 @@ proptest! {
         byte in any::<u8>(),
     ) {
         let vfs = SimVfs::new(1);
-        let run = write(&vfs, 5, Tree::Keys, &entries, 48);
+        let run = write(&vfs, 5, IDX, &entries, 48);
         let data = content(&vfs);
         let len = data.len();
         let mut d = data.clone();
@@ -258,7 +275,7 @@ proptest! {
         let (data_end, meta_end) = (u64_at(&d, len - 64) as usize, len - 64);
         if i < data_end {
             // Recompute the CRC of the block holding byte `i`.
-            let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+            let h = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap();
             let mut off = 32;
             for b in 0..h.block_count() {
                 let blen = block_len(&h, b);
@@ -277,7 +294,7 @@ proptest! {
         let mut run = run;
         run.file.footer_crc = fcrc;
         let vfs = with_content(&d);
-        match RunHandle::open(&vfs, &run, Tree::Keys, TABLE) {
+        match RunHandle::open(&vfs, &run, IDX, TABLE) {
             Ok(h) => {
                 let h = Arc::new(h);
                 if let Err(e) = scan(&h) {
@@ -340,16 +357,16 @@ fn fixture() -> (Vec<Entry>, Vec<u8>, RunRef) {
             (1..=(k % 3 + 1)).map(move |t| {
                 let v = (t + k) % 4 != 0;
                 (
-                    format!("key{k:02}").into_bytes(),
+                    idx_key(format!("key{k:02}").as_bytes(), k),
                     t * 3,
-                    v.then_some(RunValue::Owner(k * 100 + t)),
+                    v.then_some(RunValue::Owner(k)),
                 )
             })
         })
         .collect();
     let entries = sorted(raw);
     let vfs = SimVfs::new(1);
-    let run = write(&vfs, 5, Tree::Keys, &entries, 200);
+    let run = write(&vfs, 5, IDX, &entries, 200);
     let data = content(&vfs);
     (entries, data, run)
 }
@@ -368,11 +385,11 @@ fn every_truncation_is_rejected() {
     let (_, data, run) = fixture();
     for cut in 0..data.len() {
         let vfs = with_content(&data[..cut]);
-        let e = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap_err();
+        let e = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap_err();
         assert!(reason(&e).starts_with("length"), "cut {cut}: {e:?}");
         let mut short = run.clone();
         short.file.len = cut as u64;
-        let e = RunHandle::open(&vfs, &short, Tree::Keys, TABLE).unwrap_err();
+        let e = RunHandle::open(&vfs, &short, IDX, TABLE).unwrap_err();
         assert!(!reason(&e).is_empty(), "cut {cut}");
     }
 }
@@ -383,7 +400,7 @@ fn every_truncation_is_rejected() {
 #[test]
 fn slow_every_bit_flip_is_rejected() {
     let (entries, data, run) = fixture();
-    let h = RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE).unwrap();
+    let h = RunHandle::open(&with_content(&data), &run, IDX, TABLE).unwrap();
     assert!(h.block_count() >= 4, "{} blocks", h.block_count());
     drop(h);
     let data_end = u64_at(&data, data.len() - 64) as usize;
@@ -392,7 +409,7 @@ fn slow_every_bit_flip_is_rejected() {
             let mut d = data.clone();
             d[i] ^= 1 << bit;
             let vfs = with_content(&d);
-            let e = match RunHandle::open(&vfs, &run, Tree::Keys, TABLE) {
+            let e = match RunHandle::open(&vfs, &run, IDX, TABLE) {
                 Err(e) => {
                     assert!(
                         i < 32 || i >= data_end,
@@ -417,7 +434,7 @@ fn slow_every_bit_flip_is_rejected() {
         }
     }
     // The unmodified file still reads.
-    let h = Arc::new(RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE).unwrap());
+    let h = Arc::new(RunHandle::open(&with_content(&data), &run, IDX, TABLE).unwrap());
     assert_eq!(scan(&h).unwrap(), entries.len());
 }
 
@@ -442,10 +459,7 @@ fn block_and_meta_crc_bit_flips_are_rejected() {
     let row_run = write(&row_vfs, 5, Tree::Rows, &row_entries, 128);
     let row_data = content(&row_vfs);
 
-    for (tree, data, run) in [
-        (Tree::Keys, key_data, key_run),
-        (Tree::Rows, row_data, row_run),
-    ] {
+    for (tree, data, run) in [(IDX, key_data, key_run), (Tree::Rows, row_data, row_run)] {
         let h = RunHandle::open(&with_content(&data), &run, tree, TABLE).unwrap();
         let b0_len = block_len(&h, 0);
         drop(h);
@@ -506,7 +520,7 @@ fn block_and_meta_crc_bit_flips_are_rejected() {
 fn run_ref_cross_check() {
     let (_, data, run) = fixture();
     let vfs = with_content(&data);
-    assert!(RunHandle::open(&vfs, &run, Tree::Keys, TABLE).is_ok());
+    assert!(RunHandle::open(&vfs, &run, IDX, TABLE).is_ok());
     type Change = Box<dyn Fn(&mut RunRef)>;
     let changes: Vec<(&str, Change)> = vec![
         ("entries", Box::new(|r| r.entries += 1)),
@@ -524,17 +538,17 @@ fn run_ref_cross_check() {
     for (field, change) in changes {
         let mut bad = run.clone();
         change(&mut bad);
-        let e = RunHandle::open(&vfs, &bad, Tree::Keys, TABLE).unwrap_err();
+        let e = RunHandle::open(&vfs, &bad, IDX, TABLE).unwrap_err();
         assert!(reason(&e).contains(field), "{field}: {e:?}");
     }
     let e = RunHandle::open(&vfs, &run, Tree::Rows, TABLE).unwrap_err();
     assert!(reason(&e).contains("tree"), "{e:?}");
-    let e = RunHandle::open(&vfs, &run, Tree::Keys, TableId::new(8)).unwrap_err();
+    let e = RunHandle::open(&vfs, &run, IDX, TableId::new(8)).unwrap_err();
     assert!(reason(&e).contains("table"), "{e:?}");
     let mut other = run.clone();
     other.file.id = FileId(6);
     assert!(matches!(
-        RunHandle::open(&vfs, &other, Tree::Keys, TABLE),
+        RunHandle::open(&vfs, &other, IDX, TABLE),
         Err(Error::Io {
             op: "open_read",
             ..
@@ -595,13 +609,13 @@ fn properties_are_tied_to_the_data() {
     // The recrafted original opens and scans.
     let (same, same_run) = recraft(&data, &run, |_, _| {});
     assert_eq!(same, data);
-    let h = Arc::new(RunHandle::open(&with_content(&same), &same_run, Tree::Keys, TABLE).unwrap());
+    let h = Arc::new(RunHandle::open(&with_content(&same), &same_run, IDX, TABLE).unwrap());
     assert_eq!(scan(&h).unwrap(), entries.len());
     let blocks = h.block_count() as u64;
     drop(h);
 
     let (d, r) = recraft(&data, &run, |_, p| p.min_key = b"key".to_vec().into());
-    let h = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap();
+    let h = RunHandle::open(&with_content(&d), &r, IDX, TABLE).unwrap();
     let e = h.read_block(0).unwrap_err();
     assert!(reason(&e).contains("min_key"), "{e:?}");
     assert!(h.read_block(1).is_ok());
@@ -616,21 +630,21 @@ fn properties_are_tied_to_the_data() {
         p.shadowed -= 70 - p.distinct_keys;
         p.distinct_keys = 70;
     });
-    let e = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap_err();
+    let e = RunHandle::open(&with_content(&d), &r, IDX, TABLE).unwrap_err();
     assert!(reason(&e).contains("filter of 64 bits"), "{e:?}");
 
     let (d, r) = recraft(&data, &run, |_, p| {
         p.entries += 1024 * blocks;
         p.shadowed += 1024 * blocks;
     });
-    let e = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap_err();
+    let e = RunHandle::open(&with_content(&d), &r, IDX, TABLE).unwrap_err();
     assert!(reason(&e).contains("properties entries"), "{e:?}");
 
     let (d, r) = recraft(&data, &run, |_, p| {
         p.entries += 1;
         p.shadowed += 1;
     });
-    let h = Arc::new(RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap());
+    let h = Arc::new(RunHandle::open(&with_content(&d), &r, IDX, TABLE).unwrap());
     let scanned = scan(&h);
     if cfg!(debug_assertions) {
         let e = scanned.unwrap_err();
@@ -647,7 +661,7 @@ fn layout_and_retire_hook() {
     let (_, data, run) = fixture();
     assert_eq!(&data[..8], b"RZRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
-    assert_eq!(&data[16..24], &[2, 4, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&data[16..24], &[3, 4, 0, 0, 7, 0, 0, 0]);
     assert_eq!(&data[24..28], &[0; 4], "index id 0");
     assert_ne!(&data[28..32], &[0; 4], "format 4 header CRC");
     let n = data.len();
@@ -656,7 +670,7 @@ fn layout_and_retire_hook() {
     assert_eq!(run.file.len, n as u64);
     let retired = Arc::new(AtomicU64::new(0));
     let seen = retired.clone();
-    let h = RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE)
+    let h = RunHandle::open(&with_content(&data), &run, IDX, TABLE)
         .unwrap()
         .on_drop(Arc::new(move |id: FileId| {
             seen.fetch_add(id.get() * 10 + 1, Ordering::Relaxed);
@@ -674,7 +688,7 @@ fn failed_append_poisons_the_writer() {
     let mut w = RunWriter::new(
         &vfs,
         FileId(3),
-        Tree::Keys,
+        IDX,
         TABLE,
         1,
         RunOptions {
@@ -683,14 +697,18 @@ fn failed_append_poisons_the_writer() {
         },
     )
     .unwrap();
-    w.push(b"a", Timestamp::new(2), None).unwrap();
+    w.push(&idx_key(b"a", 0), Timestamp::new(2), None).unwrap();
     vfs.fail_writes(1.0);
     assert!(
-        w.push(b"b", Timestamp::new(2), Some(&7u64.to_le_bytes()))
-            .is_err()
+        w.push(
+            &idx_key(b"b", 7),
+            Timestamp::new(2),
+            Some(&7u64.to_le_bytes())
+        )
+        .is_err()
     );
     vfs.clear_faults();
-    assert!(w.push(b"c", Timestamp::new(2), None).is_err());
+    assert!(w.push(&idx_key(b"c", 0), Timestamp::new(2), None).is_err());
     assert!(w.finish().is_err());
 }
 
@@ -699,10 +717,10 @@ fn failed_append_poisons_the_writer() {
 #[should_panic(expected = "ts desc) order")]
 fn out_of_order_push_panics() {
     let vfs = SimVfs::new(9);
-    let mut w =
-        RunWriter::new(&vfs, FileId(3), Tree::Keys, TABLE, 1, RunOptions::default()).unwrap();
-    w.push(b"a", Timestamp::new(2), None).unwrap();
-    w.push(b"a", Timestamp::new(3), None).unwrap();
+    let mut w = RunWriter::new(&vfs, FileId(3), IDX, TABLE, 1, RunOptions::default()).unwrap();
+    let ka = idx_key(b"a", 0);
+    w.push(&ka, Timestamp::new(2), None).unwrap();
+    w.push(&ka, Timestamp::new(3), None).unwrap();
 }
 
 /// Reads go through an attached block cache (a repeated point read hits it; a cursor fills it
@@ -713,15 +731,16 @@ fn reads_use_the_block_cache_and_drops_evict() {
     let cache = Arc::new(BlockCache::new(1 << 20));
     let vfs = with_content(&data);
     let h = Arc::new(
-        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+        RunHandle::open(&vfs, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache.clone()),
     );
     let (k, t, v) = &entries[10];
     let at = Timestamp::new(*t);
-    assert_eq!(h.get(k, key_hash(k), at).unwrap(), Some((at, v.clone())));
+    let hash = key_hash(IDX.filter_key(k));
+    assert_eq!(h.get(k, hash, at).unwrap(), Some((at, v.clone())));
     let ops = vfs.ops();
-    assert_eq!(h.get(k, key_hash(k), at).unwrap(), Some((at, v.clone())));
+    assert_eq!(h.get(k, hash, at).unwrap(), Some((at, v.clone())));
     assert_eq!(vfs.ops(), ops, "the second read is served by the cache");
     let s = cache.stats();
     assert_eq!((s.hits, s.misses, s.blocks), (1, 1, 1));
@@ -746,7 +765,7 @@ fn isolated_cursor_and_uncached_get_sorted_bypass_block_cache_insert() {
     let cache = Arc::new(BlockCache::new(1 << 20));
     let vfs = with_content(&data);
     let h = Arc::new(
-        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+        RunHandle::open(&vfs, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache.clone()),
     );
@@ -761,7 +780,7 @@ fn isolated_cursor_and_uncached_get_sorted_bypass_block_cache_insert() {
     // 2. `get_sorted_with_cache(..., fill_cache = false)` reads cold blocks without caching them,
     //    and still serves warm hits from blocks already present in `BlockCache`.
     let keys: Vec<&[u8]> = vec![&entries[0].0, &entries[entries.len() - 1].0];
-    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(IDX.filter_key(k))).collect();
     let pending = [0usize, 1usize];
     let at = Timestamp::new(u64::MAX);
     let mut out = vec![None; 2];
@@ -774,7 +793,9 @@ fn isolated_cursor_and_uncached_get_sorted_bypass_block_cache_insert() {
     // Warm the first block, then verify uncached `get_sorted_with_cache` hits it without caching
     // the second block.
     let (k0, t0, _) = &entries[0];
-    let _ = h.get(k0, key_hash(k0), Timestamp::new(*t0)).unwrap();
+    let _ = h
+        .get(k0, key_hash(IDX.filter_key(k0)), Timestamp::new(*t0))
+        .unwrap();
     assert_eq!(cache.stats().blocks, 1);
     let hits_before = cache.stats().hits;
     out.fill(None);
@@ -841,7 +862,7 @@ fn index_tree_runs() {
     assert_eq!(scan(&Arc::new(h)).unwrap(), 4);
     for (other, table) in [
         (Tree::Index(rizzdb_core::IndexId::new(4)), TABLE),
-        (Tree::Keys, TABLE),
+        (IDX, TABLE),
         (tree, TableId::new(8)),
     ] {
         let e = RunHandle::open(&vfs, &run, other, table).unwrap_err();
@@ -864,7 +885,7 @@ fn a_scan_fills_the_cache_only_with_runs_small_against_it() {
     // A scan of this run and of `others` more bytes of the same table.
     let scan = |capacity: u64, others: u64| {
         let cache = Arc::new(BlockCache::with_shards(capacity, 1));
-        let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+        let h = RunHandle::open(&vfs, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache.clone());
         let mut buf = Vec::new();
@@ -894,7 +915,7 @@ fn a_scan_fills_the_cache_only_with_runs_small_against_it() {
     assert_eq!(scan(stored * share * 3, stored * 2).2, blocks);
     assert_eq!(scan(stored * share * 3, stored * 2 + 1).2, 0);
     // Without a cache nothing is kept.
-    let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+    let h = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap();
     assert!(!h.scan_keeps(0));
 }
 
@@ -1038,9 +1059,9 @@ fn format_3_decoders_are_total_on_corrupt_blocks() {
             buf[n - 4..].copy_from_slice(&crc.to_le_bytes());
         }
         let _ = Block::decode_v3_owned(buf.clone(), Tree::Rows);
-        let _ = Block::decode_v3_eager(buf.clone(), Tree::Keys);
+        let _ = Block::decode_v3_eager(buf.clone(), IDX);
         let _ = Block::decode_v3_owned(buf.clone(), Tree::Index(rizzdb_core::IndexId::new(1)));
-        let _ = Block::decode_v4_owned(buf.clone(), Tree::Keys);
+        let _ = Block::decode_v4_owned(buf.clone(), IDX);
         let _ = Block::decode_v4_owned(buf.clone(), Tree::Index(rizzdb_core::IndexId::new(1)));
         let _ = Block::decode_v4_owned(buf.clone(), Tree::Rows);
         let _ = scratch.decode_into_v3(&buf);
@@ -1066,7 +1087,7 @@ fn footer_offset_overflow_is_rejected_without_panic() {
         data[n - 4..].copy_from_slice(&crc.to_le_bytes());
         run.file.footer_crc = crc;
         let vfs = with_content(&data);
-        let err = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap_err();
+        let err = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap_err();
         assert!(
             reason(&err).contains("meta region layout"),
             "expected meta region layout corruption, got {err:?}"
@@ -1202,13 +1223,13 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
     let vfs = SimVfs::new(41);
     let mut entries = Vec::new();
     for i in 0..800u64 {
-        let key = format!("k{i:06}").into_bytes();
+        let key = idx_key(format!("k{i:06}").as_bytes(), i);
         entries.push((key, 10, Some(RunValue::Owner(i))));
     }
-    let run = write(&vfs, 1, Tree::Keys, &entries, 512);
+    let run = write(&vfs, 1, IDX, &entries, 512);
 
     // 1. Attaching a BlockCache drops pinned index & filter so `metadata_bytes()` stays O(1).
-    let pinned_h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+    let pinned_h = RunHandle::open(&vfs, &run, IDX, TABLE).unwrap();
     let pinned_bytes = pinned_h.metadata_bytes();
     let cache = Arc::new(BlockCache::with_shards(1 << 20, 1));
     let cached_h = pinned_h.with_cache(cache.clone());
@@ -1225,14 +1246,15 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
 
     // 2. Point read loads filter + index into BlockCache; second read hits with zero disk I/O.
     let k0 = &entries[0].0;
+    let h0 = key_hash(IDX.filter_key(k0));
     assert_eq!(
-        cached_h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        cached_h.get(k0, h0, Timestamp::new(10)).unwrap(),
         Some((Timestamp::new(10), Some(RunValue::Owner(0))))
     );
     assert_eq!(cache.stats().meta_entries, 2, "filter + index cached");
     let ops_warm = vfs.ops();
     assert_eq!(
-        cached_h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        cached_h.get(k0, h0, Timestamp::new(10)).unwrap(),
         Some((Timestamp::new(10), Some(RunValue::Owner(0))))
     );
     assert_eq!(
@@ -1251,14 +1273,14 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
         let r_entries: Vec<_> = (0..250u64)
             .map(|i| {
                 (
-                    format!("r{r_idx:02}-k{i:04}").into_bytes(),
+                    idx_key(format!("r{r_idx:02}-k{i:04}").as_bytes(), i),
                     10,
                     Some(RunValue::Owner(i)),
                 )
             })
             .collect();
-        let r = write(&tight_vfs, 100 + r_idx, Tree::Keys, &r_entries, 512);
-        let h = RunHandle::open(&tight_vfs, &r, Tree::Keys, TABLE)
+        let r = write(&tight_vfs, 100 + r_idx, IDX, &r_entries, 512);
+        let h = RunHandle::open(&tight_vfs, &r, IDX, TABLE)
             .unwrap()
             .with_cache(tight_cache.clone());
         handles.push((h, r_entries));
@@ -1267,7 +1289,8 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
         for (h, r_entries) in &handles {
             let (k, _, v) = &r_entries[125];
             assert_eq!(
-                h.get(k, key_hash(k), Timestamp::new(10)).unwrap(),
+                h.get(k, key_hash(IDX.filter_key(k)), Timestamp::new(10))
+                    .unwrap(),
                 Some((Timestamp::new(10), v.clone()))
             );
             assert!(
@@ -1320,15 +1343,11 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
         init_f.append(&raw).unwrap();
         init_f.sync().unwrap();
         let cache_c = Arc::new(BlockCache::with_shards(1 << 20, 1));
-        let h_c = RunHandle::open(&vfs_c, &run, Tree::Keys, TABLE)
+        let h_c = RunHandle::open(&vfs_c, &run, IDX, TABLE)
             .unwrap()
             .with_cache(cache_c.clone());
         // Warm once, then evict everything by shrinking effective capacity to 0 and restoring.
-        assert!(
-            h_c.get(k0, key_hash(k0), Timestamp::new(10))
-                .unwrap()
-                .is_some()
-        );
+        assert!(h_c.get(k0, h0, Timestamp::new(10)).unwrap().is_some());
         cache_c.set_effective_capacity(0);
         cache_c.set_effective_capacity(1 << 20);
         assert_eq!(cache_c.stats().meta_entries, 0);
@@ -1336,10 +1355,145 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
         // Flip 1 bit in the backing file on disk while the handle stays open.
         assert!(vfs_c.corrupt_synced_bit(&name, flip_at, 7));
 
-        let err = h_c.get(k0, key_hash(k0), Timestamp::new(10)).unwrap_err();
+        let err = h_c.get(k0, h0, Timestamp::new(10)).unwrap_err();
         assert!(
             matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains(expected_substr)),
             "{label}: expected {expected_substr}, got {err:?}"
         );
     }
+}
+
+/// Zero-alloc `prefix_probe` and `multi_prefix_probe` resolve MVCC delete-and-reinsert cycles
+/// across unsealed key-log tails, sealed key runs, L0 runs, L1 runs, and cross-block splits.
+#[test]
+fn prefix_probe_resolves_mvcc_delete_reinsert_across_mem_and_runs() {
+    use rizzdb_lsm::{KeyLogWriter, LEVELS, Levels, Mem, multi_prefix_probe, prefix_probe};
+
+    let vfs = SimVfs::new(88);
+    // L1: pk="a" -> seq=1 at ts=2; pk="b" -> seq=10 at ts=2; pk="split" has multiple historical
+    // seqs spanning small blocks.
+    let l1_entries = sorted(vec![
+        (idx_key(b"a", 1), 2, Some(RunValue::Owner(1))),
+        (idx_key(b"b", 10), 2, Some(RunValue::Owner(10))),
+        (idx_key(b"split", 20), 2, Some(RunValue::Owner(20))),
+        (idx_key(b"split", 20), 3, None),
+        (idx_key(b"split", 21), 4, Some(RunValue::Owner(21))),
+        (idx_key(b"split", 21), 5, None),
+        (idx_key(b"split", 22), 6, Some(RunValue::Owner(22))),
+    ]);
+    let l1_ref = write(&vfs, 1, IDX, &l1_entries, 32);
+    let l1 = Arc::new(RunHandle::open(&vfs, &l1_ref, IDX, TABLE).unwrap());
+    assert!(l1.block_count() >= 2, "small blocks split the prefix");
+
+    // L0: pk="a" deleted (seq=1 at ts=5) and reinserted (seq=2 at ts=8).
+    let l0_entries = sorted(vec![
+        (idx_key(b"a", 1), 5, None),
+        (idx_key(b"a", 2), 8, Some(RunValue::Owner(2))),
+    ]);
+    let l0_ref = write(&vfs, 2, IDX, &l0_entries, 64);
+    let l0 = Arc::new(RunHandle::open(&vfs, &l0_ref, IDX, TABLE).unwrap());
+
+    let mut vecs: Vec<Vec<Arc<RunHandle>>> = vec![Vec::new(); LEVELS];
+    vecs[0] = vec![l0];
+    vecs[1] = vec![l1];
+    let levels = Levels::new(IDX, TABLE, vecs).unwrap();
+
+    // Memtable with tiny tail_bound=2 so sealed runs + unsealed tail both exist:
+    // pk="a" seq=2 deleted at ts=12, reinserted as seq=3 at ts=15; pk="b" deleted at ts=11.
+    let mut kl = KeyLogWriter::new(4, 2);
+    kl.append(idx_key(b"b", 10).into(), Timestamp::new(11), None);
+    kl.append(idx_key(b"a", 2).into(), Timestamp::new(12), None);
+    kl.append(idx_key(b"a", 3).into(), Timestamp::new(15), Some(3));
+    let root = kl.root();
+    let mems = [Mem::Keys(&root)];
+
+    // Snapshot sweep for pk="a":
+    // ts=1 -> None, ts=2..4 -> Some(1), ts=5..7 -> None, ts=8..11 -> Some(2),
+    // ts=12..14 -> None, ts=15.. -> Some(3)
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(1)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(2)).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(4)).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(5)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(7)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(8)).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(11)).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(12)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(14)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"a", Timestamp::new(15)).unwrap(),
+        Some(3)
+    );
+
+    // Snapshot sweep for pk="b" and pk="split" and missing key:
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"b", Timestamp::new(10)).unwrap(),
+        Some(10)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"b", Timestamp::new(11)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"split", Timestamp::new(2)).unwrap(),
+        Some(20)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"split", Timestamp::new(3)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"split", Timestamp::new(4)).unwrap(),
+        Some(21)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"split", Timestamp::new(5)).unwrap(),
+        None
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"split", Timestamp::new(6)).unwrap(),
+        Some(22)
+    );
+    assert_eq!(
+        prefix_probe(&mems, &levels, b"missing", Timestamp::new(20)).unwrap(),
+        None
+    );
+
+    // Batched multi_prefix_probe agrees in input order.
+    let mut out = Vec::new();
+    multi_prefix_probe(
+        &mems,
+        &levels,
+        &[b"missing", b"split", b"a", b"b"],
+        Timestamp::new(15),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, vec![None, Some(22), Some(3), None]);
 }

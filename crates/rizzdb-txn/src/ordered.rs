@@ -81,22 +81,61 @@ pub(crate) fn ordered_of_table(
         .collect()
 }
 
+/// Secondary ordered indexes of `def` at `version` (excluding `def.primary_key_index`).
+///
+/// Primary-key uniqueness, spillable own-write tracking, and immutable PK deltas are handled
+/// directly from `WriteOp` + `Txn::own_keys` so PK-only tables avoid `TxnIndexes` overhead and
+/// stay bounded under `ADR-0081`.
+pub(crate) fn secondary_ordered_of_table(
+    catalog: &Catalog,
+    version: CatalogVersion,
+    def: &TableDef,
+) -> Vec<OrderedIx> {
+    catalog
+        .ordered_indexes_of(version, def.id)
+        .into_iter()
+        .filter(|i| def.primary_key_index != Some(i.id))
+        .map(|i| OrderedIx::new(i, def))
+        .collect()
+}
+
 impl crate::Txn<'_> {
+    /// Whether ordered index `i` has been dropped at this snapshot (or concurrently for a
+    /// secondary ordered index). A table's primary-key index stays attached to the old table
+    /// authority for the lifetime of any snapshot that sees the table (`ADR-0090`).
+    pub(crate) fn is_ordered_index_dropped(&self, i: IndexId) -> bool {
+        let version = self.effective_catalog_version();
+        let cat = &self.catalog_view().catalog;
+        if cat.index_dropped(version, i) {
+            return true;
+        }
+        if self.is_staged_index(i) {
+            return false;
+        }
+        if let Ok(idef) = cat.index_def(version, i)
+            && cat
+                .table_def(version, idef.table)
+                .ok()
+                .and_then(|t| t.primary_key_index)
+                == Some(i)
+        {
+            return false;
+        }
+        let latest = self.engine.catalog_snapshot();
+        latest
+            .catalog
+            .index_dropped(latest.catalog.latest_catalog_version(), i)
+    }
+
     /// Whether ordered index `i` is readable at this snapshot (ready at it and not dropped
     /// since; the planner's choice, which `NotCovered` would otherwise undo).
     pub fn index_readable(&self, i: IndexId) -> bool {
         let version = self.effective_catalog_version();
         let cat = &self.catalog_view().catalog;
-        if cat.index_ready(version, i).is_none() || cat.index_dropped(version, i) {
+        if cat.index_ready(version, i).is_none() {
             return false;
         }
-        if self.is_staged_index(i) {
-            return true;
-        }
-        let latest = self.engine.catalog_snapshot();
-        !latest
-            .catalog
-            .index_dropped(latest.catalog.latest_catalog_version(), i)
+        !self.is_ordered_index_dropped(i)
     }
 
     /// The rows of ordered index `i` in `range` that `keep` selects, in index
@@ -216,6 +255,138 @@ impl crate::Txn<'_> {
         })
     }
 
+    /// Reads one chunk of at most `max` rows of ordered index `i` in `range`, in index order,
+    /// projected to `columns` with the transaction's write set overlaid. Returns the batch and
+    /// `Some(last_key)` when more entries may remain in `range` (resume with
+    /// `KeyRange { lower: Bound::Excluded(last_key), upper: range.upper }`).
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`]; `Cancelled`, `MemoryBudgetExceeded`.
+    pub fn index_range_chunk_columns(
+        &self,
+        i: IndexId,
+        range: &rizzdb_core::KeyRange,
+        columns: &[rizzdb_core::ColumnId],
+        max: usize,
+    ) -> rizzdb_core::Result<(rizzdb_core::Batch, Option<Key>)> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let version = self.effective_catalog_version();
+            let cat = &self.catalog_view().catalog;
+            let _ = cat.index_def(version, i)?;
+            let dropped = self.is_ordered_index_dropped(i);
+            let not_covered = || rizzdb_core::Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            };
+            if cat.index_ready(version, i).is_none() || dropped {
+                return Err(not_covered());
+            }
+            let def = self.def_of(table)?.clone();
+            crate::chunked::column_positions(&def, columns, &[])?;
+            let empty_batch = || rizzdb_core::Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| rizzdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            if range.is_empty() {
+                return Ok((empty_batch(), None));
+            }
+            let max = max.max(1);
+            let authority = self.reader_of(table);
+            if !self.has_writes_for_table(table) {
+                self.check_cancel()?;
+                let mut cursor = match authority.index_range(
+                    self.snapshot.read_ts,
+                    i,
+                    range,
+                    crate::table::Projection::Columns { def: &def, columns },
+                ) {
+                    Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                    r => r?,
+                };
+                let chunk = match cursor.next_chunk(max) {
+                    Err(rizzdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                    r => r?,
+                };
+                self.pin.check_live()?;
+                let batch = match chunk.fetched {
+                    crate::table::Fetched::Columns(b) => b,
+                    crate::table::Fetched::Rows(_) => {
+                        return Err(rizzdb_core::Error::InvalidQuery {
+                            message: "a column projection read rows".to_owned(),
+                        });
+                    }
+                };
+                record_ordered_entries_asked(&self.engine.reps.index_stats, max);
+                rizzdb_core::profile::count(
+                    rizzdb_core::profile::Counter::OrderedEntries,
+                    batch.row_ids.len() as u64,
+                );
+                return Ok((batch, chunk.examined_key));
+            }
+            let (_, entries) = self.index_read(i, range, Some(max))?;
+            if entries.is_empty() {
+                return Ok((empty_batch(), None));
+            }
+            let resume = (entries.len() >= max).then(|| entries[entries.len() - 1].0.clone());
+            let mut committed_ids: Vec<RowId> = entries
+                .iter()
+                .filter(|(_, _, own)| own.is_none())
+                .map(|(_, id, _)| *id)
+                .collect();
+            committed_ids.sort_unstable();
+            let committed = if committed_ids.is_empty() {
+                empty_batch()
+            } else {
+                self.fetch_from_store(&*authority, &def, &committed_ids, columns)?
+            };
+            let mut out_cols: Vec<rizzdb_core::Column> = columns
+                .iter()
+                .map(|c| {
+                    rizzdb_core::Column::with_capacity(
+                        def.columns[c.index()].data_type,
+                        entries.len(),
+                    )
+                })
+                .collect();
+            let mut row_ids = Vec::with_capacity(entries.len());
+            let blob_reader = self.engine.blob_reader.as_ref();
+            for (_, id, own) in entries {
+                if let Some(row) = own {
+                    row_ids.push(id);
+                    for (col, c) in out_cols.iter_mut().zip(columns) {
+                        let v = crate::blobs::resolve_slot_cow(&row, &def, *c, blob_reader)?;
+                        col.push(&v);
+                    }
+                } else {
+                    let pos = match committed.row_ids.binary_search(&id) {
+                        Ok(pos) => pos,
+                        Err(_) => {
+                            self.missing_index_row(id)?;
+                            unreachable!("missing_index_row always returns Err");
+                        }
+                    };
+                    row_ids.push(id);
+                    for (dst, src) in out_cols.iter_mut().zip(&committed.columns) {
+                        dst.push_from(src, pos);
+                    }
+                }
+            }
+            Ok((
+                rizzdb_core::Batch {
+                    row_ids,
+                    columns: out_cols,
+                },
+                resume,
+            ))
+        })
+    }
+
     /// Counts visible entries of ordered index `i` in `range` at the transaction's snapshot with
     /// its write set overlaid, without reading rows or materializing entry vectors.
     ///
@@ -232,13 +403,7 @@ impl crate::Txn<'_> {
             let version = self.effective_catalog_version();
             let cat = &self.catalog_view().catalog;
             let def = cat.index_def(version, i)?;
-            let dropped = cat.index_dropped(version, i)
-                || (!self.is_staged_index(i) && {
-                    let latest = self.engine.catalog_snapshot();
-                    latest
-                        .catalog
-                        .index_dropped(latest.catalog.latest_catalog_version(), i)
-                });
+            let dropped = self.is_ordered_index_dropped(i);
             let not_covered = || rizzdb_core::Error::NotCovered {
                 table,
                 requested: self.snapshot.read_ts,
@@ -253,20 +418,14 @@ impl crate::Txn<'_> {
             let table_def = self.def_of(table)?;
             let mut shadowed: Option<std::collections::HashSet<RowId>> = None;
             let mut own_in_range = 0u64;
-            let has_writes = self
-                .writes
-                .range((table, RowId::new(0))..)
-                .next()
-                .is_some_and(|((wt, _), _)| *wt == table);
-            if has_writes {
+            let mut budget = rizzdb_core::ReadBudget::new(self.statement());
+            if self.has_writes_for_table(table) {
                 let ix = OrderedIx::new(def, table_def);
                 let mut set = std::collections::HashSet::new();
-                for ((_, id), op) in self
-                    .writes
-                    .range((table, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == table)
-                {
-                    set.insert(*id);
+                self.for_each_table_write(table, |id, op| {
+                    if !matches!(op, crate::txn::WriteOp::Cancelled) && set.insert(id) {
+                        budget.grow(std::mem::size_of::<RowId>() * 2)?;
+                    }
                     match op {
                         crate::txn::WriteOp::Insert(row)
                         | crate::txn::WriteOp::Update(row, _)
@@ -276,14 +435,15 @@ impl crate::Txn<'_> {
                                 ix.columns(),
                                 self.engine.blob_reader.as_ref(),
                             )?;
-                            let key = ix.entry(table_def, resolved.as_ref(), *id);
+                            let key = ix.entry(table_def, resolved.as_ref(), id);
                             if range.contains(&key) {
                                 own_in_range += 1;
                             }
                         }
                         crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
                     }
-                }
+                    Ok(())
+                })?;
                 shadowed = Some(set);
             }
             let reader = self.reader_of(table);
@@ -466,7 +626,7 @@ impl crate::Txn<'_> {
             let allowed = prefilter.and_then(|s| self.bitmap_prefilter(s));
             if let Some(ref c) = allowed
                 && c.is_empty()
-                && !self.writes.keys().any(|(t, _)| *t == table)
+                && !self.has_writes_for_table(table)
             {
                 return Ok(Vec::new());
             }
@@ -766,7 +926,7 @@ impl crate::Txn<'_> {
             let allowed = prefilter.and_then(|p| self.prefilter_rows(p));
             if let Some((ref c, _)) = allowed
                 && c.is_empty()
-                && !self.writes.keys().any(|(t, _)| *t == table)
+                && !self.has_writes_for_table(table)
             {
                 return Ok(empty_batch());
             }
@@ -925,7 +1085,7 @@ impl crate::Txn<'_> {
         max_entries: usize,
     ) -> rizzdb_core::Result<Option<IndexEntries>> {
         let table = self.ordered_index_table(i)?;
-        if self.writes.keys().any(|(t, _)| *t == table) {
+        if self.has_writes_for_table(table) {
             return Ok(None);
         }
         if limit == 0 || allowed.is_empty() || initial_range.is_empty() {
@@ -1117,13 +1277,7 @@ impl crate::Txn<'_> {
         let cat = &self.catalog_view().catalog;
         let def = cat.index_def(version, i)?;
         let table = def.table;
-        let dropped = cat.index_dropped(version, i)
-            || (!self.is_staged_index(i) && {
-                let latest = self.engine.catalog_snapshot();
-                latest
-                    .catalog
-                    .index_dropped(latest.catalog.latest_catalog_version(), i)
-            });
+        let dropped = self.is_ordered_index_dropped(i);
         let not_covered = || rizzdb_core::Error::NotCovered {
             table,
             requested: self.snapshot.read_ts,
@@ -1159,23 +1313,17 @@ impl crate::Txn<'_> {
                 rizzdb_core::profile::Counter::OrderedEntries,
                 chunk.entries.len() as u64,
             );
-            row_ids.extend(
-                chunk
-                    .entries
-                    .into_iter()
-                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
-                    .map(|(_, id)| id),
-            );
+            for (_, id) in chunk.entries {
+                if !self.has_write(table, id)? {
+                    row_ids.push(id);
+                }
+            }
             if !chunk.more {
                 break;
             }
             after = chunk.last;
         }
-        for ((_, id), op) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-        {
+        self.for_each_table_write(table, |id, op| {
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
@@ -1185,16 +1333,50 @@ impl crate::Txn<'_> {
                         ix.columns(),
                         self.engine.blob_reader.as_ref(),
                     )?;
-                    let key = ix.entry(table_def, resolved.as_ref(), *id);
+                    let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
-                        row_ids.push(*id);
+                        budget.grow(std::mem::size_of::<RowId>())?;
+                        row_ids.push(id);
                     }
                 }
                 crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
-        }
+            Ok(())
+        })?;
         row_ids.sort_unstable();
         Ok(row_ids)
+    }
+
+    /// Visits every uncommitted write operation of this transaction on `table` (merging any
+    /// spilled write-set file with the in-memory write map, ADR-0081).
+    fn for_each_table_write(
+        &self,
+        table: TableId,
+        mut visit: impl FnMut(RowId, &crate::txn::WriteOp) -> rizzdb_core::Result<()>,
+    ) -> rizzdb_core::Result<()> {
+        if let Some(spilled) = &self.spilled
+            && spilled.has_table(table)
+        {
+            let mut iter = spilled.merged_iter(&self.writes)?;
+            while let Some((wt, id, op)) = iter.next_entry()? {
+                if wt < table {
+                    continue;
+                }
+                if wt > table {
+                    break;
+                }
+                visit(id, &op)?;
+            }
+        } else {
+            for ((_, id), op) in self
+                .writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == table)
+            {
+                visit(*id, op)?;
+            }
+        }
+        Ok(())
     }
 
     /// The overlaid entries of `range`, at most `limit`, with the own rows' images: committed
@@ -1213,13 +1395,7 @@ impl crate::Txn<'_> {
         let table = def.table;
         // ADR-0030 decision 7: ready at the snapshot and not dropped in the latest catalog
         // (an older snapshot still lists a dropped index).
-        let dropped = cat.index_dropped(version, i)
-            || (!self.is_staged_index(i) && {
-                let latest = self.engine.catalog_snapshot();
-                latest
-                    .catalog
-                    .index_dropped(latest.catalog.latest_catalog_version(), i)
-            });
+        let dropped = self.is_ordered_index_dropped(i);
         let not_covered = || rizzdb_core::Error::NotCovered {
             table,
             requested: self.snapshot.read_ts,
@@ -1267,13 +1443,11 @@ impl crate::Txn<'_> {
                 0
             };
             let kept_before = committed.len();
-            committed.extend(
-                chunk
-                    .entries
-                    .into_iter()
-                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
-                    .map(|(key, id)| (key, id, None)),
-            );
+            for (key, id) in chunk.entries {
+                if !self.has_write(table, id)? {
+                    committed.push((key, id, None));
+                }
+            }
             budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
             // Own rows only add entries, so the first `limit` committed ones suffice.
             if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
@@ -1282,11 +1456,7 @@ impl crate::Txn<'_> {
             after = chunk.last;
         }
         let before_own = committed.len();
-        for ((_, id), op) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-        {
+        self.for_each_table_write(table, |id, op| {
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
@@ -1296,14 +1466,17 @@ impl crate::Txn<'_> {
                         ix.columns(),
                         self.engine.blob_reader.as_ref(),
                     )?;
-                    let key = ix.entry(table_def, resolved.as_ref(), *id);
+                    let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
-                        committed.push((key, *id, Some(row.clone())));
+                        let start = committed.len();
+                        committed.push((key, id, Some(row.clone())));
+                        budget.grow(crate::chunked::key_entries_bytes(&committed[start..]))?;
                     }
                 }
                 crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
-        }
+            Ok(())
+        })?;
         if committed.len() != before_own {
             committed.sort_by(|a, b| a.0.cmp(&b.0));
         }
@@ -1326,13 +1499,7 @@ impl crate::Txn<'_> {
         let cat = &self.catalog_view().catalog;
         let def = cat.index_def(version, i)?;
         let table = def.table;
-        let dropped = cat.index_dropped(version, i)
-            || (!self.is_staged_index(i) && {
-                let latest = self.engine.catalog_snapshot();
-                latest
-                    .catalog
-                    .index_dropped(latest.catalog.latest_catalog_version(), i)
-            });
+        let dropped = self.is_ordered_index_dropped(i);
         let not_covered = || rizzdb_core::Error::NotCovered {
             table,
             requested: self.snapshot.read_ts,
@@ -1377,13 +1544,11 @@ impl crate::Txn<'_> {
                 0
             };
             let kept_before = committed.len();
-            committed.extend(
-                chunk
-                    .entries
-                    .into_iter()
-                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
-                    .map(|(key, id)| (key, id, None)),
-            );
+            for (key, id) in chunk.entries {
+                if !self.has_write(table, id)? {
+                    committed.push((key, id, None));
+                }
+            }
             budget.grow(crate::chunked::key_entries_bytes(&committed[kept_before..]))?;
             if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
                 break;
@@ -1391,11 +1556,7 @@ impl crate::Txn<'_> {
             before = chunk.last;
         }
         let before_own = committed.len();
-        for ((_, id), op) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-        {
+        self.for_each_table_write(table, |id, op| {
             match op {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
@@ -1405,14 +1566,17 @@ impl crate::Txn<'_> {
                         ix.columns(),
                         self.engine.blob_reader.as_ref(),
                     )?;
-                    let key = ix.entry(table_def, resolved.as_ref(), *id);
+                    let key = ix.entry(table_def, resolved.as_ref(), id);
                     if range.contains(&key) {
-                        committed.push((key, *id, Some(row.clone())));
+                        let start = committed.len();
+                        committed.push((key, id, Some(row.clone())));
+                        budget.grow(crate::chunked::key_entries_bytes(&committed[start..]))?;
                     }
                 }
                 crate::txn::WriteOp::Delete(..) | crate::txn::WriteOp::Cancelled => {}
             }
-        }
+            Ok(())
+        })?;
         if committed.len() != before_own {
             committed.sort_by(|a, b| b.0.cmp(&a.0));
         }

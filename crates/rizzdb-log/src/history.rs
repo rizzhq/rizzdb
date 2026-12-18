@@ -76,16 +76,32 @@ impl CatalogHistory {
     /// created after `visible_ts`, or `catalog_version` is not the number of DDL statements.
     pub fn from_meta(meta: &DurableMeta) -> Result<Self, String> {
         // (created_at, kind order, id) makes the order total; equal timestamps fail `push`.
+        let mut co_created = std::collections::BTreeSet::new();
         let mut changes: Vec<(Timestamp, u8, u32, CatalogChange)> = Vec::new();
         for (id, t) in &meta.tables {
-            changes.push((
-                t.created_at,
-                0,
-                id.get(),
-                CatalogChange::CreateTable(t.def.clone()),
-            ));
+            let co_indexes: Vec<rizzdb_core::IndexDef> = meta
+                .indexes
+                .iter()
+                .filter(|(_, (def, ts))| def.table == *id && *ts == t.created_at)
+                .map(|(idx_id, (def, _))| {
+                    co_created.insert(*idx_id);
+                    def.clone()
+                })
+                .collect();
+            let change = if co_indexes.is_empty() {
+                CatalogChange::CreateTable(t.def.clone())
+            } else {
+                CatalogChange::CreateTableWithIndexes {
+                    table: t.def.clone(),
+                    indexes: co_indexes,
+                }
+            };
+            changes.push((t.created_at, 0, id.get(), change));
         }
         for (id, (def, ts)) in &meta.indexes {
+            if co_created.contains(id) {
+                continue;
+            }
             changes.push((*ts, 2, id.get(), CatalogChange::CreateIndex(def.clone())));
         }
         changes.sort_by_key(|c| (c.0, c.1, c.2));
@@ -255,9 +271,29 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::new(0)],
+            primary_key_index: Some(rizzdb_core::IndexId::new(id)),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
+        }
+    }
+
+    fn create_table(id: u32, pk_id: u32) -> CatalogChange {
+        let mut table = table_def(id);
+        table.primary_key_index = Some(IndexId::new(pk_id));
+        let pk_index = IndexDef {
+            id: IndexId::new(pk_id),
+            name: format!("{}_pkey", table.name),
+            table: table.id,
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::new(0)],
+                desc: vec![false],
+                unique: true,
+            },
+        };
+        CatalogChange::CreateTableWithIndexes {
+            table,
+            indexes: vec![pk_index],
         }
     }
 
@@ -271,13 +307,12 @@ mod tests {
             catalog_version: CatalogVersion::new(v),
             change,
         };
-        h.push(&rec(1, 1, CatalogChange::CreateTable(table_def(0))))
-            .unwrap();
+        h.push(&rec(1, 1, create_table(0, 0))).unwrap();
         h.push(&rec(
             2,
             2,
             CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::ZERO,
+                id: IndexId::new(1),
                 name: "o".to_owned(),
                 table: TableId::ZERO,
                 kind: rizzdb_core::IndexKind::Ordered {
@@ -292,7 +327,7 @@ mod tests {
             4,
             3,
             CatalogChange::IndexReady {
-                index: IndexId::ZERO,
+                index: IndexId::new(1),
             },
         ))
         .unwrap();
@@ -300,26 +335,29 @@ mod tests {
             6,
             4,
             CatalogChange::DropIndex {
-                index: IndexId::ZERO,
+                index: IndexId::new(1),
             },
         ))
         .unwrap();
         assert!(
-            h.meta_at(Timestamp::new(3))
+            !h.meta_at(Timestamp::new(3))
                 .lifecycle
                 .index_ready
-                .is_empty()
+                .contains_key(&IndexId::new(1))
         );
         let at5 = h.meta_at(Timestamp::new(5));
-        assert_eq!(at5.lifecycle.index_ready[&IndexId::ZERO], Timestamp::new(4));
+        assert_eq!(
+            at5.lifecycle.index_ready[&IndexId::new(1)],
+            Timestamp::new(4)
+        );
         assert!(at5.lifecycle.index_dropped.is_empty());
         let at6 = h.meta_at(Timestamp::new(6));
         assert_eq!(
-            at6.lifecycle.index_dropped[&IndexId::ZERO],
+            at6.lifecycle.index_dropped[&IndexId::new(1)],
             Timestamp::new(6)
         );
         assert!(
-            at6.indexes.contains_key(&IndexId::ZERO),
+            at6.indexes.contains_key(&IndexId::new(1)),
             "kept after the drop"
         );
         assert_eq!(h.version_at(Timestamp::new(6)), CatalogVersion::new(4));
@@ -343,8 +381,7 @@ mod tests {
             table: TableId::ZERO,
             change,
         };
-        h.push(&rec(1, 1, CatalogChange::CreateTable(table_def(0))))
-            .unwrap();
+        h.push(&rec(1, 1, create_table(0, 0))).unwrap();
         let added = ColumnDef {
             name: "w".to_owned(),
             data_type: DataType::Int64,
@@ -372,7 +409,7 @@ mod tests {
             6,
             4,
             CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::new(0),
+                id: IndexId::new(1),
                 name: "i".to_owned(),
                 table: TableId::ZERO,
                 kind: rizzdb_core::IndexKind::Bitmap {
@@ -453,12 +490,16 @@ mod tests {
         for (version, &(gap, op, target)) in (1u64..).zip(steps) {
             ts += gap;
             let change = if op == 0 || tables == 0 {
+                let tid = tables;
+                let pk_id = indexes;
                 tables += 1;
-                CatalogChange::CreateTable(table_def(tables - 1))
+                indexes += 1;
+                create_table(tid, pk_id)
             } else {
+                let idx_id = indexes;
                 indexes += 1;
                 CatalogChange::CreateIndex(IndexDef {
-                    id: IndexId::new(indexes - 1),
+                    id: IndexId::new(idx_id),
                     name: format!("i{indexes}"),
                     table: TableId::new(target % tables),
                     kind: rizzdb_core::IndexKind::Bitmap {
@@ -552,7 +593,7 @@ mod tests {
             // A table with a non-dense id.
             (
                 CatalogRecord {
-                    change: CatalogChange::CreateTable(table_def(5)),
+                    change: create_table(5, 1),
                     ..records[1].clone()
                 },
                 "table id 5, expected 1",
@@ -561,7 +602,7 @@ mod tests {
             (
                 CatalogRecord {
                     change: CatalogChange::CreateIndex(IndexDef {
-                        id: IndexId::new(0),
+                        id: IndexId::new(1),
                         name: "i".to_owned(),
                         table: TableId::new(4),
                         kind: rizzdb_core::IndexKind::Bitmap {

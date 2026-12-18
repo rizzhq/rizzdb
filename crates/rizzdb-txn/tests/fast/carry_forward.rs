@@ -105,15 +105,7 @@ fn an_idle_table_is_carried_forward() {
     e.checkpoint().unwrap();
     let first = e.current_manifest();
     let idle_file = file_id(&first, idle);
-    let idle_def = TableDef {
-        id: idle,
-        name: "idle".to_owned(),
-        columns: table("idle").columns,
-        primary_key: vec![ColumnId::ZERO],
-        storage: Default::default(),
-        evolution: Default::default(),
-        constraints: Default::default(),
-    };
+    let idle_def = (*e.begin().table_def(idle).unwrap()).clone();
     let first_written = written_at(&vfs, &first, &idle_def, idle_created);
     assert_eq!(first_written, first.checkpoint_ts);
     let mut busy_file = file_id(&first, busy);

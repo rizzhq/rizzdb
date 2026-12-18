@@ -374,6 +374,9 @@ pub struct TableDef {
     /// types ([`DataType::is_key_type`], ADR-0025), in key order. Empty for a table without a
     /// primary key. No key column can be dropped ([`TableDef::evolve`]).
     pub primary_key: Vec<ColumnId>,
+    /// Catalog-owned ordered unique index backing [`Self::primary_key`] (`ADR-0090`).
+    /// Always `Some(_)` iff `!primary_key.is_empty()`.
+    pub primary_key_index: Option<IndexId>,
     /// How the table's authority stores its rows: chosen at creation and recorded in its
     /// `CreateTable` record, never changed.
     pub storage: TableStorage,
@@ -693,6 +696,9 @@ impl TableDef {
         if self.primary_key.len() > MAX_KEY_COLUMNS {
             return invalid("primary key has more than 16 columns");
         }
+        if self.primary_key_index.is_some() != !self.primary_key.is_empty() {
+            return invalid("primary key index presence must match primary key columns");
+        }
         let mut seen = BTreeSet::new();
         for &c in &self.primary_key {
             let Some(pk) = self.columns.get(c.index()) else {
@@ -832,7 +838,9 @@ impl TableDef {
             .iter()
             .any(|c| self.columns[c.index()].data_type.physical() == crate::PhysicalType::Text)
         {
-            crate::key::check_encoded_key_len(crate::Key::encoded_row_key_len(self, row))?;
+            crate::key::check_encoded_key_len(
+                crate::Key::encoded_row_key_len(self, row).saturating_add(crate::key::ROW_SUFFIX),
+            )?;
         }
         Ok(())
     }
@@ -996,6 +1004,13 @@ impl IndexDef {
             IndexKind::Ordered { columns, .. } | IndexKind::Fulltext { columns } => columns.clone(),
             IndexKind::JsonBitmap { column } => vec![*column],
         }
+    }
+
+    /// Whether this index is the catalog-owned primary-key ordered unique index of `table`
+    /// (`ADR-0090`).
+    #[must_use]
+    pub fn is_primary_key_of(&self, table: &TableDef) -> bool {
+        table.primary_key_index == Some(self.id)
     }
 
     /// An ordered index's columns, borrowed (empty for other index kinds).
@@ -1175,19 +1190,33 @@ impl IndexDef {
                         return invalid("an ordered index column must be of a key type or Float64");
                     }
                 }
-                if table.has_primary_key()
-                    && *columns == table.primary_key
-                    && desc.iter().all(|&d| !d)
-                {
-                    return invalid("an ordered index on exactly the primary key");
-                }
-                if table.has_primary_key()
-                    && *unique
-                    && table.primary_key.iter().all(|k| columns.contains(k))
-                {
-                    return invalid(
-                        "a unique index including every primary-key column is unique by construction",
-                    );
+                if self.is_primary_key_of(table) {
+                    if !*unique || *columns != table.primary_key || desc.iter().any(|&d| d) {
+                        return invalid(
+                            "primary key index must be an ascending unique index on the table's primary key columns",
+                        );
+                    }
+                    for &c in columns {
+                        let col = live(c)?;
+                        if col.nullable || !col.data_type.is_key_type() {
+                            return invalid("primary key index columns must be NOT NULL key types");
+                        }
+                    }
+                } else {
+                    if table.has_primary_key()
+                        && *columns == table.primary_key
+                        && desc.iter().all(|&d| !d)
+                    {
+                        return invalid("an ordered index on exactly the primary key");
+                    }
+                    if table.has_primary_key()
+                        && *unique
+                        && table.primary_key.iter().all(|k| columns.contains(k))
+                    {
+                        return invalid(
+                            "a unique index including every primary-key column is unique by construction",
+                        );
+                    }
                 }
             }
             IndexKind::Fulltext { columns } => {
@@ -2041,6 +2070,7 @@ mod tests {
                 col("value", DataType::Float64, true),
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -2333,6 +2363,7 @@ mod tests {
         let key = |cols: &[u16]| {
             let mut d = items();
             d.primary_key = cols.iter().copied().map(ColumnId::new).collect();
+            d.primary_key_index = (!cols.is_empty()).then_some(IndexId::ZERO);
             d
         };
         let keyless = key(&[]);
@@ -2492,6 +2523,7 @@ mod tests {
                 col("s", DataType::Text, false),
             ],
             primary_key: vec![ColumnId::ZERO, ColumnId::new(3)],
+            primary_key_index: Some(IndexId::new(99)),
             storage: TableStorage::default(),
             evolution: Evolution::default(),
             constraints: Default::default(),
@@ -2585,6 +2617,7 @@ mod tests {
                 col("null", DataType::Int64, true),
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: TableStorage::default(),
             evolution: Evolution::default(),
             constraints: Default::default(),
@@ -2688,6 +2721,7 @@ mod tests {
                 col("order", DataType::Int64, false),
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints: TableConstraints {

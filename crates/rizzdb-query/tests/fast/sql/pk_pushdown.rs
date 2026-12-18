@@ -640,7 +640,7 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
         panic!("expected EXPLAIN");
     };
     assert!(
-        plan.contains("RowRangeScan kv range=[200, 799]") && !plan.contains("Filter"),
+        plan.contains("RowRangeScan kv range=[200, 800)") && !plan.contains("Filter"),
         "expected answered PK range without residual Filter:\n{plan}"
     );
     let before = e.lsm_cache_stats();
@@ -747,7 +747,9 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
         drop(ro);
         e.lsm_compact_all(tid).unwrap();
         for ix in indexes {
-            assert!(e.wait_for_index(ix.id, ts, std::time::Duration::from_secs(5)));
+            if !ix.is_ordered() {
+                assert!(e.wait_for_index(ix.id, ts, std::time::Duration::from_secs(5)));
+            }
         }
 
         // 1. Unfiltered ORDER BY id ASC LIMIT 10 OFFSET 0: uses RowRangeScan keep=first(10)
@@ -805,7 +807,7 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
             panic!("expected EXPLAIN");
         };
         assert!(
-            plan.contains("RowRangeScan items range=(500, +∞), keep=first(7)")
+            plan.contains("RowRangeScan items range=[501, +∞), keep=first(7)")
                 && !plan.contains("Filter"),
             "storage={storage}: expected keyset PK keep=first(7):\n{plan}"
         );
@@ -943,6 +945,10 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
              (3, 10, 700), (3, 20, 800)",
         )
         .unwrap();
+        let tail: Vec<String> = (1..=100_i64)
+            .map(|b| format!("(4, {b}, {})", b * 10))
+            .collect();
+        execute_sql(&e, &format!("INSERT INTO cpk VALUES {}", tail.join(", "))).unwrap();
         // Prefix tie at cut (a = 2 spans rows 3..6): must match TableColumnsScan deterministically.
         let tie_rows = query_rows(&e, "SELECT a, b FROM cpk ORDER BY a ASC LIMIT 4");
         assert_eq!(tie_rows.len(), 4);

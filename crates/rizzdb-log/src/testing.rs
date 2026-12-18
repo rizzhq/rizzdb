@@ -59,33 +59,33 @@ pub fn checkpoint_name(ts: Timestamp) -> String {
     format!("checkpoint-{:020}.ckpt", ts.get())
 }
 
-/// Sets the format byte (byte 7) of a format 9 manifest file to `format`, leaving every other
-/// byte (a byte patcher: a format byte 1 to 8 or above 9 is refused on the magic
+/// Sets the format byte (byte 7) of a format 10 manifest file to `format`, leaving every other
+/// byte (a byte patcher: a format byte 1 to 9 or above 10 is refused on the magic
 /// alone, CRC or not; 0 only with a valid CRC over the whole file, [`seal_manifest_crc`]).
 ///
 /// # Panics
 ///
-/// If `data` is not a format 9 manifest.
+/// If `data` is not a format 10 manifest.
 pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
     assert_eq!(
         data[..8],
-        crate::manifest::MANIFEST_V9_MAGIC,
-        "this binary writes format 9"
+        crate::manifest::MANIFEST_V10_MAGIC,
+        "this binary writes format 10"
     );
     data[7] = format;
 }
 
-/// Rewrites a format 9 manifest header into a pre-rename `NXMAN\0\0` header with format byte
+/// Rewrites a format 10 manifest header into a pre-rename `NXMAN\0\0` header with format byte
 /// `format` (ADR-0053 legacy refusal tests).
 ///
 /// # Panics
 ///
-/// If `data` is not a format 9 manifest.
+/// If `data` is not a format 10 manifest.
 pub fn rewrite_manifest_legacy_nx(data: &mut [u8], format: u8) {
     assert_eq!(
         data[..8],
-        crate::manifest::MANIFEST_V9_MAGIC,
-        "this binary writes format 9"
+        crate::manifest::MANIFEST_V10_MAGIC,
+        "this binary writes format 10"
     );
     data[..7].copy_from_slice(b"NXMAN\0\0");
     data[7] = format;
@@ -159,12 +159,12 @@ pub fn patch_payload_format(data: &mut [u8], frame: Option<usize>, format: u8) {
     assert!(patched, "frame {frame:?} of {i}");
 }
 
-/// Appends `edit` as frame `seq` to the format 9 manifest `name` (its salt read from the
+/// Appends `edit` as frame `seq` to the format 10 manifest `name` (its salt read from the
 /// snapshot frame), synced: what installs write, for the recovery tests.
 ///
 /// # Errors
 ///
-/// I/O errors; `InvalidRecord` if `name` is not a format 9 manifest or the edit is too large.
+/// I/O errors; `InvalidRecord` if `name` is not a format 10 manifest or the edit is too large.
 pub fn append_manifest_edit(
     vfs: &dyn Vfs,
     name: &str,
@@ -173,8 +173,8 @@ pub fn append_manifest_edit(
 ) -> Result<()> {
     let data = vfs.open(name)?.read_all()?;
     let bad = |reason: String| rizzdb_core::Error::InvalidRecord { reason };
-    if data.get(..8) != Some(crate::manifest::MANIFEST_V9_MAGIC.as_slice()) {
-        return Err(bad(format!("{name} is not a format 9 manifest")));
+    if data.get(..8) != Some(crate::manifest::MANIFEST_V10_MAGIC.as_slice()) {
+        return Err(bad(format!("{name} is not a format 10 manifest")));
     }
     let salt = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
     let frame = crate::manifest::edit_frame(salt, seq, edit).map_err(bad)?;

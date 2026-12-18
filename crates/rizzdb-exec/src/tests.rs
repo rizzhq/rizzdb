@@ -282,16 +282,6 @@ impl Storage for Spy<'_> {
             .push(format!("points {}", keys.len()));
         Storage::pk_points(self.txn, t, keys, columns)
     }
-    fn pk_range<'b>(
-        &'b self,
-        t: TableId,
-        range: &rizzdb_core::KeyRange,
-        keep: &storage::IndexKeep,
-        columns: &'b [ColumnId],
-    ) -> Result<storage::Batches<'b>> {
-        self.reads.borrow_mut().push(format!("pk {keep:?}"));
-        Storage::pk_range(self.txn, t, range, keep, columns)
-    }
     fn index_ranges<'b>(
         &'b self,
         i: rizzdb_core::IndexId,
@@ -316,14 +306,14 @@ impl Storage for Spy<'_> {
     fn ordered_filter_limit(
         &self,
         t: TableId,
-        index: Option<rizzdb_core::IndexId>,
+        index: rizzdb_core::IndexId,
         range: &rizzdb_core::KeyRange,
         cut: &crate::storage::Cut<'_>,
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&Row) -> bool,
     ) -> Result<rizzdb_core::Batch> {
-        let what = index.map_or_else(|| "pk".to_owned(), |i| format!("index {i:?}"));
+        let what = format!("index {index:?}");
         let pre = match cut.prefilter {
             Some(rizzdb_txn::Prefilter::Rows(c)) => format!(" of {} rows", c.len()),
             Some(rizzdb_txn::Prefilter::Bitmap(_)) => " of bitmap".to_owned(),
@@ -345,15 +335,6 @@ impl Storage for Spy<'_> {
     }
     fn reads_extremes(&self, t: TableId) -> bool {
         Storage::reads_extremes(self.txn, t)
-    }
-    fn pk_extreme(
-        &self,
-        t: TableId,
-        range: &rizzdb_core::KeyRange,
-        max: bool,
-    ) -> Result<Option<Vec<Value>>> {
-        self.reads.borrow_mut().push(format!("pk end {max}"));
-        Storage::pk_extreme(self.txn, t, range, max)
     }
     fn index_extreme(
         &self,
@@ -536,11 +517,11 @@ fn index_extremes_keep_the_first_rows_of_the_order() {
         );
         assert_eq!(ints(&rows), [5]);
     }
-    let e = engine();
+    let e = indexed(false);
     let (rows, reads) = spy(&e, "SELECT k FROM t ORDER BY k DESC LIMIT 3", &[]);
-    assert_eq!(ints(&rows), [9, 8, 7]);
-    assert_eq!(reads, ["pk Last { n: 3, tie: 0..1 }"]);
-    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k IN (2, 4, 40)", &[]);
+    assert_eq!(ints(&rows), [5009, 5008, 5007]);
+    assert_eq!(reads, ["index 1 Last { n: 3, tie: 0..1 }"]);
+    let (rows, reads) = spy(&e, "SELECT k FROM t WHERE k IN (2, 4, 40000)", &[]);
     assert_eq!(ints(&rows), [2, 4]);
     assert_eq!(reads, ["points 3"]);
 }
@@ -832,7 +813,10 @@ fn json_paths_go_into_the_scan_and_json_bitmap_rows_into_ordered_reads() {
     );
     // 1,980 blue rows, less the four with `k < 5`.
     assert_eq!(ints(&rows), [1999, 1998]);
-    assert_eq!(reads, ["json 2", "pk cut 2 0..1 of 1976 rows"]);
+    assert_eq!(
+        reads,
+        ["json 2", "index IndexId(1) cut 2 0..1 of 1976 rows"]
+    );
     // The rows of a bitmap index's equality narrow the JSON bitmap's.
     let (i, ts) = e.create_index("j_g", t, ColumnId::new(2)).unwrap();
     assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
@@ -1422,16 +1406,16 @@ fn min_and_max_read_the_key_and_index_ends() {
     assert_eq!(
         reads,
         [
-            "pk end false",
-            "pk end true",
             "index IndexId(0) end false",
-            "index IndexId(0) end true"
+            "index IndexId(0) end true",
+            "index IndexId(1) end false",
+            "index IndexId(1) end true"
         ]
     );
     // A conjunct the ends do not answer, or another aggregate, folds the rows.
     let (rows, reads) = spy(&e, "SELECT MAX(k) FROM t WHERE k < 7", &[]);
     assert_eq!(ints(&rows), [6]);
-    assert_eq!(reads, ["pk end true"]);
+    assert_eq!(reads, ["index IndexId(0) end true"]);
     let (_, reads) = spy(&e, "SELECT MAX(k) FROM t WHERE v = 'v1'", &[]);
     assert!(!reads.iter().any(|r| r.contains("end")), "{reads:?}");
     let (_, reads) = spy(&e, "SELECT MAX(k), COUNT(*) FROM t", &[]);
@@ -1448,14 +1432,14 @@ fn an_ordered_read_runs_the_filter_and_stops_at_the_limit() {
         &[],
     );
     assert_eq!(ints(&rows), [4001, 4002, 4003]);
-    assert_eq!(reads, ["pk cut 3 0..1"]);
+    assert_eq!(reads, ["index IndexId(0) cut 3 0..1"]);
     let (rows, reads) = spy(
         &e,
         "SELECT k FROM t WHERE v = 'w' ORDER BY k DESC LIMIT 2",
         &[],
     );
     assert_eq!(ints(&rows), [5009, 5008]);
-    assert_eq!(reads, ["pk cut 2 0..1"]);
+    assert_eq!(reads, ["index IndexId(0) cut 2 0..1"]);
     // A filter error ends the read.
     let err = run(
         &e,

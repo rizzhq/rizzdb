@@ -180,17 +180,31 @@ impl LsmAuthority {
         for (l, n) in row_runs.iter_mut().enumerate() {
             *n = root.version.rows().level(l).len();
         }
-        for (l, n) in key_runs.iter_mut().enumerate() {
-            *n = root.version.keys().level(l).len();
+        let pk_tree = self.def.primary_key_index.map(Tree::Index);
+        let pk_levels = pk_tree.and_then(|t| root.version.get(t));
+        if let Some(levels) = pk_levels {
+            for (l, n) in key_runs.iter_mut().enumerate() {
+                *n = levels.level(l).len();
+            }
         }
         let (corrupt, corrupt_index_trees) = {
             let c = std_lock(&self.corrupt);
             (
-                Tree::PRIMARY.map(|t| c.contains_key(&t)),
-                c.keys().filter(|t| matches!(t, Tree::Index(_))).count(),
+                [
+                    c.contains_key(&Tree::Rows),
+                    pk_tree.is_some_and(|t| c.contains_key(&t)),
+                ],
+                c.keys()
+                    .filter(|t| matches!(t, Tree::Index(_)) && Some(**t) != pk_tree)
+                    .count(),
             )
         };
-        let index_levels = root.version.index_trees();
+        let secondary_indexes: Vec<&Levels> = root
+            .version
+            .index_trees()
+            .iter()
+            .filter(|l| Some(l.tree()) != pk_tree)
+            .collect();
         LsmStatus {
             frozen: root.frozen.len(),
             uninstalled: root.uninstalled,
@@ -220,12 +234,12 @@ impl LsmAuthority {
                 .runs()
                 .map(|(_, h)| h.block_count())
                 .sum(),
-            index_trees: index_levels.len(),
-            index_runs: index_levels.iter().map(Levels::run_count).sum(),
+            index_trees: secondary_indexes.len(),
+            index_runs: secondary_indexes.iter().map(|l| l.run_count()).sum(),
             corrupt_index_trees,
             level0_bytes: [
                 root.version.rows().level_bytes(0),
-                root.version.keys().level_bytes(0),
+                pk_levels.map_or(0, |l| l.level_bytes(0)),
             ],
         }
     }
@@ -267,12 +281,20 @@ impl TableProbe for LsmAuthority {
     }
 
     fn key_count(&self) -> usize {
+        let Some(pk_id) = self.def.primary_key_index else {
+            return 0;
+        };
+        let tree = Tree::Index(pk_id);
         let root = self.load();
         let mem: usize = std::iter::once(&root.mem)
             .chain(root.frozen.iter().map(|f| &f.mem))
-            .map(|m| m.keys().len())
+            .map(|m| m.log(tree).map_or(0, |l| l.len()))
             .sum();
-        mem + usize::try_from(root.version.keys().entries()).unwrap_or(usize::MAX)
+        let runs = root
+            .version
+            .get(tree)
+            .map_or(0, |l| usize::try_from(l.entries()).unwrap_or(usize::MAX));
+        mem + runs
     }
 
     #[cfg(feature = "testing")]

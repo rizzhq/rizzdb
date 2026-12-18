@@ -126,20 +126,6 @@ pub trait Storage {
         Ok((!batch.row_ids.is_empty()).then(|| batch.columns.iter().map(|c| c.get(0)).collect()))
     }
 
-    /// The rows of `t` whose primary key falls in `range` that `keep` keeps: in key order when
-    /// it keeps all, else in `RowId` order.
-    ///
-    /// # Errors
-    ///
-    /// The read's error.
-    fn pk_range<'a>(
-        &'a self,
-        t: TableId,
-        range: &KeyRange,
-        keep: &IndexKeep,
-        columns: &'a [ColumnId],
-    ) -> Result<Batches<'a>>;
-
     /// The rows of the table of ordered index `i` whose entries fall in `ranges` that `keep`
     /// keeps (counted per range), in `RowId` order.
     ///
@@ -161,12 +147,12 @@ pub trait Storage {
     /// The read's error.
     fn rows_by_id(&self, t: TableId, ids: &[RowId], columns: &[ColumnId]) -> Result<Batch>;
 
-    /// The rows of `t` that `cut` reads in the order of the primary key (`index: None`) or of
-    /// ordered index `index`, in `range`, keeping those `predicate` holds for until `cut.n` are
-    /// kept and the entries tied with the last on `cut.tie` are seen; in `RowId` order, `columns`
-    /// of each. `predicate` sees `predicate_columns` of a row (the other slots `NULL`). With
-    /// `cut.prefilter`, only the rows its bitmap scan selects are read; with `cut.exact`, those
-    /// rows pass without `predicate`.
+    /// The rows of `t` that `cut` reads in the order of ordered index `index` (including a
+    /// table's primary-key ordered unique index), in `range`, keeping those `predicate` holds for
+    /// until `cut.n` are kept and the entries tied with the last on `cut.tie` are seen; in
+    /// `RowId` order, `columns` of each. `predicate` sees `predicate_columns` of a row (the other
+    /// slots `NULL`). With `cut.prefilter`, only the rows its bitmap scan selects are read; with
+    /// `cut.exact`, those rows pass without `predicate`.
     ///
     /// # Errors
     ///
@@ -175,7 +161,7 @@ pub trait Storage {
     fn ordered_filter_limit(
         &self,
         t: TableId,
-        index: Option<IndexId>,
+        index: IndexId,
         range: &KeyRange,
         cut: &Cut<'_>,
         predicate_columns: &[ColumnId],
@@ -183,17 +169,8 @@ pub trait Storage {
         predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
     ) -> Result<Batch>;
 
-    /// Whether the primary key's and ordered indexes' ends of `t` can be read
-    /// ([`Storage::pk_extreme`], [`Storage::index_extreme`]).
+    /// Whether the ordered indexes' ends of `t` can be read ([`Storage::index_extreme`]).
     fn reads_extremes(&self, t: TableId) -> bool;
-
-    /// The smallest (`!max`) or largest (`max`) visible primary-key tuple of `t` in `range`,
-    /// without reading rows; `None` when the range holds no row.
-    ///
-    /// # Errors
-    ///
-    /// The read's error.
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>>;
 
     /// The first (`!reverse`) or last (`reverse`) visible tuple of ordered index `i` in
     /// `range`, without reading rows; `None` when the range holds no entry.
@@ -464,53 +441,6 @@ impl Storage for Txn<'_> {
         Ok(found.map(|(_, values)| values))
     }
 
-    fn pk_range<'a>(
-        &'a self,
-        t: TableId,
-        range: &KeyRange,
-        keep: &IndexKeep,
-        columns: &'a [ColumnId],
-    ) -> Result<Batches<'a>> {
-        // Rows without columns (a count) have no order to keep: the cursor reads keys only.
-        if matches!(keep, IndexKeep::All) && !columns.is_empty() {
-            let def = Txn::table_def(self, t)?;
-            let mut read = columns.to_vec();
-            let mut key_at = Vec::with_capacity(def.primary_key.len());
-            for k in &def.primary_key {
-                key_at.push(match read.iter().position(|c| c == k) {
-                    Some(p) => p,
-                    None => {
-                        read.push(*k);
-                        read.len() - 1
-                    }
-                });
-            }
-            let rows = KeyOrder {
-                txn: self,
-                def,
-                range: Some(range.clone()),
-                ask: KEY_ORDER_FIRST_ROWS,
-                columns,
-                read,
-                key_at,
-                projected: true,
-            };
-            return Ok(Box::new(Profiled {
-                inner: Box::new(rows),
-                phase: Phase::Scan,
-                fetched: true,
-            }));
-        }
-        let read = profile::timed(Phase::Scan, || {
-            Txn::scan_range_cursor(self, t, range, keep, columns)
-        })?;
-        Ok(Box::new(Profiled {
-            inner: Box::new(read),
-            phase: Phase::Scan,
-            fetched: true,
-        }))
-    }
-
     fn index_ranges<'a>(
         &'a self,
         i: IndexId,
@@ -518,6 +448,20 @@ impl Storage for Txn<'_> {
         keep: &IndexKeep,
         columns: &'a [ColumnId],
     ) -> Result<Batches<'a>> {
+        if matches!(keep, IndexKeep::All) && !columns.is_empty() {
+            let rows = OrderedOrder {
+                txn: self,
+                index: i,
+                ranges: ranges.iter().cloned().collect(),
+                ask: ORDERED_FIRST_ROWS,
+                columns,
+            };
+            return Ok(Box::new(Profiled {
+                inner: Box::new(rows),
+                phase: Phase::OrderedRead,
+                fetched: true,
+            }));
+        }
         let read = profile::timed(Phase::OrderedRead, || {
             Txn::index_ranges_cursor(self, i, ranges, keep, false, columns)
         })?;
@@ -539,23 +483,18 @@ impl Storage for Txn<'_> {
 
     fn ordered_filter_limit(
         &self,
-        t: TableId,
-        index: Option<IndexId>,
+        _t: TableId,
+        index: IndexId,
         range: &KeyRange,
         cut: &Cut<'_>,
         predicate_columns: &[ColumnId],
         columns: &[ColumnId],
         predicate: &mut dyn FnMut(&rizzdb_core::Row) -> bool,
     ) -> Result<Batch> {
-        let phase = if index.is_some() {
-            Phase::OrderedRead
-        } else {
-            Phase::Scan
-        };
-        let batch = profile::timed(phase, || match index {
-            Some(i) => Txn::index_range_filter_limit_columns(
+        let batch = profile::timed(Phase::OrderedRead, || {
+            Txn::index_range_filter_limit_columns(
                 self,
-                i,
+                index,
                 range,
                 cut.reverse,
                 cut.n,
@@ -565,20 +504,7 @@ impl Storage for Txn<'_> {
                 predicate_columns,
                 columns,
                 predicate,
-            ),
-            None => Txn::scan_range_filter_limit_columns(
-                self,
-                t,
-                range,
-                cut.reverse,
-                cut.n,
-                &cut.tie,
-                cut.prefilter,
-                cut.exact,
-                predicate_columns,
-                columns,
-                predicate,
-            ),
+            )
         })?;
         profile::count(Counter::RowsFetched, batch.row_ids.len() as u64);
         profile::count(Counter::ScanRows, batch.row_ids.len() as u64);
@@ -587,10 +513,6 @@ impl Storage for Txn<'_> {
 
     fn reads_extremes(&self, _t: TableId) -> bool {
         true
-    }
-
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        profile::timed(Phase::PointRead, || Txn::pk_extreme(self, t, range, max))
     }
 
     fn index_extreme(
@@ -720,136 +642,78 @@ pub(crate) fn rows_by_ids<'a>(
     }))
 }
 
-/// A primary-key range read in key order, the transaction's own writes merged: one chunk
-/// per pull, the next resuming after the last key read.
-struct KeyOrder<'a> {
+/// An ordered-index range read in index order, with the transaction's own writes merged: one
+/// bounded chunk per pull, the next resuming after the last encoded entry key read (ADR-0067).
+struct OrderedOrder<'a> {
     txn: &'a Txn<'a>,
-    def: Arc<TableDef>,
-    /// What is left to read; `None` once done.
-    range: Option<KeyRange>,
-    /// Rows asked of the next chunk, doubling up to the storage's chunk cap.
+    index: IndexId,
+    /// Remaining ranges to read, front first.
+    ranges: std::collections::VecDeque<KeyRange>,
+    /// Rows asked of the next chunk, doubling up to the byte-capped chunk cap.
     ask: usize,
     columns: &'a [ColumnId],
-    /// `columns`, then the key columns not among them.
-    read: Vec<ColumnId>,
-    /// The position in `read` of each key column.
-    key_at: Vec<usize>,
-    /// Whether chunks are still read as projected columns (the transaction has not written
-    /// the table), not as whole rows with its writes merged.
-    projected: bool,
 }
 
-impl Iterator for KeyOrder<'_> {
+impl Iterator for OrderedOrder<'_> {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Result<Batch>> {
-        let range = self.range.take()?;
-        if self.projected {
+        loop {
+            let range = self.ranges.pop_front()?;
             match self
                 .txn
-                .key_range_columns(self.def.id, &range, &self.read, self.ask)
+                .index_range_chunk_columns(self.index, &range, self.columns, self.ask)
             {
-                Err(e) => return Some(Err(e)),
-                Ok(Some((mut batch, more))) => {
-                    self.ask = next_ask(self.ask, &batch);
-                    let n = batch.row_ids.len();
-                    if more && n > 0 {
-                        let key: Vec<Value> = self
-                            .key_at
-                            .iter()
-                            .map(|p| batch.columns[*p].get(n - 1))
-                            .collect();
-                        match rizzdb_core::Key::encode(&self.def, &key) {
-                            Ok(key) => {
-                                self.range = Some(KeyRange {
-                                    lower: std::ops::Bound::Excluded(key),
-                                    upper: range.upper,
-                                });
-                            }
-                            Err(e) => return Some(Err(e)),
-                        }
-                    } else if more {
-                        // A chunk ended before its first row: read on from the same place.
-                        self.range = Some(range);
-                    }
-                    batch.columns.truncate(self.columns.len());
-                    return Some(Ok(batch));
+                Err(e) => {
+                    self.ranges.clear();
+                    return Some(Err(e));
                 }
-                Ok(None) => self.projected = false,
+                Ok((batch, resume)) => {
+                    self.ask = next_ask(self.ask, &batch);
+                    if let Some(key) = resume {
+                        self.ranges.push_front(KeyRange {
+                            lower: std::ops::Bound::Excluded(key),
+                            upper: range.upper,
+                        });
+                    }
+                    if !batch.row_ids.is_empty() {
+                        return Some(Ok(batch));
+                    }
+                }
             }
         }
-        let mut rows = Vec::new();
-        let read = self
-            .txn
-            .scan_range_chunks(self.def.id, &range, Some(self.ask), |chunk| {
-                rows = chunk;
-                Ok(false)
-            });
-        if let Err(e) = read {
-            return Some(Err(e));
-        }
-        let last = rows.last()?;
-        let Some(key) = self.def.key_of(&last.1) else {
-            return Some(Err(rizzdb_core::Error::InvalidQuery {
-                message: "a row of a primary-key range has no key".to_owned(),
-            }));
-        };
-        self.range = Some(KeyRange {
-            lower: std::ops::Bound::Excluded(key),
-            upper: range.upper,
-        });
-        let mut columns: Vec<rizzdb_core::Column> = self
-            .columns
-            .iter()
-            .map(|c| {
-                rizzdb_core::Column::with_capacity(
-                    self.def.columns[c.index()].data_type,
-                    rows.len(),
-                )
-            })
-            .collect();
-        let mut row_ids = Vec::with_capacity(rows.len());
-        for (id, row) in &rows {
-            row_ids.push(*id);
-            for (col, c) in columns.iter_mut().zip(self.columns) {
-                col.push(&row.values()[c.index()]);
-            }
-        }
-        let batch = Batch { row_ids, columns };
-        self.ask = next_ask(self.ask, &batch);
-        Some(Ok(batch))
     }
 }
 
-/// About the bytes of one primary-key-order chunk: a range of wide rows streams in batches of
-/// this size, not of [`KEY_ORDER_MAX_ROWS`] rows each (ADR-0067).
-const KEY_ORDER_BATCH_BYTES: usize = 256 * 1024;
+/// About the bytes of one ordered-index chunk: a range of wide rows streams in batches of this
+/// size, not of [`ORDERED_MAX_ROWS`] rows each (ADR-0067).
+const ORDERED_BATCH_BYTES: usize = 256 * 1024;
 
-/// The most rows of one primary-key-order chunk.
-const KEY_ORDER_MAX_ROWS: usize = 1024;
+/// The most rows of one ordered-index chunk.
+const ORDERED_MAX_ROWS: usize = 1024;
 
-/// The rows of a primary-key-order read's first chunk, read before the rows' width is known:
-/// few, so a range of wide rows holds a few rows, not a full chunk, before it is sized.
-const KEY_ORDER_FIRST_ROWS: usize = 4;
+/// The rows of an ordered-index read's first chunk, read before the rows' width is known: few, so
+/// a range of wide rows holds a few rows, not a full chunk, before it is sized.
+const ORDERED_FIRST_ROWS: usize = 4;
 
 /// The rows of the second chunk at most: the first chunk only measures the width.
-const KEY_ORDER_SECOND_ROWS: usize = 256;
+const ORDERED_SECOND_ROWS: usize = 256;
 
-/// The rows to ask of the chunk after `batch`: twice `ask` ([`KEY_ORDER_SECOND_ROWS`] after
-/// the first chunk), at most as many as fit in [`KEY_ORDER_BATCH_BYTES`] at `batch`'s row width
-/// (at least 1).
+/// The rows to ask of the chunk after `batch`: twice `ask` ([`ORDERED_SECOND_ROWS`] after the
+/// first chunk), at most as many as fit in [`ORDERED_BATCH_BYTES`] at `batch`'s row width (at
+/// least 1).
 fn next_ask(ask: usize, batch: &Batch) -> usize {
-    let grown = if ask <= KEY_ORDER_FIRST_ROWS {
-        KEY_ORDER_SECOND_ROWS
+    let grown = if ask <= ORDERED_FIRST_ROWS {
+        ORDERED_SECOND_ROWS
     } else {
         ask.saturating_mul(2)
     };
-    let doubled = grown.min(KEY_ORDER_MAX_ROWS);
+    let doubled = grown.min(ORDERED_MAX_ROWS);
     if batch.row_ids.is_empty() {
         return doubled;
     }
     let width = rizzdb_core::query_memory::batch_bytes(batch) / batch.row_ids.len();
-    doubled.min(KEY_ORDER_BATCH_BYTES / width.max(1)).max(1)
+    doubled.min(ORDERED_BATCH_BYTES / width.max(1)).max(1)
 }
 
 /// What the engine writes through: the reads of [`Storage`] and one transaction's writes

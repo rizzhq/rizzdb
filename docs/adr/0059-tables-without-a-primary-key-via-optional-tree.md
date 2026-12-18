@@ -3,7 +3,7 @@ id: ADR-0059
 title: "Tables without a primary key via optional Tree::Keys"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm]
+issues: [ISS-b5rm, ISS-mbzj]
 ---
 
 # ADR-0059 — Tables without a primary key via optional Tree::Keys
@@ -57,3 +57,9 @@ amplification for an unused `Tree::Keys` tree.
   ordered, unique, bitmap, and full-text indexes, `FOREIGN KEY`, `ON CONFLICT`, and WAL recovery.
 - Future WAL-based replication (`MS-0025`) works naturally because `RowMutation` already carries
   `RowId`.
+
+## Amendments
+
+### 2026-12-18, ISS-mbzj
+
+Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), `Tree::Keys` is removed altogether. Keyed tables store their primary key in a catalog-owned ordered unique index (`TableDef::primary_key_index = Some(pk_id)`, `Tree::Index(pk_id)`), while keyless tables have `TableDef::primary_key_index = None` and allocate zero index trees.

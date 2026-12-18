@@ -21,9 +21,12 @@ use rizzdb_lsm::{
 };
 
 const TABLE: TableId = TableId::new(11);
+const IDX: Tree = Tree::Index(rizzdb_core::IndexId::ZERO);
 
 fn k(n: u32) -> Vec<u8> {
-    format!("k{n:04}").into_bytes()
+    let mut out = format!("k{n:04}").into_bytes();
+    out.extend_from_slice(&u64::from(n).to_be_bytes());
+    out
 }
 
 fn write_key_run(
@@ -34,7 +37,7 @@ fn write_key_run(
     let mut w = RunWriter::new(
         vfs,
         FileId(id),
-        Tree::Keys,
+        IDX,
         TABLE,
         1,
         RunOptions {
@@ -54,7 +57,7 @@ fn write_key_run(
         .unwrap();
     }
     let run_ref = w.finish().unwrap();
-    Arc::new(RunHandle::open(vfs, &run_ref, Tree::Keys, TABLE).unwrap())
+    Arc::new(RunHandle::open(vfs, &run_ref, IDX, TABLE).unwrap())
 }
 
 fn apply_edit(levels: &Levels, edit: &LevelEdit, added: Vec<Arc<RunHandle>>) -> Levels {
@@ -72,7 +75,7 @@ fn apply_edit(levels: &Levels, edit: &LevelEdit, added: Vec<Arc<RunHandle>>) -> 
         vecs[edit.level].extend(added);
         vecs[edit.level].sort_by(|a, b| a.props().min_key.cmp(&b.props().min_key));
     }
-    Levels::new(Tree::Keys, TABLE, vecs).unwrap()
+    Levels::new(IDX, TABLE, vecs).unwrap()
 }
 
 fn add_run(levels: &Levels, level: usize, run: Arc<RunHandle>) -> Levels {
@@ -107,7 +110,7 @@ fn run_compaction_to_completion(
         .edit
         .added
         .iter()
-        .map(|r| Arc::new(RunHandle::open(vfs, r, Tree::Keys, TABLE).unwrap()))
+        .map(|r| Arc::new(RunHandle::open(vfs, r, IDX, TABLE).unwrap()))
         .collect();
     let updated = apply_edit(levels, &out.edit, added_handles.clone());
     (updated, out, added_handles)
@@ -137,13 +140,13 @@ fn non_base_tombstone_is_preserved_and_does_not_resurrect_older_key() {
         &vfs,
         1,
         &[
-            (k(10), 1, Some(100)),
-            (k(15), 1, Some(150)),
-            (k(20), 1, Some(200)),
+            (k(10), 1, Some(10)),
+            (k(15), 1, Some(15)),
+            (k(20), 1, Some(20)),
         ],
     );
     // L2 holds an overlapping live key so L1 -> L2 is a real Merge (not a TrivialMove).
-    let l2 = write_key_run(&vfs, 2, &[(k(25), 2, Some(250))]);
+    let l2 = write_key_run(&vfs, 2, &[(k(25), 2, Some(25))]);
     // L1 holds tombstones below min_key (k(5)), at min_key (k(10)), interior (k(15)),
     // at max_key (k(20)), above max_key (k(30)), plus a newer live put at k(25).
     let l1 = write_key_run(
@@ -154,12 +157,12 @@ fn non_base_tombstone_is_preserved_and_does_not_resurrect_older_key() {
             (k(10), 4, None),
             (k(15), 4, None),
             (k(20), 4, None),
-            (k(25), 5, Some(255)),
+            (k(25), 5, Some(25)),
             (k(30), 4, None),
         ],
     );
 
-    let levels = Levels::empty(Tree::Keys, TABLE);
+    let levels = Levels::empty(IDX, TABLE);
     let levels = add_run(&levels, 3, l3);
     let levels = add_run(&levels, 2, l2);
     let levels = add_run(&levels, 1, l1);
@@ -200,7 +203,7 @@ fn non_base_tombstone_is_preserved_and_does_not_resurrect_older_key() {
             (k(10), 4, None),
             (k(15), 4, None),
             (k(20), 4, None),
-            (k(25), 5, Some(255)),
+            (k(25), 5, Some(25)),
         ]
     );
 
@@ -214,7 +217,7 @@ fn non_base_tombstone_is_preserved_and_does_not_resurrect_older_key() {
         );
     }
     let got25 = point_read_value(&[], &levels, &k(25), Timestamp::new(10)).unwrap();
-    assert_eq!(got25, Some(Some(RunValue::Owner(255))));
+    assert_eq!(got25, Some(Some(RunValue::Owner(25))));
 }
 
 #[test]
@@ -227,9 +230,9 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
     let l1 = write_key_run(
         &vfs,
         1,
-        &[(k(1), 3, None), (k(2), 4, None), (k(4), 5, Some(44))],
+        &[(k(1), 3, None), (k(2), 4, None), (k(4), 5, Some(4))],
     );
-    let levels = add_run(&Levels::empty(Tree::Keys, TABLE), 1, l1);
+    let levels = add_run(&Levels::empty(IDX, TABLE), 1, l1);
     let config = CompactionConfig {
         l0_trigger: 100,
         level_base_bytes: 1 << 30,
@@ -247,18 +250,18 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
     assert_eq!(out.stats.tombstones_dropped, 2);
     assert_eq!(added.len(), 1);
     assert_eq!(added[0].props().tombstones, 0);
-    assert_eq!(collect_entries(&added[0]), vec![(k(4), 5, Some(44))]);
+    assert_eq!(collect_entries(&added[0]), vec![(k(4), 5, Some(4))]);
 
     // Score-based merge at base level retains tombstones strictly above horizon (ts=12 > 10)
     // while dropping below-horizon tombstones (ts=3 <= 10).
-    let l2_overlap = write_key_run(&vfs, 3, &[(k(4), 2, Some(40))]);
+    let l2_overlap = write_key_run(&vfs, 3, &[(k(4), 2, Some(4))]);
     let l1_above = write_key_run(
         &vfs,
         4,
-        &[(k(1), 3, None), (k(3), 12, None), (k(4), 5, Some(44))],
+        &[(k(1), 3, None), (k(3), 12, None), (k(4), 5, Some(4))],
     );
     let merge_levels = add_run(
-        &add_run(&Levels::empty(Tree::Keys, TABLE), 2, l2_overlap),
+        &add_run(&Levels::empty(IDX, TABLE), 2, l2_overlap),
         1,
         l1_above,
     );
@@ -278,7 +281,7 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
     assert_eq!(m_added[0].props().tombstones, 1);
     assert_eq!(
         collect_entries(&m_added[0]),
-        vec![(k(3), 12, None), (k(4), 5, Some(44))]
+        vec![(k(3), 12, None), (k(4), 5, Some(4))]
     );
 
     // With `building = true` (ADR-0030): shadowed versions are collected, but tombstones are
@@ -286,9 +289,9 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
     let l1_shadowed = write_key_run(
         &vfs,
         2,
-        &[(k(1), 5, None), (k(1), 4, Some(10)), (k(4), 5, Some(44))],
+        &[(k(1), 5, None), (k(1), 4, Some(1)), (k(4), 5, Some(4))],
     );
-    let building_levels = add_run(&Levels::empty(Tree::Keys, TABLE), 1, l1_shadowed);
+    let building_levels = add_run(&Levels::empty(IDX, TABLE), 1, l1_shadowed);
     let building_plan = Picker::new()
         .pick_rules(
             &building_levels,
@@ -306,7 +309,7 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
     assert_eq!(b_added[0].props().tombstones, 1);
     assert_eq!(
         collect_entries(&b_added[0]),
-        vec![(k(1), 5, None), (k(4), 5, Some(44))]
+        vec![(k(1), 5, None), (k(4), 5, Some(4))]
     );
 }
 
@@ -335,11 +338,11 @@ fn older_l0_run_prevents_tombstone_drop_in_intra_l0_compaction() {
     let newer_a = write_key_run(
         &vfs,
         3,
-        &[(k(5), 4, None), (k(10), 4, None), (k(150), 4, Some(1))],
+        &[(k(5), 4, None), (k(10), 4, None), (k(150), 4, Some(150))],
     );
-    let newer_b = write_key_run(&vfs, 4, &[(k(20), 5, None), (k(151), 5, Some(2))]);
+    let newer_b = write_key_run(&vfs, 4, &[(k(20), 5, None), (k(151), 5, Some(151))]);
 
-    let levels = Levels::empty(Tree::Keys, TABLE);
+    let levels = Levels::empty(IDX, TABLE);
     let levels = add_run(&levels, 1, l1);
     let levels = add_run(&levels, 0, older_l0);
     let levels = add_run(&levels, 0, newer_a);
@@ -386,7 +389,7 @@ fn picker_rewrite_non_contiguous_l1_and_l0_preserves_shape_and_tombstones() {
     // Part 1: 5 disjoint L1 runs; every non-empty subset mask (including non-contiguous spans
     // such as {0, 2, 4}) must select a contiguous span, pass LevelEdit::apply shape validation,
     // and preserve all 50 keys identically.
-    let mut base_levels = Levels::empty(Tree::Keys, TABLE);
+    let mut base_levels = Levels::empty(IDX, TABLE);
     let mut run_ids = Vec::new();
     for band in 0..5u32 {
         let entries: Vec<(Vec<u8>, u64, Option<u64>)> = (0..10u32)
@@ -442,7 +445,7 @@ fn picker_rewrite_non_contiguous_l1_and_l0_preserves_shape_and_tombstones() {
     let older = write_key_run(&vfs, 50, &[(k(10), 1, Some(10)), (k(11), 1, Some(11))]);
     let middle = write_key_run(&vfs, 51, &[(k(20), 2, Some(20))]);
     let newest = write_key_run(&vfs, 52, &[(k(10), 3, None), (k(30), 3, Some(30))]);
-    let mut l0 = Levels::empty(Tree::Keys, TABLE);
+    let mut l0 = Levels::empty(IDX, TABLE);
     l0 = add_run(&l0, 0, older);
     l0 = add_run(&l0, 0, middle);
     l0 = add_run(&l0, 0, newest);

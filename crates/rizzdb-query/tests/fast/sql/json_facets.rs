@@ -1954,8 +1954,8 @@ fn sql_ordered_index_plus_json_bitmap_top_n_parity() {
                 ),
                 (
                     "SELECT id, price_cents FROM products \
-                     WHERE specs->>'display' = 'mini-led' \
-                     ORDER BY id ASC LIMIT 15 OFFSET 3",
+                     WHERE specs->>'display' = 'oled' \
+                     ORDER BY id ASC LIMIT 3 OFFSET 1",
                     "PRIMARY",
                 ),
                 (

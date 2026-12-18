@@ -42,8 +42,6 @@ fn probe(on: bool) {
 }
 
 const WAIT: Duration = Duration::from_secs(10);
-const P: IndexId = IndexId::ZERO;
-const I: IndexId = IndexId::new(1);
 
 fn table(name: &str) -> TableDefInput {
     let col = |name: &str| ColumnDef {
@@ -88,9 +86,9 @@ fn capture_allocs(e: &EngineInner, flushing: bool) -> (u64, u64) {
     (AT[0].load(Ordering::Relaxed), AT[1].load(Ordering::Relaxed))
 }
 
-fn replay_froms(e: &EngineInner) -> [Timestamp; 2] {
+fn replay_froms(e: &EngineInner, ids: [IndexId; 2]) -> [Timestamp; 2] {
     let m = e.current_manifest();
-    [P, I].map(|id| m.index_segments[&id].replay_from)
+    ids.map(|id| m.index_segments[&id].replay_from)
 }
 
 #[test]
@@ -112,28 +110,32 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     let (u, _) = e.create_table(table("u")).unwrap();
     put(&e, t, 0..20, 0);
     put(&e, u, 0..3, 0);
-    e.create_index("p", t, ColumnId::ZERO).unwrap();
-    e.create_index("i", t, ColumnId::new(1)).unwrap();
-    assert!(e.wait_for_index(P, e.visible_ts(), WAIT));
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let (p, _) = e.create_index("p", t, ColumnId::ZERO).unwrap();
+    let (i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+    let ids = [p, i];
+    assert!(e.wait_for_index(p, e.visible_ts(), WAIT));
+    assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
     e.checkpoint().unwrap(); // both written: their entries exist from here on
 
     // Small: both changed and written by a flushing checkpoint.
     put(&e, t, 0..1, 1);
     let small = capture_allocs(&e, true);
     let c = e.visible_ts();
-    assert!(replay_froms(&e).iter().all(|&rf| rf == c), "both written");
+    assert!(
+        replay_froms(&e, ids).iter().all(|&rf| rf == c),
+        "both written"
+    );
 
     // Raised: unrelated table `u` changed; neither index has an active delta to freeze.
     put(&e, u, 0..1, 1);
     let raised = capture_allocs(&e, false);
     let c_raised = e.visible_ts();
     assert!(
-        replay_froms(&e).iter().all(|&rf| rf == c_raised),
+        replay_froms(&e, ids).iter().all(|&rf| rf == c_raised),
         "both raised without freezing a delta"
     );
 
-    // Large: 20 000 rows (20 000 keys in `P`), and a D of every updated row under a held
+    // Large: 20 000 rows (20 000 keys in `p`), and a D of every updated row under a held
     // snapshot.
     put(&e, t, 0..20_000, 2);
     while e.maintain() == rizzdb_txn::Step::Progress {}
@@ -142,11 +144,14 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     let large = capture_allocs(&e, true);
     drop(snapshot);
     let c = e.visible_ts();
-    assert!(replay_froms(&e).iter().all(|&rf| rf == c), "both written");
     assert!(
-        e.index_dirty_len(I).unwrap_or(0) >= 10_000,
+        replay_froms(&e, ids).iter().all(|&rf| rf == c),
+        "both written"
+    );
+    assert!(
+        e.index_dirty_len(i).unwrap_or(0) >= 10_000,
         "a large D: {:?}",
-        e.index_dirty_len(I)
+        e.index_dirty_len(i)
     );
     eprintln!(
         "capture allocations (count, bytes): small {small:?}, raised {raised:?}, large {large:?}"

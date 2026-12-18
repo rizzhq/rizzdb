@@ -41,8 +41,8 @@ pub(super) enum Values {
         ts: Box<[u64]>,
         values: Box<[Option<RunValue>]>,
     },
-    /// Key-tree (`Tree::Keys`) or ordered-index (`Tree::Index`) block kept in its encoded bytes
-    /// with one `u32` entry offset per entry. Avoids copying keys, timestamps, and 32-byte
+    /// Ordered-index (`Tree::Index`, including the primary-key index) block kept in its encoded
+    /// bytes with one `u32` entry offset per entry. Avoids copying keys, timestamps, and 32-byte
     /// `RunValue` slots on every uncached point read; `cells` is allocated only if a caller
     /// borrows `&RunValue` through [`Block::value`].
     RawKeys {
@@ -419,11 +419,6 @@ impl Block {
                             raw.extend_from_slice(&8u32.to_le_bytes())?;
                             raw.extend_from_slice(&owner.to_le_bytes())?;
                         }
-                        Tree::Keys => {
-                            let owner = get_varint_u64(src, &mut pos)?;
-                            raw.extend_from_slice(&8u32.to_le_bytes())?;
-                            raw.extend_from_slice(&owner.to_le_bytes())?;
-                        }
                         Tree::Rows => {
                             let vlen = get_varint_u32(src, &mut pos)? as usize;
                             let vend = pos
@@ -543,8 +538,8 @@ impl Block {
         })
     }
 
-    /// Validates a `Tree::Keys` or `Tree::Index` block in place over `bytes` with a single
-    /// `offsets` allocation (`count * 4` bytes).
+    /// Validates a `Tree::Index` block in place over `bytes` with a single `offsets` allocation
+    /// (`count * 4` bytes).
     fn decode_raw_keys(
         bytes: Vec<u8>,
         tree: Tree,
@@ -1522,16 +1517,18 @@ mod round3_bounds_tests {
         let key_len = 1024 * 1024;
         let count = 70u32;
         let mut src = Vec::with_capacity(key_len + 1024);
-        // Entry 0: shared=0, unshared=key_len, zeros, d_ts=0, kind=0
+        // Entry 0: shared=0, unshared=key_len, zeros, d_owner=0, d_ts=0, kind=0
         push_varint_u32(&mut src, 0);
         push_varint_u32(&mut src, key_len as u32);
         src.resize(src.len() + key_len, 0u8);
+        src.push(0); // d_owner = 0
         src.push(0); // d_ts = 0
         src.push(0); // kind = tombstone
         for idx in 1..count {
             push_varint_u32(&mut src, (key_len - 1) as u32);
             push_varint_u32(&mut src, 1);
             src.push(idx as u8); // strictly ascending
+            src.push(0); // d_owner = 0
             src.push(0); // d_ts = 0
             src.push(0); // kind = tombstone
         }
@@ -1543,7 +1540,8 @@ mod round3_bounds_tests {
         let crc = rizzdb_log::crc32c(&compressed);
         compressed.extend_from_slice(&crc.to_le_bytes());
 
-        let err = Block::decode_v4_owned(compressed, Tree::Keys).unwrap_err();
+        let err = Block::decode_v4_owned(compressed, Tree::Index(rizzdb_core::IndexId::ZERO))
+            .unwrap_err();
         assert!(
             err.contains("expanded block exceeds"),
             "unexpected error: {err}"

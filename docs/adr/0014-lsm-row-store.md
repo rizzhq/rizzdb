@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051, ISS-6xww, ISS-eb22]
+issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051, ISS-6xww, ISS-eb22, ISS-mbzj]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -243,3 +243,6 @@ Brings the primary-key row cache (`LsmConfig::row_cache_bytes`, default `32 MiB`
 
 Amends the pinned run-metadata design ("the index, filter and properties stay in a `RunHandle`"): when a `RunHandle` is attached to a `BlockCache` via `with_cache`, it drops its pinned block index, Bloom filter, and format-2 group directory (`metadata_bytes()` becomes O(1) constant bytes per run: `RunProps` plus a fixed `RunMetaLoc` descriptor holding each section's file offset, length, and CRC32C). On demand, `RunHandle` reads the block index, Bloom filter, and group directory through `BlockCache` (`Entry::Meta`, keyed under disjoint reserved `part` tags `META_PART_INDEX`, `META_PART_FILTER`, and `META_PART_DIR`), sharing the same sharded LRU and `MemoryClass::Cache` slot as data blocks and chunks so run metadata evicts cleanly under tight memory budgets instead of growing linearly with data size. Every cache-miss reload verifies length and per-section CRC32C before decoding, isolated cursors and uncached batch reads (`fill_cache == false`) peek without inserting, and `Drop for RunHandle` evicts all cached data and metadata entries of the retired file in memory (`BlockCache::evict_all_of_file`) with zero disk I/O. Standalone cache-less handles keep their metadata pinned as before.
 
+### 2026-12-18, ISS-mbzj
+
+Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), `Tree::Keys` is retired: keyed tables store their primary key in a catalog-owned ordered unique index tree (`Tree::Index(primary_key_index)`) using the same format-3/4 index run layout, prefix Bloom filters, and `prefix_probe` / `multi_prefix_probe` lookup path as secondary ordered unique indexes, while preserving the shared `RowCache` for primary-key lookups.

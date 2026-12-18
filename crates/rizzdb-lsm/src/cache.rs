@@ -919,16 +919,17 @@ mod tests {
     pub(crate) fn block(n: u32) -> Arc<Block> {
         let mut b = Vec::new();
         for i in 0..n {
-            let key = format!("k{i:04}");
+            let mut key = format!("k{i:04}").into_bytes();
+            key.extend_from_slice(&u64::from(i).to_be_bytes());
             b.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            b.extend_from_slice(key.as_bytes());
+            b.extend_from_slice(&key);
             b.extend_from_slice(&1u64.to_le_bytes());
             b.push(0);
         }
         b.extend_from_slice(&n.to_le_bytes());
         let crc = rizzdb_log::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
-        Arc::new(Block::decode(&b, Tree::Keys).unwrap())
+        Arc::new(Block::decode(&b, Tree::Index(rizzdb_core::IndexId::ZERO)).unwrap())
     }
 
     /// A lazy row-tree block of `n` rows `(i, "text i")` (keys = sequences `0..n`).
@@ -1048,9 +1049,9 @@ mod tests {
     fn lru_order_and_charges() {
         let b = block(4);
         let c = charge(&b);
-        // Four 5-byte tombstone entries (4 + 5 + 8 + 1 bytes each) plus the 8-byte trailer kept
+        // Four 13-byte tombstone entries (4 + 13 + 8 + 1 bytes each) plus the 8-byte trailer kept
         // zero-copy in `raw`, their `u32` offsets, and the `Arc<Block>`.
-        let slots = 4 * ((4 + 5 + 8 + 1) + std::mem::size_of::<u32>()) + 8;
+        let slots = 4 * ((4 + 13 + 8 + 1) + std::mem::size_of::<u32>()) + 8;
         assert_eq!(c, (16 + std::mem::size_of::<Block>() + slots) as u64);
         let cache = BlockCache::with_shards(3 * c, 1);
         let f = FileId(1);
@@ -1095,7 +1096,7 @@ mod tests {
         assert_eq!(s.evictions, 0, "file evictions are not capacity evictions");
         assert!(cache.get(FileId(1), 7).is_none());
         assert!(cache.get(FileId(2), 7).is_some());
-        assert_eq!((held.len(), held.key(2)), (3, &b"k0002"[..]));
+        assert_eq!((held.len(), &held.key(2)[..5]), (3, &b"k0002"[..]));
         // Capacity: 16 shards of 1 KiB; every shard stays within its share.
         let small = BlockCache::new(16 * 1024);
         for off in 0..1_000 {

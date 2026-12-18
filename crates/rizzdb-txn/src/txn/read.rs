@@ -9,11 +9,8 @@ use rizzdb_core::{
 use super::{Conformer, Overlaid, ProjectedRow, Txn, WriteOp, encoded_len, sorted_ids};
 use crate::table::{Projection, Table, TableReader};
 
-fn require_pk(def: &rizzdb_core::TableDef) -> Result<()> {
-    if def.has_primary_key() {
-        return Ok(());
-    }
-    Err(Error::InvalidQuery {
+fn require_pk(def: &rizzdb_core::TableDef) -> Result<IndexId> {
+    def.primary_key_index.ok_or_else(|| Error::InvalidQuery {
         message: format!("table {:?} has no primary key", def.name),
     })
 }
@@ -181,11 +178,12 @@ impl<'e> Txn<'e> {
                 .catalog
                 .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
+            let pk_id = require_pk(def)?;
             let reader = &*store.table(t).reader;
             if !self.has_any_writes() {
-                return reader.key_owner(self.snapshot.read_ts, &encoded);
+                return reader.index_probe(self.snapshot.read_ts, pk_id, &encoded);
             }
-            let committed = match reader.key_owner(self.snapshot.read_ts, &encoded)? {
+            let committed = match reader.index_probe(self.snapshot.read_ts, pk_id, &encoded)? {
                 Some(id) if !self.has_write(t, id)? => Some(id),
                 _ => None,
             };
@@ -214,7 +212,7 @@ impl<'e> Txn<'e> {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let def = store.catalog.table_def(ver, t)?;
-            let ixs = self.ordered_of(t)?;
+            let ixs = self.all_ordered_of(t)?;
             let ix = ixs
                 .iter()
                 .find(|ix| ix.id == index_id && ix.unique)
@@ -223,7 +221,11 @@ impl<'e> Txn<'e> {
             if has_null {
                 return Ok(None);
             }
-            if let Some(own) = self.indexes.own_holder(t, ix.id, &prefix, None) {
+            if def.primary_key_index == Some(ix.id) {
+                if let Some((_, own)) = self.get_own_key(t, &prefix)? {
+                    return Ok(Some(own));
+                }
+            } else if let Some(own) = self.indexes.own_holder(t, ix.id, &prefix, None) {
                 return Ok(Some(own));
             }
             let authority = store.table(t);
@@ -272,27 +274,30 @@ impl<'e> Txn<'e> {
     /// commit validation conflicts symmetrically against concurrent deletes of that key
     /// (`ADR-0017`).
     pub fn assert_pk_exists(&mut self, t: TableId, key: &[Value]) -> Result<bool> {
-        let encoded = self.guarded(Some(t), || {
+        let matched = self.guarded(Some(t), || {
             let store = self.catalog_view();
             let def = store
                 .catalog
                 .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
+            let pk_id = require_pk(def)?;
             let reader = &*store.table(t).reader;
             let exists = if !self.has_any_writes() {
-                reader.key_owner(self.snapshot.read_ts, &encoded)?.is_some()
+                reader
+                    .index_probe(self.snapshot.read_ts, pk_id, &encoded)?
+                    .is_some()
             } else {
-                let committed = match reader.key_owner(self.snapshot.read_ts, &encoded)? {
+                let committed = match reader.index_probe(self.snapshot.read_ts, pk_id, &encoded)? {
                     Some(id) if !self.has_write(t, id)? => Some(id),
                     _ => None,
                 };
                 let own = self.get_own_key(t, &encoded)?;
                 committed.is_some() || own.is_some()
             };
-            Ok(exists.then_some(encoded))
+            Ok(exists.then_some((pk_id, encoded)))
         })?;
-        if let Some(key) = encoded {
-            let entry = (t, crate::conflict::KeyRefSpace::Primary, key);
+        if let Some((pk_id, key)) = matched {
+            let entry = (t, pk_id, key);
             if !self.savepoints.is_empty() {
                 if self.key_refs.insert(entry.clone()) {
                     self.undo.push(super::UndoEntry::KeyRefAdded(entry));
@@ -320,7 +325,7 @@ impl<'e> Txn<'e> {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let def = store.catalog.table_def(ver, t)?;
-            let ixs = self.ordered_of(t)?;
+            let ixs = self.all_ordered_of(t)?;
             let ix = ixs
                 .iter()
                 .find(|ix| ix.id == index_id && ix.unique)
@@ -342,7 +347,11 @@ impl<'e> Txn<'e> {
             if has_null {
                 return Ok(None);
             }
-            if self.indexes.own_holder(t, ix.id, &prefix, None).is_some() {
+            if def.primary_key_index == Some(ix.id) {
+                if self.get_own_key(t, &prefix)?.is_some() {
+                    return Ok(Some(prefix));
+                }
+            } else if self.indexes.own_holder(t, ix.id, &prefix, None).is_some() {
                 return Ok(Some(prefix));
             }
             let authority = store.table(t);
@@ -380,7 +389,7 @@ impl<'e> Txn<'e> {
             Ok(None)
         })?;
         if let Some(prefix) = matched_prefix {
-            let entry = (t, crate::conflict::KeyRefSpace::Index(index_id), prefix);
+            let entry = (t, index_id, prefix);
             if !self.savepoints.is_empty() {
                 if self.key_refs.insert(entry.clone()) {
                     self.undo.push(super::UndoEntry::KeyRefAdded(entry));
@@ -414,6 +423,7 @@ impl<'e> Txn<'e> {
                 .catalog
                 .table_def(self.effective_catalog_version(), t)?;
             let encoded = Key::encode(def, key)?;
+            let pk_id = require_pk(def)?;
             for c in columns {
                 if c.index() >= def.columns.len() {
                     return Err(Error::UnknownColumnName {
@@ -444,7 +454,7 @@ impl<'e> Txn<'e> {
                     &heap_slots
                 };
                 let Some((id, row)) =
-                    reader.get_by_key_projected(self.snapshot.read_ts, &encoded, stored)?
+                    reader.index_get_projected(self.snapshot.read_ts, pk_id, &encoded, stored)?
                 else {
                     return Ok(None);
                 };
@@ -458,7 +468,7 @@ impl<'e> Txn<'e> {
                 }
                 return Ok(Some((id, out)));
             }
-            let Some((id, row)) = self.overlaid_by_key(reader, t, &encoded)? else {
+            let Some((id, row)) = self.overlaid_by_key(reader, t, pk_id, &encoded)? else {
                 return Ok(None);
             };
             let mut out = Vec::with_capacity(columns.len());
@@ -504,7 +514,8 @@ impl<'e> Txn<'e> {
                 .iter()
                 .map(|k| Key::encode(def, std::slice::from_ref(k)))
                 .collect::<Result<_>>()?;
-            let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+            let pk_id = require_pk(def)?;
+            let ids = reader.index_probes(self.snapshot.read_ts, pk_id, &encoded)?;
             let present: Vec<RowId> =
                 sorted_ids(&ids.iter().flatten().copied().collect::<Vec<_>>());
             let batch = reader
@@ -554,7 +565,8 @@ impl<'e> Txn<'e> {
                     .iter()
                     .map(|k| Key::encode(def, std::slice::from_ref(k)))
                     .collect::<Result<_>>()?;
-                let ids = reader.key_owners(self.snapshot.read_ts, &encoded)?;
+                let pk_id = require_pk(def)?;
+                let ids = reader.index_probes(self.snapshot.read_ts, pk_id, &encoded)?;
                 let present = sorted_ids(&ids.into_iter().flatten().collect::<Vec<_>>());
                 if present.is_empty() {
                     return Ok(Batch {
@@ -765,7 +777,7 @@ impl<'e> Txn<'e> {
             let def = store
                 .catalog
                 .table_def(self.effective_catalog_version(), t)?;
-            require_pk(def)?;
+            let pk_id = require_pk(def)?;
             if range.is_empty() {
                 return Ok(());
             }
@@ -799,8 +811,13 @@ impl<'e> Txn<'e> {
                 None => 64usize.min(max_chunk),
             };
             let reader = &*store.table(t).reader;
-            let mut cursor =
-                reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
+            let ix_range = range.to_index_range();
+            let mut cursor = reader.index_range(
+                self.snapshot.read_ts,
+                pk_id,
+                &ix_range,
+                crate::table::Projection::Rows,
+            )?;
             let mut own_pos = 0usize;
             loop {
                 self.check_cancel()?;
@@ -871,10 +888,11 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<Vec<Value>>> {
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            require_pk(&def)?;
+            let pk_id = require_pk(&def)?;
             if range.is_empty() {
                 return Ok(None);
             }
+            let ix_range = range.to_index_range();
             let batch = self.engine.work_batch();
             let mut cursor: Option<Key> = None;
             let mut ask = 1usize;
@@ -883,16 +901,18 @@ impl<'e> Txn<'e> {
                 self.check_cancel()?;
                 let limit = ask.min(batch);
                 let chunk = if max {
-                    authority.reader.key_entries_rev(
+                    authority.reader.index_entries_rev(
                         self.snapshot.read_ts,
-                        range,
+                        pk_id,
+                        &ix_range,
                         cursor.as_ref(),
                         limit,
                     )?
                 } else {
-                    authority.reader.key_entries(
+                    authority.reader.index_entries(
                         self.snapshot.read_ts,
-                        range,
+                        pk_id,
+                        &ix_range,
                         cursor.as_ref(),
                         limit,
                     )?
@@ -900,7 +920,7 @@ impl<'e> Txn<'e> {
                 let mut found_committed = None;
                 for (key, id) in chunk.entries {
                     if !self.has_write(t, id)? {
-                        found_committed = Some(key);
+                        found_committed = Some(Key::from_bytes(key.index_prefix()));
                         break;
                     }
                 }
@@ -1017,7 +1037,8 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let def = self.def_of(t)?;
-            require_pk(def)?;
+            let pk_id = require_pk(def)?;
+            let ix_range = range.to_index_range();
             let authority = self.reader_of(t);
             let mut cursor: Option<Key> = None;
             let mut chunk_size = limit.saturating_mul(8).clamp(256, 8192);
@@ -1026,16 +1047,18 @@ impl<'e> Txn<'e> {
             loop {
                 self.check_cancel()?;
                 let chunk = if desc {
-                    authority.key_entries_rev(
+                    authority.index_entries_rev(
                         self.snapshot.read_ts,
-                        range,
+                        pk_id,
+                        &ix_range,
                         cursor.as_ref(),
                         chunk_size,
                     )?
                 } else {
-                    authority.key_entries(
+                    authority.index_entries(
                         self.snapshot.read_ts,
-                        range,
+                        pk_id,
+                        &ix_range,
                         cursor.as_ref(),
                         chunk_size,
                     )?
@@ -1083,10 +1106,11 @@ impl<'e> Txn<'e> {
         rev: bool,
         limit: Option<usize>,
     ) -> Result<Vec<(Key, RowId, Option<Row>)>> {
-        require_pk(def)?;
+        let pk_id = require_pk(def)?;
         if range.is_empty() || limit == Some(0) {
             return Ok(Vec::new());
         }
+        let ix_range = range.to_index_range();
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut cursor: Option<Key> = None;
@@ -1097,9 +1121,21 @@ impl<'e> Txn<'e> {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let max = need.max(ask).min(batch);
             let chunk = if rev {
-                authority.key_entries_rev(self.snapshot.read_ts, range, cursor.as_ref(), max)?
+                authority.index_entries_rev(
+                    self.snapshot.read_ts,
+                    pk_id,
+                    &ix_range,
+                    cursor.as_ref(),
+                    max,
+                )?
             } else {
-                authority.key_entries(self.snapshot.read_ts, range, cursor.as_ref(), max)?
+                authority.index_entries(
+                    self.snapshot.read_ts,
+                    pk_id,
+                    &ix_range,
+                    cursor.as_ref(),
+                    max,
+                )?
             };
             ask = if chunk.entries.len() < max {
                 max.saturating_mul(2)
@@ -1109,7 +1145,7 @@ impl<'e> Txn<'e> {
             let before = committed.len();
             for (key, id) in chunk.entries {
                 if !self.has_write(t, id)? {
-                    committed.push((key, id, None));
+                    committed.push((Key::from_bytes(key.index_prefix()), id, None));
                 }
             }
             budget.grow(crate::chunked::key_entries_bytes(&committed[before..]))?;
@@ -1312,15 +1348,17 @@ impl<'e> Txn<'e> {
         authority: &dyn TableReader,
         range: &KeyRange,
     ) -> Result<Vec<RowId>> {
-        require_pk(def)?;
+        let pk_id = require_pk(def)?;
         let mut ids = Vec::new();
         if range.is_empty() {
             return Ok(ids);
         }
+        let ix_range = range.to_index_range();
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
-        let mut cursor = authority.key_range(
+        let mut cursor = authority.index_range(
             self.snapshot.read_ts,
-            range,
+            pk_id,
+            &ix_range,
             crate::table::Projection::Columns { def, columns: &[] },
         )?;
         loop {
@@ -1740,7 +1778,7 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            require_pk(&def)?;
+            let pk_id = require_pk(&def)?;
             crate::chunked::column_positions(&def, columns, &[])?;
             let mut out = Batch {
                 row_ids: Vec::new(),
@@ -1752,9 +1790,11 @@ impl<'e> Txn<'e> {
             if range.is_empty() {
                 return Ok(out);
             }
-            let mut cursor = authority.reader.key_range(
+            let ix_range = range.to_index_range();
+            let mut cursor = authority.reader.index_range(
                 self.snapshot.read_ts,
-                range,
+                pk_id,
+                &ix_range,
                 crate::table::Projection::Columns { def: &def, columns },
             )?;
             let mut budget = rizzdb_core::ReadBudget::new(self.statement());
@@ -1802,7 +1842,7 @@ impl<'e> Txn<'e> {
         }
         self.guarded(Some(t), || {
             let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-            require_pk(&def)?;
+            let pk_id = require_pk(&def)?;
             crate::chunked::column_positions(&def, columns, &[])?;
             if range.is_empty() {
                 let columns = columns
@@ -1817,9 +1857,11 @@ impl<'e> Txn<'e> {
                     false,
                 )));
             }
-            let mut cursor = authority.reader.key_range(
+            let ix_range = range.to_index_range();
+            let mut cursor = authority.reader.index_range(
                 self.snapshot.read_ts,
-                range,
+                pk_id,
+                &ix_range,
                 crate::table::Projection::Columns { def: &def, columns },
             )?;
             self.check_cancel()?;
@@ -2106,10 +2148,11 @@ impl<'e> Txn<'e> {
         &self,
         authority: &dyn TableReader,
         t: TableId,
+        pk_id: IndexId,
         key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
-        let committed = match authority.get_by_key(self.snapshot.read_ts, key)? {
+        let committed = match authority.index_get(self.snapshot.read_ts, pk_id, key)? {
             Some((id, row)) if !self.has_write(t, id)? => Some((id, conform.row(row))),
             _ => None,
         };
@@ -2159,15 +2202,16 @@ impl<'e> Txn<'e> {
             .catalog
             .table_def(self.effective_catalog_version(), t)?;
         let encoded = Key::encode(def, key)?;
+        let pk_id = require_pk(def)?;
         let reader = &*store.table(t).reader;
         if !self.has_any_writes() {
             let conform = Conformer::of(def);
-            return match reader.get_by_key(self.snapshot.read_ts, &encoded)? {
+            return match reader.index_get(self.snapshot.read_ts, pk_id, &encoded)? {
                 Some((id, row)) => Ok(Some((id, self.resolve_row(conform.row(row))?))),
                 None => Ok(None),
             };
         }
-        match self.overlaid_by_key(reader, t, &encoded)? {
+        match self.overlaid_by_key(reader, t, pk_id, &encoded)? {
             Some((id, row)) => Ok(Some((id, self.resolve_row(row)?))),
             None => Ok(None),
         }
@@ -2192,14 +2236,19 @@ impl<'e> Txn<'e> {
         let def = store
             .catalog
             .table_def(self.effective_catalog_version(), t)?;
-        require_pk(def)?;
+        let pk_id = require_pk(def)?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
         let reader = &*store.table(t).reader;
+        let ix_range = range.to_index_range();
         // Collect the table's key-range cursor.
-        let mut cursor =
-            reader.key_range(self.snapshot.read_ts, range, crate::table::Projection::Rows)?;
+        let mut cursor = reader.index_range(
+            self.snapshot.read_ts,
+            pk_id,
+            &ix_range,
+            crate::table::Projection::Rows,
+        )?;
         let mut found = Vec::new();
         let mut budget = rizzdb_core::ReadBudget::new(self.statement());
         loop {

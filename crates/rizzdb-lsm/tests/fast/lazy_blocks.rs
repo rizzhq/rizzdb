@@ -109,7 +109,7 @@ proptest! {
         junk in prop::collection::vec(any::<u8>(), 0..300),
         flips in prop::collection::vec((any::<usize>(), any::<u8>()), 1..4),
     ) {
-        for tree in [Tree::Rows, Tree::Keys] {
+        for tree in [Tree::Rows, Tree::Index(rizzdb_core::IndexId::ZERO)] {
             if let Ok(block) = Block::decode(&junk, tree) {
                 touch(&block);
             }
@@ -474,10 +474,11 @@ fn row_block_scratch_matches_block_decode_and_rejects_corrupt_blocks() {
 #[test]
 fn raw_keys_block_reads_without_allocating_cells_and_tracks_lazy_growth() {
     let vfs = SimVfs::new(11);
+    let idx_tree = Tree::Index(rizzdb_core::IndexId::ZERO);
     let mut w = RunWriter::new(
         &vfs,
         FileId(90),
-        Tree::Keys,
+        idx_tree,
         TABLE,
         1,
         RunOptions {
@@ -486,16 +487,21 @@ fn raw_keys_block_reads_without_allocating_cells_and_tracks_lazy_growth() {
         },
     )
     .unwrap();
+    let make_key = |i: u64| {
+        let mut k = format!("k{i:06}").into_bytes();
+        k.extend_from_slice(&(i + 10).to_be_bytes());
+        k
+    };
     for i in 0u64..120 {
-        let key = format!("k{i:06}");
+        let key = make_key(i);
         let owner = (i + 10).to_le_bytes();
         let val = (!i.is_multiple_of(5)).then_some(&owner[..]);
-        w.push(key.as_bytes(), Timestamp::new(5), val).unwrap();
+        w.push(&key, Timestamp::new(5), val).unwrap();
     }
     let run = w.finish().unwrap();
     let cache = Arc::new(BlockCache::new(64 << 20));
     let h = Arc::new(
-        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+        RunHandle::open(&vfs, &run, idx_tree, TABLE)
             .unwrap()
             .with_cache(cache.clone()),
     );
@@ -504,19 +510,24 @@ fn raw_keys_block_reads_without_allocating_cells_and_tracks_lazy_growth() {
     // Point reads and batched reads must not grow block charge.
     let b0 = h.block(0).unwrap();
     let base_charge = b0.charge();
-    let k1 = b"k000001";
+    let k1 = make_key(1);
     assert_eq!(
-        h.get(k1, key_hash(k1), Timestamp::new(10)).unwrap(),
+        h.get(&k1, key_hash(idx_tree.filter_key(&k1)), Timestamp::new(10))
+            .unwrap(),
         Some((Timestamp::new(5), Some(RunValue::Owner(11))))
     );
-    let k0 = b"k000000";
+    let k0 = make_key(0);
     assert_eq!(
-        h.get(k0, key_hash(k0), Timestamp::new(10)).unwrap(),
+        h.get(&k0, key_hash(idx_tree.filter_key(&k0)), Timestamp::new(10))
+            .unwrap(),
         Some((Timestamp::new(5), None))
     );
-    let keys_owned: Vec<String> = (0u64..120).step_by(7).map(|i| format!("k{i:06}")).collect();
-    let key_refs: Vec<&[u8]> = keys_owned.iter().map(String::as_bytes).collect();
-    let hashes: Vec<u64> = key_refs.iter().map(|k| key_hash(k)).collect();
+    let keys_owned: Vec<Vec<u8>> = (0u64..120).step_by(7).map(make_key).collect();
+    let key_refs: Vec<&[u8]> = keys_owned.iter().map(Vec::as_slice).collect();
+    let hashes: Vec<u64> = key_refs
+        .iter()
+        .map(|k| key_hash(idx_tree.filter_key(k)))
+        .collect();
     let pending: Vec<usize> = (0..key_refs.len()).collect();
     let mut out = vec![None; key_refs.len()];
     h.get_sorted(

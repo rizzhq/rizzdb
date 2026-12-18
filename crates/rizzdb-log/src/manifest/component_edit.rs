@@ -85,9 +85,8 @@ pub enum ComponentEdit {
 pub enum LsmTreeKind {
     /// The row tree (`RowId → row`).
     Rows,
-    /// The key tree (primary key → `RowId`).
-    Keys,
-    /// An ordered index's tree (`tuple ‖ RowId → RowId`).
+    /// An ordered index's tree (`tuple ‖ RowId → RowId`, including the primary-key index;
+    /// `ADR-0090`).
     Index(IndexId),
 }
 
@@ -95,7 +94,6 @@ impl std::fmt::Display for LsmTreeKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LsmTreeKind::Rows => f.write_str("rows"),
-            LsmTreeKind::Keys => f.write_str("keys"),
             LsmTreeKind::Index(i) => write!(f, "index {i}"),
         }
     }

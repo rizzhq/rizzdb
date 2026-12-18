@@ -49,8 +49,6 @@ struct Versions {
     /// Version chains, strictly ascending `commit_ts` (a `VecDeque`, so GC drops a prefix
     /// without moving the kept versions).
     rows: BTreeMap<RowId, VecDeque<Version>>,
-    /// Every row that ever held a key and is not reclaimed yet.
-    keys: BTreeMap<Key, BTreeSet<RowId>>,
     /// Number of versions in `rows` (O(1) `version_count`).
     version_count: usize,
     /// Updates and deletes in commit order (the change list): the rows that can
@@ -61,7 +59,8 @@ struct Versions {
     popped_cum: u64,
     /// Encoded bytes of the latest version of every live row.
     live_bytes: u64,
-    /// The table's ordered indexes, the oracle form (ADR-0029 decision 6).
+    /// The table's ordered indexes, including the primary-key index when keyed (ADR-0029,
+    /// ADR-0090).
     indexes: BTreeMap<IndexId, RefIndex>,
 }
 
@@ -190,13 +189,13 @@ impl Versions {
             stats.rows_removed += 1;
         }
         if !holds_key
+            && let Some(pk_id) = def.primary_key_index
             && let Some(key) = key
-            && let Some(set) = self.keys.get_mut(&key)
+            && let Some(idx) = self.indexes.get_mut(&pk_id)
         {
-            set.remove(&row_id);
-            if set.is_empty() {
-                self.keys.remove(&key);
-            }
+            let mut entry = key.as_bytes().to_vec();
+            entry.extend_from_slice(&row_id.sequence.to_be_bytes());
+            idx.entries.remove(&Key::from_bytes(&entry));
         }
         (n, n < reclaimable)
     }
@@ -307,12 +306,28 @@ impl Versions {
                     def.id,
                     m.row_id
                 );
-                if let Some(key) = def.key_of(row) {
-                    let owner = self.keys.get(&key).into_iter().flatten().find(|id| {
-                        self.rows
-                            .get(id)
-                            .and_then(VecDeque::back)
-                            .is_some_and(|v| v.row.is_some())
+                if let (Some(pk_id), Some(key)) = (def.primary_key_index, def.key_of(row)) {
+                    let owner = self.indexes.get(&pk_id).and_then(|idx| {
+                        let p = key.as_bytes();
+                        for entry in idx.entries.range(key.clone()..) {
+                            let bytes = entry.as_bytes();
+                            if !bytes.starts_with(p) {
+                                break;
+                            }
+                            if bytes.len() == p.len() + 8 {
+                                let suffix: [u8; 8] = bytes[p.len()..].try_into().expect("8-byte");
+                                let id = RowId::new(u64::from_be_bytes(suffix));
+                                if self
+                                    .rows
+                                    .get(&id)
+                                    .and_then(VecDeque::back)
+                                    .is_some_and(|v| v.row.is_some())
+                                {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                        None
                     });
                     assert!(
                         owner.is_none(),
@@ -325,18 +340,41 @@ impl Versions {
         }
     }
 
-    fn owner(&self, ts: Timestamp, key: &Key) -> (Option<(RowId, &Row)>, usize) {
-        let Some(ids) = self.keys.get(key) else {
-            return (None, 0);
-        };
+    fn index_owner(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        prefix: &Key,
+    ) -> Result<(Option<(RowId, &Row)>, usize)> {
+        let idx = self
+            .indexes
+            .get(&index)
+            .ok_or(Error::UnknownIndex { index })?;
+        let p = prefix.as_bytes();
         let mut walked = 0;
-        for id in ids {
+        for entry in idx.entries.range(prefix.clone()..) {
+            let bytes = entry.as_bytes();
+            if !bytes.starts_with(p) {
+                break;
+            }
             walked += 1;
-            if let Some(row) = visible_in(&self.rows[id], ts) {
-                return (Some((*id, row)), walked);
+            if bytes.len() != p.len() + 8 {
+                continue;
+            }
+            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("an entry suffix");
+            let id = RowId::new(u64::from_be_bytes(suffix));
+            if let Some(row) = self
+                .rows
+                .get(&id)
+                .and_then(|chain| visible_in(chain, ts))
+                .filter(|row| idx.prefix_of(row) == *prefix)
+            {
+                return Ok((Some((id, row)), walked));
             }
         }
-        (None, walked)
+        Ok((None, walked))
     }
 
     /// Whether the row has a version committed after `ts`.
@@ -344,6 +382,16 @@ impl Versions {
         self.rows
             .get(&id)
             .is_some_and(|c| c.back().is_some_and(|v| v.commit_ts > ts))
+    }
+
+    /// Whether the row took or freed its primary key after `ts` (insert or delete committed after
+    /// `ts`).
+    fn key_taken_or_freed_after(&self, id: RowId, ts: Timestamp) -> bool {
+        self.rows.get(&id).is_some_and(|c| {
+            c.front().is_some_and(|v| v.commit_ts > ts)
+                || c.back()
+                    .is_some_and(|v| v.row.is_none() && v.commit_ts > ts)
+        })
     }
 }
 
@@ -395,6 +443,28 @@ impl RefAuthority {
         next_sequence: u64,
         locks: std::sync::Arc<LockStats>,
     ) -> Self {
+        let mut indexes = BTreeMap::new();
+        if let Some(pk_id) = def.primary_key_index {
+            let cols: Vec<IndexColumn> = def
+                .primary_key
+                .iter()
+                .map(|c| IndexColumn {
+                    data_type: def.columns[c.index()].data_type,
+                    nullable: false,
+                    desc: false,
+                })
+                .collect();
+            indexes.insert(
+                pk_id,
+                RefIndex {
+                    def: def.clone(),
+                    columns: def.primary_key.clone(),
+                    cols,
+                    entries: BTreeSet::new(),
+                    created: created_at,
+                },
+            );
+        }
         Self {
             def,
             locks,
@@ -409,12 +479,11 @@ impl RefAuthority {
                 lower: created_at,
                 applied_through: created_at,
                 rows: BTreeMap::new(),
-                keys: BTreeMap::new(),
                 version_count: 0,
                 changes: VecDeque::new(),
                 popped_cum: 0,
                 live_bytes: 0,
-                indexes: BTreeMap::new(),
+                indexes,
             }),
             #[cfg(feature = "testing")]
             applies: std::sync::atomic::AtomicU64::new(0),
@@ -429,7 +498,7 @@ impl RefAuthority {
         self
     }
 
-    /// Walks at most `batch` keys per lock hold in `scan_key_range` (tests lower it).
+    /// Walks at most `batch` keys per lock hold in `index_range` (tests lower it).
     pub fn with_batch(mut self, batch: usize) -> Self {
         self.batch = batch.max(1);
         self
@@ -459,15 +528,22 @@ impl RefAuthority {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
         let key = self.def.key_of(&row);
-        if v.rows.contains_key(&id)
-            || key
-                .as_ref()
-                .is_some_and(|k| v.owner(v.applied_through, k).0.is_some())
+        if v.rows.contains_key(&id) {
+            return false;
+        }
+        if let (Some(pk_id), Some(k)) = (self.def.primary_key_index, key.as_ref())
+            && v.index_owner(v.applied_through, pk_id, k)
+                .ok()
+                .is_some_and(|(o, _)| o.is_some())
         {
             return false;
         }
-        if let Some(key) = key {
-            v.keys.entry(key).or_default().insert(id);
+        if let (Some(pk_id), Some(k)) = (self.def.primary_key_index, key)
+            && let Some(idx) = v.indexes.get_mut(&pk_id)
+        {
+            let mut entry = k.as_bytes().to_vec();
+            entry.extend_from_slice(&id.sequence.to_be_bytes());
+            idx.entries.insert(Key::from_bytes(&entry));
         }
         v.version_count += 1;
         v.live_bytes += size(Some(&row));
@@ -497,31 +573,51 @@ impl RefAuthority {
         &self.def
     }
 
-    /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` read from the chains (what
-    /// `Txn::prepare` computes from the transaction's reads).
+    /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` and PK index deltas read from
+    /// the chains (what `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
-        let prevs: Vec<Option<(u32, Option<rizzdb_core::Key>)>> = {
+        let (prevs, deltas) = {
             let v = rizzdb_sync::sync::read(&self.versions);
-            mutations
-                .iter()
-                .map(|m| {
-                    let old = v.rows.get(&m.row_id)?.back()?.row.as_ref()?;
+            let mut prevs = Vec::with_capacity(mutations.len());
+            let mut deltas = Vec::with_capacity(mutations.len());
+            for m in mutations {
+                let old_row = v
+                    .rows
+                    .get(&m.row_id)
+                    .and_then(VecDeque::back)
+                    .and_then(|ver| ver.row.as_ref());
+                let prev = old_row.map(|old| {
                     let len = u32::try_from(size(Some(old))).expect("row length fits u32");
-                    Some((len, self.def.key_of(old)))
-                })
-                .collect()
+                    (len, self.def.key_of(old))
+                });
+                let new_row = crate::authority::put_row(m);
+                let mut row_deltas = Vec::new();
+                for (&index, idx) in &v.indexes {
+                    if idx.created < commit_ts {
+                        let old = old_row.map(|r| idx.entry_of(r, m.row_id));
+                        let new = new_row.map(|r| idx.entry_of(r, m.row_id));
+                        if old != new {
+                            row_deltas.push(IndexDelta { index, old, new });
+                        }
+                    }
+                }
+                prevs.push(prev);
+                deltas.push(row_deltas);
+            }
+            (prevs, deltas)
         };
         let applied: Vec<Applied<'_>> = mutations
             .iter()
             .zip(&prevs)
-            .map(|(m, p)| Applied {
+            .zip(&deltas)
+            .map(|((m, p), d)| Applied {
                 mutation: m,
                 row: crate::authority::put_row(m),
                 prev: p.as_ref().map(|(len, key)| Prev {
                     len: *len,
                     key: key.as_ref(),
                 }),
-                index: &[],
+                index: d.as_slice(),
             })
             .collect();
         self.apply(commit_ts, &applied);
@@ -547,16 +643,17 @@ impl RefAuthority {
         stats
     }
 
-    /// The version chains and key sets (test comparisons).
+    /// The version chains and primary-key index entries (test comparisons).
     #[allow(clippy::type_complexity)]
-    fn maps(
-        &self,
-    ) -> (
-        BTreeMap<RowId, VecDeque<Version>>,
-        BTreeMap<Key, BTreeSet<RowId>>,
-    ) {
+    fn maps(&self) -> (BTreeMap<RowId, VecDeque<Version>>, BTreeSet<Key>) {
         let v = rizzdb_sync::sync::read(&self.versions);
-        (v.rows.clone(), v.keys.clone())
+        let pk_entries = self
+            .def
+            .primary_key_index
+            .and_then(|pk| v.indexes.get(&pk))
+            .map(|idx| idx.entries.clone())
+            .unwrap_or_default();
+        (v.rows.clone(), pk_entries)
     }
 }
 
@@ -574,10 +671,15 @@ impl TableReader for RefAuthority {
             .and_then(|chain| visible_in(chain, ts).cloned()))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
+    fn index_get(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        prefix: &Key,
+    ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let (owner, walked) = v.owner(ts, key);
+        let (owner, walked) = v.index_owner(ts, index, prefix)?;
         let owner = owner.map(|(id, row)| (id, row.clone()));
         v.work(walked);
         Ok(owner)
@@ -588,31 +690,10 @@ impl TableReader for RefAuthority {
     fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
-        let mut walked = 0;
-        let mut found = None;
-        for entry in idx.entries.range(prefix.clone()..) {
-            let bytes = entry.as_bytes();
-            if !bytes.starts_with(prefix.as_bytes()) {
-                break;
-            }
-            walked += 1;
-            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
-                .try_into()
-                .expect("an entry suffix");
-            let id = RowId::new(u64::from_be_bytes(suffix));
-            let holds = v
-                .rows
-                .get(&id)
-                .and_then(|chain| visible_in(chain, ts))
-                .is_some_and(|row| idx.prefix_of(row) == *prefix);
-            if holds {
-                found = Some(id);
-                break;
-            }
-        }
+        let (owner, walked) = v.index_owner(ts, index, prefix)?;
+        let owner = owner.map(|(id, _)| id);
         v.work(walked);
-        Ok(found)
+        Ok(owner)
     }
 
     /// The entries of the range after `after`, at most `max` walked; an entry is
@@ -718,93 +799,6 @@ impl TableReader for RefAuthority {
         Ok(chunk)
     }
 
-    fn key_entries(
-        &self,
-        ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        let sub = KeyRange {
-            lower: after
-                .cloned()
-                .map_or_else(|| range.lower.clone(), Bound::Excluded),
-            upper: range.upper.clone(),
-        };
-        if sub.is_empty() {
-            return Ok(chunk);
-        }
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let limit = max.max(1);
-        let mut walked = 0;
-        for (key, ids) in v.keys.range::<Key, _>(sub.bounds()) {
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-            walked += 1;
-            chunk.last = Some(key.clone());
-            if let Some(&id) = ids
-                .iter()
-                .find(|id| version_at(&v.rows[id], ts).is_some_and(|x| x.row.is_some()))
-            {
-                chunk.entries.push((key.clone(), id));
-            }
-        }
-        v.work(walked);
-        Ok(chunk)
-    }
-
-    fn key_entries_rev(
-        &self,
-        ts: Timestamp,
-        range: &KeyRange,
-        before: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        let sub = KeyRange {
-            lower: range.lower.clone(),
-            upper: before
-                .cloned()
-                .map_or_else(|| range.upper.clone(), Bound::Excluded),
-        };
-        if sub.is_empty() {
-            return Ok(chunk);
-        }
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let limit = max.max(1);
-        let mut walked = 0;
-        for (key, ids) in v.keys.range::<Key, _>(sub.bounds()).rev() {
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-            walked += 1;
-            chunk.last = Some(key.clone());
-            if let Some(&id) = ids
-                .iter()
-                .find(|id| version_at(&v.rows[id], ts).is_some_and(|x| x.row.is_some()))
-            {
-                chunk.entries.push((key.clone(), id));
-            }
-        }
-        v.work(walked);
-        Ok(chunk)
-    }
-
-    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
-        assert_outside_commit_section();
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let (owner, walked) = v.owner(ts, key);
-        let owner = owner.map(|(id, _)| id);
-        v.work(walked);
-        Ok(owner)
-    }
-
     fn multi_get(
         &self,
         ts: Timestamp,
@@ -857,13 +851,14 @@ impl TableReader for RefAuthority {
         )
     }
 
-    fn key_range<'a>(
+    fn index_range<'a>(
         &'a self,
         ts: Timestamp,
+        index: IndexId,
         range: &'a KeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::key_range(self, ts, range, projection)
+        chunked::index_range(self, ts, index, range, projection)
     }
 }
 
@@ -895,9 +890,10 @@ impl ChunkSource for RefAuthority {
         Ok(chunk)
     }
 
-    fn key_chunk(
+    fn index_chunk(
         &self,
         ts: Timestamp,
+        index: IndexId,
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
@@ -905,24 +901,34 @@ impl ChunkSource for RefAuthority {
     ) -> Result<KeysChunk> {
         assert_outside_commit_section();
         chunked::check_chunk_max(max)?;
+        let mut chunk = KeysChunk::default();
+        if range.is_empty() {
+            return Ok(chunk);
+        }
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
         let lower = match after {
             Some(key) => Bound::Excluded(key),
             None => range.lower.as_ref(),
         };
-        let mut chunk = KeysChunk::default();
         let (mut walked, mut last) = (0, None);
-        for (key, ids) in v.keys.range::<Key, _>((lower, range.upper.as_ref())) {
+        for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
             if walked == max {
                 break;
             }
             walked += 1;
-            last = Some(key);
-            if let Some((id, version)) = ids.iter().find_map(|id| {
-                version_at(&v.rows[id], ts)
-                    .filter(|x| x.row.is_some())
-                    .map(|x| (*id, x))
-            }) && let Some(row) = &version.row
+            last = Some(entry);
+            if !range.contains(entry) {
+                continue;
+            }
+            let bytes = entry.as_bytes();
+            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("an entry suffix");
+            let id = RowId::new(u64::from_be_bytes(suffix));
+            if let Some(version) = v.rows.get(&id).and_then(|chain| version_at(chain, ts))
+                && let Some(row) = &version.row
+                && idx.prefix_of(row).as_bytes() == entry.index_prefix()
             {
                 chunk.rows.push((id, version.commit_ts, row.clone()));
             }
@@ -996,6 +1002,9 @@ impl ApplySink for RefAuthority {
 
     fn index_dropped(&self, index: IndexId, ts: Timestamp) {
         let _ = ts;
+        if self.def.primary_key_index == Some(index) {
+            return;
+        }
         self.locks
             .write(&self.versions, LockClass::Authority)
             .indexes
@@ -1057,12 +1066,7 @@ impl ApplySink for RefAuthority {
                 "engine bug: {:?} without its after-image",
                 m.row_id
             );
-            let row = applied.row.map(|row| {
-                if let Some(key) = self.def.key_of(row) {
-                    v.keys.entry(key).or_default().insert(m.row_id);
-                }
-                row.clone()
-            });
+            let row = applied.row.cloned();
             // The new entries (a detached index's delta is skipped).
             for delta in applied.index {
                 if let (Some(new), Some(idx)) = (&delta.new, v.indexes.get_mut(&delta.index)) {
@@ -1277,10 +1281,14 @@ impl TableProbe for RefAuthority {
     }
 
     fn key_count(&self) -> usize {
+        let Some(pk_id) = self.def.primary_key_index else {
+            return 0;
+        };
         self.locks
             .read(&self.versions, LockClass::Authority)
-            .keys
-            .len()
+            .indexes
+            .get(&pk_id)
+            .map_or(0, |idx| idx.entries.len())
     }
 
     #[cfg(feature = "testing")]
@@ -1297,14 +1305,28 @@ impl TableProbe for RefAuthority {
     }
 
     fn key_changed_after(&self, key: &Key, ts: Timestamp) -> Option<bool> {
+        let Some(pk_id) = self.def.primary_key_index else {
+            return Some(false);
+        };
         let v = self.locks.read(&self.versions, LockClass::Authority);
-        Some(
-            v.keys
-                .get(key)
-                .into_iter()
-                .flatten()
-                .any(|id| v.changed_after(*id, ts)),
-        )
+        let Some(idx) = v.indexes.get(&pk_id) else {
+            return Some(false);
+        };
+        let p = key.as_bytes();
+        for entry in idx.entries.range(key.clone()..) {
+            let bytes = entry.as_bytes();
+            if !bytes.starts_with(p) {
+                break;
+            }
+            if bytes.len() == p.len() + 8 {
+                let suffix: [u8; 8] = bytes[p.len()..].try_into().expect("8-byte suffix");
+                let id = RowId::new(u64::from_be_bytes(suffix));
+                if v.key_taken_or_freed_after(id, ts) {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
     }
 }
 
@@ -1317,6 +1339,8 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
     use rizzdb_core::{ColumnDef, ColumnId, DataType, TableId};
 
+    const PK_INDEX: IndexId = IndexId::ZERO;
+
     fn kv_def() -> TableDef {
         let col = |name: &str| ColumnDef {
             name: name.to_owned(),
@@ -1328,6 +1352,7 @@ mod tests {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(PK_INDEX),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -1444,7 +1469,8 @@ mod tests {
         after: Option<&Key>,
         max: usize,
     ) -> (Vec<(RowId, Row)>, Option<Key>) {
-        let chunk = ChunkSource::key_chunk(a, ts, range, after, max, None)
+        let index_range = range.to_index_range();
+        let chunk = ChunkSource::index_chunk(a, ts, PK_INDEX, &index_range, after, max, None)
             .expect("the reference table never fails a read");
         let rows = chunk
             .rows
@@ -1470,7 +1496,7 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..rizzdb_seed::proptest_config() })]
 
-        /// Chunked scans (`scan_chunk` loops, `scan_key_range` chunks) at a pinned `T` equal
+        /// Chunked scans (`scan_chunk` loops, `index_range` chunks) at a pinned `T` equal
         /// the unchunked result while commits and GC at horizons `<= T` interleave between
         /// chunks.
         #[test]
@@ -1495,7 +1521,10 @@ mod tests {
             .unwrap();
             let expected = crate::table::read_all(&a, t, usize::MAX).unwrap();
             let expected_range = key_range_chunk(&a, t, &range, None, usize::MAX).0;
-            prop_assert_eq!(expected_range.clone(), crate::chunked::collect_key_range(&a, t, &range).unwrap());
+            prop_assert_eq!(
+                expected_range.clone(),
+                crate::chunked::collect_index_range(&a, t, PK_INDEX, &range.to_index_range()).unwrap()
+            );
 
             let interleave = |h: &mut History| {
                 for _ in 0..h.rng.random_range(0..3) {
@@ -1606,7 +1635,7 @@ mod tests {
             }
         }
 
-        /// `key_owner` answers like `get_by_key(..).unwrap().map(id)` at every covered snapshot.
+        /// `index_probe` answers like `index_get(..).unwrap().map(id)` at every covered snapshot.
         #[test]
         fn key_owner_matches_get_by_key(seed in any::<u64>()) {
             let mut h = History::new(seed);
@@ -1624,8 +1653,8 @@ mod tests {
                 for k in 0..12 {
                     let key = Key::encode(&kv_def(), &[Value::Int64(k)]).unwrap();
                     prop_assert_eq!(
-                        a.key_owner(ts, &key).unwrap(),
-                        a.get_by_key(ts, &key).unwrap().map(|(id, _)| id)
+                        a.index_probe(ts, PK_INDEX, &key).unwrap(),
+                        a.index_get(ts, PK_INDEX, &key).unwrap().map(|(id, _)| id)
                     );
                 }
             }
@@ -1646,6 +1675,7 @@ mod tests {
                 nullable: false,
             }],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(PK_INDEX),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -1682,16 +1712,26 @@ mod tests {
             op: MutationOp::Put(Row::new(vec![Value::Int64(0), Value::Int64(v)])),
         };
         let first = put(1);
-        a.apply(Timestamp::new(2), &[Applied::insert(&first)]);
+        let key = a
+            .def()
+            .key_of(&Row::new(vec![Value::Int64(0), Value::Int64(1)]))
+            .unwrap();
+        let mut pk_entry = key.as_bytes().to_vec();
+        pk_entry.extend_from_slice(&id.sequence.to_be_bytes());
+        let pk_delta = [IndexDelta {
+            index: PK_INDEX,
+            old: None,
+            new: Some(Key::from_bytes(&pk_entry)),
+        }];
+        a.apply(
+            Timestamp::new(2),
+            &[Applied::insert(&first).with_index(&pk_delta)],
+        );
         let len = u32::try_from(size(Some(&Row::new(vec![
             Value::Int64(0),
             Value::Int64(1),
         ]))))
         .unwrap();
-        let key = a
-            .def()
-            .key_of(&Row::new(vec![Value::Int64(0), Value::Int64(1)]))
-            .unwrap();
         let second = put(2);
         a.apply(
             Timestamp::new(3),

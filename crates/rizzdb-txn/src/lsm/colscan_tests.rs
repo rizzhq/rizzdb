@@ -484,7 +484,7 @@ fn two_runs_offering_one_entry_are_an_engine_bug() {
             vec![vec![flushed], vec![compacted]],
         )
         .unwrap();
-        let version = rizzdb_lsm::Version::new(both, root.version.keys().clone());
+        let version = root.version.with_tree(both);
         (Vec::new(), Arc::new(version))
     });
     let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], &[]).unwrap();

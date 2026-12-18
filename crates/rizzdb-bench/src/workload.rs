@@ -15,8 +15,8 @@ use rizzdb_txn::Engine;
 use crate::data::{ITEMS, Zipf, gen_row};
 use crate::shadow::{Commit, Observation, Shadow, change_of};
 
-/// The category index the experiment creates.
-pub const INDEX: IndexId = IndexId::ZERO;
+/// The category index the experiment creates (after `ITEMS`'s primary-key index `IndexId(0)`).
+pub const INDEX: IndexId = IndexId::new(1);
 
 /// Workload parameters.
 #[derive(Clone, Debug)]

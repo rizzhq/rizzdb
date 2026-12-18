@@ -338,6 +338,107 @@ impl KeyLogRoot {
         best.map(|(ts, owner)| (Timestamp::new(ts), owner_of(owner)))
     }
 
+    /// Probes an ordered-index key log (`tuple ‖ seq_be_8 → seq`) for a live owner matching exact
+    /// tuple `prefix` at `at` (ADR-0090). `dead_seqs` carries `RowId` sequences already decided
+    /// as tombstones in newer sources and is updated with any tombstones decided here so older
+    /// sources skip them. Zero-allocation in the common case (no tombstones and ≤ 1 matching key
+    /// in the unsealed tail).
+    pub fn probe_prefix(
+        &self,
+        prefix: &[u8],
+        at: Timestamp,
+        dead_seqs: &mut Vec<u64>,
+    ) -> Option<u64> {
+        if self.len == 0
+            || self.max_key.as_deref().is_some_and(|m| m < prefix)
+            || self
+                .min_key
+                .as_deref()
+                .is_some_and(|m| m > prefix && !m.starts_with(prefix))
+        {
+            return None;
+        }
+        let at = at.get();
+        let target_len = prefix.len() + 8;
+        let head = prefix.first_chunk::<8>();
+        let better = |(bts, bowner): (u64, u64), (ts, _): (u64, u64)| {
+            ts > bts || (ts == bts && bowner == TOMBSTONE)
+        };
+        let mut first: Option<(u64, u64, u64)> = None;
+        let mut extra: Vec<(u64, u64, u64)> = Vec::new();
+        if self.sealed < self.len {
+            self.log
+                .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                    if k.len() != target_len || *ts > at {
+                        return;
+                    }
+                    if let (Some(a), Some(b)) = (k.first_chunk::<8>(), head)
+                        && a != b
+                    {
+                        return;
+                    }
+                    if !k.starts_with(prefix) {
+                        return;
+                    }
+                    let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
+                    if dead_seqs.contains(&seq) {
+                        return;
+                    }
+                    match &mut first {
+                        None => first = Some((seq, *ts, *owner)),
+                        Some(slot) if slot.0 == seq => {
+                            if better((slot.1, slot.2), (*ts, *owner)) {
+                                slot.1 = *ts;
+                                slot.2 = *owner;
+                            }
+                        }
+                        Some(_) => {
+                            if let Some(slot) = extra.iter_mut().find(|e| e.0 == seq) {
+                                if better((slot.1, slot.2), (*ts, *owner)) {
+                                    slot.1 = *ts;
+                                    slot.2 = *owner;
+                                }
+                            } else {
+                                extra.push((seq, *ts, *owner));
+                            }
+                        }
+                    }
+                });
+        }
+        for (seq, _, owner) in first.into_iter().chain(extra) {
+            if owner != TOMBSTONE {
+                return Some(owner);
+            }
+            dead_seqs.push(seq);
+        }
+        for run in self.runs.iter().rev() {
+            let (Some(lo), Some(hi)) = (run.entries.first(), run.entries.last()) else {
+                continue;
+            };
+            if &*hi.0 < prefix || (&*lo.0 > prefix && !lo.0.starts_with(prefix)) {
+                continue;
+            }
+            let p = run.start(Bound::Included(prefix));
+            for (k, ts, owner) in &run.entries[p..] {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                if k.len() != target_len || *ts > at {
+                    continue;
+                }
+                let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
+                if dead_seqs.contains(&seq) {
+                    continue;
+                }
+                if *owner != TOMBSTONE {
+                    return Some(*owner);
+                }
+                dead_seqs.push(seq);
+            }
+        }
+        None
+    }
+
     /// The entries of keys in `from`'s range (`Included(k)`: keys `≥ k`; `Excluded(k)`: keys
     /// `> k`) in entry order, one per `(key, ts)`: a merge of the runs and a sorted copy of the
     /// tail.

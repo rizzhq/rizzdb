@@ -104,6 +104,57 @@ fn write_set_spill_read_your_writes_run_merge_and_reopen() {
     let scanned = tx.scan(tid).unwrap();
     assert_eq!(scanned.len(), 400);
 
+    // Overlaid PK ordered-index count, extremes, and chunked range stream across spilled writes.
+    let pk_id = tx.table_def(tid).unwrap().primary_key_index.unwrap();
+    assert_eq!(
+        tx.index_range_count(pk_id, &rizzdb_core::KeyRange::all())
+            .unwrap(),
+        400
+    );
+    assert_eq!(
+        tx.index_extreme(pk_id, &rizzdb_core::KeyRange::all(), false)
+            .unwrap(),
+        Some(vec![Value::Int64(0)])
+    );
+    assert_eq!(
+        tx.index_extreme(pk_id, &rizzdb_core::KeyRange::all(), true)
+            .unwrap(),
+        Some(vec![Value::Int64(399)])
+    );
+    let mut range = rizzdb_core::KeyRange::all();
+    let mut streamed_ids = Vec::new();
+    let mut saw_updated_10 = false;
+    let mut saw_reinserted_20 = false;
+    loop {
+        let (batch, resume) = tx
+            .index_range_chunk_columns(pk_id, &range, &[ColumnId::new(0), ColumnId::new(1)], 25)
+            .unwrap();
+        for row_idx in 0..batch.len() {
+            let Value::Int64(k) = batch.columns[0].get(row_idx) else {
+                panic!("expected Int64 key");
+            };
+            if k == 10 {
+                assert_eq!(batch.columns[1].get(row_idx), Value::text("updated-10"));
+                saw_updated_10 = true;
+            } else if k == 20 {
+                assert_eq!(batch.columns[1].get(row_idx), Value::text("reinserted-20"));
+                saw_reinserted_20 = true;
+            }
+            streamed_ids.push(k);
+        }
+        match resume {
+            Some(last) => {
+                range = rizzdb_core::KeyRange {
+                    lower: std::ops::Bound::Excluded(last),
+                    upper: std::ops::Bound::Unbounded,
+                };
+            }
+            None => break,
+        }
+    }
+    assert_eq!(streamed_ids, (0..400_i64).collect::<Vec<_>>());
+    assert!(saw_updated_10 && saw_reinserted_20);
+
     tx.commit().unwrap().unwrap();
     drop(e);
 

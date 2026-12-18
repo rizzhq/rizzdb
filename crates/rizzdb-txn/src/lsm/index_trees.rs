@@ -28,7 +28,7 @@ impl LsmAuthority {
             Tree::Index(i) => {
                 std_lock(&self.index_states).get(&i) == Some(&IndexTreeState::Building)
             }
-            Tree::Rows | Tree::Keys => false,
+            Tree::Rows => false,
         }
     }
 

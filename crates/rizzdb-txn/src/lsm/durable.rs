@@ -178,15 +178,19 @@ impl LsmAuthority {
         locks: std::sync::Arc<LockStats>,
     ) -> Self {
         let id = def.id;
-        let a = Self::build(
-            def,
-            created_at,
-            config,
-            env,
-            locks,
-            Version::empty(id),
-            None,
-        );
+        let pk_id = def.primary_key_index;
+        let version = match pk_id {
+            Some(pk) => Version::from_trees(vec![
+                Levels::empty(Tree::Rows, id),
+                Levels::empty(Tree::Index(pk), id),
+            ]),
+            None => Version::empty(id),
+        };
+        let a = Self::build(def, created_at, config, env, locks, version, None);
+        if let Some(pk) = pk_id {
+            std_lock(&a.index_states).insert(pk, rizzdb_log::manifest::IndexTreeState::Backfilled);
+            std_lock(&a.complete).insert(pk, Timestamp::ZERO);
+        }
         a.next_sequence.store(next_sequence, Ordering::Relaxed);
         a.committed_next.store(next_sequence, Ordering::Relaxed);
         a
@@ -316,7 +320,7 @@ impl LsmAuthority {
             let indexes = self.index_list();
             let listed = |t: &Tree| match t {
                 Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
-                Tree::Rows | Tree::Keys => true,
+                Tree::Rows => true,
             };
             let runs = d
                 .uninstalled
@@ -454,7 +458,7 @@ impl LsmAuthority {
                 let attached = std_lock(&self.index_states);
                 let next = version.with_trees_of(cur).retain_trees(|t| match t {
                     Tree::Index(i) => attached.contains_key(&i),
-                    Tree::Rows | Tree::Keys => true,
+                    Tree::Rows => true,
                 });
                 new_meta = next.metadata_bytes();
                 next
@@ -725,7 +729,7 @@ impl DurableComponent for LsmAuthority {
                     .flat_map(|u| u.runs.iter())
                     .filter(|(t, _)| match t {
                         Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
-                        Tree::Rows | Tree::Keys => true,
+                        Tree::Rows => true,
                     })
                     .map(|(t, r)| (t.kind(), r.clone()))
                     .collect(),
@@ -794,7 +798,7 @@ pub(crate) struct BulkLoadRuns {
 
 impl LsmAuthority {
     /// Whether this empty LSM/Column table can accept direct-run bulk ingestion (storage active,
-    /// no rows, no memtable or run data, no attached ordered indexes, not corrupt).
+    /// no rows, no memtable or run data, no attached secondary ordered indexes, not corrupt).
     pub(crate) fn can_bulk_load(&self) -> bool {
         if !self.storage.load(Ordering::Acquire) || self.any_corrupt.load(Ordering::Acquire) {
             return false;
@@ -804,13 +808,20 @@ impl LsmAuthority {
         {
             return false;
         }
-        if !std_lock(&self.index_states).is_empty() {
+        if std_lock(&self.index_states)
+            .keys()
+            .any(|&id| Some(id) != self.def.primary_key_index)
+        {
             return false;
         }
         if std_lock(&self.durability)
             .component
             .as_ref()
-            .is_some_and(|e| !e.indexes.is_empty())
+            .is_some_and(|e| {
+                e.indexes
+                    .iter()
+                    .any(|ix| Some(ix.index) != self.def.primary_key_index)
+            })
         {
             return false;
         }
@@ -826,11 +837,11 @@ impl LsmAuthority {
                 .all(|t| t.runs().next().is_none())
     }
 
-    /// Streams `rows` directly into sorted `Tree::Rows` and `Tree::Keys` runs at `load_ts`
-    /// using deep level group bounds (no WAL, no memtable, no L0 compaction). Validates every
-    /// row against `def` and rejects duplicate primary keys before returning. Every created
-    /// `FileId` is pushed to `files` (or `blob_files` for `.blb`) so the caller can retire them
-    /// on error.
+    /// Streams `rows` directly into sorted `Tree::Rows` and (when keyed) primary-key
+    /// `Tree::Index(pk_id)` runs at `load_ts` using deep level group bounds (no WAL, no memtable,
+    /// no L0 compaction). Validates every row against `def` and rejects duplicate primary keys
+    /// before returning. Every created `FileId` is pushed to `files` (or `blob_files` for `.blb`)
+    /// so the caller can retire them on error.
     ///
     /// When `rows_opts` uses column format and `executor` has background workers (ADR-0011),
     /// closed row groups are encoded (`GroupBuilder::finish`) in parallel on worker threads while
@@ -890,6 +901,7 @@ impl LsmAuthority {
         let mut key_sorter = BulkKeySorter::new(
             &*self.env.vfs,
             self.def.id,
+            def.primary_key_index.map(Tree::Index),
             slot_count,
             load_ts,
             keys_opts,
@@ -1276,9 +1288,6 @@ impl LsmAuthority {
         let mut row_levels = vec![Vec::new(); LEVELS];
         row_levels[LEVELS - 1] = built.rows.clone();
         entry.rows = LsmTree { levels: row_levels };
-        let mut key_levels = vec![Vec::new(); LEVELS];
-        key_levels[LEVELS - 1] = built.keys.clone();
-        entry.keys = LsmTree { levels: key_levels };
 
         let open_tree = |tree: Tree, runs: &[RunRef]| -> Result<Levels> {
             let mut levels: Vec<Vec<Handle>> = vec![Vec::new(); LEVELS];
@@ -1287,10 +1296,18 @@ impl LsmAuthority {
             }
             Levels::new(tree, id, levels)
         };
-        let version = Version::from_trees(vec![
-            open_tree(Tree::Rows, &built.rows)?,
-            open_tree(Tree::Keys, &built.keys)?,
-        ]);
+        let mut trees = vec![open_tree(Tree::Rows, &built.rows)?];
+        if let Some(pk_id) = self.def.primary_key_index {
+            let mut key_levels = vec![Vec::new(); LEVELS];
+            key_levels[LEVELS - 1] = built.keys.clone();
+            entry.indexes.push(rizzdb_log::manifest::IndexTreeEntry {
+                index: pk_id,
+                state: rizzdb_log::manifest::IndexTreeState::Backfilled,
+                tree: LsmTree { levels: key_levels },
+            });
+            trees.push(open_tree(Tree::Index(pk_id), &built.keys)?);
+        }
+        let version = Version::from_trees(trees);
         Ok((entry, version))
     }
 
@@ -1364,7 +1381,7 @@ impl LsmAuthority {
 /// Upper bound on simultaneous open spill runs during external-merge primary-key sorting.
 const MAX_BULK_KEY_SPILL_FANIN: usize = 16;
 
-/// Heap item for k-way merge over sorted `Tree::Keys` spill runs.
+/// Heap item for k-way merge over sorted primary-key `Tree::Index(pk_id)` spill runs.
 #[derive(Eq, PartialEq)]
 struct SpillMergeItem {
     key: Vec<u8>,
@@ -1389,12 +1406,14 @@ impl PartialOrd for SpillMergeItem {
 /// Bounded-memory primary-key sorter for [`LsmAuthority::bulk_load_write`].
 ///
 /// Accumulates `(Key, RowSeq)` pairs up to `key_buf_cap` bytes; when exceeded, sorts the buffer,
-/// checks intra-chunk duplicates, and spills a sorted `Tree::Keys` run to disk, compacting older
-/// spill runs whenever fan-in reaches the adaptive memory/FD ceiling so peak RAM and open file
-/// descriptors remain strictly bounded even for multi-gigabyte streams with megabyte-scale keys.
+/// checks intra-chunk duplicates, and spills a sorted `Tree::Index(pk_id)` run to disk (entries
+/// encoded as `enc(pk) || seq_be_8 -> seq_le_8`), compacting older spill runs whenever fan-in
+/// reaches the adaptive memory/FD ceiling so peak RAM and open file descriptors remain strictly
+/// bounded even for multi-gigabyte streams with megabyte-scale keys.
 struct BulkKeySorter<'a> {
     vfs: &'a dyn rizzdb_log::Vfs,
     table_id: rizzdb_core::TableId,
+    pk_tree: Option<Tree>,
     slot_count: u32,
     load_ts: Timestamp,
     keys_opts: rizzdb_lsm::RunOptions,
@@ -1416,6 +1435,7 @@ impl<'a> BulkKeySorter<'a> {
     fn new(
         vfs: &'a dyn rizzdb_log::Vfs,
         table_id: rizzdb_core::TableId,
+        pk_tree: Option<Tree>,
         slot_count: u32,
         load_ts: Timestamp,
         keys_opts: rizzdb_lsm::RunOptions,
@@ -1429,6 +1449,7 @@ impl<'a> BulkKeySorter<'a> {
         Self {
             vfs,
             table_id,
+            pk_tree,
             slot_count,
             load_ts,
             keys_opts,
@@ -1486,6 +1507,7 @@ impl<'a> BulkKeySorter<'a> {
         if self.keys.is_empty() {
             return Ok(());
         }
+        let pk_tree = self.pk_tree.expect("keyed table has primary_key_index");
         self.check_cancel()?;
         if !self.strictly_ascending {
             self.keys.sort_unstable();
@@ -1500,19 +1522,23 @@ impl<'a> BulkKeySorter<'a> {
         let mut writer = rizzdb_lsm::RunWriter::new(
             self.vfs,
             id,
-            Tree::Keys,
+            pk_tree,
             self.table_id,
             self.slot_count,
             self.keys_opts.clone(),
         )?;
         let cancel = self.cancel;
+        let mut entry_buf = Vec::new();
         for (idx, (key, owner)) in self.keys.drain(..).enumerate() {
             if idx & 0x3ff == 0
                 && let Some(check) = cancel
             {
                 check()?;
             }
-            writer.push(key.as_bytes(), self.load_ts, Some(&owner.to_le_bytes()))?;
+            entry_buf.clear();
+            entry_buf.extend_from_slice(key.as_bytes());
+            entry_buf.extend_from_slice(&owner.to_be_bytes());
+            writer.push(&entry_buf, self.load_ts, Some(&owner.to_le_bytes()))?;
         }
         let run_ref = writer.finish()?;
         self.keys.shrink_to(0);
@@ -1556,6 +1582,7 @@ impl<'a> BulkKeySorter<'a> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
+        let pk_tree = self.pk_tree.expect("keyed table has primary_key_index");
         let mut cursors = Vec::with_capacity(inputs.len());
         let mut heap: BinaryHeap<Reverse<SpillMergeItem>> = BinaryHeap::with_capacity(inputs.len());
         for (run_idx, r) in inputs.iter().enumerate() {
@@ -1563,7 +1590,7 @@ impl<'a> BulkKeySorter<'a> {
             let handle = std::sync::Arc::new(rizzdb_lsm::RunHandle::open(
                 self.vfs,
                 r,
-                Tree::Keys,
+                pk_tree,
                 self.table_id,
             )?);
             let cursor = rizzdb_lsm::RunCursor::seek_isolated(handle, rizzdb_lsm::Seek::First)?;
@@ -1589,7 +1616,7 @@ impl<'a> BulkKeySorter<'a> {
 
         let mut out_runs = Vec::new();
         let mut writer: Option<rizzdb_lsm::RunWriter> = None;
-        let mut prev_key: Option<Vec<u8>> = None;
+        let mut prev_prefix: Option<Vec<u8>> = None;
         let mut emitted = 0u64;
 
         while let Some(Reverse(item)) = heap.pop() {
@@ -1597,7 +1624,8 @@ impl<'a> BulkKeySorter<'a> {
                 self.check_cancel()?;
             }
             emitted += 1;
-            if prev_key.as_deref() == Some(item.key.as_slice()) {
+            let prefix = &item.key[..item.key.len().saturating_sub(8)];
+            if prev_prefix.as_deref() == Some(prefix) {
                 return Err(Error::DuplicateKey {
                     table: self.table_id,
                 });
@@ -1608,7 +1636,7 @@ impl<'a> BulkKeySorter<'a> {
                 writer = Some(rizzdb_lsm::RunWriter::new(
                     self.vfs,
                     id,
-                    Tree::Keys,
+                    pk_tree,
                     self.table_id,
                     self.slot_count,
                     self.keys_opts.clone(),
@@ -1621,7 +1649,9 @@ impl<'a> BulkKeySorter<'a> {
             {
                 out_runs.push(writer.take().expect("open").finish()?);
             }
-            prev_key = Some(item.key);
+            let mut p = item.key;
+            p.truncate(p.len().saturating_sub(8));
+            prev_prefix = Some(p);
 
             let cursor = &mut cursors[item.run_idx];
             cursor.advance()?;
@@ -1653,6 +1683,9 @@ impl<'a> BulkKeySorter<'a> {
         mut self,
         final_files: &mut Vec<FileId>,
     ) -> Result<Vec<rizzdb_log::manifest::RunRef>> {
+        let Some(pk_tree) = self.pk_tree else {
+            return Ok(Vec::new());
+        };
         if self.spill_runs.is_empty() {
             self.check_cancel()?;
             if !self.strictly_ascending {
@@ -1666,6 +1699,7 @@ impl<'a> BulkKeySorter<'a> {
             let cancel = self.cancel;
             let mut key_runs = Vec::new();
             let mut key_writer: Option<rizzdb_lsm::RunWriter> = None;
+            let mut entry_buf = Vec::new();
             for (idx, (key, owner)) in self.keys.into_iter().enumerate() {
                 if idx & 0xfff == 0
                     && let Some(check) = cancel
@@ -1678,14 +1712,17 @@ impl<'a> BulkKeySorter<'a> {
                     key_writer = Some(rizzdb_lsm::RunWriter::new(
                         self.vfs,
                         id,
-                        Tree::Keys,
+                        pk_tree,
                         self.table_id,
                         self.slot_count,
                         self.keys_opts.clone(),
                     )?);
                 }
                 let w = key_writer.as_mut().expect("created above");
-                w.push(key.as_bytes(), self.load_ts, Some(&owner.to_le_bytes()))?;
+                entry_buf.clear();
+                entry_buf.extend_from_slice(key.as_bytes());
+                entry_buf.extend_from_slice(&owner.to_be_bytes());
+                w.push(&entry_buf, self.load_ts, Some(&owner.to_le_bytes()))?;
                 if w.bytes() >= self.target_run_bytes {
                     key_runs.push(key_writer.take().expect("open").finish()?);
                 }

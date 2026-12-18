@@ -118,7 +118,7 @@ fn an_entry_less_table_is_checkpointed_and_reopened() {
     e.checkpoint().unwrap();
     let entry = lsm_entry(&e, t);
     assert_eq!(entry.rows.levels[0].len(), 5);
-    assert_eq!(entry.keys.levels[0].len(), 5);
+    assert_eq!(entry.indexes[0].tree.levels[0].len(), 5);
     assert_eq!(entry.replay_from, e.visible_ts());
     let status = e.lsm_status(t).unwrap();
     assert_eq!((status.uninstalled, status.frozen), (0, 0));

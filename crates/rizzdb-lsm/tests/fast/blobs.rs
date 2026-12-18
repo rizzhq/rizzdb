@@ -80,6 +80,7 @@ fn table_def() -> TableDef {
             },
         ],
         primary_key: vec![ColumnId::new(0)],
+        primary_key_index: Some(rizzdb_core::IndexId::ZERO),
         storage: rizzdb_core::TableStorage::Column,
         evolution: rizzdb_core::Evolution::default(),
         constraints: rizzdb_core::TableConstraints::default(),
@@ -272,10 +273,7 @@ fn blob_mixed_column_run_roundtrip_zero_read_compaction_and_unprojected_scan() {
     let mut level_vecs: Vec<Vec<Arc<RunHandle>>> = vec![Vec::new(); LEVELS];
     level_vecs[1].push(Arc::clone(&compacted));
     let row_levels = Levels::new(Tree::Rows, TABLE, level_vecs).unwrap();
-    let version = Arc::new(Version::from_trees(vec![
-        row_levels,
-        Levels::empty(Tree::Keys, TABLE),
-    ]));
+    let version = Arc::new(Version::from_trees(vec![row_levels]));
 
     // 1. Unprojected scan (`id` only): ZERO `.blb` reads!
     reader.reset();

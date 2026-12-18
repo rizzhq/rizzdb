@@ -1689,9 +1689,17 @@ impl EngineInner {
                 return;
             }
             let def = &ch.defs[&t];
-            let (m, _, image, _) =
-                crate::txn::commit::build_chunk_mutation(t, id, op, def, &[], &ch.indexes, None)
-                    .expect("empty ixs never reads blobs");
+            let (m, _, image, _) = crate::txn::commit::build_chunk_mutation(
+                t,
+                id,
+                op,
+                def,
+                &[],
+                &ch.indexes,
+                None,
+                false,
+            )
+            .expect("build_deltas=false never reads blobs");
             mutations.push(m);
             images.push(image);
             if mutations.len() >= REP_BATCH_ROWS {
@@ -1809,6 +1817,7 @@ impl EngineInner {
                     ixs,
                     &ch.indexes,
                     Some(self.blob_reader.as_ref()),
+                    true,
                 )?;
                 mutations.push(m);
                 prevs.push(prev);

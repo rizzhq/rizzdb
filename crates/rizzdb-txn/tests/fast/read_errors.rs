@@ -794,8 +794,8 @@ fn single_method_read_fault_fails_uniqueness_probe_alone() {
     e.wait_index_ready(u_idx, std::time::Duration::from_secs(10))
         .unwrap();
 
-    // Arm a one-shot fault on `KeyOwner` alone: scans and `get_by_pk` still succeed.
-    faults.fail_op_times(ReadOp::KeyOwner, 1);
+    // Arm a one-shot fault on `IndexProbe` alone: scans and `get_by_pk` (`IndexGet`) still succeed.
+    faults.fail_op_times(ReadOp::IndexProbe, 1);
     assert_eq!(e.begin().scan(f).unwrap().len(), 3);
     assert!(
         e.begin()
@@ -805,14 +805,14 @@ fn single_method_read_fault_fails_uniqueness_probe_alone() {
     );
     let mut tx = e.begin();
     let err = tx.insert(f, row(99, 990)).unwrap_err();
-    assert!(is_injected(&err), "KeyOwner probe faulted: {err:?}");
+    assert!(is_injected(&err), "PK IndexProbe faulted: {err:?}");
     tx.abort();
     // Next insert succeeds immediately because the 1-shot fault was consumed.
     let mut tx = e.begin();
     tx.insert(f, row(99, 990)).unwrap();
     tx.commit().unwrap();
 
-    // Arm a one-shot fault on `IndexProbe` (unique secondary-index check) alone.
+    // Arm a one-shot fault on `IndexProbe` again and verify failure on insert.
     faults.fail_op_times(ReadOp::IndexProbe, 1);
     assert_eq!(e.begin().scan(f).unwrap().len(), 4);
     let mut tx = e.begin();

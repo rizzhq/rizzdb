@@ -104,10 +104,11 @@ impl EngineInner {
         if !def.storage.is_lsm() {
             return false;
         }
-        let has_index = !snap
+        let has_index = snap
             .catalog
             .live_indexes_of(snap.catalog.latest_catalog_version(), table)
-            .is_empty();
+            .into_iter()
+            .any(|ix| def.primary_key_index != Some(ix));
         if has_index {
             return false;
         }
@@ -265,7 +266,10 @@ impl EngineInner {
             if expected_catalog_version.is_some_and(|exp| meta.catalog_version != exp) {
                 return Err(Error::SchemaChanged { table });
             }
-            let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
+            let has_index = meta
+                .indexes
+                .values()
+                .any(|(ix, _)| ix.table == table && Some(ix.id) != def.primary_key_index);
             let table_dropped = meta.lifecycle.table_dropped.contains_key(&table)
                 || !meta.tables.contains_key(&table);
             let cur_def_matches =
@@ -420,7 +424,10 @@ impl EngineInner {
                 drop(gate);
                 return Err(Error::SchemaChanged { table });
             }
-            let has_index = meta.indexes.values().any(|(ix, _)| ix.table == table);
+            let has_index = meta
+                .indexes
+                .values()
+                .any(|(ix, _)| ix.table == table && Some(ix.id) != def.primary_key_index);
             let table_dropped = meta.lifecycle.table_dropped.contains_key(&table)
                 || !meta.tables.contains_key(&table);
             let cur_def_matches =
@@ -635,11 +642,18 @@ impl EngineInner {
                             });
                         }
                         if previous.tables.contains_key(&table) {
+                            let indexes = def
+                                .primary_key_index
+                                .into_iter()
+                                .map(|pk_id| {
+                                    (pk_id, rizzdb_log::manifest::IndexTreeState::Backfilled)
+                                })
+                                .collect();
                             ops.push(EditOp::Table {
                                 table,
                                 edit: ComponentEdit::AddL0Runs {
                                     runs: Vec::new(),
-                                    indexes: Vec::new(),
+                                    indexes,
                                     ts: load_ts,
                                     next_sequence: built.count,
                                     live_bytes: built.live_bytes,
@@ -654,15 +668,17 @@ impl EngineInner {
                                     added: built.rows.clone(),
                                 },
                             });
-                            ops.push(EditOp::Table {
-                                table,
-                                edit: ComponentEdit::ApplyLevelEdit {
-                                    tree: rizzdb_log::manifest::LsmTreeKind::Keys,
-                                    removed: Vec::new(),
-                                    level: rizzdb_lsm::LEVELS - 1,
-                                    added: built.keys.clone(),
-                                },
-                            });
+                            if let Some(pk_id) = def.primary_key_index {
+                                ops.push(EditOp::Table {
+                                    table,
+                                    edit: ComponentEdit::ApplyLevelEdit {
+                                        tree: rizzdb_log::manifest::LsmTreeKind::Index(pk_id),
+                                        removed: Vec::new(),
+                                        level: rizzdb_lsm::LEVELS - 1,
+                                        added: built.keys.clone(),
+                                    },
+                                });
+                            }
                         } else {
                             ops.push(EditOp::Table {
                                 table,

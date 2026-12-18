@@ -12,7 +12,7 @@ use rizzdb_log::SimVfs;
 use rizzdb_txn::{Engine, EngineConfig};
 
 const T: TableId = TableId::ZERO;
-const I: IndexId = IndexId::ZERO;
+const I: IndexId = IndexId::new(1);
 const CAT: ColumnId = ColumnId::new(1);
 
 fn table() -> TableDefInput {
@@ -84,7 +84,7 @@ fn index_ddl_is_validated() {
     ));
     assert_eq!(
         e.create_index("j", T, ColumnId::ZERO).unwrap().0,
-        IndexId::new(1)
+        IndexId::new(2)
     );
 }
 
@@ -209,10 +209,10 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     let tx = e.begin();
     assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(4));
     assert_eq!(tx.index("i"), Some(I));
-    assert_eq!(tx.index("j"), Some(IndexId::new(1)));
+    assert_eq!(tx.index("j"), Some(IndexId::new(3)));
     drop(tx);
     insert(&e, &[(4, "d")]);
-    assert_eq!(e.create_index("k", T, CAT).unwrap().0, IndexId::new(2));
+    assert_eq!(e.create_index("k", T, CAT).unwrap().0, IndexId::new(4));
 }
 
 fn engine(capacity: usize) -> Engine {

@@ -120,11 +120,10 @@ fn component(large: bool, max_runs: usize) -> impl Strategy<Value = TableCompone
             any::<u64>(),
             any::<u64>(),
             tree(replay_from, large, max_runs),
-            tree(replay_from, large, max_runs),
             // Up to one index tree, in either state.
             proptest::option::of((tree(replay_from, large, max_runs), any::<bool>())),
         )
-            .prop_map(move |(next_sequence, live_bytes, rows, keys, index)| {
+            .prop_map(move |(next_sequence, live_bytes, rows, index)| {
                 TableComponent::Lsm(LsmEntry {
                     indexes: index
                         .into_iter()
@@ -143,7 +142,6 @@ fn component(large: bool, max_runs: usize) -> impl Strategy<Value = TableCompone
                     next_sequence,
                     live_bytes,
                     rows,
-                    keys,
                 })
             })
     });
@@ -159,7 +157,6 @@ fn file_refs_mut(m: &mut ManifestV2) -> Vec<&mut FileRef> {
                 e.rows
                     .levels
                     .iter_mut()
-                    .chain(e.keys.levels.iter_mut())
                     .chain(e.indexes.iter_mut().flat_map(|i| i.tree.levels.iter_mut()))
                     .flatten()
                     .map(|r| &mut r.file),
@@ -377,7 +374,6 @@ fn base() -> ManifestV2 {
                 vec![run(5, 1, 5, b"a", b"c"), run(6, 1, 5, b"d", b"f")],
             ],
         },
-        keys: LsmTree::default(),
     };
     ManifestV2 {
         n: 5,
@@ -527,10 +523,10 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    // A format byte 1–8 or above 9 is refused on the magic alone, its CRC valid or
+    // A format byte 1–9 or above 10 is refused on the magic alone, its CRC valid or
     // not; 0 only with a valid CRC over the whole file, else it is torn
     // (`unknown_versions_are_unsupported_not_invalid`).
-    for format in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
+    for format in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255] {
         let mut bad = good.clone();
         bad[7] = format;
         if format == 0 {
@@ -702,7 +698,14 @@ fn structural_rules_are_named() {
     m.next_file_id = FileId(6);
     rejects_struct(&m, "file id 6 not below next_file_id 6");
     let mut m = base();
-    lsm_mut(&mut m).keys.levels[0].push(lsm_mut(&mut base()).rows.levels[0][0].clone());
+    let dup = lsm_mut(&mut base()).rows.levels[0][0].clone();
+    lsm_mut(&mut m).indexes.push(IndexTreeEntry {
+        index: IndexId::new(1),
+        state: IndexTreeState::Backfilled,
+        tree: LsmTree {
+            levels: vec![vec![dup]],
+        },
+    });
     rejects_struct(&m, "file id 3 referenced twice");
     let mut m = base();
     if let Some(TableComponent::FullState(e)) = m.tables.get_mut(&TableId::new(2)) {
@@ -745,11 +748,11 @@ fn structural_rules_are_named() {
         "LSM table 4 rows tree: level 0: run 3 max_ts above replay_from",
     );
     let mut m = base();
-    lsm_mut(&mut m).keys.levels.clear();
-    rejects_struct(&m, "LSM table 4 keys tree: level_count 0 outside 1..=7");
+    lsm_mut(&mut m).rows.levels.clear();
+    rejects_struct(&m, "LSM table 4 rows tree: level_count 0 outside 1..=7");
     let mut m = base();
-    lsm_mut(&mut m).keys.levels = vec![Vec::new(); 8];
-    rejects_struct(&m, "LSM table 4 keys tree: level_count 8 outside 1..=7");
+    lsm_mut(&mut m).rows.levels = vec![Vec::new(); 8];
+    rejects_struct(&m, "LSM table 4 rows tree: level_count 8 outside 1..=7");
     let mut m = base();
     lsm_mut(&mut m).replay_from = Timestamp::new(u64::MAX);
     rejects_struct(&m, "table 4 replay_from at u64::MAX cannot advance");
@@ -810,7 +813,7 @@ fn newest_valid_manifest_skips_only_torn_files() {
             file,
             kind: FormatKind::Manifest,
             found: 1,
-            expected: 9,
+            expected: 10,
         }) => assert_eq!(file, manifest_name(1)),
         other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
@@ -882,15 +885,15 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
     let good = m.encode(SALT).unwrap();
     let name = manifest_name(5);
-    assert_eq!(good[..8], MANIFEST_V9_MAGIC);
+    assert_eq!(good[..8], MANIFEST_V10_MAGIC);
     let mut cases: Vec<(Vec<u8>, Error)> = Vec::new();
     let format = |f: u8| Error::UnsupportedFormat {
         file: name.clone(),
         kind: FormatKind::Manifest,
         found: u32::from(f),
-        expected: 9,
+        expected: 10,
     };
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 200, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 200, 255] {
         let mut patched = good.clone();
         patched[7] = found;
         // Byte 7 = 0 keeps the CRC-first rule: only a CRC-valid file is unsupported (below).
@@ -969,7 +972,7 @@ fn unknown_versions_are_unsupported_not_invalid() {
     zero[7] = 0;
     let mut cases = vec![zero];
     for len in [8, 9, 12, 512, good.len()] {
-        let mut bytes = MANIFEST_V9_MAGIC[..5].to_vec();
+        let mut bytes = MANIFEST_V10_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push(bytes);
     }
@@ -1206,14 +1209,18 @@ fn edits_apply_to_the_current_entry() {
     assert_eq!(edit.apply(t, Some(&full)), Ok(full.clone()));
     assert!(edit.apply(TableId::new(5), None).is_err());
     // 13b: an LSM entry is created only by a `Replace(Lsm)` on a missing entry.
+    let idx2 = IndexId::new(2);
     let lsm = TableComponent::Lsm(LsmEntry {
-        indexes: Vec::new(),
+        indexes: vec![IndexTreeEntry {
+            index: idx2,
+            state: IndexTreeState::Backfilled,
+            tree: LsmTree::default(),
+        }],
         table: t,
         replay_from: Timestamp::ZERO,
         next_sequence: 0,
         live_bytes: 0,
         rows: LsmTree::default(),
-        keys: LsmTree::default(),
     });
     assert_eq!(
         ComponentEdit::Replace(lsm.clone()).apply(t, None),
@@ -1266,10 +1273,10 @@ fn edits_apply_to_the_current_entry() {
 
     // AddL0Runs on the created entry: runs listed oldest first end up newest first; a later
     // edit goes in front of the earlier one.
-    let add = |rows: Vec<RunRef>, keys: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
-        indexes: Vec::new(),
+    let add = |rows: Vec<RunRef>, idx_runs: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
+        indexes: vec![(idx2, IndexTreeState::Backfilled)],
         runs: (rows.into_iter().map(|r| (LsmTreeKind::Rows, r)))
-            .chain(keys.into_iter().map(|r| (LsmTreeKind::Keys, r)))
+            .chain(idx_runs.into_iter().map(|r| (LsmTreeKind::Index(idx2), r)))
             .collect(),
         ts: Timestamp::new(ts),
         next_sequence: ts * 10,
@@ -1290,7 +1297,7 @@ fn edits_apply_to_the_current_entry() {
     };
     let ids = |level: &[RunRef]| level.iter().map(|r| r.file.id.0).collect::<Vec<_>>();
     assert_eq!(ids(&e.rows.levels[0]), [4, 2, 1]);
-    assert_eq!(ids(&e.keys.levels[0]), [3]);
+    assert_eq!(ids(&e.indexes[0].tree.levels[0]), [3]);
     assert_eq!(
         (e.replay_from, e.next_sequence, e.live_bytes),
         (Timestamp::new(6), 60, 600)
@@ -1382,7 +1389,7 @@ fn edits_apply_to_the_current_entry() {
     };
     assert!(c.rows.levels[0].is_empty());
     assert_eq!(ids(&c.rows.levels[1]), [10, 11]);
-    assert_eq!(c.keys, e.keys);
+    assert_eq!(c.indexes, e.indexes);
     assert_eq!(
         (c.replay_from, c.next_sequence, c.live_bytes),
         (e.replay_from, e.next_sequence, e.live_bytes)
@@ -1394,17 +1401,22 @@ fn edits_apply_to_the_current_entry() {
         panic!("not LSM")
     };
     assert_eq!(ids(&g.rows.levels[0]), [4, 12, 1]);
-    let moved = level_edit(LsmTreeKind::Keys, vec![(0, 3)], 2, vec![run_ref(3, 2, 4)])
-        .apply(t, Some(&second))
-        .unwrap();
+    let moved = level_edit(
+        LsmTreeKind::Index(idx2),
+        vec![(0, 3)],
+        2,
+        vec![run_ref(3, 2, 4)],
+    )
+    .apply(t, Some(&second))
+    .unwrap();
     let TableComponent::Lsm(mv) = &moved else {
         panic!("not LSM")
     };
-    assert_eq!(mv.keys.levels.len(), 3);
-    assert_eq!(ids(&mv.keys.levels[2]), [3]);
+    assert_eq!(mv.indexes[0].tree.levels.len(), 3);
+    assert_eq!(ids(&mv.indexes[0].tree.levels[2]), [3]);
     assert!(
         err(
-            level_edit(LsmTreeKind::Keys, vec![(0, 2)], 1, vec![]),
+            level_edit(LsmTreeKind::Index(idx2), vec![(0, 2)], 1, vec![]),
             &second
         )
         .contains("stale")

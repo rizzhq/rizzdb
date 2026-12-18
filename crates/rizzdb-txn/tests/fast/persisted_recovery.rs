@@ -24,8 +24,8 @@ use rizzdb_log::{DurableConfig, SimVfs, Vfs};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, Lifecycle, LsmConfig, RowStorage, TestHooks};
 
 const WAIT: Duration = Duration::from_secs(10);
-const P: IndexId = IndexId::ZERO;
-const I: IndexId = IndexId::new(1);
+const P: IndexId = IndexId::new(2);
+const I: IndexId = IndexId::new(3);
 const KP: RepKey = RepKey::Index(P);
 const KI: RepKey = RepKey::Index(I);
 
@@ -108,7 +108,7 @@ fn seg_file_name(file: FileRef) -> String {
 /// Attaches every representation that exists (no executor: maintenance runs in the waits).
 fn attach(e: &EngineInner) {
     let ts = e.visible_ts();
-    for i in (0..4).map(IndexId::new) {
+    for i in (0..8).map(IndexId::new) {
         if e.index_lifecycle(i).is_some() {
             assert!(e.wait_for_index(i, ts, WAIT), "{i:?} attaches");
         }

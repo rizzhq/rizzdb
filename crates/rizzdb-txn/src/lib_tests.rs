@@ -94,8 +94,9 @@ fn an_authority_read_in_the_commit_section_panics() {
     });
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     let _section = e.commit_section().unwrap();
-    let _ = authority.key_owner(
+    let _ = authority.index_probe(
         e.visible_ts(),
+        rizzdb_core::IndexId::ZERO,
         &rizzdb_core::Key::encode_typed(&[rizzdb_core::DataType::Int64], &[Value::Int64(1)])
             .unwrap(),
     );
@@ -124,8 +125,9 @@ fn the_commit_section_flag_ends_with_its_guard() {
     assert!(!in_commit_section());
     assert_eq!(
         authority
-            .key_owner(
+            .index_probe(
                 e.visible_ts(),
+                rizzdb_core::IndexId::ZERO,
                 &rizzdb_core::Key::encode_typed(
                     &[rizzdb_core::DataType::Int64],
                     &[Value::Int64(1)]
@@ -148,6 +150,7 @@ fn kv_def() -> TableDef {
         name: "t".to_owned(),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(rizzdb_core::IndexId::ZERO),
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
@@ -177,13 +180,16 @@ fn open_authority_rejects_a_component_of_another_storage() {
         EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
     };
     let lsm_entry = TableComponent::Lsm(LsmEntry {
-        indexes: Vec::new(),
+        indexes: vec![rizzdb_log::manifest::IndexTreeEntry {
+            index: rizzdb_core::IndexId::ZERO,
+            state: rizzdb_log::manifest::IndexTreeState::Backfilled,
+            tree: LsmTree::default(),
+        }],
         table: kv_def().id,
         replay_from: ts(3),
         next_sequence: 0,
         live_bytes: 0,
         rows: LsmTree::default(),
-        keys: LsmTree::default(),
     });
     let full = TableComponent::FullState(rizzdb_log::manifest::FullStateEntry {
         table: kv_def().id,
@@ -228,13 +234,16 @@ fn open_authority_checks_the_component() {
     let def = kv_def();
     let ts = Timestamp::new;
     let lsm = TableComponent::Lsm(LsmEntry {
-        indexes: Vec::new(),
+        indexes: vec![rizzdb_log::manifest::IndexTreeEntry {
+            index: rizzdb_core::IndexId::ZERO,
+            state: rizzdb_log::manifest::IndexTreeState::Backfilled,
+            tree: LsmTree::default(),
+        }],
         table: def.id,
         replay_from: ts(3),
         next_sequence: 0,
         live_bytes: 0,
         rows: LsmTree::default(),
-        keys: LsmTree::default(),
     });
     let config = EngineConfig {
         row_storage: RowStorage::Reference,

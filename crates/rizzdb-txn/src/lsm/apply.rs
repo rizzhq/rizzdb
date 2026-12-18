@@ -30,6 +30,9 @@ impl ApplySink for LsmAuthority {
     /// only attached indexes. Its runs retire once no root holds them.
     fn index_dropped(&self, index: rizzdb_core::IndexId, ts: Timestamp) {
         let _ = ts;
+        if self.def.primary_key_index == Some(index) {
+            return;
+        }
         let tree = Tree::Index(index);
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if std_lock(&self.index_states).remove(&index).is_none() {
@@ -110,7 +113,7 @@ impl ApplySink for LsmAuthority {
                 tree,
                 KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
             ));
-            w.logs[1..].sort_by_key(|(t, _)| *t);
+            w.logs.sort_by_key(|(t, _)| *t);
         }
         let mem = Self::mem_root(&w);
         let added = mem.bytes;
@@ -252,24 +255,12 @@ impl LsmAuthority {
             match a.row {
                 Some(row) => {
                     w.rows.append_row(m.row_id, commit_ts, Some(row));
-                    if let Some(key_enc) = self.def.key_of(row) {
-                        if a.prev.is_none() {
-                            if cache_active {
-                                self.row_cache.update_if_present(
-                                    key_enc.as_bytes(),
-                                    commit_ts,
-                                    Some((m.row_id, row.clone())),
-                                );
-                            }
-                            let key: std::sync::Arc<[u8]> = key_enc.as_bytes().into();
-                            w.keys().append(key, commit_ts, Some(seq));
-                        } else if cache_active {
-                            self.row_cache.update_if_present(
-                                key_enc.as_bytes(),
-                                commit_ts,
-                                Some((m.row_id, row.clone())),
-                            );
-                        }
+                    if cache_active && let Some(key_enc) = self.def.key_of(row) {
+                        self.row_cache.update_if_present(
+                            key_enc.as_bytes(),
+                            commit_ts,
+                            Some((m.row_id, row.clone())),
+                        );
                     }
                     let new = rizzdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
@@ -277,14 +268,12 @@ impl LsmAuthority {
                 None => {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
-                    if let Some(p) = a.prev
+                    if cache_active
+                        && let Some(p) = a.prev
                         && let Some(key) = p.key
                     {
-                        if cache_active {
-                            self.row_cache
-                                .update_if_present(key.as_bytes(), commit_ts, None);
-                        }
-                        w.keys().append(key.as_bytes().into(), commit_ts, None);
+                        self.row_cache
+                            .update_if_present(key.as_bytes(), commit_ts, None);
                     }
                 }
             }

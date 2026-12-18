@@ -361,21 +361,24 @@ fn the_block_format_must_match() {
     let entries_run = w.finish().unwrap();
     let e = open(&entries_vfs, &entries_run).unwrap_err();
     assert!(reason(&e).starts_with("C1"), "{e:?}");
-    // The key tree is always entries-format, whatever the options say.
+    // An index tree is always entries-format, whatever the options say.
+    let idx_tree = Tree::Index(rizzdb_core::IndexId::ZERO);
     let keys_vfs = SimVfs::new(4);
     let mut w = RunWriter::new(
         &keys_vfs,
         FileId(5),
-        Tree::Keys,
+        idx_tree,
         TABLE,
         3,
         options(16, 1 << 10),
     )
     .unwrap();
-    w.push(b"k", Timestamp::new(1), Some(&7u64.to_le_bytes()))
+    let mut k = b"k".to_vec();
+    k.extend_from_slice(&7u64.to_be_bytes());
+    w.push(&k, Timestamp::new(1), Some(&7u64.to_le_bytes()))
         .unwrap();
     let key_run = w.finish().unwrap();
-    RunHandle::open_format(&keys_vfs, &key_run, Tree::Keys, TABLE, &format()).unwrap();
+    RunHandle::open_format(&keys_vfs, &key_run, idx_tree, TABLE, &format()).unwrap();
     // Footer bytes 24–28 are the zone block length (non-zero for a column run).
     let footer = &data[data.len() - 64..];
     assert_ne!(&footer[24..28], &[0; 4]);

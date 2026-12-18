@@ -530,6 +530,7 @@ mod tests {
                     name: name.to_owned(),
                     columns,
                     primary_key: vec![ColumnId::ZERO],
+                    primary_key_index: None,
                     storage: TableStorage::Lsm,
                     evolution: Default::default(),
                     constraints: Default::default(),

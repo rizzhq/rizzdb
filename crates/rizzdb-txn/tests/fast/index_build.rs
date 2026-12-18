@@ -387,7 +387,8 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     let (t, _) = e.create_table(table()).unwrap();
     e.checkpoint().unwrap();
     // `T0` above the checkpoint; a flush install raises the entry's `replay_from` past it.
-    e.create_ordered_index_empty("t_team", t, vec![TEAM], false)
+    let (idx, _) = e
+        .create_ordered_index_empty("t_team", t, vec![TEAM], false)
         .unwrap();
     load(&e, t, 50);
     e.lsm_freeze(t).unwrap();
@@ -399,8 +400,8 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     let Some(TableComponent::Lsm(entry)) = m.tables.get_mut(&t) else {
         panic!("an LSM entry")
     };
-    assert_eq!(entry.indexes.len(), 1, "the flush named the tree");
-    entry.indexes.clear();
+    assert_eq!(entry.indexes.len(), 2, "the flush named PK and index trees");
+    entry.indexes.retain(|e| e.index != idx);
     m.n += 1;
     let bytes = m.encode(vfs.random_u64()).unwrap();
     let mut f = vfs.create(&manifest_name(m.n)).unwrap();
@@ -690,7 +691,8 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
             99,
             "neither the checkpoint's catalog nor the replayed log creates",
         ),
-        (1, "does not hold as an ordered index of this table"),
+        // `t` has PK 0 and `t_team` 2; `other` has PK 1 and `o_team` 3.
+        (3, "does not hold as an ordered index of this table"),
     ] {
         let vfs = SimVfs::new(8);
         let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
@@ -703,7 +705,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
             .unwrap();
         e.create_ordered_index_empty("t_team", t, vec![TEAM], false)
             .unwrap();
-        // Index 1: the other table's, in the checkpoint's catalog.
+        // Index 3: the other table's, in the checkpoint's catalog.
         e.create_ordered_index_empty("o_team", other, vec![TEAM], false)
             .unwrap();
         load(&e, t, 50);
@@ -829,12 +831,12 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
                 .into_iter()
                 .map(|d| d.name)
                 .collect();
-            assert_eq!(live_names, vec!["t_v_good".to_owned()]);
+            assert_eq!(live_names, vec!["t_pkey".to_owned(), "t_v_good".to_owned()]);
             drop(e);
             let e = Engine::open(Arc::new(vfs.clone()), reopen_cfg).unwrap();
             let ro = e.begin_read_only();
             let reopened_t = ro.table("t").unwrap();
-            assert_eq!(ro.indexes_of(reopened_t).len(), 1);
+            assert_eq!(ro.indexes_of(reopened_t).len(), 2);
         } else {
             // Exercise explicit `drop_index` cleanup: unblocks `drop_column` and name reuse.
             e.drop_index(failed_ix).unwrap();
@@ -1091,7 +1093,8 @@ fn oversized_primary_key_and_ordered_index_key_rejected() {
             .unwrap();
         let big_ascii = "a".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES);
         let big_nuls = "\0".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES / 2);
-        let ok_key = "b".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES - 2);
+        let ok_key =
+            "b".repeat(rizzdb_core::MAX_ENCODED_KEY_BYTES - rizzdb_core::key::ROW_SUFFIX - 2);
         {
             let mut tx = e.begin();
             assert!(matches!(

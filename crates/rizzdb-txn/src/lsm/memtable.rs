@@ -14,7 +14,7 @@ use super::LsmEnv;
 use super::{LsmAuthority, SchemaSnapshot, Sources, Tokened};
 
 /// The active memtable's writers (commit section only): the row tree's delta log and one key
-/// log per key-form tree, the key tree first (the table's trees are stored as a list).
+/// log per key-form ordered-index tree (including the primary-key index when keyed).
 pub(super) struct MemWriter {
     pub(super) rows: DeltaWriter,
     pub(super) logs: Vec<(Tree, KeyLogWriter)>,
@@ -30,11 +30,6 @@ impl MemWriter {
         self.rows.is_empty() && self.logs.iter().all(|(_, l)| l.is_empty())
     }
 
-    /// The key tree's log (the first key log).
-    pub(super) fn keys(&mut self) -> &mut KeyLogWriter {
-        &mut self.logs[0].1
-    }
-
     /// The trees of the memtable, in list order.
     pub(super) fn trees(&self) -> Vec<Tree> {
         std::iter::once(Tree::Rows)
@@ -47,7 +42,7 @@ impl MemWriter {
 #[derive(Clone)]
 pub(crate) struct MemRoot {
     pub(super) rows: DeltaRoot,
-    /// One key log per key-form tree, in the writer's order (the key tree first).
+    /// One key log per key-form ordered-index tree, in the writer's order.
     pub(super) logs: Vec<(Tree, KeyLogRoot)>,
     /// Heap bytes (`heap_bytes` of every tree).
     pub(super) bytes: usize,
@@ -68,11 +63,6 @@ impl MemRoot {
     /// The key log of `tree`, if this memtable has one.
     pub(super) fn log(&self, tree: Tree) -> Option<&KeyLogRoot> {
         self.logs.iter().find(|(t, _)| *t == tree).map(|(_, l)| l)
-    }
-
-    /// The key tree's log.
-    pub(super) fn keys(&self) -> &KeyLogRoot {
-        &self.logs[0].1
     }
 
     /// Whether `tree`'s part of the memtable holds an entry.
@@ -136,10 +126,6 @@ impl Sources<MemRoot, Frozen, Version> {
         std::iter::once(Mem::Rows(&self.mem.rows))
             .chain(self.frozen.iter().map(|f| Mem::Rows(&f.mem.rows)))
             .collect()
-    }
-
-    pub(super) fn key_mems(&self) -> Vec<Mem<'_>> {
-        self.log_mems(Tree::Keys)
     }
 
     /// The memtables of key-form tree `tree`, newest first (a memtable without the tree is

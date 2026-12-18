@@ -5,7 +5,7 @@
 
 use std::ops::Bound;
 
-use rizzdb_core::{DataType, IndexDef, Key, TableDef, Value};
+use rizzdb_core::{IndexDef, Key, TableDef, Value};
 use rizzdb_sql::TypedExpr;
 use rizzdb_txn::IndexKeep;
 
@@ -174,21 +174,11 @@ fn keep_text(keep: &IndexKeep) -> Option<String> {
 }
 
 /// How a read's key bounds decode to values.
-enum Decode<'a> {
-    /// A primary key of these column types: the longest prefix the bytes decode to.
-    Pk(&'a [DataType]),
-    /// An ordered index of these columns.
-    Index(&'a [rizzdb_core::IndexColumn]),
-}
+struct Decode<'a>(&'a [rizzdb_core::IndexColumn]);
 
 impl Decode<'_> {
     fn values(&self, k: &Key) -> Option<Vec<Value>> {
-        match self {
-            Self::Pk(types) => (1..=types.len())
-                .rev()
-                .find_map(|n| k.decode_typed(&types[..n])),
-            Self::Index(cols) => k.decode_index_prefix(cols),
-        }
+        k.decode_index_prefix(self.0)
     }
 }
 
@@ -233,6 +223,13 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
             .find(|i| i.id == id)
             .map_or_else(|| format!("#{id:?}"), |i| i.name.clone())
     };
+    let index_cols = |id| {
+        indexes
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.ordered_index_columns(def))
+            .unwrap_or_default()
+    };
     match read {
         Read::Full => format!("TableColumnsScan {table}"),
         Read::Nothing => format!("Empty {table}"),
@@ -240,22 +237,13 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
             format!("RowPointLookup {table} key={}", keys[0].literal_text())
         }
         Read::Points(keys) => format!("RowPointLookup {table} keys=[{}]", values_text(keys)),
-        Read::Pk(range, keep) => {
-            let types: Vec<DataType> = def
-                .primary_key
-                .iter()
-                .map(|c| def.columns[c.index()].data_type)
-                .collect();
-            let keep = keep_text(keep).map_or_else(String::new, |k| format!(", keep={k}"));
-            let range = range_text(range, &Decode::Pk(&types));
-            format!("RowRangeScan {table} range={range}{keep}")
-        }
         Read::Index(id, ranges, keep) => {
-            let cols = indexes
-                .iter()
-                .find(|i| i.id == *id)
-                .map(|i| i.ordered_index_columns(def))
-                .unwrap_or_default();
+            let cols = index_cols(*id);
+            if def.primary_key_index == Some(*id) && ranges.len() == 1 {
+                let keep = keep_text(keep).map_or_else(String::new, |k| format!(", keep={k}"));
+                let range = range_text(&ranges[0], &Decode(&cols));
+                return format!("RowRangeScan {table} range={range}{keep}");
+            }
             let kind = if ranges.len() > 1 {
                 "OrderedIndexIn"
             } else {
@@ -263,7 +251,7 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
             };
             let ranges: Vec<String> = ranges
                 .iter()
-                .map(|r| range_text(r, &Decode::Index(&cols)))
+                .map(|r| range_text(r, &Decode(&cols)))
                 .collect();
             let keep = keep_text(keep).unwrap_or_else(|| "all".to_owned());
             format!(
@@ -272,7 +260,7 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
                 ranges.join(" ∪ ")
             )
         }
-        Read::Stop(index, ranges, stop) => {
+        Read::Stop(id, ranges, stop) => {
             let dir = if stop.reverse { "last" } else { "first" };
             let pre = match &stop.prefilter {
                 Some(crate::access::Prefilter::Bitmap(scan, exact)) => format!(
@@ -290,42 +278,29 @@ pub(crate) fn read(read: &Read, def: &TableDef, indexes: &[IndexDef]) -> String 
                 }
                 None => String::new(),
             };
-            match index {
-                None => {
-                    let types: Vec<DataType> = def
-                        .primary_key
-                        .iter()
-                        .map(|c| def.columns[c.index()].data_type)
-                        .collect();
-                    let range = range_text(&ranges[0], &Decode::Pk(&types));
-                    format!(
-                        "RowRangeScan {table} range={range}, stop={dir}({}){pre}",
-                        stop.n
-                    )
-                }
-                Some(id) => {
-                    let cols = indexes
-                        .iter()
-                        .find(|i| i.id == *id)
-                        .map(|i| i.ordered_index_columns(def))
-                        .unwrap_or_default();
-                    let kind = if ranges.len() > 1 {
-                        "OrderedIndexIn"
-                    } else {
-                        "OrderedIndex"
-                    };
-                    let ranges: Vec<String> = ranges
-                        .iter()
-                        .map(|r| range_text(r, &Decode::Index(&cols)))
-                        .collect();
-                    format!(
-                        "{kind} {} range={} stop={dir}({}){pre}",
-                        index_name(*id),
-                        ranges.join(" ∪ "),
-                        stop.n
-                    )
-                }
+            let cols = index_cols(*id);
+            if def.primary_key_index == Some(*id) && ranges.len() == 1 {
+                let range = range_text(&ranges[0], &Decode(&cols));
+                return format!(
+                    "RowRangeScan {table} range={range}, stop={dir}({}){pre}",
+                    stop.n
+                );
             }
+            let kind = if ranges.len() > 1 {
+                "OrderedIndexIn"
+            } else {
+                "OrderedIndex"
+            };
+            let ranges: Vec<String> = ranges
+                .iter()
+                .map(|r| range_text(r, &Decode(&cols)))
+                .collect();
+            format!(
+                "{kind} {} range={} stop={dir}({}){pre}",
+                index_name(*id),
+                ranges.join(" ∪ "),
+                stop.n
+            )
         }
         Read::Bitmap(scan) => {
             format!("BitmapScan {table} {}", bitmap_text(scan, &index_name))

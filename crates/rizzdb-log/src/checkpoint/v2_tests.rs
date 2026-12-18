@@ -1301,6 +1301,7 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
             nullable: false,
         }],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(IndexId::new(id)),
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
@@ -1548,6 +1549,7 @@ fn valid_state(rows: u64) -> DurableState {
         CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation,
     };
     use rizzdb_core::{CatalogVersion, TxnId};
+    let pk = IndexId::ZERO;
     let def = TableDef {
         id: tid(0),
         name: "t".to_owned(),
@@ -1557,14 +1559,28 @@ fn valid_state(rows: u64) -> DurableState {
             nullable: false,
         }],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(pk),
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
     };
+    let pk_index = IndexDef {
+        id: pk,
+        name: "t_pkey".to_owned(),
+        table: tid(0),
+        kind: rizzdb_core::IndexKind::Ordered {
+            columns: vec![ColumnId::ZERO],
+            desc: vec![false],
+            unique: true,
+        },
+    };
     let mut records = vec![Record::Catalog(CatalogRecord {
         commit_ts: ts(1),
         catalog_version: CatalogVersion::new(1),
-        change: CatalogChange::CreateTable(def),
+        change: CatalogChange::CreateTableWithIndexes {
+            table: def,
+            indexes: vec![pk_index],
+        },
     })];
     for i in 0..rows {
         records.push(Record::Commit(CommitRecord {
@@ -1660,6 +1676,7 @@ fn holds_data_uses_the_segment_salt() {
             name: "t".to_owned(),
             columns: vec![],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),

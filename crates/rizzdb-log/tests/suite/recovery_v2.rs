@@ -33,7 +33,7 @@ use rizzdb_log::{
 // Record lists
 // ---------------------------------------------------------------------------------------------
 
-fn def(id: u32) -> TableDef {
+fn def(id: u32, pk_index: IndexId) -> TableDef {
     TableDef {
         id: TableId::new(id),
         name: format!("t{id}"),
@@ -50,6 +50,7 @@ fn def(id: u32) -> TableDef {
             },
         ],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(pk_index),
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
@@ -107,7 +108,23 @@ impl Log {
     fn table(&mut self) {
         let id = self.tables;
         self.tables += 1;
-        self.catalog(CatalogChange::CreateTable(def(id)));
+        let pk_id = IndexId::new(self.indexes);
+        self.indexes += 1;
+        let table = def(id, pk_id);
+        let pk_index = IndexDef {
+            id: pk_id,
+            name: format!("t{id}_pkey"),
+            table: TableId::new(id),
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::ZERO],
+                desc: vec![false],
+                unique: true,
+            },
+        };
+        self.catalog(CatalogChange::CreateTableWithIndexes {
+            table,
+            indexes: vec![pk_index],
+        });
     }
 
     fn index(&mut self, table: u32) {
@@ -392,8 +409,8 @@ fn matrix() -> Vec<Case> {
     ]
 }
 
-const I0: RepKey = RepKey::Index(IndexId::new(0));
-const I1: RepKey = RepKey::Index(IndexId::new(1));
+const I0: RepKey = RepKey::Index(IndexId::new(2));
+const I1: RepKey = RepKey::Index(IndexId::new(3));
 
 /// Exit criterion 3 (log level): components at every mix of points recover to the model at
 /// the recovered `visible_ts`, with the report's fields, and a second open changes nothing.
@@ -1150,9 +1167,9 @@ fn assert_refused_by_both(
 }
 
 /// The manifest format bytes of the table test: every older one, and newer ones.
-const OTHER_MANIFEST_FORMATS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255];
+const OTHER_MANIFEST_FORMATS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255];
 
-/// Format check (manifest): the newest manifest's format byte patched to 1–8, 10 or
+/// Format check (manifest): the newest manifest's format byte patched to 1–9, 11 or
 /// 255 (CRC left invalid), or to 0 with a valid CRC over the whole file, alone or above an
 /// older valid manifest, is `UnsupportedFormat` at `open` (never a fallback to the older
 /// manifest, never a torn file); `create` says `DatabaseExists` for an older format and returns
@@ -1179,7 +1196,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_by_both(
@@ -1187,7 +1204,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 &format!("format {found}, above an older one {above_older}"),
                 refused,
                 |e| {
-                    if found < 9 {
+                    if found < 10 {
                         matches!(e, Error::DatabaseExists)
                     } else {
                         refused(e)
@@ -1207,7 +1224,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_by_both(
@@ -1228,7 +1245,7 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
 fn torn_byte_7_0_manifests(real: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut cases = Vec::new();
     for len in [8, 512, real.len()] {
-        let mut bytes = rizzdb_log::manifest::MANIFEST_V9_MAGIC[..5].to_vec();
+        let mut bytes = rizzdb_log::manifest::MANIFEST_V10_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push((format!("magic's first five bytes, zeros to {len}"), bytes));
     }
@@ -1367,7 +1384,7 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             rewrite(vfs, &first, |data| data.truncate(16 + 5));
         }),
     ));
-    for format in [2u8, 3, 4, 5, 6, 7, 9, 255] {
+    for format in [2u8, 3, 4, 5, 6, 7, 8, 10, 255] {
         cases.push((
             format!("a segment of format {format} with data"),
             wal_case(&segment_format(format, false)),
@@ -1385,7 +1402,7 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             });
         }),
     ));
-    for payload in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+    for payload in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
             wal_case(&|vfs| {
@@ -1418,7 +1435,7 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
     let exp = match kind {
         FormatKind::WalSegment => u32::from(rizzdb_log::wal::SEGMENT_FORMAT),
         FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
-        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V9_MAGIC[7]),
+        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V10_MAGIC[7]),
     };
     matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
         if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
@@ -1436,7 +1453,7 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
     let first = segment_name(Timestamp::new(1));
     let later = segment_name(Timestamp::new(5));
     let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
-    for found in [2u8, 3, 4, 5, 6, 7, 9, 255] {
+    for found in [2u8, 3, 4, 5, 6, 7, 8, 10, 255] {
         let vfs = empty_database();
         rewrite(&vfs, &first, |data| {
             rizzdb_log::testing::patch_segment_format(data, found);
@@ -1537,9 +1554,9 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
     ));
 }
 
-/// The format bytes of the covered-segment tests: older (2–6) and newer (8), CRC recomputed,
+/// The format bytes of the covered-segment tests: older (2–8) and newer (10), CRC recomputed,
 /// and P0 (1).
-const COVERED_FORMATS: [u8; 8] = [2, 3, 4, 5, 6, 7, 9, 1];
+const COVERED_FORMATS: [u8; 9] = [2, 3, 4, 5, 6, 7, 8, 10, 1];
 
 /// Sets a segment's format byte to `found` (for 2 to 255 with the header CRC recomputed).
 fn patch_format(data: &mut [u8], found: u8) {
@@ -1616,7 +1633,7 @@ fn a_covered_segment_of_another_format_is_not_read() {
 fn a_record_payload_of_another_format_is_refused_under_a_manifest() {
     let segments = list_segments(&current_fixture()).unwrap();
     let last = segments.last().unwrap().1.clone();
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         for (name, frame) in [(segment_name(Timestamp::new(5)), 0), (last.clone(), 1)] {
             let vfs = current_fixture();
             rewrite(&vfs, &name, |data| {
@@ -1742,14 +1759,14 @@ fn plan_checks_and_counts_persisted_entries() {
     e.replay_from = Timestamp::new(6);
     assert_eq!(
         install(&early),
-        "derived entry Index(IndexId(0)): replay_from 6 before its creation at 7"
+        "derived entry Index(IndexId(2)): replay_from 6 before its creation at 7"
     );
     let mut stranger = chosen.clone();
     stranger.n = 2;
     let entry = stranger.derived.remove(&I0).unwrap();
     stranger
         .derived
-        .insert(RepKey::Index(IndexId::new(5)), entry);
+        .insert(RepKey::Index(IndexId::new(6)), entry);
     assert!(install(&stranger).contains("of the catalog has no derived entry"));
     // At its creation exactly is valid.
     let mut at_creation = chosen;

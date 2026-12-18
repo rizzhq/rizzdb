@@ -682,6 +682,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::new(0)],
+            primary_key_index: Some(IndexId::new(id)),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -694,10 +695,13 @@ mod tests {
 
     fn history(n: u64) -> CatalogHistory {
         let mut h = CatalogHistory::default();
+        let mut next_index = 0u32;
         for i in 0..n {
             let change = if i % 3 == 2 {
+                let id = next_index;
+                next_index += 1;
                 CatalogChange::CreateIndex(IndexDef {
-                    id: IndexId::new(u32::try_from(i / 3).unwrap()),
+                    id: IndexId::new(id),
                     name: format!("i{i}"),
                     table: TableId::new(0),
                     kind: rizzdb_core::IndexKind::Bitmap {
@@ -705,8 +709,26 @@ mod tests {
                     },
                 })
             } else {
-                let tables = h.meta_at(Timestamp::new(u64::MAX)).tables.len();
-                CatalogChange::CreateTable(table_def(u32::try_from(tables).unwrap()))
+                let tables =
+                    u32::try_from(h.meta_at(Timestamp::new(u64::MAX)).tables.len()).unwrap();
+                let pk_id = IndexId::new(next_index);
+                next_index += 1;
+                let mut table = table_def(tables);
+                table.primary_key_index = Some(pk_id);
+                let pk_index = IndexDef {
+                    id: pk_id,
+                    name: format!("{}_pkey", table.name),
+                    table: table.id,
+                    kind: rizzdb_core::IndexKind::Ordered {
+                        columns: vec![ColumnId::new(0)],
+                        desc: vec![false],
+                        unique: true,
+                    },
+                };
+                CatalogChange::CreateTableWithIndexes {
+                    table,
+                    indexes: vec![pk_index],
+                }
             };
             h.push(&CatalogRecord {
                 commit_ts: Timestamp::new(2 * i + 1),

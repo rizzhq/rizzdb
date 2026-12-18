@@ -11,7 +11,7 @@ use super::{
     Conformer, MAX_UNDO_BYTES, Overlaid, Txn, UndoEntry, WriteOp, encoded_len, sorted_ids,
     unsupported,
 };
-use crate::ordered::ordered_of_table;
+use crate::ordered::{ordered_of_table, secondary_ordered_of_table};
 use crate::table::Table;
 
 /// Return tuple of `Txn::delete_check`: `(pk_key, prev_encoded_len, ordered_index_write, optional_preimage)`.
@@ -269,10 +269,10 @@ impl<'e> Txn<'e> {
                 ix.check_row_key_len(&def, &row)?;
             }
             let key = def.key_of(&row);
-            if let Some(key) = &key {
+            if let (Some(pk_id), Some(key)) = (def.primary_key_index, &key) {
                 let committed_owner = authority
                     .reader
-                    .key_owner(read_ts, key)?
+                    .index_probe(read_ts, pk_id, key)?
                     .filter(|_| !skip_uniqueness);
                 if let Some(owner) = committed_owner
                     && !self.has_write(t, owner)?
@@ -469,10 +469,10 @@ impl<'e> Txn<'e> {
         def.check_row(row)?;
         let key = def.key_of(row);
         let authority = store.table(t);
-        if let Some(key) = &key {
+        if let (Some(pk_id), Some(key)) = (def.primary_key_index, &key) {
             let committed_owner = authority
                 .reader
-                .key_owner(self.snapshot.read_ts, key)?
+                .index_probe(self.snapshot.read_ts, pk_id, key)?
                 .filter(|_| !self.engine.config.test_break_uniqueness());
             let committed = match committed_owner {
                 Some(id) if !self.has_write(t, id)? => Some(id),
@@ -1503,9 +1503,19 @@ impl<'e> Txn<'e> {
         Ok((key, prev_len, indexed, preimage))
     }
 
-    /// Table `t`'s ordered indexes at the snapshot, as the write path encodes them
-    /// (empty for a table without any).
+    /// Table `t`'s secondary ordered indexes at the snapshot (excluding `primary_key_index`), as
+    /// the write path encodes them (empty for a table without secondary ordered indexes).
     pub(super) fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
+        let def = self.def_of(t)?;
+        Ok(secondary_ordered_of_table(
+            &self.catalog_view().catalog,
+            self.effective_catalog_version(),
+            def,
+        ))
+    }
+
+    /// All ordered indexes of table `t` at the snapshot, including `primary_key_index`.
+    pub(super) fn all_ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
         let def = self.def_of(t)?;
         Ok(ordered_of_table(
             &self.catalog_view().catalog,

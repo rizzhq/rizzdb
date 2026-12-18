@@ -1624,6 +1624,285 @@ impl RunHandle {
         }
         Ok(found)
     }
+
+    /// Probes an index run (`Tree::Index(_)`: `tuple ‖ seq_be_8 → seq`) for a live owner matching
+    /// exact tuple `prefix` at `at` (ADR-0090). `hash` is [`key_hash`]`(prefix)`. `dead_seqs`
+    /// tracks `RowId` sequences already tombstoned in newer sources (and is updated with any
+    /// tombstones decided here so older entries/runs skip them).
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` or `Io`.
+    pub fn probe_prefix(
+        &self,
+        prefix: &[u8],
+        hash: u64,
+        at: Timestamp,
+        dead_seqs: &mut Vec<u64>,
+    ) -> Result<Option<u64>> {
+        debug_assert!(matches!(self.tree, Tree::Index(_)), "index run");
+        if !self.may_contain_prefix(prefix, hash)? {
+            return Ok(None);
+        }
+        let index = self.load_index()?;
+        let before = |k: &[u8], _t: Timestamp| k < prefix;
+        let Some(mut b) = index.search(&before) else {
+            if let Some(cache) = &self.cache {
+                cache.count_filter_false_positive();
+            }
+            return Ok(None);
+        };
+        let target_len = prefix.len() + 8;
+        let mut saw_any_prefix = false;
+        while b < index.count {
+            let block = self.block_with(b, &index)?;
+            let start = if saw_any_prefix {
+                0
+            } else {
+                block.search(&before)
+            };
+            let mut hit_end_of_prefix = false;
+            for i in start..block.len() {
+                let k = block.key(i);
+                if !k.starts_with(prefix) {
+                    hit_end_of_prefix = true;
+                    break;
+                }
+                saw_any_prefix = true;
+                if k.len() != target_len || block.ts(i) > at {
+                    continue;
+                }
+                let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
+                if dead_seqs.contains(&seq) {
+                    continue;
+                }
+                if block.is_put(i) {
+                    return Ok(Some(seq));
+                }
+                dead_seqs.push(seq);
+            }
+            if hit_end_of_prefix || !index.entry(b).last_key.starts_with(prefix) {
+                break;
+            }
+            b += 1;
+        }
+        if !saw_any_prefix && let Some(cache) = &self.cache {
+            cache.count_filter_false_positive();
+        }
+        Ok(None)
+    }
+
+    /// Plans the sorted-prefix block reads for `pending` (indices into sorted `prefixes`/`hashes`):
+    /// checks run bounds and Bloom filters, groups hits by starting block index.
+    #[allow(clippy::type_complexity)]
+    fn plan_prefix_blocks(
+        &self,
+        prefixes: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+    ) -> Result<(
+        Option<Arc<Index>>,
+        Vec<(usize, bool)>,
+        Vec<(usize, usize, usize)>,
+    )> {
+        debug_assert!(matches!(self.tree, Tree::Index(_)), "index run");
+        let mut hit_keys = Vec::with_capacity(pending.len());
+        let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut filter: Option<Arc<crate::bloom::BloomFilter>> = None;
+        let mut index: Option<Arc<Index>> = None;
+        let mut hint = 0;
+        for &k in pending {
+            let prefix = prefixes[k];
+            if *self.props.max_key < *prefix {
+                continue;
+            }
+            if *self.props.min_key > *prefix && !self.props.min_key.starts_with(prefix) {
+                continue;
+            }
+            let f = match &filter {
+                Some(f) => f,
+                None => filter.insert(self.load_filter_as(true)?),
+            };
+            let passed = f.may_contain(hashes[k]);
+            if let Some(cache) = &self.cache {
+                cache.count_filter_probe(passed);
+            }
+            if !passed {
+                continue;
+            }
+            let idx_ref = match &index {
+                Some(idx) => idx,
+                None => index.insert(self.load_index()?),
+            };
+            let before = |key: &[u8], _t: Timestamp| key < prefix;
+            match idx_ref.search_from(hint, &before) {
+                None => {
+                    hint = idx_ref.count;
+                    if let Some(cache) = &self.cache {
+                        cache.count_filter_false_positive();
+                    }
+                }
+                Some(b) => {
+                    hint = b;
+                    let idx = hit_keys.len();
+                    hit_keys.push((k, true));
+                    if let Some(last) = blocks.last_mut()
+                        && last.0 == b
+                    {
+                        last.2 = idx + 1;
+                    } else {
+                        blocks.push((b, idx, idx + 1));
+                    }
+                }
+            }
+        }
+        Ok((index, hit_keys, blocks))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_prefix_block_sorted(
+        &self,
+        index: &Index,
+        b: usize,
+        block: &Block,
+        slice: &[(usize, bool)],
+        prefixes: &[&[u8]],
+        at: Timestamp,
+        dead_seqs: &mut [Vec<u64>],
+        out: &mut [Option<u64>],
+    ) -> Result<()> {
+        for &(k, probed) in slice {
+            if out[k].is_some() {
+                continue;
+            }
+            let prefix = prefixes[k];
+            let target_len = prefix.len() + 8;
+            let before = |key: &[u8], _t: Timestamp| key < prefix;
+            let mut saw_any_prefix = false;
+            let mut hit_end_of_prefix = false;
+            let mut cur_b = b;
+            let mut held: Option<Arc<Block>> = None;
+            loop {
+                let blk = held.as_deref().unwrap_or(block);
+                let start = if saw_any_prefix {
+                    0
+                } else {
+                    blk.search(&before)
+                };
+                for i in start..blk.len() {
+                    let entry_key = blk.key(i);
+                    if !entry_key.starts_with(prefix) {
+                        hit_end_of_prefix = true;
+                        break;
+                    }
+                    saw_any_prefix = true;
+                    if entry_key.len() != target_len || blk.ts(i) > at {
+                        continue;
+                    }
+                    let seq =
+                        u64::from_be_bytes(entry_key[prefix.len()..].try_into().expect("8 bytes"));
+                    if dead_seqs[k].contains(&seq) {
+                        continue;
+                    }
+                    if blk.is_put(i) {
+                        out[k] = Some(seq);
+                        hit_end_of_prefix = true;
+                        break;
+                    }
+                    dead_seqs[k].push(seq);
+                }
+                if hit_end_of_prefix
+                    || out[k].is_some()
+                    || !index.entry(cur_b).last_key.starts_with(prefix)
+                    || cur_b + 1 >= index.count
+                {
+                    break;
+                }
+                cur_b += 1;
+                held = Some(self.block_with(cur_b, index)?);
+            }
+            if !saw_any_prefix
+                && probed
+                && let Some(cache) = &self.cache
+            {
+                cache.count_filter_false_positive();
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched prefix probe over sorted `prefixes` (`pending` indices strictly ascending in
+    /// `prefixes`), prefetching uncached index blocks in parallel via `read_many` when supported.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn probe_prefixes_sorted(
+        &self,
+        prefixes: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        dead_seqs: &mut [Vec<u64>],
+        out: &mut [Option<u64>],
+    ) -> Result<()> {
+        let (Some(index), hit_keys, blocks) = self.plan_prefix_blocks(prefixes, hashes, pending)?
+        else {
+            return Ok(());
+        };
+        self.for_each_entry_block(&index, &blocks, true, |b, start, end, block| {
+            self.decode_prefix_block_sorted(
+                &index,
+                b,
+                block,
+                &hit_keys[start..end],
+                prefixes,
+                at,
+                dead_seqs,
+                out,
+            )
+        })
+    }
+
+    /// Cross-run parallel batched prefix probe across multiple index runs in one level, loading
+    /// uncached blocks via `file_read_many_files`.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn probe_prefixes_multi_run(
+        run_groups: &[(&Arc<RunHandle>, Vec<usize>)],
+        prefixes: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        dead_seqs: &mut [Vec<u64>],
+        out: &mut [Option<u64>],
+    ) -> Result<()> {
+        let mut plans = Vec::with_capacity(run_groups.len());
+        for (run, group) in run_groups {
+            let (Some(index), hit_keys, blocks) =
+                run.plan_prefix_blocks(prefixes, hashes, group)?
+            else {
+                continue;
+            };
+            if !blocks.is_empty() {
+                plans.push((*run, index, hit_keys, blocks));
+            }
+        }
+        Self::for_each_multi_run_entry_block(&plans, true, |run_idx, b, start, end, block| {
+            let (run, ref index, ref hit_keys, _) = plans[run_idx];
+            run.decode_prefix_block_sorted(
+                index,
+                b,
+                block,
+                &hit_keys[start..end],
+                prefixes,
+                at,
+                dead_seqs,
+                out,
+            )
+        })
+    }
 }
 
 impl RunHandle {

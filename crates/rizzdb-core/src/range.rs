@@ -405,6 +405,34 @@ impl KeyRange {
         }
     }
 
+    /// Translates a primary-key [`KeyRange`] (over prefix-free encoded PKs) into the equivalent
+    /// range over ordered-index entries `enc(pk) || seq_be_8` (`ADR-0090`).
+    ///
+    /// Because every full-length index entry is strictly longer than `enc(pk)`:
+    /// - `Lower::Excluded(k)` becomes `Included(k.succ())` (or empty if `k` is all `0xFF`),
+    /// - `Upper::Included(k)` becomes `Excluded(k.succ())` (or `Unbounded` if `k` is all `0xFF`),
+    /// - `Lower::Included(k)` and `Upper::Excluded(k)` remain unchanged.
+    #[must_use]
+    pub fn to_index_range(&self) -> Self {
+        if self.is_empty() {
+            return self.clone();
+        }
+        let lower = match &self.lower {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(k) => Bound::Included(k.clone()),
+            Bound::Excluded(k) => match k.succ() {
+                Some(s) => Bound::Included(s),
+                None => return Self::empty(k.clone()),
+            },
+        };
+        let upper = match &self.upper {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Excluded(k) => Bound::Excluded(k.clone()),
+            Bound::Included(k) => k.succ().map_or(Bound::Unbounded, Bound::Excluded),
+        };
+        Self { lower, upper }
+    }
+
     /// Whether `key` is in the range.
     pub fn contains(&self, key: &Key) -> bool {
         let above = match &self.lower {

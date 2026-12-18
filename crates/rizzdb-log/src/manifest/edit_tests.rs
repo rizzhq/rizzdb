@@ -57,7 +57,7 @@ fn full_base() -> TableComponent {
 }
 
 /// The fixed LSM base entry of the apply goldens: `replay_from` 20, rows level 0 `[3, 4]`
-/// (newest first), level 1 `[5, 6]`; keys level 0 `[7]`; index 9 `Building` with no runs.
+/// (newest first), level 1 `[5, 6]`; index 9 `Building` with no runs.
 fn lsm_base() -> LsmEntry {
     LsmEntry {
         table: T_LSM,
@@ -69,9 +69,6 @@ fn lsm_base() -> LsmEntry {
                 vec![run(3, 15, 20, "k", "p"), run(4, 11, 14, "a", "z")],
                 vec![run(5, 1, 10, "a", "c"), run(6, 1, 10, "d", "f")],
             ],
-        },
-        keys: LsmTree {
-            levels: vec![vec![run(7, 12, 18, "a", "b")]],
         },
         indexes: vec![IndexTreeEntry {
             index: I9,
@@ -178,7 +175,7 @@ fn golden_ops() -> Vec<(EditOp, &'static str)> {
                 TableId::new(6),
                 ComponentEdit::Replace(TableComponent::Lsm(small_lsm)),
             ),
-            "010100000002060000000103012800000006000000030000000000000004000000000000000500000000000000010000000001000000000000",
+            "01010000000206000000010301230000000600000003000000000000000400000000000000050000000000000001000000000000",
         ),
         (
             table(
@@ -220,13 +217,13 @@ fn golden_ops() -> Vec<(EditOp, &'static str)> {
             table(
                 T_LSM,
                 ComponentEdit::ApplyLevelEdit {
-                    tree: LsmTreeKind::Keys,
+                    tree: LsmTreeKind::Index(I9),
                     removed: vec![(0, FileId(7)), (1, FileId(5))],
                     level: 1,
                     added: vec![run(17, 1, 18, "a", "b")],
                 },
             ),
-            "0101000000020400000005020200000000070000000000000001050000000000000001010000001100000000000000750000000000000077000000aa0000000000000068420000000000000100000000000000120000000000000001000000610100000062",
+            "010100000002040000000503090000000200000000070000000000000001050000000000000001010000001100000000000000750000000000000077000000aa0000000000000068420000000000000100000000000000120000000000000001000000610100000062",
         ),
         (
             EditOp::RemoveTable { table: T_FULL },
@@ -575,13 +572,13 @@ fn edit_apply_goldens_add_l0_runs() {
         run(11, 24, 26, "x", "y"),
         run(12, 21, 26, "a", "a"),
     );
-    // Oldest first per tree: 10 then 11 into rows, 12 into keys; index 9 becomes
+    // Oldest first per tree: 10 then 11 into rows, 12 into index 9; index 9 becomes
     // `Backfilled`, index 11 is added empty.
     let m = applied(&add(
         vec![
             (LsmTreeKind::Rows, r10.clone()),
             (LsmTreeKind::Rows, r11.clone()),
-            (LsmTreeKind::Keys, r12.clone()),
+            (LsmTreeKind::Index(I9), r12.clone()),
         ],
         26,
         vec![
@@ -599,12 +596,13 @@ fn edit_apply_goldens_add_l0_runs() {
         run(3, 15, 20, "k", "p"),
         run(4, 11, 14, "a", "z"),
     ];
-    e.keys.levels[0] = vec![r12.clone(), run(7, 12, 18, "a", "b")];
     e.indexes = vec![
         IndexTreeEntry {
             index: I9,
             state: IndexTreeState::Backfilled,
-            tree: LsmTree::default(),
+            tree: LsmTree {
+                levels: vec![vec![r12.clone()]],
+            },
         },
         IndexTreeEntry {
             index: I11,
@@ -636,7 +634,7 @@ fn edit_apply_goldens_add_l0_runs() {
     assert_eq!(m, with_lsm(e));
     // At `replay_from` exactly with every run named: the counters move, the runs do not.
     let m = applied(&add(
-        vec![(LsmTreeKind::Keys, run(7, 12, 18, "a", "b"))],
+        vec![(LsmTreeKind::Rows, run(3, 15, 20, "k", "p"))],
         20,
         Vec::new(),
     ));
@@ -777,16 +775,17 @@ fn edit_apply_goldens_apply_level_edit() {
     let mut e = lsm_base();
     e.rows.levels[0][0] = r18;
     assert_eq!(m, with_lsm(e));
-    // A trivial move of the key tree's 7 to level 2: the tree grows to three levels; emptied
+    // A trivial move of run 4 to level 2: the tree grows to three levels; emptied
     // trailing levels are dropped.
     let m = applied(&level_edit(
-        LsmTreeKind::Keys,
-        vec![(0, 7)],
+        LsmTreeKind::Rows,
+        vec![(0, 4)],
         2,
-        vec![run(7, 12, 18, "a", "b")],
+        vec![run(4, 11, 14, "a", "z")],
     ));
     let mut e = lsm_base();
-    e.keys.levels = vec![Vec::new(), Vec::new(), vec![run(7, 12, 18, "a", "b")]];
+    e.rows.levels[0] = vec![run(3, 15, 20, "k", "p")];
+    e.rows.levels.push(vec![run(4, 11, 14, "a", "z")]);
     assert_eq!(m, with_lsm(e));
     let m = applied(&level_edit(
         LsmTreeKind::Rows,

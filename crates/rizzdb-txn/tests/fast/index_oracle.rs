@@ -233,7 +233,7 @@ fn all_four_index_families_match_scan_after_crash_snapshots_and_own_writes() {
         // 1. Freshly recovered snapshot: every index matches full table scan.
         let stats = check_engine_indexes_vs_scan(&recovered, seed ^ 1);
         assert_eq!(stats.tables_checked, 1, "{storage:?}: {stats:?}");
-        assert_eq!(stats.ordered_checked, 2, "{storage:?}: {stats:?}");
+        assert_eq!(stats.ordered_checked, 3, "{storage:?}: {stats:?}");
         assert_eq!(stats.bitmap_checked, 2, "{storage:?}: {stats:?}");
         assert_eq!(stats.json_bitmap_checked, 1, "{storage:?}: {stats:?}");
         assert_eq!(stats.fulltext_checked, 1, "{storage:?}: {stats:?}");
@@ -278,7 +278,7 @@ fn all_four_index_families_match_scan_after_crash_snapshots_and_own_writes() {
         assert_eq!(old_stats.bitmap_checked, 2);
         assert_eq!(old_stats.json_bitmap_checked, 1);
         assert_eq!(old_stats.fulltext_checked, 1);
-        assert_eq!(old_stats.ordered_checked, 2);
+        assert_eq!(old_stats.ordered_checked, 3);
         drop(old_snap);
 
         let new_stats = check_engine_indexes_vs_scan(&recovered, seed ^ 3);
@@ -318,7 +318,7 @@ fn all_four_index_families_match_scan_after_crash_snapshots_and_own_writes() {
         )
         .unwrap();
         let rw_stats = check_txn_indexes_vs_scan(&rw, seed ^ 4);
-        assert_eq!(rw_stats.ordered_checked, 2);
+        assert_eq!(rw_stats.ordered_checked, 3);
         assert_eq!(rw_stats.bitmap_checked, 2);
         assert_eq!(rw_stats.json_bitmap_checked, 1);
         assert_eq!(rw_stats.fulltext_checked, 1);

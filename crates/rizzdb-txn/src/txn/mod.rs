@@ -125,7 +125,7 @@ pub(crate) enum UndoEntry {
         prev: Option<(u32, RowId)>,
     },
     /// Removes a newly inserted key-existence dependency from `key_refs`.
-    KeyRefAdded((TableId, crate::conflict::KeyRefSpace, Key)),
+    KeyRefAdded((TableId, rizzdb_core::IndexId, Key)),
     /// Rolls back one staged transactional DDL mutation (`ADR-0060`).
     Ddl(ddl::DdlUndoMark),
 }
@@ -178,7 +178,7 @@ pub struct Txn<'e> {
     indexes: rizzdb_index::ordered::TxnIndexes,
     /// Cross-table key-existence assertions recorded by `assert_pk_exists` /
     /// `assert_unique_index_exists`, validated and recorded symmetrically at commit (ADR-0017).
-    pub(crate) key_refs: std::collections::BTreeSet<(TableId, crate::conflict::KeyRefSpace, Key)>,
+    pub(crate) key_refs: std::collections::BTreeSet<(TableId, rizzdb_core::IndexId, Key)>,
     /// Transaction-private staged DDL overlay (`None` for DML-only transactions; `ADR-0060`).
     staged_ddl: Option<Box<ddl::StagedCatalog>>,
     /// Nested savepoint stack; empty whenever no savepoint is active.
@@ -695,7 +695,7 @@ impl<'e> Txn<'e> {
 
     /// Whether this transaction has any buffered or spilled writes for `t`.
     #[inline]
-    pub(super) fn has_writes_for_table(&self, t: TableId) -> bool {
+    pub(crate) fn has_writes_for_table(&self, t: TableId) -> bool {
         self.writes.keys().any(|(wt, _)| *wt == t)
             || self.spilled.as_ref().is_some_and(|s| s.has_table(t))
     }
@@ -718,7 +718,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Whether `(t, id)` has an active (non-cancelled) write in memory or on disk.
-    pub(super) fn has_write(&self, t: TableId, id: RowId) -> Result<bool> {
+    pub(crate) fn has_write(&self, t: TableId, id: RowId) -> Result<bool> {
         if let Some(op) = self.writes.get(&(t, id)) {
             return Ok(!matches!(op, WriteOp::Cancelled));
         }
@@ -1295,6 +1295,7 @@ mod loom_tests {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(rizzdb_core::IndexId::ZERO),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -1373,8 +1374,8 @@ mod loom_tests {
             let mut table = ConflictTable::default();
             table.record(
                 Timestamp::new(2),
-                [(T, id(0), Some(Key::from_bytes(&[0])))],
-                [],
+                [(T, id(0))],
+                [(T, rizzdb_core::IndexId::ZERO, Key::from_bytes(&[0]))],
             );
             visible.store(2, Ordering::Release);
             let section = Arc::new(Mutex::new(table));

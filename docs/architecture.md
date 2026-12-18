@@ -105,10 +105,12 @@ order matches logical order ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-
   Columns carry stable `ColumnId`s independent of positional display order. Adding, dropping, or
   renaming columns records a catalog version change without rewriting existing run files.
 - **Keys and row identity ([ADR-0025](adr/0025-encoded-keys-and-composite-primary-keys.md),
-  [ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)):**
+  [ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md),
+  [ADR-0090](adr/0090-consolidate-primary-key-onto-ordered-unique.md)):**
   Every row receives a monotonic per-table `RowId` sequence. Primary keys (single or composite, up
-  to 16 columns) are encoded into order-preserving byte keys in `Tree::Keys`. Tables without a
-  primary key omit `Tree::Keys` and address rows directly by `RowId`.
+  to 16 columns) are stored as a catalog-owned ordered unique index (`TableDef::primary_key_index`,
+  `Tree::Index(pk_id)`). Tables without a primary key have `primary_key_index: None` and address
+  rows directly by `RowId`.
 
 ## 4. Transaction & MVCC Core
 
@@ -207,7 +209,7 @@ flowchart LR
     commit["Published Commit Stream"] --> mem["Active Memtable (Delta Log / KeyLog)"]
     commit --> segDeltas["Bounded Index Deltas (Bitmap, JSON Path, Full-Text)"]
 
-    subgraph TableTrees["Per-Table LSM Trees (Rows, optional Keys, Ordered Indexes)"]
+    subgraph TableTrees["Per-Table LSM Trees (Rows and Ordered Indexes)"]
         mem -->|"freeze"| frozen["Frozen Memtables"]
         frozen -->|"flush"| l0["L0 Runs (newest-first, disjoint ts)"]
         l0 -->|"leveled compaction"| l16["L1..L6 Runs (key-sorted, disjoint keys)"]
@@ -225,11 +227,12 @@ flowchart LR
 
 - `Tree::Rows` — `RowId.sequence` → versioned row image (or partial-column patch,
   [ADR-0027](adr/0027-partial-column-update-records.md)).
-- `Tree::Keys` — encoded primary key → `RowId.sequence` (present when the table has a primary key).
-- `Tree::Index(id)` — ordered secondary index entries (`encoded_tuple || seq` → `RowId.sequence`,
-  [ADR-0029](adr/0029-ordered-secondary-indexes-as-table-trees.md)).
+- `Tree::Index(id)` — ordered index entries (`encoded_tuple || seq` → `RowId.sequence`,
+  [ADR-0029](adr/0029-ordered-secondary-indexes-as-table-trees.md)), used for both the table's
+  primary-key ordered unique index (`TableDef::primary_key_index`,
+  [ADR-0090](adr/0090-consolidate-primary-key-onto-ordered-unique.md)) and ordered secondary indexes.
 
-Each tree spans an active memtable (delta log for `Rows`; `KeyLog` for `Keys`/`Index`), frozen
+Each tree spans an active memtable (delta log for `Rows`; `KeyLog` for `Index`), frozen
 memtables awaiting flush, and 7 on-disk levels (`L0`–`L6`):
 
 - **L0** stores runs newest-first with disjoint timestamp ranges.
@@ -253,7 +256,7 @@ flowchart TD
     overlay -->|"hit (insert/update/delete)"| own["Return Txn own write or tombstone"]
     overlay -->|"miss"| path{"Access Path"}
 
-    path -->|"PK / Ordered Index"| keyResolve["Tree::Keys or Tree::Index — resolve RowId at commit_ts ≤ read_ts"]
+    path -->|"PK / Ordered Index"| keyResolve["Tree::Index — resolve RowId at commit_ts ≤ read_ts"]
     path -->|"Bitmap / FTS / JSON Bitmap"| idxResolve["RoaringBitmap candidates + MVCC commit overlay"]
     path -->|"Table Scan"| rowScan["Scan Tree::Rows (overlap-only merge for Column runs)"]
 
@@ -275,7 +278,7 @@ soon as all requested projected columns are resolved against a base row version.
 
 ### Row Runs vs. Column-Primary Runs
 
-- **Row, Key, and Ordered-Index Runs ([ADR-0014](adr/0014-lsm-row-store.md)):**
+- **Row and Ordered-Index Runs ([ADR-0014](adr/0014-lsm-row-store.md), [ADR-0090](adr/0090-consolidate-primary-key-onto-ordered-unique.md)):**
   16 KiB data blocks with key-prefix compression + LZ4 (Format 3) or tuple-prefix + zigzag delta +
   LZ4 (Format 4), per-block CRC-32C trailers, and per-run XXH64 Bloom filters (10 bits/key). Block
   indexes, Bloom filters, and format-2 group directories are served through `BlockCache` (evictable
@@ -301,14 +304,14 @@ soon as all requested projected columns are resolved against a base row version.
 
 ### Direct-Run Bulk Load
 
-For empty, unindexed LSM tables (`Row` or `Column`), `Engine::bulk_load` encodes incoming batches in
-parallel across `Executor` workers directly into deep (`L6`) `Rows` and `Keys` runs at `load_ts =
-t0 + 1`, installs them in one atomic manifest edit under `BULK_GATE`, and advances the WAL
-watermark without per-row WAL or L0 compaction amplification
-([ADR-0051](adr/0051-direct-run-bulk-load-and-executor-based-parallel.md)). Callers can require
-all-or-nothing `BulkLoadMode::DirectOnly` or allow `BulkLoadMode::BestEffort` fallback to
-WAL-logged 5,000-row MVCC batches when a table is non-empty, indexed, or racing a concurrent writer
-or backup hold.
+For empty LSM tables (`Row` or `Column`) with no secondary indexes, `Engine::bulk_load` encodes
+incoming batches in parallel across `Executor` workers directly into deep (`L6`) `Rows` and
+primary-key `Tree::Index(pk_id)` runs at `load_ts = t0 + 1`, installs them in one atomic manifest
+edit under `BULK_GATE`, and advances the WAL watermark without per-row WAL or L0 compaction
+amplification ([ADR-0051](adr/0051-direct-run-bulk-load-and-executor-based-parallel.md)). Callers
+can require all-or-nothing `BulkLoadMode::DirectOnly` or allow `BulkLoadMode::BestEffort` fallback
+to WAL-logged 5,000-row MVCC batches when a table is non-empty, has secondary indexes, or is racing
+a concurrent writer or backup hold.
 
 ## 6. Secondary Indexes & Search
 

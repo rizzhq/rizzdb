@@ -1566,7 +1566,6 @@ impl SelectPlan {
             Read::Points(keys) => {
                 Box::new(std::iter::once(storage.pk_points(t.table, &keys, columns)))
             }
-            Read::Pk(range, keep) => storage.pk_range(t.table, &range, &keep, columns)?,
             Read::Index(i, ranges, keep) => storage.index_ranges(i, &ranges, &keep, columns)?,
             // An index that stopped covering the snapshot since the choice: the scan reads
             // the same rows.
@@ -2315,7 +2314,7 @@ fn declared(c: Column, t: DataType) -> Result<Column> {
 #[allow(clippy::too_many_arguments)]
 fn stop_read(
     t: &TableSource,
-    index: Option<rizzdb_core::IndexId>,
+    index: rizzdb_core::IndexId,
     ranges: &[rizzdb_core::KeyRange],
     stop: &crate::access::Stop,
     columns: &[ColumnId],

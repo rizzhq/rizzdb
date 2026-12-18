@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-16
 amended-by: [ADR-0041]
 note: "(Phase 23); amended in Phase 29a (another format is `UnsupportedFormat`); (Phase 29c: the ordered core in `rizzdb-index`)"
-issues: [ISS-mstp]
+issues: [ISS-mstp, ISS-mbzj]
 ---
 
 # ADR-0029 — Ordered secondary indexes as trees of the table
@@ -221,3 +221,6 @@ pushes down `ORDER BY ... LIMIT` on a nullable index column only when the scan d
 byte-encoded `NULL` placement matches the requested `NULLS FIRST`/`NULLS LAST` (`NOT NULL` index
 and primary-key columns match both).
 
+### 2026-12-18, ISS-mbzj
+
+Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), every keyed table's primary key now uses the same `Tree::Index(IndexId)` ordered unique index machinery (`TableDef::primary_key_index`). `IndexDef::validate` permits the table's own primary-key index while continuing to reject user-created indexes duplicating the primary key, `TableReader` and `ConflictTable` unify PK and ordered-index paths, and `rizzdb-lsm` adds zero-allocation `prefix_probe` / `multi_prefix_probe` for point/uniqueness probes without constructing a `MergeCursor`.
