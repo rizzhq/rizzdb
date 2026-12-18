@@ -114,31 +114,32 @@ fn charge_estimates_the_decoded_size() {
             }),
         ),
     );
+    let idx_tree = Tree::Index(rizzdb_core::IndexId::ZERO);
     let ints: Vec<_> = (0..2_000i64)
         .map(|n| {
-            (
-                Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)])
-                    .unwrap()
-                    .as_bytes()
-                    .to_vec(),
-                Some(encode_owner_value(n as u64).to_vec()),
-            )
+            let mut key = Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)])
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            key.extend_from_slice(&(n as u64).to_be_bytes());
+            (key, Some(encode_owner_value(n as u64).to_vec()))
         })
         .collect();
-    check("int keys", &measure(Tree::Keys, &ints));
+    check("int keys", &measure(idx_tree, &ints));
     let texts: Vec<_> = (0..2_000u64)
         .map(|n| {
-            let key = Key::encode_typed(
+            let mut key = Key::encode_typed(
                 &[DataType::Text],
                 &[Value::text(&format!("user-{n:08}@example.org"))],
             )
             .unwrap()
             .as_bytes()
             .to_vec();
+            key.extend_from_slice(&n.to_be_bytes());
             (key, (n % 5 != 0).then(|| encode_owner_value(n).to_vec()))
         })
         .collect();
-    check("text keys", &measure(Tree::Keys, &texts));
+    check("text keys", &measure(idx_tree, &texts));
 }
 
 /// A column block's fixed charge is an upper bound of what it holds once every row is

@@ -42,7 +42,7 @@ const NULL_MARK: u8 = 0x00;
 /// The prefix of a present value in a nullable index column.
 const PRESENT: u8 = 0x01;
 /// Bytes of the `RowId.sequence` suffix of an index entry.
-const ROW_SUFFIX: usize = 8;
+pub const ROW_SUFFIX: usize = 8;
 
 /// Maximum encoded byte length of a stored primary key or ordered-index entry (`ADR-0025`).
 ///

@@ -16,7 +16,7 @@ use rizzdb_lsm::key::row_key;
 use rizzdb_lsm::memtable::MemSchema;
 use rizzdb_lsm::{
     Levels, MergeCursor, RevMergeCursor, RunValue, Tree, multi_point_read_projected_with_cache,
-    point_read,
+    multi_prefix_probe, prefix_probe,
 };
 
 use crate::authority::assert_outside_commit_section;
@@ -67,6 +67,7 @@ impl<S: ColumnChunks> ChunkedRead for ColumnRead<S> {
         Ok(ReadChunk {
             fetched: Fetched::Columns(chunk.batch),
             examined_through: chunk.examined_through,
+            examined_key: None,
             more: chunk.more,
         })
     }
@@ -281,17 +282,27 @@ impl LsmAuthority {
         })
     }
 
-    /// Walks at most `max` keys of `range` after `after` (exclusive) in the key tree of
-    /// `root`, giving each visible key and its owner's sequence to `owner`. Returns the last
-    /// key walked when keys of the range may remain (`None`: the range is done).
-    fn walk_owners(
+    /// Walks at most `max` entries of `range` after `after` (exclusive) in ordered index tree
+    /// `index` of `root`, giving each visible entry key and its owner's sequence to `owner`.
+    /// Returns the last entry key walked when entries of the range may remain (`None`: the range
+    /// is done).
+    fn walk_index_owners(
         root: &LsmRoot,
+        index: rizzdb_core::IndexId,
         ts: Timestamp,
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
         mut owner: impl FnMut(&[u8], u64),
     ) -> Result<Option<Vec<u8>>> {
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if range.is_empty() {
+            return Ok(None);
+        }
         let upper = bound_key(range.upper.as_ref());
         let below_upper = |k: &[u8]| match upper {
             Bound::Included(u) => k <= u,
@@ -303,17 +314,17 @@ impl LsmAuthority {
             None => bound_key(range.lower.as_ref()),
         };
         let mut cursor = if root.frozen.is_empty() {
-            if let Some(log) = root.mem.log(Tree::Keys) {
+            if let Some(log) = root.mem.log(tree) {
                 let mem = [rizzdb_lsm::Mem::Keys(log)];
-                MergeCursor::with_bounds(&mem, root.version.keys(), from, upper)?
+                MergeCursor::with_bounds(&mem, levels, from, upper)?
             } else {
-                MergeCursor::with_bounds(&[], root.version.keys(), from, upper)?
+                MergeCursor::with_bounds(&[], levels, from, upper)?
             }
         } else {
-            MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?
+            MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?
         };
         let mut walked = 0;
-        let mut key_buf: Vec<u8> = Vec::with_capacity(32);
+        let mut key_buf: Vec<u8> = Vec::with_capacity(40);
         while walked < max {
             let Some(version) = cursor.next_key_into(ts, &mut key_buf)? else {
                 return Ok(None);
@@ -329,20 +340,33 @@ impl LsmAuthority {
         Ok(Some(key_buf))
     }
 
-    /// The key a chunk resumes after, from [`LsmAuthority::walk_owners`]' last key. A tree
-    /// key that is no key of the table is corruption (checked once per chunk).
-    fn resume_key(&self, last_key: Option<Vec<u8>>) -> Result<Option<Key>> {
+    /// The entry key a chunk resumes after, from [`LsmAuthority::walk_index_owners`]' last key.
+    fn resume_index_key(
+        &self,
+        index: rizzdb_core::IndexId,
+        last_key: Option<Vec<u8>>,
+    ) -> Result<Option<Key>> {
         let Some(last_key) = last_key.filter(|k| !k.is_empty()) else {
             return Ok(None);
         };
-        Some(Key::from_bytes(&last_key))
-            .filter(|key| key.decode(&self.def).is_some())
-            .ok_or_else(|| Error::StorageCorrupted {
+        if last_key.len() < 8 {
+            return Err(Error::StorageCorrupted {
                 file: format!("table {}", self.def.id),
                 offset: 0,
-                reason: "an undecodable primary key in the key tree".to_owned(),
-            })
-            .map(Some)
+                reason: format!("index {} entry shorter than 8-byte row suffix", index.get()),
+            });
+        }
+        if self.def.primary_key_index == Some(index) {
+            let pk = Key::from_bytes(&last_key[..last_key.len() - 8]);
+            if pk.decode(&self.def).is_none() {
+                return Err(Error::StorageCorrupted {
+                    file: format!("table {}", self.def.id),
+                    offset: 0,
+                    reason: "an undecodable primary key in the primary-key index".to_owned(),
+                });
+            }
+        }
+        Ok(Some(Key::from_bytes(&last_key)))
     }
 
     /// The rows of `seqs` (key order) as `columns`: those the row cache gave (`cached`, per
@@ -577,25 +601,32 @@ impl LsmAuthority {
         Ok(crate::chunked::shape(rows, projection, &[]))
     }
 
-    /// The owner of `key` visible at `ts` in `root`.
-    fn owner_in(root: &LsmRoot, key: &[u8], ts: Timestamp) -> Result<Option<u64>> {
-        let found = if root.frozen.is_empty() {
-            if let Some(log) = root.mem.log(Tree::Keys) {
+    /// The owner of `prefix` in ordered index `index` visible at `ts` in `root`, via fast
+    /// zero-cursor [`prefix_probe`].
+    fn index_owner_in(
+        root: &LsmRoot,
+        index: rizzdb_core::IndexId,
+        prefix: &[u8],
+        ts: Timestamp,
+    ) -> Result<Option<u64>> {
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if root.frozen.is_empty() {
+            if let Some(log) = root.mem.log(tree) {
                 let mem = [rizzdb_lsm::Mem::Keys(log)];
-                point_read(&mem, root.version.keys(), key, ts)?
+                prefix_probe(&mem, levels, prefix, ts)
             } else {
-                point_read(&[], root.version.keys(), key, ts)?
+                prefix_probe(&[], levels, prefix, ts)
             }
         } else {
-            point_read(&root.key_mems(), root.version.keys(), key, ts)?
-        };
-        Ok(match found {
-            Some((_, Some(RunValue::Owner(seq)))) => Some(seq),
-            _ => None,
-        })
+            prefix_probe(&root.log_mems(tree), levels, prefix, ts)
+        }
     }
 
-    /// A key-tree entry without its row at `ts`: `SnapshotTooOld` if the reader is below the
+    /// An index entry without its row at `ts`: `SnapshotTooOld` if the reader is below the
     /// horizon loaded **after** the miss (its pin was excluded; review 13b-2.7), else
     /// corruption.
     fn missing_row(&self, ts: Timestamp, key: &Key, seq: u64) -> Error {
@@ -627,7 +658,7 @@ impl LsmAuthority {
         Error::StorageCorrupted {
             file: format!("table {}", self.def.name),
             offset: 0,
-            reason: format!("key tree names row {seq}, which has no row at {ts}"),
+            reason: format!("index tree names row {seq}, which has no row at {ts}"),
         }
     }
 }
@@ -676,22 +707,32 @@ impl TableReader for LsmAuthority {
         Self::row_in(&root, id.sequence, ts)
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
+    fn index_get(
+        &self,
+        ts: Timestamp,
+        index: rizzdb_core::IndexId,
+        prefix: &Key,
+    ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
-        let key_bytes = key.as_bytes();
-        if let Some(hit) = self.row_cache.get(key_bytes, ts) {
+        let is_pk = self.def.primary_key_index == Some(index);
+        let key_bytes = prefix.as_bytes();
+        if is_pk && let Some(hit) = self.row_cache.get(key_bytes, ts) {
             return Ok(Some(hit));
         }
-        let wgen = self.write_gen.load(Ordering::Acquire);
+        let wgen = if is_pk {
+            self.write_gen.load(Ordering::Acquire)
+        } else {
+            0
+        };
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
+        let Some(seq) = Self::index_owner_in(&root, index, key_bytes, ts)? else {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
             Some(row) => {
                 let rid = row_id(seq);
-                if self.row_cache.enabled() && (wgen & 1) == 0 {
+                if is_pk && self.row_cache.enabled() && (wgen & 1) == 0 {
                     let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
                     if ts >= applied {
                         self.row_cache.insert_if_clean(
@@ -706,36 +747,43 @@ impl TableReader for LsmAuthority {
                 }
                 Ok(Some((rid, row)))
             }
-            None => Err(self.missing_row(ts, key, seq)),
+            None => Err(self.missing_row(ts, prefix, seq)),
         }
     }
 
-    fn get_by_key_projected(
+    fn index_get_projected(
         &self,
         ts: Timestamp,
-        key: &Key,
+        index: rizzdb_core::IndexId,
+        prefix: &Key,
         slots: &[usize],
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
-        let key_bytes = key.as_bytes();
+        let is_pk = self.def.primary_key_index == Some(index);
+        let key_bytes = prefix.as_bytes();
         // A RowCache hit returns the Arc-backed Row in O(1) with zero decoding.
-        if let Some(hit) = self.row_cache.get(key_bytes, ts) {
+        if is_pk && let Some(hit) = self.row_cache.get(key_bytes, ts) {
             return Ok(Some(hit));
         }
-        let wgen = self.write_gen.load(Ordering::Acquire);
+        let wgen = if is_pk {
+            self.write_gen.load(Ordering::Acquire)
+        } else {
+            0
+        };
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, key_bytes, ts)? else {
+        let Some(seq) = Self::index_owner_in(&root, index, key_bytes, ts)? else {
             return Ok(None);
         };
         // When RowCache is enabled and this is a current-snapshot read on a row-primary table
         // (or a full-row read on a column-primary table), load the full row once so subsequent
         // reads hit the O(1) RowCache. For partial projections on a column-primary table, read
         // only the requested column chunks instead of every column.
-        let fills_row_cache = self.def.storage != rizzdb_core::TableStorage::Column
-            || self
-                .def
-                .live_columns()
-                .all(|(c, _)| slots.contains(&c.index()));
+        let fills_row_cache = is_pk
+            && (self.def.storage != rizzdb_core::TableStorage::Column
+                || self
+                    .def
+                    .live_columns()
+                    .all(|(c, _)| slots.contains(&c.index())));
         if fills_row_cache && self.row_cache.enabled() && (wgen & 1) == 0 {
             let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
             if ts >= applied {
@@ -752,83 +800,18 @@ impl TableReader for LsmAuthority {
                         );
                         Ok(Some((rid, row)))
                     }
-                    None => Err(self.missing_row(ts, key, seq)),
+                    None => Err(self.missing_row(ts, prefix, seq)),
                 };
             }
         }
         match Self::row_in_projected(&root, seq, ts, slots)? {
             Some(row) => Ok(Some((row_id(seq), row))),
-            None => Err(self.missing_row(ts, key, seq)),
+            None => Err(self.missing_row(ts, prefix, seq)),
         }
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
-        assert_outside_commit_section();
-        let key_bytes = key.as_bytes();
-        if let Some((id, _)) = self.row_cache.get(key_bytes, ts) {
-            return Ok(Some(id));
-        }
-        let root = self.load();
-        Ok(Self::owner_in(&root, key_bytes, ts)?.map(row_id))
-    }
-
-    fn key_owners(&self, ts: Timestamp, keys: &[Key]) -> Result<Vec<Option<RowId>>> {
-        assert_outside_commit_section();
-        let mut out = vec![None; keys.len()];
-        let mut misses = Vec::with_capacity(keys.len());
-        for (i, key) in keys.iter().enumerate() {
-            if let Some((id, _)) = self.row_cache.get(key.as_bytes(), ts) {
-                out[i] = Some(id);
-            } else {
-                misses.push(i);
-            }
-        }
-        if misses.is_empty() {
-            return Ok(out);
-        }
-        let root = self.load();
-        if misses.len() == 1 {
-            let idx = misses[0];
-            out[idx] = Self::owner_in(&root, keys[idx].as_bytes(), ts)?.map(row_id);
-            return Ok(out);
-        }
-        misses.sort_unstable_by(|&a, &b| keys[a].as_bytes().cmp(keys[b].as_bytes()));
-        let mut unique: Vec<&[u8]> = Vec::with_capacity(misses.len());
-        let mut group_of: Vec<usize> = Vec::with_capacity(misses.len());
-        for &m in &misses {
-            let kb = keys[m].as_bytes();
-            if unique.last().copied() != Some(kb) {
-                unique.push(kb);
-            }
-            group_of.push(unique.len() - 1);
-        }
-        let mut found = Vec::new();
-        if root.frozen.is_empty() {
-            if let Some(log) = root.mem.log(Tree::Keys) {
-                let mem = [rizzdb_lsm::Mem::Keys(log)];
-                rizzdb_lsm::multi_point_read(&mem, root.version.keys(), &unique, ts, &mut found)?;
-            } else {
-                rizzdb_lsm::multi_point_read(&[], root.version.keys(), &unique, ts, &mut found)?;
-            }
-        } else {
-            rizzdb_lsm::multi_point_read(
-                &root.key_mems(),
-                root.version.keys(),
-                &unique,
-                ts,
-                &mut found,
-            )?;
-        }
-        for (m, u) in misses.into_iter().zip(group_of) {
-            if let Some((_, Some(RunValue::Owner(seq)))) = found[u] {
-                out[m] = Some(row_id(seq));
-            }
-        }
-        Ok(out)
-    }
-
-    /// ADR-0029 decision 3: one root; the merged index tree from `prefix`, runs
-    /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
+    /// ADR-0029 decision 3 & ADR-0090: one root; probes the ordered-index tree (including PK)
+    /// directly via [`prefix_probe`] with Bloom-filter pruning and zero cursor allocation.
     fn index_probe(
         &self,
         ts: Timestamp,
@@ -836,23 +819,79 @@ impl TableReader for LsmAuthority {
         prefix: &Key,
     ) -> Result<Option<RowId>> {
         assert_outside_commit_section();
+        let key_bytes = prefix.as_bytes();
+        if self.def.primary_key_index == Some(index)
+            && let Some((id, _)) = self.row_cache.get(key_bytes, ts)
+        {
+            return Ok(Some(id));
+        }
+        let root = self.load();
+        Ok(Self::index_owner_in(&root, index, key_bytes, ts)?.map(row_id))
+    }
+
+    fn index_probes(
+        &self,
+        ts: Timestamp,
+        index: rizzdb_core::IndexId,
+        prefixes: &[Key],
+    ) -> Result<Vec<Option<RowId>>> {
+        assert_outside_commit_section();
+        let is_pk = self.def.primary_key_index == Some(index);
+        let mut out = vec![None; prefixes.len()];
+        let mut misses = Vec::with_capacity(prefixes.len());
+        if is_pk {
+            for (i, key) in prefixes.iter().enumerate() {
+                if let Some((id, _)) = self.row_cache.get(key.as_bytes(), ts) {
+                    out[i] = Some(id);
+                } else {
+                    misses.push(i);
+                }
+            }
+        } else {
+            misses.extend(0..prefixes.len());
+        }
+        if misses.is_empty() {
+            return Ok(out);
+        }
         let root = self.load();
         let tree = Tree::Index(index);
         let levels = root
             .version
             .get(tree)
             .ok_or(Error::UnknownIndex { index })?;
-        let p = prefix.as_bytes();
-        let mut cursor = MergeCursor::with_prefix(&root.log_mems(tree), levels, p)?;
-        while let Some(kv) = cursor.next_key(ts)? {
-            if !kv.key.starts_with(p) {
-                break;
+        if misses.len() == 1 {
+            let idx = misses[0];
+            out[idx] =
+                Self::index_owner_in(&root, index, prefixes[idx].as_bytes(), ts)?.map(row_id);
+            return Ok(out);
+        }
+        misses.sort_unstable_by(|&a, &b| prefixes[a].as_bytes().cmp(prefixes[b].as_bytes()));
+        let mut unique: Vec<&[u8]> = Vec::with_capacity(misses.len());
+        let mut group_of: Vec<usize> = Vec::with_capacity(misses.len());
+        for &m in &misses {
+            let kb = prefixes[m].as_bytes();
+            if unique.last().copied() != Some(kb) {
+                unique.push(kb);
             }
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                return Ok(Some(row_id(*seq)));
+            group_of.push(unique.len() - 1);
+        }
+        let mut found = Vec::new();
+        if root.frozen.is_empty() {
+            if let Some(log) = root.mem.log(tree) {
+                let mem = [rizzdb_lsm::Mem::Keys(log)];
+                multi_prefix_probe(&mem, levels, &unique, ts, &mut found)?;
+            } else {
+                multi_prefix_probe(&[], levels, &unique, ts, &mut found)?;
+            }
+        } else {
+            multi_prefix_probe(&root.log_mems(tree), levels, &unique, ts, &mut found)?;
+        }
+        for (m, u) in misses.into_iter().zip(group_of) {
+            if let Some(seq) = found[u] {
+                out[m] = Some(row_id(seq));
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// One root; at most `max` keys of the merged index tree walked from `after` (or the range's
@@ -982,89 +1021,6 @@ impl TableReader for LsmAuthority {
             let key = Key::from_bytes(&kv.key);
             if !range.contains(&key) {
                 break; // below the lower bound (the walk starts inside the range)
-            }
-            walked += 1;
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                chunk.entries.push((key.clone(), row_id(*seq)));
-            }
-            chunk.last = Some(key);
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-        }
-        Ok(chunk)
-    }
-
-    fn key_entries(
-        &self,
-        ts: Timestamp,
-        range: &rizzdb_core::KeyRange,
-        after: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        if range.is_empty() {
-            return Ok(chunk);
-        }
-        let root = self.load();
-        let from = match after {
-            Some(key) => Bound::Excluded(key.as_bytes()),
-            None => bound_key(range.lower.as_ref()),
-        };
-        let upper = bound_key(range.upper.as_ref());
-        let mut cursor =
-            MergeCursor::with_bounds(&root.key_mems(), root.version.keys(), from, upper)?;
-        let mut key_buf = Vec::new();
-        let mut last_key_buf = Vec::new();
-        let mut walked = 0;
-        let limit = max.max(1);
-        while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
-            if !in_upper_bound(&range.upper, &key_buf) {
-                break;
-            }
-            walked += 1;
-            if let Some((_, Some(RunValue::Owner(seq)))) = version {
-                chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
-            }
-            std::mem::swap(&mut last_key_buf, &mut key_buf);
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-        }
-        if walked > 0 {
-            chunk.last = Some(Key::from_bytes(&last_key_buf));
-        }
-        Ok(chunk)
-    }
-
-    fn key_entries_rev(
-        &self,
-        ts: Timestamp,
-        range: &rizzdb_core::KeyRange,
-        before: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        if range.is_empty() {
-            return Ok(chunk);
-        }
-        let root = self.load();
-        let lower = bound_key(range.lower.as_ref());
-        let upper = match before {
-            Some(key) => Bound::Excluded(key.as_bytes()),
-            None => bound_key(range.upper.as_ref()),
-        };
-        let mut cursor = RevMergeCursor::new(&root.key_mems(), root.version.keys(), lower, upper)?;
-        let mut walked = 0;
-        let limit = max.max(1);
-        while let Some(kv) = cursor.prev_key(ts)? {
-            let key = Key::from_bytes(&kv.key);
-            if !range.contains(&key) {
-                break;
             }
             walked += 1;
             if let Some(RunValue::Owner(seq)) = kv.visible() {
@@ -1279,13 +1235,14 @@ impl TableReader for LsmAuthority {
         )?)))
     }
 
-    fn key_range<'a>(
+    fn index_range<'a>(
         &'a self,
         ts: Timestamp,
+        index: rizzdb_core::IndexId,
         range: &'a KeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        crate::chunked::key_range(self, ts, range, projection)
+        crate::chunked::index_range(self, ts, index, range, projection)
     }
 
     fn scan_rows_filtered<'a>(
@@ -1413,6 +1370,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
             return Ok(crate::table::ReadChunk {
                 fetched: Fetched::Rows(Vec::new()),
                 examined_through: None,
+                examined_key: None,
                 more: false,
             });
         }
@@ -1455,6 +1413,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                 return Ok(crate::table::ReadChunk {
                     fetched: Fetched::Rows(rows),
                     examined_through: last,
+                    examined_key: None,
                     more: false,
                 });
             };
@@ -1472,6 +1431,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
         Ok(crate::table::ReadChunk {
             fetched: Fetched::Rows(rows),
             examined_through: last,
+            examined_key: None,
             more: true,
         })
     }
@@ -1530,6 +1490,7 @@ impl ChunkedRead for LsmRowScan<'_> {
             return Ok(crate::table::ReadChunk {
                 fetched: crate::chunked::shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
+                examined_key: None,
                 more: false,
             });
         }
@@ -1549,6 +1510,7 @@ impl ChunkedRead for LsmRowScan<'_> {
                 Some(self.blob_reader.as_ref()),
             )?,
             examined_through: chunk.last,
+            examined_key: None,
             more: chunk.more,
         })
     }
@@ -1574,9 +1536,10 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         walk_rows(&mut cursor, &mut None, ts, range.until, max)
     }
 
-    fn key_chunk(
+    fn index_chunk(
         &self,
         ts: Timestamp,
+        index: rizzdb_core::IndexId,
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
@@ -1587,20 +1550,21 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         // One root for both trees (review 13b-6).
         let root = self.load();
         let mut chunk = crate::chunked::KeysChunk::default();
-        // Walk keys into a reusable buffer (zero Box<[u8]> allocations per key),
-        // satisfy warm hits via a single shard-batched, scan-resistant RowCache::get_batch call
+        // Walk index entries into a reusable buffer (zero Box<[u8]> allocations per entry),
+        // satisfy warm PK hits via a single shard-batched, scan-resistant RowCache::get_batch call
         // without touching row_tree, and batch-fetch only misses.
-        let use_cache = !self.row_cache.is_empty();
+        let use_cache = self.def.primary_key_index == Some(index) && !self.row_cache.is_empty();
         let mut keys_arena: Vec<u8> = Vec::new();
         let mut key_specs: Vec<(usize, usize, u64)> = Vec::new();
         let mut miss_seqs: Vec<u64> = Vec::new();
         let mut ascending = true;
         let mut prev_seq: Option<u64> = None;
-        let last_key = Self::walk_owners(&root, ts, range, after, max, |key, seq| {
-            if use_cache {
+        let last_key = Self::walk_index_owners(&root, index, ts, range, after, max, |key, seq| {
+            if use_cache && key.len() >= 8 {
+                let prefix = &key[..key.len() - 8];
                 let start = keys_arena.len();
-                let len = key.len();
-                keys_arena.extend_from_slice(key);
+                let len = prefix.len();
+                keys_arena.extend_from_slice(prefix);
                 key_specs.push((start, len, seq));
             } else {
                 if let Some(p) = prev_seq
@@ -1725,13 +1689,14 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 }
             }
         }
-        chunk.resume = self.resume_key(last_key)?;
+        chunk.resume = self.resume_index_key(index, last_key)?;
         Ok(chunk)
     }
 
-    fn key_chunk_columns(
+    fn index_chunk_columns(
         &self,
         ts: Timestamp,
+        index: rizzdb_core::IndexId,
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
@@ -1742,15 +1707,17 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         crate::chunked::check_chunk_max(max)?;
         let root = self.load();
         let mut seqs: Vec<u64> = Vec::new();
-        // The keys, for the row cache (as `key_chunk` reads it), when it holds rows.
+        // The PK prefixes, for the row cache (as `index_chunk` reads it), when it holds rows.
         let cached_rows = self.row_cache.len();
-        let use_cache = !columns.is_empty() && cached_rows > 0;
+        let use_cache =
+            self.def.primary_key_index == Some(index) && !columns.is_empty() && cached_rows > 0;
         let mut keys_arena: Vec<u8> = Vec::new();
         let mut key_specs: Vec<(usize, usize, u64)> = Vec::new();
-        let last_key = Self::walk_owners(&root, ts, range, after, max, |key, seq| {
-            if use_cache {
-                key_specs.push((keys_arena.len(), key.len(), seq));
-                keys_arena.extend_from_slice(key);
+        let last_key = Self::walk_index_owners(&root, index, ts, range, after, max, |key, seq| {
+            if use_cache && key.len() >= 8 {
+                let prefix = &key[..key.len() - 8];
+                key_specs.push((keys_arena.len(), prefix.len(), seq));
+                keys_arena.extend_from_slice(prefix);
             }
             seqs.push(seq);
         })?;
@@ -1759,13 +1726,14 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 row_ids: seqs.into_iter().map(row_id).collect(),
                 columns: Vec::new(),
             };
-            return Ok(Some((batch, self.resume_key(last_key)?)));
+            return Ok(Some((batch, self.resume_index_key(index, last_key)?)));
         }
         let mut cached: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
         // Mostly hits: cached rows skip the row tree. Mostly misses: one columnar fetch of all
         // is cheaper than pushing the misses value by value among the hits. A cache holding
         // fewer rows than half the keys cannot make the hits, so it is not asked.
         if use_cache
+            && key_specs.len() == seqs.len()
             && cached_rows.saturating_mul(2) >= seqs.len()
             && self
                 .row_cache
@@ -1774,7 +1742,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 >= seqs.len()
         {
             let batch = self.columns_mixed(&root, ts, def, columns, &seqs, &cached)?;
-            return Ok(Some((batch, self.resume_key(last_key)?)));
+            return Ok(Some((batch, self.resume_index_key(index, last_key)?)));
         }
         // The fetch is by ascending row id; the keys' owners need not ascend.
         let ascending = seqs.windows(2).all(|w| w[0] < w[1]);
@@ -1820,7 +1788,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 columns: batch.columns.iter().map(|c| c.gather(&rows)).collect(),
             }
         };
-        Ok(Some((batch, self.resume_key(last_key)?)))
+        Ok(Some((batch, self.resume_index_key(index, last_key)?)))
     }
 
     fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>> {

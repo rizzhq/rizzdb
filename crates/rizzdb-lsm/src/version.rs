@@ -427,6 +427,118 @@ impl Levels {
         Ok(None)
     }
 
+    /// Probes an ordered-index `Levels` for a live owner matching exact tuple `prefix` at `at`,
+    /// visiting level 0 newest first then every overlapping run of levels ≥ 1 (ADR-0090).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn probe_prefix(
+        &self,
+        prefix: &[u8],
+        hash: u64,
+        at: Timestamp,
+        dead_seqs: &mut Vec<u64>,
+    ) -> Result<Option<u64>> {
+        for run in &self.levels[0] {
+            if let Some(owner) = run.probe_prefix(prefix, hash, at, dead_seqs)? {
+                return Ok(Some(owner));
+            }
+        }
+        for l in 1..LEVELS {
+            let level = &self.levels[l];
+            if level.is_empty() {
+                continue;
+            }
+            let start = level.partition_point(|r| *r.props().max_key < *prefix);
+            for run in &level[start..] {
+                let min_key = &*run.props().min_key;
+                if min_key > prefix && !min_key.starts_with(prefix) {
+                    break;
+                }
+                if let Some(owner) = run.probe_prefix(prefix, hash, at, dead_seqs)? {
+                    return Ok(Some(owner));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Batched sorted prefix probe over an ordered-index `Levels`, visiting level 0 newest first
+    /// then each deeper level with cross-run parallel block prefetch (`ADR-0090`).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn multi_probe_prefix(
+        &self,
+        prefixes: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        dead_seqs: &mut [Vec<u64>],
+        out: &mut [Option<u64>],
+    ) -> Result<()> {
+        let pending = |out: &[Option<u64>]| -> Vec<usize> {
+            (0..prefixes.len()).filter(|k| out[*k].is_none()).collect()
+        };
+        for run in &self.levels[0] {
+            let p = pending(out);
+            if p.is_empty() {
+                return Ok(());
+            }
+            run.probe_prefixes_sorted(prefixes, hashes, &p, at, dead_seqs, out)?;
+        }
+        for l in 1..LEVELS {
+            let runs = &self.levels[l];
+            if runs.is_empty() {
+                continue;
+            }
+            let p = pending(out);
+            if p.is_empty() {
+                return Ok(());
+            }
+            let mut per_run: Vec<Vec<usize>> = vec![Vec::new(); runs.len()];
+            let mut r = 0;
+            for k in p {
+                let prefix = prefixes[k];
+                while r < runs.len() && *runs[r].props().max_key < *prefix {
+                    r += 1;
+                }
+                for (j, run) in runs.iter().enumerate().skip(r) {
+                    let min_key = &*run.props().min_key;
+                    if min_key > prefix && !min_key.starts_with(prefix) {
+                        break;
+                    }
+                    per_run[j].push(k);
+                }
+            }
+            let run_groups: Vec<(&Arc<RunHandle>, Vec<usize>)> = runs
+                .iter()
+                .zip(per_run)
+                .filter(|(_, g)| !g.is_empty())
+                .collect();
+            let parallel = run_groups.len() >= 2
+                && run_groups
+                    .iter()
+                    .any(|(run, _)| run.supports_parallel_reads());
+            if parallel {
+                RunHandle::probe_prefixes_multi_run(
+                    &run_groups,
+                    prefixes,
+                    hashes,
+                    at,
+                    dead_seqs,
+                    out,
+                )?;
+            } else {
+                for (run, group) in &run_groups {
+                    run.probe_prefixes_sorted(prefixes, hashes, group, at, dead_seqs, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Like [`Levels::get_value`], decoding only the requested column `slots`.
     ///
     /// # Errors
@@ -752,12 +864,13 @@ impl Levels {
     }
 }
 
-/// The trees every version lists first, in order ([`Tree::PRIMARY`]: rows, then keys).
+/// The trees every version lists first, in order ([`Tree::PRIMARY`]: rows).
 pub const PRIMARY_TREES: usize = Tree::PRIMARY.len();
 
 /// The runs of a table's trees: what a reader's root names besides the memtables — a list of
-/// trees with the row tree first and the primary-key tree second (both always present), each
-/// tree at most once; flush, compaction and install iterate it.
+/// trees with the row tree first (always present), followed by ordered-index trees by id
+/// (including the primary key index for keyed tables, ADR-0090), each tree at most once; flush,
+/// compaction and install iterate it.
 #[derive(Clone, Debug)]
 pub struct Version {
     trees: Vec<Levels>,
@@ -774,27 +887,16 @@ impl Version {
         )
     }
 
-    /// A version of the two primary trees.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `rows` is not a row tree, `keys` not a key tree, or their tables differ.
-    pub fn new(rows: Levels, keys: Levels) -> Self {
-        Self::from_trees(vec![rows, keys])
-    }
-
     /// A version of `trees`, in list order.
     ///
     /// # Panics
     ///
-    /// Panics unless the row tree is first and the key tree second, every tree is of one
-    /// table, and no tree is listed twice.
+    /// Panics unless the row tree is first, every tree is of one table, and no tree is listed
+    /// twice.
     pub fn from_trees(trees: Vec<Levels>) -> Self {
         assert!(
-            trees.len() >= PRIMARY_TREES
-                && trees[0].tree() == Tree::Rows
-                && trees[1].tree() == Tree::Keys,
-            "the row tree and the key tree first"
+            trees.len() >= PRIMARY_TREES && trees[0].tree() == Tree::Rows,
+            "the row tree first"
         );
         assert!(
             trees.iter().all(|t| t.table() == trees[0].table()),
@@ -876,8 +978,8 @@ impl Version {
         self
     }
 
-    /// This version with only the trees `keep` accepts (the row and key trees always stay; a
-    /// dropped index's tree leaves).
+    /// This version with only the trees `keep` accepts (the row tree always stays; a dropped
+    /// index's tree leaves).
     #[must_use]
     pub fn retain_trees(mut self, keep: impl Fn(Tree) -> bool) -> Self {
         let mut i = 0;
@@ -892,12 +994,6 @@ impl Version {
     #[inline]
     pub fn rows(&self) -> &Levels {
         &self.trees[0]
-    }
-
-    /// The key tree.
-    #[inline]
-    pub fn keys(&self) -> &Levels {
-        &self.trees[1]
     }
 
     /// The handle of run `id` in any tree.

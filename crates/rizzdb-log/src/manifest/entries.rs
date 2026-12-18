@@ -88,11 +88,9 @@ pub struct LsmEntry {
     pub live_bytes: u64,
     /// The row tree.
     pub rows: LsmTree,
-    /// The key tree.
-    pub keys: LsmTree,
-    /// The trees of the table's ordered indexes, by id (ADR-0029 decision 1). The
-    /// entry lists exactly the ordered indexes of the table that are not dropped; one created
-    /// above `replay_from` may be missing (replay adds it).
+    /// The trees of the table's ordered indexes (including its primary-key index if keyed;
+    /// `ADR-0029`, `ADR-0090`), by id. The entry lists exactly the ordered indexes of the table
+    /// that are not dropped; one created above `replay_from` may be missing (replay adds it).
     pub indexes: Vec<IndexTreeEntry>,
 }
 
@@ -136,15 +134,9 @@ impl IndexTreeState {
 }
 
 impl LsmEntry {
-    /// The table's trees in list order: the row tree, the key tree, then the index trees by
-    /// id.
+    /// The table's trees in list order: the row tree, then the index trees by id.
     pub fn trees(&self) -> impl Iterator<Item = (LsmTreeKind, &LsmTree)> {
-        [
-            (LsmTreeKind::Rows, &self.rows),
-            (LsmTreeKind::Keys, &self.keys),
-        ]
-        .into_iter()
-        .chain(
+        std::iter::once((LsmTreeKind::Rows, &self.rows)).chain(
             self.indexes
                 .iter()
                 .map(|i| (LsmTreeKind::Index(i.index), &i.tree)),
@@ -155,7 +147,6 @@ impl LsmEntry {
     pub fn tree(&self, kind: LsmTreeKind) -> Option<&LsmTree> {
         match kind {
             LsmTreeKind::Rows => Some(&self.rows),
-            LsmTreeKind::Keys => Some(&self.keys),
             LsmTreeKind::Index(id) => self.indexes.iter().find(|i| i.index == id).map(|i| &i.tree),
         }
     }
@@ -210,7 +201,6 @@ impl LsmEntry {
             next_sequence,
             live_bytes,
             rows: tree(),
-            keys: tree(),
             indexes: Vec::new(),
         }
     }
@@ -219,7 +209,6 @@ impl LsmEntry {
     pub fn tree_mut(&mut self, kind: LsmTreeKind) -> Option<&mut LsmTree> {
         match kind {
             LsmTreeKind::Rows => Some(&mut self.rows),
-            LsmTreeKind::Keys => Some(&mut self.keys),
             LsmTreeKind::Index(id) => self
                 .indexes
                 .iter_mut()

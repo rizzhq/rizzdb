@@ -98,7 +98,12 @@ impl<'e> Txn<'e> {
             .collect();
         inserted
             .into_iter()
-            .find(|(t, key)| conflicts.key_changed_after(*t, key, read_ts))
+            .find(|(t, key)| {
+                self.def_of(*t)
+                    .ok()
+                    .and_then(|d| d.primary_key_index)
+                    .is_some_and(|pk_id| conflicts.index_changed_after(*t, pk_id, key, read_ts))
+            })
             .map(|(t, key)| (t, ConflictTarget::Key(key.clone())))
     }
 
@@ -433,18 +438,20 @@ impl<'e> Txn<'e> {
                 _ => None,
             })
             .collect();
-        // ADR-0029 decision 5: each write's index deltas, from its recorded old
-        // entries and its after-image; no read.
+        // ADR-0029 decision 5 & ADR-0090: each write's ordered-index deltas (primary key +
+        // secondary ordered indexes), from recorded old entries and its after-image; no read.
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(self.writes.len());
         for ((t, id), op) in &self.writes {
+            let def = self.def_of(*t)?;
+            let pk_delta = pk_index_delta(def, *id, op, Some(&mut tuples));
             if !ordered.contains_key(t) {
                 ordered.insert(*t, self.ordered_of(*t)?);
             }
             let ixs = &ordered[t];
             if ixs.is_empty() {
-                deltas.push(Vec::new());
+                deltas.push(pk_delta.into_iter().collect());
                 continue;
             }
             if let WriteOp::Patch(_, changed, ..) = op
@@ -453,7 +460,7 @@ impl<'e> Txn<'e> {
                     .iter()
                     .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
             {
-                deltas.push(Vec::new());
+                deltas.push(pk_delta.into_iter().collect());
                 continue;
             }
             let after = match op {
@@ -477,9 +484,10 @@ impl<'e> Txn<'e> {
                 _ => None,
             };
             let after_ref = resolved_after.as_deref().or(after);
-            let mut row_deltas =
-                self.indexes
-                    .deltas(ixs, self.def_of(*t)?, *id, after_ref, &mut tuples);
+            let mut row_deltas = self.indexes.deltas(ixs, def, *id, after_ref, &mut tuples);
+            if let Some(d) = pk_delta {
+                row_deltas.insert(0, d);
+            }
             for d in &row_deltas {
                 if let Some(new) = &d.new {
                     rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
@@ -760,16 +768,11 @@ impl<'e> Txn<'e> {
         // commit size and drains faster under memory pressure), then liveness:
         // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
         // conflict.
-        let freed_pk_count = self
-            .writes
-            .values()
-            .zip(keys)
-            .filter(|(op, key)| matches!(op, WriteOp::Delete(..)) && key.is_some())
-            .count();
         let recorded = crate::conflict::ConflictTable::entries_of(
             keys.len(),
-            tuples.taken.len() + tuples.freed.len(),
-            freed_pk_count + tuples.freed.len() + self.key_refs.len(),
+            tuples.taken.len(),
+            tuples.freed.len(),
+            self.key_refs.len(),
         );
         let base_batch = engine.config.test_conflict_prune_batch();
         let resident_share = engine
@@ -829,15 +832,19 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        // ADR-0029 decision 4: a unique-index tuple this commit takes, changed by a
-        // commit after the snapshot, conflicts (in write-set order).
+        let is_pk = |table: TableId, index: rizzdb_core::IndexId| -> bool {
+            self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
+        };
+        // ADR-0029 decision 4: a secondary unique-index tuple this commit takes, changed by a
+        // commit after the snapshot, conflicts (in write-set order; PKs were checked above).
         if let Some(t) = taken.iter().find(|t| {
-            section.conflicts.index_changed_after(
-                t.table,
-                t.index,
-                &t.prefix,
-                self.snapshot.read_ts,
-            )
+            !is_pk(t.table, t.index)
+                && section.conflicts.index_changed_after(
+                    t.table,
+                    t.index,
+                    &t.prefix,
+                    self.snapshot.read_ts,
+                )
         }) {
             return Err(Error::WriteConflict {
                 table: t.table,
@@ -847,66 +854,43 @@ impl<'e> Txn<'e> {
                 },
             });
         }
-        // ADR-0017 (2026-12-11): symmetric cross-table key-existence coordination.
+        // ADR-0017 & ADR-0090: symmetric cross-table key-existence coordination.
         // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
-        for (table, space, key) in &self.key_refs {
-            match *space {
-                crate::conflict::KeyRefSpace::Primary => {
-                    if section
-                        .conflicts
-                        .pk_freed_after(*table, key, self.snapshot.read_ts)
-                    {
-                        return Err(Error::WriteConflict {
-                            table: *table,
-                            target: ConflictTarget::Key(key.clone()),
-                        });
+        for (table, index, key) in &self.key_refs {
+            if section
+                .conflicts
+                .index_freed_after(*table, *index, key, self.snapshot.read_ts)
+            {
+                let target = if is_pk(*table, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
                     }
-                }
-                crate::conflict::KeyRefSpace::Index(index) => {
-                    if section.conflicts.index_freed_after(
-                        *table,
-                        index,
-                        key,
-                        self.snapshot.read_ts,
-                    ) {
-                        return Err(Error::WriteConflict {
-                            table: *table,
-                            target: ConflictTarget::IndexKey {
-                                index,
-                                key: key.clone(),
-                            },
-                        });
-                    }
-                }
+                };
+                return Err(Error::WriteConflict {
+                    table: *table,
+                    target,
+                });
             }
         }
         // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
         //    concurrent commit asserted existence of that key after `read_ts`.
-        for (((t, _), op), key) in self.writes.iter().zip(keys) {
-            if matches!(op, WriteOp::Delete(..))
-                && let Some(key) = key
-                && section
-                    .conflicts
-                    .pk_referenced_after(*t, key, self.snapshot.read_ts)
-            {
-                return Err(Error::WriteConflict {
-                    table: *t,
-                    target: ConflictTarget::Key(key.clone()),
-                });
-            }
-        }
         for (t, index, key) in &tuples.freed {
             if section
                 .conflicts
                 .index_referenced_after(*t, *index, key, self.snapshot.read_ts)
             {
-                return Err(Error::WriteConflict {
-                    table: *t,
-                    target: ConflictTarget::IndexKey {
+                let target = if is_pk(*t, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
                         index: *index,
                         key: key.clone(),
-                    },
-                });
+                    }
+                };
+                return Err(Error::WriteConflict { table: *t, target });
             }
         }
         let catalog_version = {
@@ -948,12 +932,9 @@ impl<'e> Txn<'e> {
                 }
                 // Referenced parent tables must also remain live (catching concurrent DROP or
                 // TRUNCATE of a parent table, or DROP INDEX of a referenced unique index).
-                let mut checked_ref_tables: BTreeSet<TableId> = BTreeSet::new();
-                for (t, space, _) in &self.key_refs {
-                    if checked_ref_tables.insert(*t) {
-                        let _ = store.catalog.table_def(latest, *t)?;
-                    }
-                    if matches!(space, crate::conflict::KeyRefSpace::Index(_))
+                for (t, index, _) in &self.key_refs {
+                    let def = store.catalog.table_def(latest, *t)?;
+                    if def.primary_key_index != Some(*index)
                         && store.catalog.index_version(latest, *t)
                             != store
                                 .catalog
@@ -972,9 +953,13 @@ impl<'e> Txn<'e> {
             }
             latest
         };
-        // ADR-0030 decision 4: on every commit, after the `index_version` rule, a tuple taken
-        // by a probe that ran before its index completed is refused once it has.
+        // ADR-0030 decision 4: on every commit, after the `index_version` rule, a secondary
+        // unique-index tuple taken by a probe that ran before its index completed is refused once
+        // it has. (Primary-key indexes are always complete from creation.)
         for t in taken {
+            if is_pk(t.table, t.index) {
+                continue;
+            }
             let table = tables
                 .iter()
                 .find(|h| h.id == t.table)
@@ -1009,7 +994,7 @@ impl<'e> Txn<'e> {
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: Record,
-        keys: Vec<Option<Key>>,
+        _keys: Vec<Option<Key>>,
         prevs: Vec<Option<OwnedPrev>>,
         images: Vec<Option<Row>>,
         tables: Vec<Arc<Table>>,
@@ -1059,25 +1044,9 @@ impl<'e> Txn<'e> {
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
         section.mark_wal();
-        let freed_pks: Vec<(TableId, Key)> = self
-            .writes
-            .iter()
-            .zip(&keys)
-            .filter_map(|(((t, _), op), key)| {
-                if matches!(op, WriteOp::Delete(..)) {
-                    key.as_ref().map(|k| (*t, k.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
         section.conflicts.record_with_refs(
             commit_ts,
-            self.writes
-                .keys()
-                .zip(keys)
-                .map(|((t, id), key)| (*t, *id, key)),
-            freed_pks,
+            self.writes.keys().copied(),
             tuples
                 .taken
                 .into_iter()
@@ -1246,8 +1215,9 @@ impl<'e> Txn<'e> {
                 .entry(t)
                 .and_modify(|s| *s = (*s).max(next_seq))
                 .or_insert(next_seq);
-            let (m, _, _, _) = build_chunk_mutation(t, id, op, def, &[], &self.indexes, None)
-                .expect("empty ixs never reads blobs");
+            let (m, _, _, _) =
+                build_chunk_mutation(t, id, op, def, &[], &self.indexes, None, false)
+                    .expect("build_deltas=false never reads blobs");
             chunk_mutations.push(m);
             chunk_bytes = chunk_bytes.saturating_add(est);
             true
@@ -1352,45 +1322,29 @@ impl<'e> Txn<'e> {
             return abort_and_return(section, wal_hold, Error::WriteConflict { table, target });
         }
 
-        for (table, space, key) in &self.key_refs {
-            match *space {
-                crate::conflict::KeyRefSpace::Primary => {
-                    if section
-                        .conflicts
-                        .pk_freed_after(*table, key, self.snapshot.read_ts)
-                    {
-                        section.mark(crate::anatomy::CommitPhase::Validate);
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::WriteConflict {
-                                table: *table,
-                                target: ConflictTarget::Key(key.clone()),
-                            },
-                        );
-                    }
-                }
-                crate::conflict::KeyRefSpace::Index(index) => {
-                    if section.conflicts.index_freed_after(
-                        *table,
-                        index,
-                        key,
-                        self.snapshot.read_ts,
-                    ) {
-                        section.mark(crate::anatomy::CommitPhase::Validate);
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::WriteConflict {
-                                table: *table,
-                                target: ConflictTarget::IndexKey {
-                                    index,
-                                    key: key.clone(),
-                                },
-                            },
-                        );
-                    }
-                }
+        for (table, index, key) in &self.key_refs {
+            if section
+                .conflicts
+                .index_freed_after(*table, *index, key, self.snapshot.read_ts)
+            {
+                let target =
+                    if self.def_of(*table).ok().and_then(|d| d.primary_key_index) == Some(*index) {
+                        ConflictTarget::Key(key.clone())
+                    } else {
+                        ConflictTarget::IndexKey {
+                            index: *index,
+                            key: key.clone(),
+                        }
+                    };
+                section.mark(crate::anatomy::CommitPhase::Validate);
+                return abort_and_return(
+                    section,
+                    wal_hold,
+                    Error::WriteConflict {
+                        table: *table,
+                        target,
+                    },
+                );
             }
         }
 
@@ -1568,6 +1522,61 @@ impl<'e> Txn<'e> {
     }
 }
 
+/// Builds the primary-key `IndexDelta` (and optionally records taken/freed tuples for conflict
+/// tracking) directly from a `WriteOp` (`ADR-0090`).
+///
+/// Primary keys are immutable and always complete from table creation, so only `Insert` (adds
+/// `pk || seq_be_8` and records `taken`) and `Delete` (tombstones `pk || seq_be_8` and records
+/// `freed`) emit a PK delta.
+pub(super) fn pk_index_delta(
+    def: &rizzdb_core::TableDef,
+    id: RowId,
+    op: &WriteOp,
+    tuples: Option<&mut rizzdb_index::ordered::WriteIndexes>,
+) -> Option<crate::authority::IndexDelta> {
+    let pk_id = def.primary_key_index?;
+    let entry_key = |pk: &Key| {
+        let mut bytes = Vec::with_capacity(pk.as_bytes().len() + rizzdb_core::key::ROW_SUFFIX);
+        bytes.extend_from_slice(pk.as_bytes());
+        bytes.extend_from_slice(&id.sequence.to_be_bytes());
+        Key::from_bytes(&bytes)
+    };
+    match op {
+        WriteOp::Insert(row) => {
+            let pk = def.key_of(row)?;
+            let full = entry_key(&pk);
+            if let Some(tuples) = tuples {
+                tuples.taken.push(rizzdb_index::ordered::Taken {
+                    table: def.id,
+                    row: id,
+                    index: pk_id,
+                    prefix: pk,
+                });
+            }
+            Some(crate::authority::IndexDelta {
+                index: pk_id,
+                old: None,
+                new: Some(full),
+            })
+        }
+        WriteOp::Delete(Some(pk), _) => {
+            let full = entry_key(pk);
+            if let Some(tuples) = tuples {
+                tuples.freed.push((def.id, pk_id, pk.clone()));
+            }
+            Some(crate::authority::IndexDelta {
+                index: pk_id,
+                old: Some(full),
+                new: None,
+            })
+        }
+        WriteOp::Update(..)
+        | WriteOp::Patch(..)
+        | WriteOp::Delete(None, _)
+        | WriteOp::Cancelled => None,
+    }
+}
+
 /// Converts one `(TableId, RowId, WriteOp)` into its WAL `RowMutation`, optional `OwnedPrev`,
 /// Built mutation tuple returned by [`build_chunk_mutation`].
 pub(crate) type BuiltChunkMutation = (
@@ -1580,6 +1589,7 @@ pub(crate) type BuiltChunkMutation = (
 /// Builds one chunked WAL mutation along with its rollback-free `OwnedPrev` metadata,
 /// optional patch after-image, and ordered-index deltas (shared by chunked WAL prepare and
 /// chunked publish, `ADR-0081`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_chunk_mutation(
     t: TableId,
     id: RowId,
@@ -1588,31 +1598,41 @@ pub(crate) fn build_chunk_mutation(
     ixs: &[OrderedIx],
     indexes: &rizzdb_index::ordered::TxnIndexes,
     blob_reader: Option<&dyn rizzdb_core::BlobReader>,
+    build_deltas: bool,
 ) -> Result<BuiltChunkMutation> {
-    let deltas = if ixs.is_empty() {
+    let deltas = if !build_deltas {
         Vec::new()
     } else {
-        let new_row = match &op {
-            WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
-            WriteOp::Delete(..) | WriteOp::Cancelled => None,
-        };
-        let resolved = match (new_row, blob_reader) {
-            (Some(r), Some(reader)) if r.has_blobs() => {
-                let mut cols = Vec::new();
-                for ix in ixs {
-                    for &c in ix.columns() {
-                        if !cols.contains(&c) {
-                            cols.push(c);
+        let pk_delta = pk_index_delta(def, id, &op, None);
+        if ixs.is_empty() {
+            pk_delta.into_iter().collect()
+        } else {
+            let new_row = match &op {
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
+                WriteOp::Delete(..) | WriteOp::Cancelled => None,
+            };
+            let resolved = match (new_row, blob_reader) {
+                (Some(r), Some(reader)) if r.has_blobs() => {
+                    let mut cols = Vec::new();
+                    for ix in ixs {
+                        for &c in ix.columns() {
+                            if !cols.contains(&c) {
+                                cols.push(c);
+                            }
                         }
                     }
+                    Some(crate::blobs::resolve_row_slots(r, &cols, reader)?)
                 }
-                Some(crate::blobs::resolve_row_slots(r, &cols, reader)?)
+                (Some(r), _) => Some(std::borrow::Cow::Borrowed(r)),
+                (None, _) => None,
+            };
+            let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
+            let mut row_deltas = indexes.deltas(ixs, def, id, resolved.as_deref(), &mut tuples);
+            if let Some(d) = pk_delta {
+                row_deltas.insert(0, d);
             }
-            (Some(r), _) => Some(std::borrow::Cow::Borrowed(r)),
-            (None, _) => None,
-        };
-        let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
-        indexes.deltas(ixs, def, id, resolved.as_deref(), &mut tuples)
+            row_deltas
+        }
     };
     let prev = op.prev_len().map(|len| {
         let key = match &op {

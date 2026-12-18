@@ -116,16 +116,6 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         self.txn.pk_point(t, key, columns)
     }
 
-    fn pk_range<'b>(
-        &'b self,
-        t: TableId,
-        range: &KeyRange,
-        keep: &IndexKeep,
-        columns: &'b [ColumnId],
-    ) -> Result<Batches<'b>> {
-        self.txn.pk_range(t, range, keep, columns)
-    }
-
     fn index_ranges<'b>(
         &'b self,
         i: IndexId,
@@ -147,7 +137,7 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
     fn ordered_filter_limit(
         &self,
         t: TableId,
-        index: Option<IndexId>,
+        index: IndexId,
         range: &KeyRange,
         cut: &rizzdb_exec::storage::Cut<'_>,
         predicate_columns: &[ColumnId],
@@ -160,10 +150,6 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
 
     fn reads_extremes(&self, t: TableId) -> bool {
         !CatalogView::is_view(t) && self.txn.reads_extremes(t)
-    }
-
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        self.txn.pk_extreme(t, range, max)
     }
 
     fn index_extreme(

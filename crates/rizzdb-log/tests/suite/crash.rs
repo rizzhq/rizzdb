@@ -60,18 +60,35 @@ impl Workload {
             extra_at,
         };
         let items = items_table();
+        let pk_id = rizzdb_core::IndexId::ZERO;
+        let items_pk_cols = items.primary_key.clone();
+        let items_table_def = TableDef {
+            id: ITEMS,
+            name: items.name,
+            columns: items.columns,
+            primary_key: items.primary_key,
+            primary_key_index: Some(pk_id),
+            storage: Default::default(),
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let items_pk = rizzdb_core::IndexDef {
+            id: pk_id,
+            name: format!("{}_pkey", items_table_def.name),
+            table: ITEMS,
+            kind: rizzdb_core::IndexKind::Ordered {
+                desc: vec![false; items_pk_cols.len()],
+                columns: items_pk_cols,
+                unique: true,
+            },
+        };
         w.records.push(Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(1),
             catalog_version: CatalogVersion::new(1),
-            change: CatalogChange::CreateTable(TableDef {
-                id: ITEMS,
-                name: items.name,
-                columns: items.columns,
-                primary_key: items.primary_key.clone(),
-                storage: Default::default(),
-                evolution: Default::default(),
-                constraints: Default::default(),
-            }),
+            change: CatalogChange::CreateTableWithIndexes {
+                table: items_table_def,
+                indexes: vec![items_pk],
+            },
         }));
         for (m, txn) in commits {
             let d = w.durable_ts(m);
@@ -110,22 +127,38 @@ impl Workload {
     fn push_extra(&mut self) {
         let ts = self.records.len() as u64 + 1;
         assert_eq!(Some(ts), self.extra_at);
+        let pk_id = rizzdb_core::IndexId::new(1);
+        let extra_def = TableDef {
+            id: EXTRA,
+            name: "extra".to_owned(),
+            columns: vec![ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(pk_id),
+            storage: Default::default(),
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let extra_pk = rizzdb_core::IndexDef {
+            id: pk_id,
+            name: "extra_pkey".to_owned(),
+            table: EXTRA,
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::ZERO],
+                desc: vec![false],
+                unique: true,
+            },
+        };
         self.records.push(Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(ts),
             catalog_version: CatalogVersion::new(2),
-            change: CatalogChange::CreateTable(TableDef {
-                id: EXTRA,
-                name: "extra".to_owned(),
-                columns: vec![ColumnDef {
-                    name: "id".to_owned(),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                }],
-                primary_key: vec![ColumnId::ZERO],
-                storage: Default::default(),
-                evolution: Default::default(),
-                constraints: Default::default(),
-            }),
+            change: CatalogChange::CreateTableWithIndexes {
+                table: extra_def,
+                indexes: vec![extra_pk],
+            },
         }));
     }
 

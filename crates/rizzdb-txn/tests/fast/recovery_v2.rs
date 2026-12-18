@@ -40,6 +40,10 @@ use rizzdb_txn::{Engine, EngineConfig, InvalidRecordPolicy, TestHooks, Truncatio
 // ---------------------------------------------------------------------------------------------
 
 fn def(id: u32) -> TableDef {
+    def_with_pk(id, id)
+}
+
+fn def_with_pk(id: u32, pk_index: u32) -> TableDef {
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
         data_type: DataType::Int64,
@@ -50,9 +54,28 @@ fn def(id: u32) -> TableDef {
         name: format!("t{id}"),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(IndexId::new(pk_index)),
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
+    }
+}
+
+fn create_table(d: TableDef) -> CatalogChange {
+    let pk_id = d.primary_key_index.expect("keyed test table");
+    let pk_def = IndexDef {
+        id: pk_id,
+        name: format!("{}_pkey", d.name),
+        table: d.id,
+        kind: rizzdb_core::IndexKind::Ordered {
+            columns: vec![ColumnId::ZERO],
+            desc: vec![false],
+            unique: true,
+        },
+    };
+    CatalogChange::CreateTableWithIndexes {
+        table: d,
+        indexes: vec![pk_def],
     }
 }
 
@@ -100,17 +123,17 @@ fn catalog(ts: u64, version: u64, change: CatalogChange) -> Record {
 /// 18 records: t0 at 1, t1 at 4, an index on t0 at 7, an index on t1 at 11, t2 at 13.
 fn history() -> Vec<Record> {
     vec![
-        catalog(1, 1, CatalogChange::CreateTable(def(0))),
+        catalog(1, 1, create_table(def_with_pk(0, 0))),
         commit(2, 1, vec![put(0, 0, 0, 0)]),
         commit(3, 1, vec![put(0, 1, 1, 0)]),
-        catalog(4, 2, CatalogChange::CreateTable(def(1))),
+        catalog(4, 2, create_table(def_with_pk(1, 1))),
         commit(5, 2, vec![put(1, 0, 0, 0)]),
         commit(6, 2, vec![put(0, 2, 2, 0), put(1, 1, 1, 0)]),
         catalog(
             7,
             3,
             CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::new(0),
+                id: IndexId::new(2),
                 name: "i0".to_owned(),
                 table: t(0),
                 kind: rizzdb_core::IndexKind::Bitmap {
@@ -125,7 +148,7 @@ fn history() -> Vec<Record> {
             11,
             4,
             CatalogChange::CreateIndex(IndexDef {
-                id: IndexId::new(1),
+                id: IndexId::new(3),
                 name: "i1".to_owned(),
                 table: t(1),
                 kind: rizzdb_core::IndexKind::Bitmap {
@@ -134,7 +157,7 @@ fn history() -> Vec<Record> {
             }),
         ),
         commit(12, 4, vec![put(0, 3, 3, 0), del(1, 0)]),
-        catalog(13, 5, CatalogChange::CreateTable(def(2))),
+        catalog(13, 5, create_table(def_with_pk(2, 4))),
         commit(14, 5, vec![put(2, 0, 0, 0)]),
         commit(15, 5, vec![put(1, 3, 3, 0)]),
         commit(16, 5, vec![put(0, 4, 4, 0)]),
@@ -647,7 +670,7 @@ fn lsm_replay_checks_patch_bases_under_both_policies() {
     for storage in [TableStorage::Lsm, TableStorage::Column] {
         let lsm = TableDef { storage, ..def(0) };
         let base = vec![
-            catalog(1, 1, CatalogChange::CreateTable(lsm)),
+            catalog(1, 1, create_table(lsm)),
             commit(2, 1, vec![put(0, 0, 0, 0), put(0, 1, 1, 0)]),
             commit(3, 1, vec![put(0, 0, 0, 5)]),
         ];
@@ -1363,7 +1386,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
     copy_newest_manifest_above(&vfs);
     drop(open(&vfs).unwrap());
     for above_older in [false, true] {
-        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255] {
             let vfs = current_database(7);
             let older = newest_manifest_name(&vfs);
             let name = copy_newest_manifest_above(&vfs);
@@ -1378,7 +1401,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_through_the_engine(
@@ -1386,7 +1409,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 &format!("format {found}, above an older one {above_older}"),
                 refused,
                 |e| {
-                    if found < 9 {
+                    if found < 10 {
                         matches!(e, Error::DatabaseExists)
                     } else {
                         refused(e)
@@ -1407,7 +1430,7 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 9 }
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
                     if *file == name && *f == u32::from(found))
             };
             assert_refused_through_the_engine(
@@ -1439,7 +1462,7 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
     let expected = state(&open(&current_database(7)).unwrap());
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
     for len in [8, 512, real.len()] {
-        let mut bytes = rizzdb_log::manifest::MANIFEST_V9_MAGIC[..5].to_vec();
+        let mut bytes = rizzdb_log::manifest::MANIFEST_V10_MAGIC[..5].to_vec();
         bytes.resize(len, 0);
         cases.push((format!("magic's first five bytes, zeros to {len}"), bytes));
     }
@@ -1515,8 +1538,8 @@ fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file_through_the_engine() {
 /// Manifest-less directories holding data are refused through the engine: without a valid
 /// manifest, a directory that holds data is `ManifestMissing` at `open` and `DatabaseExists` at
 /// `create`, and neither changes anything: a legacy checkpoint name above timestamp 0, a `.seg`
-/// leftover, a format-1 segment with frames, an older (2–5) or newer (7, 255) segment with data
-/// or header only, and a current segment whose frames are all of payload format 0–5, 7 or 255.
+/// leftover, a format-1 segment with frames, an older (2–8) or newer (10, 255) segment with data
+/// or header only, and a current segment whose frames are all of payload format 0–7, 9 or 255.
 #[test]
 fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
     // The first WAL segment of `current_database` without a manifest; `f` makes the case.
@@ -1554,7 +1577,7 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, 1)),
         ),
     ];
-    for format in [2u8, 3, 4, 5, 6, 7, 9, 255] {
+    for format in [2u8, 3, 4, 5, 6, 7, 8, 10, 255] {
         cases.push((
             format!("a segment of format {format} with data"),
             wal_case(&|data| rizzdb_log::testing::patch_segment_format(data, format)),
@@ -1571,7 +1594,7 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
         "a legacy NXWAL format 6 segment with data".to_owned(),
         wal_case(&|data| rizzdb_log::testing::patch_segment_legacy_nx(data, 6)),
     ));
-    for payload in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+    for payload in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
             wal_case(&|data| rizzdb_log::testing::patch_payload_format(data, None, payload)),
@@ -1593,7 +1616,7 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
     let exp = match kind {
         FormatKind::WalSegment => u32::from(rizzdb_log::wal::SEGMENT_FORMAT),
         FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
-        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V9_MAGIC[7]),
+        FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V10_MAGIC[7]),
     };
     matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
         if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
@@ -1618,7 +1641,7 @@ fn segment_names(vfs: &SimVfs) -> Vec<String> {
 
 /// WAL segment format check under a current manifest through the engine: the only (frameless)
 /// segment, header-only or with a zero tail to the segment size (a preallocated one), or a
-/// later one whose header is patched to format 2–6, 8 or 255 (CRC recomputed), legacy `NXWAL`
+/// later one whose header is patched to format 2–8, 10 or 255 (CRC recomputed), legacy `NXWAL`
 /// format 6, and a segment whose byte 7 is 1 (header-only, with a zero tail, or with frames),
 /// are `UnsupportedFormat` at `open` on every storage before anything is written,
 /// `DatabaseExists` at `create`, nothing changed; the last, frameless segment with byte 7 = 0
@@ -1632,7 +1655,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
         vfs
     };
     let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
-    for found in [2u8, 3, 4, 5, 6, 7, 9, 255] {
+    for found in [2u8, 3, 4, 5, 6, 7, 8, 10, 255] {
         let vfs = empty_database(7);
         let only = segment_names(&vfs)[0].clone();
         rewrite(&vfs, &only, |data| {
@@ -1720,7 +1743,7 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
 }
 
 /// A segment wholly below the manifest's
-/// replay start is not read, so a header of another format there (older 2–6, newer 8, P0 1)
+/// replay start is not read, so a header of another format there (older 2–8, newer 10, P0 1)
 /// does not prevent `open`, on every storage. The components are at 16 and the WAL holds every
 /// record from 1 in segments 1, 5, 9, 13 and 17; the first four are covered. The first segment
 /// read (17) of another format is refused.
@@ -1744,7 +1767,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
         }
     };
     for covered in [1u64, 9, 13] {
-        for found in [2u8, 3, 4, 5, 6, 7, 9, 1] {
+        for found in [2u8, 3, 4, 5, 6, 7, 8, 10, 1] {
             let case = format!("segment {covered}, format {found}");
             for storage in STORAGES {
                 let vfs = fixture(&builder, 1);
@@ -1762,7 +1785,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
             }
         }
     }
-    for found in [2u8, 3, 4, 5, 6, 7, 9, 1] {
+    for found in [2u8, 3, 4, 5, 6, 7, 8, 10, 1] {
         let vfs = fixture(&builder, 1);
         let name = segment_name(Timestamp::new(17));
         rewrite(&vfs, &name, |data| patch(data, found));
@@ -1777,12 +1800,12 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
 }
 
 /// Record payload format check through the engine: one frame's payload format byte patched to
-/// 0–5, 7 or 255 (frame CRC recomputed), in the first or the last segment with frames, is
+/// 0–7, 9 or 255 (frame CRC recomputed), in the first or the last segment with frames, is
 /// `UnsupportedFormat` at `open` on every storage and `DatabaseExists` at `create`; no segment
 /// changes (the open may extend the lease first).
 #[test]
 fn a_record_payload_of_another_format_is_refused_through_the_engine() {
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         for last in [false, true] {
             let vfs = current_database(7);
             // The first segment, or the last one that holds a frame.

@@ -35,7 +35,8 @@ const LEGACY_NX_SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
 /// 0023 decision 5; ADR-0033; ADR-0053; ADR-0081 chunked transactions). A segment of any other
 /// format is refused with `Error::UnsupportedFormat`, never read (via one classifier,
 /// `segment_format_error`).
-pub const SEGMENT_FORMAT: u8 = 8;
+/// Segment format version written by this binary (`ADR-0053`, `ADR-0090`).
+pub const SEGMENT_FORMAT: u8 = 9;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
 /// Frame header: `len`, `crc`, `synced_through`.
@@ -2721,7 +2722,7 @@ mod tests {
         let exp = match kind {
             rizzdb_core::FormatKind::WalSegment => u32::from(SEGMENT_FORMAT),
             rizzdb_core::FormatKind::RecordPayload => u32::from(FORMAT_VERSION),
-            rizzdb_core::FormatKind::Manifest => u32::from(crate::manifest::MANIFEST_V9_MAGIC[7]),
+            rizzdb_core::FormatKind::Manifest => u32::from(crate::manifest::MANIFEST_V10_MAGIC[7]),
         };
         matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
             if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
@@ -3429,7 +3430,8 @@ mod tests {
             (false, 5),
             (false, 6),
             (false, 7),
-            (false, 9),
+            (false, 8),
+            (false, 10),
             (false, 255),
             (true, 1),
             (true, 2),
@@ -3479,14 +3481,14 @@ mod tests {
     }
 
     /// A segment of a newer
-    /// binary (a valid header CRC, format byte 9) and a CRC-valid frame of payload format 8 are
+    /// binary (a valid header CRC, format byte 10) and a CRC-valid frame of payload format 9 are
     /// `UnsupportedFormat`; a newer segment holds data, whatever follows; a torn last segment
     /// whose format byte is high but whose header CRC is invalid keeps the torn-header handling.
     #[test]
     fn newer_formats_are_refused_and_torn_headers_stay_torn() {
         let first = segment_name(Timestamp::new(1));
         let mut newer = SegmentHeader::new(Timestamp::new(1), 9).encode();
-        crate::testing::patch_segment_format(&mut newer, 9);
+        crate::testing::patch_segment_format(&mut newer, SEGMENT_FORMAT + 1);
         for tail in [vec![0u8; 40], vec![1u8; 40]] {
             let vfs = SimVfs::new(1);
             let mut bytes = newer.clone();
@@ -3496,7 +3498,12 @@ mod tests {
             f.sync().unwrap();
             let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
             assert!(
-                unsupported(&e, &first, rizzdb_core::FormatKind::WalSegment, 9),
+                unsupported(
+                    &e,
+                    &first,
+                    rizzdb_core::FormatKind::WalSegment,
+                    SEGMENT_FORMAT + 1
+                ),
                 "{e:?}"
             );
             // Review of items 2–3: a directory holding it holds data (no create deletes it).
@@ -3509,7 +3516,7 @@ mod tests {
         let vfs = SimVfs::new(2);
         crate::testing::write_segment(&vfs, &[rec(1, 10)], 0, None).unwrap();
         let mut torn = SegmentHeader::new(Timestamp::new(2), 9).encode();
-        crate::testing::patch_segment_format(&mut torn, 9);
+        crate::testing::patch_segment_format(&mut torn, SEGMENT_FORMAT + 1);
         torn[24] ^= 1;
         torn.extend_from_slice(&[0; 40]);
         let mut f = vfs.create(&segment_name(Timestamp::new(2))).unwrap();
@@ -3520,7 +3527,7 @@ mod tests {
             timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
             vec![1]
         );
-        // Payload format 8 in a valid format 8 frame: refused.
+        // Payload format 9 in a valid current segment frame: refused.
         let vfs = SimVfs::new(3);
         let header = SegmentHeader::new(Timestamp::new(1), 5);
         let mut payload = encode_record(&rec(1, 10));
@@ -3532,7 +3539,12 @@ mod tests {
         f.sync().unwrap();
         let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
         assert!(
-            unsupported(&e, &first, rizzdb_core::FormatKind::RecordPayload, 8),
+            unsupported(
+                &e,
+                &first,
+                rizzdb_core::FormatKind::RecordPayload,
+                FORMAT_VERSION + 1
+            ),
             "{e:?}"
         );
     }
@@ -3949,7 +3961,7 @@ mod tests {
     fn segment_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
-        let mut expected = b"RZWAL\0\0\x08".to_vec();
+        let mut expected = b"RZWAL\0\0\x09".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let crc = crate::crc32c(&expected);
@@ -3967,7 +3979,7 @@ mod tests {
         }
         // A header of another format byte parses to nothing, its CRC valid or not
         // (the reader refuses it, `segments_of_another_format_are_refused`).
-        for format in [0u8, 1, 2, 7, 9, 255] {
+        for format in [0u8, 1, 2, 7, 8, 10, 255] {
             let mut other = bytes.clone();
             crate::testing::patch_segment_format(&mut other, format);
             assert_eq!(SegmentHeader::parse(&other), None, "format {format}");
@@ -4615,7 +4627,7 @@ mod review_b4_tests {
             ("tag 1".to_owned(), catalog(4, 1), None),
             ("tag 7".to_owned(), catalog(4, 7), None),
         ];
-        for found in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
             cases.push((
                 format!("payload {found}"),
                 payload_as(4, found),
@@ -4635,7 +4647,7 @@ mod review_b4_tests {
                         file,
                         kind: rizzdb_core::FormatKind::RecordPayload,
                         found,
-                        expected: 7,
+                        expected: 8,
                     }),
                     Some(f),
                 ) => assert_eq!((file, found), (name, u32::from(f)), "{what}"),
@@ -4690,7 +4702,7 @@ mod review_b4_tests {
             &crate::files::file_name(crate::files::FileId(1), crate::files::FileKind::System),
             b"junk system file",
         );
-        let mut manifest = crate::manifest::MANIFEST_V9_MAGIC.to_vec();
+        let mut manifest = crate::manifest::MANIFEST_V10_MAGIC.to_vec();
         manifest.extend_from_slice(&[0xab; 40]);
         put(&vfs, &crate::checkpoint::manifest_name(1), &manifest);
         if let Some(bytes) = segment {
@@ -5005,6 +5017,7 @@ mod review_b4_tests {
                 nullable: false,
             }],
             primary_key: vec![rizzdb_core::ColumnId::ZERO],
+            primary_key_index: Some(rizzdb_core::IndexId::ZERO),
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints: TableConstraints::default(),

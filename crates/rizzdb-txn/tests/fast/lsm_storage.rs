@@ -387,7 +387,6 @@ fn slow_a_help_checkpoint_writes_no_representation_file() {
 /// include segment headers: an eighth of the cap as slack).
 #[test]
 fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
-    use rizzdb_core::IndexId;
     let mut cfg = config(4_096);
     let cwb: u64 = 32 << 10;
     cfg.lsm.checkpoint_wal_bytes = cwb;
@@ -395,9 +394,9 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 0..10);
-    e.create_index("p", t, ColumnId::ZERO).unwrap();
-    e.create_index("i", t, ColumnId::ZERO).unwrap();
-    let ids = [IndexId::ZERO, IndexId::new(1)];
+    let (p, _) = e.create_index("p", t, ColumnId::ZERO).unwrap();
+    let (i, _) = e.create_index("i", t, ColumnId::ZERO).unwrap();
+    let ids = [p, i];
     e.checkpoint().unwrap();
     let m0 = e.current_manifest();
     let entry_ts = m0.index_segments[&ids[0]].replay_from;
@@ -890,7 +889,7 @@ fn a_failed_checkpoint_leaves_an_entry_less_tables_runs_uninstalled() {
     let named: Vec<_> = entry
         .rows
         .runs()
-        .chain(entry.keys.runs())
+        .chain(entry.indexes.iter().flat_map(|ix| ix.tree.runs()))
         .map(|r| r.file.id)
         .collect();
     for id in &runs {
@@ -1787,7 +1786,17 @@ fn compaction_prioritizes_pressured_secondary_tree_ahead_of_rows_l1() {
     assert!(e.lsm_compact(t).unwrap());
     let rows_mid = e.lsm_status(t).unwrap().row_runs[0];
     assert!(rows_mid < 2, "Tree::Rows L0 compacted: {rows_mid}");
-    assert_eq!(lsm_entry(&e, t).indexes[0].tree.levels[0].len(), 2);
+    assert_eq!(
+        lsm_entry(&e, t)
+            .indexes
+            .iter()
+            .find(|e| e.index == idx)
+            .unwrap()
+            .tree
+            .levels[0]
+            .len(),
+        2
+    );
 
     // Flush 2 more updates so `Tree::Index` reaches `l0_stop = 4` while `Tree::Rows` has
     // `rows_mid + 2` (`>= l0_trigger = 2` and `< l0_stop = 4`), so BOTH trees have eligible L0
@@ -1812,7 +1821,17 @@ fn compaction_prioritizes_pressured_secondary_tree_ahead_of_rows_l1() {
     let rows_before = before.row_runs[0];
     let idx_runs_before = before.index_runs;
     assert!((2..4).contains(&rows_before), "rows_before={rows_before}");
-    assert_eq!(lsm_entry(&e, t).indexes[0].tree.levels[0].len(), 4);
+    assert_eq!(
+        lsm_entry(&e, t)
+            .indexes
+            .iter()
+            .find(|e| e.index == idx)
+            .unwrap()
+            .tree
+            .levels[0]
+            .len(),
+        4
+    );
 
     // Record `(row_runs[0], index_runs)` just before each compaction install's root swap:
     // before install #1 (`Tree::Index`) swaps, status shows `(rows_before, idx_runs_before)`;

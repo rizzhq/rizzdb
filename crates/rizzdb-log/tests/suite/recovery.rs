@@ -29,29 +29,45 @@ fn config(segment_size: u64) -> DurableConfig {
 }
 
 fn create_table() -> Record {
+    let pk = rizzdb_core::IndexId::ZERO;
+    let table = TableDef {
+        id: TableId::ZERO,
+        name: "t".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(pk),
+        storage: Default::default(),
+        evolution: Default::default(),
+        constraints: Default::default(),
+    };
+    let pk_index = rizzdb_core::IndexDef {
+        id: pk,
+        name: "t_pkey".to_owned(),
+        table: TableId::ZERO,
+        kind: rizzdb_core::IndexKind::Ordered {
+            columns: vec![ColumnId::ZERO],
+            desc: vec![false],
+            unique: true,
+        },
+    };
     Record::Catalog(CatalogRecord {
         commit_ts: Timestamp::new(1),
         catalog_version: CatalogVersion::new(1),
-        change: CatalogChange::CreateTable(TableDef {
-            id: TableId::ZERO,
-            name: "t".to_owned(),
-            columns: vec![
-                ColumnDef {
-                    name: "k".to_owned(),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "v".to_owned(),
-                    data_type: DataType::Text,
-                    nullable: true,
-                },
-            ],
-            primary_key: vec![ColumnId::ZERO],
-            storage: Default::default(),
-            evolution: Default::default(),
-            constraints: Default::default(),
-        }),
+        change: CatalogChange::CreateTableWithIndexes {
+            table,
+            indexes: vec![pk_index],
+        },
     })
 }
 

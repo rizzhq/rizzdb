@@ -423,6 +423,7 @@ fn validate_single_catalog_change(
     change: &CatalogChange,
     ts: Timestamp,
     catalog_version: CatalogVersion,
+    batch_dropping_tables: Option<&std::collections::BTreeSet<TableId>>,
 ) -> Result<(), String> {
     match change {
         CatalogChange::CreateTable(def) => {
@@ -433,6 +434,12 @@ fn validate_single_catalog_change(
             }
             if view.has_table_named(&def.name) {
                 return Err(format!("table {:?} exists", def.name));
+            }
+            if def.has_primary_key() || def.primary_key_index.is_some() {
+                return Err(
+                    "table with a primary key must be created via CreateTableWithIndexes"
+                        .to_owned(),
+                );
             }
             def.validate().map_err(|e| e.to_string())
         }
@@ -448,6 +455,12 @@ fn validate_single_catalog_change(
             table.validate().map_err(|e| e.to_string())?;
             if indexes.is_empty() {
                 return Err("CreateTableWithIndexes must include at least one index".to_owned());
+            }
+            if table.has_primary_key() && table.primary_key_index != Some(indexes[0].id) {
+                return Err(format!(
+                    "table {:?}: primary_key_index {:?} must match indexes[0] {}",
+                    table.name, table.primary_key_index, indexes[0].id
+                ));
             }
             let base_idx = view.indexes().len();
             let lifecycle = view.lifecycle();
@@ -486,8 +499,8 @@ fn validate_single_catalog_change(
             validate_alter(view, *table, change, ts, catalog_version).map(|_| ())
         }
         CatalogChange::Batch(_) => Err("nested CatalogChange::Batch is not allowed".to_owned()),
-        // Drops and readiness of live objects (ADR-0030).
-        change => validate_lifecycle(view, change),
+        // Drops and readiness of live objects (ADR-0030, ADR-0090).
+        change => validate_lifecycle(view, change, batch_dropping_tables),
     }
 }
 
@@ -560,28 +573,52 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                     if ops.is_empty() {
                         return Err("CatalogChange::Batch must include at least one op".to_owned());
                     }
+                    let dropping_tables: std::collections::BTreeSet<TableId> = ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            CatalogChange::DropTable { table } => Some(*table),
+                            _ => None,
+                        })
+                        .collect();
                     let mut scratch = view.snapshot_meta();
                     for op in ops {
-                        validate_single_catalog_change(&scratch, op, ts, c.catalog_version)?;
+                        validate_single_catalog_change(
+                            &scratch,
+                            op,
+                            ts,
+                            c.catalog_version,
+                            Some(&dropping_tables),
+                        )?;
                         scratch.apply_single_catalog_change(op, ts, c.catalog_version);
                     }
                     Ok(())
                 }
-                single => validate_single_catalog_change(view, single, ts, c.catalog_version),
+                single => validate_single_catalog_change(view, single, ts, c.catalog_version, None),
             }
         }
     }
 }
 
-/// Checks a `DropIndex`, `IndexReady`, or `IndexFailed` against the catalog (ADR-0030): the index
-/// exists and is not dropped; `IndexReady` and `IndexFailed` name an ordered index that is neither
-/// ready nor failed yet.
+/// Checks a `DropIndex`, `IndexReady`, or `IndexFailed` against the catalog (ADR-0030, ADR-0090):
+/// the index exists and is not dropped; primary-key indexes may only be dropped inside a `Batch`
+/// that also drops their owning table; `IndexReady` and `IndexFailed` name an ordered index that
+/// is neither ready nor failed yet.
 pub(crate) fn validate_lifecycle(
     view: &impl CatalogView,
     change: &CatalogChange,
+    batch_dropping_tables: Option<&std::collections::BTreeSet<TableId>>,
 ) -> Result<(), String> {
     match change {
-        CatalogChange::DropIndex { index } => live_index(view, *index).map(|_| ()),
+        CatalogChange::DropIndex { index } => {
+            let def = live_index(view, *index)?;
+            let is_pk = view
+                .table(def.table)
+                .is_some_and(|(tdef, _)| tdef.primary_key_index == Some(*index));
+            if is_pk && !batch_dropping_tables.is_some_and(|s| s.contains(&def.table)) {
+                return Err(format!("cannot drop primary key index {:?}", def.name));
+            }
+            Ok(())
+        }
         CatalogChange::DropTable { table } => {
             if view.table(*table).is_none() {
                 return Err(format!("unknown table {table}"));
@@ -649,10 +686,16 @@ pub(crate) fn validate_alter(
         return Err(format!("table {table} is dropped"));
     }
     if let rizzdb_core::SchemaChange::DropColumn { column } = change {
+        if def.is_key_column(*column) {
+            return def
+                .evolve(change, ts, version.get())
+                .map_err(|e| e.to_string());
+        }
         // Dropped representations no longer reference the column.
         let lifecycle = view.lifecycle();
         let indexed = view.indexes().iter().any(|(id, (i, _))| {
             i.table == table
+                && !i.is_primary_key_of(def)
                 && i.columns().contains(column)
                 && !lifecycle.index_dropped.contains_key(id)
         });

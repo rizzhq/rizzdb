@@ -434,13 +434,30 @@ impl DurableState {
             lifecycle: CatalogLifecycle::default(),
         };
         let n = r.count(15)?;
+        let mut co_created = std::collections::BTreeSet::new();
         for _ in 0..n {
             let def = get_index_def(r)?;
             let created_at = Timestamp::new(r.u64()?);
             if created_at > visible_ts {
                 return Err(format!("index {} created after the checkpoint", def.id));
             }
-            validate_index(&state, &def, Some(created_at))?;
+            let same_ts_as_table = def.is_ordered()
+                && state
+                    .tables
+                    .get(&def.table)
+                    .is_some_and(|t| t.created_at == created_at);
+            validate_index(
+                &state,
+                &def,
+                if same_ts_as_table {
+                    None
+                } else {
+                    Some(created_at)
+                },
+            )?;
+            if same_ts_as_table {
+                co_created.insert(def.id);
+            }
             state.indexes.insert(def.id, (def, created_at));
         }
         // Readiness, failures, and drops, validated as the records would be (in timestamp order,
@@ -472,6 +489,7 @@ impl DurableState {
             }
         }
         changes.sort_by_key(|(ts, _)| *ts);
+        let mut co_ready = 0usize;
         for (ts, change) in changes {
             if ts > visible_ts {
                 return Err(format!("{change:?} after the checkpoint"));
@@ -484,13 +502,19 @@ impl DurableState {
                 }
                 _ => None,
             };
-            if created.is_some_and(|c| ts <= c) {
+            let is_co_ready = matches!(&change, CatalogChange::IndexReady { index }
+                if co_created.contains(index) && created == Some(ts));
+            if is_co_ready {
+                co_ready += 1;
+            } else if created.is_some_and(|c| ts <= c) {
                 return Err(format!("{change:?} at {ts}, not after its creation"));
             }
-            crate::meta::validate_lifecycle(&state, &change)?;
+            crate::meta::validate_lifecycle(&state, &change, None)?;
             state.lifecycle.apply(&change, ts);
         }
-        let ddl = state.tables.len() + state.indexes.len() + state.lifecycle.len();
+        let ddl = state.tables.len()
+            + (state.indexes.len() - co_created.len())
+            + (state.lifecycle.len() - co_ready);
         if state.catalog_version.get() != ddl as u64 {
             return Err(format!(
                 "catalog version {} but {ddl} DDL statements",
@@ -498,8 +522,24 @@ impl DurableState {
             ));
         }
         let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
-        created.extend(state.indexes.values().map(|(_, ts)| *ts));
-        created.extend(state.lifecycle.index_ready.values().copied());
+        created.extend(
+            state
+                .indexes
+                .iter()
+                .filter(|(id, _)| !co_created.contains(id))
+                .map(|(_, (_, ts))| *ts),
+        );
+        created.extend(
+            state
+                .lifecycle
+                .index_ready
+                .iter()
+                .filter(|(id, ts)| {
+                    !(co_created.contains(id)
+                        && state.indexes.get(id).is_some_and(|(_, c)| *c == **ts))
+                })
+                .map(|(_, ts)| *ts),
+        );
         created.extend(state.lifecycle.index_failed.values().map(|(ts, _)| *ts));
         created.extend(state.lifecycle.index_dropped.values().copied());
         created.sort();
@@ -521,29 +561,45 @@ mod tests {
     }
 
     fn create_at_version(ts: u64, id: u32, version: u64, name: &str) -> Record {
+        let pk_id = IndexId::new(id);
+        let table = TableDef {
+            id: TableId::new(id),
+            name: name.to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(pk_id),
+            storage: Default::default(),
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let pk_index = IndexDef {
+            id: pk_id,
+            name: format!("{name}_pkey"),
+            table: TableId::new(id),
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::ZERO],
+                desc: vec![false],
+                unique: true,
+            },
+        };
         Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(ts),
             catalog_version: CatalogVersion::new(version),
-            change: CatalogChange::CreateTable(TableDef {
-                id: TableId::new(id),
-                name: name.to_owned(),
-                columns: vec![
-                    ColumnDef {
-                        name: "k".to_owned(),
-                        data_type: DataType::Int64,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "v".to_owned(),
-                        data_type: DataType::Int64,
-                        nullable: true,
-                    },
-                ],
-                primary_key: vec![ColumnId::ZERO],
-                storage: Default::default(),
-                evolution: Default::default(),
-                constraints: Default::default(),
-            }),
+            change: CatalogChange::CreateTableWithIndexes {
+                table,
+                indexes: vec![pk_index],
+            },
         })
     }
 
@@ -698,6 +754,11 @@ mod tests {
         def.columns[1].nullable = false;
         def.primary_key = vec![ColumnId::new(1), ColumnId::ZERO];
         assert_eq!(def.validate(), Ok(()));
+        s.indexes.get_mut(&IndexId::ZERO).unwrap().0.kind = rizzdb_core::IndexKind::Ordered {
+            columns: vec![ColumnId::new(1), ColumnId::ZERO],
+            desc: vec![false, false],
+            unique: true,
+        };
         let mut w = Writer::new();
         s.encode(&mut w);
         let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
@@ -724,17 +785,17 @@ mod tests {
             })
         };
         let err = |r: Record| s.validate(&r).unwrap_err();
-        assert!(err(index(1, "i", 0)).contains("index id"));
-        assert!(err(index(0, "", 0)).contains("empty"));
-        assert!(err(index(0, "i", 1)).contains("NOT NULL"));
-        assert!(err(index(0, "i", 7)).contains("out of range"));
+        assert!(err(index(2, "i", 0)).contains("index id"));
+        assert!(err(index(1, "", 0)).contains("empty"));
+        assert!(err(index(1, "i", 1)).contains("NOT NULL"));
+        assert!(err(index(1, "i", 7)).contains("out of range"));
         // A logged bitmap `CreateIndex` whose bands its column's type does not admit
         // (decoded structurally from the log) is invalid at replay, indicating log
         // corruption, just like an invalid ordered index; valid bands pass. Unordered
         // bounds fail at decode (`codec`'s `invalid_band_bounds_fail_at_decode`), so
         // the cases here are well-formed bounds of a type the `Int64` column does not admit.
         let banded = |bounds: Vec<Value>| {
-            let mut r = index(0, "b", 0);
+            let mut r = index(1, "b", 0);
             let Record::Catalog(CatalogRecord {
                 change: CatalogChange::CreateIndex(def),
                 ..
@@ -758,14 +819,14 @@ mod tests {
             assert!(err(banded(bad.clone())).contains("banded"), "{bad:?}");
         }
         assert_eq!(s.validate(&banded(vec![Value::Int64(1)])), Ok(()));
-        s.validate_and_apply(&index(0, "i", 0)).unwrap();
+        s.validate_and_apply(&index(1, "i", 0)).unwrap();
         assert_eq!(s.catalog_version, CatalogVersion::new(2));
         let mut w = Writer::new();
         s.encode(&mut w);
         let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
         assert_eq!(decoded, s);
         let mut bad = s.clone();
-        bad.indexes.get_mut(&IndexId::ZERO).unwrap().1 = Timestamp::new(1);
+        bad.indexes.get_mut(&IndexId::new(1)).unwrap().1 = Timestamp::new(1);
         let mut w = Writer::new();
         bad.encode(&mut w);
         assert!(
@@ -801,18 +862,18 @@ mod tests {
         };
         let err = |s: &DurableState, r: Record| s.validate(&r).unwrap_err();
         // The ordered rules: not exactly the primary key; a unique one not including it.
-        assert!(err(&s, cat(3, 2, ordered(0, vec![0], false))).contains("exactly the primary key"));
-        assert!(err(&s, cat(3, 2, ordered(0, vec![1, 0], true))).contains("by construction"));
-        assert!(err(&s, cat(3, 2, ordered(0, vec![1, 1], false))).contains("repeated"));
-        assert!(err(&s, cat(3, 2, ordered(0, vec![], false))).contains("1 to 16"));
+        assert!(err(&s, cat(3, 2, ordered(1, vec![0], false))).contains("exactly the primary key"));
+        assert!(err(&s, cat(3, 2, ordered(1, vec![1, 0], true))).contains("by construction"));
+        assert!(err(&s, cat(3, 2, ordered(1, vec![1, 1], false))).contains("repeated"));
+        assert!(err(&s, cat(3, 2, ordered(1, vec![], false))).contains("1 to 16"));
         // A nullable column is allowed in an ordered index.
-        s.validate_and_apply(&cat(3, 2, ordered(0, vec![1], true)))
+        s.validate_and_apply(&cat(3, 2, ordered(1, vec![1], true)))
             .unwrap();
         s.validate_and_apply(&cat(
             4,
             3,
             CatalogChange::CreateIndex(IndexDef::bitmap(
-                IndexId::new(1),
+                IndexId::new(2),
                 "b",
                 TableId::ZERO,
                 ColumnId::ZERO,
@@ -825,9 +886,9 @@ mod tests {
         let drop_index = |i: u32| CatalogChange::DropIndex {
             index: IndexId::new(i),
         };
-        assert!(err(&s, cat(5, 4, ready(1))).contains("not an ordered index"));
-        assert!(err(&s, cat(5, 4, ready(2))).contains("unknown index"));
-        assert!(err(&s, cat(5, 4, drop_index(2))).contains("unknown index"));
+        assert!(err(&s, cat(5, 4, ready(2))).contains("not an ordered index"));
+        assert!(err(&s, cat(5, 4, ready(3))).contains("unknown index"));
+        assert!(err(&s, cat(5, 4, drop_index(3))).contains("unknown index"));
         // DROP COLUMN of the indexed column is refused while the index lives.
         let drop_v = |ts: u64, version: u64| {
             cat(
@@ -842,13 +903,16 @@ mod tests {
             )
         };
         assert!(err(&s, drop_v(5, 4)).contains("used by an index"));
-        s.validate_and_apply(&cat(5, 4, ready(0))).unwrap();
-        assert!(err(&s, cat(6, 5, ready(0))).contains("already ready"));
-        s.validate_and_apply(&cat(6, 5, drop_index(0))).unwrap();
-        assert!(err(&s, cat(7, 6, drop_index(0))).contains("is dropped"));
-        assert!(err(&s, cat(7, 6, ready(0))).contains("is dropped"));
-        assert_eq!(s.lifecycle.index_ready[&IndexId::ZERO], Timestamp::new(5));
-        assert_eq!(s.lifecycle.index_dropped[&IndexId::ZERO], Timestamp::new(6));
+        s.validate_and_apply(&cat(5, 4, ready(1))).unwrap();
+        assert!(err(&s, cat(6, 5, ready(1))).contains("already ready"));
+        s.validate_and_apply(&cat(6, 5, drop_index(1))).unwrap();
+        assert!(err(&s, cat(7, 6, drop_index(1))).contains("is dropped"));
+        assert!(err(&s, cat(7, 6, ready(1))).contains("is dropped"));
+        assert_eq!(s.lifecycle.index_ready[&IndexId::new(1)], Timestamp::new(5));
+        assert_eq!(
+            s.lifecycle.index_dropped[&IndexId::new(1)],
+            Timestamp::new(6)
+        );
         assert_eq!(s.catalog_version, CatalogVersion::new(5));
         // The full-state checkpoint round-trips the lifecycle (before the `DROP COLUMN`, which
         // that encoding does not count as a DDL statement).
@@ -860,7 +924,7 @@ mod tests {
         let mut bad = s.clone();
         bad.lifecycle
             .index_ready
-            .insert(IndexId::ZERO, Timestamp::new(3));
+            .insert(IndexId::new(1), Timestamp::new(3));
         let mut w = Writer::new();
         bad.encode(&mut w);
         assert!(
@@ -877,7 +941,7 @@ mod tests {
                 .bitmap_indexes()
                 .map(|(i, _)| *i)
                 .collect::<Vec<_>>(),
-            vec![IndexId::new(1)]
+            vec![IndexId::new(2)]
         );
 
         // `IndexFailed` is valid only on a live unready ordered index, round-trips through
@@ -885,7 +949,7 @@ mod tests {
         let mut sf = DurableState::default();
         sf.validate_and_apply(&create(1, 0, "t")).unwrap();
         let ord_def = IndexDef {
-            id: IndexId::ZERO,
+            id: IndexId::new(1),
             name: "ord_k".to_owned(),
             table: TableId::ZERO,
             kind: rizzdb_core::IndexKind::Ordered {
@@ -895,7 +959,7 @@ mod tests {
             },
         };
         let bm_def = IndexDef {
-            id: IndexId::new(1),
+            id: IndexId::new(2),
             name: "bm_k".to_owned(),
             table: TableId::ZERO,
             kind: rizzdb_core::IndexKind::Bitmap {
@@ -910,11 +974,11 @@ mod tests {
             index: IndexId::new(i),
             reason: "corrupt run".to_owned(),
         };
-        assert!(err(&sf, cat(4, 4, failed(1))).contains("not an ordered index"));
+        assert!(err(&sf, cat(4, 4, failed(2))).contains("not an ordered index"));
         assert!(err(&sf, cat(4, 4, failed(9))).contains("unknown index"));
-        sf.validate_and_apply(&cat(4, 4, failed(0))).unwrap();
-        assert!(err(&sf, cat(5, 5, failed(0))).contains("already failed"));
-        assert!(err(&sf, cat(5, 5, ready(0))).contains("already failed"));
+        sf.validate_and_apply(&cat(4, 4, failed(1))).unwrap();
+        assert!(err(&sf, cat(5, 5, failed(1))).contains("already failed"));
+        assert!(err(&sf, cat(5, 5, ready(1))).contains("already failed"));
         assert!(err(&sf, drop_v(5, 5)).contains("used by an index"));
         let mut w = Writer::new();
         sf.encode(&mut w);
@@ -923,8 +987,8 @@ mod tests {
         let decoded = DurableState::decode(&mut r).unwrap();
         r.finish().unwrap();
         assert_eq!(decoded, sf);
-        sf.validate_and_apply(&cat(5, 5, drop_index(0))).unwrap();
-        assert!(err(&sf, cat(6, 6, failed(0))).contains("is dropped"));
+        sf.validate_and_apply(&cat(5, 5, drop_index(1))).unwrap();
+        assert!(err(&sf, cat(6, 6, failed(1))).contains("is dropped"));
         sf.validate_and_apply(&drop_v(6, 6)).unwrap();
 
         let mut clean_w = Writer::new();

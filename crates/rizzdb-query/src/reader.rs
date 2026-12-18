@@ -183,90 +183,11 @@ pub trait Reader {
         let batch = self.scan_range_keep_columns(t, range, keep, columns)?;
         Ok(Box::new(std::iter::once(Ok(batch))))
     }
-    /// Chunked early-stopping primary-key range scan with a row predicate and `ORDER BY … LIMIT`
-    /// pushdown (`Txn::scan_range_filter_limit`). Default: falls back to `scan_range` and filters
-    /// in memory.
-    ///
-    /// # Errors
-    ///
-    /// As [`Reader::scan_range`].
-    #[allow(clippy::too_many_arguments)]
-    fn scan_range_filter_limit(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        predicate_columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Vec<(RowId, Row)>> {
-        let _ = (desc, limit, tie, prefilter, predicate_columns);
-        // whole-read: the default for readers without a cursor; Txn overrides it.
-        let rows = self.scan_range(t, range)?;
-        Ok(rows.into_iter().filter(|(_, row)| predicate(row)).collect())
-    }
-    /// Projected counterpart of [`Reader::scan_range_filter_limit`], returning a `RowId`-ordered
-    /// [`Batch`] of `columns` (`Txn::scan_range_filter_limit_columns`).
-    ///
-    /// # Errors
-    ///
-    /// As [`Reader::scan_range`].
-    #[allow(clippy::too_many_arguments)]
-    fn scan_range_filter_limit_columns(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        prefilter_exact: bool,
-        predicate_columns: &[ColumnId],
-        columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Batch> {
-        let _ = prefilter_exact;
-        let def = self.table_def(t)?;
-        let mut rows = self.scan_range_filter_limit(
-            t,
-            range,
-            desc,
-            limit,
-            tie,
-            prefilter,
-            predicate_columns,
-            predicate,
-        )?;
-        rows.sort_by_key(|(id, _)| *id);
-        let mut out: Vec<Column> = columns
-            .iter()
-            .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
-            .collect();
-        let mut row_ids = Vec::with_capacity(rows.len());
-        for (id, row) in rows {
-            row_ids.push(id);
-            for (dst, c) in out.iter_mut().zip(columns) {
-                dst.push(row.slot(&def, *c));
-            }
-        }
-        Ok(Batch {
-            row_ids,
-            columns: out,
-        })
-    }
     /// Whether this reader supports answering ungrouped `MIN`/`MAX` queries directly from
-    /// primary-key or ordered-index ends via [`Reader::pk_extreme`] and [`Reader::index_extreme`].
+    /// ordered-index ends via [`Reader::index_extreme`].
     fn supports_index_extremes(&self, t: TableId) -> bool {
         let _ = t;
         false
-    }
-    /// Smallest (`!max`) or largest (`max`) visible primary-key tuple of table `t` in `range`,
-    /// without reading row payloads (`Txn::pk_extreme`).
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        let _ = (t, range, max);
-        Err(unsupported("pk_extreme"))
     }
     /// First (`!reverse`) or last (`reverse`) visible ordered-index tuple of index `i` in `range`,
     /// without reading row payloads (`Txn::index_extreme`).
@@ -630,41 +551,6 @@ pub trait Reader {
         max_entries: usize,
     ) -> Result<Option<rizzdb_txn::IndexEntries>> {
         let _ = (i, range, desc, limit, tie, allowed, max_entries);
-        Ok(None)
-    }
-    /// The first `limit` rows of table `t` whose `RowId` is in `allowed`, in primary-key order
-    /// (`Txn::key_entries_within`). Default: `None`.
-    ///
-    /// # Errors
-    ///
-    /// As `Txn::key_entries_within`.
-    fn key_entries_within(
-        &self,
-        t: TableId,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
-        let _ = (t, desc, limit, allowed, max_entries);
-        Ok(None)
-    }
-    /// Like [`Self::key_entries_within`], bounded to encoded primary keys in `range`.
-    /// Default: `None`.
-    ///
-    /// # Errors
-    ///
-    /// As `Txn::key_entries_within_range`.
-    fn key_entries_within_range(
-        &self,
-        t: TableId,
-        range: &rizzdb_core::KeyRange,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
-        let _ = (t, range, desc, limit, allowed, max_entries);
         Ok(None)
     }
     /// Evaluates dynamic JSON path predicates against a live `IndexKind::JsonBitmap` index
@@ -1071,73 +957,8 @@ impl Reader for Txn<'_> {
         profile::count(Counter::ScanRows, cursor.len() as u64);
         Ok(Box::new(cursor))
     }
-    fn scan_range_filter_limit(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        predicate_columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Vec<(RowId, Row)>> {
-        let rows = profile::timed(Phase::Scan, || {
-            Txn::scan_range_filter_limit(
-                self,
-                t,
-                range,
-                desc,
-                limit,
-                tie,
-                prefilter,
-                predicate_columns,
-                predicate,
-            )
-        })?;
-        profile::count(Counter::RowsFetched, rows.len() as u64);
-        profile::count(Counter::ScanRows, rows.len() as u64);
-        Ok(rows)
-    }
-    fn scan_range_filter_limit_columns(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        prefilter_exact: bool,
-        predicate_columns: &[ColumnId],
-        columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Batch> {
-        let batch = profile::timed(Phase::Scan, || {
-            Txn::scan_range_filter_limit_columns(
-                self,
-                t,
-                range,
-                desc,
-                limit,
-                tie,
-                prefilter.map(rizzdb_txn::Prefilter::Bitmap),
-                prefilter_exact,
-                predicate_columns,
-                columns,
-                predicate,
-            )
-        })?;
-        if !columns.is_empty() {
-            profile::count(Counter::RowsFetched, batch.len() as u64);
-        }
-        profile::count(Counter::ScanRows, batch.len() as u64);
-        Ok(batch)
-    }
     fn supports_index_extremes(&self, _t: TableId) -> bool {
         true
-    }
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        profile::timed(Phase::PointRead, || Txn::pk_extreme(self, t, range, max))
     }
     fn index_extreme(
         &self,
@@ -1419,31 +1240,6 @@ impl Reader for Txn<'_> {
     ) -> Result<Option<rizzdb_txn::IndexEntries>> {
         profile::timed(Phase::OrderedRead, || {
             Txn::index_entries_within_range(self, i, range, desc, limit, tie, allowed, max_entries)
-        })
-    }
-    fn key_entries_within(
-        &self,
-        t: TableId,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
-        profile::timed(Phase::OrderedRead, || {
-            Txn::key_entries_within(self, t, desc, limit, allowed, max_entries)
-        })
-    }
-    fn key_entries_within_range(
-        &self,
-        t: TableId,
-        range: &rizzdb_core::KeyRange,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<rizzdb_core::RowId>>> {
-        profile::timed(Phase::OrderedRead, || {
-            Txn::key_entries_within_range(self, t, range, desc, limit, allowed, max_entries)
         })
     }
     fn json_bitmap_eval(

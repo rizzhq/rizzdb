@@ -627,8 +627,11 @@ impl RowLookup for EngineReplay<'_> {
 
     fn key_taken(&self, table: TableId, key: &Key) -> std::result::Result<bool, Self::Error> {
         let t = self.table(table);
+        let Some(pk) = t.def.primary_key_index else {
+            return Ok(false);
+        };
         let at = t.table.sink.applied_through();
-        Ok(t.table.reader.key_owner(at, key)?.is_some())
+        Ok(t.table.reader.index_probe(at, pk, key)?.is_some())
     }
 
     fn supports_updates(&self, table: TableId) -> bool {
@@ -1049,9 +1052,9 @@ impl ReplayTarget for EngineReplay<'_> {
             t.table.sink.apply(ts, &applied);
             // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
             // memory only (named by the re-persist; no manifest mid-replay), while the
-            // pre-replay lease has ids for it (row + key + one per attached ordered index tree).
+            // pre-replay lease has ids for it (row + one per attached ordered index tree).
             if let Some(lsm) = t.table.storage() {
-                let needed = 2u64.saturating_add(lsm.index_tree_count() as u64);
+                let needed = 1u64.saturating_add(lsm.index_tree_count() as u64);
                 let allowed = || {
                     let (c, _rank) = lock_manifest(self.checkpointer);
                     c.next_id().get().saturating_add(needed) <= c.current().next_file_id.get()

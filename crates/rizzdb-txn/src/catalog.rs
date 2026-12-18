@@ -540,6 +540,7 @@ mod tests {
                 })
                 .collect(),
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -656,6 +657,7 @@ mod loom_tests {
                 nullable: false,
             }],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),

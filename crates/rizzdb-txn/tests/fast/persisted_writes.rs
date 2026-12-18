@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rizzdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use rizzdb_log::checkpoint::CheckpointStats;
 use rizzdb_log::files::{FileKind, file_name};
 use rizzdb_log::{SimVfs, Vfs};
@@ -125,10 +125,10 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     for _ in 0..100 {
         random_commit(&e, t, &mut rng);
     }
-    e.create_index("i", t, ColumnId::new(1)).unwrap();
-    e.create_index("j", t, ColumnId::new(2)).unwrap();
-    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
-    assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+    let (idx_i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+    let (idx_j, _) = e.create_index("j", t, ColumnId::new(2)).unwrap();
+    assert!(e.wait_for_index(idx_i, e.visible_ts(), WAIT));
+    assert!(e.wait_for_index(idx_j, e.visible_ts(), WAIT));
 
     let mut seen: BTreeSet<_> = e.current_manifest().files().map(|(_, f)| f.id).collect();
     let mut stats = e.checkpoint_stats();
@@ -192,8 +192,8 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     });
     eprintln!("bytes by kind: {totals:?}");
     assert!(totals.get("seg").is_some_and(|n| *n > 0), "{totals:?}");
-    e.check_bitmap_index_fresh(IndexId::ZERO).unwrap();
-    e.check_bitmap_index_fresh(IndexId::new(1)).unwrap();
+    e.check_bitmap_index_fresh(idx_i).unwrap();
+    e.check_bitmap_index_fresh(idx_j).unwrap();
 }
 
 /// `Engine::representation_bytes`: zero without in-memory deltas, and reports the bounded
@@ -215,15 +215,15 @@ fn representation_bytes_report_the_attached_representations() {
         random_commit(&e, t, &mut rng);
     }
     assert_eq!(e.representation_bytes().total(), 0);
-    e.create_index("i", t, ColumnId::new(1)).unwrap();
-    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+    let (idx_i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+    assert!(e.wait_for_index(idx_i, e.visible_ts(), WAIT));
     for _ in 0..100 {
         random_commit(&e, t, &mut rng);
     }
     let one = e.representation_bytes();
     assert!(one.indexes > 0, "the index part reported: {one:?}");
-    e.create_index("j", t, ColumnId::new(2)).unwrap();
-    assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+    let (idx_j, _) = e.create_index("j", t, ColumnId::new(2)).unwrap();
+    assert!(e.wait_for_index(idx_j, e.visible_ts(), WAIT));
     for _ in 0..100 {
         random_commit(&e, t, &mut rng);
     }
@@ -252,10 +252,10 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
         for _ in 0..50 {
             random_commit(&e, t, &mut rng);
         }
-        e.create_index("i", t, ColumnId::new(1)).unwrap();
-        e.create_index("j", t, ColumnId::new(2)).unwrap();
-        assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
-        assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+        let (idx_i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+        let (idx_j, _) = e.create_index("j", t, ColumnId::new(2)).unwrap();
+        assert!(e.wait_for_index(idx_i, e.visible_ts(), WAIT));
+        assert!(e.wait_for_index(idx_j, e.visible_ts(), WAIT));
         // Mutate rows so both bitmap indexes have dirty deltas to flush on checkpoint.
         for _ in 0..30 {
             random_commit(&e, t, &mut rng);

@@ -1079,8 +1079,8 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
                     let ready = tx.ready_unique_indexes_of(tid);
                     assert_eq!(
                         ready.len(),
-                        2,
-                        "{storage:?}: visible table must expose both ready unique indexes immediately"
+                        3,
+                        "{storage:?}: visible table must expose PK and both ready unique indexes immediately"
                     );
                     tx.insert(
                         tid,
@@ -1163,7 +1163,7 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
             assert!(ro.index("t_failed_a_u").is_none());
             assert!(ro.index("t_failed_b_u").is_none());
             assert_eq!(ro.table("t_live").unwrap(), live_id);
-            assert_eq!(ro.ready_unique_indexes_of(live_id).len(), 2);
+            assert_eq!(ro.ready_unique_indexes_of(live_id).len(), 3);
         }
         let mut tx = reopened.begin();
         tx.insert(
@@ -1187,7 +1187,7 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
         drop(reopened);
         let after_ckpt = Engine::open(Arc::clone(&shared), config(storage)).unwrap();
         let mut tx3 = after_ckpt.begin();
-        assert_eq!(tx3.ready_unique_indexes_of(live_id).len(), 2);
+        assert_eq!(tx3.ready_unique_indexes_of(live_id).len(), 3);
         assert!(matches!(
             tx3.insert(
                 live_id,

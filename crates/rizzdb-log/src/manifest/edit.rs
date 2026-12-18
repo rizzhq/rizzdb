@@ -65,7 +65,7 @@ const DERIVED_REMOVED: u8 = 0;
 const DERIVED_SET: u8 = 1;
 
 const TREE_ROWS: u8 = 1;
-const TREE_KEYS: u8 = 2;
+// Tag 2 (`TREE_KEYS`) retired by ADR-0090.
 const TREE_INDEX: u8 = 3;
 
 /// Smallest encoded `RunRef` (see `MIN_RUN_REF_LEN` of the snapshot codec).
@@ -630,7 +630,6 @@ fn level_byte(level: usize) -> u8 {
 fn put_tree_kind(w: &mut Writer, kind: LsmTreeKind) {
     match kind {
         LsmTreeKind::Rows => w.u8(TREE_ROWS),
-        LsmTreeKind::Keys => w.u8(TREE_KEYS),
         LsmTreeKind::Index(i) => {
             w.u8(TREE_INDEX);
             w.u32(i.get());
@@ -641,7 +640,6 @@ fn put_tree_kind(w: &mut Writer, kind: LsmTreeKind) {
 fn get_tree_kind(r: &mut Reader<'_>) -> std::result::Result<LsmTreeKind, EditDecodeError> {
     match r.u8()? {
         TREE_ROWS => Ok(LsmTreeKind::Rows),
-        TREE_KEYS => Ok(LsmTreeKind::Keys),
         TREE_INDEX => Ok(LsmTreeKind::Index(IndexId::new(r.u32()?))),
         t => Err(invalid(format!("unknown tree tag {t}"))),
     }

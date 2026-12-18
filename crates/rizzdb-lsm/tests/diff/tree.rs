@@ -43,21 +43,25 @@ type Model = BTreeMap<(Vec<u8>, Reverse<u64>), Option<RunValue>>;
 /// An entry: key, ts, value (`None`: tombstone).
 type Entry = (Vec<u8>, u64, Option<RunValue>);
 
+const IDX_TREE: Tree = Tree::Index(rizzdb_core::IndexId::ZERO);
+
 fn tree_index(tree: Tree) -> usize {
     match tree {
         Tree::Rows => 0,
-        Tree::Keys => 1,
-        Tree::Index(_) => unreachable!("no index trees here"),
+        Tree::Index(_) => 1,
     }
 }
 
-const TREES: [Tree; 2] = [Tree::Rows, Tree::Keys];
+const TREES: [Tree; 2] = [Tree::Rows, IDX_TREE];
 
 fn key_of(tree: Tree, k: u64) -> Vec<u8> {
     match tree {
         Tree::Rows => row_key(k).to_vec(),
-        Tree::Keys => format!("key-{k:04}").into_bytes(),
-        Tree::Index(_) => unreachable!("no index trees here"),
+        Tree::Index(_) => {
+            let mut out = format!("key-{k:04}").into_bytes();
+            out.extend_from_slice(&k.to_be_bytes());
+            out
+        }
     }
 }
 
@@ -263,7 +267,10 @@ impl Harness {
             keys,
             frozen: VecDeque::new(),
             manifest: [LsmTree::default(), LsmTree::default()],
-            version: Version::empty(TABLE),
+            version: Version::from_trees(vec![
+                Levels::empty(Tree::Rows, TABLE),
+                Levels::empty(IDX_TREE, TABLE),
+            ]),
             pickers: [Picker::new(), Picker::new()],
             flush: None,
             compactions: [None, None],
@@ -277,6 +284,10 @@ impl Harness {
             kinds: BTreeMap::new(),
             traffic: false,
         }
+    }
+
+    fn keys_levels(&self) -> &Levels {
+        self.version.tree(IDX_TREE)
     }
 
     /// What the picks see.
@@ -302,9 +313,13 @@ impl Harness {
                 (key_of(Tree::Rows, *k), Reverse(self.now)),
                 values.map(|vs| RunValue::Row(Row::new(vs))),
             );
-            let key: Arc<[u8]> = key_of(Tree::Keys, *k).into();
-            self.keys.append(key.clone(), ts, *v);
-            self.models[1].insert((key.to_vec(), Reverse(self.now)), v.map(RunValue::Owner));
+            let key: Arc<[u8]> = key_of(IDX_TREE, *k).into();
+            let owner = v.map(|_| *k);
+            self.keys.append(key.clone(), ts, owner);
+            self.models[1].insert(
+                (key.to_vec(), Reverse(self.now)),
+                owner.map(RunValue::Owner),
+            );
         }
     }
 
@@ -354,18 +369,16 @@ impl Harness {
                 .unwrap();
             trees.push(levels);
         }
-        let keys = trees.pop().unwrap();
-        let rows = trees.pop().unwrap();
-        self.version = Version::new(rows, keys);
+        self.version = Version::from_trees(trees);
         assert_eq!(
             self.version.rows().verify_source_order().unwrap(),
             Ok(()),
             "row tree source order"
         );
         assert_eq!(
-            self.version.keys().verify_source_order().unwrap(),
+            self.keys_levels().verify_source_order().unwrap(),
             Ok(()),
-            "key tree source order"
+            "index tree source order"
         );
     }
 
@@ -374,11 +387,11 @@ impl Harness {
             let Some(f) = self.frozen.back() else {
                 return;
             };
-            self.flush = Some(FlushJob::new(
+            self.flush = Some(FlushJob::of_trees(
                 TABLE,
                 2,
                 &f.rows,
-                &f.keys,
+                &[(IDX_TREE, &f.keys)],
                 f.freeze_ts,
                 Timestamp::new(self.horizon),
                 run_options(Origin::Flush),
@@ -398,12 +411,11 @@ impl Harness {
             let f = self.frozen.pop_back().unwrap();
             for (tree, run) in [
                 (Tree::Rows, out.run(Tree::Rows)),
-                (Tree::Keys, out.run(Tree::Keys)),
+                (IDX_TREE, out.run(IDX_TREE)),
             ] {
                 let mem = match tree {
                     Tree::Rows => Mem::Rows(&f.rows),
-                    Tree::Keys => Mem::Keys(&f.keys),
-                    Tree::Index(_) => unreachable!("no index trees here"),
+                    Tree::Index(_) => Mem::Keys(&f.keys),
                 };
                 let mut all = Vec::new();
                 let mut c = mem.cursor(Bound::Unbounded);
@@ -580,8 +592,7 @@ impl Harness {
         let mems_of = |tree: Tree| -> Vec<Mem<'_>> {
             match tree {
                 Tree::Rows => rows.iter().map(Mem::Rows).collect(),
-                Tree::Keys => keys.iter().map(Mem::Keys).collect(),
-                Tree::Index(_) => unreachable!("no index trees here"),
+                Tree::Index(_) => keys.iter().map(Mem::Keys).collect(),
             }
         };
         let span = self.now - self.horizon;
@@ -850,7 +861,7 @@ fn run_ops(h: &mut Harness, ops: &[Op]) {
             }
             Op::Freeze => h.freeze(),
             Op::Flush(n) => h.flush_steps(*n),
-            Op::Compact(t, n) => h.compact_steps(if *t { Tree::Rows } else { Tree::Keys }, *n),
+            Op::Compact(t, n) => h.compact_steps(if *t { Tree::Rows } else { IDX_TREE }, *n),
             Op::Horizon(d) => h.raise_horizon(*d),
             Op::Traffic(t) => h.traffic = *t,
             Op::Check => h.check(),
@@ -947,12 +958,19 @@ fn put_run(h: &mut Harness, tree: Tree, level: usize, entries: &[Entry]) {
     let mut w =
         RunWriter::new(&h.vfs, id, tree, TABLE, 2, run_options(Origin::Compaction)).unwrap();
     for (k, t, v) in entries {
-        let enc = v.as_ref().map(|v| match v {
+        let v_norm = match (tree, v) {
+            (Tree::Index(_), Some(RunValue::Owner(_))) => {
+                let seq = u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap());
+                Some(RunValue::Owner(seq))
+            }
+            (_, other) => other.clone(),
+        };
+        let enc = v_norm.as_ref().map(|v| match v {
             RunValue::Row(r) => rizzdb_lsm::run::encode_row_value(r),
             RunValue::Owner(o) => o.to_le_bytes().to_vec(),
         });
         w.push(k, Timestamp::new(*t), enc.as_deref()).unwrap();
-        h.models[tree_index(tree)].insert((k.clone(), Reverse(*t)), v.clone());
+        h.models[tree_index(tree)].insert((k.clone(), Reverse(*t)), v_norm);
         h.now = h.now.max(*t);
     }
     let r = w.finish().unwrap();
@@ -971,7 +989,7 @@ fn put_run(h: &mut Harness, tree: Tree, level: usize, entries: &[Entry]) {
 }
 
 fn k(n: u64) -> Vec<u8> {
-    key_of(Tree::Keys, n)
+    key_of(IDX_TREE, n)
 }
 
 fn owner(n: u64) -> Option<RunValue> {
@@ -987,22 +1005,18 @@ fn a_sole_l0_run_without_garbage_moves_trivially() {
     let mut h = Harness::new(config);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         0,
         &[(k(1), 1, owner(1)), (k(2), 2, owner(2))],
     );
-    let id = h.version.keys().level(0)[0].id();
+    let id = h.keys_levels().level(0)[0].id();
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::TrivialMove);
-    h.compact_steps(Tree::Keys, 1);
-    assert!(h.version.keys().level(0).is_empty());
-    assert_eq!(
-        h.version.keys().level(1)[0].id(),
-        id,
-        "the same file, moved"
-    );
+    h.compact_steps(IDX_TREE, 1);
+    assert!(h.keys_levels().level(0).is_empty());
+    assert_eq!(h.keys_levels().level(1)[0].id(), id, "the same file, moved");
     assert_eq!(h.next_id, 2, "no file written");
     h.check();
 }
@@ -1014,14 +1028,9 @@ fn a_run_with_tombstones_or_overlap_is_merged_not_moved() {
         ..tiny_config()
     };
     let mut h = Harness::new(config);
-    put_run(
-        &mut h,
-        Tree::Keys,
-        0,
-        &[(k(1), 1, None), (k(2), 2, owner(2))],
-    );
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 1, None), (k(2), 2, owner(2))]);
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     assert_eq!(
         plan.kind,
@@ -1031,18 +1040,18 @@ fn a_run_with_tombstones_or_overlap_is_merged_not_moved() {
     let mut h = Harness::new(config);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         1,
         &[(k(2), 1, owner(1)), (k(3), 2, owner(2))],
     );
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         0,
         &[(k(1), 3, owner(1)), (k(2), 4, owner(2))],
     );
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     assert_eq!(
         plan.kind,
@@ -1063,50 +1072,50 @@ fn tombstones_drop_at_the_base_level_and_are_pushed_down_above_it() {
     let mut h = Harness::new(config);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         2,
         &[(k(1), 1, owner(1)), (k(2), 2, owner(2))],
     );
-    put_run(&mut h, Tree::Keys, 1, &[(k(1), 3, None), (k(2), 4, None)]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(1), 3, None), (k(2), 4, None)]);
     h.horizon = 4;
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::new(4), &config)
+        .pick(h.keys_levels(), Timestamp::new(4), &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::PushDown);
     assert_eq!(plan.output_level, 2);
-    h.compact_steps(Tree::Keys, 100);
+    h.compact_steps(IDX_TREE, 100);
     assert_eq!(
-        h.version.keys().run_count(),
+        h.keys_levels().run_count(),
         0,
         "everything dropped at the base level"
     );
     h.check();
     // Not old enough (`max_ts > H`): no push-down (it could drop nothing newer than H).
     let mut h = Harness::new(config);
-    put_run(&mut h, Tree::Keys, 2, &[(k(1), 1, owner(1))]);
-    put_run(&mut h, Tree::Keys, 1, &[(k(1), 3, None), (k(2), 4, None)]);
+    put_run(&mut h, IDX_TREE, 2, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(1), 3, None), (k(2), 4, None)]);
     assert!(
         Picker::new()
-            .pick(h.version.keys(), Timestamp::new(3), &config)
+            .pick(h.keys_levels(), Timestamp::new(3), &config)
             .is_none()
     );
     // At the base level: a GC rewrite in place drops them.
     let mut h = Harness::new(config);
-    put_run(&mut h, Tree::Keys, 3, &[(k(5), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 3, &[(k(5), 1, owner(1))]);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         1,
         &[(k(1), 3, None), (k(2), 4, None), (k(3), 5, owner(3))],
     );
     h.horizon = 5;
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::new(5), &config)
+        .pick(h.keys_levels(), Timestamp::new(5), &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::Gc);
     assert_eq!(plan.output_level, 1);
-    h.compact_steps(Tree::Keys, 100);
-    let l1 = h.version.keys().level(1);
+    h.compact_steps(IDX_TREE, 100);
+    let l1 = h.keys_levels().level(1);
     assert_eq!(l1.len(), 1);
     assert_eq!(l1[0].props().tombstones, 0);
     assert_eq!(l1[0].props().entries, 1);
@@ -1124,21 +1133,21 @@ fn a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs() {
     // take it down first.
     fence(&mut h, 1);
     // Older L0 run, then a newer one with shadowed garbage and a tombstone over the older run.
-    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 1, owner(1))]);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         0,
         &[(k(1), 4, None), (k(2), 3, owner(3)), (k(2), 2, owner(2))],
     );
     h.horizon = 4;
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::new(4), &config)
+        .pick(h.keys_levels(), Timestamp::new(4), &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::Gc);
     assert_eq!(plan.level, 0);
-    h.compact_steps(Tree::Keys, 100);
-    let l0 = h.version.keys().level(0);
+    h.compact_steps(IDX_TREE, 100);
+    let l0 = h.keys_levels().level(0);
     assert_eq!(l0.len(), 2);
     assert_eq!(
         l0[0].props().tombstones,
@@ -1162,18 +1171,13 @@ fn a_merge_into_l2_keeps_a_tombstone_over_a_value_deeper_than_l3() {
     };
     for deep in 3..=5 {
         let mut h = Harness::new(config);
-        put_run(&mut h, Tree::Keys, deep, &[(k(1), 1, owner(1))]);
-        put_run(&mut h, Tree::Keys, 2, &[(k(2), 2, owner(2))]);
-        put_run(
-            &mut h,
-            Tree::Keys,
-            1,
-            &[(k(1), 4, None), (k(2), 5, owner(5))],
-        );
+        put_run(&mut h, IDX_TREE, deep, &[(k(1), 1, owner(1))]);
+        put_run(&mut h, IDX_TREE, 2, &[(k(2), 2, owner(2))]);
+        put_run(&mut h, IDX_TREE, 1, &[(k(1), 4, None), (k(2), 5, owner(2))]);
         h.horizon = 5;
         let plan = h.pickers[1]
             .clone()
-            .pick(h.version.keys(), Timestamp::new(5), &config)
+            .pick(h.keys_levels(), Timestamp::new(5), &config)
             .unwrap();
         assert_eq!(
             (plan.kind, plan.level, plan.output_level),
@@ -1181,12 +1185,12 @@ fn a_merge_into_l2_keeps_a_tombstone_over_a_value_deeper_than_l3() {
         );
         assert!(!plan.at_base(&k(1)), "L{deep} holds key 1");
         assert!(plan.at_base(&k(2)));
-        h.compact_steps(Tree::Keys, 100);
-        let l2 = h.version.keys().level(2);
+        h.compact_steps(IDX_TREE, 100);
+        let l2 = h.keys_levels().level(2);
         assert_eq!(l2.len(), 1);
         assert_eq!(
             entries_of(&l2[0]),
-            vec![(k(1), 4, None), (k(2), 5, owner(5))]
+            vec![(k(1), 4, None), (k(2), 5, owner(2))]
         );
         h.check();
     }
@@ -1204,21 +1208,16 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
     };
     let mut h = Harness::new(config);
     fence(&mut h, 1);
-    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
-    put_run(
-        &mut h,
-        Tree::Keys,
-        0,
-        &[(k(1), 4, None), (k(2), 5, owner(5))],
-    );
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 4, None), (k(2), 5, owner(2))]);
     h.horizon = 5;
-    assert!(!at_base(h.version.keys(), 0, 0));
-    assert_eq!(droppable(h.version.keys(), 0, 0, Timestamp::new(5)), 0);
+    assert!(!at_base(h.keys_levels(), 0, 0));
+    assert_eq!(droppable(h.keys_levels(), 0, 0, Timestamp::new(5)), 0);
     // ADR-0037 rule 4: not under write traffic (nor when not idle).
     assert!(
         Picker::new()
             .pick_with(
-                h.version.keys(),
+                h.keys_levels(),
                 Timestamp::new(5),
                 &config,
                 TreeActivity::TRAFFIC
@@ -1226,18 +1225,18 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
             .is_none()
     );
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::new(5), &config)
+        .pick(h.keys_levels(), Timestamp::new(5), &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::PushDown);
     assert_eq!((plan.inputs.len(), plan.overlaps.len()), (2, 1));
     h.settle();
-    let keys = h.version.keys();
+    let keys = h.keys_levels();
     assert_eq!(keys.run_count(), 1);
     assert_eq!(
         entries_of(&keys.level(1)[0]),
         vec![
             (k(0), 1, owner(0)),
-            (k(2), 5, owner(5)),
+            (k(2), 5, owner(2)),
             (k(9), 1, owner(9))
         ]
     );
@@ -1249,7 +1248,7 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
 fn fence(h: &mut Harness, ts: u64) {
     put_run(
         h,
-        Tree::Keys,
+        IDX_TREE,
         1,
         &[(k(0), ts, owner(0)), (k(9), ts, owner(9))],
     );
@@ -1274,16 +1273,11 @@ fn tombstone_push_down_waits_for_the_byte_rule() {
         .chain(100..400)
         .map(|n| (k(n), 1, owner(n)))
         .collect();
-    put_run(&mut h, Tree::Keys, 1, &wide);
-    put_run(&mut h, Tree::Keys, 0, &[(k(1), 2, owner(1))]);
-    put_run(
-        &mut h,
-        Tree::Keys,
-        0,
-        &[(k(1), 4, None), (k(2), 5, owner(5))],
-    );
+    put_run(&mut h, IDX_TREE, 1, &wide);
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 2, owner(1))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 4, None), (k(2), 5, owner(2))]);
     h.horizon = 6;
-    let keys = h.version.keys().clone();
+    let keys = h.keys_levels().clone();
     let pick = |activity| Picker::new().pick_with(&keys, Timestamp::new(6), &config, activity);
     let busy = pick(TreeActivity::TRAFFIC);
     assert!(busy.is_none(), "no push-down under traffic: {busy:?}");
@@ -1303,11 +1297,11 @@ fn tombstone_push_down_waits_for_the_byte_rule() {
     // Under traffic: the byte rule holds once level 0 has `l0_trigger` runs and
     // `B0 × l0_overlap_ratio ≥ O`.
     h.traffic = true;
-    put_run(&mut h, Tree::Keys, 0, &[(k(3), 6, owner(6))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(3), 6, owner(3))]);
     assert!(
         Picker::new()
             .pick_with(
-                h.version.keys(),
+                h.keys_levels(),
                 Timestamp::new(6),
                 &config,
                 TreeActivity::TRAFFIC
@@ -1321,7 +1315,7 @@ fn tombstone_push_down_waits_for_the_byte_rule() {
     };
     let plan = Picker::new()
         .pick_with(
-            h.version.keys(),
+            h.keys_levels(),
             Timestamp::new(6),
             &h.config,
             TreeActivity::TRAFFIC,
@@ -1330,12 +1324,12 @@ fn tombstone_push_down_waits_for_the_byte_rule() {
     assert_eq!(plan.kind, CompactionKind::Merge, "the byte rule");
     assert_eq!((plan.inputs.len(), plan.overlaps.len()), (3, 1));
     h.settle();
-    let keys = h.version.keys();
+    let keys = h.keys_levels();
     assert!(keys.level(0).is_empty());
     let got: Vec<Entry> = keys.level(1).iter().flat_map(entries_of).collect();
     let mut want = wide.clone();
-    want.insert(1, (k(2), 5, owner(5)));
-    want.insert(2, (k(3), 6, owner(6)));
+    want.insert(1, (k(2), 5, owner(2)));
+    want.insert(2, (k(3), 6, owner(3)));
     assert_eq!(
         got, want,
         "the tombstone and the value it hides dropped at the base level"
@@ -1356,18 +1350,13 @@ fn level_zero_without_overlap_goes_down_under_traffic() {
     let mut h = Harness::new(config);
     h.traffic = true;
     // Below the level-0 run (so it is not at its base level) but not in L1.
-    put_run(&mut h, Tree::Keys, 2, &[(k(1), 1, owner(1))]);
-    put_run(
-        &mut h,
-        Tree::Keys,
-        0,
-        &[(k(1), 4, None), (k(2), 5, owner(5))],
-    );
+    put_run(&mut h, IDX_TREE, 2, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(1), 4, None), (k(2), 5, owner(2))]);
     h.horizon = 5;
-    assert!(!at_base(h.version.keys(), 0, 0));
+    assert!(!at_base(h.keys_levels(), 0, 0));
     let plan = Picker::new()
         .pick_with(
-            h.version.keys(),
+            h.keys_levels(),
             Timestamp::new(5),
             &config,
             TreeActivity::TRAFFIC,
@@ -1378,18 +1367,18 @@ fn level_zero_without_overlap_goes_down_under_traffic() {
         (CompactionKind::Merge, 0, 1),
         "{plan:?}"
     );
-    h.compact_steps(Tree::Keys, 100);
-    assert!(h.version.keys().level(0).is_empty());
+    h.compact_steps(IDX_TREE, 100);
+    assert!(h.keys_levels().level(0).is_empty());
     assert_eq!(
-        entries_of(&h.version.keys().level(1)[0]),
-        vec![(k(1), 4, None), (k(2), 5, owner(5))],
+        entries_of(&h.keys_levels().level(1)[0]),
+        vec![(k(1), 4, None), (k(2), 5, owner(2))],
         "the tombstone kept over level 2"
     );
     // Without garbage: a trivial move.
-    put_run(&mut h, Tree::Keys, 0, &[(k(20), 6, owner(6))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(20), 6, owner(20))]);
     let plan = Picker::new()
         .pick_with(
-            h.version.keys(),
+            h.keys_levels(),
             Timestamp::new(5),
             &config,
             TreeActivity::TRAFFIC,
@@ -1408,39 +1397,39 @@ fn tombstones_are_pushed_down_level_by_level() {
         ..tiny_config()
     };
     let mut h = Harness::new(config);
-    put_run(&mut h, Tree::Keys, 3, &[(k(1), 1, owner(1))]);
-    put_run(&mut h, Tree::Keys, 2, &[(k(2), 2, owner(2))]);
-    put_run(&mut h, Tree::Keys, 1, &[(k(1), 5, None), (k(2), 6, None)]);
+    put_run(&mut h, IDX_TREE, 3, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 2, &[(k(2), 2, owner(2))]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(1), 5, None), (k(2), 6, None)]);
     h.horizon = 6;
-    h.compact_steps(Tree::Keys, 100);
-    assert!(h.version.keys().level(1).is_empty());
+    h.compact_steps(IDX_TREE, 100);
+    assert!(h.keys_levels().level(1).is_empty());
     assert_eq!(
-        entries_of(&h.version.keys().level(2)[0]),
+        entries_of(&h.keys_levels().level(2)[0]),
         vec![(k(1), 5, None)],
         "key 2 dropped at its base level, key 1's tombstone kept over L3"
     );
     h.check();
     h.settle();
-    assert_eq!(h.version.keys().run_count(), 0);
+    assert_eq!(h.keys_levels().run_count(), 0);
     assert_eq!(h.kinds.get("PushDown@L1"), Some(&1));
     assert_eq!(h.kinds.get("PushDown@L2"), Some(&1));
     h.check();
     // Without overlap below, the push-down is a trivial move (drops deferred to the base
     // level): L1 → L2 → L3 by edits, then the merge into L4 drops everything.
     let mut h = Harness::new(config);
-    put_run(&mut h, Tree::Keys, 4, &[(k(1), 1, owner(1))]);
-    put_run(&mut h, Tree::Keys, 1, &[(k(1), 5, None), (k(2), 6, None)]);
-    let moved = h.version.keys().level(1)[0].id();
+    put_run(&mut h, IDX_TREE, 4, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(1), 5, None), (k(2), 6, None)]);
+    let moved = h.keys_levels().level(1)[0].id();
     h.horizon = 6;
     let files = h.next_id;
     for l in 2..=3 {
-        h.compact_steps(Tree::Keys, 100);
-        assert_eq!(h.version.keys().level(l)[0].id(), moved, "moved to L{l}");
+        h.compact_steps(IDX_TREE, 100);
+        assert_eq!(h.keys_levels().level(l)[0].id(), moved, "moved to L{l}");
         h.check();
     }
     assert_eq!(h.next_id, files, "no file written by the moves");
     h.settle();
-    assert_eq!(h.version.keys().run_count(), 0);
+    assert_eq!(h.keys_levels().run_count(), 0);
     for kind in ["TrivialMove@L1", "TrivialMove@L2", "PushDown@L3"] {
         assert_eq!(h.kinds.get(kind), Some(&1), "{kind}: {:?}", h.kinds);
     }
@@ -1489,10 +1478,10 @@ fn key_disjoint_level_zero_runs_move_together() {
     h.freeze();
     h.flush_steps(1_000);
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::ZERO, &h.config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &h.config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::Merge);
-    h.compact_steps(Tree::Keys, 1_000);
+    h.compact_steps(IDX_TREE, 1_000);
     h.check();
 }
 
@@ -1515,7 +1504,7 @@ fn steps_are_bounded_by_entries_read_over_garbage() {
         steps >= 6,
         "two trees of 3 000 entries read in {steps} steps"
     );
-    assert_eq!(h.version.keys().level(0)[0].props().entries, 1);
+    assert_eq!(h.keys_levels().level(0)[0].props().entries, 1);
     // A compaction over garbage: two L0 runs of 1 500 versions each, merged at H = now.
     let mut h = Harness::new(tiny_config());
     for half in 0..2u64 {
@@ -1523,11 +1512,11 @@ fn steps_are_bounded_by_entries_read_over_garbage() {
             .rev()
             .map(|i| (k(1), half * 1_500 + i + 1, owner(i)))
             .collect();
-        put_run(&mut h, Tree::Keys, 0, &entries);
+        put_run(&mut h, IDX_TREE, 0, &entries);
     }
     h.horizon = h.now;
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::new(h.now), &h.config)
+        .pick(h.keys_levels(), Timestamp::new(h.now), &h.config)
         .unwrap();
     let mut job = Compaction::new(plan, &h.config);
     let vfs = h.vfs.clone();
@@ -1557,9 +1546,9 @@ fn merge_outputs_split_at_the_target_between_keys() {
             entries.push((k(key), key * 10 + t, owner(t)));
         }
     }
-    put_run(&mut h, Tree::Keys, 0, &entries);
-    h.compact_steps(Tree::Keys, 10_000);
-    let l1 = h.version.keys().level(1);
+    put_run(&mut h, IDX_TREE, 0, &entries);
+    h.compact_steps(IDX_TREE, 10_000);
+    let l1 = h.keys_levels().level(1);
     assert!(l1.len() > 2, "{} outputs", l1.len());
     for w in l1.windows(2) {
         assert!(w[0].props().max_key < w[1].props().min_key);
@@ -1572,18 +1561,18 @@ fn shapes_and_stale_edits_are_rejected() {
     let mut h = Harness::new(tiny_config());
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         1,
         &[(k(1), 1, owner(1)), (k(3), 2, owner(3))],
     );
-    put_run(&mut h, Tree::Keys, 2, &[(k(2), 3, owner(2))]);
-    let a = h.version.keys().level(1)[0].clone();
-    let b = h.version.keys().level(2)[0].clone();
+    put_run(&mut h, IDX_TREE, 2, &[(k(2), 3, owner(2))]);
+    let a = h.keys_levels().level(1)[0].clone();
+    let b = h.keys_levels().level(2)[0].clone();
     // Overlapping runs in one level ≥ 1.
-    let err = Levels::new(Tree::Keys, TABLE, vec![vec![], vec![a.clone(), b.clone()]]).unwrap_err();
+    let err = Levels::new(IDX_TREE, TABLE, vec![vec![], vec![a.clone(), b.clone()]]).unwrap_err();
     assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
     // Level 0 out of timestamp order (the older run first).
-    let err = Levels::new(Tree::Keys, TABLE, vec![vec![a.clone(), b.clone()]]).unwrap_err();
+    let err = Levels::new(IDX_TREE, TABLE, vec![vec![a.clone(), b.clone()]]).unwrap_err();
     assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
     // A run of another tree.
     let err = Levels::new(Tree::Rows, TABLE, vec![vec![a.clone()]]).unwrap_err();
@@ -1605,17 +1594,17 @@ fn shapes_and_stale_edits_are_rejected() {
         ..tiny_config()
     };
     let plan = Picker::new()
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     let edit = plan.edit(vec![]);
-    assert_eq!(edit.deep, h.version.keys().deep_fingerprint());
+    assert_eq!(edit.deep, h.keys_levels().deep_fingerprint());
     assert!(edit.is_current(&h.manifest[1]));
-    put_run(&mut h, Tree::Keys, 0, &[(k(9), 9, owner(9))]);
+    put_run(&mut h, IDX_TREE, 0, &[(k(9), 9, owner(9))]);
     assert!(
         edit.is_current(&h.manifest[1]),
         "level-0 additions keep it current"
     );
-    put_run(&mut h, Tree::Keys, 4, &[(k(1), 0, owner(0))]);
+    put_run(&mut h, IDX_TREE, 4, &[(k(1), 0, owner(0))]);
     assert!(!edit.is_current(&h.manifest[1]), "a level ≥ 1 changed");
     assert!(edit.apply(&h.manifest[1]).is_err());
 }
@@ -1629,17 +1618,17 @@ fn scores_pick_the_highest_level_and_round_robin() {
         ..tiny_config()
     };
     let mut h = Harness::new(config);
-    put_run(&mut h, Tree::Keys, 1, &[(k(1), 1, owner(1))]);
-    put_run(&mut h, Tree::Keys, 1, &[(k(5), 2, owner(5))]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, IDX_TREE, 1, &[(k(5), 2, owner(5))]);
     let mut picker = Picker::new();
     let first = picker
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     let second = picker
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     let third = picker
-        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .pick(h.keys_levels(), Timestamp::ZERO, &config)
         .unwrap();
     assert_eq!(first.level, 1);
     assert_ne!(first.inputs[0].id(), second.inputs[0].id(), "round robin");
@@ -1756,11 +1745,11 @@ fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     let l5 = rizzdb_lsm::LEVELS - 2;
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         l5,
         &[(k(1), 3, None), (k(2), 2, owner(2))],
     );
-    let levels = h.version.keys();
+    let levels = h.keys_levels();
     let horizon = Timestamp::new(10);
     let normal = Picker::new()
         .pick_with(levels, horizon, &config, TreeActivity::IDLE)
@@ -1776,11 +1765,11 @@ fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     // tombstone.
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         l5,
         &[(k(3), 5, None), (k(3), 4, owner(3))],
     );
-    let levels = h.version.keys();
+    let levels = h.keys_levels();
     let gc = Picker::new()
         .pick_rules(levels, horizon, &config, TreeActivity::IDLE, true)
         .unwrap();
@@ -1800,20 +1789,20 @@ fn l0_score_zero_without_group() {
     };
     let mut h = Harness::with_space(config, KEYS, 300);
     let wide: Vec<Entry> = (30..300).map(|n| (k(n), 1, owner(n))).collect();
-    put_run(&mut h, Tree::Keys, 1, &wide);
+    put_run(&mut h, IDX_TREE, 1, &wide);
     // A level-1 run with shadowed garbage (GC work at its base level).
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         2,
         &[(k(5), 3, owner(3)), (k(5), 2, owner(2))],
     );
     // Level 0: two runs more than 4 × apart, under the wide run's hull.
     let big: Vec<Entry> = (31..120).map(|n| (k(n), 5, owner(n))).collect();
-    put_run(&mut h, Tree::Keys, 0, &big);
-    put_run(&mut h, Tree::Keys, 0, &[(k(32), 6, owner(1))]);
+    put_run(&mut h, IDX_TREE, 0, &big);
+    put_run(&mut h, IDX_TREE, 0, &[(k(32), 6, owner(1))]);
     h.horizon = 6;
-    let keys = h.version.keys();
+    let keys = h.keys_levels();
     let sizes: Vec<u64> = keys.level(0).iter().map(|r| r.run().file.len).collect();
     assert!(sizes[1] > 4 * sizes[0], "{sizes:?}");
     assert_eq!(
@@ -1835,26 +1824,26 @@ fn intra_l0_output_is_one_run() {
     let config = tiny_config(); // run target 700 bytes
     let mut h = Harness::new(config);
     let wide: Vec<Entry> = (0..64).map(|n| (k(n), 1, owner(n))).collect();
-    put_run(&mut h, Tree::Keys, 1, &wide);
+    put_run(&mut h, IDX_TREE, 1, &wide);
     for (i, ts) in [2u64, 3, 4].into_iter().enumerate() {
         let entries: Vec<Entry> = (0..40)
             .map(|n| (k(n + i as u64), ts, owner(ts * 100 + n)))
             .collect();
-        put_run(&mut h, Tree::Keys, 0, &entries);
+        put_run(&mut h, IDX_TREE, 0, &entries);
     }
-    let input_bytes: u64 = h.version.keys().level(0)[..2]
+    let input_bytes: u64 = h.keys_levels().level(0)[..2]
         .iter()
         .map(|r| r.run().file.len)
         .sum();
     assert!(input_bytes > 2 * config.run_target_bytes, "{input_bytes}");
-    let plan = Picker::intra_l0(h.version.keys(), 0..2, Timestamp::ZERO).unwrap();
+    let plan = Picker::intra_l0(h.keys_levels(), 0..2, Timestamp::ZERO).unwrap();
     assert_eq!((plan.kind, plan.output_level), (CompactionKind::IntraL0, 0));
     h.compactions[1] = Some(Running {
         job: Compaction::new(plan, &config),
-        at_pick: h.version.keys().clone(),
+        at_pick: h.keys_levels().clone(),
     });
-    h.compact_steps(Tree::Keys, 1_000_000);
-    let l0 = h.version.keys().level(0);
+    h.compact_steps(IDX_TREE, 1_000_000);
+    let l0 = h.keys_levels().level(0);
     assert_eq!(l0.len(), 2, "one output for two inputs");
     assert_eq!(
         (l0[0].props().min_ts, l0[0].props().max_ts),
@@ -1895,7 +1884,7 @@ proptest! {
             keys.sort_unstable();
             keys.dedup();
             let entries: Vec<Entry> = keys.iter().map(|n| (k(*n), 1, owner(*n))).collect();
-            put_run(&mut h, Tree::Keys, 1, &entries);
+            put_run(&mut h, IDX_TREE, 1, &entries);
         }
         // Level 0, oldest first; versions newest first per key within a run.
         for writes in &runs {
@@ -1910,22 +1899,22 @@ proptest! {
                     entries.push((k(n), t, v.map(RunValue::Owner)));
                 }
             }
-            put_run(&mut h, Tree::Keys, 0, &entries);
+            put_run(&mut h, IDX_TREE, 0, &entries);
         }
         h.horizon = ts.saturating_sub(back);
-        let n0 = h.version.keys().level(0).len();
+        let n0 = h.keys_levels().level(0).len();
         let from = from.min(n0 - 1);
         let to = (from + len).min(n0);
-        let plan = Picker::intra_l0(h.version.keys(), from..to, Timestamp::new(h.horizon)).unwrap();
+        let plan = Picker::intra_l0(h.keys_levels(), from..to, Timestamp::new(h.horizon)).unwrap();
         h.compactions[1] = Some(Running {
             job: Compaction::new(plan, &config),
-            at_pick: h.version.keys().clone(),
+            at_pick: h.keys_levels().clone(),
         });
         // `install_compaction` checks the output against the drop rule over the inputs with
         // the test's own base check.
-        h.compact_steps(Tree::Keys, 1_000_000);
+        h.compact_steps(IDX_TREE, 1_000_000);
         prop_assert!(h.compactions[1].is_none());
-        prop_assert!(h.version.keys().level(0).len() <= n0 - (to - from) + 1);
+        prop_assert!(h.keys_levels().level(0).len() <= n0 - (to - from) + 1);
         h.check();
     }
 }
@@ -1942,17 +1931,17 @@ fn l0_trigger_one_terminates() {
     };
     let mut h = Harness::with_space(config, KEYS, 400);
     let wide: Vec<Entry> = (100..400).map(|n| (k(n), 1, owner(n))).collect();
-    put_run(&mut h, Tree::Keys, 1, &wide);
+    put_run(&mut h, IDX_TREE, 1, &wide);
     put_run(
         &mut h,
-        Tree::Keys,
+        IDX_TREE,
         0,
         &[(k(150), 2, owner(2)), (k(160), 3, owner(3))],
     );
     assert!(
         Picker::new()
             .pick_with(
-                h.version.keys(),
+                h.keys_levels(),
                 Timestamp::ZERO,
                 &config,
                 TreeActivity::TRAFFIC

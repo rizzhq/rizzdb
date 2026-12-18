@@ -561,6 +561,7 @@ impl ChunkedRead for Replay {
         ));
         Ok(crate::table::ReadChunk {
             examined_through,
+            examined_key: None,
             fetched: Fetched::Columns(batch),
             more: !self.0.is_empty(),
         })

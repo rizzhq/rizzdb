@@ -497,7 +497,9 @@ fn small(storage: RowStorage, test: rizzdb_txn::TestHooks) -> Engine {
     }
     tx.commit().unwrap();
     for i in e.begin().indexes_of(t) {
-        assert!(e.wait_for_index(i.id, e.visible_ts(), Duration::from_secs(60)));
+        if !i.is_ordered() {
+            assert!(e.wait_for_index(i.id, e.visible_ts(), Duration::from_secs(60)));
+        }
     }
     e
 }
@@ -676,7 +678,9 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
     }
     let ts = e.visible_ts();
     for i in e.begin().indexes_of(t) {
-        assert!(e.wait_for_index(i.id, ts, Duration::from_secs(60)));
+        if !i.is_ordered() {
+            assert!(e.wait_for_index(i.id, ts, Duration::from_secs(60)));
+        }
     }
     let mut rng = ChaCha8Rng::seed_from_u64(11);
     let mut paths: BTreeMap<String, usize> = BTreeMap::new();

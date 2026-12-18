@@ -32,10 +32,6 @@ pub(super) fn table_oid(id: TableId) -> i64 {
     100_000 + i64::from(id.get())
 }
 
-pub(super) fn pk_index_oid(id: TableId) -> i64 {
-    200_000 + i64::from(id.get())
-}
-
 pub(super) fn sec_index_oid(id: IndexId) -> i64 {
     300_000 + i64::from(id.get())
 }
@@ -660,6 +656,7 @@ impl CatalogView {
             name: self.canonical_name().to_owned(),
             columns,
             primary_key: Vec::new(),
+            primary_key_index: None,
             storage: TableStorage::Reference,
             evolution: Default::default(),
             constraints: Default::default(),
@@ -689,19 +686,6 @@ fn format_int2_vector(nums: &[i64]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn format_pk_indexdef(def: &TableDef) -> String {
-    let cols = def
-        .primary_key
-        .iter()
-        .map(|cid| def.columns[cid.index()].name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "CREATE UNIQUE INDEX {}_pkey ON public.{} USING btree ({cols})",
-        def.name, def.name
-    )
 }
 
 fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
@@ -788,15 +772,13 @@ impl CatalogFnSnapshot {
         for def in &tables {
             snap.table_names.insert(table_oid(def.id), def.name.clone());
             if def.has_primary_key() {
-                snap.index_defs
-                    .insert(pk_index_oid(def.id), format_pk_indexdef(def));
                 snap.constraint_defs
                     .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
             }
             for ix in reader.indexes_of(def.id) {
                 snap.index_defs
                     .insert(sec_index_oid(ix.id), format_sec_indexdef(def, &ix));
-                if ix.is_unique() {
+                if ix.is_unique() && !ix.is_primary_key_of(def) {
                     snap.constraint_defs
                         .insert(uniq_con_oid(ix.id), format_unique_constraintdef(def, &ix));
                 }
@@ -856,6 +838,19 @@ pub(super) struct CatalogReader<'a, R: Reader> {
 impl<'a, R: Reader> CatalogReader<'a, R> {
     pub(super) fn new(inner: &'a R) -> Self {
         Self { inner }
+    }
+
+    fn pk_constraint_name(&self, def: &TableDef) -> String {
+        if let Some(pk_id) = def.primary_key_index
+            && let Some(ix) = self
+                .inner
+                .indexes_of(def.id)
+                .into_iter()
+                .find(|ix| ix.id == pk_id)
+        {
+            return ix.name;
+        }
+        format!("{}_pkey", def.name)
     }
 
     fn materialize_rows(&self, view: CatalogView) -> Vec<Vec<Value>> {
@@ -978,16 +973,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         Value::Null,
                         Value::Null,
                     ]);
-                    // Implicit primary-key index entry (`relkind = 'i'`).
-                    if def.has_primary_key() {
-                        rows.push(pg_class_index_row(
-                            pk_index_oid(def.id),
-                            &format!("{}_pkey", def.name),
-                            def.primary_key.len() as i64,
-                            est,
-                        ));
-                    }
-                    // Secondary index entries (`relkind = 'i'`).
+                    // Index entries (`relkind = 'i'`), including the primary-key index.
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(pg_class_index_row(
                             sec_index_oid(ix.id),
@@ -1043,17 +1029,6 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     let relid = table_oid(def.id);
-                    if def.has_primary_key() {
-                        let pk_attnums: Vec<i64> =
-                            def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
-                        rows.push(pg_index_row(
-                            pk_index_oid(def.id),
-                            relid,
-                            &pk_attnums,
-                            true,
-                            true,
-                        ));
-                    }
                     for ix in self.inner.indexes_of(def.id) {
                         let attnums: Vec<i64> =
                             ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
@@ -1062,7 +1037,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             relid,
                             &attnums,
                             ix.is_unique(),
-                            false,
+                            ix.is_primary_key_of(def),
                         ));
                     }
                 }
@@ -1076,10 +1051,12 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     if def.has_primary_key() {
                         let pk_attnums: Vec<i64> =
                             def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
+                        let pk_indid = def.primary_key_index.map_or(0, sec_index_oid);
+                        let pk_name = self.pk_constraint_name(def);
                         // PRIMARY KEY constraint (`contype = 'p'`).
                         rows.push(vec![
                             Value::Int64(pk_con_oid(def.id)),
-                            Value::text(&format!("{}_pkey", def.name)),
+                            Value::text(&pk_name),
                             Value::Int64(OID_NS_PUBLIC),
                             Value::text("p"),
                             Value::Bool(false),
@@ -1087,7 +1064,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(relid),
                             Value::Int64(0),
-                            Value::Int64(pk_index_oid(def.id)),
+                            Value::Int64(pk_indid),
                             Value::Int64(0),
                             Value::Int64(0),
                             Value::text(" "),
@@ -1103,9 +1080,9 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Null,
                         ]);
                     }
-                    // UNIQUE constraints backed by unique indexes (`contype = 'u'`).
+                    // UNIQUE constraints backed by secondary unique indexes (`contype = 'u'`).
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() {
+                        if !ix.is_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         let attnums: Vec<i64> =
@@ -1188,30 +1165,18 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         let fk_indid = {
                             let mut target_sorted = fk.parent_columns.clone();
                             target_sorted.sort_unstable();
-                            let matches_pk = pdef.is_some_and(|p| {
-                                if !p.has_primary_key() {
-                                    return false;
-                                }
-                                let mut pk_s = p.primary_key.clone();
-                                pk_s.sort_unstable();
-                                pk_s == target_sorted
-                            });
-                            if matches_pk {
-                                pk_index_oid(fk.parent_table)
-                            } else {
-                                self.inner
-                                    .indexes_of(fk.parent_table)
-                                    .into_iter()
-                                    .find(|ix| {
-                                        if !ix.is_unique() {
-                                            return false;
-                                        }
-                                        let mut ix_s = ix.columns().to_vec();
-                                        ix_s.sort_unstable();
-                                        ix_s == target_sorted
-                                    })
-                                    .map_or(0, |ix| sec_index_oid(ix.id))
-                            }
+                            self.inner
+                                .indexes_of(fk.parent_table)
+                                .into_iter()
+                                .find(|ix| {
+                                    if !ix.is_unique() {
+                                        return false;
+                                    }
+                                    let mut ix_s = ix.columns().to_vec();
+                                    ix_s.sort_unstable();
+                                    ix_s == target_sorted
+                                })
+                                .map_or(0, |ix| sec_index_oid(ix.id))
                         };
                         rows.push(vec![
                             Value::Int64(fk_con_oid(def.id, k)),
@@ -1283,15 +1248,6 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgIndexes => {
                 let mut rows = Vec::new();
                 for def in &tables {
-                    if def.has_primary_key() {
-                        rows.push(vec![
-                            Value::text("public"),
-                            Value::text(&def.name),
-                            Value::text(&format!("{}_pkey", def.name)),
-                            Value::Null,
-                            Value::text(&format_pk_indexdef(def)),
-                        ]);
-                    }
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(vec![
                             Value::text("public"),
@@ -1453,10 +1409,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     if def.has_primary_key() {
+                        let pk_name = self.pk_constraint_name(def);
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text("public"),
-                            Value::text(&format!("{}_pkey", def.name)),
+                            Value::text(&pk_name),
                             Value::text("rizzdb"),
                             Value::text("public"),
                             Value::text(&def.name),
@@ -1467,7 +1424,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         ]);
                     }
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() {
+                        if !ix.is_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         rows.push(vec![
@@ -1521,7 +1478,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoKeyColumnUsage => {
                 let mut rows = Vec::new();
                 for def in &tables {
-                    let pk_name = format!("{}_pkey", def.name);
+                    let pk_name = self.pk_constraint_name(def);
                     for (pos, &cid) in def.primary_key.iter().enumerate() {
                         rows.push(vec![
                             Value::text("rizzdb"),
@@ -1536,7 +1493,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         ]);
                     }
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() {
+                        if !ix.is_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         for (pos, &cid) in ix.columns().iter().enumerate() {
@@ -1589,7 +1546,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             pk_s == target_sorted
                         });
                         let parent_con = if matches_pk {
-                            pdef.map(|p| format!("{}_pkey", p.name))
+                            pdef.map(|p| self.pk_constraint_name(p))
                                 .unwrap_or_else(|| "unknown_pkey".to_owned())
                         } else {
                             self.inner
@@ -1604,7 +1561,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                                     ix_s == target_sorted
                                 })
                                 .map(|ix| ix.name)
-                                .or_else(|| pdef.map(|p| format!("{}_pkey", p.name)))
+                                .or_else(|| pdef.map(|p| self.pk_constraint_name(p)))
                                 .unwrap_or_else(|| "unknown_pkey".to_owned())
                         };
                         rows.push(vec![
@@ -1950,13 +1907,6 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.supports_index_extremes(t)
     }
 
-    fn pk_extreme(&self, t: TableId, range: &KeyRange, max: bool) -> Result<Option<Vec<Value>>> {
-        if CatalogView::from_table_id(t).is_some() {
-            return Ok(None);
-        }
-        self.inner.pk_extreme(t, range, max)
-    }
-
     fn index_extreme(
         &self,
         i: IndexId,
@@ -2256,56 +2206,6 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.scan_range_keep_columns(t, range, keep, columns)
     }
 
-    fn scan_range_filter_limit(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        predicate_columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Vec<(RowId, Row)>> {
-        self.inner.scan_range_filter_limit(
-            t,
-            range,
-            desc,
-            limit,
-            tie,
-            prefilter,
-            predicate_columns,
-            predicate,
-        )
-    }
-
-    fn scan_range_filter_limit_columns(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        tie: &std::ops::Range<usize>,
-        prefilter: Option<&rizzdb_txn::BitmapScan>,
-        prefilter_exact: bool,
-        predicate_columns: &[ColumnId],
-        columns: &[ColumnId],
-        predicate: &mut dyn FnMut(&Row) -> bool,
-    ) -> Result<Batch> {
-        self.inner.scan_range_filter_limit_columns(
-            t,
-            range,
-            desc,
-            limit,
-            tie,
-            prefilter,
-            prefilter_exact,
-            predicate_columns,
-            columns,
-            predicate,
-        )
-    }
-
     fn try_facet_matched_rows(
         &self,
         r: &rizzdb_txn::FacetRequest,
@@ -2338,31 +2238,6 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     ) -> Result<Option<rizzdb_txn::IndexEntries>> {
         self.inner
             .index_entries_within_range(i, range, desc, limit, tie, allowed, max_entries)
-    }
-
-    fn key_entries_within(
-        &self,
-        t: TableId,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<RowId>>> {
-        self.inner
-            .key_entries_within(t, desc, limit, allowed, max_entries)
-    }
-
-    fn key_entries_within_range(
-        &self,
-        t: TableId,
-        range: &KeyRange,
-        desc: bool,
-        limit: usize,
-        allowed: &rizzdb_txn::Candidates,
-        max_entries: usize,
-    ) -> Result<Option<Vec<RowId>>> {
-        self.inner
-            .key_entries_within_range(t, range, desc, limit, allowed, max_entries)
     }
 
     fn fts_rank_scored(

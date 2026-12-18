@@ -224,6 +224,7 @@ impl Aggregate {
             })
             .collect();
         if let Some((t, ends)) = self.extremes(env, storage)? {
+            let def = storage.table_def(t)?;
             let indexes = storage.indexes_of(t);
             let items: Vec<String> = ends
                 .iter()
@@ -235,14 +236,10 @@ impl Aggregate {
                         _ => "min",
                     };
                     let col = arg.map_or_else(String::new, |i| input[i].clone());
-                    format!("{f}({col}) <- {}", e.source(&indexes))
+                    format!("{f}({col}) <- {}", e.source(&def, &indexes))
                 })
                 .collect();
-            out.push(format!(
-                "IndexExtremes {} [{}]",
-                storage.table_def(t)?.name,
-                items.join(", ")
-            ));
+            out.push(format!("IndexExtremes {} [{}]", def.name, items.join(", ")));
             return Ok(());
         }
         if self.counts_rows()
@@ -346,10 +343,10 @@ impl Aggregate {
         self.input.extremes(&wanted, env, storage)
     }
 
-    /// The one row of the aggregation the ends `ends` of table `t` answer.
+    /// The one row of the aggregation the ends `ends` answer.
     fn read_extremes(
         &self,
-        t: rizzdb_core::TableId,
+        _t: rizzdb_core::TableId,
         ends: &[crate::access::Extreme],
         env: Env<'_>,
         storage: &dyn Storage,
@@ -358,7 +355,7 @@ impl Aggregate {
         let mut cols = Vec::with_capacity(ends.len());
         for (end, ty) in ends.iter().zip(&self.types) {
             env.rc.check_cancel()?;
-            let v = end.read(t, storage)?;
+            let v = end.read(storage)?;
             let mut c = Column::with_capacity(*ty, 1);
             c.try_push(&v)
                 .map_err(|message| Error::InvalidQuery { message })?;

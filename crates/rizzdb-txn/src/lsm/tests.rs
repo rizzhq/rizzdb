@@ -12,7 +12,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rizzdb_core::{ColumnDef, DataType, Key, KeyRange, TableId, TableStorage};
+use rizzdb_core::{ColumnDef, DataType, IndexId, Key, KeyRange, TableId, TableStorage};
 use rizzdb_log::manifest::LsmTreeKind;
 use rizzdb_log::{RowMutation, SimVfs};
 
@@ -21,6 +21,14 @@ use crate::authority::Prev;
 use crate::reference::RefAuthority;
 
 const KEYS: i64 = 12;
+const PK: IndexId = IndexId::ZERO;
+
+fn pk_entry(pk: &Key, seq: u64) -> Key {
+    let mut bytes = Vec::with_capacity(pk.as_bytes().len() + rizzdb_core::key::ROW_SUFFIX);
+    bytes.extend_from_slice(pk.as_bytes());
+    bytes.extend_from_slice(&seq.to_be_bytes());
+    Key::from_bytes(&bytes)
+}
 
 /// The table traits the equivalence harness drives on both authorities.
 trait Storage: TableReader + ApplySink + Gc + DurableComponent + TableProbe {}
@@ -43,6 +51,7 @@ fn def() -> TableDef {
             },
         ],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(PK),
         storage: TableStorage::Lsm,
         evolution: Default::default(),
         constraints: Default::default(),
@@ -198,25 +207,53 @@ fn commit(
         return; // a commit that does not touch the table applies nothing
     }
     let now = crate::table::coverage_of(reference).upper;
+    let tdef = reference.def();
     let prevs: Vec<Option<(u32, Option<Key>)>> = mutations
         .iter()
         .map(|m| {
             let old = reference.get(now, m.row_id).unwrap()?;
             let len = u32::try_from(rizzdb_log::codec::row_len(&old)).unwrap();
-            Some((len, reference.def().key_of(&old)))
+            Some((len, tdef.key_of(&old)))
+        })
+        .collect();
+    let deltas: Vec<Vec<crate::authority::IndexDelta>> = mutations
+        .iter()
+        .zip(&prevs)
+        .map(|(m, p)| {
+            let Some(pk_id) = tdef.primary_key_index else {
+                return Vec::new();
+            };
+            match (&m.op, p) {
+                (MutationOp::Put(row), None) => tdef
+                    .key_of(row)
+                    .map(|k| crate::authority::IndexDelta {
+                        index: pk_id,
+                        old: None,
+                        new: Some(pk_entry(&k, m.row_id.sequence)),
+                    })
+                    .into_iter()
+                    .collect(),
+                (MutationOp::Delete, Some((_, Some(k)))) => vec![crate::authority::IndexDelta {
+                    index: pk_id,
+                    old: Some(pk_entry(k, m.row_id.sequence)),
+                    new: None,
+                }],
+                _ => Vec::new(),
+            }
         })
         .collect();
     let applied: Vec<Applied<'_>> = mutations
         .iter()
         .zip(&prevs)
-        .map(|(m, p)| Applied {
+        .zip(&deltas)
+        .map(|((m, p), index)| Applied {
             mutation: m,
             row: crate::authority::put_row(m),
             prev: p.as_ref().map(|(len, key)| Prev {
                 len: *len,
                 key: key.as_ref(),
             }),
-            index: &[],
+            index,
         })
         .collect();
     for a in authorities {
@@ -355,14 +392,14 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
     for k in -1..=KEYS {
         let key = Key::encode(reference.def(), &[Value::Int64(k)]).unwrap();
         assert_eq!(
-            lsm.key_owner(t, &key).unwrap(),
-            reference.key_owner(t, &key).unwrap(),
-            "key_owner({k}) at {t}"
+            lsm.index_probe(t, PK, &key).unwrap(),
+            reference.index_probe(t, PK, &key).unwrap(),
+            "index_probe({k}) at {t}"
         );
         assert_eq!(
-            lsm.get_by_key(t, &key).unwrap(),
-            reference.get_by_key(t, &key).unwrap(),
-            "get_by_key({k}) at {t}"
+            lsm.index_get(t, PK, &key).unwrap(),
+            reference.index_get(t, PK, &key).unwrap(),
+            "index_get({k}) at {t}"
         );
     }
     for max in 1..=5 {
@@ -475,17 +512,18 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         range(Bound::Unbounded, Bound::Included(4)),
     ];
     for r in &ranges {
+        let ir = r.to_index_range();
         assert_eq!(
-            crate::chunked::collect_key_range(lsm, t, r).unwrap(),
-            crate::chunked::collect_key_range(reference, t, r).unwrap(),
-            "key_range({r:?}) at {t}"
+            crate::chunked::collect_index_range(lsm, t, PK, &ir).unwrap(),
+            crate::chunked::collect_index_range(reference, t, PK, &ir).unwrap(),
+            "index_range({r:?}) at {t}"
         );
         // Projected key ranges (the LSM table decodes the slots only) in
         // chunks of 1, 2 and 5 keys.
         for max in [1, 2, 5] {
             let mut seen = Vec::new();
             for a in [lsm, reference as &dyn Storage] {
-                let mut cursor = a.key_range(t, r, projected).unwrap();
+                let mut cursor = a.index_range(t, PK, &ir, projected).unwrap();
                 let mut rows = Vec::new();
                 loop {
                     let chunk = cursor.next_chunk(max).unwrap();
@@ -498,7 +536,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             }
             assert_eq!(
                 seen[0], seen[1],
-                "projected key_range({r:?}) in chunks of {max} at {t}"
+                "projected index_range({r:?}) in chunks of {max} at {t}"
             );
         }
     }
@@ -574,7 +612,7 @@ fn run_equivalence_on(
                 for _ in 0..rng.random_range(1..=3) {
                     let k = rng.random_range(0..KEYS);
                     let key = Key::encode(reference.def(), &[Value::Int64(k)]).unwrap();
-                    let owner = reference.get_by_key(prev, &key).unwrap();
+                    let owner = reference.index_get(prev, PK, &key).unwrap();
                     match owner {
                         Some((id, _)) if touched.contains(&id.sequence) => {}
                         Some((id, _)) => {
@@ -623,7 +661,11 @@ fn run_equivalence_on(
                 "flush"
             }
             84..90 => {
-                let tree = if rng.random() { Tree::Rows } else { Tree::Keys };
+                let tree = if rng.random() {
+                    Tree::Rows
+                } else {
+                    Tree::Index(PK)
+                };
                 if f.lsm.compact(tree, &f.manifest).unwrap() {
                     "compaction"
                 } else {
@@ -710,17 +752,16 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     assert!(f.lsm.freeze());
     assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
     let key = Key::encode(reference.def(), &[Value::Int64(1)]).unwrap();
-    assert_eq!(f.lsm.key_owner(ts(1), &key).unwrap(), Some(row_id(s)));
+    assert_eq!(f.lsm.index_probe(ts(1), PK, &key).unwrap(), Some(row_id(s)));
     assert!(matches!(
-        f.lsm.get_by_key(ts(1), &key),
+        f.lsm.index_get(ts(1), PK, &key),
         Err(Error::SnapshotTooOld { requested, horizon }) if requested == ts(1) && horizon == ts(3)
     ));
     assert_eq!(
-        f.lsm.get_by_key(ts(3), &key).unwrap(),
+        f.lsm.index_get(ts(3), PK, &key).unwrap(),
         Some((row_id(s), row(1, 3)))
     );
-    // A crafted miss: a delete whose `prev` names another key leaves key 1 owned by a
-    // tombstoned row.
+    // A crafted miss: a delete without a PK tombstone leaves key 1 owned by a tombstoned row.
     let m = delete(s);
     let other = Key::encode(reference.def(), &[Value::Int64(99)]).unwrap();
     f.lsm.apply(
@@ -735,13 +776,13 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
             index: &[],
         }],
     );
-    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.get_by_key(ts(4), &key) else {
+    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.index_get(ts(4), PK, &key) else {
         panic!("a key without its row at or above the horizon is corruption");
     };
     assert_eq!(file, "table t");
     assert!(reason.contains("has no row at 4"), "{reason}");
     assert!(matches!(
-        crate::chunked::collect_key_range(&f.lsm, ts(4), &KeyRange::all()),
+        crate::chunked::collect_index_range(&f.lsm, ts(4), PK, &KeyRange::all()),
         Err(Error::StorageCorrupted { .. })
     ));
 }
@@ -772,7 +813,10 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
     }
     let at = ts(9);
     let key = |k: &str| Key::encode(&def, &[Value::text(k)]).unwrap();
-    let (id, _) = reference.get_by_key(ts(8), &key("a\0")).unwrap().unwrap();
+    let (id, _) = reference
+        .index_get(ts(8), PK, &key("a\0"))
+        .unwrap()
+        .unwrap();
     commit(
         &[&f.lsm, &reference],
         &reference,
@@ -781,8 +825,8 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
     );
     for k in keys.iter().chain(&["a\0\0\0", "c"]) {
         assert_eq!(
-            f.lsm.get_by_key(at, &key(k)).unwrap(),
-            reference.get_by_key(at, &key(k)).unwrap(),
+            f.lsm.index_get(at, PK, &key(k)).unwrap(),
+            reference.index_get(at, PK, &key(k)).unwrap(),
             "{k:?}"
         );
     }
@@ -798,17 +842,19 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
         .unwrap(),
     ];
     for range in &ranges {
-        let lsm = crate::chunked::collect_key_range(&f.lsm, at, range).unwrap();
+        let ir = range.to_index_range();
+        let lsm = crate::chunked::collect_index_range(&f.lsm, at, PK, &ir).unwrap();
         assert_eq!(
             lsm,
-            crate::chunked::collect_key_range(&reference, at, range).unwrap()
+            crate::chunked::collect_index_range(&reference, at, PK, &ir).unwrap()
         );
         let texts: Vec<Value> = lsm.iter().map(|(_, r)| r.values()[0].clone()).collect();
         let mut by_value = texts.clone();
         by_value.sort();
         assert_eq!(texts, by_value, "key order is value order");
     }
-    let all = crate::chunked::collect_key_range(&f.lsm, at, &ranges[0]).unwrap();
+    let all =
+        crate::chunked::collect_index_range(&f.lsm, at, PK, &ranges[0].to_index_range()).unwrap();
     let texts: Vec<Value> = all.iter().map(|(_, r)| r.values()[0].clone()).collect();
     assert_eq!(
         texts,
@@ -1090,7 +1136,7 @@ fn the_dirty_rule_follows_entries_frozen_and_uninstalled_runs() {
     };
     let of = |k| runs.iter().filter(|(t, _)| *t == k).count();
     assert_eq!(
-        (of(LsmTreeKind::Rows), of(LsmTreeKind::Keys), *at),
+        (of(LsmTreeKind::Rows), of(LsmTreeKind::Index(PK)), *at),
         (1, 1, ts(1))
     );
     g.install(&edit);
@@ -1298,7 +1344,10 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
             assert!(f.lsm.freeze());
             assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
         }
-        assert!(f.lsm.compact(Tree::Keys, &f.manifest).unwrap(), "into L1");
+        assert!(
+            f.lsm.compact(Tree::Index(PK), &f.manifest).unwrap(),
+            "into L1"
+        );
         assert!(f.lsm.status().key_runs[1] >= 1);
         let n = seqs.len();
         for &s in &seqs[n - 10..n - 6] {
@@ -1318,7 +1367,7 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
         "one tombstone-heavy level-0 run"
     );
     assert!(
-        !f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
+        !f.lsm.compact(Tree::Index(PK), &f.manifest).unwrap(),
         "no push-down under key-tree traffic"
     );
     assert_eq!(f.lsm.status().key_runs[0], 1);
@@ -1332,7 +1381,7 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
     // Two level-0 runs (`l0_trigger` under tiny settings) over a small level 1: the byte
     // rule's L0 → L1 merge takes the tombstones down with the insert's run.
     assert!(
-        f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
+        f.lsm.compact(Tree::Index(PK), &f.manifest).unwrap(),
         "merged into level 1 by the byte rule"
     );
     assert_eq!(f.lsm.status().key_runs[0], 0);
@@ -1344,7 +1393,8 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
     quiet();
     // Other compactions of the key tree (its deeper levels) may come first.
     for _ in 0..8 {
-        if f.lsm.status().key_runs[0] == 0 || !f.lsm.compact(Tree::Keys, &f.manifest).unwrap() {
+        if f.lsm.status().key_runs[0] == 0 || !f.lsm.compact(Tree::Index(PK), &f.manifest).unwrap()
+        {
             break;
         }
     }
@@ -1604,7 +1654,7 @@ fn a_zone_excluded_block_still_hides_older_versions() {
 fn a_backfill_install_after_the_drop_installs_nothing() {
     let f = Fixture::new(roomy());
     let index = rizzdb_core::IndexDef {
-        id: rizzdb_core::IndexId::new(0),
+        id: rizzdb_core::IndexId::new(1),
         name: "i".to_owned(),
         table: f.def.id,
         kind: rizzdb_core::IndexKind::Ordered {

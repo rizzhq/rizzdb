@@ -37,7 +37,7 @@ use rizzdb_log::codec::{Reader, decode_record, encode_record};
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name};
 use rizzdb_log::manifest::{
     DerivedEntry, DerivedState, EDIT_HEADER_LEN, EditOp, IndexSegmentRef, LsmEntry, LsmTree,
-    MANIFEST_V9_MAGIC, ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry,
+    MANIFEST_V10_MAGIC, ManifestDecode, ManifestEdit, ManifestV2, RepKey, RunRef, SystemEntry,
     TableComponent,
 };
 use rizzdb_log::wal::{
@@ -430,8 +430,7 @@ fn try_open_and_scan_run(bytes: &[u8], specs: &Arc<[ColumnSpec]>) {
     ));
     let idx_id = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or([1, 0, 0, 0]));
     let tree = match bytes[16] {
-        2 => Tree::Keys,
-        3 => Tree::Index(IndexId::new(idx_id.max(1))),
+        2 | 3 => Tree::Index(IndexId::new(idx_id.max(1))),
         _ => Tree::Rows,
     };
     let format = if bytes[17] == 2 && matches!(tree, Tree::Rows) {
@@ -555,9 +554,8 @@ pub fn fuzz_lsm_run_bytes(data: &[u8]) {
     let _ = BloomFilter::decode(data);
     let _ = RunProps::decode(data);
 
-    let tree = match data[0] % 3 {
-        1 => Tree::Keys,
-        2 => Tree::Index(IndexId::new(1)),
+    let tree = match data[0] % 2 {
+        1 => Tree::Index(IndexId::new(1)),
         _ => Tree::Rows,
     };
     let _ = Block::decode(data, tree);
@@ -1001,7 +999,7 @@ fn patch_manifest_v9_crcs(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = data.to_vec();
-    out[0..8].copy_from_slice(&MANIFEST_V9_MAGIC);
+    out[0..8].copy_from_slice(&MANIFEST_V10_MAGIC);
     let salt = u64::from_le_bytes(out[8..16].try_into().expect("8"));
     out[16..24].copy_from_slice(&1u64.to_le_bytes());
 
@@ -1664,14 +1662,28 @@ pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
             },
         ],
         primary_key: vec![ColumnId::ZERO],
+        primary_key_index: Some(IndexId::ZERO),
         storage: TableStorage::Lsm,
         evolution: Default::default(),
         constraints: Default::default(),
     };
+    let pk_idx = rizzdb_core::IndexDef {
+        id: IndexId::ZERO,
+        name: "items_pkey".to_owned(),
+        table: TableId::new(1),
+        kind: rizzdb_core::IndexKind::Ordered {
+            columns: vec![ColumnId::ZERO],
+            desc: vec![false],
+            unique: true,
+        },
+    };
     let cat_rec = Record::Catalog(CatalogRecord {
         commit_ts: Timestamp::new(1),
         catalog_version: rizzdb_core::CatalogVersion::new(1),
-        change: CatalogChange::CreateTable(tdef),
+        change: CatalogChange::CreateTableWithIndexes {
+            table: tdef,
+            indexes: vec![pk_idx],
+        },
     });
     let commit_rec = Record::Commit(CommitRecord {
         txn_id: rizzdb_core::TxnId::new(1),
@@ -1705,7 +1717,7 @@ pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// Builds valid baseline `ManifestV2` (`RZMAN\0\0\x09`) snapshot and snapshot+edit-log seeds.
+/// Builds valid baseline `ManifestV2` (`RZMAN\0\0\x0a`) snapshot and snapshot+edit-log seeds.
 pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
     let salt = 0x1234_5678_9ABC_DEF0u64;
     let sys_file = FileRef {
@@ -1747,18 +1759,21 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
                     max_key: Box::from([0, 0, 0, 0, 0, 0, 0, 4]),
                 }]],
             },
-            keys: LsmTree {
-                levels: vec![vec![RunRef {
-                    file: key_file,
-                    entries: 5,
-                    data_bytes: 40,
-                    min_ts: Timestamp::new(1),
-                    max_ts: Timestamp::new(10),
-                    min_key: Box::from([1u8]),
-                    max_key: Box::from([9u8]),
-                }]],
-            },
-            indexes: Vec::new(),
+            indexes: vec![rizzdb_log::manifest::IndexTreeEntry {
+                index: IndexId::ZERO,
+                state: rizzdb_log::manifest::IndexTreeState::Backfilled,
+                tree: LsmTree {
+                    levels: vec![vec![RunRef {
+                        file: key_file,
+                        entries: 5,
+                        data_bytes: 40,
+                        min_ts: Timestamp::new(1),
+                        max_ts: Timestamp::new(10),
+                        min_key: Box::from([1u8; 9]),
+                        max_key: Box::from([9u8; 9]),
+                    }]],
+                },
+            }],
         }),
     );
     let mut derived = BTreeMap::new();

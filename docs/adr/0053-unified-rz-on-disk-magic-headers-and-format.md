@@ -3,7 +3,7 @@ id: ADR-0053
 title: "Unified RZ* on-disk magic headers and format generation D"
 status: accepted
 created: 2026-12-09
-issues: [ISS-79g1]
+issues: [ISS-79g1, ISS-mbzj]
 ---
 
 # ADR-0053 — Unified RZ* on-disk magic headers and format generation D
@@ -67,3 +67,9 @@ signature.
   re-seeded or recreated (deployed demo images re-seed at Docker build time).
 - **Revisit:** Only when introducing a new file kind (must follow `RZ<TAG>\0...<ver:u8>`) or when
   1.0 backward-compatibility guarantees begin.
+
+## Amendments
+
+### 2026-12-18, ISS-mbzj
+
+Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), retiring `Tree::Keys` / `LsmEntry::keys` and adding `TableDef::primary_key_index` bumps the manifest magic to `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`), WAL segment format to `9` (`RZWAL\0\0\x09`), and WAL record payload format to `8`. Older directories are refused cleanly with `UnsupportedFormat`.

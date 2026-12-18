@@ -27,7 +27,6 @@ use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record,
 
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
 use crate::open::lsm_unsupported;
-use crate::ordered::ordered_of_table;
 use crate::table::Table;
 use crate::{EngineInner, RepId, RowStorage};
 use rizzdb_sync::sync::Ordering;
@@ -314,11 +313,36 @@ impl<'e> Txn<'e> {
                     fk.parent_table = id;
                 }
             }
+            let base_idx = self.staged_ddl.as_ref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .indexes
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0) as usize
+                },
+                |s| s.next_index_id as usize,
+            );
+            let has_pk = !input.primary_key.is_empty();
+            let pk_offset = usize::from(has_pk);
+            let primary_key_index = if has_pk {
+                Some(IndexId::new(u32::try_from(base_idx).map_err(|_| {
+                    Error::InvalidSchema {
+                        message: "too many indexes".to_owned(),
+                    }
+                })?))
+            } else {
+                None
+            };
             let def = TableDef {
                 id,
                 name: input.name,
                 columns: input.columns,
                 primary_key: input.primary_key,
+                primary_key_index,
                 storage,
                 evolution: Default::default(),
                 constraints,
@@ -333,20 +357,7 @@ impl<'e> Txn<'e> {
             if def.storage.is_lsm() && self.engine.config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&def.name));
             }
-            let base_idx = self.staged_ddl.as_ref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .indexes
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0) as usize
-                },
-                |s| s.next_index_id as usize,
-            );
-            if unique_indexes.len() > usize::from(u16::MAX) {
+            if pk_offset + unique_indexes.len() > usize::from(u16::MAX) {
                 return Err(Error::InvalidSchema {
                     message: format!(
                         "table {:?} exceeds maximum of {} ordered indexes",
@@ -355,14 +366,50 @@ impl<'e> Txn<'e> {
                     ),
                 });
             }
-            let mut index_defs: Vec<IndexDef> = Vec::with_capacity(unique_indexes.len());
+            let mut index_defs: Vec<IndexDef> =
+                Vec::with_capacity(pk_offset + unique_indexes.len());
             let mut seen_names = BTreeSet::new();
-            for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {
-                let idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
-                    Error::InvalidSchema {
-                        message: "too many indexes".to_owned(),
+            let name_taken = |cand: &str| {
+                store.catalog.indexes.iter().any(|e| {
+                    e.version <= ver
+                        && e.def.name == cand
+                        && !store.catalog.index_dropped(ver, e.def.id)
+                })
+            };
+            if let Some(pk_id) = primary_key_index {
+                let mut pk_name = format!("{}_pkey", def.name);
+                if name_taken(&pk_name) || unique_indexes.iter().any(|(n, _)| n == &pk_name) {
+                    let mut suffix = 1u64;
+                    loop {
+                        let cand = format!("{}_pkey{suffix}", def.name);
+                        if !name_taken(&cand) && !unique_indexes.iter().any(|(n, _)| n == &cand) {
+                            pk_name = cand;
+                            break;
+                        }
+                        suffix += 1;
                     }
-                })?);
+                }
+                let pk_def = IndexDef {
+                    id: pk_id,
+                    name: pk_name.clone(),
+                    table: id,
+                    kind: IndexKind::Ordered {
+                        columns: def.primary_key.clone(),
+                        desc: vec![false; def.primary_key.len()],
+                        unique: true,
+                    },
+                };
+                pk_def.validate(&def)?;
+                seen_names.insert(pk_name);
+                index_defs.push(pk_def);
+            }
+            for (offset, (idx_name, cols)) in unique_indexes.into_iter().enumerate() {
+                let idx_id =
+                    IndexId::new(u32::try_from(base_idx + pk_offset + offset).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
                 let desc = vec![false; cols.len()];
                 let idx_def = IndexDef {
                     id: idx_id,
@@ -375,13 +422,7 @@ impl<'e> Txn<'e> {
                     },
                 };
                 idx_def.validate(&def)?;
-                if !seen_names.insert(idx_def.name.clone())
-                    || store.catalog.indexes.iter().any(|e| {
-                        e.version <= ver
-                            && e.def.name == idx_def.name
-                            && !store.catalog.index_dropped(ver, e.def.id)
-                    })
-                {
+                if !seen_names.insert(idx_def.name.clone()) || name_taken(&idx_def.name) {
                     return Err(Error::TableExists { name: idx_def.name });
                 }
                 index_defs.push(idx_def);
@@ -913,6 +954,16 @@ impl<'e> Txn<'e> {
             if store.catalog.index_dropped(ver, index) {
                 return Err(Error::UnknownIndex { index });
             }
+            if let Ok(table_def) = store.catalog.table_def(ver, def.table)
+                && table_def.primary_key_index == Some(index)
+            {
+                return Err(Error::InvalidSchema {
+                    message: format!(
+                        "cannot drop primary key index {:?} of table {:?}",
+                        def.name, table_def.name
+                    ),
+                });
+            }
             if def.is_unique()
                 && let Some((table, constraint)) =
                     crate::ddl::unique_index_has_fk_dependent(&store.catalog, ver, def)
@@ -1185,17 +1236,6 @@ impl<'e> Txn<'e> {
                 foreign_keys: new_foreign_keys,
                 type_bounds: new_type_bounds,
             };
-            let new_def = TableDef {
-                id: new_table_id,
-                name: old_def.name.clone(),
-                columns: new_columns,
-                primary_key: new_pk,
-                storage: old_def.storage,
-                evolution: Default::default(),
-                constraints: new_constraints,
-            };
-            new_def.validate()?;
-
             let base_idx = self.staged_ddl.as_ref().map_or_else(
                 || {
                     store
@@ -1209,11 +1249,44 @@ impl<'e> Txn<'e> {
                 },
                 |s| s.next_index_id as usize,
             );
-            let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(old_idx_defs.len());
-            for old_idx in old_idx_defs
+            let live_old_idxs: Vec<&IndexDef> = old_idx_defs
                 .iter()
                 .filter(|idx| store.catalog.index_failed(ver, idx.id).is_none())
-            {
+                .collect();
+            let ordered_old_idxs: Vec<&IndexDef> =
+                if let Some(old_pk_id) = old_def.primary_key_index {
+                    let mut v = Vec::with_capacity(live_old_idxs.len());
+                    if let Some(&pk_ix) = live_old_idxs.iter().find(|ix| ix.id == old_pk_id) {
+                        v.push(pk_ix);
+                    }
+                    v.extend(live_old_idxs.into_iter().filter(|ix| ix.id != old_pk_id));
+                    v
+                } else {
+                    live_old_idxs
+                };
+            let new_pk_index_id = if new_pk.is_empty() {
+                None
+            } else {
+                Some(IndexId::new(u32::try_from(base_idx).map_err(|_| {
+                    Error::InvalidSchema {
+                        message: "too many indexes".to_owned(),
+                    }
+                })?))
+            };
+            let new_def = TableDef {
+                id: new_table_id,
+                name: old_def.name.clone(),
+                columns: new_columns,
+                primary_key: new_pk,
+                primary_key_index: new_pk_index_id,
+                storage: old_def.storage,
+                evolution: Default::default(),
+                constraints: new_constraints,
+            };
+            new_def.validate()?;
+
+            let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(ordered_old_idxs.len());
+            for old_idx in ordered_old_idxs {
                 let offset = new_idx_defs.len();
                 let new_idx_id = IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
                     Error::InvalidSchema {
@@ -1345,8 +1418,30 @@ impl<'e> Txn<'e> {
             },
             ephemeral,
         );
-        s.ops.push(CatalogChange::CreateTable(new_def));
-        for new_idx in new_indexes {
+        let mut new_indexes_iter = new_indexes.into_iter();
+        if new_def.primary_key_index.is_some() {
+            let pk_idx = new_indexes_iter
+                .next()
+                .expect("keyed table remaps its primary key index first");
+            let pk_idx_id = pk_idx.id;
+            s.overlay.catalog.add_index(IndexEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                def: pk_idx.clone(),
+            });
+            s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                change: Lifecycle::IndexReady(pk_idx_id),
+            });
+            s.ops.push(CatalogChange::CreateTableWithIndexes {
+                table: new_def,
+                indexes: vec![pk_idx],
+            });
+        } else {
+            s.ops.push(CatalogChange::CreateTable(new_def));
+        }
+        for new_idx in new_indexes_iter {
             let new_idx_id = new_idx.id;
             let is_ordered = new_idx.is_ordered();
             s.overlay.catalog.add_index(IndexEntry {
@@ -1647,6 +1742,15 @@ impl<'e> Txn<'e> {
                 let ver = self.effective_catalog_version();
                 let current = store.catalog.table_def(ver, table)?;
                 if let SchemaChange::DropColumn { column } = &change {
+                    if current.is_key_column(*column) {
+                        return Err(Error::InvalidSchema {
+                            message: format!(
+                                "cannot drop primary-key column {} of table {:?}",
+                                column.index(),
+                                current.name
+                            ),
+                        });
+                    }
                     let indexed = store.catalog.indexes.iter().any(|e| {
                         e.version <= ver
                             && e.def.table == table
@@ -1865,7 +1969,15 @@ impl<'e> Txn<'e> {
                 return (Err(e), Some(trace));
             }
             for t in &prep.tuples.taken {
-                if t.table.get() < staged.base_table_count
+                let is_pk = section
+                    .catalog
+                    .catalog
+                    .table_def(latest_ver, t.table)
+                    .ok()
+                    .and_then(|d| d.primary_key_index)
+                    == Some(t.index);
+                if !is_pk
+                    && t.table.get() < staged.base_table_count
                     && t.index.get() < staged.base_index_count
                     && section.catalog.table(t.table).sink.index_complete(t.index)
                     && !self.indexes.probed_complete(t.table, t.row, t.index)
@@ -2246,7 +2358,7 @@ impl<'e> Txn<'e> {
         let had_dml = commit_record.is_some();
         if let Some((
             commit_rec,
-            keys,
+            _keys,
             prevs,
             images,
             deltas,
@@ -2278,25 +2390,9 @@ impl<'e> Txn<'e> {
             let (rf, mf) = engine.fts.apply_prepared(commit_ts, fts_deltas);
             retired_fts_snaps = rf;
             bitmap_needs_maint |= mf;
-            let freed_pks: Vec<(TableId, Key)> = self
-                .writes
-                .iter()
-                .zip(&keys)
-                .filter_map(|(((t, _), op), key)| {
-                    if matches!(op, WriteOp::Delete(..)) {
-                        key.as_ref().map(|k| (*t, k.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
             section.conflicts.record_with_refs(
                 commit_ts,
-                self.writes
-                    .keys()
-                    .zip(keys)
-                    .map(|((t, id), key)| (*t, *id, key)),
-                freed_pks,
+                self.writes.keys().copied(),
                 tuples
                     .taken
                     .into_iter()
@@ -2656,24 +2752,28 @@ impl<'e> Txn<'e> {
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(self.writes.len());
         for ((t, id), op) in &self.writes {
+            let def = store.catalog.table_def(ver, *t)?;
+            let pk_delta = super::commit::pk_index_delta(def, *id, op, Some(&mut tuples));
             if !ordered.contains_key(t) {
-                let def = store.catalog.table_def(ver, *t)?;
-                ordered.insert(*t, ordered_of_table(&store.catalog, ver, def));
+                ordered.insert(
+                    *t,
+                    crate::ordered::secondary_ordered_of_table(&store.catalog, ver, def),
+                );
             }
             let ixs = &ordered[t];
             if ixs.is_empty() {
-                deltas.push(Vec::new());
+                deltas.push(pk_delta.into_iter().collect());
                 continue;
             }
             // A non-indexed patch took the `skip_index` fast path (no pre-image recorded in
-            // `self.indexes`): emit zero index deltas rather than synthesizing spurious adds.
+            // `self.indexes`): emit zero secondary index deltas rather than synthesizing spurious adds.
             if let WriteOp::Patch(_, changed, _, _) = op
                 && !self.indexes.has_old(*t, *id)
                 && ixs
                     .iter()
                     .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
             {
-                deltas.push(Vec::new());
+                deltas.push(pk_delta.into_iter().collect());
                 continue;
             }
             let after = match op {
@@ -2682,7 +2782,6 @@ impl<'e> Txn<'e> {
                 }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
-            let def = store.catalog.table_def(ver, *t)?;
             let resolved_after = match after {
                 Some(row) if row.has_blobs() => {
                     let ix_cols: Vec<ColumnId> = ixs
@@ -2697,13 +2796,16 @@ impl<'e> Txn<'e> {
                 }
                 _ => None,
             };
-            let row_deltas = self.indexes.deltas(
+            let mut row_deltas = self.indexes.deltas(
                 ixs,
                 def,
                 *id,
                 resolved_after.as_deref().or(after),
                 &mut tuples,
             );
+            if let Some(d) = pk_delta {
+                row_deltas.insert(0, d);
+            }
             deltas.push(row_deltas);
         }
         let resolved_derived = crate::blobs::resolve_write_ops_for_cols(
@@ -2770,8 +2872,12 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = self.find_conflict(conflicts, keys, self.snapshot.read_ts) {
             return Err(Error::WriteConflict { table, target });
         }
+        let is_pk = |table: TableId, index: IndexId| -> bool {
+            self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
+        };
         if let Some(t) = tuples.taken.iter().find(|t| {
-            conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
+            !is_pk(t.table, t.index)
+                && conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
         }) {
             return Err(Error::WriteConflict {
                 table: t.table,
@@ -2781,49 +2887,33 @@ impl<'e> Txn<'e> {
                 },
             });
         }
-        for (table, space, key) in &self.key_refs {
-            match *space {
-                crate::conflict::KeyRefSpace::Primary => {
-                    if conflicts.pk_freed_after(*table, key, self.snapshot.read_ts) {
-                        return Err(Error::WriteConflict {
-                            table: *table,
-                            target: ConflictTarget::Key(key.clone()),
-                        });
+        for (table, index, key) in &self.key_refs {
+            if conflicts.index_freed_after(*table, *index, key, self.snapshot.read_ts) {
+                let target = if is_pk(*table, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
+                        index: *index,
+                        key: key.clone(),
                     }
-                }
-                crate::conflict::KeyRefSpace::Index(index) => {
-                    if conflicts.index_freed_after(*table, index, key, self.snapshot.read_ts) {
-                        return Err(Error::WriteConflict {
-                            table: *table,
-                            target: ConflictTarget::IndexKey {
-                                index,
-                                key: key.clone(),
-                            },
-                        });
-                    }
-                }
-            }
-        }
-        for (((t, _), op), key) in self.writes.iter().zip(keys) {
-            if matches!(op, WriteOp::Delete(..))
-                && let Some(key) = key
-                && conflicts.pk_referenced_after(*t, key, self.snapshot.read_ts)
-            {
+                };
                 return Err(Error::WriteConflict {
-                    table: *t,
-                    target: ConflictTarget::Key(key.clone()),
+                    table: *table,
+                    target,
                 });
             }
         }
         for (t, index, key) in &tuples.freed {
             if conflicts.index_referenced_after(*t, *index, key, self.snapshot.read_ts) {
-                return Err(Error::WriteConflict {
-                    table: *t,
-                    target: ConflictTarget::IndexKey {
+                let target = if is_pk(*t, *index) {
+                    ConflictTarget::Key(key.clone())
+                } else {
+                    ConflictTarget::IndexKey {
                         index: *index,
                         key: key.clone(),
-                    },
-                });
+                    }
+                };
+                return Err(Error::WriteConflict { table: *t, target });
             }
         }
         Ok(())

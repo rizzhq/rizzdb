@@ -116,31 +116,10 @@ impl std::fmt::Debug for FlushJob {
 }
 
 impl FlushJob {
-    /// A flush of the memtable `(rows, keys)` frozen at `freeze_ts`, dropping at `H =
-    /// min(version_horizon, freeze_ts)`. `schema_columns` is recorded in the runs (ADR-0020);
-    /// `options.origin` says whether this is a flush or a replay spill.
-    pub fn new(
-        table: TableId,
-        schema_columns: u32,
-        rows: &DeltaRoot,
-        keys: &KeyLogRoot,
-        freeze_ts: Timestamp,
-        version_horizon: Timestamp,
-        options: RunOptions,
-    ) -> Self {
-        Self::of_trees(
-            table,
-            schema_columns,
-            rows,
-            &[(Tree::Keys, keys)],
-            freeze_ts,
-            version_horizon,
-            options,
-        )
-    }
-
     /// A flush of the memtable of the row tree `rows` and the key-form trees `logs` (in the
-    /// table's tree order), as [`FlushJob::new`].
+    /// table's tree order) frozen at `freeze_ts`, dropping at `H = min(version_horizon, freeze_ts)`.
+    /// `schema_columns` is recorded in the runs (ADR-0020); `options.origin` says whether this is
+    /// a flush or a replay spill.
     pub fn of_trees(
         table: TableId,
         schema_columns: u32,

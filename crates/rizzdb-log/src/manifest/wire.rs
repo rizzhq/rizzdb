@@ -10,7 +10,7 @@ use super::{
     EDIT_HEADER_LEN, ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry,
     INDEX_SEGMENT_REF_LEN, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry, IndexTreeEntry,
     IndexTreeState, KIND_BLOBS, KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LAST,
-    KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V9_MAGIC, MAX_LSM_LEVELS,
+    KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V10_MAGIC, MAX_LSM_LEVELS,
     MIN_RUN_REF_LEN, ManifestDecode, ManifestEdit, ManifestV2, REP_RETIRED_PROJECTION, RepKey,
     RunRef, SALT_AT, SystemEntry, TableComponent, parse_manifest_name,
 };
@@ -31,7 +31,7 @@ pub(super) fn check_crc(data: &[u8]) -> Option<&[u8]> {
     (crate::crc32c(body).to_le_bytes() == crc).then_some(body)
 }
 
-/// The length of the snapshot frame at the start of a format 9 file, CRC included, from its
+/// The length of the snapshot frame at the start of a format 10 file, CRC included, from its
 /// framing (`entry_count` and each entry's `body_len`); the reason if the framing runs past the
 /// file (a torn snapshot).
 fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
@@ -53,10 +53,10 @@ fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
     Ok(data.len() - r.remaining())
 }
 
-/// Recovery's read of one format 9 file (ADR-0036 decision 4, ADR-0053): the snapshot, then the
-/// edit frames in order up to the first short or CRC-invalid one, the hole check over the rest,
-/// and the final rules.
-pub(super) fn decode_v9(name: &str, data: &[u8]) -> ManifestDecode {
+/// Recovery's read of one format 10 file (ADR-0036 decision 4, ADR-0053, ADR-0090): the snapshot,
+/// then the edit frames in order up to the first short or CRC-invalid one, the hole check over the
+/// rest, and the final rules.
+pub(super) fn decode_v10(name: &str, data: &[u8]) -> ManifestDecode {
     let end = match snapshot_frame_len(data) {
         Ok(end) => end,
         Err(reason) => return ManifestDecode::Invalid(reason),
@@ -305,7 +305,6 @@ pub(super) fn put_component(w: &mut Writer, c: &TableComponent) {
             body.u64(e.next_sequence);
             body.u64(e.live_bytes);
             put_tree(&mut body, &e.rows);
-            put_tree(&mut body, &e.keys);
             // The index trees.
             body.u16(u16::try_from(e.indexes.len()).expect("index trees fit a u16"));
             for i in &e.indexes {
@@ -335,7 +334,6 @@ pub(super) fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<Table
     } else {
         let live_bytes = b.u64()?;
         let rows = get_tree(&mut b).map_err(|e| format!("LSM table {table} rows tree: {e}"))?;
-        let keys = get_tree(&mut b).map_err(|e| format!("LSM table {table} keys tree: {e}"))?;
         let count = b.u16()?;
         let mut indexes: Vec<IndexTreeEntry> = Vec::new();
         for _ in 0..count {
@@ -358,7 +356,6 @@ pub(super) fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<Table
             next_sequence,
             live_bytes,
             rows,
-            keys,
             indexes,
         })
     };
@@ -432,7 +429,6 @@ fn component_encoded_len(c: &TableComponent) -> usize {
                 + 8
                 + 8
                 + tree_encoded_len(&e.rows)
-                + tree_encoded_len(&e.keys)
                 + 2
                 + e.indexes
                     .iter()
@@ -623,7 +619,7 @@ impl ManifestV2 {
     /// all of it.
     pub(super) fn serialize(&self, salt: u64) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(&MANIFEST_V9_MAGIC);
+        w.raw(&MANIFEST_V10_MAGIC);
         w.u64(salt);
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
@@ -661,7 +657,7 @@ impl ManifestV2 {
     /// Decodes a CRC-valid snapshot frame without its CRC (from the magic on), with its rules.
     fn decode_body(name: &str, body: &[u8]) -> std::result::Result<Self, String> {
         let mut r = Reader::new(body);
-        if r.bytes(8)? != MANIFEST_V9_MAGIC {
+        if r.bytes(8)? != MANIFEST_V10_MAGIC {
             return Err("magic".to_owned());
         }
         let _salt = r.u64()?;

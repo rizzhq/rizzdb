@@ -42,34 +42,37 @@ pub(crate) trait ChunkSource: Send + Sync {
     /// A storage read error.
     fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk>;
 
-    /// Walks at most `max ≥ 1` keys of a non-empty `range` after `after` (exclusive) under one
-    /// hold. With `slots` (a `Projection::Columns`' positions) a row needs to hold only those
-    /// slots as [`rizzdb_core::Row::slot`] reads them (the LSM table decodes them projected);
-    /// other storages return whole rows.
+    /// Walks at most `max ≥ 1` entries of ordered index `index` in a non-empty `range` after
+    /// `after` (exclusive) under one hold. With `slots` (a `Projection::Columns`' positions) a
+    /// row needs to hold only those slots as [`rizzdb_core::Row::slot`] reads them (the LSM table
+    /// decodes them projected); other storages return whole rows.
     ///
     /// # Errors
     ///
-    /// A storage read error; an LSM owner without a row (`SnapshotTooOld`,
+    /// A storage read error; `UnknownIndex`; an LSM owner without a row (`SnapshotTooOld`,
     /// `StorageCorrupted`).
-    fn key_chunk(
+    fn index_chunk(
         &self,
         ts: Timestamp,
+        index: rizzdb_core::IndexId,
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,
     ) -> Result<KeysChunk>;
 
-    /// [`ChunkSource::key_chunk`] for a column projection, as a batch of `columns` in key
-    /// order with the key to resume after: `None` where the storage has no fetch of columns
+    /// [`ChunkSource::index_chunk`] for a column projection, as a batch of `columns` in index
+    /// order with the entry key to resume after: `None` where the storage has no fetch of columns
     /// (the caller reads rows and shapes them).
     ///
     /// # Errors
     ///
-    /// As [`ChunkSource::key_chunk`].
-    fn key_chunk_columns(
+    /// As [`ChunkSource::index_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    fn index_chunk_columns(
         &self,
         _ts: Timestamp,
+        _index: rizzdb_core::IndexId,
         _range: &KeyRange,
         _after: Option<&Key>,
         _max: usize,
@@ -453,6 +456,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
                     None,
                 )?,
                 examined_through: None,
+                examined_key: None,
                 more: false,
             });
         }
@@ -472,19 +476,21 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
                 self.src.blob_reader().as_deref(),
             )?,
             examined_through: chunk.last,
+            examined_key: None,
             more: chunk.more,
         })
     }
 }
 
-/// [`crate::table::TableReader::key_range`] over `src`'s key chunks.
+/// [`crate::table::TableReader::index_range`] over `src`'s index chunks.
 ///
 /// # Errors
 ///
 /// As [`check_read`].
-pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
+pub(crate) fn index_range<'a, S: ChunkSource + ?Sized>(
     src: &'a S,
     ts: Timestamp,
+    index: rizzdb_core::IndexId,
     range: &'a KeyRange,
     projection: Projection<'a>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
@@ -492,6 +498,7 @@ pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
     Ok(Box::new(KeyCursor {
         src,
         ts,
+        index,
         range,
         projection,
         slots,
@@ -503,6 +510,7 @@ pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
 struct KeyCursor<'a, S: ?Sized> {
     src: &'a S,
     ts: Timestamp,
+    index: rizzdb_core::IndexId,
     range: &'a KeyRange,
     projection: Projection<'a>,
     slots: Option<Vec<usize>>,
@@ -517,12 +525,14 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
             return Ok(ReadChunk {
                 fetched: shape(Vec::new(), self.projection, &[]),
                 examined_through: None,
+                examined_key: None,
                 more: false,
             });
         }
         if let Projection::Columns { def, columns } = self.projection
-            && let Some((batch, resume)) = self.src.key_chunk_columns(
+            && let Some((batch, resume)) = self.src.index_chunk_columns(
                 self.ts,
+                self.index,
                 self.range,
                 self.after.as_ref(),
                 max,
@@ -535,11 +545,13 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
             return Ok(ReadChunk {
                 fetched: Fetched::Columns(batch),
                 examined_through: None,
+                examined_key: self.after.clone(),
                 more: !self.done,
             });
         }
-        let chunk = self.src.key_chunk(
+        let chunk = self.src.index_chunk(
             self.ts,
+            self.index,
             self.range,
             self.after.as_ref(),
             max,
@@ -555,6 +567,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 self.src.blob_reader().as_deref(),
             )?,
             examined_through: None,
+            examined_key: self.after.clone(),
             more: !self.done,
         })
     }
@@ -585,18 +598,19 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
     shape_with_blobs(rows, projection, &[], src.blob_reader().as_deref())
 }
 
-/// Every row of a key range at `ts`, in key order (tests: the oracle reads).
+/// Every row of an ordered-index range at `ts`, in index order (tests: the oracle reads).
 ///
 /// # Errors
 ///
 /// The first chunk's error.
 #[cfg(all(test, not(loom)))]
-pub(crate) fn collect_key_range(
+pub(crate) fn collect_index_range(
     reader: &dyn crate::table::TableReader,
     ts: Timestamp,
+    index: rizzdb_core::IndexId,
     range: &KeyRange,
 ) -> Result<Vec<(RowId, Row)>> {
-    let mut cursor = reader.key_range(ts, range, Projection::Rows)?;
+    let mut cursor = reader.index_range(ts, index, range, Projection::Rows)?;
     let mut rows = Vec::new();
     loop {
         let chunk = cursor.next_chunk(rizzdb_sync::locks::WORK_BOUND)?;

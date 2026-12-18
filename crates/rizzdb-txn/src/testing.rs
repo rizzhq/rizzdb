@@ -297,16 +297,12 @@ impl Drop for ShadowValidator {
 pub enum ReadOp {
     /// `TableReader::get`.
     Get,
-    /// `TableReader::get_by_key`.
-    GetByKey,
-    /// `TableReader::key_owner` (primary-key uniqueness probe).
-    KeyOwner,
-    /// `TableReader::index_probe` (unique secondary-index probe).
+    /// `TableReader::{index_get, index_get_projected}`.
+    IndexGet,
+    /// `TableReader::{index_probe, index_probes}` (primary-key and unique-index probes).
     IndexProbe,
-    /// `TableReader::{index_entries, index_entries_rev, index_entries_count}`.
+    /// `TableReader::{index_entries, index_entries_rev, index_entries_count, index_range}`.
     IndexScan,
-    /// `TableReader::{key_entries, key_entries_rev, key_range}`.
-    KeyScan,
     /// `TableReader::multi_get`.
     MultiGet,
     /// `TableReader::{scan, scan_filtered, scan_with_json, scan_columns_owned}` and chunk steps.
@@ -688,17 +684,25 @@ mod faulty {
             self.faults.check_op(ReadOp::Get)?;
             self.reader.get(ts, id)
         }
-        fn get_by_key(
+        fn index_get(
             &self,
             ts: Timestamp,
-            key: &rizzdb_core::Key,
+            index: IndexId,
+            prefix: &rizzdb_core::Key,
         ) -> Result<Option<(RowId, Row)>> {
-            self.faults.check_op(ReadOp::GetByKey)?;
-            self.reader.get_by_key(ts, key)
+            self.faults.check_op(ReadOp::IndexGet)?;
+            self.reader.index_get(ts, index, prefix)
         }
-        fn key_owner(&self, ts: Timestamp, key: &rizzdb_core::Key) -> Result<Option<RowId>> {
-            self.faults.check_op(ReadOp::KeyOwner)?;
-            self.reader.key_owner(ts, key)
+        fn index_get_projected(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            prefix: &rizzdb_core::Key,
+            stored_slots: &[usize],
+        ) -> Result<Option<(RowId, Row)>> {
+            self.faults.check_op(ReadOp::IndexGet)?;
+            self.reader
+                .index_get_projected(ts, index, prefix, stored_slots)
         }
         fn index_probe(
             &self,
@@ -708,6 +712,15 @@ mod faulty {
         ) -> Result<Option<RowId>> {
             self.faults.check_op(ReadOp::IndexProbe)?;
             self.reader.index_probe(ts, index, prefix)
+        }
+        fn index_probes(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            prefixes: &[rizzdb_core::Key],
+        ) -> Result<Vec<Option<RowId>>> {
+            self.faults.check_op(ReadOp::IndexProbe)?;
+            self.reader.index_probes(ts, index, prefixes)
         }
         fn index_entries(
             &self,
@@ -742,26 +755,6 @@ mod faulty {
             self.faults.check_op(ReadOp::IndexScan)?;
             self.reader
                 .index_entries_count(ts, index, range, shadowed, res)
-        }
-        fn key_entries(
-            &self,
-            ts: Timestamp,
-            range: &rizzdb_core::KeyRange,
-            after: Option<&rizzdb_core::Key>,
-            max: usize,
-        ) -> Result<IndexChunk> {
-            self.faults.check_op(ReadOp::KeyScan)?;
-            self.reader.key_entries(ts, range, after, max)
-        }
-        fn key_entries_rev(
-            &self,
-            ts: Timestamp,
-            range: &rizzdb_core::KeyRange,
-            before: Option<&rizzdb_core::Key>,
-            max: usize,
-        ) -> Result<IndexChunk> {
-            self.faults.check_op(ReadOp::KeyScan)?;
-            self.reader.key_entries_rev(ts, range, before, max)
         }
         fn multi_get(
             &self,
@@ -847,18 +840,19 @@ mod faulty {
                 op: ReadOp::Scan,
             }))
         }
-        fn key_range<'a>(
+        fn index_range<'a>(
             &'a self,
             ts: Timestamp,
+            index: IndexId,
             range: &'a rizzdb_core::KeyRange,
             projection: Projection<'a>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_op(ReadOp::KeyScan)?;
-            let inner = self.reader.key_range(ts, range, projection)?;
+            self.faults.check_op(ReadOp::IndexScan)?;
+            let inner = self.reader.index_range(ts, index, range, projection)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
-                op: ReadOp::KeyScan,
+                op: ReadOp::IndexScan,
             }))
         }
     }
@@ -1106,7 +1100,6 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Res
         })
     };
     let row_levels = open(Tree::Rows, &entry.rows)?;
-    let key_levels = open(Tree::Keys, &entry.keys)?;
     let mut rows = TableRows::new();
     let mut cursor = MergeCursor::new(&[], &row_levels, std::ops::Bound::Unbounded)?;
     while let Some(kv) = cursor.next_key(at)? {
@@ -1119,32 +1112,49 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Res
         };
         rows.insert(RowId::new(seq), (ts, row));
     }
-    let mut expected: BTreeMap<Vec<u8>, u64> = rows
-        .iter()
-        .filter_map(|(id, (_, row))| {
-            def.key_of(row)
-                .map(|k| (k.as_bytes().to_vec(), id.sequence))
-        })
-        .collect();
-    let mut cursor = MergeCursor::new(&[], &key_levels, std::ops::Bound::Unbounded)?;
-    while let Some(kv) = cursor.next_key(at)? {
-        let Some((_, Some(value))) = kv.version else {
-            continue;
-        };
-        let RunValue::Owner(seq) = value else {
-            return Err(bad("a key-tree entry that is not an owner".to_owned()));
-        };
-        if expected.remove(&kv.key[..]) != Some(seq) {
+    if let Some(pk_id) = def.primary_key_index {
+        let pk_entry = entry
+            .indexes
+            .iter()
+            .find(|ix| ix.index == pk_id)
+            .ok_or_else(|| {
+                bad(format!(
+                    "missing primary-key index tree {pk_id} in manifest"
+                ))
+            })?;
+        let key_levels = open(Tree::Index(pk_id), &pk_entry.tree)?;
+        let mut expected: BTreeMap<Vec<u8>, u64> = rows
+            .iter()
+            .filter_map(|(id, (_, row))| {
+                def.key_of(row).map(|k| {
+                    let mut full =
+                        Vec::with_capacity(k.as_bytes().len() + rizzdb_core::key::ROW_SUFFIX);
+                    full.extend_from_slice(k.as_bytes());
+                    full.extend_from_slice(&id.sequence.to_be_bytes());
+                    (full, id.sequence)
+                })
+            })
+            .collect();
+        let mut cursor = MergeCursor::new(&[], &key_levels, std::ops::Bound::Unbounded)?;
+        while let Some(kv) = cursor.next_key(at)? {
+            let Some((_, Some(value))) = kv.version else {
+                continue;
+            };
+            let RunValue::Owner(seq) = value else {
+                return Err(bad("a key-tree entry that is not an owner".to_owned()));
+            };
+            if expected.remove(&kv.key[..]) != Some(seq) {
+                return Err(bad(format!(
+                    "key {:?} maps to sequence {seq}, which does not hold it at {at}",
+                    kv.key
+                )));
+            }
+        }
+        if let Some((key, seq)) = expected.into_iter().next() {
             return Err(bad(format!(
-                "key {:?} maps to sequence {seq}, which does not hold it at {at}",
-                kv.key
+                "row {seq}'s key {key:?} is missing from the key tree at {at}"
             )));
         }
-    }
-    if let Some((key, seq)) = expected.into_iter().next() {
-        return Err(bad(format!(
-            "row {seq}'s key {key:?} is missing from the key tree at {at}"
-        )));
     }
     Ok(rows)
 }

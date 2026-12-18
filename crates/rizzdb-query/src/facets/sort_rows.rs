@@ -890,6 +890,9 @@ fn walk_pk_sorted(
     take_n: usize,
 ) -> Result<Option<Vec<RowId>>> {
     let pk = &plan.def.primary_key;
+    let Some(pk_id) = plan.def.primary_key_index else {
+        return Ok(None);
+    };
     if take_n > WALK_PAGE_MAX || pk.is_empty() || keys.len() < pk.len() {
         return Ok(None);
     }
@@ -928,7 +931,7 @@ fn walk_pk_sorted(
         if r.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        Some(r)
+        Some(r.to_index_range())
     } else {
         None
     };
@@ -948,11 +951,11 @@ fn walk_pk_sorted(
     )
     .unwrap_or(usize::MAX);
     let res = match &range {
-        Some(r) => reader.key_entries_within_range(plan.table, r, desc, take_n, set, bound),
-        None => reader.key_entries_within(plan.table, desc, take_n, set, bound),
+        Some(r) => reader.index_entries_within_range(pk_id, r, desc, take_n, pk.len(), set, bound),
+        None => reader.index_entries_within(pk_id, desc, take_n, pk.len(), set, bound),
     };
     match res {
-        Ok(Some(ids)) => Ok(Some(ids)),
+        Ok(Some(entries)) => Ok(Some(entries.into_iter().map(|(_, id)| id).collect())),
         Ok(None) | Err(Error::NotCovered { .. }) => Ok(None),
         Err(e) => Err(e),
     }

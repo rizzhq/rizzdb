@@ -234,11 +234,14 @@ impl Model {
     /// Creates a table (auto-commit DDL). Consumes a commit timestamp.
     pub fn create_table(&mut self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
         let id = TableId::new(u32::try_from(self.tables.len()).unwrap());
+        let primary_key_index =
+            (!input.primary_key.is_empty()).then(|| IndexId::new(self.next_index_id));
         let def = TableDef {
             id,
             name: input.name,
             columns: input.columns,
             primary_key: input.primary_key,
+            primary_key_index,
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -251,6 +254,9 @@ impl Model {
             .any(|e| e.def.name == def.name && !self.is_table_dropped_at(latest, e.def.id))
         {
             return Err(Error::TableExists { name: def.name });
+        }
+        if primary_key_index.is_some() {
+            self.next_index_id += 1;
         }
         let commit_ts = self.visible_ts.next();
         let version = latest.next();
@@ -304,16 +310,21 @@ impl Model {
         }
         let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|c| slot_map[c]).collect();
         let id = TableId::new(u32::try_from(self.tables.len()).unwrap());
+        let primary_key_index = (!new_pk.is_empty()).then(|| IndexId::new(self.next_index_id));
         let new_def = TableDef {
             id,
             name: old_def.name,
             columns: new_columns,
             primary_key: new_pk,
+            primary_key_index,
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
         };
         new_def.validate()?;
+        if primary_key_index.is_some() {
+            self.next_index_id += 1;
+        }
         let commit_ts = self.visible_ts.next();
         let version = latest.next();
         for ix in &mut self.ordered {

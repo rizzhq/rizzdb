@@ -379,13 +379,13 @@ impl RunWriter {
         self.check()?;
         match (self.tree, &put) {
             (Tree::Rows, _) => assert_eq!(key.len(), 8, "row keys are 8 bytes"),
-            (Tree::Keys | Tree::Index(_), Some(Put::Bytes(v))) => {
+            (Tree::Index(_), Some(Put::Bytes(v))) => {
                 assert_eq!(v.len(), 8, "owners are 8 bytes");
             }
-            (Tree::Keys | Tree::Index(_), Some(Put::Row(_) | Put::Columns(..))) => {
-                panic!("a row in a key tree")
+            (Tree::Index(_), Some(Put::Row(_) | Put::Columns(..))) => {
+                panic!("a row in an index tree")
             }
-            (Tree::Keys | Tree::Index(_), None) => {}
+            (Tree::Index(_), None) => {}
         }
         if let Tree::Index(_) = self.tree {
             assert!(key.len() >= 8, "index entries end with their RowId");
@@ -613,35 +613,6 @@ impl RunWriter {
                     self.block_prev_key.clear();
                     self.block_prev_key.extend_from_slice(tuple);
                     self.block_prev_owner = owner;
-                    self.block_prev_ts = ts.get();
-                }
-                Tree::Keys => {
-                    let shared = common_prefix_len(&self.block_prev_key, key);
-                    let unshared = key.len() - shared;
-                    put_varint_u32(
-                        u32::try_from(shared).expect("shared prefix fits u32"),
-                        &mut self.block,
-                    );
-                    put_varint_u32(
-                        u32::try_from(unshared).expect("unshared suffix fits u32"),
-                        &mut self.block,
-                    );
-                    self.block.extend_from_slice(&key[shared..]);
-                    let d_ts = ts.get().wrapping_sub(self.block_prev_ts) as i64;
-                    put_varint_u64(zigzag_encode_i64(d_ts), &mut self.block);
-                    match value {
-                        None => self.block.push(0),
-                        Some(v) => {
-                            debug_assert_eq!(v.len(), 8);
-                            let owner = u64_at(v, 0);
-                            self.block.push(1);
-                            let d_owner = owner.wrapping_sub(self.block_prev_owner) as i64;
-                            put_varint_u64(zigzag_encode_i64(d_owner), &mut self.block);
-                            self.block_prev_owner = owner;
-                        }
-                    }
-                    self.block_prev_key.clear();
-                    self.block_prev_key.extend_from_slice(key);
                     self.block_prev_ts = ts.get();
                 }
                 Tree::Rows => unreachable!("checked by is_key_form"),

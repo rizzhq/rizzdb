@@ -74,6 +74,8 @@ pub struct EngineTarget<'e> {
     pub json_bitmap_fallbacks: usize,
     /// `Engine::bulk_load` calls completed.
     pub bulk_loads: usize,
+    /// Dynamic `IndexId` of `items_category` created by `create_items_index`.
+    pub items_index: Option<IndexId>,
 }
 
 /// A uniform draw in [0, 1) from a splitmix64 counter.
@@ -92,6 +94,10 @@ fn splitmix(state: &mut u64) -> f64 {
 pub type QueryHook<'e> = Box<dyn FnMut(&Txn<'e>, &Query) -> OpResult + 'e>;
 
 impl<'e> EngineTarget<'e> {
+    fn items_index(&self) -> IndexId {
+        self.items_index.unwrap_or(ITEMS_INDEX)
+    }
+
     /// The encoded columns of `slot`'s index at the snapshot.
     fn slot_columns(&self, txn: &Txn<'e>, slot: u8) -> Vec<rizzdb_core::IndexColumn> {
         let (_, table) = self.ordered_slots[&slot];
@@ -132,13 +138,14 @@ impl<'e> EngineTarget<'e> {
             json_bitmap_reads: 0,
             json_bitmap_fallbacks: 0,
             bulk_loads: 0,
+            items_index: None,
         }
     }
 
     /// The bitmap indexes of `facet`'s positions.
     fn facet_indexes(&self, facet: FacetTable) -> Vec<IndexId> {
         match facet {
-            FacetTable::Items => vec![ITEMS_INDEX],
+            FacetTable::Items => vec![self.items_index()],
             FacetTable::Lines => self.lines_indexes.expect("the lines indexes").to_vec(),
             FacetTable::LinesFacet => vec![self.lines_facet.expect("a facet index").0; 5],
         }
@@ -193,7 +200,7 @@ impl<'e> EngineTarget<'e> {
     fn index_covers(&mut self, ts: Timestamp) -> bool {
         let covered =
             self.engine
-                .wait_for_index(ITEMS_INDEX, ts, std::time::Duration::from_secs(5));
+                .wait_for_index(self.items_index(), ts, std::time::Duration::from_secs(5));
         if covered {
             self.index_scans += 1;
         } else {
@@ -203,8 +210,8 @@ impl<'e> EngineTarget<'e> {
     }
 }
 
-/// The index on `items.category` histories use.
-pub const ITEMS_INDEX: IndexId = IndexId::ZERO;
+/// The index on `items.category` single-table histories use (after `items_pkey` at `IndexId(0)`).
+pub const ITEMS_INDEX: IndexId = IndexId::new(1);
 /// The name of the history's bitmap index on `items(id)` (`HistoryConfig::id_index`).
 pub const ITEMS_ID_INDEX: &str = "items_id";
 
@@ -463,9 +470,11 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         txn.get_by_unique(self.ordered_slots[&slot].0, tuple)
     }
     fn create_items_index(&mut self) {
-        self.engine
+        let (id, _) = self
+            .engine
             .create_index("items_category", TableId::ZERO, ColumnId::new(1))
             .unwrap();
+        self.items_index = Some(id);
     }
     fn create_id_index(&mut self, items: TableId) -> Result<(), Error> {
         self.engine
@@ -477,15 +486,16 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         txn: &Txn<'e>,
         category: &Value,
     ) -> Result<Vec<(RowId, Row)>, Error> {
+        let idx = self.items_index();
         if self.index_covers(txn.snapshot().read_ts) {
-            let rows = txn.index_lookup(ITEMS_INDEX, category)?;
+            let rows = txn.index_lookup(idx, category)?;
             // The batch form agrees: every slot of the snapshot's definition
             // (four before any `ADD COLUMN`), from the table's store.
             let slots = txn.table_def(TableId::ZERO)?.columns.len();
             let all: Vec<ColumnId> = (0..slots)
                 .map(|c| ColumnId::new(u16::try_from(c).unwrap()))
                 .collect();
-            let batch = txn.index_scan(ITEMS_INDEX, category, &all)?;
+            let batch = txn.index_scan(idx, category, &all)?;
             let expected: Vec<_> = rows
                 .iter()
                 .map(|(id, r)| (*id, r.values().to_vec()))
@@ -493,14 +503,15 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             assert_eq!(batch.rows(), expected, "index_scan");
             Ok(rows)
         } else {
-            txn.lookup_by_scan(ITEMS_INDEX, category)
+            txn.lookup_by_scan(idx, category)
         }
     }
     fn facet_counts(&mut self, txn: &Txn<'e>) -> Result<Vec<(Value, usize)>, Error> {
+        let idx = self.items_index();
         if self.index_covers(txn.snapshot().read_ts) {
-            txn.facet_counts(ITEMS_INDEX)
+            txn.facet_counts(idx)
         } else {
-            txn.facets_by_scan(ITEMS_INDEX)
+            txn.facets_by_scan(idx)
         }
     }
     fn query(&mut self, txn: &Txn<'e>, query: &Query) -> OpResult {
@@ -511,7 +522,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         hook(txn, query)
     }
     fn rebuild_index(&mut self) {
-        self.engine.rebuild_index(ITEMS_INDEX);
+        self.engine.rebuild_index(self.items_index());
         // One `lines` index is rebuilt too.
         if let Some([sku, _]) = self.lines_indexes {
             self.engine.rebuild_index(sku);

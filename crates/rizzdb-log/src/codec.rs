@@ -24,7 +24,7 @@ use crate::record::{
 /// format 7: ADR-0081, chunked multi-record transactions `KIND_TXN_CHUNK`/`KIND_TXN_COMMIT`/
 /// `KIND_TXN_ABORT`). It is the payload format of WAL segment format 8; the WAL reader refuses a
 /// frame of any other payload format with `Error::UnsupportedFormat` before decoding it.
-pub const FORMAT_VERSION: u8 = 7;
+pub const FORMAT_VERSION: u8 = 8;
 /// Version of the record kinds' field layout, after the kind byte.
 pub const KIND_VERSION: u8 = 1;
 /// Version 2 of the catalog record kind: a `CreateTable` is followed by its storage kind
@@ -1318,6 +1318,13 @@ pub fn put_table_def(w: &mut Writer, def: &TableDef) {
     for c in &def.primary_key {
         w.u16(c.get());
     }
+    match def.primary_key_index {
+        None => w.u8(0),
+        Some(idx) => {
+            w.u8(1);
+            w.u32(idx.get());
+        }
+    }
 }
 
 /// Decodes a table definition (structure only; validation is the caller's).
@@ -1342,11 +1349,17 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     let primary_key = (0..key_count)
         .map(|_| r.u16().map(ColumnId::new))
         .collect::<DecodeResult<_>>()?;
+    let primary_key_index = match r.u8()? {
+        0 => None,
+        1 => Some(IndexId::new(r.u32()?)),
+        tag => return Err(format!("invalid primary_key_index tag {tag}")),
+    };
     Ok(TableDef {
         id,
         name,
         columns,
         primary_key,
+        primary_key_index,
         storage: Default::default(),
         evolution: Default::default(),
         constraints: Default::default(),
@@ -2402,16 +2415,20 @@ pub(crate) mod strategies {
             "[a-z]{0,6}",
             prop::collection::vec(column, 0..4),
             prop::collection::vec(any::<u16>().prop_map(ColumnId::new), 1..=MAX_KEY_COLUMNS),
+            proptest::option::of(any::<u32>().prop_map(IndexId::new)),
         )
-            .prop_map(|(id, name, columns, primary_key)| TableDef {
-                id: TableId::new(id),
-                name,
-                columns,
-                primary_key,
-                storage: Default::default(),
-                evolution: Default::default(),
-                constraints: Default::default(),
-            })
+            .prop_map(
+                |(id, name, columns, primary_key, primary_key_index)| TableDef {
+                    id: TableId::new(id),
+                    name,
+                    columns,
+                    primary_key,
+                    primary_key_index,
+                    storage: Default::default(),
+                    evolution: Default::default(),
+                    constraints: Default::default(),
+                },
+            )
     }
 
     /// A mutation of a record at `commit_ts`: a put, a delete or a canonical patch
@@ -2751,7 +2768,7 @@ mod tests {
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
             prop_assert_eq!(decode_record(&bytes).unwrap(), rec.clone());
             // Any other payload format byte is rejected.
-            for other in [0u8, 1, 6, 8, 255] {
+            for other in [0u8, 1, 6, 7, 9, 255] {
                 let mut bytes = bytes.clone();
                 bytes[0] = other;
                 prop_assert!(decode_record(&bytes).is_err());
@@ -2821,6 +2838,7 @@ mod tests {
                 name: "t".to_owned(),
                 columns: vec![],
                 primary_key: vec![ColumnId::ZERO],
+                primary_key_index: Some(IndexId::ZERO),
                 storage: Default::default(),
                 evolution: Default::default(),
                 constraints: Default::default(),
@@ -2958,6 +2976,7 @@ mod tests {
                     nullable: true,
                 }],
                 primary_key: vec![ColumnId::ZERO],
+                primary_key_index: Some(IndexId::ZERO),
                 storage: Default::default(),
                 evolution: Default::default(),
                 constraints: Default::default(),
@@ -2968,7 +2987,8 @@ mod tests {
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
         expected.extend_from_slice(&[
-            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 1, 0, 0,
+            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 1, 0, 0, 1, 0, 0, 0,
+            0,
         ]);
         assert_eq!(encode_record(&catalog), expected);
     }
@@ -2992,6 +3012,7 @@ mod tests {
                 column("n", DataType::Int64),
             ],
             primary_key: vec![ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)],
+            primary_key_index: Some(IndexId::new(3)),
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),
@@ -3012,15 +3033,17 @@ mod tests {
             1, 0, 0, 0, b'p', 5, 12, 2, 0, // p Decimal(12, 2) NOT NULL
             1, 0, 0, 0, b'n', 0, 0, // n Int64 NOT NULL
             3, 2, 0, 0, 0, 1, 0, // key (n, d, p)
+            1, 3, 0, 0, 0, // primary_key_index = Some(IndexId(3))
         ];
         expected.extend_from_slice(&table);
         assert_eq!(encode_record(&catalog), expected);
         assert_eq!(decode_record(&expected), Ok(catalog));
-        let key_at = expected.len() - 7;
+        let key_at = expected.len() - 12;
         for bad in [0u8, 17] {
             let mut bytes = expected[..key_at].to_vec();
             bytes.push(bad);
             bytes.extend(std::iter::repeat_n(0u8, 2 * usize::from(bad)));
+            bytes.push(0); // primary_key_index = None
             assert!(
                 decode_record(&bytes)
                     .unwrap_err()
@@ -3452,7 +3475,7 @@ mod tests {
         });
         let mut v2 = encode_record(&commit);
         assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
-        for other in [0u8, 1, 2, 3, 4, 5, 6, 8, 255] {
+        for other in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
             let mut bytes = v2.clone();
             bytes[0] = other;
             assert_eq!(
@@ -3485,6 +3508,7 @@ mod tests {
                 nullable: false,
             }],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage,
             evolution: Default::default(),
             constraints: Default::default(),
@@ -3578,6 +3602,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints,
@@ -3640,6 +3665,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints,
@@ -3679,6 +3705,7 @@ mod tests {
                 },
             ],
             primary_key: Vec::new(),
+            primary_key_index: None,
             storage: TableStorage::Column,
             evolution: Default::default(),
             constraints,
@@ -3741,6 +3768,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::new(0)],
+            primary_key_index: Some(IndexId::new(0)),
             storage: TableStorage::Column,
             evolution: Default::default(),
             constraints,
@@ -3782,6 +3810,7 @@ mod tests {
         // Keyless table with unique index also round-trips cleanly under v6.
         let mut keyless_table = table;
         keyless_table.primary_key.clear();
+        keyless_table.primary_key_index = None;
         let keyless_rec = Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(8),
             catalog_version: CatalogVersion::new(6),
@@ -3835,6 +3864,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::new(0)],
+            primary_key_index: Some(IndexId::new(0)),
             storage: TableStorage::Column,
             evolution: Default::default(),
             constraints: Default::default(),
@@ -3986,6 +4016,7 @@ mod tests {
                 },
             ],
             primary_key: vec![ColumnId::new(0)],
+            primary_key_index: Some(IndexId::new(0)),
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints: TableConstraints {

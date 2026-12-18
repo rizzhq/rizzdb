@@ -1131,8 +1131,9 @@ fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejec
         .unwrap()
         .unwrap();
     let ready = tx.ready_unique_indexes_of(parent);
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].name, "p_inline_u_key");
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].name, "p_inline_pkey");
+    assert_eq!(ready[1].name, "p_inline_u_key");
     tx.commit().unwrap();
 
     // 2. Staged DROP INDEX on a bitmap index must prevent reads via index_lookup and facet_counts.

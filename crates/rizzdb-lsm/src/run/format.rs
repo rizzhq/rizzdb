@@ -49,23 +49,20 @@ pub enum BlockCompression {
 }
 
 /// Which tree of a table a run belongs to. Ordered as a table lists its trees: the row tree
-/// first, then the key tree, then the ordered indexes by id.
+/// first, then the ordered indexes by id (including the primary key index, ADR-0090).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tree {
     /// `RowId.sequence → row image` (tag 1).
     Rows,
-    /// `primary key → RowId.sequence` (tag 2).
-    Keys,
-    /// Ordered index `id` (ADR-0029): `tuple ‖ seq → RowId.sequence` (tag 3).
+    /// Ordered index `id` (ADR-0029, ADR-0090): `tuple ‖ seq → RowId.sequence` (tag 3).
     Index(rizzdb_core::IndexId),
 }
 
 impl Tree {
-    /// The persisted tag.
+    /// The persisted tag (tag 2 was the retired primary-key tree, ADR-0090).
     pub const fn tag(self) -> u8 {
         match self {
             Tree::Rows => 1,
-            Tree::Keys => 2,
             Tree::Index(_) => 3,
         }
     }
@@ -74,7 +71,7 @@ impl Tree {
     pub const fn index_id(self) -> u32 {
         match self {
             Tree::Index(i) => i.get(),
-            Tree::Rows | Tree::Keys => 0,
+            Tree::Rows => 0,
         }
     }
 
@@ -83,7 +80,6 @@ impl Tree {
     pub const fn from_tag(tag: u8, index: u32) -> Option<Self> {
         match (tag, index) {
             (1, 0) => Some(Tree::Rows),
-            (2, 0) => Some(Tree::Keys),
             (3, i) => Some(Tree::Index(rizzdb_core::IndexId::new(i))),
             _ => None,
         }
@@ -94,18 +90,17 @@ impl Tree {
     pub fn filter_key(self, key: &[u8]) -> &[u8] {
         match self {
             Tree::Index(_) => &key[..key.len().saturating_sub(8)],
-            Tree::Rows | Tree::Keys => key,
+            Tree::Rows => key,
         }
     }
 
-    /// The trees every table has, in list order: the row tree and the primary-key tree.
-    pub const PRIMARY: [Tree; 2] = [Tree::Rows, Tree::Keys];
+    /// The trees every table has, in list order: the row tree.
+    pub const PRIMARY: [Tree; 1] = [Tree::Rows];
 
     /// The manifest's name of the tree (`LsmEntry::tree`).
     pub const fn kind(self) -> rizzdb_log::manifest::LsmTreeKind {
         match self {
             Tree::Rows => rizzdb_log::manifest::LsmTreeKind::Rows,
-            Tree::Keys => rizzdb_log::manifest::LsmTreeKind::Keys,
             Tree::Index(i) => rizzdb_log::manifest::LsmTreeKind::Index(i),
         }
     }
@@ -114,7 +109,6 @@ impl Tree {
     pub const fn of_kind(kind: rizzdb_log::manifest::LsmTreeKind) -> Self {
         match kind {
             rizzdb_log::manifest::LsmTreeKind::Rows => Tree::Rows,
-            rizzdb_log::manifest::LsmTreeKind::Keys => Tree::Keys,
             rizzdb_log::manifest::LsmTreeKind::Index(i) => Tree::Index(i),
         }
     }
@@ -167,7 +161,7 @@ impl Origin {
 pub enum RunValue {
     /// A row image (row tree), decoded once per block read.
     Row(Row),
-    /// The owner `RowId.sequence` of a key (key tree).
+    /// The owner `RowId.sequence` of an index entry.
     Owner(u64),
 }
 
@@ -178,7 +172,7 @@ pub fn encode_row_value(row: &Row) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// The encoded value of a key-tree put.
+/// The encoded value of an index-tree put.
 pub fn encode_owner_value(sequence: u64) -> [u8; 8] {
     sequence.to_le_bytes()
 }
@@ -198,12 +192,6 @@ pub(super) fn decode_value(
             let row = get_row(&mut r)?;
             r.finish()?;
             Ok(RunValue::Row(row))
-        }
-        Tree::Keys => {
-            let raw: [u8; 8] = value
-                .try_into()
-                .map_err(|_| format!("owner value of {} bytes", value.len()))?;
-            Ok(RunValue::Owner(u64::from_le_bytes(raw)))
         }
         Tree::Index(_) => {
             let raw: [u8; 8] = value

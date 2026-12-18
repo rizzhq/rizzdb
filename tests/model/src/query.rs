@@ -416,6 +416,7 @@ mod tests {
                 c("f", DataType::Float64, true),
             ],
             primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
             storage: Default::default(),
             evolution: Default::default(),
             constraints: Default::default(),

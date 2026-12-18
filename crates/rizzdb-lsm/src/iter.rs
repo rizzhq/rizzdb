@@ -55,11 +55,11 @@ fn row_value(root: &DeltaRoot, entry: Option<u32>) -> Option<RunValue> {
 }
 
 impl<'a> Mem<'a> {
-    /// The tree.
-    pub fn tree(&self) -> Tree {
+    /// Whether this memtable matches `tree` (`Rows` vs key-form `Index(_)`).
+    pub fn matches_tree(&self, tree: Tree) -> bool {
         match self {
-            Mem::Rows(_) => Tree::Rows,
-            Mem::Keys(_) => Tree::Keys,
+            Mem::Rows(_) => !tree.is_key_form(),
+            Mem::Keys(_) => tree.is_key_form(),
         }
     }
 
@@ -454,8 +454,16 @@ impl MergeCursor {
     /// A block's `StorageCorrupted` or `Io`.
     pub fn with_prefix(mems: &[Mem<'_>], levels: &Levels, prefix: &[u8]) -> Result<Self> {
         let from = Bound::Included(prefix);
+        let upper_buf = prefix_succ(prefix);
+        let upper = match upper_buf.as_deref() {
+            Some(hi) => Bound::Excluded(hi),
+            None => Bound::Unbounded,
+        };
         let hash = key_hash(prefix);
-        let mut sources: Vec<Source> = mems.iter().map(|m| Source::Mem(m.cursor(from))).collect();
+        let mut sources: Vec<Source> = mems
+            .iter()
+            .map(|m| Source::Mem(m.cursor_bounded(from, upper)))
+            .collect();
         for run in levels.level(0) {
             if run.may_contain_prefix(prefix, hash)? {
                 sources.push(Source::Run(run_cursor(run.clone(), from)?));
@@ -974,7 +982,7 @@ pub fn point_read(
     at: Timestamp,
 ) -> Result<Option<(Timestamp, Option<RunValue>)>> {
     for m in mems {
-        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
         if let Some(found) = m.newest_at(key, at) {
             return Ok(Some(found));
         }
@@ -982,7 +990,7 @@ pub fn point_read(
     if !levels.key_in_range(key) {
         return Ok(None);
     }
-    levels.get(key, key_hash(key), at)
+    levels.get(key, key_hash(levels.tree().filter_key(key)), at)
 }
 
 /// [`point_read`] of a row's value without its timestamp: a clean format-2 group with
@@ -998,7 +1006,7 @@ pub fn point_read_value(
     at: Timestamp,
 ) -> Result<Option<Option<RunValue>>> {
     for m in mems {
-        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
         if let Some((_, v)) = m.newest_at(key, at) {
             return Ok(Some(v));
         }
@@ -1006,7 +1014,7 @@ pub fn point_read_value(
     if !levels.key_in_range(key) {
         return Ok(None);
     }
-    levels.get_value(key, key_hash(key), at)
+    levels.get_value(key, key_hash(levels.tree().filter_key(key)), at)
 }
 
 /// Like [`point_read_value`], decoding only the requested column `slots` from runs (memtable
@@ -1023,7 +1031,7 @@ pub fn point_read_value_projected(
     slots: &[usize],
 ) -> Result<Option<Option<RunValue>>> {
     for m in mems {
-        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
         if let Some((_, v)) = m.newest_at(key, at) {
             return Ok(Some(v));
         }
@@ -1031,7 +1039,128 @@ pub fn point_read_value_projected(
     if !levels.key_in_range(key) {
         return Ok(None);
     }
-    levels.get_value_projected(key, key_hash(key), at, slots)
+    levels.get_value_projected(key, key_hash(levels.tree().filter_key(key)), at, slots)
+}
+
+/// Smallest byte string strictly greater than every key starting with `prefix` (`None` if
+/// `prefix` is empty or all `0xFF` bytes).
+fn prefix_succ(prefix: &[u8]) -> Option<Vec<u8>> {
+    let i = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let mut out = prefix[..=i].to_vec();
+    out[i] += 1;
+    Some(out)
+}
+
+/// Zero-allocation point probe on an ordered-index tree (`Tree::Index(_)`: `tuple ‖ seq_be_8 → seq`)
+/// for a live owner matching exact tuple `prefix` at `at` (ADR-0090).
+///
+/// Visits memtables newest first, then level 0 newest first, then overlapping runs of levels ≥ 1,
+/// tracking tombstoned `RowId` sequences so historical delete-and-reinsert cycles resolve with
+/// exact MVCC visibility and zero heap allocation in the common case.
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn prefix_probe(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    prefix: &[u8],
+    at: Timestamp,
+) -> Result<Option<u64>> {
+    debug_assert!(levels.tree().is_key_form(), "prefix_probe on index tree");
+    let mut dead_seqs = Vec::new();
+    for m in mems {
+        debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
+        if let Mem::Keys(root) = m
+            && let Some(owner) = root.probe_prefix(prefix, at, &mut dead_seqs)
+        {
+            return Ok(Some(owner));
+        }
+    }
+    levels.probe_prefix(prefix, key_hash(prefix), at, &mut dead_seqs)
+}
+
+/// Batched [`prefix_probe`] over `prefixes`, writing one `Option<u64>` per prefix into `out`
+/// in input order (ADR-0090). Reuses a single scratch vector across probes.
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn multi_prefix_probe(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    prefixes: &[&[u8]],
+    at: Timestamp,
+    out: &mut Vec<Option<u64>>,
+) -> Result<()> {
+    debug_assert!(
+        levels.tree().is_key_form(),
+        "multi_prefix_probe on index tree"
+    );
+    out.clear();
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let sorted = prefixes.windows(2).all(|w| w[0] <= w[1]);
+    if sorted {
+        out.resize(prefixes.len(), None);
+        let mut dead_seqs = vec![Vec::new(); prefixes.len()];
+        let mut any_pending = false;
+        for (k, &prefix) in prefixes.iter().enumerate() {
+            for m in mems {
+                debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
+                if let Mem::Keys(root) = m
+                    && let Some(owner) = root.probe_prefix(prefix, at, &mut dead_seqs[k])
+                {
+                    out[k] = Some(owner);
+                    break;
+                }
+            }
+            if out[k].is_none() {
+                any_pending = true;
+            }
+        }
+        if any_pending {
+            let hashes: Vec<u64> = prefixes.iter().map(|p| key_hash(p)).collect();
+            levels.multi_probe_prefix(prefixes, &hashes, at, &mut dead_seqs, out)?;
+        }
+        return Ok(());
+    }
+    let mut order: Vec<usize> = (0..prefixes.len()).collect();
+    order.sort_by(|&a, &b| prefixes[a].cmp(prefixes[b]));
+    let sorted_prefixes: Vec<&[u8]> = order.iter().map(|&i| prefixes[i]).collect();
+    let mut sorted_out = vec![None; prefixes.len()];
+    let mut dead_seqs = vec![Vec::new(); prefixes.len()];
+    let mut any_pending = false;
+    for (k, &prefix) in sorted_prefixes.iter().enumerate() {
+        for m in mems {
+            debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
+            if let Mem::Keys(root) = m
+                && let Some(owner) = root.probe_prefix(prefix, at, &mut dead_seqs[k])
+            {
+                sorted_out[k] = Some(owner);
+                break;
+            }
+        }
+        if sorted_out[k].is_none() {
+            any_pending = true;
+        }
+    }
+    if any_pending {
+        let hashes: Vec<u64> = sorted_prefixes.iter().map(|p| key_hash(p)).collect();
+        levels.multi_probe_prefix(
+            &sorted_prefixes,
+            &hashes,
+            at,
+            &mut dead_seqs,
+            &mut sorted_out,
+        )?;
+    }
+    out.resize(prefixes.len(), None);
+    for (k, orig) in order.into_iter().enumerate() {
+        out[orig] = sorted_out[k];
+    }
+    Ok(())
 }
 
 /// The batched point read at `at` of `keys` (strictly ascending) over `mems` (newest first)
@@ -1101,7 +1230,7 @@ pub fn multi_point_read_projected_with_cache(
     out.clear();
     out.resize(keys.len(), None);
     for m in mems {
-        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
         if m.is_empty() {
             continue;
         }
@@ -1114,7 +1243,10 @@ pub fn multi_point_read_projected_with_cache(
     if out.iter().all(Option::is_some) {
         return Ok(());
     }
-    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    let hashes: Vec<u64> = keys
+        .iter()
+        .map(|k| key_hash(levels.tree().filter_key(k)))
+        .collect();
     levels.get_sorted_with_cache(keys, &hashes, at, slots, fill_cache, out)
 }
 
@@ -1231,7 +1363,7 @@ pub fn multi_point_read_columns(
         let mut is_gathered = vec![false; seqs.len()];
         let mut read = Vec::new();
         for m in mems {
-            debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+            debug_assert!(m.matches_tree(levels.tree()), "sources of one tree");
             if m.is_empty() {
                 continue;
             }

@@ -106,9 +106,12 @@ pub struct ReadChunk {
     /// The chunk's rows.
     pub fetched: Fetched,
     /// `scan`: the last row chain the chunk examined or skipped (`None` if none; see
-    /// [`ChunkedRead::next_chunk`]); a stream overlays own writes up to it. `key_range`:
-    /// always `None` (key order).
+    /// [`ChunkedRead::next_chunk`]); a stream overlays own writes up to it. `index_range`:
+    /// always `None` (index order).
     pub examined_through: Option<RowId>,
+    /// `index_range`: the last encoded entry key examined when `more` is `true` (so a caller can
+    /// resume with `Bound::Excluded(key)` without re-encoding columns); `None` otherwise.
+    pub examined_key: Option<Key>,
     /// Rows may follow.
     pub more: bool,
 }
@@ -145,58 +148,70 @@ pub trait TableReader: Send + Sync {
     /// A storage read failed (`Io`, `StorageCorrupted`); see the module documentation.
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>>;
 
-    /// The row holding `key` visible at `ts`.
+    /// The row holding `prefix` in ordered index `index` visible at `ts`, whole.
     ///
     /// # Errors
     ///
     /// As [`TableReader::get`]; an LSM table also returns `SnapshotTooOld` for a reader whose
-    /// versions a compaction dropped.
-    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>>;
+    /// versions a compaction dropped, or `UnknownIndex` for an index the table does not hold.
+    fn index_get(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        prefix: &Key,
+    ) -> Result<Option<(RowId, Row)>> {
+        let Some(id) = self.index_probe(ts, index, prefix)? else {
+            return Ok(None);
+        };
+        Ok(self.get(ts, id)?.map(|row| (id, row)))
+    }
 
-    /// Like [`TableReader::get_by_key`], decoding only the requested column `slots` from storage
+    /// Like [`TableReader::index_get`], decoding only the requested column `slots` from storage
     /// (avoids allocating unused columns such as wide `Text`/`Bytes` fields).
     ///
     /// # Errors
     ///
-    /// As [`TableReader::get_by_key`].
-    fn get_by_key_projected(
+    /// As [`TableReader::index_get`].
+    fn index_get_projected(
         &self,
         ts: Timestamp,
-        key: &Key,
+        index: IndexId,
+        prefix: &Key,
         slots: &[usize],
     ) -> Result<Option<(RowId, Row)>> {
         let _ = slots;
-        self.get_by_key(ts, key)
-    }
-
-    /// The owner of `key` visible at `ts` (uniqueness), without the row.
-    ///
-    /// # Errors
-    ///
-    /// As [`TableReader::get`].
-    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>>;
-
-    /// The owner of each key in `keys` visible at `ts`, in `keys` order, without reading the
-    /// rows. A storage may batch its key-tree lookups and overlap their I/O.
-    ///
-    /// # Errors
-    ///
-    /// As [`TableReader::key_owner`].
-    fn key_owners(&self, ts: Timestamp, keys: &[Key]) -> Result<Vec<Option<RowId>>> {
-        keys.iter().map(|k| self.key_owner(ts, k)).collect()
+        self.index_get(ts, index, prefix)
     }
 
     /// A row visible at `ts` whose entry of ordered index `index` starts with `prefix` (a full
-    /// non-NULL tuple's encoding), if any: the uniqueness probe (ADR-0029 decision 3). One
-    /// seek. Default: `Unsupported` (a storage without ordered indexes).
+    /// non-NULL tuple's encoding), if any: the uniqueness probe (ADR-0029 decision 3, ADR-0090).
+    /// One seek. Default: `UnknownIndex`.
     ///
     /// # Errors
     ///
-    /// As [`TableReader::get`]; `Unsupported` without ordered indexes; `UnknownIndex` for an
-    /// index the table does not hold.
+    /// As [`TableReader::get`]; `UnknownIndex` for an index the table does not hold.
     fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
         let _ = (ts, prefix);
         Err(Error::UnknownIndex { index })
+    }
+
+    /// The owner of each tuple prefix in `prefixes` in ordered index `index` visible at `ts`, in
+    /// `prefixes` order, without reading the rows. A storage may batch its index-tree lookups and
+    /// overlap their I/O.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::index_probe`].
+    fn index_probes(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        prefixes: &[Key],
+    ) -> Result<Vec<Option<RowId>>> {
+        prefixes
+            .iter()
+            .map(|p| self.index_probe(ts, index, p))
+            .collect()
     }
 
     /// About how many entries of ordered index `index` lie in `range`, from the storage's run
@@ -291,36 +306,6 @@ pub trait TableReader: Send + Sync {
         }
         Ok(count)
     }
-
-    /// One chunk of primary-key entries in `range` visible at `ts`, in ascending key order,
-    /// after `after` (exclusive; `None`: from the range's start), without reading rows. At most
-    /// `max ≥ 1` keys are walked (tombstones and invisible versions count), so `entries` may be
-    /// empty while `more` is set.
-    ///
-    /// # Errors
-    ///
-    /// As [`TableReader::key_owner`].
-    fn key_entries(
-        &self,
-        ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Key>,
-        max: usize,
-    ) -> Result<IndexChunk>;
-
-    /// Reverse mirror of [`TableReader::key_entries`], walking backwards from `before`
-    /// (exclusive; `None`: from `range.upper`) in strictly descending key order.
-    ///
-    /// # Errors
-    ///
-    /// As [`TableReader::key_owner`].
-    fn key_entries_rev(
-        &self,
-        ts: Timestamp,
-        range: &KeyRange,
-        before: Option<&Key>,
-        max: usize,
-    ) -> Result<IndexChunk>;
 
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
@@ -453,21 +438,25 @@ pub trait TableReader: Send + Sync {
         })
     }
 
-    /// A chunked read of the rows whose primary key is in a non-empty `range`, in key order
-    /// (`Fetched` is then in key order, not `RowId` order); `max` of `next_chunk` counts keys
-    /// walked.
+    /// A chunked read of the rows whose entry in ordered index `index` lies in a non-empty
+    /// `range`, in index order (`Fetched` is then in index order, not `RowId` order); `max` of
+    /// `next_chunk` counts entries walked.
     ///
     /// # Errors
     ///
-    /// `UnknownColumnName` for a projected column the definition does not have; read errors
-    /// (an LSM owner without a row: `SnapshotTooOld` or `StorageCorrupted`) from
-    /// `next_chunk`.
-    fn key_range<'a>(
+    /// `UnknownColumnName` for a projected column the definition does not have; `UnknownIndex`
+    /// for an index the table does not hold; read errors (an LSM owner without a row:
+    /// `SnapshotTooOld` or `StorageCorrupted`) from `next_chunk`.
+    fn index_range<'a>(
         &'a self,
         ts: Timestamp,
+        index: IndexId,
         range: &'a KeyRange,
         projection: Projection<'a>,
-    ) -> Result<Box<dyn ChunkedRead + 'a>>;
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        let _ = (ts, range, projection);
+        Err(Error::UnknownIndex { index })
+    }
 }
 
 /// One chunk of a [`TableReader::scan`] at most `max` chains long, as the transitional
@@ -1302,7 +1291,7 @@ impl LsmStorage {
         self.0.clean_column_runs_at(ts, slots)
     }
 
-    /// Streams `rows` into sorted deep-level `Tree::Rows` and `Tree::Keys` runs at `load_ts`.
+    /// Streams `rows` into sorted deep-level `Tree::Rows` and primary-key `Tree::Index` runs at `load_ts`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bulk_load_write(
         &self,
