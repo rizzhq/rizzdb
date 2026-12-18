@@ -136,6 +136,7 @@ fn cfg_for(storage: RowStorage, threshold: usize) -> EngineConfig {
     let mut cfg = EngineConfig {
         row_storage: storage,
         inline_value_threshold: threshold,
+        maintenance: rizzdb_txn::Maintenance::Manual,
         lsm: LsmConfig {
             run_target_bytes: 32 << 10,
             level_base_bytes: 64 << 10,
