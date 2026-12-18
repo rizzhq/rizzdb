@@ -45,8 +45,7 @@ fn maintain(e: &Engine) {
 }
 
 /// Every read path at the transaction's snapshot.
-fn read_everything(tx: &rizzdb_txn::Txn<'_>) {
-    let (i, j) = (rizzdb_core::IndexId::ZERO, rizzdb_core::IndexId::new(1));
+fn read_everything(tx: &rizzdb_txn::Txn<'_>, i: rizzdb_core::IndexId, j: rizzdb_core::IndexId) {
     assert!(!tx.scan(T).unwrap().is_empty());
     let all = rizzdb_core::KeyRange::all();
     tx.scan_range(T, &all).unwrap();
@@ -120,7 +119,7 @@ fn maintain_until(e: &Engine, mut done: impl FnMut() -> bool) {
 }
 
 /// While a second thread commits single-row updates: index rebuilds and GC run concurrently.
-fn under_commits(e: &Engine, ids: &[RowId]) {
+fn under_commits(e: &Engine, ids: &[RowId], i: rizzdb_core::IndexId) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -154,7 +153,6 @@ fn under_commits(e: &Engine, ids: &[RowId]) {
                 round += 1;
             }
         });
-        let i = rizzdb_core::IndexId::ZERO;
         let attached = |e: &Engine| e.index_lifecycle(i) == Some(rizzdb_txn::Lifecycle::Attached);
         for _ in 0..8 {
             e.rebuild_index(i);
@@ -163,8 +161,7 @@ fn under_commits(e: &Engine, ids: &[RowId]) {
         }
         stop.store(true, Relaxed);
     });
-    e.check_bitmap_index_fresh(rizzdb_core::IndexId::ZERO)
-        .unwrap();
+    e.check_bitmap_index_fresh(i).unwrap();
 }
 
 /// The workload of the spec's CI assertion; returns the lock statistics and the
@@ -201,8 +198,8 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
         .map(|k| tx.insert(T, row(k, 0)).unwrap())
         .collect();
     tx.commit().unwrap();
-    e.create_index("i", T, ColumnId::new(1)).unwrap();
-    e.create_index("j", T, ColumnId::new(2)).unwrap();
+    let (i, _) = e.create_index("i", T, ColumnId::new(1)).unwrap();
+    let (j, _) = e.create_index("j", T, ColumnId::new(2)).unwrap();
     maintain(&e); // builds (chunked reads at a pin)
     let old = e.begin_read_only();
     // Two update rounds over every row (one row per commit for the second, so the
@@ -225,21 +222,21 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     tx.commit().unwrap();
     maintain(&e); // pumps
     // Read-only and read-write reads on every path, at old and new snapshots.
-    read_everything(&middle);
-    read_everything(&e.begin_read_only());
-    read_everything(&e.begin());
+    read_everything(&middle, i, j);
+    read_everything(&e.begin_read_only(), i, j);
+    read_everything(&e.begin(), i, j);
     // GC with pins held, then released: multi-batch passes of authority and indexes.
     e.gc();
     drop(old);
     e.gc();
-    read_everything(&middle);
+    read_everything(&middle, i, j);
     drop(middle);
     e.gc();
     // Handovers under concurrent commits (tails), then a final GC.
-    under_commits(&e, &ids);
+    under_commits(&e, &ids, i);
     maintain(&e);
     e.gc();
-    read_everything(&e.begin_read_only());
+    read_everything(&e.begin_read_only(), i, j);
     e.checkpoint().unwrap();
     // The capture decided the two attached indexes in the
     // commit section, one step per table and representation (the count of
@@ -269,7 +266,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     // Reopen and a second checkpoint.
     let e = Engine::open(Arc::new(vfs), config).unwrap();
     maintain(&e);
-    read_everything(&e.begin_read_only());
+    read_everything(&e.begin_read_only(), i, j);
     let mut tx = e.begin();
     tx.update(T, ids[1], row(1, 3)).unwrap();
     tx.commit().unwrap();
@@ -383,7 +380,7 @@ fn hot_row_index_prune_is_bounded() {
     let mut tx = e.begin();
     let hot = tx.insert(T, row(0, 0)).unwrap();
     tx.commit().unwrap();
-    e.create_index("i", T, ColumnId::new(1)).unwrap();
+    let (i, _) = e.create_index("i", T, ColumnId::new(1)).unwrap();
     maintain(&e);
     let pin = e.begin_read_only();
     for v in 1..=VALUES {
@@ -398,7 +395,6 @@ fn hot_row_index_prune_is_bounded() {
     }
     drop(pin);
     e.gc();
-    let i = rizzdb_core::IndexId::ZERO;
     let rechecked = e
         .index_stats()
         .rechecked

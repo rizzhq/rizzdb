@@ -177,6 +177,20 @@ pub fn lock_manifest(
     (guard, rank)
 }
 
+/// Attempts to lock the manifest mutex (rank 6) without blocking if another thread holds it
+/// across VFS I/O (for best-effort background work such as blob GC).
+pub fn try_lock_manifest(
+    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+) -> Option<(
+    rizzdb_sync::sync::EngineMutexGuard<'_, Checkpointer>,
+    rizzdb_sync::locks::RankGuard,
+)> {
+    rizzdb_sync::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
+    let rank = rizzdb_sync::locks::ranked(rank::MANIFEST);
+    let guard = manifest.try_lock().ok()?;
+    Some((guard, rank))
+}
+
 impl<'a> ComponentFiles<'a> {
     /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
     /// `before_read` runs before every chunk read.

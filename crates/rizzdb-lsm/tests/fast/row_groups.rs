@@ -936,7 +936,9 @@ fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
         .unwrap()
         .with_cache(cache.clone());
     let (mut lookup, mut all) = (0u64, 0u64);
-    for (g, m) in h.groups().unwrap().iter().enumerate() {
+    let groups = h.groups().unwrap();
+    let meta = cache.stats().bytes;
+    for (g, m) in groups.iter().enumerate() {
         let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
         if !m.clean {
             ids.push(ChunkId::Kinds);
@@ -951,13 +953,17 @@ fn slow_cold_column_table_fits_the_cache_at_encoded_size() {
         }
     }
     println!(
-        "{} groups: lookup chunks {lookup} bytes, all {all} bytes",
-        h.groups().unwrap().len()
+        "{} groups: lookup chunks {lookup} bytes, all {all} bytes, group dir {meta} bytes",
+        groups.len()
     );
     assert!(lookup <= 8 << 20, "lookup chunks {lookup}");
     assert!(all <= 48 << 20, "all chunks {all}");
     let s = cache.stats();
-    assert_eq!(s.bytes, all, "every chunk is resident");
+    assert_eq!(
+        s.bytes,
+        meta + all,
+        "group directory and every chunk are resident"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

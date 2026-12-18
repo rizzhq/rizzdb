@@ -23,8 +23,8 @@ use rizzdb_log::{DurableConfig, SimVfs, Vfs};
 use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RepId, RowStorage, TestHooks};
 
 const WAIT: Duration = Duration::from_secs(10);
-const I: IndexId = IndexId::ZERO;
-const J: IndexId = IndexId::new(1);
+const I: IndexId = IndexId::new(2);
+const J: IndexId = IndexId::new(3);
 const KI: RepKey = RepKey::Index(I);
 const KJ: RepKey = RepKey::Index(J);
 

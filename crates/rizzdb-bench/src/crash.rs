@@ -2526,8 +2526,12 @@ pub fn build_crash_points(
         match engine.wait_index_ready(i, wait) {
             Ok(_) => {
                 stats.ready += 1;
+                assert!(
+                    engine.begin_read_only().index_readable(i),
+                    "the recovered index is readable"
+                );
                 let (n, _) = check_ordered_indexes(&engine, &[ITEMS]);
-                assert_eq!(n, 1, "the recovered index is checked");
+                assert_eq!(n, 2, "primary key and recovered index are checked");
             }
             Err(Error::UniqueViolation { .. }) if unique => {
                 stats.failed += 1;

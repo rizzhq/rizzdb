@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::common;
 
 use rizzdb_core::{
-    ColumnDef, ColumnId, DataType, Error, IndexId, Result, Row, RowId, TableDefInput, TableId,
-    Timestamp, Value,
+    ColumnDef, ColumnId, DataType, Error, Result, Row, RowId, TableDefInput, TableId, Timestamp,
+    Value,
 };
 use rizzdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use rizzdb_log::files::file_name;
@@ -341,11 +341,11 @@ fn commits_between_checkpoint_chunks() {
     // captured while the hook commits, collects garbage and runs their maintenance before each
     // file write (so the files are read outside the commit section: a commit from the hook
     // would deadlock otherwise).
-    engine.create_index("p", t, ColumnId::ZERO).unwrap();
-    engine.create_index("i", t, ColumnId::new(1)).unwrap();
+    let (p, _) = engine.create_index("p", t, ColumnId::ZERO).unwrap();
+    let (i, _) = engine.create_index("i", t, ColumnId::new(1)).unwrap();
     let wait = std::time::Duration::from_secs(10);
-    assert!(engine.wait_for_index(IndexId::ZERO, engine.visible_ts(), wait));
-    assert!(engine.wait_for_index(IndexId::new(1), engine.visible_ts(), wait));
+    assert!(engine.wait_for_index(p, engine.visible_ts(), wait));
+    assert!(engine.wait_for_index(i, engine.visible_ts(), wait));
     validator.drain();
     let before = validator.state().clone();
     let ts0 = engine.visible_ts();
@@ -401,10 +401,7 @@ fn commits_between_checkpoint_chunks() {
             .iter()
             .map(|(k, at, _)| (*k, *at))
             .collect::<Vec<_>>(),
-        [
-            (RepKey::Index(IndexId::ZERO), ts0),
-            (RepKey::Index(IndexId::new(1)), ts0)
-        ],
+        [(RepKey::Index(p), ts0), (RepKey::Index(i), ts0)],
         "both written at the checkpoint"
     );
     validator.drain();
@@ -1008,17 +1005,21 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
             "halt {halt}: exact directory"
         );
         if halt % 16 == 0 {
+            let (p, i) = {
+                let tx = engine.begin_read_only();
+                (tx.index("p").unwrap(), tx.index("i").unwrap())
+            };
             let ts = engine.visible_ts();
             let wait = std::time::Duration::from_secs(10);
-            assert!(engine.wait_for_index(IndexId::new(0), ts, wait));
-            assert!(engine.wait_for_index(IndexId::new(1), ts, wait));
+            assert!(engine.wait_for_index(p, ts, wait));
+            assert!(engine.wait_for_index(i, ts, wait));
             let tx = engine.begin_read_only();
-            for (i, v) in [(0, 0), (0, 3), (1, 0), (1, 1)] {
-                let (i, v) = (IndexId::new(i), Value::Int64(v));
+            for (idx, v) in [(p, 0), (p, 3), (i, 0), (i, 1)] {
+                let v = Value::Int64(v);
                 assert_eq!(
-                    tx.index_lookup(i, &v).unwrap(),
-                    tx.lookup_by_scan(i, &v).unwrap(),
-                    "halt {halt}: {i:?} lookup of {v:?}"
+                    tx.index_lookup(idx, &v).unwrap(),
+                    tx.lookup_by_scan(idx, &v).unwrap(),
+                    "halt {halt}: {idx:?} lookup of {v:?}"
                 );
             }
         }
