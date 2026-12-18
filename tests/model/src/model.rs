@@ -1215,15 +1215,22 @@ impl ModelTxn {
     /// Checks whether a full-text index named `index_name` is visible at `self.snapshot` (`ADR-0046`):
     /// `InvalidQuery` if no FTS index was live at `self.snapshot.catalog_version` (while an FTS
     /// index dropped *after* `self.snapshot.catalog_version` remains readable via snapshot scan).
-    pub fn fts_check(&self, m: &Model, index_name: &str) -> Result<()> {
+    pub fn fts_check(&self, m: &Model, table: TableId, index_name: &str) -> Result<()> {
         let ver = self.snapshot.catalog_version;
-        let visible = m
+        let Some((_, _, dropped)) = m
             .fts
             .iter()
-            .any(|(_, created, dropped)| *created <= ver && dropped.is_none_or(|d| d > ver));
-        if !visible {
+            .find(|(_, created, dropped)| *created <= ver && dropped.is_none_or(|d| d > ver))
+        else {
             return Err(Error::InvalidQuery {
                 message: format!("unknown fulltext index {index_name:?}"),
+            });
+        };
+        if dropped.is_some() {
+            return Err(Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
             });
         }
         Ok(())

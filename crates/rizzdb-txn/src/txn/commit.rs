@@ -64,8 +64,8 @@ struct Prepared {
     tuples: rizzdb_index::ordered::WriteIndexes,
     /// Precomputed segmented bitmap index deltas built outside the global commit lock.
     bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
-    /// Precomputed full-text index deltas built outside the global commit lock.
-    fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
+    /// Precomputed segmented full-text index deltas built outside the global commit lock.
+    fts_deltas: crate::fts::PreparedFtsCommit,
     /// Precomputed segmented JSON path bitmap index deltas built outside the global commit lock.
     jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
 }
@@ -274,6 +274,24 @@ impl<'e> Txn<'e> {
                 ) {
                     Ok(deltas) => {
                         prepared.jbm_deltas = deltas;
+                        continue;
+                    }
+                    Err(e) => return (Err(e), None),
+                }
+            }
+            if engine
+                .fts
+                .has_unprepared_indexes(&written_ids, &prepared.fts_deltas.prepared_indexes)
+            {
+                drop(section);
+                match engine.fts.prepare_for_writes(
+                    &self.writes,
+                    self.snapshot.read_ts,
+                    |tid| self.table_def_unguarded(tid),
+                    |tid| Ok(self.reader_of(tid)),
+                ) {
+                    Ok(deltas) => {
+                        prepared.fts_deltas = deltas;
                         continue;
                     }
                     Err(e) => return (Err(e), None),
@@ -491,7 +509,12 @@ impl<'e> Txn<'e> {
             |tid| self.table_def_unguarded(tid),
             |tid| Ok(self.reader_of(tid)),
         )?;
-        let fts_deltas = self.engine.fts.prepare_commit(&mutations, &images);
+        let fts_deltas = self.engine.fts.prepare_for_writes(
+            &self.writes,
+            self.snapshot.read_ts,
+            |tid| self.table_def_unguarded(tid),
+            |tid| Ok(self.reader_of(tid)),
+        )?;
         let jbm_deltas = self.engine.json_bitmaps.prepare_for_writes(
             &self.writes,
             self.snapshot.read_ts,
@@ -778,7 +801,7 @@ impl<'e> Txn<'e> {
         deltas: Vec<Vec<crate::authority::IndexDelta>>,
         tuples: rizzdb_index::ordered::WriteIndexes,
         bitmap_deltas: crate::bitmap_segments::PreparedBitmapCommit,
-        fts_deltas: crate::sidecar::PreparedSidecarCommit<rizzdb_index::fts::FtsIndex>,
+        fts_deltas: crate::fts::PreparedFtsCommit,
         jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
     ) -> Result<()> {
         let engine = &*self.engine;

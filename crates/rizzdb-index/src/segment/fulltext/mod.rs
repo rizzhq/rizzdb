@@ -1,0 +1,1334 @@
+//! Manifest-registered segmented Full-Text Search index (`IndexSegmentFamily::Fulltext`,
+//! `ADR-0083`, `ADR-0046`) with native 64-bit `RowId` identity throughout.
+//!
+//! Replaces the `u32`-limited resident/sidecar `FtsIndex` + `fts-*.fts` lifecycle with:
+//! - Bounded in-memory deltas (`FtsDelta`) with exact signed `doc_count_delta` and
+//!   `total_doc_len_delta`, `deleted` / `written` 64-bit bitmaps, and timestamped `dirty_by_ts`;
+//! - Immutable `.seg` files (`RZSEG\0\0\x01`, `IndexSegmentFamily::Fulltext`, 48-byte `RZSF`
+//!   footer) storing front-coded 128-term CRC-32C dictionary blocks with per-block 1024-bit Bloom
+//!   filters, 64-bit posting+TF blobs, lazy phrase position blobs, and 4,096-doc chunked CRC-32C
+//!   document-length blocks — with no 1 GiB file cap and no `u32` document-ID cap;
+//! - Shared `SegmentCache` (`BlockCache`) reads for dictionary, posting, position, and doc-length
+//!   blocks;
+//! - Streaming uncached k-way merge (`plan_merge`: max 1 base + 4 deltas, 2% base-merge);
+//! - Wait-free O(1) `FtsSnapshot` evaluation with exact global BM25 statistics summed over
+//!   segments, exact prefix/typo/phrase parity, and 64-bit Block-Max WAND scoring.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use rizzdb_core::Timestamp;
+use rizzdb_log::crc32c;
+
+use crate::fts::disk::{decode_uvarint, decode_uvarint64, encode_uvarint, encode_uvarint64};
+use crate::fts::tokenize::{FIELD_POS_GAP, MAX_TOKEN_BYTES, TokenizeScratch};
+use crate::fts::{FtsInsertScratch, PreparedFtsDoc, PreparedFtsTerm, TermKey};
+use crate::pbitmap::{Candidates, PBitmap};
+use crate::pmap::PMap;
+
+pub mod eval;
+pub mod format;
+
+pub use eval::{FtsSearchResult64, FtsSnapshot, FtsTopKResult64};
+pub use format::{
+    FtsSegmentExpect, FtsSegmentMeta, FtsSegmentReader, flush_fts_delta_to_segment,
+    merge_fts_segments, write_fts_shards_to_segment,
+};
+
+/// Number of sorted terms packed into each front-coded dictionary block.
+pub(crate) const DICT_BLOCK_TERMS: usize = 128;
+
+/// Number of documents stored per chunked CRC-32C document-length block (`4,096 * 2 B = 8 KiB`).
+pub(crate) const DOC_LEN_BLOCK_DOCS: usize = 4_096;
+
+/// Number of contiguous `doc_id`s per Block-Max WAND sub-block (`1 << 7 = 128`).
+pub(crate) const WAND_BLOCK_SHIFT: u32 = 7;
+
+/// Loaded 64-bit posting list for one term: 64-bit roaring bitmap (`Candidates`) plus compact
+/// sparse term frequencies strictly for documents with `tf >= 2` (`extra_tf` is empty whenever
+/// `max_tf <= 1`).
+#[derive(Clone, Debug)]
+pub struct PostingList64 {
+    /// All matching 64-bit `RowId` sequences.
+    pub bm: Arc<Candidates>,
+    /// Sorted by `doc_id: u64`; contains only documents with `tf >= 2`.
+    pub extra_tf: Arc<Vec<(u64, u16)>>,
+    /// Maximum term frequency across all documents in `bm` (`0` iff `bm.is_empty()`).
+    pub max_tf: u16,
+}
+
+impl PostingList64 {
+    /// Creates a singleton (`df == 1, tf == 1`) posting list.
+    #[inline]
+    pub fn singleton(doc_id: u64) -> Self {
+        let mut bm = Candidates::new();
+        bm.insert(doc_id);
+        Self {
+            bm: Arc::new(bm),
+            extra_tf: Arc::new(Vec::new()),
+            max_tf: 1,
+        }
+    }
+
+    /// Constructs a posting list from its bitmap and sorted `extra_tf` pairs.
+    pub fn from_parts(bm: Candidates, extra_tf: Vec<(u64, u16)>) -> Self {
+        let max_tf = if bm.is_empty() {
+            0
+        } else {
+            extra_tf.iter().map(|&(_, tf)| tf).fold(1u16, u16::max)
+        };
+        Self {
+            bm: Arc::new(bm),
+            extra_tf: Arc::new(extra_tf),
+            max_tf,
+        }
+    }
+
+    /// Returns true term frequency for `doc_id` assuming `doc_id` is present in `self.bm`.
+    #[inline]
+    pub fn tf_present(&self, doc_id: u64) -> u16 {
+        if self.extra_tf.is_empty() {
+            return 1;
+        }
+        match self.extra_tf.binary_search_by_key(&doc_id, |&(d, _)| d) {
+            Ok(i) => self.extra_tf[i].1,
+            Err(_) => 1,
+        }
+    }
+
+    /// Returns true term frequency for `doc_id` (`0` if `doc_id` is absent).
+    #[inline]
+    pub fn tf_of(&self, doc_id: u64) -> u16 {
+        if !self.bm.contains(doc_id) {
+            return 0;
+        }
+        self.tf_present(doc_id)
+    }
+
+    /// Approximate heap footprint in bytes for `SegmentCache` billing.
+    pub fn approx_bytes(&self) -> u64 {
+        let bm_bytes = self.bm.heap_bytes();
+        let tf_bytes = (self.extra_tf.len() as u64).saturating_mul(12);
+        bm_bytes.saturating_add(tf_bytes).saturating_add(64)
+    }
+
+    /// Returns a copy with all documents in `exclude` removed, or `None` if empty.
+    pub fn subtract_docs(&self, exclude: &Candidates) -> Option<Self> {
+        if exclude.is_empty() {
+            return Some(self.clone());
+        }
+        let mut bm = self.bm.as_ref().clone();
+        bm.and_not_assign(exclude);
+        if bm.is_empty() {
+            return None;
+        }
+        let extra: Vec<(u64, u16)> = if self.extra_tf.is_empty() {
+            Vec::new()
+        } else {
+            self.extra_tf
+                .iter()
+                .copied()
+                .filter(|&(d, _)| !exclude.contains(d))
+                .collect()
+        };
+        Some(Self::from_parts(bm, extra))
+    }
+
+    /// Merges two posting lists (on identical `doc_id`, keeps the right-hand entry).
+    pub fn merge_disjoint(&self, other: &Self) -> Self {
+        let mut bm = self.bm.as_ref().clone();
+        bm.or_assign(other.bm.as_ref());
+        let extra = if self.extra_tf.is_empty() {
+            other.extra_tf.as_ref().clone()
+        } else {
+            let filtered: Vec<(u64, u16)> = self
+                .extra_tf
+                .iter()
+                .copied()
+                .filter(|&(d, _)| !other.bm.contains(d))
+                .collect();
+            merge_sorted_extra_tf64(&filtered, &other.extra_tf)
+        };
+        Self::from_parts(bm, extra)
+    }
+}
+
+/// Merges two sorted `(doc_id: u64, tf)` slices (on identical `doc_id`, keeps right-hand entry).
+pub(crate) fn merge_sorted_extra_tf64(a: &[(u64, u16)], b: &[(u64, u16)]) -> Vec<(u64, u16)> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                out.push(b[j]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// Compact CSR-encoded per-document sorted position lists for one term (64-bit `doc_id`, loaded
+/// lazily only on exact phrase queries).
+#[derive(Clone, Debug, Default)]
+pub struct PositionList64 {
+    /// Sorted 64-bit document IDs.
+    pub doc_ids: Vec<u64>,
+    /// Length `doc_ids.len() + 1`; positions for `doc_ids[i]` are `positions[offsets[i]..offsets[i+1]]`.
+    pub offsets: Vec<u32>,
+    /// Flat token positions.
+    pub positions: Vec<u32>,
+}
+
+impl PositionList64 {
+    /// Creates a singleton (`df == 1, tf == 1`) position list.
+    pub fn singleton(doc_id: u64, pos: u32) -> Self {
+        Self {
+            doc_ids: vec![doc_id],
+            offsets: vec![0, 1],
+            positions: vec![pos],
+        }
+    }
+
+    /// Returns the sorted token positions for `doc_id` (empty slice if absent).
+    #[inline]
+    pub fn positions_of(&self, doc_id: u64) -> &[u32] {
+        match self.doc_ids.binary_search(&doc_id) {
+            Ok(i) => {
+                let s = self.offsets[i] as usize;
+                let e = self.offsets[i + 1] as usize;
+                &self.positions[s..e]
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Approximate heap bytes for `SegmentCache` billing.
+    pub fn approx_bytes(&self) -> u64 {
+        (self.doc_ids.len() as u64)
+            .saturating_mul(8)
+            .saturating_add((self.offsets.len() as u64).saturating_mul(4))
+            .saturating_add((self.positions.len() as u64).saturating_mul(4))
+            .saturating_add(64)
+    }
+
+    /// Returns a filtered copy excluding all documents in `exclude`.
+    pub fn filter_out(&self, exclude: &Candidates) -> Self {
+        if exclude.is_empty() {
+            return self.clone();
+        }
+        let mut doc_ids = Vec::with_capacity(self.doc_ids.len());
+        let mut offsets = Vec::with_capacity(self.offsets.len());
+        let mut positions = Vec::with_capacity(self.positions.len());
+        offsets.push(0);
+        for (i, &d) in self.doc_ids.iter().enumerate() {
+            if exclude.contains(d) {
+                continue;
+            }
+            let s = self.offsets[i] as usize;
+            let e = self.offsets[i + 1] as usize;
+            doc_ids.push(d);
+            positions.extend_from_slice(&self.positions[s..e]);
+            offsets.push(positions.len() as u32);
+        }
+        Self {
+            doc_ids,
+            offsets,
+            positions,
+        }
+    }
+
+    /// Merges two sorted position lists (on identical `doc_id`, keeps right-hand entry).
+    pub fn merge_disjoint(a: &Self, b: &Self) -> Self {
+        if a.doc_ids.is_empty() {
+            return b.clone();
+        }
+        if b.doc_ids.is_empty() {
+            return a.clone();
+        }
+        let mut doc_ids = Vec::with_capacity(a.doc_ids.len() + b.doc_ids.len());
+        let mut offsets = Vec::with_capacity(a.doc_ids.len() + b.doc_ids.len() + 1);
+        let mut positions = Vec::with_capacity(a.positions.len() + b.positions.len());
+        offsets.push(0);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.doc_ids.len() && j < b.doc_ids.len() {
+            match a.doc_ids[i].cmp(&b.doc_ids[j]) {
+                Ordering::Less => {
+                    let s = a.offsets[i] as usize;
+                    let e = a.offsets[i + 1] as usize;
+                    doc_ids.push(a.doc_ids[i]);
+                    positions.extend_from_slice(&a.positions[s..e]);
+                    offsets.push(positions.len() as u32);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    let s = b.offsets[j] as usize;
+                    let e = b.offsets[j + 1] as usize;
+                    doc_ids.push(b.doc_ids[j]);
+                    positions.extend_from_slice(&b.positions[s..e]);
+                    offsets.push(positions.len() as u32);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    let s = b.offsets[j] as usize;
+                    let e = b.offsets[j + 1] as usize;
+                    doc_ids.push(b.doc_ids[j]);
+                    positions.extend_from_slice(&b.positions[s..e]);
+                    offsets.push(positions.len() as u32);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        while i < a.doc_ids.len() {
+            let s = a.offsets[i] as usize;
+            let e = a.offsets[i + 1] as usize;
+            doc_ids.push(a.doc_ids[i]);
+            positions.extend_from_slice(&a.positions[s..e]);
+            offsets.push(positions.len() as u32);
+            i += 1;
+        }
+        while j < b.doc_ids.len() {
+            let s = b.offsets[j] as usize;
+            let e = b.offsets[j + 1] as usize;
+            doc_ids.push(b.doc_ids[j]);
+            positions.extend_from_slice(&b.positions[s..e]);
+            offsets.push(positions.len() as u32);
+            j += 1;
+        }
+        Self {
+            doc_ids,
+            offsets,
+            positions,
+        }
+    }
+}
+
+/// Decoded chunked document-length block (up to `DOC_LEN_BLOCK_DOCS` = 4,096 documents) cached
+/// in the shared `SegmentCache` (`BlockCache`).
+#[derive(Clone, Debug)]
+pub enum DocLenBlock {
+    /// Contiguous range `[first_doc_id .. first_doc_id + lengths.len())` with O(1) indexing.
+    Dense {
+        /// First `doc_id` in this block.
+        first_doc_id: u64,
+        /// Per-document clamped length (`1..=u16::MAX`).
+        lengths: Vec<u16>,
+        /// Per-128-doc minimum length for exact Block-Max WAND pruning.
+        sub_min_dl: Vec<u16>,
+    },
+    /// Arbitrary sorted 64-bit `(doc_id, dl)` pairs with O(log N) binary search.
+    Sparse {
+        /// Sorted document IDs.
+        doc_ids: Vec<u64>,
+        /// Matching document lengths.
+        lengths: Vec<u16>,
+    },
+}
+
+impl DocLenBlock {
+    /// Looks up `doc_id`'s length inside this block, returning `None` if absent.
+    #[inline]
+    pub fn get(&self, doc_id: u64) -> Option<u16> {
+        match self {
+            Self::Dense {
+                first_doc_id,
+                lengths,
+                ..
+            } => {
+                let off = doc_id.checked_sub(*first_doc_id)?;
+                lengths.get(usize::try_from(off).ok()?).copied()
+            }
+            Self::Sparse { doc_ids, lengths } => {
+                doc_ids.binary_search(&doc_id).ok().map(|i| lengths[i])
+            }
+        }
+    }
+
+    /// Number of document entries in this block.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Dense { lengths, .. } | Self::Sparse { lengths, .. } => lengths.len(),
+        }
+    }
+
+    /// Whether this block is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Approximate heap bytes for `SegmentCache` billing.
+    pub fn approx_bytes(&self) -> u64 {
+        match self {
+            Self::Dense {
+                lengths,
+                sub_min_dl,
+                ..
+            } => ((lengths.len() + sub_min_dl.len()) as u64)
+                .saturating_mul(2)
+                .saturating_add(64),
+            Self::Sparse { doc_ids, lengths } => (doc_ids.len() as u64)
+                .saturating_mul(10)
+                .saturating_add((lengths.len() as u64).saturating_mul(2))
+                .saturating_add(64),
+        }
+    }
+
+    /// Builds a `DocLenBlock` from sorted `(doc_id, dl)` entries (automatically choosing `Dense`
+    /// when `doc_ids` are contiguous).
+    pub fn from_sorted_pairs(pairs: &[(u64, u16)]) -> (Self, u16) {
+        debug_assert!(!pairs.is_empty());
+        let first = pairs[0].0;
+        let last = pairs[pairs.len() - 1].0;
+        let min_dl = pairs
+            .iter()
+            .map(|&(_, dl)| dl)
+            .filter(|&dl| dl > 0)
+            .min()
+            .unwrap_or(0);
+        let is_contiguous = last
+            .checked_sub(first)
+            .is_some_and(|span| span.checked_add(1) == Some(pairs.len() as u64));
+        if is_contiguous {
+            let lengths: Vec<u16> = pairs.iter().map(|&(_, dl)| dl).collect();
+            let n_sub = lengths.len().div_ceil(1 << WAND_BLOCK_SHIFT);
+            let mut sub_min_dl = Vec::with_capacity(n_sub);
+            for chunk in lengths.chunks(1 << WAND_BLOCK_SHIFT) {
+                let bmin = chunk.iter().copied().filter(|&v| v > 0).min().unwrap_or(0);
+                sub_min_dl.push(bmin);
+            }
+            (
+                Self::Dense {
+                    first_doc_id: first,
+                    lengths,
+                    sub_min_dl,
+                },
+                min_dl,
+            )
+        } else {
+            let doc_ids: Vec<u64> = pairs.iter().map(|&(d, _)| d).collect();
+            let lengths: Vec<u16> = pairs.iter().map(|&(_, dl)| dl).collect();
+            (Self::Sparse { doc_ids, lengths }, min_dl)
+        }
+    }
+}
+
+/// Prepared full-text row change computed outside `CommitSection`.
+#[derive(Clone, Debug)]
+pub struct FtsRowChange {
+    /// 64-bit row sequence (`RowId::sequence`).
+    pub row_id: u64,
+    /// Previous document's clamped length (`Some(old_dl)` on `UPDATE`/`DELETE`, `None` on `INSERT`).
+    pub old_doc_len: Option<u16>,
+    /// New tokenized document (`Some(doc)` on `INSERT`/`UPDATE`, `None` on `DELETE`).
+    pub new_doc: Option<PreparedFtsDoc>,
+}
+
+/// Per-term inverted postings inside an in-memory [`FtsDelta`] (stored behind `Arc` in `PMap` so
+/// `FtsDelta::clone()` is strictly O(1) for wait-free snapshot publishing).
+#[derive(Clone, Debug, Default)]
+pub struct DeltaTermData {
+    /// Sorted `doc_id -> token positions` (non-empty for every present doc).
+    pub positions: BTreeMap<u64, Vec<u32>>,
+    /// Sorted `doc_id -> title term frequency` (only entries with `tf_title > 0`).
+    pub title_tf: BTreeMap<u64, u16>,
+}
+
+impl DeltaTermData {
+    /// Converts `all` postings into a [`PostingList64`].
+    pub fn to_all_posting(&self) -> PostingList64 {
+        let mut bm = Candidates::new();
+        let mut extra_tf = Vec::new();
+        for (&doc_id, pos) in &self.positions {
+            bm.insert(doc_id);
+            let tf = pos.len().min(usize::from(u16::MAX)) as u16;
+            if tf >= 2 {
+                extra_tf.push((doc_id, tf));
+            }
+        }
+        PostingList64::from_parts(bm, extra_tf)
+    }
+
+    /// Converts `all` positions into a [`PositionList64`].
+    pub fn to_position_list(&self) -> PositionList64 {
+        let mut doc_ids = Vec::with_capacity(self.positions.len());
+        let mut offsets = Vec::with_capacity(self.positions.len() + 1);
+        let mut positions = Vec::new();
+        offsets.push(0);
+        for (&doc_id, pos) in &self.positions {
+            doc_ids.push(doc_id);
+            positions.extend_from_slice(pos);
+            offsets.push(positions.len() as u32);
+        }
+        PositionList64 {
+            doc_ids,
+            offsets,
+            positions,
+        }
+    }
+
+    /// Converts `title` postings into `Option<PostingList64>`.
+    pub fn to_title_posting(&self) -> Option<PostingList64> {
+        if self.title_tf.is_empty() {
+            return None;
+        }
+        let mut bm = Candidates::new();
+        let mut extra_tf = Vec::new();
+        for (&doc_id, &tf) in &self.title_tf {
+            bm.insert(doc_id);
+            if tf >= 2 {
+                extra_tf.push((doc_id, tf));
+            }
+        }
+        Some(PostingList64::from_parts(bm, extra_tf))
+    }
+
+    /// Approximate heap bytes for this term's delta postings.
+    pub fn approx_bytes(&self) -> u64 {
+        let pos_bytes: u64 = self
+            .positions
+            .values()
+            .map(|v| (v.len() as u64).saturating_mul(4).saturating_add(32))
+            .sum();
+        let title_bytes = (self.title_tf.len() as u64).saturating_mul(24);
+        pos_bytes.saturating_add(title_bytes).saturating_add(64)
+    }
+}
+
+/// Persistent O(1)-cloneable in-memory full-text delta (`ADR-0083`).
+///
+/// Tracks:
+/// - `terms`: inverted postings + positions + title TF for docs added/updated in this delta;
+/// - `doc_terms`: forward term list per written doc inside this delta (so updating/deleting a doc
+///   that was written earlier in the SAME delta cleanly removes its stale terms);
+/// - `doc_lengths`: clamped `doc_len` for each doc written in this delta;
+/// - `written`: 64-bit bitmap of docs currently live in this delta;
+/// - `deleted`: 64-bit tombstone bitmap masking older versions in earlier segments;
+/// - `doc_count_delta` / `total_doc_len_delta`: exact signed BM25 corpus deltas;
+/// - `dirty_by_ts`: exact per-commit mutated row sets for MVCC `dirty_after(read_ts)`.
+#[derive(Clone, Debug, Default)]
+pub struct FtsDelta {
+    /// Inverted postings keyed by normalized term.
+    pub terms: PMap<TermKey, Arc<DeltaTermData>>,
+    /// Forward term list per written document inside this delta.
+    pub doc_terms: PMap<u64, Arc<Vec<TermKey>>>,
+    /// Document length for each document written in this delta.
+    pub doc_lengths: PMap<u64, u16>,
+    /// 64-bit bitmap of documents written (and still live) in this delta.
+    pub written: PBitmap,
+    /// 64-bit tombstone bitmap of documents updated or deleted against older segments.
+    pub deleted: PBitmap,
+    /// Exact signed change in live document count contributed by this delta.
+    pub doc_count_delta: i64,
+    /// Exact signed change in total document length contributed by this delta.
+    pub total_doc_len_delta: i64,
+    /// Timestamped dirty row sets (`ts -> rows mutated at ts`) for MVCC historical snapshots.
+    pub dirty_by_ts: PMap<Timestamp, PBitmap>,
+    /// Minimum commit timestamp applied to this delta (`Timestamp::ZERO` if empty).
+    pub min_ts: Timestamp,
+    /// Maximum commit timestamp applied to this delta (`Timestamp::ZERO` if empty).
+    pub max_ts: Timestamp,
+    /// Total row mutation entries applied (used for `plan_merge` 2% base-merge threshold).
+    pub row_entries: u64,
+    /// Approximate resident heap memory in bytes.
+    approx_bytes: u64,
+}
+
+impl FtsDelta {
+    /// Creates an empty delta.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Whether this delta has no document writes, tombstones, or dirty records.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.written.is_empty()
+            && self.deleted.is_empty()
+            && self.terms.is_empty()
+            && self.dirty_by_ts.is_empty()
+    }
+
+    /// Approximate resident heap memory of this delta in bytes.
+    #[inline]
+    pub fn approx_bytes(&self) -> u64 {
+        self.approx_bytes
+    }
+
+    /// Minimum non-zero `doc_len` among documents written in this delta (`0` if empty).
+    pub fn min_doc_len(&self) -> u16 {
+        self.doc_lengths
+            .iter()
+            .map(|(_, &dl)| dl)
+            .filter(|&dl| dl > 0)
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn note_ts(&mut self, ts: Timestamp) {
+        if self.min_ts == Timestamp::ZERO || ts < self.min_ts {
+            self.min_ts = ts;
+        }
+        if ts > self.max_ts {
+            self.max_ts = ts;
+        }
+    }
+
+    fn record_dirty(&mut self, ts: Timestamp, row_id: u64) {
+        let mut added = false;
+        let mut new_ts = false;
+        self.dirty_by_ts.update(ts, |opt| {
+            let mut bm = match opt {
+                Some(b) => b.clone(),
+                None => {
+                    new_ts = true;
+                    PBitmap::new()
+                }
+            };
+            added = bm.insert(row_id);
+            (Some(bm), ())
+        });
+        if new_ts {
+            self.approx_bytes = self.approx_bytes.saturating_add(64);
+        } else if added {
+            self.approx_bytes = self.approx_bytes.saturating_add(4);
+        }
+    }
+
+    /// Removes a previously written document from THIS delta's own maps (without altering
+    /// `doc_count_delta`/`total_doc_len_delta`, which the caller adjusts once).
+    fn remove_local_doc(&mut self, row_id: u64) -> Option<u16> {
+        let old_dl = self.doc_lengths.remove(&row_id)?;
+        self.written.remove(row_id);
+        self.approx_bytes = self.approx_bytes.saturating_sub(24);
+        if let Some(prev_terms) = self.doc_terms.remove(&row_id) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(
+                (prev_terms.len() as u64)
+                    .saturating_mul(16)
+                    .saturating_add(32),
+            );
+            for term in prev_terms.iter() {
+                let mut freed = 0u64;
+                let remove_term = self.terms.update(Arc::clone(term), |opt| {
+                    let Some(arc_td) = opt else {
+                        return (None, false);
+                    };
+                    let mut td = arc_td.as_ref().clone();
+                    if let Some(pos) = td.positions.remove(&row_id) {
+                        freed = freed.saturating_add(
+                            (pos.len() as u64).saturating_mul(4).saturating_add(32),
+                        );
+                    }
+                    if td.title_tf.remove(&row_id).is_some() {
+                        freed = freed.saturating_add(24);
+                    }
+                    if td.positions.is_empty() {
+                        freed = freed.saturating_add(term.len() as u64 + 64);
+                        (None, true)
+                    } else {
+                        (Some(Arc::new(td)), false)
+                    }
+                });
+                if remove_term {
+                    self.terms.remove(term);
+                }
+                self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+            }
+        }
+        Some(old_dl)
+    }
+
+    /// Inserts `doc` for `row_id` into THIS delta's own maps (without altering global signed
+    /// deltas, which the caller adjusts).
+    fn insert_local_doc(&mut self, row_id: u64, doc: &PreparedFtsDoc) {
+        self.written.insert(row_id);
+        self.doc_lengths.insert(row_id, doc.doc_len);
+        let mut forward: Vec<TermKey> = Vec::with_capacity(doc.terms.len());
+        let mut added_bytes = 24u64
+            .saturating_add(32)
+            .saturating_add((doc.terms.len() as u64).saturating_mul(16));
+        for PreparedFtsTerm {
+            term,
+            positions,
+            tf_title,
+        } in &doc.terms
+        {
+            forward.push(Arc::clone(term));
+            let pos_clone = positions.clone();
+            let tf_t = *tf_title;
+            let mut term_added = (pos_clone.len() as u64)
+                .saturating_mul(4)
+                .saturating_add(32);
+            if tf_t > 0 {
+                term_added = term_added.saturating_add(24);
+            }
+            self.terms.update(Arc::clone(term), |opt| {
+                let mut td = match opt {
+                    Some(existing) => existing.as_ref().clone(),
+                    None => {
+                        term_added = term_added.saturating_add(term.len() as u64 + 64);
+                        DeltaTermData::default()
+                    }
+                };
+                td.positions.insert(row_id, pos_clone);
+                if tf_t > 0 {
+                    td.title_tf.insert(row_id, tf_t);
+                }
+                (Some(Arc::new(td)), ())
+            });
+            added_bytes = added_bytes.saturating_add(term_added);
+        }
+        self.doc_terms.insert(row_id, Arc::new(forward));
+        self.approx_bytes = self.approx_bytes.saturating_add(added_bytes);
+    }
+
+    /// Applies one prepared row change at `ts`.
+    pub fn apply_row_change(&mut self, ts: Timestamp, change: &FtsRowChange) {
+        let row_id = change.row_id;
+        let local_prev = self.remove_local_doc(row_id);
+        match (change.old_doc_len, &change.new_doc) {
+            (None, None) => return,
+            (None, Some(new_doc)) => {
+                // Pure insert (or re-insert after local delete).
+                self.insert_local_doc(row_id, new_doc);
+                self.doc_count_delta += 1;
+                self.total_doc_len_delta += i64::from(new_doc.doc_len);
+            }
+            (Some(old_dl), None) => {
+                // Delete of an existing document.
+                if self.deleted.insert(row_id) {
+                    self.approx_bytes = self.approx_bytes.saturating_add(4);
+                }
+                let eff_old = local_prev.unwrap_or(old_dl);
+                self.doc_count_delta -= 1;
+                self.total_doc_len_delta -= i64::from(eff_old);
+            }
+            (Some(old_dl), Some(new_doc)) => {
+                // Update of an existing document: mask any older segment copy and install new doc.
+                if self.deleted.insert(row_id) {
+                    self.approx_bytes = self.approx_bytes.saturating_add(4);
+                }
+                self.insert_local_doc(row_id, new_doc);
+                let eff_old = local_prev.unwrap_or(old_dl);
+                self.total_doc_len_delta += i64::from(new_doc.doc_len) - i64::from(eff_old);
+            }
+        }
+        self.note_ts(ts);
+        self.record_dirty(ts, row_id);
+        self.row_entries = self.row_entries.saturating_add(1);
+    }
+
+    /// Applies a batch of prepared row changes at `ts`.
+    pub fn apply_batch(&mut self, ts: Timestamp, changes: &[FtsRowChange]) -> u64 {
+        for ch in changes {
+            self.apply_row_change(ts, ch);
+        }
+        changes.len() as u64
+    }
+
+    /// Inserts a standalone document directly into an ephemeral overlay delta (no tombstone /
+    /// no dirty tracking).
+    pub fn insert_overlay_doc(&mut self, row_id: u64, doc: &PreparedFtsDoc) {
+        if let Some(old_dl) = self.remove_local_doc(row_id) {
+            self.doc_count_delta -= 1;
+            self.total_doc_len_delta -= i64::from(old_dl);
+        }
+        self.insert_local_doc(row_id, doc);
+        self.doc_count_delta += 1;
+        self.total_doc_len_delta += i64::from(doc.doc_len);
+    }
+
+    /// Merges a newer delta `other` into `self` in memory (used for chunked/spilled commits).
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        // Any doc deleted or rewritten in `other` must be removed from `self`'s local tables and
+        // added to `self.deleted` if it was in `other.deleted`.
+        for r in other.deleted.iter() {
+            self.remove_local_doc(r);
+            if self.deleted.insert(r) {
+                self.approx_bytes = self.approx_bytes.saturating_add(4);
+            }
+        }
+        for r in other.written.iter() {
+            self.remove_local_doc(r);
+        }
+        // Copy written docs from `other` into `self`.
+        for (&doc_id, &dl) in other.doc_lengths.iter() {
+            self.written.insert(doc_id);
+            self.doc_lengths.insert(doc_id, dl);
+            if let Some(ft) = other.doc_terms.get(&doc_id) {
+                self.doc_terms.insert(doc_id, Arc::clone(ft));
+            }
+        }
+        for (term, td_other) in other.terms.iter() {
+            self.terms.update(Arc::clone(term), |opt| {
+                let mut td = match opt {
+                    Some(existing) => existing.as_ref().clone(),
+                    None => DeltaTermData::default(),
+                };
+                for (&doc_id, pos) in &td_other.positions {
+                    td.positions.insert(doc_id, pos.clone());
+                }
+                for (&doc_id, &tf) in &td_other.title_tf {
+                    td.title_tf.insert(doc_id, tf);
+                }
+                (Some(Arc::new(td)), ())
+            });
+        }
+        self.doc_count_delta += other.doc_count_delta;
+        self.total_doc_len_delta += other.total_doc_len_delta;
+        for (&ts, bm) in other.dirty_by_ts.iter() {
+            for r in bm.iter() {
+                self.record_dirty(ts, r);
+            }
+        }
+        if other.min_ts != Timestamp::ZERO {
+            self.note_ts(other.min_ts);
+        }
+        if other.max_ts != Timestamp::ZERO {
+            self.note_ts(other.max_ts);
+        }
+        self.row_entries = self.row_entries.saturating_add(other.row_entries);
+        self.recompute_approx_bytes();
+    }
+
+    /// Accumulates all rows mutated strictly after `read_ts` (`ts > read_ts`) into `out`.
+    pub fn accumulate_dirty_after(&self, read_ts: Timestamp, out: &mut Candidates) {
+        for (_, bm) in self
+            .dirty_by_ts
+            .range((Bound::Excluded(read_ts), Bound::Unbounded))
+        {
+            out.or_assign_pbitmap(bm);
+        }
+    }
+
+    /// Recomputes `approx_bytes` directly from current delta contents so cancellations and prunes
+    /// never ratchet `approx_bytes` upward.
+    pub fn recompute_approx_bytes(&mut self) {
+        let mut bytes = self
+            .deleted
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.doc_lengths.len() as u64 * 24);
+        for (_, ft) in self.doc_terms.iter() {
+            bytes = bytes.saturating_add((ft.len() as u64).saturating_mul(16).saturating_add(32));
+        }
+        for (term, td) in self.terms.iter() {
+            bytes = bytes
+                .saturating_add(term.len() as u64)
+                .saturating_add(td.approx_bytes());
+        }
+        for (_, bm) in self.dirty_by_ts.iter() {
+            bytes = bytes
+                .saturating_add(64u64.saturating_add(bm.len().saturating_sub(1).saturating_mul(4)));
+        }
+        self.approx_bytes = bytes;
+    }
+
+    /// Prunes dirty timestamps settled at or below `horizon`.
+    pub fn prune_dirty_up_to(&mut self, horizon: Timestamp) {
+        let to_remove: Vec<Timestamp> = self
+            .dirty_by_ts
+            .range(..=horizon)
+            .map(|(ts, _)| *ts)
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        for ts in to_remove {
+            let _ = self.dirty_by_ts.remove(&ts);
+        }
+        self.recompute_approx_bytes();
+    }
+}
+
+/// Encodes a 64-bit [`Candidates`] bitmap into `out` as `(chunk_count: uvarint, [hi: uvarint64,
+/// roaring_len: uvarint, roaring_bytes]...)` where each chunk holds `(seq >> 16, seq & 0xFFFF)`.
+pub(crate) fn encode_candidates(bm: &Candidates, out: &mut Vec<u8>) {
+    let chunks: Vec<(u64, &roaring::RoaringBitmap)> = bm.chunks().collect();
+    encode_uvarint(chunks.len() as u32, out);
+    let mut rbuf = Vec::new();
+    for (hi, rb) in chunks {
+        encode_uvarint64(hi, out);
+        rbuf.clear();
+        let _ = rb.serialize_into(&mut rbuf);
+        encode_uvarint(rbuf.len() as u32, out);
+        out.extend_from_slice(&rbuf);
+    }
+}
+
+/// Decodes a 64-bit [`Candidates`] bitmap from `buf[*pos..]`.
+pub(crate) fn decode_candidates(buf: &[u8], pos: &mut usize) -> Option<Candidates> {
+    let n_chunks = decode_uvarint(buf, pos)? as usize;
+    let mut out = Candidates::new();
+    for _ in 0..n_chunks {
+        let hi = decode_uvarint64(buf, pos)?;
+        let rlen = decode_uvarint(buf, pos)? as usize;
+        let end_r = pos.checked_add(rlen).filter(|&e| e <= buf.len())?;
+        let rb = roaring::RoaringBitmap::deserialize_from(&buf[*pos..end_r]).ok()?;
+        *pos = end_r;
+        if !rb.is_empty() {
+            out.push_chunk(hi, rb);
+        }
+    }
+    Some(out)
+}
+
+/// Encodes a `PostingList64` payload + trailing 4-byte CRC-32C into `out`.
+pub(crate) fn encode_posting64_blob(pl: &PostingList64, out: &mut Vec<u8>) {
+    let start = out.len();
+    encode_candidates(&pl.bm, out);
+    encode_uvarint(pl.extra_tf.len() as u32, out);
+    let mut prev_doc = 0u64;
+    for (i, &(doc_id, tf)) in pl.extra_tf.iter().enumerate() {
+        let delta = if i == 0 { doc_id } else { doc_id - prev_doc };
+        encode_uvarint64(delta, out);
+        encode_uvarint(u32::from(tf.saturating_sub(2)), out);
+        prev_doc = doc_id;
+    }
+    let crc = crc32c(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// Decodes a CRC-32C-checked `PostingList64` blob.
+pub(crate) fn decode_posting64_blob(raw: &[u8]) -> Option<PostingList64> {
+    if raw.len() < 5 {
+        return None;
+    }
+    let body_len = raw.len() - 4;
+    let expected = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
+    if crc32c(&raw[..body_len]) != expected {
+        return None;
+    }
+    let body = &raw[..body_len];
+    let mut pos = 0usize;
+    let bm = decode_candidates(body, &mut pos)?;
+    let extra_n = decode_uvarint(body, &mut pos)? as usize;
+    if extra_n > bm.len() as usize {
+        return None;
+    }
+    let mut extra_tf = Vec::with_capacity(extra_n);
+    let mut prev_doc = 0u64;
+    for i in 0..extra_n {
+        let delta = decode_uvarint64(body, &mut pos)?;
+        let doc_id = if i == 0 {
+            delta
+        } else {
+            prev_doc.checked_add(delta)?
+        };
+        let tf_m2 = decode_uvarint(body, &mut pos)?;
+        let tf = u16::try_from(tf_m2.checked_add(2)?).ok()?;
+        extra_tf.push((doc_id, tf));
+        prev_doc = doc_id;
+    }
+    if pos != body_len {
+        return None;
+    }
+    Some(PostingList64::from_parts(bm, extra_tf))
+}
+
+/// Encodes a `PositionList64` payload + trailing 4-byte CRC-32C into `out`.
+///
+/// Document IDs are delta-varint encoded so the position blob is self-contained (can be decoded
+/// directly without fetching the posting bitmap first).
+pub(crate) fn encode_positions64_blob(pl: &PositionList64, out: &mut Vec<u8>) {
+    let start = out.len();
+    encode_uvarint(pl.doc_ids.len() as u32, out);
+    let mut prev_doc = 0u64;
+    for (i, &doc_id) in pl.doc_ids.iter().enumerate() {
+        let delta = if i == 0 { doc_id } else { doc_id - prev_doc };
+        encode_uvarint64(delta, out);
+        prev_doc = doc_id;
+        let s = pl.offsets[i] as usize;
+        let e = pl.offsets[i + 1] as usize;
+        let slice = &pl.positions[s..e];
+        encode_uvarint(slice.len() as u32, out);
+        let mut prev_p = 0u32;
+        for (j, &p) in slice.iter().enumerate() {
+            let pd = if j == 0 { p } else { p - prev_p };
+            encode_uvarint(pd, out);
+            prev_p = p;
+        }
+    }
+    let crc = crc32c(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// Decodes a CRC-32C-checked `PositionList64` blob.
+pub(crate) fn decode_positions64_blob(raw: &[u8]) -> Option<PositionList64> {
+    if raw.len() < 5 {
+        return None;
+    }
+    let body_len = raw.len() - 4;
+    let expected = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
+    if crc32c(&raw[..body_len]) != expected {
+        return None;
+    }
+    let body = &raw[..body_len];
+    let mut pos = 0usize;
+    let n_docs = decode_uvarint(body, &mut pos)? as usize;
+    let mut doc_ids = Vec::with_capacity(n_docs);
+    let mut offsets = Vec::with_capacity(n_docs + 1);
+    let mut positions = Vec::with_capacity(n_docs);
+    offsets.push(0);
+    let mut prev_doc = 0u64;
+    for i in 0..n_docs {
+        let delta = decode_uvarint64(body, &mut pos)?;
+        let doc_id = if i == 0 {
+            delta
+        } else {
+            prev_doc.checked_add(delta)?
+        };
+        prev_doc = doc_id;
+        let n_pos = decode_uvarint(body, &mut pos)? as usize;
+        let mut prev_p = 0u32;
+        for j in 0..n_pos {
+            let pd = decode_uvarint(body, &mut pos)?;
+            let p = if j == 0 { pd } else { prev_p.checked_add(pd)? };
+            prev_p = p;
+            positions.push(p);
+        }
+        doc_ids.push(doc_id);
+        offsets.push(u32::try_from(positions.len()).ok()?);
+    }
+    if pos != body_len {
+        return None;
+    }
+    Some(PositionList64 {
+        doc_ids,
+        offsets,
+        positions,
+    })
+}
+
+/// One finished sorted term entry inside a [`SortedFtsShard64`].
+pub struct ShardTermEntry64 {
+    /// Normalized term bytes.
+    pub term: String,
+    /// All-field 64-bit posting list.
+    pub all: PostingList64,
+    /// All-field 64-bit positions list.
+    pub positions: PositionList64,
+    /// Optional title-field 64-bit posting list.
+    pub title: Option<PostingList64>,
+}
+
+/// Disjoint-document sorted shard built by [`FtsBulkBuilder64`] for streaming parallel base
+/// segment construction (`CREATE FULLTEXT INDEX`).
+pub struct SortedFtsShard64 {
+    /// Sorted `(doc_id: u64, doc_len: u16)` pairs.
+    pub doc_lengths: Vec<(u64, u16)>,
+    /// Sorted terms and their 64-bit postings/positions.
+    pub terms: Vec<ShardTermEntry64>,
+}
+
+/// Compact 64-bit bulk FTS shard builder supporting arbitrary `u64` `RowId`s and dictionary-column
+/// term interning (same fast pipeline as `FtsBulkBuilder`, upgraded to 64-bit `doc_id`s).
+pub struct FtsBulkBuilder64 {
+    tok: TokenizeScratch,
+    intern: HashMap<String, u32>,
+    vocab: Vec<String>,
+    /// Flat per-document occurrence list: `(term_id, doc_id, pos, is_title)`.
+    occurrences: Vec<(u32, u64, u32, bool)>,
+    doc_lengths: Vec<(u64, u16)>,
+    cur_doc_terms: Vec<(u32, u32, bool)>,
+    cur_title_slots: u32,
+    cur_body_slots: u32,
+    vocab_bytes: usize,
+}
+
+impl Default for FtsBulkBuilder64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FtsBulkBuilder64 {
+    /// Creates an empty 64-bit bulk shard builder.
+    pub fn new() -> Self {
+        Self {
+            tok: TokenizeScratch::default(),
+            intern: HashMap::new(),
+            vocab: Vec::new(),
+            occurrences: Vec::new(),
+            doc_lengths: Vec::new(),
+            cur_doc_terms: Vec::new(),
+            cur_title_slots: 0,
+            cur_body_slots: 0,
+            vocab_bytes: 0,
+        }
+    }
+
+    /// Whether no documents have been added yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.doc_lengths.is_empty()
+    }
+
+    /// Approximate heap memory currently consumed by this builder in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        self.vocab_bytes
+            .saturating_add(self.intern.len().saturating_mul(48))
+            .saturating_add(self.occurrences.len().saturating_mul(24))
+            .saturating_add(self.doc_lengths.len().saturating_mul(12))
+    }
+
+    fn intern_term(&mut self, tok: &str) -> u32 {
+        if let Some(&id) = self.intern.get(tok) {
+            return id;
+        }
+        let id = self.vocab.len() as u32;
+        self.vocab_bytes = self.vocab_bytes.saturating_add(tok.len() + 32);
+        self.vocab.push(tok.to_owned());
+        self.intern.insert(tok.to_owned(), id);
+        id
+    }
+
+    /// Tokenizes and interns `text` once into `out` as `(term_id, rel_pos)` pairs (for
+    /// dictionary-encoded text column caching). Returns the number of word slots emitted.
+    pub fn intern_text_into(&mut self, text: &str, out: &mut Vec<(u32, u32)>) -> u32 {
+        self.tok.clear();
+        let slots = self.tok.tokenize_field(text, false, 0);
+        let tok_count = self.tok.doc_tokens.len();
+        for idx in 0..tok_count {
+            let (_, s, e, pos, _) = self.tok.doc_tokens[idx];
+            let s = s as usize;
+            let e = e as usize;
+            if e - s > MAX_TOKEN_BYTES {
+                continue;
+            }
+            let tid = if let Some(&id) = self.intern.get(&self.tok.tok_buf[s..e]) {
+                id
+            } else {
+                let owned = self.tok.tok_buf[s..e].to_owned();
+                self.intern_term(&owned)
+            };
+            out.push((tid, pos));
+        }
+        slots
+    }
+
+    /// Begins a new document (pair with [`Self::add_text_field`] / [`Self::add_interned_terms`]
+    /// and [`Self::finish_doc`]).
+    #[inline]
+    pub fn begin_doc(&mut self) {
+        self.cur_doc_terms.clear();
+        self.cur_title_slots = 0;
+        self.cur_body_slots = 0;
+    }
+
+    /// Appends pre-interned `(term_id, rel_pos)` pairs with `slots` word slots to the current doc.
+    pub fn add_interned_terms(&mut self, terms: &[(u32, u32)], slots: u32, is_title: bool) {
+        let base = if is_title {
+            let b = self.cur_title_slots;
+            self.cur_title_slots = self.cur_title_slots.saturating_add(slots);
+            b
+        } else {
+            let b = if self.cur_title_slots > 0 {
+                self.cur_title_slots
+                    .saturating_add(FIELD_POS_GAP)
+                    .saturating_add(self.cur_body_slots)
+            } else {
+                self.cur_body_slots
+            };
+            self.cur_body_slots = self.cur_body_slots.saturating_add(slots);
+            b
+        };
+        for &(tid, rel_pos) in terms {
+            self.cur_doc_terms
+                .push((tid, base.saturating_add(rel_pos), is_title));
+        }
+    }
+
+    /// Tokenizes one field of the current document directly.
+    pub fn add_text_field(&mut self, text: &str, is_title: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let base = if is_title {
+            self.cur_title_slots
+        } else if self.cur_title_slots > 0 {
+            self.cur_title_slots
+                .saturating_add(FIELD_POS_GAP)
+                .saturating_add(self.cur_body_slots)
+        } else {
+            self.cur_body_slots
+        };
+        self.tok.clear();
+        let slots = self.tok.tokenize_field(text, is_title, base);
+        if is_title {
+            self.cur_title_slots = self.cur_title_slots.saturating_add(slots);
+        } else {
+            self.cur_body_slots = self.cur_body_slots.saturating_add(slots);
+        }
+        let tok_count = self.tok.doc_tokens.len();
+        for idx in 0..tok_count {
+            let (_, s, e, pos, is_t) = self.tok.doc_tokens[idx];
+            let s = s as usize;
+            let e = e as usize;
+            if e - s > MAX_TOKEN_BYTES {
+                continue;
+            }
+            let tid = if let Some(&id) = self.intern.get(&self.tok.tok_buf[s..e]) {
+                id
+            } else {
+                let owned = self.tok.tok_buf[s..e].to_owned();
+                self.intern_term(&owned)
+            };
+            self.cur_doc_terms.push((tid, pos, is_t));
+        }
+    }
+
+    /// Finishes the current document under 64-bit `doc_id`.
+    pub fn finish_doc(&mut self, doc_id: u64) {
+        let total_slots = self.cur_title_slots.saturating_add(self.cur_body_slots);
+        let dl = total_slots.max(1).min(u32::from(u16::MAX)) as u16;
+        self.doc_lengths.push((doc_id, dl));
+        if self.cur_doc_terms.is_empty() {
+            return;
+        }
+        // Deduplicate identical `(term_id, pos)` preferring `is_title = true` (matches
+        // `PreparedFtsDoc::from_text` bit-for-bit).
+        self.cur_doc_terms.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        self.cur_doc_terms
+            .dedup_by(|later, earlier| later.0 == earlier.0 && later.1 == earlier.1);
+        for &(tid, pos, is_t) in &self.cur_doc_terms {
+            self.occurrences.push((tid, doc_id, pos, is_t));
+        }
+    }
+
+    /// Convenience helper adding a single `(title, body)` document for 64-bit `doc_id`.
+    pub fn add_doc(&mut self, doc_id: u64, title: &str, body: &str) {
+        self.begin_doc();
+        self.add_text_field(title, true);
+        self.add_text_field(body, false);
+        self.finish_doc(doc_id);
+    }
+
+    /// Finalizes this builder into a sorted [`SortedFtsShard64`].
+    pub fn into_sorted_shard(mut self) -> SortedFtsShard64 {
+        self.doc_lengths.sort_unstable_by_key(|&(d, _)| d);
+        self.doc_lengths.dedup_by(|a, b| a.0 == b.0);
+
+        if self.vocab.is_empty() || self.occurrences.is_empty() {
+            return SortedFtsShard64 {
+                doc_lengths: self.doc_lengths,
+                terms: Vec::new(),
+            };
+        }
+
+        // Map interned term_ids into lexicographic order.
+        let mut order: Vec<u32> = (0..self.vocab.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.vocab[a as usize].cmp(&self.vocab[b as usize]));
+        let mut rank = vec![0u32; self.vocab.len()];
+        for (r, &old_id) in order.iter().enumerate() {
+            rank[old_id as usize] = r as u32;
+        }
+        for occ in &mut self.occurrences {
+            occ.0 = rank[occ.0 as usize];
+        }
+        self.occurrences.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut terms = Vec::with_capacity(self.vocab.len());
+        let mut i = 0usize;
+        while i < self.occurrences.len() {
+            let r = self.occurrences[i].0;
+            let term = std::mem::take(&mut self.vocab[order[r as usize] as usize]);
+            let mut all_bm = Candidates::new();
+            let mut all_extra = Vec::new();
+            let mut pos_doc_ids = Vec::new();
+            let mut pos_offsets = vec![0u32];
+            let mut pos_vals = Vec::new();
+            let mut title_bm = Candidates::new();
+            let mut title_extra = Vec::new();
+
+            while i < self.occurrences.len() && self.occurrences[i].0 == r {
+                let doc_id = self.occurrences[i].1;
+                let mut tf_all: u32 = 0;
+                let mut tf_title: u32 = 0;
+                while i < self.occurrences.len()
+                    && self.occurrences[i].0 == r
+                    && self.occurrences[i].1 == doc_id
+                {
+                    let (_, _, pos, is_t) = self.occurrences[i];
+                    pos_vals.push(pos);
+                    tf_all = tf_all.saturating_add(1);
+                    if is_t {
+                        tf_title = tf_title.saturating_add(1);
+                    }
+                    i += 1;
+                }
+                all_bm.insert(doc_id);
+                let tf_a16 = tf_all.min(u32::from(u16::MAX)) as u16;
+                if tf_a16 >= 2 {
+                    all_extra.push((doc_id, tf_a16));
+                }
+                pos_doc_ids.push(doc_id);
+                pos_offsets.push(pos_vals.len() as u32);
+                if tf_title > 0 {
+                    title_bm.insert(doc_id);
+                    let tf_t16 = tf_title.min(u32::from(u16::MAX)) as u16;
+                    if tf_t16 >= 2 {
+                        title_extra.push((doc_id, tf_t16));
+                    }
+                }
+            }
+            let title = if title_bm.is_empty() {
+                None
+            } else {
+                Some(PostingList64::from_parts(title_bm, title_extra))
+            };
+            terms.push(ShardTermEntry64 {
+                term,
+                all: PostingList64::from_parts(all_bm, all_extra),
+                positions: PositionList64 {
+                    doc_ids: pos_doc_ids,
+                    offsets: pos_offsets,
+                    positions: pos_vals,
+                },
+                title,
+            });
+        }
+
+        SortedFtsShard64 {
+            doc_lengths: self.doc_lengths,
+            terms,
+        }
+    }
+}
+
+/// Convenience helper for preparing an [`FtsRowChange`] directly from `(title, body)` text.
+pub fn prepare_fts_doc(title: &str, body: &str, scratch: &mut FtsInsertScratch) -> PreparedFtsDoc {
+    PreparedFtsDoc::from_text(title, body, scratch)
+}

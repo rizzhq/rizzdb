@@ -5,7 +5,7 @@ use super::bulk::hash_term32;
 
 /// Maximum byte length of a single normalized FTS token (guarantees all terms fit comfortably
 /// inside the on-disk `u16` length fields of `.fts` dictionary blocks and sparse indexes).
-pub(super) const MAX_TOKEN_BYTES: usize = 1024;
+pub(crate) const MAX_TOKEN_BYTES: usize = 1024;
 
 /// English nouns ending in `-ies` whose singular and plural share the same `-ies` form (must not
 /// be stemmed to `-y` or `-ie`).
@@ -240,23 +240,23 @@ pub fn tokenize(text: &str, emit_parts: bool) -> Vec<String> {
 
 /// Position increment gap inserted between `title` and `body` fields so exact phrase queries
 /// never match across the boundary from the end of `title` into the start of `body`.
-pub(super) const FIELD_POS_GAP: u32 = 100;
+pub(crate) const FIELD_POS_GAP: u32 = 100;
 
 /// Parsed FTS search query with free tokens and exact-phrase clauses (`"term1 term2 ..."`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ParsedQuery {
+pub(crate) struct ParsedQuery {
     /// Free tokens: `(normalized_term, explicit_prefix_star, exact_only)`.
     /// Single-term quoted strings like `"oled"` become `exact_only = true` (no prefix or typo
     /// fallback).
-    pub(super) free_tokens: Vec<(String, bool, bool)>,
+    pub(crate) free_tokens: Vec<(String, bool, bool)>,
     /// Multi-term exact phrase clauses (`len >= 2`), each normalized/stemmed identically to
     /// [`tokenize`] with `emit_parts = false`.
-    pub(super) phrases: Vec<Vec<String>>,
+    pub(crate) phrases: Vec<Vec<String>>,
 }
 
 impl ParsedQuery {
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.free_tokens.is_empty() && self.phrases.is_empty()
     }
 }
@@ -266,7 +266,7 @@ impl ParsedQuery {
 ///
 /// Tokens with an explicit `'*'` prefix marker are NOT stemmed so prefix lookups like `"teles*"`,
 /// `"series*"`, or `"movie*"` match the exact indexed prefix instead of an over-stemmed stem.
-pub(super) fn parse_query(text: &str) -> ParsedQuery {
+pub(crate) fn parse_query(text: &str) -> ParsedQuery {
     let mut parsed = ParsedQuery::default();
     let mut in_quote = false;
     let mut cur_phrase: Vec<String> = Vec::new();
@@ -502,17 +502,17 @@ fn within_edit_distance_one_slice<T: Eq>(ab: &[T], bb: &[T]) -> bool {
 /// Reusable tokenization scratch buffers so bulk indexing performs zero heap allocations per
 /// document.
 #[derive(Default)]
-pub(super) struct TokenizeScratch {
-    pub(super) tok_buf: String,
+pub(crate) struct TokenizeScratch {
+    pub(crate) tok_buf: String,
     compound: String,
     parts_buf: String,
     part_ranges: Vec<(usize, usize)>,
     /// `(hash32, start, end, pos, is_title)` spans into `tok_buf`.
-    pub(super) doc_tokens: Vec<(u32, u32, u32, u32, bool)>,
+    pub(crate) doc_tokens: Vec<(u32, u32, u32, u32, bool)>,
 }
 
 impl TokenizeScratch {
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.tok_buf.clear();
         self.doc_tokens.clear();
     }
@@ -572,7 +572,7 @@ impl TokenizeScratch {
     /// Tokenizes `text` identically to [`tokenize`] with `emit_parts = true`, appending
     /// `(hash32, start, end, pos, is_title)` spans into `self.doc_tokens` over `self.tok_buf`
     /// starting at `base_pos`, and returns the number of word slots emitted.
-    pub(super) fn tokenize_field(&mut self, text: &str, is_title: bool, base_pos: u32) -> u32 {
+    pub(crate) fn tokenize_field(&mut self, text: &str, is_title: bool, base_pos: u32) -> u32 {
         self.compound.clear();
         self.parts_buf.clear();
         self.part_ranges.clear();

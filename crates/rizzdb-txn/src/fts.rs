@@ -1,39 +1,65 @@
-//! Engine-managed persistent Full-Text Search indexes (`ADR-0046`).
+//! Engine-managed segmented Full-Text Search indexes (`ADR-0083`, `ADR-0046`) with native 64-bit
+//! `RowId` identity throughout.
 //!
-//! Each `IndexKind::Fulltext` index is maintained automatically on `INSERT`/`UPDATE`/`PATCH`/
-//! `DELETE` commits, persisted as a CRC32C-checked `fts-{id:08}.fts` file via the engine's
-//! [`Vfs`] on `CREATE FULLTEXT INDEX`, `checkpoint()`, and `close()` (only after WAL durability
-//! reaches `persisted_ts`), and loaded directly from disk on `Engine::open()` when
-//! `persisted_ts == visible_ts` (falling back to a full rebuild from the recovered table if
-//! missing, stale, ahead of `visible_ts`, or corrupted).
-//!
-//! MVCC snapshot isolation and uncommitted write overlays are exact: `LiveFts` records the
-//! row IDs mutated by each recent commit, so a query at `snapshot.read_ts` overlays rows mutated
-//! after `read_ts` and uncommitted own writes (adjusting membership, `df`, `doc_count`,
-//! `total_doc_len`, and top-K refill) and falls back to an exact snapshot scan while an index
-//! build is in progress or for snapshots older than the retained commit history.
+//! Replaces the `u32`-limited sidecar `FtsIndex` + `fts-*.fts` lifecycle with:
+//! - Bounded in-memory deltas (`FtsDelta`) with exact signed `doc_count_delta` and
+//!   `total_doc_len_delta`, `deleted`/`written` 64-bit bitmaps, and timestamped `dirty_by_ts`;
+//! - Immutable `.seg` files (`FileKind::IndexSegment`, `IndexSegmentFamily::Fulltext`) registered
+//!   in `ManifestV2::index_segments`, with no 1 GiB file cap and no silent table-scan fallback;
+//! - Shared `BlockCache` reads (`BlockCacheAdapter` implementing `SegmentCache`);
+//! - Wait-free O(1) snapshot capture (`RwLock<Option<Arc<FtsSnapshot>>>`) on every query;
+//! - Background `TaskName::Index` delta flush & k-way merge (`MAX_DELTA_SEGMENTS = 4`, 2%
+//!   base-merge threshold), deferred file retirement (`ADR-0036`), LSM GC horizon coordination,
+//!   and WAL-tail-only crash recovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use rizzdb_core::{
     Column, ColumnId, ColumnVec, Error, IndexDef, IndexId, IndexKind, Json, Result, Row, RowId,
     TableDef, TableId, Timestamp, Value,
 };
-use rizzdb_index::RoaringBitmap;
-use rizzdb_index::fts::{FtsBulkBuilder, FtsIndex};
+use rizzdb_index::fts::{FtsInsertScratch, PreparedFtsDoc};
 use rizzdb_index::pbitmap::Candidates;
-use rizzdb_log::{CatalogChange, CatalogRecord, MutationOp, Record, Vfs};
-use rizzdb_sync::sync::Arc;
-
-use crate::catalog::IndexEntry;
-use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
-use crate::sidecar::{
-    BuildInstallOutcome, LiveSidecar, SidecarBudget, SidecarIndex, SidecarIndexStore,
-    sweep_orphan_sidecars,
+use rizzdb_index::segment::cache::SegmentCache;
+use rizzdb_index::segment::fulltext::{
+    FtsBulkBuilder64, FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader, FtsSnapshot,
+    SortedFtsShard64, flush_fts_delta_to_segment, merge_fts_segments, write_fts_shards_to_segment,
 };
-use crate::table::{Projection, RowIdRange};
+use rizzdb_index::segment::merge::{MergePlan, plan_merge};
+use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
+use rizzdb_log::files::{FileId, FileKind, file_name};
+use rizzdb_log::manifest::{
+    EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry,
+    ManifestEdit,
+};
+use rizzdb_log::{CatalogChange, CatalogRecord, Record, Vfs};
+use rizzdb_sync::sync::{
+    EngineCondvar, EngineMutex, EngineMutexGuard, RwLock, engine_lock, read, write,
+};
+
+use crate::authority::lock_manifest;
+use crate::bitmap_segments::{DEFAULT_MAX_DELTA_BYTES, alloc_segment_file_id};
+use crate::catalog::IndexEntry;
+use crate::lsm::LsmEnv;
+use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
+use crate::repr::RepId;
+use crate::table::{LsmStorage, Projection, RowIdRange, TableReader};
 use crate::txn::WriteOp;
 use crate::{Engine, EngineInner};
+
+/// Minimum allowed delta cap per full-text index (used under tiny memory budgets / tests).
+const MIN_FTS_DELTA_BYTES: u64 = 32 * 1024;
+
+/// Computes the per-index in-memory delta cap for full-text indexes from `LsmConfig`.
+pub(crate) fn fts_max_delta_bytes(memtable_bytes: u64, memory_budget: u64) -> u64 {
+    let by_mem = memtable_bytes / 2;
+    let by_budget = memory_budget / 8;
+    by_mem
+        .min(by_budget)
+        .clamp(MIN_FTS_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES)
+}
 
 /// Summary statistics for a live [`IndexKind::Fulltext`] index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,7 +68,7 @@ pub struct FtsStats {
     pub doc_count: u64,
     /// Number of distinct normalized terms in the vocabulary.
     pub vocab_size: usize,
-    /// Approximate heap memory footprint in bytes.
+    /// Approximate heap memory footprint in bytes (delta + segment metadata directories).
     pub memory_bytes: usize,
 }
 
@@ -63,9 +89,15 @@ pub struct FtsHits {
     pub ids: Vec<RowId>,
 }
 
-/// File name of a persisted full-text index in the database directory.
-pub(crate) fn fts_filename(id: IndexId) -> String {
-    format!("fts-{:08}.fts", id.get())
+/// Prepared full-text row changes for one transaction, computed outside `CommitSection`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparedFtsCommit {
+    /// Set of FTS index IDs observed on the written tables when preparation ran.
+    pub(crate) prepared_indexes: BTreeSet<IndexId>,
+    /// Per-index row changes (`old_doc_len` -> `new_doc`).
+    pub(crate) by_index: Vec<(IndexId, Vec<FtsRowChange>)>,
+    /// Compact deltas built chunk-by-chunk for spilled/chunked commits.
+    pub(crate) prebuilt_deltas: Vec<(IndexId, FtsDelta)>,
 }
 
 #[inline]
@@ -89,9 +121,7 @@ fn append_json_text(j: &Json, out: &mut String) {
 }
 
 /// Appends text extracted from `val` into `out` (space-separated).
-/// For `Value::Json`, appends all leaf string values flattened up to `MAX_JSON_FLATTEN_DEPTH`
-/// (`ADR-0049`).
-fn append_value_text(val: &Value, out: &mut String) {
+pub(crate) fn append_value_text(val: &Value, out: &mut String) {
     match val {
         Value::Text(s) => append_nonempty_str(s, out),
         Value::Json(j) => append_json_text(j, out),
@@ -113,240 +143,1783 @@ fn append_column_text(col: &Column, row: usize, out: &mut String) {
     }
 }
 
-/// Appends text extracted from column `c` of `row` into `out` (space-separated).
-fn append_col_text(row: &Row, c: ColumnId, out: &mut String) {
-    if let Some(val) = row.get(c) {
-        append_value_text(val, out);
-    }
+#[inline]
+fn append_col_text(row: &Row, table_def: &TableDef, c: ColumnId, out: &mut String) {
+    append_value_text(row.slot(table_def, c), out);
 }
 
-/// Extracts `(title, body)` text from `row` into reusable `title` and `body` buffers
-/// (`columns[0]` = title, `columns[1..]` = body).
-fn extract_title_body_into(row: &Row, columns: &[ColumnId], title: &mut String, body: &mut String) {
+/// Extracts `(title, body)` text from `row` into reusable buffers (`columns[0]` = title,
+/// `columns[1..]` = body), using [`Row::slot`] so schema-evolved `ADD COLUMN` defaults
+/// materialize consistently with projected column reads.
+pub(crate) fn extract_title_body_into(
+    row: &Row,
+    table_def: &TableDef,
+    columns: &[ColumnId],
+    title: &mut String,
+    body: &mut String,
+) {
     title.clear();
     body.clear();
     if let Some(&c) = columns.first() {
-        append_col_text(row, c, title);
+        append_col_text(row, table_def, c, title);
     }
     for &c in columns.iter().skip(1) {
-        append_col_text(row, c, body);
+        append_col_text(row, table_def, c, body);
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum BufferedFtsOp {
-    Delete(u32),
-    Put {
-        doc_id: u32,
-        doc: rizzdb_index::fts::PreparedFtsDoc,
-    },
+/// Extracts `(title, body)` text from a column-slice map `(col_id -> Value)`.
+fn extract_title_body_from_map(
+    vals: &HashMap<(RowId, ColumnId), Value>,
+    rid: RowId,
+    columns: &[ColumnId],
+    title: &mut String,
+    body: &mut String,
+) {
+    title.clear();
+    body.clear();
+    if let Some(&c) = columns.first()
+        && let Some(v) = vals.get(&(rid, c))
+    {
+        append_value_text(v, title);
+    }
+    for &c in columns.iter().skip(1) {
+        if let Some(v) = vals.get(&(rid, c)) {
+            append_value_text(v, body);
+        }
+    }
+}
+
+/// Deduplicates indexed column IDs into `(unique_cols, pos_to_col)`.
+fn dedup_fts_columns(columns: &[ColumnId]) -> (Vec<ColumnId>, Vec<usize>) {
+    let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
+    let mut pos_to_col: Vec<usize> = Vec::with_capacity(columns.len());
+    for &c in columns {
+        if let Some(idx) = unique_cols.iter().position(|&u| u == c) {
+            pos_to_col.push(idx);
+        } else {
+            pos_to_col.push(unique_cols.len());
+            unique_cols.push(c);
+        }
+    }
+    (unique_cols, pos_to_col)
+}
+
+/// Mutable state of one live full-text index under its leaf mutex (never held across VFS I/O).
+struct FtsIndexState {
+    base: Option<Arc<FtsSegmentReader>>,
+    deltas: Vec<Arc<FtsSegmentReader>>,
+    frozen: Vec<Arc<FtsDelta>>,
+    active: FtsDelta,
+    /// Highest timestamp durably covered by `base + deltas` in the manifest.
+    replay_from: Timestamp,
+    /// Minimum MVCC snapshot timestamp covered by this index.
+    lower: Timestamp,
+    /// Latest commit timestamp applied to this index (or creation timestamp).
+    upper: Timestamp,
+    /// `true` while initial `CREATE FULLTEXT INDEX` base build is in progress.
+    building: bool,
+    /// `true` once `DROP INDEX` / `DROP TABLE` has removed this index.
+    dropped: bool,
+    /// Resident delta + directory bytes last accounted in `FtsStore::mem_bytes`.
+    accounted_bytes: u64,
+}
+
+impl FtsIndexState {
+    fn current_memory_bytes(&self) -> u64 {
+        let mut b = self.active.approx_bytes();
+        for f in &self.frozen {
+            b = b.saturating_add(f.approx_bytes());
+        }
+        if let Some(base) = &self.base {
+            b = b.saturating_add(base.meta().memory_bytes());
+        }
+        for d in &self.deltas {
+            b = b.saturating_add(d.meta().memory_bytes());
+        }
+        b
+    }
+
+    fn current_delta_bytes(&self) -> u64 {
+        let frozen_b: u64 = self.frozen.iter().map(|f| f.approx_bytes()).sum();
+        self.active.approx_bytes().saturating_add(frozen_b)
+    }
+}
+
+/// One live segmented full-text index handle.
+pub(crate) struct LiveFts {
+    pub(crate) def: IndexDef,
+    pub(crate) columns: Vec<ColumnId>,
+    /// Serializes segment I/O (flush, merge, checkpoint stage, create install) for this index.
+    /// Lock order: acquired in ascending `IndexId` order, above `manifest`, above `state`.
+    io_lock: EngineMutex<()>,
+    /// Leaf mutex protecting mutable segment/delta state (never held across VFS I/O).
+    state: EngineMutex<FtsIndexState>,
+    /// Wait-free published snapshot (`None` while `building` or `dropped`).
+    published: RwLock<Option<Arc<FtsSnapshot>>>,
+    /// Signaled whenever `upper` advances (for `wait_for_index`).
+    advanced: EngineCondvar,
+}
+
+impl LiveFts {
+    fn new(def: IndexDef, columns: Vec<ColumnId>, state: FtsIndexState) -> Self {
+        let snap = if state.building || state.dropped {
+            None
+        } else {
+            Some(Arc::new(FtsSnapshot {
+                index: def.id,
+                table: def.table,
+                columns: columns.clone(),
+                base: state.base.clone(),
+                deltas: state.deltas.clone(),
+                frozen: state.frozen.clone(),
+                active: state.active.clone(),
+                lower: state.lower,
+                upper: state.upper,
+            }))
+        };
+        Self {
+            def,
+            columns,
+            io_lock: EngineMutex::new(()),
+            state: EngineMutex::new(state),
+            published: RwLock::new(snap),
+            advanced: EngineCondvar::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock_io(&self) -> EngineMutexGuard<'_, ()> {
+        engine_lock(&self.io_lock)
+    }
+
+    #[inline]
+    pub(crate) fn expect(&self, is_base: bool) -> FtsSegmentExpect {
+        FtsSegmentExpect {
+            index: self.def.id,
+            table: self.def.table,
+            columns: self.columns.clone(),
+            is_base,
+        }
+    }
+
+    /// Publishes an O(1) snapshot from `st`, returning the previous snapshot so the caller drops
+    /// it outside `self.state`.
+    fn publish_locked(&self, st: &FtsIndexState) -> Option<Arc<FtsSnapshot>> {
+        let next = if st.building || st.dropped {
+            None
+        } else {
+            Some(Arc::new(FtsSnapshot {
+                index: self.def.id,
+                table: self.def.table,
+                columns: self.columns.clone(),
+                base: st.base.clone(),
+                deltas: st.deltas.clone(),
+                frozen: st.frozen.clone(),
+                active: st.active.clone(),
+                lower: st.lower,
+                upper: st.upper,
+            }))
+        };
+        let prev = std::mem::replace(&mut *write(&self.published), next);
+        self.advanced.notify_all();
+        prev
+    }
+
+    /// Wait-free O(1) snapshot capture for queries.
+    #[inline]
+    pub(crate) fn snapshot(&self) -> Option<Arc<FtsSnapshot>> {
+        read(&self.published).clone()
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct FtsApplyScratch {
-    title: String,
-    body: String,
-    insert: rizzdb_index::fts::FtsInsertScratch,
+struct FtsRegistry {
+    by_id: BTreeMap<IndexId, Arc<LiveFts>>,
+    by_table: BTreeMap<TableId, Vec<IndexId>>,
 }
 
-impl SidecarIndex for FtsIndex {
-    type Meta = Vec<ColumnId>;
-    type Op = BufferedFtsOp;
-    type Scratch = FtsApplyScratch;
-    const REBASE_ON_PERSIST: bool = true;
-
-    fn empty(_max_index_bytes: usize) -> Self {
-        Self::new()
-    }
-
-    fn filename(id: IndexId) -> String {
-        fts_filename(id)
-    }
-
-    fn touches_mutation(columns: &Vec<ColumnId>, op: &MutationOp) -> bool {
-        match op {
-            MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| columns.contains(c)),
-            MutationOp::Put(_) | MutationOp::Delete => true,
-        }
-    }
-
-    fn extract_op(
-        columns: &Vec<ColumnId>,
-        doc_id: u32,
-        op: &MutationOp,
-        post_image: Option<&Row>,
-        scratch: &mut FtsApplyScratch,
-    ) -> Option<BufferedFtsOp> {
-        match op {
-            MutationOp::Delete => Some(BufferedFtsOp::Delete(doc_id)),
-            MutationOp::Put(row) => {
-                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                let doc = rizzdb_index::fts::PreparedFtsDoc::from_text(
-                    &scratch.title,
-                    &scratch.body,
-                    &mut scratch.insert,
-                );
-                Some(BufferedFtsOp::Put { doc_id, doc })
-            }
-            MutationOp::Patch { .. } => post_image.map(|row| {
-                extract_title_body_into(row, columns, &mut scratch.title, &mut scratch.body);
-                let doc = rizzdb_index::fts::PreparedFtsDoc::from_text(
-                    &scratch.title,
-                    &scratch.body,
-                    &mut scratch.insert,
-                );
-                BufferedFtsOp::Put { doc_id, doc }
-            }),
-        }
-    }
-
-    fn apply_prepared_op(
-        &mut self,
-        op: BufferedFtsOp,
-        persist_ops: Option<&mut Vec<BufferedFtsOp>>,
-    ) -> (u32, usize) {
-        match op {
-            BufferedFtsOp::Delete(doc_id) => {
-                self.remove_doc(doc_id);
-                if let Some(ops) = persist_ops {
-                    ops.push(BufferedFtsOp::Delete(doc_id));
-                }
-                (doc_id, 32)
-            }
-            BufferedFtsOp::Put { doc_id, doc } => {
-                let hint = doc.approx_bytes;
-                if let Some(ops) = persist_ops {
-                    ops.push(BufferedFtsOp::Put {
-                        doc_id,
-                        doc: doc.clone(),
-                    });
-                }
-                self.insert_prepared_doc(doc_id, doc);
-                (doc_id, hint)
-            }
-        }
-    }
-
-    fn ops_bytes(ops: &[BufferedFtsOp]) -> usize {
-        32 + ops
-            .iter()
-            .map(|op| match op {
-                BufferedFtsOp::Delete(_) => 24,
-                BufferedFtsOp::Put { doc, .. } => 32 + doc.approx_bytes,
-            })
-            .sum::<usize>()
-    }
-
-    fn index_memory_bytes(&self) -> usize {
-        self.memory_bytes()
-    }
-
-    fn eager_refresh_bytes(&self, touched_docs: usize) -> bool {
-        touched_docs >= 16 || (self.doc_count() <= 256 && self.vocab_size() <= 2_048)
-    }
-
-    fn snapshot_for_persist(&self) -> Self {
-        self.snapshot_for_persist()
-    }
-
-    fn write_with_ts(
-        &self,
-        ts: u64,
-        write_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        self.write_with_ts(ts, write_chunk)
-    }
-
-    fn reopen_persisted(final_name: &str, vfs: &dyn Vfs) -> Option<Self> {
-        vfs.open_read(final_name)
-            .ok()
-            .and_then(|rf| Self::open_reader(final_name, rf).ok())
-            .map(|(_, idx)| idx)
-    }
-}
-
-/// One live full-text index managed by the engine (`ADR-0063`).
-pub(crate) type LiveFts = LiveSidecar<FtsIndex>;
-
-/// Registry of all live [`IndexKind::Fulltext`] indexes on an [`EngineInner`] (`ADR-0063`).
-pub(crate) type FtsStore = SidecarIndexStore<FtsIndex>;
-
-impl Default for FtsStore {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Engine-wide registry and lifecycle manager for all segmented [`IndexKind::Fulltext`] indexes
+/// (`ADR-0083`, `ADR-0046`).
+pub(crate) struct FtsStore {
+    registry: RwLock<FtsRegistry>,
+    /// Weak references to all live `FtsSegmentReader`s keyed by `FileId` for deferred retirement
+    /// (`ADR-0036`).
+    open_readers: EngineMutex<BTreeMap<FileId, Weak<FtsSegmentReader>>>,
+    cache: Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
+    bytes_mu: EngineMutex<()>,
+    mem_bytes: AtomicU64,
+    delta_bytes: AtomicU64,
 }
 
 impl FtsStore {
-    pub(crate) fn new() -> Self {
-        Self::with_budget(
-            usize::try_from(crate::LsmConfig::default().memory_budget).unwrap_or(usize::MAX),
-        )
+    /// Creates a new segmented full-text index store sharing `cache`.
+    pub(crate) fn new(cache: Arc<dyn SegmentCache>, max_delta_bytes: u64) -> Self {
+        Self {
+            registry: RwLock::new(FtsRegistry::default()),
+            open_readers: EngineMutex::new(BTreeMap::new()),
+            cache,
+            max_delta_bytes: max_delta_bytes.max(MIN_FTS_DELTA_BYTES),
+            bytes_mu: EngineMutex::new(()),
+            mem_bytes: AtomicU64::new(0),
+            delta_bytes: AtomicU64::new(0),
+        }
     }
 
-    pub(crate) fn with_budget(memory_budget: usize) -> Self {
-        let max_buffer_bytes = (memory_budget / 4).clamp(64 * 1024, 32 * 1024 * 1024);
-        let max_build_bytes = (memory_budget / 2).clamp(256 * 1024, 64 * 1024 * 1024);
-        Self::with_sidecar_budget(SidecarBudget {
-            max_buffer_bytes,
-            max_index_bytes: 0,
-            max_resident_bytes: Some(max_build_bytes),
+    #[inline]
+    pub(crate) fn cache(&self) -> Arc<dyn SegmentCache> {
+        Arc::clone(&self.cache)
+    }
+
+    /// Total resident memory bytes (deltas + tiny segment directories) across all live FTS indexes.
+    #[inline]
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.mem_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn cached_memory_bytes(&self) -> u64 {
+        self.memory_bytes()
+    }
+
+    /// Whether there are zero live FTS indexes.
+    pub(crate) fn is_empty(&self) -> bool {
+        read(&self.registry).by_id.is_empty()
+    }
+
+    fn track_reader(&self, reader: &Arc<FtsSegmentReader>) {
+        let mut map = engine_lock(&self.open_readers);
+        map.insert(reader.file_id(), Arc::downgrade(reader));
+        if map.len() > 256 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+
+    /// Claims deferred retirement for any unreferenced `IndexSegment` held by a live
+    /// `FtsSegmentReader`, returning unclaimed files for downstream stores or immediate retirement
+    /// (`ADR-0036`).
+    pub(crate) fn defer_retire_owned(
+        &self,
+        retire: &RetireQueue,
+        unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
+    ) -> Vec<(FileId, FileKind)> {
+        let mut leftover = Vec::new();
+        let mut map = engine_lock(&self.open_readers);
+        for (fid, kind) in unreferenced {
+            if kind == FileKind::IndexSegment
+                && let Some(weak) = map.get(&fid)
+                && let Some(reader) = weak.upgrade()
+            {
+                reader.defer_retire(retire.clone());
+                continue;
+            }
+            leftover.push((fid, kind));
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        leftover
+    }
+
+    /// Routes unreferenced `.seg` files from a manifest edit to `retire`, deferring deletion until
+    /// the last live `Arc<FtsSegmentReader>` closes its handle (`ADR-0036`).
+    pub(crate) fn retire_unreferenced(
+        &self,
+        retire: &RetireQueue,
+        unreferenced: Vec<(FileId, FileKind)>,
+    ) {
+        let leftover = self.defer_retire_owned(retire, unreferenced);
+        if !leftover.is_empty() {
+            retire.retire_all(leftover);
+        }
+    }
+
+    fn adjust_bytes(&self, old_mem: u64, new_mem: u64, old_delta: u64, new_delta: u64) {
+        if old_mem == new_mem && old_delta == new_delta {
+            return;
+        }
+        let _g = engine_lock(&self.bytes_mu);
+        if old_mem != new_mem {
+            let prev = self.mem_bytes.load(Ordering::Relaxed);
+            let next = prev.saturating_sub(old_mem).saturating_add(new_mem);
+            self.mem_bytes.store(next, Ordering::Relaxed);
+        }
+        if old_delta != new_delta {
+            let prev = self.delta_bytes.load(Ordering::Relaxed);
+            let next = prev.saturating_sub(old_delta).saturating_add(new_delta);
+            self.delta_bytes.store(next, Ordering::Relaxed);
+        }
+    }
+
+    /// Looks up a live FTS index by ID.
+    pub(crate) fn get(&self, id: IndexId) -> Option<Arc<LiveFts>> {
+        read(&self.registry).by_id.get(&id).cloned()
+    }
+
+    /// Returns all live FTS indexes on `table` in ascending `IndexId` order.
+    pub(crate) fn indexes_of(&self, table: TableId) -> Vec<Arc<LiveFts>> {
+        let reg = read(&self.registry);
+        let Some(ids) = reg.by_table.get(&table) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| reg.by_id.get(id).cloned())
+            .collect()
+    }
+
+    /// Whether `table` has any live FTS index.
+    pub(crate) fn has_table_indexes(&self, table: TableId) -> bool {
+        read(&self.registry)
+            .by_table
+            .get(&table)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether any table in `tables` has a live FTS index not present in `prepared`.
+    pub(crate) fn has_unprepared_indexes(
+        &self,
+        tables: &BTreeSet<TableId>,
+        prepared: &BTreeSet<IndexId>,
+    ) -> bool {
+        let reg = read(&self.registry);
+        for t in tables {
+            if let Some(ids) = reg.by_table.get(t)
+                && ids.iter().any(|id| !prepared.contains(id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns all live FTS indexes in ascending `IndexId` order.
+    pub(crate) fn all_indexes(&self) -> Vec<Arc<LiveFts>> {
+        read(&self.registry).by_id.values().cloned().collect()
+    }
+
+    /// Registers a newly created FTS index in `building` state inside `CommitSection` so
+    /// concurrent commits buffer into `active` while the base segment is built at `at_ts`.
+    pub(crate) fn register_building(
+        &self,
+        def: IndexDef,
+        columns: Vec<ColumnId>,
+        at_ts: Timestamp,
+    ) -> Arc<LiveFts> {
+        let state = FtsIndexState {
+            base: None,
+            deltas: Vec::new(),
+            frozen: Vec::new(),
+            active: FtsDelta::empty(),
+            replay_from: at_ts,
+            lower: at_ts,
+            upper: at_ts,
+            building: true,
+            dropped: false,
+            accounted_bytes: 0,
+        };
+        let live = Arc::new(LiveFts::new(def.clone(), columns, state));
+        let mut reg = write(&self.registry);
+        reg.by_id.insert(def.id, Arc::clone(&live));
+        let vec = reg.by_table.entry(def.table).or_default();
+        if !vec.contains(&def.id) {
+            vec.push(def.id);
+            vec.sort();
+        }
+        live
+    }
+
+    /// Transitions a `building` index to live once its initial base `.seg` (if any) is registered
+    /// in the manifest.
+    pub(crate) fn finish_building(
+        &self,
+        live: &LiveFts,
+        base: Option<Arc<FtsSegmentReader>>,
+        at_ts: Timestamp,
+    ) {
+        if let Some(b) = &base {
+            self.track_reader(b);
+        }
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return;
+            }
+            let old_delta = st.current_delta_bytes();
+            let old_mem = st.accounted_bytes;
+            st.base = base;
+            st.replay_from = st.replay_from.max(at_ts);
+            st.lower = st.lower.max(at_ts);
+            st.upper = st.upper.max(at_ts);
+            st.building = false;
+            let new_mem = st.current_memory_bytes();
+            let new_delta = st.current_delta_bytes();
+            st.accounted_bytes = new_mem;
+            self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+            live.publish_locked(&st)
+        };
+        drop(old_snap);
+    }
+
+    /// Installs recovered segmented FTS indexes during `Engine::open`.
+    pub(crate) fn install_recovered(&self, recovered: Vec<RecoveredFtsLive>) {
+        let mut reg = write(&self.registry);
+        for rec in recovered {
+            if let Some(b) = &rec.base {
+                self.track_reader(b);
+            }
+            for d in &rec.deltas {
+                self.track_reader(d);
+            }
+            let delta_b = rec.active.approx_bytes();
+            let mut state = FtsIndexState {
+                base: rec.base,
+                deltas: rec.deltas,
+                frozen: Vec::new(),
+                active: rec.active,
+                replay_from: rec.replay_from,
+                lower: rec.lower,
+                upper: rec.upper,
+                building: false,
+                dropped: false,
+                accounted_bytes: 0,
+            };
+            let mem_b = state.current_memory_bytes();
+            state.accounted_bytes = mem_b;
+            self.adjust_bytes(0, mem_b, 0, delta_b);
+            let id = rec.def.id;
+            let table = rec.def.table;
+            let live = Arc::new(LiveFts::new(rec.def, rec.columns, state));
+            reg.by_id.insert(id, live);
+            let vec = reg.by_table.entry(table).or_default();
+            if !vec.contains(&id) {
+                vec.push(id);
+                vec.sort();
+            }
+        }
+    }
+
+    /// Removes an index from the store (on `DROP INDEX`, `DROP TABLE`, or failed build), marking
+    /// it dropped and releasing its accounted memory bytes.
+    pub(crate) fn remove(&self, id: IndexId) {
+        let removed = {
+            let mut reg = write(&self.registry);
+            let Some(live) = reg.by_id.remove(&id) else {
+                return;
+            };
+            if let Some(vec) = reg.by_table.get_mut(&live.def.table) {
+                vec.retain(|&i| i != id);
+                if vec.is_empty() {
+                    reg.by_table.remove(&live.def.table);
+                }
+            }
+            live
+        };
+        let old_snap = {
+            let mut st = engine_lock(&removed.state);
+            st.dropped = true;
+            let old_mem = st.accounted_bytes;
+            let old_delta = st.current_delta_bytes();
+            st.base = None;
+            st.deltas.clear();
+            st.frozen.clear();
+            st.active = FtsDelta::empty();
+            st.accounted_bytes = 0;
+            self.adjust_bytes(old_mem, 0, old_delta, 0);
+            removed.publish_locked(&st)
+        };
+        drop(old_snap);
+    }
+
+    /// Notes that the manifest raised `replay_from` for `id` (e.g., on empty bulk load).
+    pub(crate) fn note_replay_from_raised(&self, id: IndexId, replay_from: Timestamp) {
+        let Some(live) = self.get(id) else {
+            return;
+        };
+        let mut st = engine_lock(&live.state);
+        if !st.dropped {
+            st.replay_from = st.replay_from.max(replay_from);
+        }
+    }
+
+    /// Prepares full-text row changes (`old_doc_len` -> `new_doc`) for all `writes` outside
+    /// `CommitSection`, skipping unchanged indexed text columns (`ADR-0031`).
+    pub(crate) fn prepare_for_writes(
+        &self,
+        writes: &BTreeMap<(TableId, RowId), WriteOp>,
+        read_ts: Timestamp,
+        table_def: impl Fn(TableId) -> Result<Arc<TableDef>>,
+        reader_of: impl Fn(TableId) -> Result<Arc<dyn TableReader>>,
+    ) -> Result<PreparedFtsCommit> {
+        let mut by_table: BTreeMap<TableId, Vec<(RowId, &WriteOp)>> = BTreeMap::new();
+        for ((t, rid), op) in writes {
+            if matches!(op, WriteOp::Cancelled) {
+                continue;
+            }
+            by_table.entry(*t).or_default().push((*rid, op));
+        }
+
+        let mut prepared_indexes = BTreeSet::new();
+        let mut by_index = Vec::new();
+        let mut old_title = String::new();
+        let mut old_body = String::new();
+        let mut new_title = String::new();
+        let mut new_body = String::new();
+        let mut scratch = FtsInsertScratch::default();
+
+        for (table, ops) in by_table {
+            let indexes = self.indexes_of(table);
+            if indexes.is_empty() {
+                continue;
+            }
+            for ix in &indexes {
+                prepared_indexes.insert(ix.def.id);
+            }
+            let def = table_def(table)?;
+
+            // Collect union of indexed columns on this table and row IDs needing pre-images.
+            let mut cols: Vec<ColumnId> = indexes
+                .iter()
+                .flat_map(|ix| ix.columns.iter().copied())
+                .collect();
+            cols.sort();
+            cols.dedup();
+
+            let mut need_old: Vec<RowId> = Vec::new();
+            for &(rid, op) in &ops {
+                match op {
+                    WriteOp::Update(..) | WriteOp::Delete(..) => need_old.push(rid),
+                    WriteOp::Patch(_, patch_cols, _, _) => {
+                        if patch_cols.iter().any(|c| cols.contains(c)) {
+                            need_old.push(rid);
+                        }
+                    }
+                    WriteOp::Insert(..) | WriteOp::Cancelled => {}
+                }
+            }
+            let mut pre_images: HashMap<(RowId, ColumnId), Value> = HashMap::new();
+            let mut existing_rows: BTreeSet<RowId> = BTreeSet::new();
+            if !need_old.is_empty() {
+                let reader = reader_of(table)?;
+                for chunk in need_old.chunks(4_096) {
+                    let batch = reader
+                        .multi_get(
+                            read_ts,
+                            chunk,
+                            Projection::Columns {
+                                def: &def,
+                                columns: &cols,
+                            },
+                        )?
+                        .into_batch()
+                        .expect("projected multi_get");
+                    for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
+                        existing_rows.insert(rid);
+                        for (c_idx, &col_id) in cols.iter().enumerate() {
+                            pre_images.insert((rid, col_id), batch.columns[c_idx].get(r_idx));
+                        }
+                    }
+                }
+            }
+
+            for ix in indexes {
+                let mut changes = Vec::with_capacity(ops.len());
+                for &(rid, op) in &ops {
+                    match op {
+                        WriteOp::Insert(row) => {
+                            extract_title_body_into(
+                                row,
+                                &def,
+                                &ix.columns,
+                                &mut new_title,
+                                &mut new_body,
+                            );
+                            let doc =
+                                PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                            changes.push(FtsRowChange {
+                                row_id: rid.sequence,
+                                old_doc_len: None,
+                                new_doc: Some(doc),
+                            });
+                        }
+                        WriteOp::Update(row, _) => {
+                            let existed = existing_rows.contains(&rid);
+                            extract_title_body_into(
+                                row,
+                                &def,
+                                &ix.columns,
+                                &mut new_title,
+                                &mut new_body,
+                            );
+                            if existed {
+                                extract_title_body_from_map(
+                                    &pre_images,
+                                    rid,
+                                    &ix.columns,
+                                    &mut old_title,
+                                    &mut old_body,
+                                );
+                                if old_title == new_title && old_body == new_body {
+                                    continue;
+                                }
+                                let old_dl = PreparedFtsDoc::doc_len_of_text(
+                                    &old_title,
+                                    &old_body,
+                                    &mut scratch,
+                                );
+                                let doc =
+                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                                changes.push(FtsRowChange {
+                                    row_id: rid.sequence,
+                                    old_doc_len: Some(old_dl),
+                                    new_doc: Some(doc),
+                                });
+                            } else {
+                                let doc =
+                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                                changes.push(FtsRowChange {
+                                    row_id: rid.sequence,
+                                    old_doc_len: None,
+                                    new_doc: Some(doc),
+                                });
+                            }
+                        }
+                        WriteOp::Patch(row, patch_cols, _, _) => {
+                            if !patch_cols.iter().any(|c| ix.columns.contains(c)) {
+                                continue;
+                            }
+                            let existed = existing_rows.contains(&rid);
+                            extract_title_body_into(
+                                row,
+                                &def,
+                                &ix.columns,
+                                &mut new_title,
+                                &mut new_body,
+                            );
+                            if existed {
+                                extract_title_body_from_map(
+                                    &pre_images,
+                                    rid,
+                                    &ix.columns,
+                                    &mut old_title,
+                                    &mut old_body,
+                                );
+                                if old_title == new_title && old_body == new_body {
+                                    continue;
+                                }
+                                let old_dl = PreparedFtsDoc::doc_len_of_text(
+                                    &old_title,
+                                    &old_body,
+                                    &mut scratch,
+                                );
+                                let doc =
+                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                                changes.push(FtsRowChange {
+                                    row_id: rid.sequence,
+                                    old_doc_len: Some(old_dl),
+                                    new_doc: Some(doc),
+                                });
+                            } else {
+                                let doc =
+                                    PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                                changes.push(FtsRowChange {
+                                    row_id: rid.sequence,
+                                    old_doc_len: None,
+                                    new_doc: Some(doc),
+                                });
+                            }
+                        }
+                        WriteOp::Delete(..) => {
+                            if !existing_rows.contains(&rid) {
+                                continue;
+                            }
+                            extract_title_body_from_map(
+                                &pre_images,
+                                rid,
+                                &ix.columns,
+                                &mut old_title,
+                                &mut old_body,
+                            );
+                            let old_dl = PreparedFtsDoc::doc_len_of_text(
+                                &old_title,
+                                &old_body,
+                                &mut scratch,
+                            );
+                            changes.push(FtsRowChange {
+                                row_id: rid.sequence,
+                                old_doc_len: Some(old_dl),
+                                new_doc: None,
+                            });
+                        }
+                        WriteOp::Cancelled => {}
+                    }
+                }
+                if !changes.is_empty() {
+                    by_index.push((ix.def.id, changes));
+                }
+            }
+        }
+
+        Ok(PreparedFtsCommit {
+            prepared_indexes,
+            by_index,
+            prebuilt_deltas: Vec::new(),
         })
     }
 
-    pub(crate) fn max_build_bytes(&self) -> usize {
-        self.budget().max_resident_bytes.unwrap_or(usize::MAX)
+    /// Applies prepared full-text changes inside `CommitSection` (leaf lock only, never blocks
+    /// on VFS I/O). Returns `(retired_snapshots, needs_maintenance)` so the caller drops old
+    /// snapshots and wakes maintenance tasks *outside* `CommitSection`.
+    pub(crate) fn apply_prepared(
+        &self,
+        commit_ts: Timestamp,
+        prepared: PreparedFtsCommit,
+    ) -> (Vec<Arc<FtsSnapshot>>, bool) {
+        let mut retired = Vec::new();
+        let mut needs_maint = false;
+
+        for (idx_id, changes) in prepared.by_index {
+            let Some(live) = self.get(idx_id) else {
+                continue;
+            };
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped {
+                    continue;
+                }
+                let old_delta = st.current_delta_bytes();
+                let old_mem = st.accounted_bytes;
+                let applied = st.active.apply_batch(commit_ts, &changes);
+                if applied > 0 {
+                    st.upper = st.upper.max(commit_ts);
+                    if !st.building && st.active.approx_bytes() >= self.max_delta_bytes {
+                        let frozen = std::mem::replace(&mut st.active, FtsDelta::empty());
+                        st.frozen.push(Arc::new(frozen));
+                        needs_maint = true;
+                    }
+                    let new_mem = st.current_memory_bytes();
+                    let new_delta = st.current_delta_bytes();
+                    st.accounted_bytes = new_mem;
+                    self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+                } else {
+                    st.upper = st.upper.max(commit_ts);
+                }
+                live.publish_locked(&st)
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+
+        for (idx_id, mut delta) in prepared.prebuilt_deltas {
+            let Some(live) = self.get(idx_id) else {
+                continue;
+            };
+            if delta.is_empty() {
+                continue;
+            }
+            delta.min_ts = commit_ts;
+            delta.max_ts = commit_ts;
+            let mut dirty = rizzdb_index::pbitmap::PBitmap::new();
+            for (_, bm) in delta.dirty_by_ts.iter() {
+                for r in bm.iter() {
+                    dirty.insert(r);
+                }
+            }
+            for r in delta.written.iter() {
+                dirty.insert(r);
+            }
+            for r in delta.deleted.iter() {
+                dirty.insert(r);
+            }
+            delta.dirty_by_ts = rizzdb_index::pmap::PMap::new();
+            if !dirty.is_empty() {
+                delta.dirty_by_ts.insert(commit_ts, dirty);
+            }
+            delta.recompute_approx_bytes();
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped {
+                    continue;
+                }
+                let old_delta = st.current_delta_bytes();
+                let old_mem = st.accounted_bytes;
+                st.upper = st.upper.max(commit_ts);
+                if !st.building
+                    && st.active.approx_bytes() + delta.approx_bytes() >= self.max_delta_bytes
+                {
+                    if !st.active.is_empty() {
+                        let frozen = std::mem::replace(&mut st.active, FtsDelta::empty());
+                        st.frozen.push(Arc::new(frozen));
+                    }
+                    st.frozen.push(Arc::new(delta));
+                    needs_maint = true;
+                } else {
+                    st.active.merge_from(&delta);
+                }
+                let new_mem = st.current_memory_bytes();
+                let new_delta = st.current_delta_bytes();
+                st.accounted_bytes = new_mem;
+                self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+                live.publish_locked(&st)
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+
+        (retired, needs_maint)
+    }
+
+    /// Prunes settled dirty timestamps `<= horizon` from active deltas across all live FTS indexes.
+    pub(crate) fn prune_horizon(&self, horizon: Timestamp) {
+        let mut retired = Vec::new();
+        for live in self.all_indexes() {
+            let old_snap = {
+                let mut st = engine_lock(&live.state);
+                if st.dropped || st.building {
+                    continue;
+                }
+                let old_delta = st.current_delta_bytes();
+                let old_mem = st.accounted_bytes;
+                st.active.prune_dirty_up_to(horizon);
+                st.lower = st.lower.max(horizon).min(st.upper);
+                let new_mem = st.current_memory_bytes();
+                let new_delta = st.current_delta_bytes();
+                st.accounted_bytes = new_mem;
+                self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+                live.publish_locked(&st)
+            };
+            if let Some(s) = old_snap {
+                retired.push(s);
+            }
+        }
+        drop(retired);
+    }
+
+    /// Caps LSM GC `horizon` for `table` at `min(replay_from)` across all live FTS indexes on
+    /// `table` (`ADR-0083`). Returns `(capped_horizon, needs_maint)`.
+    pub(crate) fn cap_gc_horizon(&self, table: TableId, horizon: Timestamp) -> (Timestamp, bool) {
+        let mut capped = horizon;
+        let mut needs_maint = false;
+        for live in self.indexes_of(table) {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building {
+                continue;
+            }
+            if st.replay_from < capped {
+                capped = st.replay_from;
+                needs_maint = true;
+            }
+        }
+        (capped, needs_maint)
+    }
+
+    /// Unblocks stalled LSM GC by freezing an active delta or emitting `RaiseReplayFrom` when
+    /// `st.replay_from < version_horizon`.
+    fn unblock_gc_horizon(
+        &self,
+        live: &LiveFts,
+        manifest: &EngineMutex<Checkpointer>,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        enum Action {
+            None,
+            Raise(Timestamp),
+        }
+        let action = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped
+                || st.building
+                || st.replay_from >= version_horizon
+                || !st.frozen.is_empty()
+            {
+                Action::None
+            } else if !st.active.is_empty() {
+                let frozen = std::mem::replace(&mut st.active, FtsDelta::empty());
+                st.frozen.push(Arc::new(frozen));
+                let old_snap = live.publish_locked(&st);
+                drop(st);
+                drop(old_snap);
+                return Ok(true);
+            } else {
+                Action::Raise(version_horizon)
+            }
+        };
+        match action {
+            Action::None => Ok(false),
+            Action::Raise(target) => {
+                let _io = live.lock_io();
+                let raised = {
+                    let (mut c, _rank) = lock_manifest(manifest);
+                    let st = engine_lock(&live.state);
+                    if st.dropped
+                        || st.building
+                        || !st.frozen.is_empty()
+                        || !st.active.is_empty()
+                        || st.replay_from >= target
+                    {
+                        false
+                    } else if let Some(entry) = c.current().index_segments.get(&live.def.id) {
+                        if entry.replay_from >= target {
+                            drop(st);
+                            let mut st = engine_lock(&live.state);
+                            if !st.dropped {
+                                st.replay_from = st.replay_from.max(entry.replay_from);
+                            }
+                            false
+                        } else {
+                            drop(st);
+                            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                                index: live.def.id,
+                                edit: IndexSegmentsEdit::RaiseReplayFrom {
+                                    replay_from: target,
+                                },
+                            }]);
+                            let outcome = c.install_edit(&edit)?;
+                            self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                            c.cleanup();
+                            let mut st = engine_lock(&live.state);
+                            if !st.dropped {
+                                st.replay_from = st.replay_from.max(target);
+                            }
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                Ok(raised)
+            }
+        }
+    }
+
+    /// Flushes the oldest frozen `FtsDelta` of `live` to an immutable `.seg` file and registers it
+    /// in the manifest via `IndexSegmentsEdit::Flush`.
+    pub(crate) fn flush_oldest_frozen(
+        &self,
+        live: &LiveFts,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let (delta, has_base, has_deltas, lower) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building || st.frozen.is_empty() {
+                return Ok(false);
+            }
+            (
+                Arc::clone(&st.frozen[0]),
+                st.base.is_some(),
+                !st.deltas.is_empty(),
+                st.lower,
+            )
+        };
+
+        lsm_env.make_durable(delta.max_ts)?;
+
+        let fid = alloc_segment_file_id(manifest)?;
+        let as_base = !has_base && !has_deltas && delta.deleted.is_empty();
+        let seg_ref = match flush_fts_delta_to_segment(
+            vfs,
+            fid,
+            live.def.id,
+            live.def.table,
+            &live.columns,
+            &delta,
+            as_base,
+            lower,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+        if let Err(e) = vfs.sync_dir() {
+            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+            return Err(e);
+        }
+
+        let reader = match FtsSegmentReader::open(
+            vfs,
+            &seg_ref,
+            &live.expect(seg_ref.is_base),
+            Arc::clone(&self.cache),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            if engine_lock(&live.state).dropped {
+                drop(reader);
+                let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
+                return Ok(false);
+            }
+            let rf = seg_ref.max_ts;
+            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                index: live.def.id,
+                edit: IndexSegmentsEdit::Flush {
+                    table: live.def.table,
+                    family: IndexSegmentFamily::Fulltext,
+                    segment: seg_ref,
+                    replay_from: rf,
+                },
+            }]);
+            match c.install_edit(&edit) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(reader)
+                }
+                Err(e) => {
+                    drop(reader);
+                    c.retire_queue()
+                        .retire(seg_ref.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        }?;
+
+        self.track_reader(&installed);
+        let seg_lower = installed.meta().lower_ts;
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            let old_delta = st.current_delta_bytes();
+            let old_mem = st.accounted_bytes;
+            if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
+                st.frozen.remove(pos);
+            }
+            if seg_ref.is_base {
+                st.base = Some(installed);
+            } else {
+                st.deltas.push(installed);
+            }
+            st.replay_from = st.replay_from.max(seg_ref.max_ts);
+            st.lower = st.lower.max(seg_lower);
+            let new_mem = st.current_memory_bytes();
+            let new_delta = st.current_delta_bytes();
+            st.accounted_bytes = new_mem;
+            self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+            live.publish_locked(&st)
+        };
+        drop(old_snap);
+        Ok(true)
+    }
+
+    /// Merges full-text `.seg` files according to `ADR-0083` (`plan_merge`: max 1 base + 4 deltas;
+    /// 2% base-merge threshold).
+    pub(crate) fn merge_if_needed(
+        &self,
+        live: &LiveFts,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        _lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let (base, deltas) = {
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building || st.deltas.is_empty() {
+                return Ok(false);
+            }
+            (st.base.clone(), st.deltas.clone())
+        };
+        let base_ref = base.as_ref().map(|b| b.segment_ref());
+        let delta_refs: Vec<IndexSegmentRef> = deltas.iter().map(|d| d.segment_ref()).collect();
+        let Some(plan) = plan_merge(base_ref.as_ref(), &delta_refs) else {
+            return Ok(false);
+        };
+        let into_base = matches!(plan, MergePlan::BaseMerge);
+        let replaced_ids: Vec<FileId> = if into_base {
+            base.iter()
+                .map(|b| b.file_id())
+                .chain(deltas.iter().map(|d| d.file_id()))
+                .collect()
+        } else {
+            deltas.iter().map(|d| d.file_id()).collect()
+        };
+
+        let fid = alloc_segment_file_id(manifest)?;
+        let merged_ref = match merge_fts_segments(
+            vfs,
+            fid,
+            live.def.id,
+            live.def.table,
+            &live.columns,
+            if into_base { base.as_deref() } else { None },
+            &deltas,
+            into_base,
+            version_horizon,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+        if let Err(e) = vfs.sync_dir() {
+            let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+            return Err(e);
+        }
+
+        let reader = match FtsSegmentReader::open(
+            vfs,
+            &merged_ref,
+            &live.expect(merged_ref.is_base),
+            Arc::clone(&self.cache),
+        ) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            if engine_lock(&live.state).dropped {
+                drop(reader);
+                let _ = vfs.remove(&file_name(merged_ref.file.id, FileKind::IndexSegment));
+                return Ok(false);
+            }
+            let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+                index: live.def.id,
+                edit: IndexSegmentsEdit::Merge {
+                    removed: replaced_ids.clone(),
+                    added: merged_ref,
+                },
+            }]);
+            match c.install_edit(&edit) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(reader)
+                }
+                Err(e) => {
+                    drop(reader);
+                    c.retire_queue()
+                        .retire(merged_ref.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        }?;
+
+        self.track_reader(&installed);
+        let seg_lower = installed.meta().lower_ts;
+        let old_snap = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped {
+                return Ok(false);
+            }
+            let old_delta = st.current_delta_bytes();
+            let old_mem = st.accounted_bytes;
+            let replaced_set: BTreeSet<FileId> = replaced_ids.into_iter().collect();
+            if into_base {
+                st.base = Some(installed);
+                st.deltas.retain(|d| !replaced_set.contains(&d.file_id()));
+            } else {
+                let first_pos = st
+                    .deltas
+                    .iter()
+                    .position(|d| replaced_set.contains(&d.file_id()))
+                    .unwrap_or(0);
+                st.deltas.retain(|d| !replaced_set.contains(&d.file_id()));
+                st.deltas.insert(first_pos, installed);
+            }
+            st.lower = st.lower.max(seg_lower);
+            let new_mem = st.current_memory_bytes();
+            let new_delta = st.current_delta_bytes();
+            st.accounted_bytes = new_mem;
+            self.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+            live.publish_locked(&st)
+        };
+        drop(base);
+        drop(deltas);
+        drop(old_snap);
+        lock_manifest(manifest).0.cleanup();
+        Ok(true)
+    }
+
+    /// Runs one maintenance pass for a single full-text index.
+    pub(crate) fn maintain_one(
+        &self,
+        live: &LiveFts,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        if self.unblock_gc_horizon(live, manifest, version_horizon)? {
+            did_work = true;
+        }
+        while self.flush_oldest_frozen(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        if self.merge_if_needed(live, vfs, manifest, lsm_env, version_horizon)? {
+            did_work = true;
+        }
+        Ok(did_work)
+    }
+
+    /// Runs maintenance across all live full-text indexes (manual maintenance mode).
+    pub(crate) fn maintain_step(
+        &self,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        lsm_env: &LsmEnv,
+        version_horizon: Timestamp,
+    ) -> Result<bool> {
+        let mut did_work = false;
+        for live in self.all_indexes() {
+            if self.maintain_one(&live, vfs, manifest, lsm_env, version_horizon)? {
+                did_work = true;
+            }
+        }
+        Ok(did_work)
+    }
+
+    /// Installs `EditOp::IndexSegments::Set` in the manifest for a newly created full-text index.
+    ///
+    /// On `Ok(false)` (concurrent `DROP INDEX`) or `Err(_)`, caller MUST drop any open
+    /// `base_reader` before removing/retiring `base` (`ADR-0036`).
+    pub(crate) fn install_created_manifest(
+        &self,
+        live: &LiveFts,
+        def: &IndexDef,
+        base: Option<IndexSegmentRef>,
+        at_ts: Timestamp,
+        manifest: &EngineMutex<Checkpointer>,
+    ) -> Result<bool> {
+        let _io = live.lock_io();
+        let entry = IndexSegmentsEntry {
+            index: def.id,
+            table: def.table,
+            family: IndexSegmentFamily::Fulltext,
+            replay_from: at_ts,
+            base,
+            deltas: Vec::new(),
+        };
+        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
+            index: def.id,
+            edit: IndexSegmentsEdit::Set(entry),
+        }]);
+        let (mut c, _rank) = lock_manifest(manifest);
+        if engine_lock(&live.state).dropped {
+            return Ok(false);
+        }
+        if base.is_none() && c.current().index_segments.contains_key(&def.id) {
+            return Ok(true);
+        }
+        let outcome = c.install_edit(&edit)?;
+        self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+        c.cleanup();
+        Ok(true)
+    }
+
+    /// Builds the initial base `.seg` file for `CREATE FULLTEXT INDEX` (or recovery rebuild) using
+    /// parallel 64-bit shards on clean column runs or streaming projected scans, spilling temp
+    /// `.seg` files whenever `estimated_bytes >= spill_cap` so memory stays strictly bounded with
+    /// zero size cap and zero `scan_fallback`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_base_segment(
+        &self,
+        def: &IndexDef,
+        columns: &[ColumnId],
+        table_def: &TableDef,
+        reader: &dyn TableReader,
+        lsm_storage: Option<&LsmStorage>,
+        executor: Option<&dyn crate::Executor>,
+        at_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+    ) -> Result<Option<Arc<FtsSegmentReader>>> {
+        build_fts_base_segment_with_cache(
+            def,
+            columns,
+            table_def,
+            reader,
+            lsm_storage,
+            executor,
+            at_ts,
+            vfs,
+            manifest,
+            &self.cache,
+            self.max_delta_bytes,
+        )
+    }
+
+    /// Freezes active deltas across all live non-building FTS indexes inside `capture_checkpoint`
+    /// (`CommitSection` held, O(1) per index).
+    pub(crate) fn freeze_for_checkpoint(&self) -> (Vec<CapturedFtsIndex>, Vec<Arc<FtsSnapshot>>) {
+        let mut captured = Vec::new();
+        let mut retired = Vec::new();
+        for live in self.all_indexes() {
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.building {
+                continue;
+            }
+            if !st.active.is_empty() {
+                let frozen = std::mem::replace(&mut st.active, FtsDelta::empty());
+                st.frozen.push(Arc::new(frozen));
+                if let Some(old) = live.publish_locked(&st) {
+                    retired.push(old);
+                }
+            }
+            captured.push(CapturedFtsIndex {
+                live: Arc::clone(&live),
+                frozen_up_to: st.frozen.clone(),
+                has_base: st.base.is_some(),
+                lower: st.lower,
+            });
+        }
+        (captured, retired)
+    }
+
+    /// Flushes all remaining active/frozen FTS deltas on clean `Engine::close()` so clean reopen
+    /// loads from manifest with zero WAL replay.
+    pub(crate) fn flush_all_for_close(
+        &self,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        close_ts: Timestamp,
+        version_horizon: Timestamp,
+    ) -> Result<()> {
+        let (captured, retired) = self.freeze_for_checkpoint();
+        drop(retired);
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let mut _io_guards = Vec::with_capacity(captured.len());
+        for b in &captured {
+            _io_guards.push(b.live.lock_io());
+        }
+        let mut staged = Vec::with_capacity(captured.len());
+        let mut ops = Vec::new();
+        let mut any_file = false;
+        for b in &captured {
+            if engine_lock(&b.live.state).dropped {
+                continue;
+            }
+            match b.stage_for_checkpoint(close_ts, vfs, manifest, &self.cache, version_horizon) {
+                Ok(s) => {
+                    if !s.flushed_frozen.is_empty() {
+                        any_file = true;
+                    }
+                    ops.extend(s.ops.iter().cloned());
+                    staged.push(s);
+                }
+                Err(e) => {
+                    for s in staged {
+                        s.abort_files(vfs);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if any_file && let Err(e) = vfs.sync_dir() {
+            for s in staged {
+                s.abort_files(vfs);
+            }
+            return Err(e);
+        }
+        let installed = {
+            let (mut c, _rank) = lock_manifest(manifest);
+            match c.install_edit(&ManifestEdit::new(ops)) {
+                Ok(outcome) => {
+                    self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
+                    c.cleanup();
+                    Ok(())
+                }
+                Err(e) => {
+                    let mut ids = Vec::new();
+                    for s in staged.drain(..) {
+                        for (_, seg_ref, reader) in s.flushed_frozen {
+                            drop(reader);
+                            ids.push((seg_ref.file.id, FileKind::IndexSegment));
+                        }
+                    }
+                    c.retire_queue().retire_all(ids);
+                    c.cleanup();
+                    Err(e)
+                }
+            }
+        };
+        installed?;
+        for s in staged {
+            s.commit_in_memory(self, close_ts);
+        }
+        drop(_io_guards);
+        Ok(())
     }
 }
 
-/// Lazy per-chunk cache of interned FTS `term_id`s for each code of a dictionary-encoded text
-/// column (`ColumnVec::Dict`), so repeated strings are tokenized and hashed once per dictionary
-/// entry instead of once per row.
-struct DictTerms {
-    /// `(start, len)` into `pool`, or `(u32::MAX, 0)` until first observed on a valid row.
-    ranges: Vec<(u32, u32)>,
+/// Snapshot of one FTS index captured inside `capture_checkpoint` (`O(1)`).
+pub(crate) struct CapturedFtsIndex {
+    pub(crate) live: Arc<LiveFts>,
+    pub(crate) frozen_up_to: Vec<Arc<FtsDelta>>,
+    pub(crate) has_base: bool,
+    pub(crate) lower: Timestamp,
+}
+
+/// Newly written FTS `.seg` files and manifest ops staged for a checkpoint install.
+pub(crate) struct StagedFtsCheckpoint {
+    pub(crate) live: Arc<LiveFts>,
+    pub(crate) flushed_frozen: Vec<(Arc<FtsDelta>, IndexSegmentRef, Arc<FtsSegmentReader>)>,
+    pub(crate) ops: Vec<EditOp>,
+}
+
+impl CapturedFtsIndex {
+    /// Stages any un-flushed frozen deltas (or `RaiseReplayFrom`) for `checkpoint_ts` while the
+    /// caller holds `self.live.lock_io()`.
+    pub(crate) fn stage_for_checkpoint(
+        &self,
+        checkpoint_ts: Timestamp,
+        vfs: &dyn Vfs,
+        manifest: &EngineMutex<Checkpointer>,
+        cache: &Arc<dyn SegmentCache>,
+        version_horizon: Timestamp,
+    ) -> Result<StagedFtsCheckpoint> {
+        let (manifest_replay_from, manifest_has_base, manifest_has_deltas, manifest_present) = {
+            let (c, _rank) = lock_manifest(manifest);
+            match c.current().index_segments.get(&self.live.def.id) {
+                Some(entry) => (
+                    entry.replay_from,
+                    entry.base.is_some(),
+                    !entry.deltas.is_empty(),
+                    true,
+                ),
+                None => (Timestamp::ZERO, false, false, false),
+            }
+        };
+
+        let (live_dropped, live_has_base, live_lower, still_frozen): (
+            bool,
+            bool,
+            Timestamp,
+            Vec<Arc<FtsDelta>>,
+        ) = {
+            let st = engine_lock(&self.live.state);
+            (
+                st.dropped,
+                st.base.is_some(),
+                st.lower,
+                self.frozen_up_to
+                    .iter()
+                    .filter(|cap| {
+                        st.frozen.iter().any(|cur| Arc::ptr_eq(cur, cap))
+                            && cap.max_ts > manifest_replay_from
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
+
+        let mut flushed_frozen = Vec::new();
+        let mut ops = Vec::new();
+        if live_dropped {
+            return Ok(StagedFtsCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen,
+                ops,
+            });
+        }
+
+        if still_frozen.is_empty() {
+            if manifest_present && manifest_replay_from < checkpoint_ts {
+                ops.push(EditOp::IndexSegments {
+                    index: self.live.def.id,
+                    edit: IndexSegmentsEdit::RaiseReplayFrom {
+                        replay_from: checkpoint_ts,
+                    },
+                });
+            }
+            return Ok(StagedFtsCheckpoint {
+                live: Arc::clone(&self.live),
+                flushed_frozen,
+                ops,
+            });
+        }
+
+        let mut has_base = manifest_has_base || live_has_base || self.has_base;
+        let mut has_deltas = manifest_has_deltas;
+        let lower = live_lower.max(self.lower);
+        let last_idx = still_frozen.len() - 1;
+
+        let cleanup_partial =
+            |flushed: Vec<(Arc<FtsDelta>, IndexSegmentRef, Arc<FtsSegmentReader>)>,
+             extra_fid: Option<FileId>| {
+                for (_, sr, r) in flushed {
+                    drop(r);
+                    let _ = vfs.remove(&file_name(sr.file.id, FileKind::IndexSegment));
+                }
+                if let Some(fid) = extra_fid {
+                    let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                }
+            };
+
+        for (i, delta) in still_frozen.into_iter().enumerate() {
+            let fid = match alloc_segment_file_id(manifest) {
+                Ok(fid) => fid,
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, None);
+                    return Err(e);
+                }
+            };
+            let as_base = !has_base && !has_deltas && delta.deleted.is_empty();
+            let seg_ref = match flush_fts_delta_to_segment(
+                vfs,
+                fid,
+                self.live.def.id,
+                self.live.def.table,
+                &self.live.columns,
+                &delta,
+                as_base,
+                lower,
+                version_horizon,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, Some(fid));
+                    return Err(e);
+                }
+            };
+            let reader = match FtsSegmentReader::open(
+                vfs,
+                &seg_ref,
+                &self.live.expect(seg_ref.is_base),
+                Arc::clone(cache),
+            ) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    cleanup_partial(flushed_frozen, Some(fid));
+                    return Err(e);
+                }
+            };
+            if seg_ref.is_base {
+                has_base = true;
+            } else {
+                has_deltas = true;
+            }
+            let rf = if i == last_idx {
+                checkpoint_ts.max(seg_ref.max_ts)
+            } else {
+                seg_ref.max_ts
+            };
+            ops.push(EditOp::IndexSegments {
+                index: self.live.def.id,
+                edit: IndexSegmentsEdit::Flush {
+                    table: self.live.def.table,
+                    family: IndexSegmentFamily::Fulltext,
+                    segment: seg_ref,
+                    replay_from: rf,
+                },
+            });
+            flushed_frozen.push((delta, seg_ref, reader));
+        }
+
+        Ok(StagedFtsCheckpoint {
+            live: Arc::clone(&self.live),
+            flushed_frozen,
+            ops,
+        })
+    }
+}
+
+impl StagedFtsCheckpoint {
+    /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
+    pub(crate) fn commit_in_memory(self, store: &FtsStore, checkpoint_ts: Timestamp) {
+        for (_, _, reader) in &self.flushed_frozen {
+            store.track_reader(reader);
+        }
+        let old_snap = {
+            let mut st = engine_lock(&self.live.state);
+            if st.dropped {
+                return;
+            }
+            let old_delta = st.current_delta_bytes();
+            let old_mem = st.accounted_bytes;
+            for (delta, seg_ref, reader) in self.flushed_frozen {
+                let seg_lower = reader.meta().lower_ts;
+                if let Some(pos) = st.frozen.iter().position(|f| Arc::ptr_eq(f, &delta)) {
+                    st.frozen.remove(pos);
+                }
+                if seg_ref.is_base {
+                    st.base = Some(reader);
+                } else {
+                    st.deltas.push(reader);
+                }
+                st.lower = st.lower.max(seg_lower);
+            }
+            st.replay_from = st.replay_from.max(checkpoint_ts);
+            let new_mem = st.current_memory_bytes();
+            let new_delta = st.current_delta_bytes();
+            st.accounted_bytes = new_mem;
+            store.adjust_bytes(old_mem, new_mem, old_delta, new_delta);
+            self.live.publish_locked(&st)
+        };
+        drop(old_snap);
+    }
+
+    /// Cleans up newly written `.seg` files before a manifest install attempt.
+    pub(crate) fn abort_files(self, vfs: &dyn Vfs) {
+        for (_, seg_ref, reader) in self.flushed_frozen {
+            drop(reader);
+            let _ = vfs.remove(&file_name(seg_ref.file.id, FileKind::IndexSegment));
+        }
+    }
+}
+
+/// A recovered segmented FTS index handed from `recovery::open` to `EngineInner::from_parts`.
+pub(crate) struct RecoveredFtsLive {
+    pub(crate) def: IndexDef,
+    pub(crate) columns: Vec<ColumnId>,
+    pub(crate) base: Option<Arc<FtsSegmentReader>>,
+    pub(crate) deltas: Vec<Arc<FtsSegmentReader>>,
+    pub(crate) active: FtsDelta,
+    pub(crate) replay_from: Timestamp,
+    pub(crate) lower: Timestamp,
+    pub(crate) upper: Timestamp,
+}
+
+/// In-flight recovery state for one manifest-loaded segmented FTS index.
+pub(crate) struct RecoveredFtsSeg {
+    pub(crate) def: IndexDef,
+    pub(crate) columns: Vec<ColumnId>,
+    pub(crate) base: Option<Arc<FtsSegmentReader>>,
+    pub(crate) deltas: Vec<Arc<FtsSegmentReader>>,
+    pub(crate) active: FtsDelta,
+    pub(crate) spilled: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>,
+    pub(crate) replay_from: Timestamp,
+    pub(crate) lower: Timestamp,
+    pub(crate) bytes_read: u64,
+}
+
+/// Opens all `.seg` files listed in `entry` for a recovered `IndexSegmentFamily::Fulltext` index.
+pub(crate) fn open_fts_entry(
+    def: &IndexDef,
+    columns: Vec<ColumnId>,
+    entry: &IndexSegmentsEntry,
+    vfs: &dyn Vfs,
+    cache: &Arc<dyn SegmentCache>,
+) -> Result<RecoveredFtsSeg> {
+    let mut bytes_read = 0u64;
+    let base = match &entry.base {
+        Some(sr) => {
+            let r = Arc::new(FtsSegmentReader::open(
+                vfs,
+                sr,
+                &FtsSegmentExpect {
+                    index: def.id,
+                    table: def.table,
+                    columns: columns.clone(),
+                    is_base: true,
+                },
+                Arc::clone(cache),
+            )?);
+            bytes_read = bytes_read.saturating_add(sr.file.len);
+            Some(r)
+        }
+        None => None,
+    };
+    let mut deltas = Vec::with_capacity(entry.deltas.len());
+    for sr in &entry.deltas {
+        let r = Arc::new(FtsSegmentReader::open(
+            vfs,
+            sr,
+            &FtsSegmentExpect {
+                index: def.id,
+                table: def.table,
+                columns: columns.clone(),
+                is_base: false,
+            },
+            Arc::clone(cache),
+        )?);
+        bytes_read = bytes_read.saturating_add(sr.file.len);
+        deltas.push(r);
+    }
+    let lower = base
+        .as_ref()
+        .map(|b| b.meta().lower_ts)
+        .into_iter()
+        .chain(deltas.iter().map(|d| d.meta().lower_ts))
+        .max()
+        .unwrap_or(entry.replay_from);
+    Ok(RecoveredFtsSeg {
+        def: def.clone(),
+        columns,
+        base,
+        deltas,
+        active: FtsDelta::empty(),
+        spilled: Vec::new(),
+        replay_from: entry.replay_from,
+        lower,
+        bytes_read,
+    })
+}
+
+/// Lazy per-chunk cache of interned FTS `(term_id, rel_pos)` spans for dictionary-encoded text
+/// columns (`ColumnVec::Dict`), upgraded to [`FtsBulkBuilder64`].
+struct DictTerms64 {
+    /// `(start, len, slots)` into `pool`, or `(u32::MAX, 0, 0)` until first observed.
+    ranges: Vec<(u32, u32, u32)>,
     pool: Vec<(u32, u32)>,
 }
 
-impl DictTerms {
+impl DictTerms64 {
     const UNINIT: u32 = u32::MAX;
 
     fn new(n_codes: usize) -> Self {
         Self {
-            ranges: vec![(Self::UNINIT, 0); n_codes],
+            ranges: vec![(Self::UNINIT, 0, 0); n_codes],
             pool: Vec::new(),
         }
     }
 
     #[inline]
-    fn feed(&mut self, code: u32, text: &str, is_title: bool, builder: &mut FtsBulkBuilder) {
+    fn feed(&mut self, code: u32, text: &str, is_title: bool, builder: &mut FtsBulkBuilder64) {
         let idx = code as usize;
-        let (mut start, mut len) = self.ranges[idx];
+        let (mut start, mut len, mut slots) = self.ranges[idx];
         if start == Self::UNINIT {
             start = self.pool.len() as u32;
-            builder.intern_text_into(text, &mut self.pool);
+            slots = builder.intern_text_into(text, &mut self.pool);
             len = (self.pool.len() as u32) - start;
-            self.ranges[idx] = (start, len);
+            self.ranges[idx] = (start, len, slots);
         }
-        if len > 0 {
+        if slots > 0 || len > 0 {
             let s = start as usize;
-            builder.add_interned_terms(&self.pool[s..s + len as usize], is_title);
+            builder.add_interned_terms(&self.pool[s..s + len as usize], slots, is_title);
         }
     }
 }
 
-enum DecodedTextCol {
-    Dict { col: Column, cache: DictTerms },
+enum DecodedTextCol64 {
+    Dict { col: Column, cache: DictTerms64 },
     Other(Column),
 }
 
-impl DecodedTextCol {
+impl DecodedTextCol64 {
     fn from_column(col: Column) -> Self {
         if let ColumnVec::Dict(d) = col.data() {
             let n = d.code_count();
             Self::Dict {
                 col,
-                cache: DictTerms::new(n),
+                cache: DictTerms64::new(n),
             }
         } else {
             Self::Other(col)
@@ -354,7 +1927,7 @@ impl DecodedTextCol {
     }
 
     #[inline]
-    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder) {
+    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder64) {
         match self {
             Self::Dict { col, cache } => {
                 if !col.validity()[row] {
@@ -389,20 +1962,18 @@ impl DecodedTextCol {
     }
 }
 
-enum DecodedFtsCol {
-    Regular(DecodedTextCol),
+enum DecodedFtsCol64 {
+    Regular(DecodedTextCol64),
     Shredded {
-        /// Maps row position `j` to non-NULL parent JSON position `0..q` (or `u32::MAX` for NULL).
-        /// `None` when the parent JSON column has no NULLs (`q_idx == j`).
         parent_q_idx: Option<Vec<u32>>,
-        text_subcols: Vec<DecodedTextCol>,
+        text_subcols: Vec<DecodedTextCol64>,
         residual: Option<Column>,
     },
 }
 
-impl DecodedFtsCol {
+impl DecodedFtsCol64 {
     #[inline]
-    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder) {
+    fn feed_row(&mut self, row: usize, is_title: bool, builder: &mut FtsBulkBuilder64) {
         match self {
             Self::Regular(col) => col.feed_row(row, is_title, builder),
             Self::Shredded {
@@ -442,13 +2013,13 @@ impl DecodedFtsCol {
     }
 }
 
-fn build_fts_shard_from_groups(
+fn build_fts_shard_from_groups64(
     groups: &[(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)],
     unique_slots: &[usize],
     pos_to_col: &[usize],
     max_build_bytes: usize,
-) -> Result<rizzdb_index::fts::SortedFtsShard> {
-    let mut builder = FtsBulkBuilder::new();
+) -> Result<Option<SortedFtsShard64>> {
+    let mut builder = FtsBulkBuilder64::new();
     let mut doc_ids: Vec<u32> = Vec::new();
     for (run, g_idx) in groups {
         let g = &run.groups()[*g_idx];
@@ -456,7 +2027,7 @@ fn build_fts_shard_from_groups(
         if doc_ids.is_empty() {
             continue;
         }
-        let mut decoded: Vec<DecodedFtsCol> = Vec::with_capacity(unique_slots.len());
+        let mut decoded: Vec<DecodedFtsCol64> = Vec::with_capacity(unique_slots.len());
         for &slot in unique_slots {
             let chunk =
                 run.chunk_for_scan(*g_idx, rizzdb_lsm::group::ChunkId::Slot(slot as u16))?;
@@ -467,9 +2038,6 @@ fn build_fts_shard_from_groups(
                     .filter(|sc| sc.data_type == rizzdb_core::DataType::Text)
                     .map(|sc| (sc.path, sc.chunk))
                     .collect();
-                // Shredded subcolumns + non-empty residual can interleave keys in canonical JSON
-                // order, which would scramble FTS phrase token positions if fed separately. Fall
-                // back to full reconstructed JSON rows whenever both are present.
                 if residual.is_some() && !text_refs.is_empty() {
                     let col = vc
                         .decode_all_column()
@@ -478,10 +2046,8 @@ fn build_fts_shard_from_groups(
                             offset: 0,
                             reason,
                         })?;
-                    decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
+                    decoded.push(DecodedFtsCol64::Regular(DecodedTextCol64::from_column(col)));
                 } else {
-                    // Sort shredded text subcolumns by path-segment tuple so nested keys match
-                    // canonical JSON depth-first traversal order (`json_for_each_scalar`).
                     text_refs.sort_by(|(a, _), (b, _)| a.split('.').cmp(b.split('.')));
                     let parent_q_idx = if vc.has_nulls() {
                         let mut map = Vec::with_capacity(doc_ids.len());
@@ -507,7 +2073,7 @@ fn build_fts_shard_from_groups(
                                 reason,
                             }
                         })?;
-                        text_subcols.push(DecodedTextCol::from_column(col));
+                        text_subcols.push(DecodedTextCol64::from_column(col));
                     }
                     let res_col = match residual {
                         Some(r) => Some(r.decode_all_column().map_err(|reason| {
@@ -519,7 +2085,7 @@ fn build_fts_shard_from_groups(
                         })?),
                         None => None,
                     };
-                    decoded.push(DecodedFtsCol::Shredded {
+                    decoded.push(DecodedFtsCol64::Shredded {
                         parent_q_idx,
                         text_subcols,
                         residual: res_col,
@@ -533,7 +2099,7 @@ fn build_fts_shard_from_groups(
                         offset: 0,
                         reason,
                     })?;
-                decoded.push(DecodedFtsCol::Regular(DecodedTextCol::from_column(col)));
+                decoded.push(DecodedFtsCol64::Regular(DecodedTextCol64::from_column(col)));
             }
         }
 
@@ -542,281 +2108,285 @@ fn build_fts_shard_from_groups(
             for (pos, &col_idx) in pos_to_col.iter().enumerate() {
                 decoded[col_idx].feed_row(j, pos == 0, &mut builder);
             }
-            builder.finish_doc(doc_id);
+            builder.finish_doc(u64::from(doc_id));
         }
         if builder.estimated_bytes() > max_build_bytes {
-            return Err(Error::MemoryBudgetExceeded {
-                used: builder.estimated_bytes(),
-                budget: max_build_bytes,
-            });
+            // Signal caller to fall back to bounded spilling scan so we never exceed budget.
+            return Ok(None);
         }
     }
-    Ok(builder.into_sorted_shard())
+    Ok(Some(builder.into_sorted_shard()))
+}
+
+/// Builds a base full-text `.seg` file at `at_ts` with bounded memory (spilling temporary `.seg`
+/// shards and streaming-merging them if the table exceeds `max_delta_bytes`, or using fast
+/// parallel shards on clean column runs when within budget).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fts_base_segment_with_cache(
+    def: &IndexDef,
+    columns: &[ColumnId],
+    table_def: &TableDef,
+    reader: &dyn TableReader,
+    lsm_storage: Option<&LsmStorage>,
+    executor: Option<&dyn crate::Executor>,
+    at_ts: Timestamp,
+    vfs: &dyn Vfs,
+    manifest: &EngineMutex<Checkpointer>,
+    cache: &Arc<dyn SegmentCache>,
+    max_delta_bytes: u64,
+) -> Result<Option<Arc<FtsSegmentReader>>> {
+    let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
+    let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
+    let expect_base = FtsSegmentExpect {
+        index: def.id,
+        table: def.table,
+        columns: columns.to_vec(),
+        is_base: true,
+    };
+    let expect_delta = FtsSegmentExpect {
+        index: def.id,
+        table: def.table,
+        columns: columns.to_vec(),
+        is_base: false,
+    };
+
+    // Fast parallel shard path for clean column runs (used by `fts-probe` 200k-row build!).
+    // Uses a generous in-memory shard cap (`(max_delta_bytes * 8).max(32 MiB)` when budget allows,
+    // or `max_delta_bytes * 2` under tiny budgets) and automatically falls back to the spilling
+    // streaming scan below if any shard exceeds budget!
+    let fast_budget = (max_delta_bytes.saturating_mul(8)) as usize;
+    if let Some(lsm) = lsm_storage
+        && let Some(runs) = lsm.clean_column_runs_at(at_ts, &unique_slots)
+        && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
+        && runs
+            .iter()
+            .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
+    {
+        let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
+        for run in runs {
+            for g_idx in 0..run.groups().len() {
+                all_groups.push((std::sync::Arc::clone(&run), g_idx));
+            }
+        }
+        let workers = executor.map_or(0, crate::Executor::concurrent_workers);
+        let fast_shards: Option<Vec<SortedFtsShard64>> = if workers >= 1 && all_groups.len() >= 4 {
+            let num_shards = (1 + workers).min(4).min(all_groups.len() / 2);
+            let per_shard_budget = (fast_budget / num_shards).max(64 * 1024);
+            let total = all_groups.len();
+            let mut tasks = Vec::with_capacity(num_shards);
+            for s in 0..num_shards {
+                let start = (s * total) / num_shards;
+                let end = ((s + 1) * total) / num_shards;
+                let slice = all_groups[start..end].to_vec();
+                let slots = unique_slots.clone();
+                let p2c = pos_to_col.clone();
+                tasks.push(move || {
+                    build_fts_shard_from_groups64(&slice, &slots, &p2c, per_shard_budget)
+                });
+            }
+            let results =
+                crate::executor::run_parallel(executor, crate::TaskName::Build(def.id), tasks)?;
+            results.into_iter().collect()
+        } else {
+            build_fts_shard_from_groups64(&all_groups, &unique_slots, &pos_to_col, fast_budget)?
+                .map(|s| vec![s])
+        };
+
+        if let Some(shards) = fast_shards {
+            let total_docs: usize = shards.iter().map(|s| s.doc_lengths.len()).sum();
+            if total_docs == 0 {
+                return Ok(None);
+            }
+            let fid = alloc_segment_file_id(manifest)?;
+            let base_ref = match write_fts_shards_to_segment(
+                vfs, fid, def.id, def.table, columns, shards, true, at_ts,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                    return Err(e);
+                }
+            };
+            if let Err(e) = vfs.sync_dir() {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+            let base_reader =
+                match FtsSegmentReader::open(vfs, &base_ref, &expect_base, Arc::clone(cache)) {
+                    Ok(r) => Arc::new(r),
+                    Err(e) => {
+                        let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                        return Err(e);
+                    }
+                };
+            return Ok(Some(base_reader));
+        }
+    }
+
+    // General memory-bounded spilling scan (supports arbitrary 64-bit RowIds and arbitrary table
+    // sizes under any memory budget with zero size cap and zero `scan_fallback`).
+    let spill_cap = (max_delta_bytes.max(MIN_FTS_DELTA_BYTES)) as usize;
+    let mut builder = FtsBulkBuilder64::new();
+    let mut temp_segs: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)> = Vec::new();
+
+    let cleanup_temps = |temps: Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>| {
+        for (sr, r) in temps {
+            drop(r);
+            let _ = vfs.remove(&file_name(sr.file.id, FileKind::IndexSegment));
+        }
+    };
+
+    let spill_builder = |builder: &mut FtsBulkBuilder64,
+                         temps: &mut Vec<(IndexSegmentRef, Arc<FtsSegmentReader>)>|
+     -> Result<()> {
+        if builder.is_empty() {
+            return Ok(());
+        }
+        let shard = std::mem::take(builder).into_sorted_shard();
+        let fid = alloc_segment_file_id(manifest)?;
+        let seg_ref = match write_fts_shards_to_segment(
+            vfs,
+            fid,
+            def.id,
+            def.table,
+            columns,
+            vec![shard],
+            false,
+            at_ts,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+        let r = match FtsSegmentReader::open_uncached(vfs, &seg_ref, &expect_delta) {
+            Ok(r) => Arc::new(r),
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        };
+        temps.push((seg_ref, r));
+        Ok(())
+    };
+
+    let mut cursor = reader.scan(
+        at_ts,
+        RowIdRange::all(),
+        Projection::Columns {
+            def: table_def,
+            columns: &unique_cols,
+        },
+        &[],
+    )?;
+    let mut title = String::new();
+    let mut body = String::new();
+    loop {
+        let chunk = match cursor.next_chunk(4_096) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_temps(temp_segs);
+                return Err(e);
+            }
+        };
+        let batch = chunk
+            .fetched
+            .into_batch()
+            .expect("projected scan gives batch");
+        for (j, &row_id) in batch.row_ids.iter().enumerate() {
+            title.clear();
+            body.clear();
+            if let Some(&col_idx) = pos_to_col.first() {
+                append_column_text(&batch.columns[col_idx], j, &mut title);
+            }
+            for &col_idx in pos_to_col.iter().skip(1) {
+                append_column_text(&batch.columns[col_idx], j, &mut body);
+            }
+            builder.add_doc(row_id.sequence, &title, &body);
+            if builder.estimated_bytes() >= spill_cap
+                && let Err(e) = spill_builder(&mut builder, &mut temp_segs)
+            {
+                cleanup_temps(temp_segs);
+                return Err(e);
+            }
+        }
+        if !chunk.more {
+            break;
+        }
+    }
+
+    if builder.is_empty() && temp_segs.is_empty() {
+        return Ok(None);
+    }
+
+    let base_ref = if temp_segs.is_empty() {
+        let shard = builder.into_sorted_shard();
+        let fid = alloc_segment_file_id(manifest)?;
+        match write_fts_shards_to_segment(
+            vfs,
+            fid,
+            def.id,
+            def.table,
+            columns,
+            vec![shard],
+            true,
+            at_ts,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        }
+    } else {
+        if let Err(e) = spill_builder(&mut builder, &mut temp_segs) {
+            cleanup_temps(temp_segs);
+            return Err(e);
+        }
+        let readers: Vec<Arc<FtsSegmentReader>> =
+            temp_segs.iter().map(|(_, r)| Arc::clone(r)).collect();
+        let fid = match alloc_segment_file_id(manifest) {
+            Ok(fid) => fid,
+            Err(e) => {
+                drop(readers);
+                cleanup_temps(temp_segs);
+                return Err(e);
+            }
+        };
+        let merged = merge_fts_segments(
+            vfs, fid, def.id, def.table, columns, None, &readers, true, at_ts,
+        );
+        drop(readers);
+        cleanup_temps(temp_segs);
+        match merged {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = vfs.remove(&file_name(fid, FileKind::IndexSegment));
+                return Err(e);
+            }
+        }
+    };
+
+    if let Err(e) = vfs.sync_dir() {
+        let _ = vfs.remove(&file_name(base_ref.file.id, FileKind::IndexSegment));
+        return Err(e);
+    }
+    let base_reader = match FtsSegmentReader::open(vfs, &base_ref, &expect_base, Arc::clone(cache))
+    {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            let _ = vfs.remove(&file_name(base_ref.file.id, FileKind::IndexSegment));
+            return Err(e);
+        }
+    };
+    Ok(Some(base_reader))
 }
 
 impl EngineInner {
-    /// Builds one or more disjoint-document [`rizzdb_index::fts::SortedFtsShard`]s by scanning
-    /// only the indexed columns of `table` at `ts`, parallelizing across the engine's
-    /// [`crate::Executor`] when clean column runs and background workers are available (ADR-0011).
-    /// Also returns whether any row with `row_id.sequence > u32::MAX` was encountered.
-    fn build_fts_shards_from_table(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: &[ColumnId],
-        ts: Timestamp,
-    ) -> Result<(Vec<rizzdb_index::fts::SortedFtsShard>, bool)> {
-        let cat = self.catalog_snapshot();
-        let version = cat.catalog.catalog_version_at(ts);
-        let table_def = cat.catalog.table_def(version, table)?.clone();
-        let tbl = cat
-            .tables
-            .get(&table)
-            .ok_or(Error::UnknownTable { table })?
-            .clone();
-        let reader = tbl.reader.clone();
-        drop(cat);
-
-        let max_build_bytes = self.fts.max_build_bytes();
-        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
-        let unique_slots: Vec<usize> = unique_cols.iter().map(|c| c.index()).collect();
-        if let Some(lsm) = tbl.storage()
-            && let Some(runs) = lsm.clean_column_runs_at(ts, &unique_slots)
-            && unique_slots.iter().all(|&s| u16::try_from(s).is_ok())
-            && runs
-                .iter()
-                .all(|r| r.groups().iter().all(|g| g.last_seq <= u64::from(u32::MAX)))
-        {
-            let mut all_groups: Vec<(std::sync::Arc<rizzdb_lsm::RunHandle>, usize)> = Vec::new();
-            for run in runs {
-                for g_idx in 0..run.groups().len() {
-                    all_groups.push((std::sync::Arc::clone(&run), g_idx));
-                }
-            }
-            let executor = self.tasks.executor.as_deref();
-            let workers = executor.map_or(0, crate::Executor::concurrent_workers);
-            if workers >= 1 && all_groups.len() >= 4 {
-                let num_shards = (1 + workers).min(4).min(all_groups.len() / 2);
-                let per_shard_budget = (max_build_bytes / num_shards).max(64 * 1024);
-                let total = all_groups.len();
-                let mut tasks = Vec::with_capacity(num_shards);
-                for s in 0..num_shards {
-                    let start = (s * total) / num_shards;
-                    let end = ((s + 1) * total) / num_shards;
-                    let slice = all_groups[start..end].to_vec();
-                    let slots = unique_slots.clone();
-                    let p2c = pos_to_col.clone();
-                    tasks.push(move || {
-                        build_fts_shard_from_groups(&slice, &slots, &p2c, per_shard_budget)
-                    });
-                }
-                let shards =
-                    crate::executor::run_parallel(executor, crate::TaskName::Build(id), tasks)?;
-                return Ok((shards, false));
-            }
-            return Ok((
-                vec![build_fts_shard_from_groups(
-                    &all_groups,
-                    &unique_slots,
-                    &pos_to_col,
-                    max_build_bytes,
-                )?],
-                false,
-            ));
-        }
-
-        let mut builder = FtsBulkBuilder::new();
-        let mut saw_u64 = false;
-        let mut cursor = reader.scan(
-            ts,
-            RowIdRange::all(),
-            Projection::Columns {
-                def: &table_def,
-                columns: &unique_cols,
-            },
-            &[],
-        )?;
-        let mut title = String::new();
-        let mut body = String::new();
-        loop {
-            let chunk = cursor.next_chunk(4_096)?;
-            let batch = chunk
-                .fetched
-                .into_batch()
-                .expect("a projected read gives a batch");
-            for (j, row_id) in batch.row_ids.iter().enumerate() {
-                if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                    title.clear();
-                    body.clear();
-                    if let Some(&col_idx) = pos_to_col.first() {
-                        append_column_text(&batch.columns[col_idx], j, &mut title);
-                    }
-                    for &col_idx in pos_to_col.iter().skip(1) {
-                        append_column_text(&batch.columns[col_idx], j, &mut body);
-                    }
-                    builder.add_doc(doc_id, &title, &body);
-                } else {
-                    saw_u64 = true;
-                }
-            }
-            if builder.estimated_bytes() > max_build_bytes {
-                return Err(Error::MemoryBudgetExceeded {
-                    used: builder.estimated_bytes(),
-                    budget: max_build_bytes,
-                });
-            }
-            if !chunk.more {
-                break;
-            }
-        }
-        Ok((vec![builder.into_sorted_shard()], saw_u64))
-    }
-
-    /// Bulk-builds a fulltext index at `ts`, ensures WAL durability up to `ts`, streams it
-    /// directly to `fts-{id:08}.fts` via [`FtsBulkBuilder::write_merged_with_ts`] (freeing staging
-    /// memory before reopening), and returns the lazy disk-backed [`FtsIndex`] plus whether any
-    /// `RowId.sequence > u32::MAX` was encountered.
-    fn build_and_persist_fts_from_table(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: &[ColumnId],
-        ts: Timestamp,
-    ) -> Result<(FtsIndex, bool)> {
-        let (shards, saw_u64) = self.build_fts_shards_from_table(id, table, columns, ts)?;
-        self.lsm_env.make_durable(ts)?;
-        let final_name = fts_filename(id);
-        let tmp_name = format!("{final_name}.tmp");
-        let _ = self.vfs.remove(&tmp_name);
-        let write_res: Result<()> = (|| {
-            let mut f = self.vfs.create(&tmp_name)?;
-            FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| f.append(chunk))?;
-            f.sync()?;
-            self.vfs.rename(&tmp_name, &final_name)?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = self.vfs.remove(&tmp_name);
-            return Err(e);
-        }
-        self.vfs.sync_dir()?;
-        let rf = self.vfs.open_read(&final_name)?;
-        let (_, disk_fts) = FtsIndex::open_reader(&final_name, rf)?;
-        Ok((disk_fts, saw_u64))
-    }
-
-    /// Called on `Engine::open()`: sweeps orphaned `fts-*.fts` / `fts-*.fts.tmp` files not
-    /// belonging to a live fulltext index in the recovered catalog, then loads every live
-    /// [`IndexKind::Fulltext`] index directly from its persisted `fts-{id:08}.fts` file if
-    /// present, CRC-valid, and `persisted_ts == visible_ts`; otherwise rebuilds it from the
-    /// recovered table and persists it.
-    pub(crate) fn load_or_rebuild_fts(&self, dir_entries: &[String]) -> Result<()> {
-        let cat = self.catalog_snapshot();
-        let latest = cat.catalog.latest_catalog_version();
-        let visible_ts = self.visible_ts();
-        let mut fulltext_defs: Vec<IndexDef> = Vec::new();
-        for entry in &cat.catalog.indexes {
-            if entry.def.is_fulltext()
-                && !cat.catalog.index_dropped(latest, entry.def.id)
-                && cat.catalog.table_def(latest, entry.def.table).is_ok()
-            {
-                fulltext_defs.push(entry.def.clone());
-            }
-        }
-        drop(cat);
-
-        let live_names: HashSet<String> =
-            fulltext_defs.iter().map(|d| fts_filename(d.id)).collect();
-        sweep_orphan_sidecars(self.vfs.as_ref(), dir_entries, "fts-", ".fts", &live_names)?;
-
-        for def in fulltext_defs {
-            let cols = def.fulltext_columns().to_vec();
-            let file_name = fts_filename(def.id);
-            let loaded = if self.vfs.exists(&file_name).unwrap_or(false) {
-                // Lazy open: reads only header + footer + doc_lengths + sparse dict index;
-                // dictionary blocks and posting bitmaps stay on disk until queried.
-                // Exact equality `persisted_ts == visible_ts` rejects both stale sidecars and
-                // future/uncommitted sidecars from a crash before WAL durability.
-                self.vfs
-                    .open_read(&file_name)
-                    .ok()
-                    .and_then(|rf| FtsIndex::open_reader(&file_name, rf).ok())
-                    .filter(|(persisted_ts, _)| *persisted_ts == visible_ts.get())
-            } else {
-                None
-            };
-
-            if let Some((persisted_ts, fts)) = loaded {
-                let has_u64 = self.committer_section().is_some_and(|s| {
-                    s.durable
-                        .meta()
-                        .tables
-                        .get(&def.table)
-                        .is_some_and(|t| t.next_sequence > u64::from(u32::MAX) + 1)
-                });
-                self.fts.register(
-                    def.id,
-                    def.table,
-                    cols,
-                    fts,
-                    false,
-                    Timestamp::new(persisted_ts),
-                    visible_ts,
-                    has_u64,
-                );
-            } else {
-                match self.build_and_persist_fts_from_table(def.id, def.table, &cols, visible_ts) {
-                    Ok((fts, saw_u64)) => {
-                        self.fts.register(
-                            def.id, def.table, cols, fts, false, visible_ts, visible_ts, saw_u64,
-                        );
-                    }
-                    Err(Error::MemoryBudgetExceeded { .. }) => {
-                        // Rebuilding this FTS sidecar would exceed `LsmConfig::memory_budget`;
-                        // keep `Engine::open()` non-failing and answer queries via exact scans.
-                        self.fts
-                            .register_scan_fallback(def.id, def.table, cols, visible_ts);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        self.reconcile_memory_budget();
-        Ok(())
-    }
-
-    /// In-memory fallback used only when persisting the freshly built `.fts` sidecar to disk
-    /// fails transiently after the catalog DDL has already committed.
-    fn build_fts_in_memory_from_table(
-        &self,
-        id: IndexId,
-        table: TableId,
-        columns: &[ColumnId],
-        ts: Timestamp,
-    ) -> Result<(FtsIndex, bool)> {
-        let max_build_bytes = self.fts.max_build_bytes();
-        let (shards, saw_u64) = self.build_fts_shards_from_table(id, table, columns, ts)?;
-        let mut buf = Vec::new();
-        FtsBulkBuilder::write_merged_with_ts(shards, ts.get(), |chunk| {
-            let next = buf.len().saturating_add(chunk.len());
-            if next > max_build_bytes {
-                return Err(Error::MemoryBudgetExceeded {
-                    used: next,
-                    budget: max_build_bytes,
-                });
-            }
-            buf.extend_from_slice(chunk);
-            Ok(())
-        })?;
-        let final_name = fts_filename(id);
-        let (_, mem_fts) = FtsIndex::decode_with_ts(&final_name, &buf)?;
-        Ok((mem_fts, saw_u64))
-    }
-
-    /// Commits `CREATE FULLTEXT INDEX`, pins `commit_ts` and registers a `Building` commit buffer
-    /// *before* dropping `CommitSection`, builds the inverted roaring-bitmap index over existing
-    /// rows at `commit_ts`, replays all concurrent commits that landed during the scan, and
-    /// persists `fts-{id:08}.fts` to disk.
+    /// Commits `CREATE FULLTEXT INDEX`, pins `commit_ts` and registers a `building` handle before
+    /// dropping `CommitSection`, builds the initial base `.seg` file at `commit_ts`, registers it
+    /// in `manifest.index_segments`, and spawns its background `TaskName::Index` task.
     pub(crate) fn create_fulltext_index_inner(
         &self,
         name: &str,
@@ -825,7 +2395,7 @@ impl EngineInner {
     ) -> Result<(IndexId, Timestamp)> {
         let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version) =
+        let (def, table_def, version) =
             {
                 let store = section.catalog.clone();
                 let latest = store.catalog.latest_catalog_version();
@@ -850,7 +2420,7 @@ impl EngineInner {
                 }) {
                     return Err(Error::TableExists { name: def.name });
                 }
-                (def, latest.next())
+                (def, table_def, latest.next())
             };
 
         let create = Record::Catalog(CatalogRecord {
@@ -875,8 +2445,6 @@ impl EngineInner {
             },
             |section| section.publish(&create, &[]),
         );
-        // Pin `commit_ts` and register the `Building` buffer while still holding `CommitSection`
-        // so GC cannot prune `commit_ts` and no concurrent commit can slip past the backfill.
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
             &self.commit.visible_ts,
@@ -886,79 +2454,104 @@ impl EngineInner {
         debug_assert_eq!(pin.ts(), commit_ts, "published under CommitSection");
         let live = self
             .fts
-            .register_building(def.id, table, columns.clone(), commit_ts);
+            .register_building(def.clone(), columns.clone(), commit_ts);
         drop(section);
         drop(previous);
 
-        // Bulk-build over existing rows at `commit_ts` outside `CommitSection`. The catalog DDL is
-        // already durable in the WAL; if a transient read/write fault degrades the sidecar to
-        // scan-fallback, queries remain exact and the next reopen rebuilds the sidecar, so never
-        // report a definite `Err` for a committed index.
-        let _ = self.finish_staged_fts_build(def.id, table, &columns, commit_ts, &live);
+        // Catalog DDL is already durable in WAL; build base `.seg` and install into manifest
+        // outside `CommitSection`.
+        let _ = self.finish_staged_fts_build(&def, &table_def, &columns, commit_ts, &live);
         drop(pin);
         Ok((def.id, commit_ts))
     }
 
-    /// Runs the post-section FTS backfill, buffered-commit catch-up, and persistence for a newly
-    /// registered `Building` FTS index (`ADR-0060`).
+    /// Runs the post-section FTS base-segment build and manifest registration for a newly
+    /// registered `building` full-text index (`ADR-0083`, `ADR-0060`).
     pub(crate) fn finish_staged_fts_build(
         &self,
-        index_id: IndexId,
-        table: TableId,
+        def: &IndexDef,
+        table_def: &TableDef,
         columns: &[ColumnId],
         commit_ts: Timestamp,
         live: &Arc<LiveFts>,
     ) -> Result<()> {
         let Ok(_gate) = self.close.enter() else {
+            self.fts.remove(def.id);
             return Ok(());
         };
-        let (disk_fts, saw_u64, persisted_base) =
-            match self.build_and_persist_fts_from_table(index_id, table, columns, commit_ts) {
-                Ok((idx, u64_seen)) => (idx, u64_seen, true),
-                Err(persist_err) => {
-                    // The catalog DDL is already durable in the WAL. Fall back to an in-memory FTS
-                    // build on transient disk-persist errors (not budget exhaustion) so the
-                    // committed index remains live and consistent; degrade to scan-fallback if
-                    // scanning or budget fails.
-                    if matches!(persist_err, Error::MemoryBudgetExceeded { .. }) {
-                        live.fail_build();
-                        self.reconcile_memory_budget();
-                        return Err(persist_err);
-                    }
-                    match self.build_fts_in_memory_from_table(index_id, table, columns, commit_ts) {
-                        Ok((idx, u64_seen)) => (idx, u64_seen, false),
-                        Err(_) => {
-                            live.fail_build();
-                            self.reconcile_memory_budget();
-                            return Err(persist_err);
-                        }
-                    }
-                }
-            };
+        let cat = self.catalog_snapshot();
+        let tbl = cat
+            .tables
+            .get(&def.table)
+            .ok_or(Error::UnknownTable { table: def.table })?
+            .clone();
+        let reader = tbl.reader.clone();
+        let lsm = tbl.storage();
+        drop(cat);
 
-        // Install the built base and catch up every concurrent commit buffered during the scan.
-        let replayed = match live.finish_build(disk_fts, saw_u64, commit_ts, persisted_base) {
-            BuildInstallOutcome::Installed { replayed_commits } => replayed_commits,
-            BuildInstallOutcome::Aborted => {
-                let name = fts_filename(index_id);
-                let _ = self.vfs.remove(&name);
-                let _ = self.vfs.sync_dir();
+        let base_reader = match self.fts.build_base_segment(
+            def,
+            columns,
+            table_def,
+            reader.as_ref(),
+            lsm,
+            self.tasks.executor.as_deref(),
+            commit_ts,
+            self.vfs.as_ref(),
+            &self.checkpoint.manifest,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                // Remove unattached `building` handle so subsequent commits never leak memory;
+                // reads return `NotCovered` and reopen cleanly builds the initial base segment.
+                self.fts.remove(def.id);
                 self.reconcile_memory_budget();
-                return Ok(());
+                return Err(e);
             }
         };
 
-        if replayed > 0 && persisted_base && !live.is_dropped() {
-            // The live index is already consistent in memory and the catalog DDL is durable in the
-            // WAL; treat optional disk-cache refresh as best-effort so an I/O error leaves
-            // `live.dirty = true` for the next checkpoint/close instead of evicting the live index.
-            let _ = FtsStore::persist_one(live, self.vfs.as_ref(), self.visible_ts(), |t| {
-                self.lsm_env.make_durable(t)
-            });
-            live.enforce_resident_budget();
+        let seg_ref = base_reader.as_ref().map(|r| r.segment_ref());
+        match self.fts.install_created_manifest(
+            live,
+            def,
+            seg_ref,
+            commit_ts,
+            &self.checkpoint.manifest,
+        ) {
+            Ok(true) => {
+                self.fts.finish_building(live, base_reader, commit_ts);
+                self.add_rep(RepId::Index(def.id));
+                self.spawn_task(RepId::Index(def.id));
+                drop(_gate);
+                if self.fts.get(def.id).is_none() {
+                    self.remove_rep(RepId::Index(def.id));
+                }
+                self.reconcile_memory_budget();
+                Ok(())
+            }
+            Ok(false) => {
+                drop(base_reader);
+                if let Some(sr) = seg_ref {
+                    let _ = self
+                        .vfs
+                        .remove(&file_name(sr.file.id, FileKind::IndexSegment));
+                }
+                self.fts.remove(def.id);
+                self.reconcile_memory_budget();
+                Ok(())
+            }
+            Err(e) => {
+                drop(base_reader);
+                if let Some(sr) = seg_ref {
+                    let (mut c, _rank) = lock_manifest(&self.checkpoint.manifest);
+                    c.retire_queue().retire(sr.file.id, FileKind::IndexSegment);
+                    c.cleanup();
+                }
+                self.fts.remove(def.id);
+                self.reconcile_memory_budget();
+                Err(e)
+            }
         }
-        self.reconcile_memory_budget();
-        Ok(())
     }
 }
 
@@ -983,7 +2576,7 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// `UnknownIndex` if `index_name` does not exist or is not a fulltext index.
+    /// `InvalidQuery`, `Unsupported`, `NotCovered`, `SnapshotTooOld`, or storage read errors.
     pub fn fts_search(&self, index_name: &str, query: &str, limit: usize) -> Result<FtsHits> {
         self.begin_read_only()
             .fts_search(index_name, query, None, limit)
@@ -1004,64 +2597,66 @@ impl Engine {
             .fts
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;
-        let state = live.read_state();
+        let snap = live
+            .snapshot()
+            .ok_or(Error::UnknownIndex { index: idx_id })?;
         Ok(FtsStats {
-            doc_count: state.index.doc_count(),
-            vocab_size: state.index.vocab_size(),
-            memory_bytes: state.index.memory_bytes(),
+            doc_count: snap.doc_count(),
+            vocab_size: snap.vocab_size(),
+            memory_bytes: usize::try_from(snap.memory_bytes()).unwrap_or(usize::MAX),
         })
     }
-}
-
-/// Deduplicates indexed column IDs into `(unique_cols, pos_to_col)`.
-fn dedup_fts_columns(columns: &[ColumnId]) -> (Vec<ColumnId>, Vec<usize>) {
-    let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(columns.len());
-    let mut pos_to_col: Vec<usize> = Vec::with_capacity(columns.len());
-    for &c in columns {
-        if let Some(idx) = unique_cols.iter().position(|&u| u == c) {
-            pos_to_col.push(idx);
-        } else {
-            pos_to_col.push(unique_cols.len());
-            unique_cols.push(c);
-        }
-    }
-    (unique_cols, pos_to_col)
 }
 
 type FtsExecOutput = (u64, Candidates, Vec<(RowId, f32)>, bool);
 
 impl crate::Txn<'_> {
-    /// Collects own-write `(doc_id_bm, has_u64_row_ids, u32_write_map)` for `table`.
-    fn own_fts_writes(&self, table: TableId) -> (RoaringBitmap, bool, HashMap<u32, Option<&Row>>) {
-        let mut bm = RoaringBitmap::new();
-        let mut has_u64 = false;
+    /// Collects 64-bit own-write `(row_bm, row_map)` entries for `table`, including any spilled
+    /// write-set entries.
+    fn own_fts_writes(&self, table: TableId) -> Result<(Candidates, HashMap<u64, Option<Row>>)> {
+        let mut bm = Candidates::new();
         let mut map = HashMap::new();
-        for ((_, id), op) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-        {
+        let mut record = |id: RowId, op: &WriteOp| {
+            bm.insert(id.sequence);
             let row = match op {
-                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
+                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
+                    Some(r.clone())
+                }
                 WriteOp::Delete(..) | WriteOp::Cancelled => None,
             };
-            if let Ok(doc_id) = u32::try_from(id.sequence) {
-                bm.insert(doc_id);
-                map.insert(doc_id, row);
-            } else {
-                has_u64 = true;
+            map.insert(id.sequence, row);
+        };
+        if let Some(spilled) = &self.spilled
+            && spilled.has_table(table)
+        {
+            let mut iter = spilled.merged_iter(&self.writes)?;
+            while let Some((wt, id, op)) = iter.next_entry()? {
+                if wt < table {
+                    continue;
+                }
+                if wt > table {
+                    break;
+                }
+                record(id, &op);
+            }
+        } else {
+            for ((_, id), op) in self
+                .writes
+                .range((table, RowId::new(0))..)
+                .take_while(|((t, _), _)| *t == table)
+            {
+                record(*id, op);
             }
         }
-        (bm, has_u64, map)
+        Ok((bm, map))
     }
 
-    /// Evaluates an FTS query by scanning `table` at `self.snapshot.read_ts` with `self.writes`
-    /// overlaid into a query-filtered, memory-bounded ephemeral [`FtsIndex`]. Used while an index
-    /// build is in progress, when an index degraded to `scan_fallback`, for snapshots older than
-    /// `LiveFts`'s commit history, or when rows exceed `u32::MAX`.
+    /// Executes an exact 64-bit MVCC + own-writes FTS query against `live`'s wait-free
+    /// `FtsSnapshot` (zero lock held during search, zero table-scan fallback).
     #[allow(clippy::too_many_arguments)]
-    fn fts_scan_fallback(
+    fn fts_exec_snapshot(
         &self,
+        index: IndexId,
         table: TableId,
         table_def: &TableDef,
         columns: &[ColumnId],
@@ -1071,580 +2666,169 @@ impl crate::Txn<'_> {
         need_matched: bool,
         include_ties: bool,
     ) -> Result<FtsExecOutput> {
-        let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
-        if filter.is_empty() {
-            return Ok((0, Candidates::new(), Vec::new(), false));
-        }
-        let max_bytes = self.engine.fts.max_build_bytes();
         let read_ts = self.snapshot.read_ts;
-        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
-        let mut eph = FtsIndex::new();
-        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-        let mut approx_bytes: usize = 0;
-        let mut title = String::new();
-        let mut body = String::new();
-
-        let reader = self.reader_of(table);
-        let mut cursor = reader.scan(
-            read_ts,
-            RowIdRange::all(),
-            Projection::Columns {
-                def: table_def,
-                columns: &unique_cols,
-            },
-            &[],
-        )?;
-        loop {
-            self.check_cancel()?;
-            let chunk = cursor.next_chunk(4_096)?;
-            let batch = chunk
-                .fetched
-                .into_batch()
-                .expect("a projected read gives a batch");
-            for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                if (j & 0x3f) == 0 {
-                    self.check_cancel()?;
-                }
-                if self.writes.contains_key(&(table, row_id)) {
-                    continue;
-                }
-                let Ok(doc_id) = u32::try_from(row_id.sequence) else {
-                    return self.fts_scan_fallback_u64(
-                        table,
-                        table_def,
-                        columns,
-                        query,
-                        within,
-                        limit,
-                        include_ties,
-                    );
-                };
-                title.clear();
-                body.clear();
-                if let Some(&col_idx) = pos_to_col.first() {
-                    append_column_text(&batch.columns[col_idx], j, &mut title);
-                }
-                for &col_idx in pos_to_col.iter().skip(1) {
-                    append_column_text(&batch.columns[col_idx], j, &mut body);
-                }
-                eph.insert_doc_for_query_bounded(
-                    doc_id,
-                    &title,
-                    &body,
-                    &filter,
-                    &mut scratch,
-                    &mut approx_bytes,
-                    max_bytes,
-                )?;
-            }
-            if !chunk.more {
-                break;
-            }
+        let not_covered = |cov| Error::NotCovered {
+            table,
+            requested: read_ts,
+            coverage: cov,
+        };
+        if self.is_staged_index(index) {
+            return Err(not_covered(None));
         }
-        for (wi, ((_, id), op)) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-            .enumerate()
-        {
-            if (wi & 0x3f) == 0 {
-                self.check_cancel()?;
-            }
-            let row = match op {
-                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
-                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
-            };
-            let Ok(doc_id) = u32::try_from(id.sequence) else {
-                return self.fts_scan_fallback_u64(
-                    table,
-                    table_def,
-                    columns,
-                    query,
-                    within,
-                    limit,
-                    include_ties,
-                );
-            };
-            extract_title_body_into(row, columns, &mut title, &mut body);
-            eph.insert_doc_for_query_bounded(
-                doc_id,
-                &title,
-                &body,
-                &filter,
-                &mut scratch,
-                &mut approx_bytes,
-                max_bytes,
-            )?;
+        let live = self
+            .engine
+            .fts
+            .get(index)
+            .ok_or_else(|| not_covered(None))?;
+        let snap = live.snapshot().ok_or_else(|| not_covered(None))?;
+        if !snap.covers(read_ts) {
+            return Err(not_covered(Some(rizzdb_core::SnapshotInterval {
+                lower: snap.lower,
+                upper: snap.upper,
+            })));
         }
 
-        // All visible rows in `table` fit in `u32`, so projecting `within` to `u32` is exact.
-        let within_u32 = within.map(Candidates::to_u32);
-        if need_matched {
-            let res = eph.search(query, within_u32.as_ref(), limit, self.statement().get())?;
-            let top = res
-                .top_docs
-                .into_iter()
-                .map(|(d, s)| (RowId::new(u64::from(d)), s))
-                .collect();
-            Ok((
-                res.total_hits,
-                Candidates::from_u32(&res.matched),
-                top,
-                res.used_typo_fallback,
-            ))
-        } else {
+        let (own_bm, own_map) = self.own_fts_writes(table)?;
+        let dirty = snap.dirty_after(read_ts);
+
+        // Clean fast path: zero commits after `read_ts` and zero own writes.
+        if dirty.is_empty() && own_bm.is_empty() {
+            if need_matched {
+                let res = snap.search(query, within, limit, self.statement().get())?;
+                let top = res
+                    .top_docs
+                    .into_iter()
+                    .map(|(d, s)| (RowId::new(d), s))
+                    .collect();
+                return Ok((res.total_hits, res.matched, top, res.used_typo_fallback));
+            }
             let (total, top_docs, typo) = if include_ties {
-                eph.search_top_k_with_ties(
-                    query,
-                    within_u32.as_ref(),
-                    limit,
-                    self.statement().get(),
-                )?
+                snap.search_top_k_with_ties(query, within, limit, self.statement().get())?
             } else {
-                eph.search_top_k(query, within_u32.as_ref(), limit, self.statement().get())?
+                snap.search_top_k(query, within, limit, self.statement().get())?
             };
             let top = top_docs
                 .into_iter()
-                .map(|(d, s)| (RowId::new(u64::from(d)), s))
+                .map(|(d, s)| (RowId::new(d), s))
+                .collect();
+            return Ok((total, Candidates::new(), top, typo));
+        }
+
+        // Exact MVCC + own-write overlay over ONLY `affected = dirty ∪ own_bm` (64-bit RowIds).
+        let mut affected = dirty.clone();
+        affected.or_assign(&own_bm);
+        let mut overlay = FtsDelta::empty();
+        let mut scratch = FtsInsertScratch::default();
+        let mut title = String::new();
+        let mut body = String::new();
+
+        for (i, (&doc_id, opt_row)) in own_map.iter().enumerate() {
+            if (i & 0x3f) == 0 {
+                self.check_cancel()?;
+            }
+            if let Some(row) = opt_row {
+                extract_title_body_into(row, table_def, columns, &mut title, &mut body);
+                let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
+                overlay.insert_overlay_doc(doc_id, &doc);
+            }
+        }
+
+        let mut to_fetch = dirty;
+        to_fetch.and_not_assign(&own_bm);
+        if !to_fetch.is_empty() {
+            let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
+            let reader = self.reader_of(table);
+            let mut chunk = Vec::with_capacity(1_024.min(to_fetch.len() as usize));
+            let mut iter = to_fetch.iter();
+            loop {
+                chunk.clear();
+                for seq in iter.by_ref().take(1_024) {
+                    chunk.push(RowId::new(seq));
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                self.check_cancel()?;
+                let batch = reader
+                    .multi_get(
+                        read_ts,
+                        &chunk,
+                        Projection::Columns {
+                            def: table_def,
+                            columns: &unique_cols,
+                        },
+                    )?
+                    .into_batch()
+                    .expect("projected multi_get");
+                for (j, &row_id) in batch.row_ids.iter().enumerate() {
+                    if (j & 0x3f) == 0 {
+                        self.check_cancel()?;
+                    }
+                    title.clear();
+                    body.clear();
+                    if let Some(&col_idx) = pos_to_col.first() {
+                        append_column_text(&batch.columns[col_idx], j, &mut title);
+                    }
+                    for &col_idx in pos_to_col.iter().skip(1) {
+                        append_column_text(&batch.columns[col_idx], j, &mut body);
+                    }
+                    let doc = PreparedFtsDoc::from_text(&title, &body, &mut scratch);
+                    overlay.insert_overlay_doc(row_id.sequence, &doc);
+                }
+            }
+        }
+
+        if need_matched {
+            let res = snap.search_with_overlay(
+                query,
+                within,
+                limit,
+                &affected,
+                &overlay,
+                self.statement().get(),
+            )?;
+            let top = res
+                .top_docs
+                .into_iter()
+                .map(|(d, s)| (RowId::new(d), s))
+                .collect();
+            Ok((res.total_hits, res.matched, top, res.used_typo_fallback))
+        } else {
+            let (total, top_docs, typo) = if include_ties {
+                snap.search_top_k_with_ties_overlay(
+                    query,
+                    within,
+                    limit,
+                    &affected,
+                    &overlay,
+                    self.statement().get(),
+                )?
+            } else {
+                snap.search_top_k_with_overlay(
+                    query,
+                    within,
+                    limit,
+                    &affected,
+                    &overlay,
+                    self.statement().get(),
+                )?
+            };
+            let top = top_docs
+                .into_iter()
+                .map(|(d, s)| (RowId::new(d), s))
                 .collect();
             Ok((total, Candidates::new(), top, typo))
         }
     }
 
-    /// Snapshot-scan fallback supporting arbitrary 64-bit [`RowId`] sequences (`> u32::MAX`) via
-    /// dense local document IDs assigned only to query-matching documents under `max_build_bytes`.
-    #[allow(clippy::too_many_arguments)]
-    fn fts_scan_fallback_u64(
-        &self,
-        table: TableId,
-        table_def: &TableDef,
-        columns: &[ColumnId],
-        query: &str,
-        within: Option<&Candidates>,
-        limit: usize,
-        include_ties: bool,
-    ) -> Result<FtsExecOutput> {
-        let filter = rizzdb_index::fts::FtsQueryFilter::from_query(query);
-        if filter.is_empty() {
-            return Ok((0, Candidates::new(), Vec::new(), false));
-        }
-        let max_bytes = self.engine.fts.max_build_bytes();
-        let read_ts = self.snapshot.read_ts;
-        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
-        let mut eph = FtsIndex::new();
-        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-        let mut approx_bytes: usize = 0;
-        let mut title = String::new();
-        let mut body = String::new();
-        let mut local_to_row: Vec<RowId> = Vec::new();
-        let mut local_filter = within.map(|_| RoaringBitmap::new());
-
-        let mut push_doc = |row_id: RowId, t: &str, b: &str| -> Result<()> {
-            let local_id = u32::try_from(local_to_row.len()).map_err(|_| Error::InvalidQuery {
-                message: "snapshot FTS scan exceeded u32::MAX rows".to_owned(),
-            })?;
-            let matched = eph.insert_doc_for_query_bounded(
-                local_id,
-                t,
-                b,
-                &filter,
-                &mut scratch,
-                &mut approx_bytes,
-                max_bytes,
-            )?;
-            if matched {
-                approx_bytes = approx_bytes.saturating_add(std::mem::size_of::<RowId>() + 8);
-                if approx_bytes > max_bytes {
-                    return Err(Error::MemoryBudgetExceeded {
-                        used: approx_bytes,
-                        budget: max_bytes,
-                    });
-                }
-                local_to_row.push(row_id);
-                if let (Some(orig_within), Some(lf)) = (within, local_filter.as_mut())
-                    && orig_within.contains(row_id.sequence)
-                {
-                    lf.insert(local_id);
-                }
-            }
-            Ok(())
-        };
-
-        let reader = self.reader_of(table);
-        let mut cursor = reader.scan(
-            read_ts,
-            RowIdRange::all(),
-            Projection::Columns {
-                def: table_def,
-                columns: &unique_cols,
-            },
-            &[],
-        )?;
-        loop {
-            self.check_cancel()?;
-            let chunk = cursor.next_chunk(4_096)?;
-            let batch = chunk
-                .fetched
-                .into_batch()
-                .expect("a projected read gives a batch");
-            for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                if (j & 0x3f) == 0 {
-                    self.check_cancel()?;
-                }
-                if self.writes.contains_key(&(table, row_id)) {
-                    continue;
-                }
-                title.clear();
-                body.clear();
-                if let Some(&col_idx) = pos_to_col.first() {
-                    append_column_text(&batch.columns[col_idx], j, &mut title);
-                }
-                for &col_idx in pos_to_col.iter().skip(1) {
-                    append_column_text(&batch.columns[col_idx], j, &mut body);
-                }
-                push_doc(row_id, &title, &body)?;
-            }
-            if !chunk.more {
-                break;
-            }
-        }
-        for (wi, ((_, row_id), op)) in self
-            .writes
-            .range((table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == table)
-            .enumerate()
-        {
-            if (wi & 0x3f) == 0 {
-                self.check_cancel()?;
-            }
-            let row = match op {
-                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
-                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
-            };
-            extract_title_body_into(row, columns, &mut title, &mut body);
-            push_doc(*row_id, &title, &body)?;
-        }
-
-        if include_ties {
-            let (total, top_docs, typo) = eph.search_top_k_with_ties(
-                query,
-                local_filter.as_ref(),
-                limit,
-                self.statement().get(),
-            )?;
-            let top = top_docs
-                .into_iter()
-                .map(|(local_id, s)| (local_to_row[local_id as usize], s))
-                .collect();
-            return Ok((total, Candidates::new(), top, typo));
-        }
-
-        let res = eph.search(query, local_filter.as_ref(), limit, self.statement().get())?;
-        let mut matched = Candidates::new();
-        for local_id in res.matched.iter() {
-            matched.insert(local_to_row[local_id as usize].sequence);
-        }
-        let top = res
-            .top_docs
-            .into_iter()
-            .map(|(local_id, s)| (local_to_row[local_id as usize], s))
-            .collect();
-        Ok((res.total_hits, matched, top, res.used_typo_fallback))
-    }
-
-    /// Executes an exact MVCC + own-writes FTS query against `live` (using the fast path when no
-    /// commits landed after `read_ts` and no own writes exist, the incremental overlay when recent
-    /// commits or own writes exist, or the snapshot-scan fallback while building / for ancient
-    /// snapshots / > `u32::MAX` row IDs).
-    #[allow(clippy::too_many_arguments)]
-    fn fts_exec_snapshot(
-        &self,
-        live: Option<&Arc<LiveFts>>,
-        table: TableId,
-        table_def: &TableDef,
-        columns: &[ColumnId],
-        query: &str,
-        within: Option<&Candidates>,
-        limit: usize,
-        need_matched: bool,
-        include_ties: bool,
-    ) -> Result<FtsExecOutput> {
-        let Some(live) = live else {
-            return self.fts_scan_fallback(
-                table,
-                table_def,
-                columns,
-                query,
-                within,
-                limit,
-                need_matched,
-                include_ties,
-            );
-        };
-        let read_ts = self.snapshot.read_ts;
-        let (own_bm, own_has_u64, own_map) = self.own_fts_writes(table);
-        if own_has_u64 {
-            return self.fts_scan_fallback(
-                table,
-                table_def,
-                columns,
-                query,
-                within,
-                limit,
-                need_matched,
-                include_ties,
-            );
-        }
-
-        // Convert `within` to `u32` lazily only on the live `u32` index path (where
-        // `!state.has_u64_row_ids && !own_has_u64` guarantees every table row fits in `u32`).
-        let mut within_u32_cache: Option<Option<RoaringBitmap>> = None;
-        let max_bytes = self.engine.fts.max_build_bytes();
-        let mut approx_bytes: usize = 0;
-        let mut affected = RoaringBitmap::new();
-        let mut overlay = FtsIndex::new();
-        let mut own_inserted = false;
-        let (unique_cols, pos_to_col) = dedup_fts_columns(columns);
-        let mut scratch = rizzdb_index::fts::FtsInsertScratch::default();
-        let mut title = String::new();
-        let mut body = String::new();
-
-        loop {
-            self.check_cancel()?;
-            let missing_dirty = {
-                let state = live.read_state();
-                if state.uses_scan_fallback() || state.has_u64_row_ids {
-                    drop(state);
-                    return self.fts_scan_fallback(
-                        table,
-                        table_def,
-                        columns,
-                        query,
-                        within,
-                        limit,
-                        need_matched,
-                        include_ties,
-                    );
-                }
-                let Some(dirty) = state.dirty_after(read_ts.get()) else {
-                    drop(state);
-                    return self.fts_scan_fallback(
-                        table,
-                        table_def,
-                        columns,
-                        query,
-                        within,
-                        limit,
-                        need_matched,
-                        include_ties,
-                    );
-                };
-
-                let within_u32 = within_u32_cache
-                    .get_or_insert_with(|| within.map(Candidates::to_u32))
-                    .as_ref();
-
-                // Fast path: clean index with zero commits after `read_ts` and zero own writes.
-                if dirty.is_empty() && own_bm.is_empty() {
-                    if need_matched {
-                        let res =
-                            state
-                                .index
-                                .search(query, within_u32, limit, self.statement().get())?;
-                        let top = res
-                            .top_docs
-                            .into_iter()
-                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
-                            .collect();
-                        return Ok((
-                            res.total_hits,
-                            Candidates::from_u32(&res.matched),
-                            top,
-                            res.used_typo_fallback,
-                        ));
-                    } else {
-                        let (total, top_docs, typo) = if include_ties {
-                            state.index.search_top_k_with_ties(
-                                query,
-                                within_u32,
-                                limit,
-                                self.statement().get(),
-                            )?
-                        } else {
-                            state.index.search_top_k(
-                                query,
-                                within_u32,
-                                limit,
-                                self.statement().get(),
-                            )?
-                        };
-                        let top = top_docs
-                            .into_iter()
-                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
-                            .collect();
-                        return Ok((total, Candidates::new(), top, typo));
-                    }
-                }
-
-                // Check if all dirty docs and own writes are already materialized in `overlay`.
-                let mut needed = dirty;
-                needed |= &own_bm;
-                if own_inserted && needed.is_subset(&affected) {
-                    if need_matched {
-                        let res = state.index.search_with_overlay(
-                            query,
-                            within_u32,
-                            limit,
-                            &affected,
-                            &overlay,
-                            self.statement().get(),
-                        )?;
-                        let top = res
-                            .top_docs
-                            .into_iter()
-                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
-                            .collect();
-                        return Ok((
-                            res.total_hits,
-                            Candidates::from_u32(&res.matched),
-                            top,
-                            res.used_typo_fallback,
-                        ));
-                    } else {
-                        let (total, top_docs, typo) = if include_ties {
-                            state.index.search_top_k_with_ties_overlay(
-                                query,
-                                within_u32,
-                                limit,
-                                &affected,
-                                &overlay,
-                                self.statement().get(),
-                            )?
-                        } else {
-                            state.index.search_top_k_with_overlay(
-                                query,
-                                within_u32,
-                                limit,
-                                &affected,
-                                &overlay,
-                                self.statement().get(),
-                            )?
-                        };
-                        let top = top_docs
-                            .into_iter()
-                            .map(|(d, s)| (RowId::new(u64::from(d)), s))
-                            .collect();
-                        return Ok((total, Candidates::new(), top, typo));
-                    }
-                }
-
-                // Compute newly dirty committed docs to fetch outside `live.inner` lock.
-                let mut to_fetch_bm = &needed - &affected;
-                to_fetch_bm -= &own_bm;
-                affected |= &needed;
-                to_fetch_bm
-            };
-
-            if !own_inserted {
-                for (i, (&doc_id, opt_row)) in own_map.iter().enumerate() {
-                    if (i & 0x3f) == 0 {
-                        self.check_cancel()?;
-                    }
-                    if let Some(row) = opt_row {
-                        extract_title_body_into(row, columns, &mut title, &mut body);
-                        approx_bytes = approx_bytes
-                            .saturating_add(title.len())
-                            .saturating_add(body.len())
-                            .saturating_add(128);
-                        if approx_bytes > max_bytes {
-                            return self.fts_scan_fallback(
-                                table,
-                                table_def,
-                                columns,
-                                query,
-                                within,
-                                limit,
-                                need_matched,
-                                include_ties,
-                            );
-                        }
-                        overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
-                    }
-                }
-                own_inserted = true;
-            }
-
-            if !missing_dirty.is_empty() {
-                let reader = self.reader_of(table);
-                let mut chunk = Vec::with_capacity(1_024.min(missing_dirty.len() as usize));
-                let mut iter = missing_dirty.iter();
-                loop {
-                    chunk.clear();
-                    for d in iter.by_ref().take(1_024) {
-                        chunk.push(RowId::new(u64::from(d)));
-                    }
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    self.check_cancel()?;
-                    let batch = reader
-                        .multi_get(
-                            read_ts,
-                            &chunk,
-                            Projection::Columns {
-                                def: table_def,
-                                columns: &unique_cols,
-                            },
-                        )?
-                        .into_batch()
-                        .expect("projected multi_get");
-                    for (j, &row_id) in batch.row_ids.iter().enumerate() {
-                        if (j & 0x3f) == 0 {
-                            self.check_cancel()?;
-                        }
-                        if let Ok(doc_id) = u32::try_from(row_id.sequence) {
-                            title.clear();
-                            body.clear();
-                            if let Some(&col_idx) = pos_to_col.first() {
-                                append_column_text(&batch.columns[col_idx], j, &mut title);
-                            }
-                            for &col_idx in pos_to_col.iter().skip(1) {
-                                append_column_text(&batch.columns[col_idx], j, &mut body);
-                            }
-                            approx_bytes = approx_bytes
-                                .saturating_add(title.len())
-                                .saturating_add(body.len())
-                                .saturating_add(128);
-                            if approx_bytes > max_bytes {
-                                return self.fts_scan_fallback(
-                                    table,
-                                    table_def,
-                                    columns,
-                                    query,
-                                    within,
-                                    limit,
-                                    need_matched,
-                                    include_ties,
-                                );
-                            }
-                            overlay.insert_doc_with_scratch(doc_id, &title, &body, &mut scratch);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Searches the `FULLTEXT` index `index_name` from a transaction: returns the exact match
     /// set and up to `limit` BM25-ranked rows visible at the snapshot (with uncommitted own
-    /// writes overlaid and rows conformed to the snapshot's schema). With `within`, only those
-    /// documents (64-bit row sequences) match: ranked search inside a facet query's rows.
+    /// writes overlaid and rows conformed to the snapshot's schema).
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
-    /// index, `SnapshotTooOld` if the snapshot expired, `StorageCorrupted` if the persisted `.fts`
-    /// segment is corrupted, and storage read errors.
+    /// `InvalidQuery`, `Unsupported`, `NotCovered`, `SnapshotTooOld`, `StorageCorrupted`, or
+    /// storage read errors.
     pub fn fts_search(
         &self,
         index_name: &str,
@@ -1670,21 +2854,8 @@ impl crate::Txn<'_> {
         let columns = def.fulltext_columns().to_vec();
         self.guarded(Some(table), || {
             let table_def = self.table_def_unguarded(table)?;
-            let live = if self.is_staged_index(idx_id) {
-                None
-            } else {
-                self.engine.fts.get(idx_id)
-            };
             let (total_hits, matched, top_docs, used_typo_fallback) = self.fts_exec_snapshot(
-                live.as_ref(),
-                table,
-                &table_def,
-                &columns,
-                query,
-                within,
-                limit,
-                true,
-                false,
+                idx_id, table, &table_def, &columns, query, within, limit, true, false,
             )?;
 
             let mut hits = FtsHits {
@@ -1699,11 +2870,10 @@ impl crate::Txn<'_> {
                 return Ok(hits);
             }
 
-            // Hydrate top-K rows: prefer uncommitted own writes, batch-fetch committed rows and
-            // conform them to the snapshot's schema (ADD/DROP COLUMN defaults).
+            let (_, own_map) = self.own_fts_writes(table)?;
             let mut sorted_ids: Vec<RowId> = top_docs
                 .iter()
-                .filter_map(|&(id, _)| (!self.writes.contains_key(&(table, id))).then_some(id))
+                .filter_map(|&(id, _)| (!own_map.contains_key(&id.sequence)).then_some(id))
                 .collect();
             sorted_ids.sort_unstable();
             sorted_ids.dedup();
@@ -1719,15 +2889,10 @@ impl crate::Txn<'_> {
                     .collect()
             };
             for (id, score) in top_docs {
-                if let Some(op) = self.writes.get(&(table, id)) {
-                    match op {
-                        WriteOp::Insert(row)
-                        | WriteOp::Update(row, _)
-                        | WriteOp::Patch(row, ..) => {
-                            hits.rows.push((score, row.clone()));
-                            hits.ids.push(id);
-                        }
-                        WriteOp::Delete(..) | WriteOp::Cancelled => {}
+                if let Some(opt_row) = own_map.get(&id.sequence) {
+                    if let Some(row) = opt_row {
+                        hits.rows.push((score, row.clone()));
+                        hits.ids.push(id);
                     }
                 } else if let Some(row) = by_id.get(&id) {
                     hits.rows.push((score, row.clone()));
@@ -1739,14 +2904,11 @@ impl crate::Txn<'_> {
     }
 
     /// Returns up to `limit` BM25-ranked `(RowId, score)` pairs from the `FULLTEXT` index
-    /// `index_name` restricted to `within` at the transaction's snapshot (with uncommitted own
-    /// writes overlaid), without fetching row payloads from table storage or cloning the full
-    /// match bitmap on the clean path.
+    /// `index_name` restricted to `within` at the transaction's snapshot.
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
-    /// index, `SnapshotTooOld` if the snapshot expired, `StorageCorrupted` on corrupt `.fts`, and
+    /// `InvalidQuery`, `Unsupported`, `NotCovered`, `SnapshotTooOld`, `StorageCorrupted`, or
     /// catalog/storage errors.
     pub fn fts_rank_scored(
         &self,
@@ -1759,8 +2921,7 @@ impl crate::Txn<'_> {
     }
 
     /// Like [`Self::fts_rank_scored`], retaining every row whose BM25 score ties the `limit`-th
-    /// highest score so callers can resolve trailing `ORDER BY` tie-breakers without materializing
-    /// lower-scoring matches.
+    /// highest score.
     ///
     /// # Errors
     ///
@@ -1801,13 +2962,8 @@ impl crate::Txn<'_> {
         let columns = def.fulltext_columns().to_vec();
         self.guarded(Some(table), || {
             let table_def = self.table_def_unguarded(table)?;
-            let live = if self.is_staged_index(idx_id) {
-                None
-            } else {
-                self.engine.fts.get(idx_id)
-            };
             let (_, _, top_docs, _) = self.fts_exec_snapshot(
-                live.as_ref(),
+                idx_id,
                 table,
                 &table_def,
                 &columns,
@@ -1826,8 +2982,7 @@ impl crate::Txn<'_> {
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` if `index_name` does not exist, `Unsupported` if it is not a fulltext
-    /// index, `SnapshotTooOld`, and catalog/storage errors.
+    /// As [`Self::fts_rank_scored`].
     pub fn fts_rank(
         &self,
         index_name: &str,

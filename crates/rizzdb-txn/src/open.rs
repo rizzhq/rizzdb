@@ -54,6 +54,7 @@ impl EngineInner {
         recovered: rizzdb_index::recovery::Recovered,
         recovered_bitmaps: Vec<crate::bitmap_segments::RecoveredBitmapLive>,
         recovered_json_bitmaps: Vec<crate::json_bitmap::RecoveredJsonBitmapLive>,
+        recovered_fts: Vec<crate::fts::RecoveredFtsLive>,
     ) -> Self {
         let rizzdb_index::recovery::Recovered {
             states,
@@ -410,7 +411,16 @@ impl EngineInner {
                 store.install_recovered(recovered_bitmaps);
                 store
             },
-            fts: crate::fts::FtsStore::with_budget(memory_budget),
+            fts: {
+                let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter(
+                    lsm_env.cache.clone(),
+                ));
+                let delta_cap =
+                    crate::fts::fts_max_delta_bytes(memtable_bytes, memory_budget as u64);
+                let store = crate::fts::FtsStore::new(cache, delta_cap);
+                store.install_recovered(recovered_fts);
+                store
+            },
             json_bitmaps: {
                 let cache = std::sync::Arc::new(crate::bitmap_segments::BlockCacheAdapter(
                     lsm_env.cache.clone(),

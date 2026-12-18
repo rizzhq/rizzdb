@@ -13,6 +13,7 @@ pub mod bitmap;
 pub mod cache;
 pub mod delta;
 pub mod eval;
+pub mod fulltext;
 pub mod json_bitmap;
 pub mod merge;
 

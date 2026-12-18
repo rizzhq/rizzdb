@@ -2858,7 +2858,7 @@ impl HistoryTarget for Model {
         query: &str,
         _limit: usize,
     ) -> Result<Vec<RowId>, Error> {
-        txn.fts_check(self, ITEMS_FTS)?;
+        txn.fts_check(self, items, ITEMS_FTS)?;
         Ok(txn
             .scan(self, items)?
             .into_iter()

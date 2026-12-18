@@ -43,13 +43,10 @@ impl EngineInner {
         CommitFence::enter_ddl(self)
     }
 
-    /// Removes a dropped FTS index from memory and, while the engine is open, deletes its sidecar
-    /// files under [`CloseState::gate`](crate::close::CloseState) so sidecar I/O cannot race
-    /// `Engine::close()`.
+    /// Removes a dropped FTS index from memory (its `.seg` files are retired through the manifest
+    /// at the next checkpoint, `ADR-0083`).
     pub(crate) fn remove_fts_index(&self, id: IndexId) {
-        let gate = self.close.enter().ok();
-        self.fts
-            .remove_index(id, gate.as_ref().map(|_| self.vfs.as_ref()));
+        self.fts.remove(id);
     }
 
     /// Removes a dropped JSON bitmap index from memory (its `.seg` files are retired through the

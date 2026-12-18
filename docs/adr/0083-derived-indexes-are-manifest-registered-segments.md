@@ -3,7 +3,7 @@ id: ADR-0083
 title: "Derived indexes are manifest-registered segments with signed deltas"
 status: accepted
 created: 2026-12-15
-issues: [ISS-jcnp, ISS-kjhz]
+issues: [ISS-jcnp, ISS-kjhz, ISS-wwe3]
 ---
 
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
@@ -111,4 +111,25 @@ Concrete storage, cache, and concurrency contracts adopted across all derived-in
 - **LSM GC coordination:** `cap_gc_horizon` caps LSM GC at `min(replay_from)` across all live
   segmented indexes, and maintenance unblocks stalled GC horizons by flushing or emitting
   `RaiseReplayFrom`.
+
+### 2026-12-18, ISS-wwe3
+
+Full-text segment layout and query/lifecycle contracts (`IndexSegmentFamily::Fulltext = 2`):
+
+- **64-bit row identity & segment layout (`rizzdb-index`):** Every posting, position list,
+  document-length block, deleted-doc bitmap, and dirty-row set uses full 64-bit `RowId`
+  (`PostingList64`, `PositionList64`, `Roaring64`). Segments reuse `FileKind::IndexSegment`
+  (`RZSEG\0\0\x01` header + 48-byte `RZSF` CRC-32C footer) with 128-term front-coded CRC-32C
+  dictionary blocks, 1024-bit per-block Bloom filters, lazy per-term posting/position blobs, and
+  chunked `DocLenBlock::{Dense,Sparse}` blocks carrying 128-doc `sub_min_dl` bounds for exact
+  64-bit Block-Max WAND. All decoded blocks share `SegmentCache` (`BlockCache`).
+- **Signed multi-layer evaluation & BM25 statistics:** Queries read a wait-free `FtsSnapshot`
+  combining `base + deltas + frozen + active`. Corpus `doc_count` and `total_doc_len` are summed
+  across layers (`i64` signed deltas in delta segments/memtables); newer layers mask older layers
+  via `written_docs` / `deleted` bitmaps so BM25 scoring, 2× title boost, prefix (`0.75×`), typo
+  (`0.55×`), and phrase queries match single-layer semantics bit-for-bit.
+- **No size cap and no silent table-scan fallback:** The legacy 1 GiB `.fts` file cap and
+  `scan_fallback` table-scan mode are removed. Initial base builds and streaming k-way segment
+  merges spill/stream without holding the corpus in memory; dropped or unavailable indexes return
+  `Error::NotCovered` instead of silently scanning the base table.
 
