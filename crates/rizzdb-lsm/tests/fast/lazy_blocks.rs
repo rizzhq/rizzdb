@@ -352,9 +352,11 @@ fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
         lazy.value(i).unwrap();
     }
     assert!(lazy.charge() > one, "decodes grow the charge");
-    assert_eq!(cache.stats().bytes, one, "reconciled at the next get");
+    let s = cache.stats();
+    assert_eq!(s.bytes - s.meta_bytes, one, "reconciled at the next get");
     pointed.block(0).unwrap();
-    assert_eq!(cache.stats().bytes, lazy.charge());
+    let s = cache.stats();
+    assert_eq!(s.bytes - s.meta_bytes, lazy.charge());
 }
 
 /// An isolated cursor (a compaction's input) hands out each put's stored bytes: they are the

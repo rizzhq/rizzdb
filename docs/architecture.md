@@ -277,7 +277,10 @@ soon as all requested projected columns are resolved against a base row version.
 
 - **Row, Key, and Ordered-Index Runs ([ADR-0014](adr/0014-lsm-row-store.md)):**
   16 KiB data blocks with key-prefix compression + LZ4 (Format 3) or tuple-prefix + zigzag delta +
-  LZ4 (Format 4), per-block CRC-32C trailers, and per-run XXH64 Bloom filters (10 bits/key).
+  LZ4 (Format 4), per-block CRC-32C trailers, and per-run XXH64 Bloom filters (10 bits/key). Block
+  indexes, Bloom filters, and format-2 group directories are served through `BlockCache` (evictable
+  under the cache budget with per-section CRC-32C verification on reload), leaving only O(1)
+  pinned descriptor state per open run.
 - **Column-Primary Runs (Format 2, [ADR-0015](adr/0015-column-primary-tables.md),
   [ADR-0034](adr/0034-column-run-format-v2-and-no-merge-scan.md)):**
   Organize `Tree::Rows` into row groups with per-column zone maps (min/max/nullability) so scans

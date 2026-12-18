@@ -677,10 +677,10 @@ impl Levels {
     pub fn versions(&self, key: &[u8], hash: u64) -> Result<Vec<(Timestamp, Option<RunValue>)>> {
         let mut out = Vec::new();
         let mut collect = |run: &Arc<RunHandle>| -> Result<()> {
-            if !run.may_contain(key, hash) {
+            if !run.may_contain(key, hash)? {
                 return Ok(());
             }
-            if !run.groups().is_empty() {
+            if run.is_grouped() {
                 // Read format 2 via the point path rather than a cursor that would rebuild the
                 // key's group.
                 out.extend(run.versions_of(key)?);

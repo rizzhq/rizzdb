@@ -168,7 +168,7 @@ proptest! {
                 let last = keys.sequences[n - 1];
                 prop_assert!(keys.sequences[max_entries - 1..].iter().all(|s| *s == last));
             }
-            let zones = h.zones(b).unwrap();
+            let zones = h.zones(b).unwrap().unwrap();
             let mut z = 0;
             for (c, spec) in specs().iter().enumerate() {
                 let col = raw.decode_column(c, *spec, None).unwrap();

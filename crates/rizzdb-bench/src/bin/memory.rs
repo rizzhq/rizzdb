@@ -174,7 +174,7 @@ fn cursor_groups(engine: &Engine, table: TableId) -> i128 {
     let (Ok(runs), Some(status)) = (engine.lsm_row_runs(table), engine.lsm_status(table)) else {
         return 0;
     };
-    if runs.iter().all(|r| r.groups().is_empty()) {
+    if runs.iter().all(|r| !r.is_grouped()) {
         return 0;
     }
     let walk = |run: &std::sync::Arc<rizzdb_lsm::RunHandle>| {

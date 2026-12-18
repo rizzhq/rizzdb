@@ -546,7 +546,7 @@ fn assert_directory_exact(e: &Engine, t: TableId, at: &str) -> (usize, usize) {
         let rizzdb_lsm::colblock::BlockFormat::Columns(specs) = run.format() else {
             panic!("{at}: an entries run in a column-primary row tree");
         };
-        for (i, m) in run.groups().iter().enumerate() {
+        for (i, m) in run.groups().unwrap().iter().enumerate() {
             let block = run.read_block(i).unwrap();
             let g = block.column_block().expect("a row group");
             assert_eq!(&g.recomputed_meta(specs, m), m, "{at}: group {i}");
@@ -668,7 +668,7 @@ fn rowid_range_across_a_continuation() {
         .lsm_row_runs(t)
         .unwrap()
         .iter()
-        .flat_map(|r| r.groups().to_vec())
+        .flat_map(|r| r.groups().unwrap().to_vec())
         .filter(|m| m.continued)
         .count();
     assert!(continued >= 2, "{continued} continued groups");

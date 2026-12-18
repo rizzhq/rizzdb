@@ -518,15 +518,15 @@ impl LsmColumnScan {
         for runs in run_sources {
             if specs.is_some() {
                 debug_assert!(
-                    runs.iter().all(|r| !r.groups().is_empty()),
+                    runs.iter().all(|r| r.is_grouped()),
                     "a column-primary table's row runs are format 2"
                 );
-                stats.scan.groups_total +=
-                    runs.iter().map(|r| r.groups().len() as u64).sum::<u64>();
+                stats.scan.groups_total += runs.iter().map(|r| r.group_count() as u64).sum::<u64>();
                 sources.push(Source::Groups(GroupSource {
                     runs,
                     run: 0,
                     g: 0,
+                    dir: None,
                     loaded: None,
                     pos: 0,
                     hinted: (0, 0),
@@ -625,7 +625,7 @@ impl LsmColumnScan {
                 e.keep = e.runs.first().is_some_and(|r| r.scan_keeps(table_bytes));
             }
         }
-        let keep = scan.keep_chunks();
+        let keep = scan.keep_chunks()?;
         for s in &mut scan.sources {
             if let Source::Groups(g) = s {
                 g.keep = keep;
@@ -655,8 +655,8 @@ impl LsmColumnScan {
     // ----- heads ----------------------------------------------------------------------
 
     /// Source `i`'s head sequence, `None` at its end.
-    fn head(&self, i: usize) -> Result<Option<u64>> {
-        Ok(match &self.sources[i] {
+    fn head(&mut self, i: usize) -> Result<Option<u64>> {
+        Ok(match &mut self.sources[i] {
             Source::Mem(m) => m.current.map(|(s, _, _)| s),
             Source::Entries(e) => return e.head_seq(),
             Source::Groups(g) => return g.head(),
@@ -1255,7 +1255,7 @@ impl ColumnChunks for LsmColumnScan {
                     continue;
                 }
             }
-            if holders.len() > 1 || !format2 || self.continued_head(i, s) {
+            if holders.len() > 1 || !format2 || self.continued_head(i, s)? {
                 self.merge(s, &mut out)?;
                 examined += 1;
                 last = Some(s);
@@ -1269,8 +1269,11 @@ impl ColumnChunks for LsmColumnScan {
             // Step 3: a boundary group isolated below `b`.
             let at_boundary = matches!(&self.sources[i], Source::Groups(g) if g.loaded.is_none());
             if at_boundary {
-                let meta_last = match &self.sources[i] {
-                    Source::Groups(g) => g.runs[g.run].groups()[g.g].last_seq,
+                let meta_last = match &mut self.sources[i] {
+                    Source::Groups(g) => {
+                        let gi = g.g;
+                        g.current_dir()?.expect("dir for active group")[gi].last_seq
+                    }
                     _ => unreachable!(),
                 };
                 if self.try_skip(i, b)? {

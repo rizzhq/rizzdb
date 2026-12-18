@@ -457,17 +457,17 @@ impl MergeCursor {
         let hash = key_hash(prefix);
         let mut sources: Vec<Source> = mems.iter().map(|m| Source::Mem(m.cursor(from))).collect();
         for run in levels.level(0) {
-            if run.may_contain_prefix(prefix, hash) {
+            if run.may_contain_prefix(prefix, hash)? {
                 sources.push(Source::Run(run_cursor(run.clone(), from)?));
             }
         }
         for l in 1..LEVELS {
-            let runs: Vec<Arc<RunHandle>> = levels
-                .level(l)
-                .iter()
-                .filter(|r| r.may_contain_prefix(prefix, hash))
-                .cloned()
-                .collect();
+            let mut runs = Vec::new();
+            for r in levels.level(l) {
+                if r.may_contain_prefix(prefix, hash)? {
+                    runs.push(r.clone());
+                }
+            }
             if !runs.is_empty() {
                 sources.push(Source::Level(LevelCursor::new(runs, from)?));
             }
@@ -1151,26 +1151,41 @@ fn cmp_row_key(k: &[u8], s: u64) -> std::cmp::Ordering {
     }
 }
 
-/// Probes `run` for sequence `s` from its group cursor `g` (advanced; the keys ascend).
-fn probe(run: &RunHandle, g: &mut usize, s: u64, at: Timestamp, slots: &[usize]) -> Probe {
-    let groups = run.groups();
-    if groups.is_empty() {
+/// Probes `run` for sequence `s` from its group cursor `g` (advanced; the keys ascend), lazily
+/// loading and reusing `dir_slot` once per touched run.
+fn probe(
+    run: &RunHandle,
+    dir_slot: &mut Option<Arc<crate::run::GroupDir>>,
+    g: &mut usize,
+    s: u64,
+    at: Timestamp,
+    slots: &[usize],
+) -> Result<Probe> {
+    if !run.is_grouped() {
         // A run without groups (entries-format): use the per-key path.
-        return Probe::PerKey;
+        return Ok(Probe::PerKey);
     }
+    if cmp_row_key(&run.props().min_key, s).is_gt() || cmp_row_key(&run.props().max_key, s).is_lt()
+    {
+        return Ok(Probe::Absent);
+    }
+    let groups = match dir_slot {
+        Some(dir) => dir,
+        None => dir_slot.insert(run.groups()?),
+    };
     while *g < groups.len() && groups[*g].last_seq < s {
         *g += 1;
     }
     // A sequence between two groups' ranges, or past the last, has no entry in the run.
     let Some(m) = groups.get(*g).filter(|m| m.first_seq <= s) else {
-        return Probe::Absent;
+        return Ok(Probe::Absent);
     };
     // Dense implies clean (one put per sequence, no continuation).
     if m.dense() && m.max_ts <= at && slots.iter().all(|c| *c < usize::from(m.slots)) {
         let p = u32::try_from(s - m.first_seq).expect("a group's entries fit u32");
-        Probe::Gather(*g, p)
+        Ok(Probe::Gather(*g, p))
     } else {
-        Probe::PerKey
+        Ok(Probe::PerKey)
     }
 }
 
@@ -1207,7 +1222,7 @@ pub fn multi_point_read_columns(
         "multi_point_read_columns sequences strictly ascending"
     );
     assert_eq!(slots.len(), types.len(), "a type per slot");
-    if !levels.runs().any(|(_, r)| !r.groups().is_empty()) {
+    if !levels.runs().any(|(_, r)| r.is_grouped()) {
         // Entries runs (or memtables only): append projected columns directly from lazy row
         // bytes without materializing an intermediate `Row` per hit.
         let keys: Vec<[u8; 8]> = seqs.iter().map(|s| row_key(*s)).collect();
@@ -1284,8 +1299,10 @@ pub fn multi_point_read_columns(
     let mems: Vec<&Mem<'_>> = mems.iter().filter(|m| !m.is_empty()).collect();
     let l0 = levels.level(0);
     let mut l0_groups = vec![0usize; l0.len()];
-    // Per deeper level: the covering run's index and its group cursor.
+    let mut l0_dirs: Vec<Option<Arc<crate::run::GroupDir>>> = vec![None; l0.len()];
+    // Per deeper level: the covering run's index, its group cursor, and its hoisted directory.
     let mut deep = [(0usize, 0usize); LEVELS];
+    let mut deep_dirs: [Option<Arc<crate::run::GroupDir>>; LEVELS] = std::array::from_fn(|_| None);
     let mut is_gathered = vec![false; seqs.len()];
     // The entries found per key (memtables, then the per-key path), by key index.
     let mut found_at: Vec<(usize, Timestamp, Option<RunValue>)> = Vec::new();
@@ -1308,7 +1325,7 @@ pub fn multi_point_read_columns(
         // deeper level and its run's index).
         let mut decided: Option<(&Arc<RunHandle>, Probe, usize, Option<usize>)> = None;
         for (r, run) in l0.iter().enumerate() {
-            match probe(run, &mut l0_groups[r], s, at, slots) {
+            match probe(run, &mut l0_dirs[r], &mut l0_groups[r], s, at, slots)? {
                 Probe::Absent => {}
                 other => {
                     decided = Some((run, other, r, None));
@@ -1326,6 +1343,7 @@ pub fn multi_point_read_columns(
                 }
                 if *ri != before {
                     *gi = 0;
+                    deep_dirs[l] = None;
                 }
                 let Some(run) = runs.get(*ri) else {
                     continue;
@@ -1333,7 +1351,7 @@ pub fn multi_point_read_columns(
                 if cmp_row_key(&run.props().min_key, s).is_gt() {
                     continue;
                 }
-                match probe(run, gi, s, at, slots) {
+                match probe(run, &mut deep_dirs[l], gi, s, at, slots)? {
                     Probe::Absent => {}
                     other => {
                         decided = Some((run, other, l, Some(*ri)));

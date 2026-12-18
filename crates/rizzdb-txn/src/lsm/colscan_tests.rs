@@ -803,7 +803,7 @@ fn slow_continued_sequence_is_merged_across_groups() {
     let runs = h.f.lsm.load().version.rows().level(0).to_vec();
     assert!(
         runs.iter()
-            .flat_map(|r| r.groups().to_vec())
+            .flat_map(|r| r.groups().unwrap().to_vec())
             .filter(|m| m.continued)
             .count()
             >= 4,
@@ -874,7 +874,10 @@ fn non_dense_clean_group_reads_its_sequences() {
     while h.f.lsm.prune(ts(h.now), 3).more {}
     while h.r.prune(ts(h.now), 3).more {}
     h.compact();
-    let groups = h.f.lsm.load().version.rows().level(1)[0].groups().to_vec();
+    let groups = h.f.lsm.load().version.rows().level(1)[0]
+        .groups()
+        .unwrap()
+        .to_vec();
     assert!(groups[0].clean && !groups[0].dense());
     let (rows, s) = counters(&h, ts(h.now), &[ColumnId::ZERO], &[], 1_000);
     assert_eq!(rows.len(), 24);
@@ -981,7 +984,10 @@ fn a_zone_excluded_continued_group_is_not_skipped() {
     }
     h.insert(1..3);
     h.flush();
-    let groups = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    let groups = h.f.lsm.load().version.rows().level(0)[0]
+        .groups()
+        .unwrap()
+        .to_vec();
     assert!(
         groups[0].continued && groups[0].first_seq == a && groups[0].last_seq == s,
         "{groups:?}"
@@ -1020,7 +1026,10 @@ fn a_group_ending_at_another_head_is_merged_there() {
     h.flush();
     let status = h.f.lsm.status();
     assert_eq!((status.row_runs[0], status.row_runs[1]), (1, 1));
-    let l0 = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    let l0 = h.f.lsm.load().version.rows().level(0)[0]
+        .groups()
+        .unwrap()
+        .to_vec();
     assert_eq!((l0[0].first_seq, l0[0].last_seq), (0, late[0]));
     let filter = long_text();
     let (rows, s) = counters(&h, ts(h.now), &KV, std::slice::from_ref(&filter), 1_000);
@@ -1044,7 +1053,10 @@ fn a_continued_single_sequence_group_is_merged_at_its_boundary() {
     }
     h.insert(1..3);
     h.flush();
-    let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    let g = h.f.lsm.load().version.rows().level(0)[0]
+        .groups()
+        .unwrap()
+        .to_vec();
     assert!(g[0].continued && g[0].first_seq == g[0].last_seq, "{g:?}");
     for t in 1..=h.now {
         let (rows, s1) = counters(&h, ts(t), &KV, &[], 1_000);
@@ -1067,7 +1079,10 @@ fn group_winners_are_gathered_into_their_rows_before_a_continuation() {
         h.commit(vec![put(seqs[5], row(5, v))]);
     }
     h.flush();
-    let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    let g = h.f.lsm.load().version.rows().level(0)[0]
+        .groups()
+        .unwrap()
+        .to_vec();
     assert!(g[0].continued, "{g:?}");
     let (rows, s) = counters(&h, ts(h.now), &KV, &[], 1_000);
     // (The rows equal the oracle's: `counters` checks it.)
@@ -1137,7 +1152,8 @@ fn checked(mut h: H) -> H {
     h.compact();
     let runs = h.f.lsm.load().version.rows().level(1).to_vec();
     assert_eq!(runs.len(), 1);
-    let g = &runs[0].groups()[0];
+    let groups = runs[0].groups().unwrap();
+    let g = &groups[0];
     assert!(g.dense() && g.entries == 3_000, "{g:?}");
     h
 }
@@ -1147,7 +1163,7 @@ fn chunk_bytes(h: &H, c: ChunkId) -> (Handle, Vec<u8>, std::ops::Range<usize>) {
     let run = h.f.lsm.load().version.rows().level(1)[0].clone();
     let file = h.f.vfs.open(run.name()).unwrap().read_all().unwrap();
     let at = usize::try_from(run.chunk_offset(0, c)).unwrap();
-    let len = run.groups()[0].chunk_range(c).len();
+    let len = run.groups().unwrap()[0].chunk_range(c).len();
     (run, file, at..at + len)
 }
 
@@ -1267,7 +1283,7 @@ fn scan_fuses_the_check_across_slices() {
     );
     // A dense group: no sequences chunk; the two slots read and checked structurally once.
     let len = |c| {
-        h.f.lsm.load().version.rows().level(1)[0].groups()[0]
+        h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0]
             .chunk_range(c)
             .len() as u64
     };
@@ -1380,7 +1396,7 @@ fn scan_rejects_a_chunk_that_fails_its_crc() {
 fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
     let h = kept_table(LsmConfig::standard().memory_budget);
     let len = |c| {
-        h.f.lsm.load().version.rows().level(1)[0].groups()[0]
+        h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0]
             .chunk_range(c)
             .len() as u64
     };
@@ -1410,7 +1426,7 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
     assert_eq!(h.f.env.cache.stats().inserts - before.inserts, 2);
     // A point read finds the scan's chunks.
     let misses = h.f.env.cache.stats().misses;
-    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq + 7);
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq + 7);
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
     assert_eq!(h.f.env.cache.stats().misses, misses);
 
@@ -1486,7 +1502,7 @@ fn a_kept_scan_rejects_a_corrupt_chunk_at_its_read() {
 fn cache_insert_runs_the_full_check() {
     let h = checked_table();
     plant_low_base(&h);
-    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq);
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq);
     let e = h.f.lsm.get(ts(h.now), id).unwrap_err();
     let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
         panic!("{e:?}")
@@ -1527,7 +1543,7 @@ fn dropped_stream_counts_live_fused_checks_as_abandoned() {
 fn cached_full_chunks_count_as_values_checked_cached() {
     let h = checked_table();
     // A point read fills the cache with the group's chunks it needs (both slots).
-    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq + 7);
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq + 7);
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
     let (results, s) = chunk_results(&h, &KV, &[]);
     assert_eq!(results.len(), 3);
@@ -1575,7 +1591,7 @@ fn cached_full_chunks_count_as_values_checked_cached() {
 #[test]
 fn a_cached_chunk_decoded_with_a_gap_counts_nothing() {
     let mut h = checked_table();
-    let first = h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq;
+    let first = h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq;
     assert!(h.f.lsm.get(ts(h.now), row_id(first + 7)).unwrap().is_some());
     h.commit(vec![put(first + 1_500, row(1_500, 2))]);
     let (results, s) = chunk_results(&h, &KV, &[]);
@@ -1623,7 +1639,7 @@ fn versioned_group(rows: i64, versions: u64, value: impl Fn(i64, u64) -> u64) ->
     h.compact();
     let runs = h.f.lsm.load().version.rows().level(1).to_vec();
     assert_eq!(runs.len(), 1);
-    let g = runs[0].groups().to_vec();
+    let g = runs[0].groups().unwrap().to_vec();
     assert_eq!(g.len(), 1);
     assert_eq!(
         u64::from(g[0].entries),
@@ -2082,7 +2098,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
             .rows()
             .level(0)
             .iter()
-            .flat_map(|r| r.groups().to_vec())
+            .flat_map(|r| r.groups().unwrap().to_vec())
             .collect();
     assert!(
         groups.iter().any(|m| !m.clean
@@ -2113,7 +2129,7 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
     use rizzdb_core::profile::{self, Counter};
     let reads = |n: u64| n + u64::from(cfg!(debug_assertions));
     let h = checked_table();
-    let first = h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq;
+    let first = h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq;
     let ids: Vec<RowId> = (0..40).map(|i| row_id(first + i * 70)).collect();
     let def = h.f.def.clone();
     let projection = Projection::Columns {
@@ -2303,7 +2319,7 @@ fn a_batch_over_groups_with_different_dictionaries() {
             .rows()
             .level(1)
             .iter()
-            .map(|r| r.groups().len())
+            .map(|r| r.groups().unwrap().len())
             .sum();
     assert_eq!(groups, 4);
     let all = assert_text_scans(&h);
@@ -2400,7 +2416,7 @@ fn slow_a_chunk_of_codes_ends_at_its_group() {
             .rows()
             .level(1)
             .iter()
-            .map(|r| r.groups().len())
+            .map(|r| r.groups().unwrap().len())
             .sum();
     assert_eq!(groups, 3);
     let coded = batches(&h, &KV, &[], 100_000);

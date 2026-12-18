@@ -8,7 +8,7 @@
 //! | Header (32 bytes) | File envelope (`RZRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 raw entries; 3 prefix+LZ4 entries, ADR-0014; 2 row groups, `crate::group`; 1 is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (0 unless `tree = 3`) \| 4 bytes 0 |
 //! | Data blocks | consecutive; each `payload ‖ count_and_flags: u32 ‖ crc: u32` with `crc = crc32c(payload ‖ count_and_flags)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
-//! | Filter block | [`BloomFilter`] |
+//! | Filter block | [`crate::bloom::BloomFilter`] |
 //! | Properties block | [`RunProps`] |
 //! | Directory block (format 2) | the row groups' directory ([`crate::group`]) |
 //! | Footer (64 bytes) | offsets and lengths of the three meta blocks, the directory's length (bytes 24–28; 0 for an entries run), `meta_crc`, `block_count`, `file_id`, `RZRF`, `footer_crc` |
@@ -24,8 +24,10 @@
 //! [`RESTART_INTERVAL`] entries, varint-encodes lengths/timestamps/owners (omitting the
 //! redundant owner on ordered-index puts), and LZ4-compresses blocks when smaller.
 //!
-//! The index, filter and properties stay in a [`RunHandle`] (pinned run metadata; the index as
-//! its bytes on disk, searched in place through its offset array). Every check failure is
+//! When a [`BlockCache`] is attached ([`RunHandle::with_cache`]), the handle pins only
+//! [`RunProps`] and constant-size section descriptors, reading the block index, Bloom filter,
+//! and format-2 group directory through the cache so they can be evicted under memory pressure
+//! (ADR-0014); standalone handles without a cache keep them pinned. Every check failure is
 //! [`Error::StorageCorrupted`] naming the file, the offset and the check; I/O failures stay
 //! [`Error::Io`].
 
@@ -37,11 +39,9 @@ use rizzdb_core::TableId;
 use rizzdb_log::VfsReadFile;
 use rizzdb_log::manifest::RunRef;
 
-use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
 use crate::colblock::BlockFormat;
 use crate::files::RunFiles;
-use crate::group::GroupMeta;
 
 mod block;
 mod cursor;
@@ -57,27 +57,25 @@ pub use format::*;
 pub use handle::*;
 pub use writer::*;
 
-/// An open run: the file's shared read handle and its pinned metadata (index, filter,
-/// properties). Immutable; shared by every root that names the run.
+/// An open run: the file's shared read handle, constant-size metadata descriptors, and
+/// properties. Immutable; shared by every root that names the run. When attached to a
+/// [`BlockCache`], its block index, Bloom filter, and group directory are read through the
+/// cache and evictable (ADR-0014).
 pub struct RunHandle {
     file: RunFile,
     name: String,
     run: RunRef,
     tree: Tree,
     table: TableId,
-    index: Index,
-    filter: BloomFilter,
     props: RunProps,
+    meta: handle::RunMetaLoc,
+    pinned: Option<handle::PinnedMeta>,
     retire: Option<Retire>,
     cache: Option<Arc<BlockCache>>,
     /// The data block format; for column runs, paired with the group directory.
     format: BlockFormat,
     /// Entries-format block encoding (`0` raw, `3` prefix+LZ4, `4` delta key/index+LZ4).
     entries_format: u8,
-    groups: Vec<GroupMeta>,
-    dir_bytes: usize,
-    /// Where the clusters of several groups lie (`None`: every group is one range).
-    clusters: Option<handle::Clusters>,
     /// Whether the underlying [`VfsReadFile`] executes `read_many` concurrently.
     parallel_reads: bool,
 }

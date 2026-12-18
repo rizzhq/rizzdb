@@ -2,7 +2,8 @@
 //! drop.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 use rizzdb_core::{Error, Result, TableId, Timestamp};
 use rizzdb_log::Vfs;
@@ -16,10 +17,141 @@ use super::{
 };
 use crate::bloom::BloomFilter;
 use crate::cache::BlockCache;
-use crate::colblock::{BlockFormat, Zone};
+use crate::colblock::{BlockFormat, ColumnSpec, Zone};
 use crate::files::RunFiles;
 use crate::group::{ChunkId, GroupMeta, decode_directory};
 use crate::key::{entry_cmp, row_sequence};
+
+/// Reserved `BlockCache` part tag for a run's block index (disjoint from entries block part `0`
+/// and column chunk parts `1..=3 + u16::MAX`).
+pub(super) const META_PART_INDEX: u32 = u32::MAX - 2;
+/// Reserved `BlockCache` part tag for a run's Bloom filter.
+pub(super) const META_PART_FILTER: u32 = u32::MAX - 1;
+/// Reserved `BlockCache` part tag for a format-2 run's group directory.
+pub(super) const META_PART_DIR: u32 = u32::MAX;
+
+/// Constant-size section descriptors always pinned on [`RunHandle`] so evicted metadata blocks
+/// can be reloaded and CRC-verified on demand (ADR-0014).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunMetaLoc {
+    pub(super) index_offset: u64,
+    pub(super) index_len: u32,
+    pub(super) index_crc: u32,
+    pub(super) block_count: usize,
+    pub(super) data_bytes: u64,
+    pub(super) filter_offset: u64,
+    pub(super) filter_len: u32,
+    pub(super) filter_crc: u32,
+    pub(super) dir_offset: u64,
+    pub(super) dir_len: u32,
+    pub(super) dir_crc: u32,
+    pub(super) grouped: bool,
+}
+
+/// Pinned run metadata kept only by standalone handles without an attached [`BlockCache`].
+pub(super) struct PinnedMeta {
+    pub(super) index: Arc<Index>,
+    pub(super) filter: Arc<BloomFilter>,
+    pub(super) dir: Option<Arc<GroupDir>>,
+}
+
+/// Decoded format-2 row-group directory and optional multi-group cluster layout (ADR-0034),
+/// cached in [`BlockCache`] when attached (ADR-0014).
+#[derive(Debug)]
+pub struct GroupDir {
+    groups: Box<[GroupMeta]>,
+    clusters: Option<Clusters>,
+    charge_bytes: u64,
+}
+
+impl GroupDir {
+    /// Shared empty group directory for non-grouped (entries-format) runs.
+    #[must_use]
+    pub fn empty() -> Arc<Self> {
+        static EMPTY: OnceLock<Arc<GroupDir>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| {
+            Arc::new(Self {
+                groups: Box::new([]),
+                clusters: None,
+                charge_bytes: 0,
+            })
+        }))
+    }
+
+    /// The decoded group metadata entries in order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[GroupMeta] {
+        &self.groups
+    }
+
+    /// The zone maps of group `i`, if present.
+    #[must_use]
+    pub fn zones(&self, i: usize) -> Option<&[Zone]> {
+        self.groups.get(i).map(|g| &*g.zones)
+    }
+
+    /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
+    /// returns that cluster's group index range `first..end`.
+    #[must_use]
+    pub fn cluster_bounds(&self, g: usize) -> Option<std::ops::Range<usize>> {
+        self.clusters.as_ref().and_then(|cl| cl.group_cluster(g))
+    }
+
+    /// Whether group `g` lies in the file as one range (not in a cluster of several groups).
+    pub(super) fn group_is_contiguous(&self, g: usize) -> bool {
+        self.clusters
+            .as_ref()
+            .and_then(|cl| cl.of_group(g))
+            .is_none()
+    }
+
+    /// The file offset of chunk `c` of group `g` (a column run).
+    pub(super) fn chunk_at(&self, index: &Index, g: usize, c: ChunkId) -> u64 {
+        let i = c.index();
+        match self.clusters.as_ref().and_then(|cl| cl.of_group(g)) {
+            None => index.entry(g).offset + self.groups[g].chunk_range(c).start as u64,
+            Some((first, columns)) => {
+                let Some(&col_start) = columns.get(i) else {
+                    return index.entry(g).offset + self.groups[g].encoded_len() as u64;
+                };
+                let before: u64 = self.groups[first..g]
+                    .iter()
+                    .map(|m| m.chunk_lens.get(i).map_or(0, |l| u64::from(*l)))
+                    .sum();
+                col_start + before
+            }
+        }
+    }
+
+    /// Approximate heap bytes charged in [`BlockCache`].
+    #[must_use]
+    pub fn heap_bytes(&self) -> u64 {
+        self.charge_bytes
+    }
+
+    fn compute_charge(groups: &[GroupMeta], clusters: Option<&Clusters>, dir_bytes: usize) -> u64 {
+        let groups_bytes: usize = groups
+            .iter()
+            .map(|g| {
+                std::mem::size_of::<GroupMeta>()
+                    + 4 * g.chunk_lens.len()
+                    + g.zones.len() * std::mem::size_of::<Zone>()
+                    + g.zones.iter().map(Zone::heap_bytes).sum::<usize>()
+            })
+            .sum();
+        let total = dir_bytes + clusters.map_or(0, Clusters::bytes) + groups_bytes;
+        total.max(1) as u64
+    }
+}
+
+impl Deref for GroupDir {
+    type Target = [GroupMeta];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.groups
+    }
+}
 
 /// The index block as its bytes on disk, validated at open and searched in place.
 #[derive(Debug)]
@@ -38,6 +170,11 @@ pub(super) struct IndexEntry<'a> {
 }
 
 impl Index {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> u64 {
+        self.bytes.len().max(1) as u64
+    }
+
     /// Parses entry `i` (bounds and framing were checked at open).
     pub(super) fn entry(&self, i: usize) -> IndexEntry<'_> {
         Self::parse(&self.bytes, i).expect("index entries validated at open")
@@ -209,7 +346,7 @@ impl std::fmt::Debug for RunHandle {
             .field("name", &self.name)
             .field("tree", &self.tree)
             .field("table", &self.table)
-            .field("blocks", &self.index.count)
+            .field("blocks", &self.meta.block_count)
             .field("props", &self.props)
             .finish_non_exhaustive()
     }
@@ -228,7 +365,9 @@ impl RunHandle {
 
     /// [`RunHandle::open`] for a run of data block `format`: the header's format byte must match
     /// it and the footer's `zones_len` must be 0 exactly for an entries run (rule C1); a column
-    /// run's zone block is read and checked (C11 layout, C12) and pinned.
+    /// run's zone block is read and checked (C11 layout, C12). When [`RunHandle::with_cache`] is
+    /// later attached, the index, filter, and group directory are dropped from the handle and
+    /// read through the cache on demand (ADR-0014).
     pub fn open_format(
         vfs: &dyn Vfs,
         run: &RunRef,
@@ -309,11 +448,11 @@ impl RunHandle {
                 format!("table {found} instead of {}", table.get()),
             ));
         }
-        let index = u32_at(&header, 24);
-        if index != tree.index_id() {
+        let index_id = u32_at(&header, 24);
+        if index_id != tree.index_id() {
             return Err(corrupt(
                 0,
-                format!("index {index} instead of {}", tree.index_id()),
+                format!("index {index_id} instead of {}", tree.index_id()),
             ));
         }
         if header[17] == ENTRIES_DELTA_FORMAT {
@@ -336,16 +475,19 @@ impl RunHandle {
         }
         let meta_len = usize::try_from(footer_at - f.index_offset)
             .map_err(|_| corrupt(f.index_offset, "meta region too long".into()))?;
-        let meta = file.read_at(f.index_offset, meta_len)?;
-        if meta.len() != meta_len {
+        let meta_bytes = file.read_at(f.index_offset, meta_len)?;
+        if meta_bytes.len() != meta_len {
             return Err(corrupt(f.index_offset, "meta region truncated".into()));
         }
-        if crate::sum::crc32c(&meta) != f.meta_crc {
+        if crate::sum::crc32c(&meta_bytes) != f.meta_crc {
             return Err(corrupt(f.index_offset, "meta CRC".into()));
         }
-        let (index_bytes, rest) = meta.split_at(f.index_len as usize);
+        let (index_bytes, rest) = meta_bytes.split_at(f.index_len as usize);
         let (filter_bytes, rest) = rest.split_at(f.filter_len as usize);
         let (props_bytes, zone_bytes) = rest.split_at(f.props_len as usize);
+        let index_crc = crate::sum::crc32c(index_bytes);
+        let filter_crc = crate::sum::crc32c(filter_bytes);
+        let dir_crc = crate::sum::crc32c(zone_bytes);
         let min_block_len = if entries_format != 0 {
             TRAILER_LEN + 2
         } else {
@@ -378,14 +520,14 @@ impl RunHandle {
                 ));
             }
         }
-        // Tie the skipping properties to the data (review of 13b items 2–3): every block holds
-        // 1 to `MAX_BLOCK_ENTRIES` entries, and the filter has at least a bit per distinct key
-        // (else a lookup's "certainly not" could hide keys). `min_key` is checked against
-        // block 0 when it is read; the entry count against the blocks by a full scan in debug
-        // builds (`RunCursor`).
+        // Tie the skipping properties to the data: every block holds 1 to `MAX_BLOCK_ENTRIES`
+        // entries, and the filter has at least a bit per distinct key (else a lookup's
+        // "certainly not" could hide keys). `min_key` is checked against block 0 when it is read;
+        // the entry count against the blocks by a full scan in debug builds (`RunCursor`).
         let blocks = index.count as u64;
-        let groups = want == 2;
-        if props.entries < blocks || (!groups && props.entries > blocks * MAX_BLOCK_ENTRIES as u64)
+        let is_column_format = want == 2;
+        if props.entries < blocks
+            || (!is_column_format && props.entries > blocks * MAX_BLOCK_ENTRIES as u64)
         {
             return Err(corrupt(
                 f.props_offset,
@@ -419,8 +561,7 @@ impl RunHandle {
             ));
         }
         let dir_at = f.props_offset + u64::from(f.props_len);
-        let mut groups = Vec::new();
-        if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
+        let dir = if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
             // C13: a run's slots are a prefix of the format's (slots only append).
             if props.schema_columns as usize > specs.len() {
                 return Err(corrupt(
@@ -433,56 +574,54 @@ impl RunHandle {
                 ));
             }
             let run_specs = &specs[..props.schema_columns as usize];
-            let mut last_seqs = Vec::with_capacity(index.count);
-            let mut lens = Vec::with_capacity(index.count);
-            for g in 0..index.count {
-                let e = index.entry(g);
-                let seq = row_sequence(e.last_key).ok_or_else(|| {
-                    corrupt(
-                        f.index_offset,
-                        format!("G2: group {g}: a row key of {} bytes", e.last_key.len()),
-                    )
-                })?;
-                last_seqs.push(seq);
-                lens.push(e.len);
-            }
-            // G2 and the open checks: Σ entries and the distinct sum rule.
-            groups = decode_directory(
+            Some(Arc::new(decode_group_dir(
+                &name,
+                f.index_offset,
+                dir_at,
                 zone_bytes,
                 run_specs,
-                &last_seqs,
-                &lens,
-                props.entries,
-                props.distinct_keys,
-            )
-            .map_err(|r| corrupt(dir_at, r))?;
-            for (g, m) in groups.iter().enumerate() {
-                if m.min_ts < props.min_ts || m.max_ts > props.max_ts {
-                    return Err(corrupt(
-                        dir_at,
-                        format!(
-                            "group {g}: G4: timestamps [{}, {}] outside properties [{}, {}]",
-                            m.min_ts.get(),
-                            m.max_ts.get(),
-                            props.min_ts.get(),
-                            props.max_ts.get()
-                        ),
-                    ));
-                }
-            }
-        }
+                &props,
+                &index,
+            )?))
+        } else {
+            None
+        };
+        let grouped = dir.as_ref().is_some_and(|d| !d.is_empty());
+        let data_bytes = if index.count == 0 {
+            0
+        } else {
+            let last_entry = index.entry(index.count - 1);
+            last_entry.offset + u64::from(last_entry.len) - index.entry(0).offset
+        };
         let schema_columns = props.schema_columns as usize;
-        let clusters = Clusters::of(&groups, |g| index.entry(g).offset);
         let parallel_reads = file.supports_parallel_reads();
+        let meta = RunMetaLoc {
+            index_offset: f.index_offset,
+            index_len: f.index_len,
+            index_crc,
+            block_count: index.count,
+            data_bytes,
+            filter_offset: f.filter_offset,
+            filter_len: f.filter_len,
+            filter_crc,
+            dir_offset: dir_at,
+            dir_len: f.zones_len,
+            dir_crc,
+            grouped,
+        };
         Ok(Self {
             file: RunFile::Own(Arc::from(file)),
             name,
             run: run.clone(),
             tree,
             table,
-            index,
-            filter,
             props,
+            meta,
+            pinned: Some(PinnedMeta {
+                index: Arc::new(index),
+                filter: Arc::new(filter),
+                dir,
+            }),
             retire: None,
             cache: None,
             // A column run's own slots: the first `schema_columns` of the format.
@@ -493,52 +632,224 @@ impl RunHandle {
                 _ => format.clone(),
             },
             entries_format,
-            clusters,
-            groups,
-            dir_bytes: zone_bytes.len(),
             parallel_reads,
         })
     }
 
-    /// The file offset of chunk `c` of group `g` (a column run). In a cluster of several
-    /// groups (ADR-0034, amendment of 2026-12-04) the chunks lie column by column: after the
-    /// cluster's chunks of the columns before `c` and the chunks `c` of its groups before `g`.
-    pub(super) fn chunk_at(&self, g: usize, c: ChunkId) -> u64 {
-        let i = c.index();
-        match self.clusters.as_ref().and_then(|cl| cl.of_group(g)) {
-            None => self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64,
-            Some((first, columns)) => {
-                let Some(&col_start) = columns.get(i) else {
-                    return self.index.entry(g).offset + self.groups[g].encoded_len() as u64;
-                };
-                let before: u64 = self.groups[first..g]
-                    .iter()
-                    .map(|m| m.chunk_lens.get(i).map_or(0, |l| u64::from(*l)))
-                    .sum();
-                col_start + before
+    /// Loads this run's block index from pinned metadata, [`BlockCache`], or disk (verifying
+    /// length and per-section CRC32C on miss). Inserts into the cache iff `fill_cache` is true.
+    pub(super) fn load_index_as(&self, fill_cache: bool) -> Result<Arc<Index>> {
+        if let Some(p) = &self.pinned {
+            return Ok(Arc::clone(&p.index));
+        }
+        if let Some(cache) = &self.cache {
+            let hit = if fill_cache {
+                cache.get_meta::<Index>(self.id(), self.meta.index_offset, META_PART_INDEX)
+            } else {
+                cache.peek_meta::<Index>(self.id(), self.meta.index_offset, META_PART_INDEX)
+            };
+            if let Some(index) = hit {
+                return Ok(index);
             }
         }
+        let len = self.meta.index_len as usize;
+        let bytes = self.file_read_at(self.meta.index_offset, len)?;
+        if bytes.len() != len {
+            return Err(self.corrupt_at(self.meta.index_offset, "index truncated".into()));
+        }
+        if crate::sum::crc32c(&bytes) != self.meta.index_crc {
+            return Err(self.corrupt_at(self.meta.index_offset, "index CRC".into()));
+        }
+        let min_block_len = if self.entries_format != 0 {
+            TRAILER_LEN + 2
+        } else {
+            TRAILER_LEN + 13
+        };
+        let block_count = u32::try_from(self.meta.block_count).expect("block count fits u32");
+        let index = Arc::new(
+            Index::decode(&bytes, block_count, self.meta.index_offset, min_block_len)
+                .map_err(|r| self.corrupt_at(self.meta.index_offset, format!("index: {r}")))?,
+        );
+        if fill_cache && let Some(cache) = &self.cache {
+            cache.insert_meta(
+                self.id(),
+                self.meta.index_offset,
+                META_PART_INDEX,
+                Arc::clone(&index),
+                index.heap_bytes(),
+            );
+        }
+        Ok(index)
     }
 
-    /// Whether group `g` lies in the file as one range (not in a cluster of several groups).
-    pub(super) fn group_is_contiguous(&self, g: usize) -> bool {
-        self.clusters
-            .as_ref()
-            .and_then(|cl| cl.of_group(g))
-            .is_none()
+    /// Loads this run's block index through [`BlockCache`] (inserting on miss).
+    pub(super) fn load_index(&self) -> Result<Arc<Index>> {
+        self.load_index_as(true)
+    }
+
+    /// Peeks this run's block index from pinned metadata or [`BlockCache`] without performing
+    /// disk I/O (used on error paths such as [`Self::corrupt_block`] and best-effort hints).
+    pub(super) fn peek_index(&self) -> Option<Arc<Index>> {
+        if let Some(p) = &self.pinned {
+            return Some(Arc::clone(&p.index));
+        }
+        self.cache
+            .as_ref()?
+            .peek_meta::<Index>(self.id(), self.meta.index_offset, META_PART_INDEX)
+    }
+
+    /// Peeks this run's group directory from pinned metadata or [`BlockCache`] without
+    /// performing disk I/O (used by best-effort read-ahead hints).
+    pub(crate) fn peek_dir(&self) -> Option<Arc<GroupDir>> {
+        if !self.meta.grouped {
+            return Some(GroupDir::empty());
+        }
+        if let Some(p) = &self.pinned {
+            return Some(p.dir.clone().unwrap_or_else(GroupDir::empty));
+        }
+        self.cache
+            .as_ref()?
+            .peek_meta::<GroupDir>(self.id(), self.meta.dir_offset, META_PART_DIR)
+    }
+
+    /// Loads this run's Bloom filter from pinned metadata, [`BlockCache`], or disk (verifying
+    /// length and per-section CRC32C on miss). Inserts into the cache iff `fill_cache` is true.
+    pub(super) fn load_filter_as(&self, fill_cache: bool) -> Result<Arc<BloomFilter>> {
+        if let Some(p) = &self.pinned {
+            return Ok(Arc::clone(&p.filter));
+        }
+        if let Some(cache) = &self.cache {
+            let hit = if fill_cache {
+                cache.get_meta::<BloomFilter>(self.id(), self.meta.filter_offset, META_PART_FILTER)
+            } else {
+                cache.peek_meta::<BloomFilter>(self.id(), self.meta.filter_offset, META_PART_FILTER)
+            };
+            if let Some(filter) = hit {
+                return Ok(filter);
+            }
+        }
+        let len = self.meta.filter_len as usize;
+        let bytes = self.file_read_at(self.meta.filter_offset, len)?;
+        if bytes.len() != len {
+            return Err(self.corrupt_at(self.meta.filter_offset, "filter truncated".into()));
+        }
+        if crate::sum::crc32c(&bytes) != self.meta.filter_crc {
+            return Err(self.corrupt_at(self.meta.filter_offset, "filter CRC".into()));
+        }
+        let filter = Arc::new(
+            BloomFilter::decode(&bytes)
+                .map_err(|r| self.corrupt_at(self.meta.filter_offset, format!("filter: {r}")))?,
+        );
+        if fill_cache && let Some(cache) = &self.cache {
+            cache.insert_meta(
+                self.id(),
+                self.meta.filter_offset,
+                META_PART_FILTER,
+                Arc::clone(&filter),
+                filter.heap_bytes().max(1) as u64,
+            );
+        }
+        Ok(filter)
+    }
+
+    /// Loads this run's format-2 group directory from pinned metadata, [`BlockCache`], or disk
+    /// (verifying length and per-section CRC32C on miss). Returns [`GroupDir::empty`] with zero
+    /// I/O for non-grouped runs.
+    pub(super) fn load_dir_as(&self, fill_cache: bool) -> Result<Arc<GroupDir>> {
+        self.load_dir_with_index(fill_cache, None)
+    }
+
+    /// Like [`Self::load_dir_as`], reusing a caller-held [`Index`] on cache miss instead of
+    /// re-reading the index from disk.
+    pub(super) fn load_dir_with_index(
+        &self,
+        fill_cache: bool,
+        index: Option<&Index>,
+    ) -> Result<Arc<GroupDir>> {
+        if !self.meta.grouped {
+            return Ok(GroupDir::empty());
+        }
+        if let Some(p) = &self.pinned {
+            return Ok(p.dir.clone().unwrap_or_else(GroupDir::empty));
+        }
+        if let Some(cache) = &self.cache {
+            let hit = if fill_cache {
+                cache.get_meta::<GroupDir>(self.id(), self.meta.dir_offset, META_PART_DIR)
+            } else {
+                cache.peek_meta::<GroupDir>(self.id(), self.meta.dir_offset, META_PART_DIR)
+            };
+            if let Some(dir) = hit {
+                return Ok(dir);
+            }
+        }
+        let owned_index;
+        let idx = match index {
+            Some(i) => i,
+            None => {
+                owned_index = self.load_index_as(fill_cache)?;
+                &owned_index
+            }
+        };
+        let len = self.meta.dir_len as usize;
+        let bytes = self.file_read_at(self.meta.dir_offset, len)?;
+        if bytes.len() != len {
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory truncated".into()));
+        }
+        if crate::sum::crc32c(&bytes) != self.meta.dir_crc {
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory CRC".into()));
+        }
+        let BlockFormat::Columns(specs) = &self.format else {
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory on non-column run".into()));
+        };
+        let dir = Arc::new(decode_group_dir(
+            &self.name,
+            self.meta.index_offset,
+            self.meta.dir_offset,
+            &bytes,
+            specs,
+            &self.props,
+            idx,
+        )?);
+        if fill_cache && let Some(cache) = &self.cache {
+            cache.insert_meta(
+                self.id(),
+                self.meta.dir_offset,
+                META_PART_DIR,
+                Arc::clone(&dir),
+                dir.charge_bytes,
+            );
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn corrupt_at(&self, offset: u64, reason: String) -> Error {
+        Error::StorageCorrupted {
+            file: self.name.clone(),
+            offset,
+            reason,
+        }
     }
 
     /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
     /// returns that cluster's group index range `first..end`.
-    pub fn cluster_bounds(&self, g: usize) -> Option<std::ops::Range<usize>> {
-        self.clusters.as_ref().and_then(|cl| cl.group_cluster(g))
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the group directory must be reloaded and fails verification.
+    pub fn cluster_bounds(&self, g: usize) -> Result<Option<std::ops::Range<usize>>> {
+        if !self.meta.grouped {
+            return Ok(None);
+        }
+        Ok(self.load_dir_as(true)?.cluster_bounds(g))
     }
 
-    /// Reads data blocks through `cache` (lookup by `(file id, offset)`, insert on a miss) and
-    /// evicts the run's blocks from it when the handle drops.
+    /// Reads data blocks and run metadata (block index, Bloom filter, group directory) through
+    /// `cache` (ADR-0014), dropping pinned metadata from this handle so resident memory stays
+    /// O(1) per run, and evicts all of the run's entries from `cache` when the handle drops.
     #[must_use]
     pub fn with_cache(mut self, cache: Arc<BlockCache>) -> Self {
         self.cache = Some(cache);
+        self.pinned = None;
         self
     }
 
@@ -681,16 +992,17 @@ impl RunHandle {
         &self.props
     }
 
-    /// Estimates how many entries of this run have a key in `[lower, upper]`, from its index
-    /// alone (no I/O): the blocks whose key ranges meet the bounds times the run's mean entries
-    /// per block. Over by at most a block at each end; versions and tombstones count as entries.
+    /// Estimates how many entries of this run have a key in `[lower, upper]`, from its key
+    /// bounds and (for partial overlap) its block index: the blocks whose key ranges meet the
+    /// bounds times the run's mean entries per block. Over by at most a block at each end;
+    /// versions and tombstones count as entries.
     pub fn estimate_entries(
         &self,
         lower: std::ops::Bound<&[u8]>,
         upper: std::ops::Bound<&[u8]>,
     ) -> u64 {
         use std::ops::Bound;
-        let n = self.index.count;
+        let n = self.meta.block_count;
         if n == 0 || self.props.entries == 0 {
             return 0;
         }
@@ -707,41 +1019,53 @@ impl RunHandle {
         if below_lower(&self.props.max_key) || above_upper(&self.props.min_key) {
             return 0;
         }
+        if !below_lower(&self.props.min_key) && !above_upper(&self.props.max_key) {
+            return self.props.entries;
+        }
+        let Ok(index) = self.load_index() else {
+            return self.props.entries;
+        };
         // Block `b` holds the keys after block `b - 1`'s last key, up to its own last key.
-        let last = |b: usize| self.index.entry(b).last_key;
+        let last = |b: usize| index.entry(b).last_key;
         let first_block = partition(n, |b| below_lower(last(b)));
         let end_block = partition(n, |b| !above_upper(last(b)));
         let blocks = (end_block.min(n - 1) + 1).saturating_sub(first_block) as u64;
         blocks.saturating_mul(self.props.entries).div_ceil(n as u64)
     }
 
-    /// The filter.
-    pub fn filter(&self) -> &BloomFilter {
-        &self.filter
+    /// Loads this run's Bloom filter (from pinned metadata, [`BlockCache`], or disk).
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the filter must be reloaded and fails verification.
+    pub fn filter(&self) -> Result<Arc<BloomFilter>> {
+        self.load_filter_as(true)
     }
 
-    /// Data blocks.
+    /// Data blocks (O(1), no I/O).
     pub fn block_count(&self) -> usize {
-        self.index.count
+        self.meta.block_count
     }
 
-    /// Pinned run metadata in bytes (index, filter, properties; `LsmStats::metadata_bytes`).
+    /// The stored bytes of the run's data blocks (O(1), no I/O).
+    pub fn data_bytes(&self) -> u64 {
+        self.meta.data_bytes
+    }
+
+    /// Pinned run metadata in bytes (`LsmStats::metadata_bytes`). When attached to a
+    /// [`BlockCache`], only the handle's constant-size descriptors and [`RunProps`] are pinned
+    /// (O(1) per run); standalone cache-less handles include their pinned index, filter, and
+    /// group directory.
     pub fn metadata_bytes(&self) -> usize {
-        self.index.bytes.len()
-            + self.filter.heap_bytes()
-            + self.props.heap_bytes()
-            + self.dir_bytes
-            + self.clusters.as_ref().map_or(0, Clusters::bytes)
-            + self
-                .groups
-                .iter()
-                .map(|g| {
-                    std::mem::size_of::<GroupMeta>()
-                        + 4 * g.chunk_lens.len()
-                        + g.zones.len() * std::mem::size_of::<Zone>()
-                        + g.zones.iter().map(Zone::heap_bytes).sum::<usize>()
-                })
-                .sum::<usize>()
+        let base = std::mem::size_of::<Self>() + self.name.capacity() + self.props.heap_bytes();
+        match &self.pinned {
+            Some(p) => {
+                base + p.index.bytes.len()
+                    + p.filter.heap_bytes()
+                    + p.dir.as_ref().map_or(0, |d| d.charge_bytes as usize)
+            }
+            None => base,
+        }
     }
 
     /// The data block format.
@@ -750,13 +1074,40 @@ impl RunHandle {
     }
 
     /// The zone maps of group `i` (column runs; one per zoned slot, Json excluded).
-    pub fn zones(&self, i: usize) -> Option<&[Zone]> {
-        self.groups.get(i).map(|g| &*g.zones)
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the group directory must be reloaded and fails verification.
+    pub fn zones(&self, i: usize) -> Result<Option<Vec<Zone>>> {
+        if !self.meta.grouped {
+            return Ok(None);
+        }
+        Ok(self.load_dir_as(true)?.zones(i).map(<[_]>::to_vec))
     }
 
-    /// The group directory (format 2 only; empty otherwise).
-    pub fn groups(&self) -> &[GroupMeta] {
-        &self.groups
+    /// Loads the group directory (format 2 only; empty otherwise).
+    ///
+    /// # Errors
+    ///
+    /// `Io` or `StorageCorrupted` if the group directory must be reloaded and fails verification.
+    pub fn groups(&self) -> Result<Arc<GroupDir>> {
+        self.load_dir_as(true)
+    }
+
+    /// Whether the run is of row groups (format 2: a column-primary row tree; O(1), no I/O).
+    #[must_use]
+    pub fn is_grouped(&self) -> bool {
+        self.meta.grouped
+    }
+
+    /// Number of row groups in this run (`0` for entries-format runs; O(1), no I/O).
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        if self.meta.grouped {
+            self.meta.block_count
+        } else {
+            0
+        }
     }
 
     /// Counts `n` values decoded from this run's chunks in `CacheStats::column_values_decoded`
@@ -769,27 +1120,75 @@ impl RunHandle {
 
     /// Whether the run is of row groups (format 2: a column-primary row tree).
     pub(crate) fn grouped(&self) -> bool {
-        !self.groups.is_empty()
+        self.meta.grouped
     }
+}
+
+/// Decodes and validates a format-2 run's group directory and multi-group cluster map.
+fn decode_group_dir(
+    name: &str,
+    index_offset: u64,
+    dir_at: u64,
+    zone_bytes: &[u8],
+    run_specs: &[ColumnSpec],
+    props: &RunProps,
+    index: &Index,
+) -> Result<GroupDir> {
+    let corrupt = |offset: u64, reason: String| Error::StorageCorrupted {
+        file: name.to_owned(),
+        offset,
+        reason,
+    };
+    let mut last_seqs = Vec::with_capacity(index.count);
+    let mut lens = Vec::with_capacity(index.count);
+    for g in 0..index.count {
+        let e = index.entry(g);
+        let seq = row_sequence(e.last_key).ok_or_else(|| {
+            corrupt(
+                index_offset,
+                format!("G2: group {g}: a row key of {} bytes", e.last_key.len()),
+            )
+        })?;
+        last_seqs.push(seq);
+        lens.push(e.len);
+    }
+    // G2 and the open checks: Σ entries and the distinct sum rule.
+    let groups = decode_directory(
+        zone_bytes,
+        run_specs,
+        &last_seqs,
+        &lens,
+        props.entries,
+        props.distinct_keys,
+    )
+    .map_err(|r| corrupt(dir_at, r))?;
+    for (g, m) in groups.iter().enumerate() {
+        if m.min_ts < props.min_ts || m.max_ts > props.max_ts {
+            return Err(corrupt(
+                dir_at,
+                format!(
+                    "group {g}: G4: timestamps [{}, {}] outside properties [{}, {}]",
+                    m.min_ts.get(),
+                    m.max_ts.get(),
+                    props.min_ts.get(),
+                    props.max_ts.get()
+                ),
+            ));
+        }
+    }
+    let clusters = Clusters::of(&groups, |g| index.entry(g).offset);
+    let charge_bytes = GroupDir::compute_charge(&groups, clusters.as_ref(), zone_bytes.len());
+    Ok(GroupDir {
+        groups: groups.into_boxed_slice(),
+        clusters,
+        charge_bytes,
+    })
 }
 
 impl Drop for RunHandle {
     fn drop(&mut self) {
         if let Some(cache) = &self.cache {
-            let index = &self.index;
-            if self.groups.is_empty() {
-                cache.evict_file(
-                    self.id(),
-                    (0..index.count).map(|i| (index.entry(i).offset, 0)),
-                );
-            } else {
-                // Evict each group's chunks (parts 1 through 3 + slots).
-                let keys = self.groups.iter().enumerate().flat_map(|(g, m)| {
-                    let offset = index.entry(g).offset;
-                    (1..=3 + u32::from(m.slots)).map(move |part| (offset, part))
-                });
-                cache.evict_file(self.id(), keys);
-            }
+            cache.evict_all_of_file(self.id());
         }
         if let RunFile::Shared(files) = &self.file {
             files.forget(self.id());

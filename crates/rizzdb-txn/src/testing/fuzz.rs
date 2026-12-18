@@ -480,19 +480,18 @@ fn try_open_and_scan_run(bytes: &[u8], specs: &Arc<[ColumnSpec]>) {
                 }
             }
             BlockFormat::Columns(col_specs) => {
-                for g in 0..handle.groups().len().min(16) {
-                    if let Ok(raw) = handle.read_raw(g) {
-                        let _ = CheckedGroup::check(
-                            Arc::clone(raw.bytes()),
-                            col_specs,
-                            &handle.groups()[g],
-                        );
-                    }
-                    let _ = handle.chunk(g, ChunkId::Sequences);
-                    let _ = handle.chunk(g, ChunkId::Timestamps);
-                    let _ = handle.chunk(g, ChunkId::Kinds);
-                    for s in 0..handle.groups()[g].slots {
-                        let _ = handle.chunk(g, ChunkId::Slot(s));
+                if let Ok(groups) = handle.groups() {
+                    for g in 0..groups.len().min(16) {
+                        if let Ok(raw) = handle.read_raw(g) {
+                            let _ =
+                                CheckedGroup::check(Arc::clone(raw.bytes()), col_specs, &groups[g]);
+                        }
+                        let _ = handle.chunk(g, ChunkId::Sequences);
+                        let _ = handle.chunk(g, ChunkId::Timestamps);
+                        let _ = handle.chunk(g, ChunkId::Kinds);
+                        for s in 0..groups[g].slots {
+                            let _ = handle.chunk(g, ChunkId::Slot(s));
+                        }
                     }
                 }
             }

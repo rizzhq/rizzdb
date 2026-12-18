@@ -4,7 +4,7 @@ title: "LSM tree for the row-primary store"
 status: accepted
 created: 2026-11-02
 amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
-issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051, ISS-6xww]
+issues: [ISS-0145, ISS-mgeg, ISS-0043, ISS-0051, ISS-6xww, ISS-eb22]
 ---
 
 # ADR-0014 — LSM tree for the row-primary store
@@ -238,4 +238,8 @@ pressured secondary trees during compaction stepping:
 Brings the primary-key row cache (`LsmConfig::row_cache_bytes`, default `32 MiB`) inside `LsmConfig::memory_budget` and `EngineInner::reconcile_memory_budget`:
 - **Engine-wide shared `RowCache`:** Instead of allocating an independent `row_cache_bytes` cache per table (which multiplied memory by table count outside `memory_budget`), `LsmEnv` owns one shared 16-shard `RowCache` carved out of the `memory_budget / 2` cache share (`effective_row_cache_bytes = row_cache_bytes.min(cache_bytes() / 2)`, `block_cache_bytes = cache_bytes() - effective_row_cache_bytes`). Each `LsmAuthority` holds a `TableRowCache` view scoping keys by `[table_id_le: 4][pk_bytes]` with per-table atomic entry tracking (preserving the loom-verified Dekker handshake and O(1) cold-table skips) and clears its table's entries on `Drop`.
 - **Unified cache reconciliation:** When resident non-cache structures exceed `memory_budget / 4`, `EngineInner::reconcile_memory_budget` dynamically shrinks and immediately evicts both `RowCache::set_effective_capacity` and `BlockCache::set_effective_capacity` so their combined capacity stays within `cache_bytes().saturating_sub(overage)`.
+
+### 2026-12-18, ISS-eb22
+
+Amends the pinned run-metadata design ("the index, filter and properties stay in a `RunHandle`"): when a `RunHandle` is attached to a `BlockCache` via `with_cache`, it drops its pinned block index, Bloom filter, and format-2 group directory (`metadata_bytes()` becomes O(1) constant bytes per run: `RunProps` plus a fixed `RunMetaLoc` descriptor holding each section's file offset, length, and CRC32C). On demand, `RunHandle` reads the block index, Bloom filter, and group directory through `BlockCache` (`Entry::Meta`, keyed under disjoint reserved `part` tags `META_PART_INDEX`, `META_PART_FILTER`, and `META_PART_DIR`), sharing the same sharded LRU and `MemoryClass::Cache` slot as data blocks and chunks so run metadata evicts cleanly under tight memory budgets instead of growing linearly with data size. Every cache-miss reload verifies length and per-section CRC32C before decoding, isolated cursors and uncached batch reads (`fill_cache == false`) peek without inserting, and `Drop for RunHandle` evicts all cached data and metadata entries of the retired file in memory (`BlockCache::evict_all_of_file`) with zero disk I/O. Standalone cache-less handles keep their metadata pinned as before.
 

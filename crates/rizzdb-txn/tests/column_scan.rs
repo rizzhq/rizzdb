@@ -382,11 +382,11 @@ fn chunk_bound(e: &Engine, t: TableId, cols: &[ColumnId], per_chunk: i64) -> i64
     };
     runs.iter()
         .map(|run| {
-            let groups = run.groups();
+            let groups = run.groups().unwrap();
             let mut max_cluster = 0i64;
             let mut g_idx = 0;
             while g_idx < groups.len() {
-                let end = run.cluster_bounds(g_idx).map_or(g_idx + 1, |r| r.end);
+                let end = groups.cluster_bounds(g_idx).map_or(g_idx + 1, |r| r.end);
                 let mut loaded_max = 0i64;
                 let mut cluster_sum = 0i64;
                 for m in &groups[g_idx..end] {
@@ -403,12 +403,12 @@ fn chunk_bound(e: &Engine, t: TableId, cols: &[ColumnId], per_chunk: i64) -> i64
         .sum()
 }
 
-/// Groups per run of `t` (each case needs several per source, review of A6b 1).
+/// Groups per run of `t` (each case needs several per source).
 fn groups_per_run(e: &Engine, t: TableId) -> Vec<usize> {
     e.lsm_row_runs(t)
         .unwrap()
         .iter()
-        .map(|r| r.groups().len())
+        .map(|r| r.group_count())
         .collect()
 }
 
@@ -568,8 +568,9 @@ fn slow_scan_memory_is_bounded_with_a_long_last_sequence() {
     // The hot row's group: the rows after the last full group's.
     let last_group_first = {
         let runs = e.lsm_row_runs(t).unwrap();
-        let g = runs[0].groups().last().unwrap().clone();
-        assert_eq!(runs[0].groups().len(), 3, "{:?}", groups_per_run(&e, t));
+        let groups = runs[0].groups().unwrap();
+        let g = groups.last().unwrap().clone();
+        assert_eq!(groups.len(), 3, "{:?}", groups_per_run(&e, t));
         assert!(g.entries > 4_000, "{g:?}");
         i64::from(g.entries) - versions
     };
@@ -1221,11 +1222,10 @@ fn a_cluster_s_column_chunks_are_read_together() {
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     let runs = e.lsm_row_runs(t).unwrap();
     assert_eq!(runs.len(), 1);
-    let n_groups = runs[0].groups().len();
+    let dir = runs[0].groups().unwrap();
+    let n_groups = dir.len();
     assert!(n_groups >= 20, "expected >= 20 groups, got {n_groups}");
-    let cluster = runs[0]
-        .cluster_bounds(0)
-        .expect("expected multi-group cluster");
+    let cluster = dir.cluster_bounds(0).expect("expected multi-group cluster");
     assert!(
         cluster.len() >= 10,
         "expected >= 10 groups in first cluster, got {cluster:?}"
@@ -1233,7 +1233,7 @@ fn a_cluster_s_column_chunks_are_read_together() {
     let mut n_clusters = 0usize;
     let mut g = 0;
     while g < n_groups {
-        g = runs[0].cluster_bounds(g).map_or(g + 1, |c| c.end);
+        g = dir.cluster_bounds(g).map_or(g + 1, |c| c.end);
         n_clusters += 1;
     }
 
@@ -1299,9 +1299,12 @@ fn a_cluster_s_column_chunks_are_read_together() {
         rizzdb_core::profile::capture(|| capture_scan_stats(|| read(&e, Some(&filter))));
     assert_eq!(got_sel, read(&r, Some(&filter)));
     assert!(s_sel.groups_skipped > 0, "expected zone-skipped groups");
+    // Subtract debug cross-check reads and the 2 cold metadata reads (block index + group
+    // directory loaded on first access after reopen; ADR-0014 evictable run metadata).
     let sel_data_reads = p_sel
         .counter(rizzdb_core::profile::Counter::FileReads)
-        .saturating_sub(debug_extra(&s_sel));
+        .saturating_sub(debug_extra(&s_sel))
+        .saturating_sub(2);
     assert!(
         sel_data_reads <= (n_clusters * cols.len()) as u64,
         "selective cold scan did {sel_data_reads} data file reads for {} loaded groups ({} skipped)",

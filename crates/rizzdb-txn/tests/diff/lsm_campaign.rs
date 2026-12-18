@@ -306,7 +306,7 @@ fn a_column_compaction_of_a_continued_sequence_crashed_at_every_operation() {
             .lsm_row_runs(t)
             .unwrap()
             .iter()
-            .flat_map(|r| r.groups().to_vec())
+            .flat_map(|r| r.groups().unwrap().to_vec())
             .filter(|m| m.continued)
             .count();
         assert!(continued >= 2, "the hot row continues: {continued}");

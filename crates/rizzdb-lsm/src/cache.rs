@@ -2,12 +2,13 @@
 //!
 //! Decoded data blocks keyed by `(file id, block offset)`, in 16 shards, each a `Mutex` over a
 //! map and an LRU order by tick. The capacity in bytes is split evenly across the shards; a
-//! block's charge is its decoded heap bytes, computed at decode from the real sizes (checked
-//! against real allocations in `tests/block_charge.rs`). `get` and `insert` hold one shard for
-//! O(log n). Eviction drops the cache's `Arc`: a reader holding the block keeps it. Only data
-//! blocks are cached (index, filter and properties are pinned in their run handle); a file's
-//! blocks are evicted when its handle drops, one shard hold per block. The commit section never
-//! takes a shard lock (it does not read), so shards are untimed leaves outside ADR-0019.
+//! block's charge is its decoded heap bytes, computed at decode from the real sizes. `get` and
+//! `insert` hold one shard for O(1). Eviction drops the cache's `Arc`: a reader
+//! holding the block keeps it. Data blocks, column chunks, custom segment blocks (ADR-0083), and
+//! run metadata (block index, Bloom filter, format-2 group directory; ADR-0014) share the same
+//! sharded LRU and byte budget; a retired file's entries are evicted in memory when its handle
+//! drops (`evict_all_of_file`). The commit section never takes a shard lock (it does not read),
+//! so shards are untimed leaves outside ADR-0019.
 //!
 //! **Growing charges.** A lazy entries block is charged what it holds ([`Block::charge`]): its
 //! raw bytes and framing at insert, plus each value's heap at its first decode, so its charge
@@ -91,13 +92,18 @@ impl BuildHasher for KeyHashBuilder {
     }
 }
 
-/// A cached entry: an entries block (its charge may grow), a checked chunk (fixed), or a
-/// custom decoded segment block (fixed charge, e.g. derived index segment blocks, ADR-0083).
+/// A cached entry: an entries block (its charge may grow), a checked chunk (fixed), a custom
+/// decoded segment block (fixed charge, e.g. derived index segment blocks, ADR-0083), or run
+/// metadata (block index, Bloom filter, format-2 group directory; ADR-0014).
 #[derive(Clone)]
 enum Entry {
     Block(Arc<Block>),
     Chunk(Arc<CheckedChunk>),
     Custom {
+        value: Arc<dyn std::any::Any + Send + Sync>,
+        charge: u64,
+    },
+    Meta {
         value: Arc<dyn std::any::Any + Send + Sync>,
         charge: u64,
     },
@@ -111,6 +117,7 @@ impl std::fmt::Debug for Entry {
             Entry::Custom { charge, .. } => {
                 f.debug_struct("Custom").field("charge", charge).finish()
             }
+            Entry::Meta { charge, .. } => f.debug_struct("Meta").field("charge", charge).finish(),
         }
     }
 }
@@ -120,8 +127,13 @@ impl Entry {
         match self {
             Entry::Block(b) => charge(b),
             Entry::Chunk(c) => c.charge(),
-            Entry::Custom { charge, .. } => *charge,
+            Entry::Custom { charge, .. } | Entry::Meta { charge, .. } => *charge,
         }
+    }
+
+    #[inline]
+    fn is_meta(&self) -> bool {
+        matches!(self, Entry::Meta { .. })
     }
 }
 
@@ -144,6 +156,8 @@ struct Shard {
     head: usize,
     tail: usize,
     bytes: u64,
+    meta_bytes: u64,
+    meta_entries: u64,
 }
 
 impl Default for Shard {
@@ -155,6 +169,8 @@ impl Default for Shard {
             head: NONE,
             tail: NONE,
             bytes: 0,
+            meta_bytes: 0,
+            meta_entries: 0,
         }
     }
 }
@@ -207,7 +223,11 @@ impl Shard {
         let node = self.nodes[idx].as_mut().expect("mapped node exists");
         let now = node.entry.charge();
         debug_assert!(now >= node.charged, "a block's charge never shrinks");
-        self.bytes += now - node.charged;
+        let delta = now - node.charged;
+        self.bytes += delta;
+        if node.entry.is_meta() {
+            self.meta_bytes += delta;
+        }
         node.charged = now;
         Some(node.entry.clone())
     }
@@ -219,6 +239,7 @@ impl Shard {
 
     fn insert(&mut self, key: Key, entry: Entry, charged: u64) -> Option<Entry> {
         let replaced = self.remove(&key);
+        let is_meta = entry.is_meta();
         let node = Node {
             key,
             entry,
@@ -237,6 +258,10 @@ impl Shard {
         self.push_tail(idx);
         self.map.insert(key, idx);
         self.bytes += charged;
+        if is_meta {
+            self.meta_bytes += charged;
+            self.meta_entries += 1;
+        }
         replaced
     }
 
@@ -246,7 +271,24 @@ impl Shard {
         let node = self.nodes[idx].take().expect("mapped node exists");
         self.free.push(idx);
         self.bytes -= node.charged;
+        if node.entry.is_meta() {
+            self.meta_bytes -= node.charged;
+            self.meta_entries -= 1;
+        }
         Some(node.entry)
+    }
+
+    /// Removes every entry belonging to `file` from this shard and returns them for dropping
+    /// outside the shard lock.
+    fn remove_file(&mut self, file: FileId) -> Vec<Entry> {
+        let keys: Vec<Key> = self.map.keys().copied().filter(|k| k.0 == file).collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.remove(&key) {
+                removed.push(entry);
+            }
+        }
+        removed
     }
 
     /// Evicts least recently used blocks until the shard is within `capacity` (the most
@@ -265,6 +307,10 @@ impl Shard {
             self.map.remove(&node.key);
             self.free.push(lru);
             self.bytes -= node.charged;
+            if node.entry.is_meta() {
+                self.meta_bytes -= node.charged;
+                self.meta_entries -= 1;
+            }
             evicted.push(node.entry);
         }
         evicted
@@ -278,14 +324,24 @@ pub struct CacheStats {
     pub hits: u64,
     /// Lookups that did not.
     pub misses: u64,
-    /// Blocks evicted for capacity (not by `evict_file`).
+    /// Entries evicted for capacity (not by `evict_file` / `evict_all_of_file`).
     pub evictions: u64,
     /// Blocks inserted.
     pub inserts: u64,
-    /// Charged bytes held.
+    /// Charged bytes held (data blocks, chunks, custom segments, and run metadata combined).
     pub bytes: u64,
-    /// Blocks held.
+    /// Data blocks, chunks, and custom segment blocks held (excluding run metadata).
     pub blocks: u64,
+    /// Run metadata lookups (index, Bloom filter, group directory) that hit in cache.
+    pub meta_hits: u64,
+    /// Run metadata lookups that missed in cache.
+    pub meta_misses: u64,
+    /// Run metadata entries inserted into cache.
+    pub meta_inserts: u64,
+    /// Run metadata entries currently held in cache.
+    pub meta_entries: u64,
+    /// Charged bytes of run metadata currently held in cache.
+    pub meta_bytes: u64,
     /// Point lookups of the runs reading through this cache whose key was inside a run's key
     /// range, so its Bloom filter was probed (exit criterion 9).
     pub filter_probes: u64,
@@ -307,7 +363,8 @@ pub struct CacheStats {
     pub chunks_read: u64,
 }
 
-/// A sharded LRU cache of decoded data blocks with byte charges.
+/// A sharded LRU cache of decoded data blocks, column chunks, segment blocks, and run metadata
+/// with byte charges.
 pub struct BlockCache {
     shards: Box<[Mutex<Shard>]>,
     configured_shard_capacity: u64,
@@ -316,6 +373,9 @@ pub struct BlockCache {
     misses: AtomicU64,
     evictions: AtomicU64,
     inserts: AtomicU64,
+    meta_hits: AtomicU64,
+    meta_misses: AtomicU64,
+    meta_inserts: AtomicU64,
     filter_probes: AtomicU64,
     filter_negatives: AtomicU64,
     filter_false_positives: AtomicU64,
@@ -370,6 +430,9 @@ impl BlockCache {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            meta_hits: AtomicU64::new(0),
+            meta_misses: AtomicU64::new(0),
+            meta_inserts: AtomicU64::new(0),
             filter_probes: AtomicU64::new(0),
             filter_negatives: AtomicU64::new(0),
             filter_false_positives: AtomicU64::new(0),
@@ -402,17 +465,13 @@ impl BlockCache {
         if after == before {
             return;
         }
-        let now = if after > before {
-            self.used_bytes
-                .fetch_add(after - before, Ordering::Relaxed)
-                .saturating_add(after - before)
+        if after > before {
+            self.used_bytes.fetch_add(after - before, Ordering::Relaxed);
         } else {
-            self.used_bytes
-                .fetch_sub(before - after, Ordering::Relaxed)
-                .saturating_sub(before - after)
-        };
+            self.used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+        }
         if let Some(slot) = &self.memory_slot {
-            slot.set(now);
+            slot.set(self.used_bytes.load(Ordering::Relaxed));
         }
     }
 
@@ -469,7 +528,7 @@ impl BlockCache {
     /// The block at `offset` of `file`, if cached (it becomes the most recently used).
     /// A hit reconciles the block's grown charge and evicts back to the capacity.
     pub fn get(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
-        match self.get_entry((file, offset, 0)) {
+        match self.get_entry((file, offset, 0), false) {
             Some(Entry::Block(b)) => Some(b),
             _ => None,
         }
@@ -478,7 +537,7 @@ impl BlockCache {
     /// Chunk `part − 1` of the group at `offset` of `file`, if cached (it becomes the most
     /// recently used; a hit or a miss is counted).
     pub fn get_chunk(&self, file: FileId, offset: u64, part: u32) -> Option<Arc<CheckedChunk>> {
-        match self.get_entry((file, offset, part)) {
+        match self.get_entry((file, offset, part), false) {
             Some(Entry::Chunk(c)) => Some(c),
             _ => None,
         }
@@ -503,15 +562,45 @@ impl BlockCache {
         offset: u64,
         part: u32,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        match self.get_entry((file, offset, part)) {
+        match self.get_entry((file, offset, part), false) {
             Some(Entry::Custom { value, .. }) => Some(value),
             _ => None,
         }
     }
 
-    fn get_entry(&self, key: Key) -> Option<Entry> {
+    /// Run metadata entry (index, Bloom filter, group directory) cached under
+    /// `(file, offset, part)` (ADR-0014). Promotes to MRU, competes in the same sharded LRU
+    /// and `MemoryClass::Cache` slot as data blocks, and records hits/misses in
+    /// [`CacheStats::meta_hits`] / [`CacheStats::meta_misses`].
+    pub fn get_meta<T: Send + Sync + 'static>(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+    ) -> Option<Arc<T>> {
+        match self.get_entry((file, offset, part), true) {
+            Some(Entry::Meta { value, .. }) => value.downcast::<T>().ok(),
+            _ => None,
+        }
+    }
+
+    /// Peeks a cached run metadata entry without promoting it in the LRU or counting hits/misses
+    /// (used by isolated cursors and uncached batch reads).
+    pub fn peek_meta<T: Send + Sync + 'static>(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+    ) -> Option<Arc<T>> {
+        match self.peek_entry((file, offset, part)) {
+            Some(Entry::Meta { value, .. }) => value.downcast::<T>().ok(),
+            _ => None,
+        }
+    }
+
+    fn get_entry(&self, key: Key, is_meta: bool) -> Option<Entry> {
         self.check_allowed();
-        let (found, evicted, before, after) = {
+        let (found, evicted) = {
             let mut s = self.shard(&key);
             let before = s.bytes;
             let shard_cap = self.shard_capacity();
@@ -521,19 +610,27 @@ impl BlockCache {
             } else {
                 Vec::new()
             };
-            (found, evicted, before, s.bytes)
+            self.adjust_used_bytes(before, s.bytes);
+            (found, evicted)
         };
-        self.adjust_used_bytes(before, after);
-        let (counter, profiled) = if found.is_some() {
-            (&self.hits, rizzdb_core::profile::Counter::BlockCacheHits)
+        if is_meta {
+            if found.is_some() {
+                self.meta_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.meta_misses.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
-            (
-                &self.misses,
-                rizzdb_core::profile::Counter::BlockCacheMisses,
-            )
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        rizzdb_core::profile::count(profiled, 1);
+            let (counter, profiled) = if found.is_some() {
+                (&self.hits, rizzdb_core::profile::Counter::BlockCacheHits)
+            } else {
+                (
+                    &self.misses,
+                    rizzdb_core::profile::Counter::BlockCacheMisses,
+                )
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            rizzdb_core::profile::count(profiled, 1);
+        }
         if !evicted.is_empty() {
             self.evictions
                 .fetch_add(evicted.len() as u64, Ordering::Relaxed);
@@ -603,16 +700,30 @@ impl BlockCache {
         self.insert_entry((file, offset, part), Entry::Custom { value, charge });
     }
 
+    /// Caches a run metadata entry (index, Bloom filter, or group directory) under
+    /// `(file, offset, part)` with fixed byte charge `charge` (ADR-0014). Shares the sharded
+    /// LRU and `MemoryClass::Cache` slot with data blocks and records inserts in
+    /// [`CacheStats::meta_inserts`].
+    pub fn insert_meta<T: Send + Sync + 'static>(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+        value: Arc<T>,
+        charge: u64,
+    ) {
+        self.insert_entry((file, offset, part), Entry::Meta { value, charge });
+    }
+
     fn insert_entry(&self, key: Key, entry: Entry) {
         self.check_allowed();
+        let is_meta = entry.is_meta();
         let c = entry.charge();
         let evicted;
         let replaced;
-        let before;
-        let after;
         {
             let mut s = self.shard(&key);
-            before = s.bytes;
+            let before = s.bytes;
             let shard_cap = self.shard_capacity();
             if c > shard_cap {
                 return;
@@ -621,22 +732,28 @@ impl BlockCache {
             // lazy rows after `insert` without re-touching the block via `get`.
             let tail_idx = s.tail;
             if tail_idx != NONE {
-                let delta = {
+                let (delta, tail_is_meta) = {
                     let tail = s.nodes[tail_idx].as_mut().expect("valid tail");
                     let now = tail.entry.charge();
                     debug_assert!(now >= tail.charged, "a block's charge never shrinks");
                     let d = now - tail.charged;
                     tail.charged = now;
-                    d
+                    (d, tail.entry.is_meta())
                 };
                 s.bytes += delta;
+                if tail_is_meta {
+                    s.meta_bytes += delta;
+                }
             }
             replaced = s.insert(key, entry, c);
             evicted = s.evict_to(shard_cap);
-            after = s.bytes;
+            self.adjust_used_bytes(before, s.bytes);
         }
-        self.adjust_used_bytes(before, after);
-        self.inserts.fetch_add(1, Ordering::Relaxed);
+        if is_meta {
+            self.meta_inserts.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+        }
         if !evicted.is_empty() {
             self.evictions
                 .fetch_add(evicted.len() as u64, Ordering::Relaxed);
@@ -650,13 +767,28 @@ impl BlockCache {
         for (offset, part) in keys {
             let key = (file, offset, part);
             // Dropped after the shard lock is released.
-            let (removed, before, after) = {
+            let removed = {
                 let mut s = self.shard(&key);
                 let before = s.bytes;
                 let removed = s.remove(&key);
-                (removed, before, s.bytes)
+                self.adjust_used_bytes(before, s.bytes);
+                removed
             };
-            self.adjust_used_bytes(before, after);
+            drop(removed);
+        }
+    }
+
+    /// Evicts every cached entry (data blocks, chunks, custom segments, and run metadata)
+    /// belonging to `file` across all shards, in memory with zero disk I/O (ADR-0014).
+    pub fn evict_all_of_file(&self, file: FileId) {
+        for shard in &self.shards {
+            let removed = {
+                let mut s = lock(shard);
+                let before = s.bytes;
+                let removed = s.remove_file(file);
+                self.adjust_used_bytes(before, s.bytes);
+                removed
+            };
             drop(removed);
         }
     }
@@ -677,7 +809,7 @@ impl BlockCache {
             .swap(target_shard, Ordering::AcqRel);
         if target_shard < prev {
             for shard in &self.shards {
-                let (evicted, before, after) = {
+                let evicted = {
                     let mut s = lock(shard);
                     let before = s.bytes;
                     let cap = self.shard_capacity();
@@ -686,9 +818,9 @@ impl BlockCache {
                     } else {
                         Vec::new()
                     };
-                    (evicted, before, s.bytes)
+                    self.adjust_used_bytes(before, s.bytes);
+                    evicted
                 };
-                self.adjust_used_bytes(before, after);
                 if !evicted.is_empty() {
                     self.evictions
                         .fetch_add(evicted.len() as u64, Ordering::Relaxed);
@@ -700,11 +832,13 @@ impl BlockCache {
 
     /// Counters and current contents.
     pub fn stats(&self) -> CacheStats {
-        let (mut bytes, mut blocks) = (0, 0);
+        let (mut bytes, mut blocks, mut meta_bytes, mut meta_entries) = (0, 0, 0, 0);
         for s in &self.shards {
             let s = lock(s);
             bytes += s.bytes;
-            blocks += s.map.len() as u64;
+            meta_bytes += s.meta_bytes;
+            meta_entries += s.meta_entries;
+            blocks += (s.map.len() as u64).saturating_sub(s.meta_entries);
         }
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -713,6 +847,11 @@ impl BlockCache {
             inserts: self.inserts.load(Ordering::Relaxed),
             bytes,
             blocks,
+            meta_hits: self.meta_hits.load(Ordering::Relaxed),
+            meta_misses: self.meta_misses.load(Ordering::Relaxed),
+            meta_inserts: self.meta_inserts.load(Ordering::Relaxed),
+            meta_entries,
+            meta_bytes,
             filter_probes: self.filter_probes.load(Ordering::Relaxed),
             filter_negatives: self.filter_negatives.load(Ordering::Relaxed),
             filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
@@ -1023,6 +1162,66 @@ mod tests {
         cache.evict_file(f, [(0, 1), (200, 1)]);
         assert_eq!(cache.used_bytes(), 0);
         assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
+    }
+
+    #[test]
+    fn meta_entries_share_lru_and_memory_slot_and_evict_all_of_file() {
+        let mgr = rizzdb_core::MemoryManager::new(1 << 20);
+        let slot = mgr.slot(rizzdb_core::MemoryClass::Cache);
+        let b = block(4);
+        let b_charge = charge(&b);
+        let cache = BlockCache::with_shards(2 * b_charge, 1).with_memory_slot(slot);
+        let f1 = FileId(10);
+        let f2 = FileId(11);
+
+        // Insert a data block and a run-metadata entry into the same shard.
+        cache.insert(f1, 0, b.clone());
+        cache.insert_meta(f1, 100, u32::MAX - 2, Arc::new(42usize), b_charge);
+        let s = cache.stats();
+        assert_eq!((s.blocks, s.meta_entries), (1, 1));
+        assert_eq!(s.meta_bytes, b_charge);
+        assert_eq!(s.bytes, 2 * b_charge);
+        assert_eq!(cache.used_bytes(), 2 * b_charge);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 2 * b_charge);
+        assert_eq!(s.inserts, 1);
+        assert_eq!(s.meta_inserts, 1);
+
+        // `get_meta` promotes metadata to MRU and counts `meta_hits` (not `hits`).
+        assert_eq!(*cache.get_meta::<usize>(f1, 100, u32::MAX - 2).unwrap(), 42);
+        assert!(cache.get_meta::<usize>(f1, 200, u32::MAX - 2).is_none());
+        let s = cache.stats();
+        assert_eq!((s.meta_hits, s.meta_misses), (1, 1));
+        assert_eq!((s.hits, s.misses), (0, 0));
+
+        // `peek_meta` does not change hits/misses or LRU order.
+        assert_eq!(
+            *cache.peek_meta::<usize>(f1, 100, u32::MAX - 2).unwrap(),
+            42
+        );
+        assert_eq!((cache.stats().meta_hits, cache.stats().meta_misses), (1, 1));
+
+        // Inserting a second file's metadata evicts the LRU data block of `f1`.
+        cache.insert_meta(f2, 100, u32::MAX - 1, Arc::new(99usize), b_charge);
+        assert!(cache.peek(f1, 0).is_none(), "data block evicted by LRU");
+        assert!(cache.peek_meta::<usize>(f1, 100, u32::MAX - 2).is_some());
+        assert!(cache.peek_meta::<usize>(f2, 100, u32::MAX - 1).is_some());
+        assert_eq!(cache.stats().evictions, 1);
+
+        // `evict_all_of_file(f1)` drops only `f1`'s entries without touching `f2`.
+        cache.evict_all_of_file(f1);
+        assert!(cache.peek_meta::<usize>(f1, 100, u32::MAX - 2).is_none());
+        assert!(cache.peek_meta::<usize>(f2, 100, u32::MAX - 1).is_some());
+        let s = cache.stats();
+        assert_eq!(
+            (s.blocks, s.meta_entries, s.meta_bytes, s.bytes),
+            (0, 1, b_charge, b_charge)
+        );
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), b_charge);
+
+        cache.evict_all_of_file(f2);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
+        assert_eq!(cache.stats().meta_entries, 0);
     }
 }
 
