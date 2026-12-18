@@ -774,6 +774,7 @@ impl FtsStore {
                                 def: &def,
                                 columns: &cols,
                             },
+                            crate::table::ReadCache::Fill,
                         )?
                         .into_batch()
                         .expect("projected multi_get");
@@ -2474,12 +2475,7 @@ pub(crate) fn build_fts_base_segment_with_cache(
 
     let mut cursor = reader.scan(
         at_ts,
-        RowIdRange::all(),
-        Projection::Columns {
-            def: table_def,
-            columns: &unique_cols,
-        },
-        &[],
+        crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &unique_cols, &[]),
     )?;
     let mut title = String::new();
     let mut body = String::new();
@@ -2964,6 +2960,7 @@ impl crate::Txn<'_> {
                             def: table_def,
                             columns: &unique_cols,
                         },
+                        crate::table::ReadCache::Fill,
                     )?
                     .into_batch()
                     .expect("projected multi_get");
@@ -3089,7 +3086,12 @@ impl crate::Txn<'_> {
             } else {
                 let conform = self.conformer(table)?;
                 self.reader_of(table)
-                    .multi_get(self.snapshot().read_ts, &sorted_ids, Projection::Rows)?
+                    .multi_get(
+                        self.snapshot().read_ts,
+                        &sorted_ids,
+                        Projection::Rows,
+                        crate::table::ReadCache::Fill,
+                    )?
                     .into_rows()
                     .into_iter()
                     .map(|(id, _ts, row)| (id, conform.row(row)))

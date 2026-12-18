@@ -182,7 +182,7 @@ pub struct LatencyOptions {
 impl Default for LatencyOptions {
     fn default() -> Self {
         Self {
-            storage: rizzdb_txn::RowStorage::Reference,
+            storage: rizzdb_txn::RowStorage::Lsm,
             segment_size: None,
             checkpoint_every: Duration::from_secs(10),
             l0_phase: 0,

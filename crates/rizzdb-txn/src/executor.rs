@@ -198,15 +198,6 @@ pub(crate) struct OneShotSender<T>(std::sync::Arc<OneShot<T>>);
 /// The receiving half of a [`one_shot`].
 pub(crate) struct OneShotReceiver<T>(std::sync::Arc<OneShot<T>>);
 
-/// Why [`OneShotReceiver::try_recv`] has no value.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TryRecv {
-    /// Not sent yet.
-    Empty,
-    /// The sender left without sending.
-    Closed,
-}
-
 /// A slot for one value from a spawned task to its waiter.
 pub(crate) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
     let shared = std::sync::Arc::new(OneShot {
@@ -254,19 +245,6 @@ impl<T> OneShotReceiver<T> {
                         .wait(slot)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-            }
-        }
-    }
-
-    /// The value if already sent.
-    pub(crate) fn try_recv(&self) -> Result<T, TryRecv> {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
-        match std::mem::replace(&mut *slot, Slot::Closed) {
-            Slot::Full(value) => Ok(value),
-            Slot::Closed => Err(TryRecv::Closed),
-            Slot::Empty => {
-                *slot = Slot::Empty;
-                Err(TryRecv::Empty)
             }
         }
     }

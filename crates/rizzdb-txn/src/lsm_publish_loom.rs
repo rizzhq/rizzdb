@@ -9,8 +9,8 @@
 
 use rizzdb_core::Timestamp;
 
-use super::{Publisher, Sources, Tokened};
 use crate::loom_read_guard::{Guarded, exact_or_too_old};
+use rizzdb_store::lsm::publish::{Publisher, Sources, Tokened};
 use rizzdb_sync::locks::LockStats;
 use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
@@ -154,16 +154,7 @@ fn install_never_loses_a_commit(stale: bool) {
                 files: None,
             })]);
             if stale {
-                let cur = kp.root.load(&kl);
-                let guard = kl.lock(&kp.install, rizzdb_sync::locks::LockClass::Lsm);
-                let next = Sources {
-                    mem: cur.mem.clone(),
-                    frozen: cur.frozen.clone(),
-                    version: std::sync::Arc::new(version),
-                    uninstalled: 0,
-                };
-                drop(kp.root.swap(&kl, Arc::new(next)));
-                drop(guard);
+                kp.swap_version_stale_for_test(&kl, version);
             } else {
                 drop(kp.swap_version(&kl, version, None, 0));
             }

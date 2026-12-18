@@ -19,6 +19,7 @@ use rizzdb_log::{RowMutation, SimVfs};
 use super::*;
 use crate::authority::Prev;
 use crate::reference::RefAuthority;
+use crate::table::{ReadCache, ScanRequest, TableReaderExt};
 
 const KEYS: i64 = 12;
 const PK: IndexId = IndexId::ZERO;
@@ -288,7 +289,17 @@ fn column_scan_rows(
     let def = def();
     let projection = Projection::Columns { def: &def, columns };
     let mut scan = a
-        .scan(t, crate::table::RowIdRange::all(), projection, filter)
+        .scan(
+            t,
+            ScanRequest {
+                range: crate::table::RowIdRange::all(),
+                projection,
+                filter,
+                text_filters: &[],
+                json_filters: &[],
+                json_projs: &[],
+            },
+        )
         .unwrap();
     let mut out = Vec::new();
     loop {
@@ -317,7 +328,17 @@ fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Tim
             columns: &[ColumnId::ZERO],
         };
         let mut scan = a
-            .scan(t, crate::table::RowIdRange::all(), projection, &[])
+            .scan(
+                t,
+                ScanRequest {
+                    range: crate::table::RowIdRange::all(),
+                    projection,
+                    filter: &[],
+                    text_filters: &[],
+                    json_filters: &[],
+                    json_projs: &[],
+                },
+            )
             .unwrap();
         assert!(matches!(scan.next_chunk(0), Err(Error::Unsupported { .. })));
     }
@@ -397,8 +418,8 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             "index_probe({k}) at {t}"
         );
         assert_eq!(
-            lsm.index_get(t, PK, &key).unwrap(),
-            reference.index_get(t, PK, &key).unwrap(),
+            lsm.index_get(t, PK, &key, None).unwrap(),
+            reference.index_get(t, PK, &key, None).unwrap(),
             "index_get({k}) at {t}"
         );
     }
@@ -439,7 +460,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             .collect();
         for a in [lsm, reference as &dyn Storage] {
             let rows: Vec<(RowId, Row)> = a
-                .multi_get(t, &ids, Projection::Rows)
+                .multi_get(t, &ids, Projection::Rows, ReadCache::Fill)
                 .unwrap()
                 .into_rows()
                 .into_iter()
@@ -447,7 +468,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
                 .collect();
             assert_eq!(rows, want, "multi_get of every {step}th id at {t}");
             let batch = a
-                .multi_get(t, &ids, projected)
+                .multi_get(t, &ids, projected, ReadCache::Fill)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -476,7 +497,17 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         let mut seen = Vec::new();
         for a in [lsm, reference as &dyn Storage] {
             let mut cursor = a
-                .scan(t, range, projected, std::slice::from_ref(&filter))
+                .scan(
+                    t,
+                    ScanRequest {
+                        range,
+                        projection: projected,
+                        filter: std::slice::from_ref(&filter),
+                        text_filters: &[],
+                        json_filters: &[],
+                        json_projs: &[],
+                    },
+                )
                 .unwrap();
             let mut rows = Vec::new();
             loop {
@@ -612,7 +643,7 @@ fn run_equivalence_on(
                 for _ in 0..rng.random_range(1..=3) {
                     let k = rng.random_range(0..KEYS);
                     let key = Key::encode(reference.def(), &[Value::Int64(k)]).unwrap();
-                    let owner = reference.index_get(prev, PK, &key).unwrap();
+                    let owner = reference.index_get(prev, PK, &key, None).unwrap();
                     match owner {
                         Some((id, _)) if touched.contains(&id.sequence) => {}
                         Some((id, _)) => {
@@ -754,11 +785,11 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     let key = Key::encode(reference.def(), &[Value::Int64(1)]).unwrap();
     assert_eq!(f.lsm.index_probe(ts(1), PK, &key).unwrap(), Some(row_id(s)));
     assert!(matches!(
-        f.lsm.index_get(ts(1), PK, &key),
+        f.lsm.index_get(ts(1), PK, &key, None),
         Err(Error::SnapshotTooOld { requested, horizon }) if requested == ts(1) && horizon == ts(3)
     ));
     assert_eq!(
-        f.lsm.index_get(ts(3), PK, &key).unwrap(),
+        f.lsm.index_get(ts(3), PK, &key, None).unwrap(),
         Some((row_id(s), row(1, 3)))
     );
     // A crafted miss: a delete without a PK tombstone leaves key 1 owned by a tombstoned row.
@@ -776,7 +807,8 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
             index: &[],
         }],
     );
-    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.index_get(ts(4), PK, &key) else {
+    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.index_get(ts(4), PK, &key, None)
+    else {
         panic!("a key without its row at or above the horizon is corruption");
     };
     assert_eq!(file, "table t");
@@ -814,7 +846,7 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
     let at = ts(9);
     let key = |k: &str| Key::encode(&def, &[Value::text(k)]).unwrap();
     let (id, _) = reference
-        .index_get(ts(8), PK, &key("a\0"))
+        .index_get(ts(8), PK, &key("a\0"), None)
         .unwrap()
         .unwrap();
     commit(
@@ -825,8 +857,8 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
     );
     for k in keys.iter().chain(&["a\0\0\0", "c"]) {
         assert_eq!(
-            f.lsm.index_get(at, PK, &key(k)).unwrap(),
-            reference.index_get(at, PK, &key(k)).unwrap(),
+            f.lsm.index_get(at, PK, &key(k), None).unwrap(),
+            reference.index_get(at, PK, &key(k), None).unwrap(),
             "{k:?}"
         );
     }

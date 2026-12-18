@@ -136,7 +136,7 @@ def run_checks(binaries: Path, scratch: Path) -> int:
         "--csv",
         str(scratch / "lines.csv"),
     )
-    check("latency-reference", exp, "latency", "--seconds", "1", "--rows", "1000")
+    check("latency-default", exp, "latency", "--seconds", "1", "--rows", "1000")
     check(
         "latency-lsm",
         exp,

@@ -5,6 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0025, ADR-0029, ADR-0030, ADR-0035, ADR-0041]
 note: "(Phase 21); amended in Phase 29a (`TableStorage`, `LsmProbe` retired) and Phase 29b (visibility replaces the probe lint); (Phase 29c: `RowSource`; the keep-set types and `IndexDelta` in `rizzdb-index`)"
+issues: [ISS-bxvb]
 ---
 
 # ADR-0024 — Narrow table-storage traits; commits apply only to the tables they touch
@@ -228,3 +229,14 @@ them are unchanged. `IndexDelta` follows with the ordered core (I4).
 In the commit that moves it (Phase 29c item 7, I4): `IndexDelta`, which `ApplySink::apply`
 names through `Applied`, is `rizzdb_index::ordered::IndexDelta`, unchanged; `authority` keeps
 re-exporting it, so the trait and the three storages are unchanged.
+
+### 2026-12-18, ISS-bxvb
+
+Moved the storage traits (`TableReader`, `ApplySink`, `DurableComponent`, `Gc`, `TableProbe`) and
+table authorities (`LsmAuthority`, plus test-only `RefAuthority`) out of `rizzdb-txn` into
+`crates/rizzdb-store` (`ADR-0091`), and narrowed `TableReader` from 20 methods (25 prior to
+`ADR-0090`) to 11 orthogonal methods (`lower`, `get`, `multi_get`, `scan`, `scan_columns_owned`,
+`index_get`, `index_probes`, `index_entries`, `index_entries_count`, `index_range`, `estimate`),
+with `TableReaderExt::index_probe` (and an inherent `dyn TableReader::index_probe`) as a single-key
+convenience helper. `rizzdb-txn` keeps `Table`, `LsmStorage`, `EphemeralTable` (for staged DDL
+without `RefAuthority`), and the `ReaderSource` orphan-rule bridge to `rizzdb-index`.

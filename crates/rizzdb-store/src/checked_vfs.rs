@@ -25,7 +25,7 @@ struct Check {
 
 /// The counters a [`CheckedVfs`] adds to: commit-section violations and directory listings.
 #[derive(Clone, Debug)]
-pub(crate) struct VfsCounters {
+pub struct VfsCounters {
     /// Non-WAL operations inside the commit section (`LsmStats::section_io`).
     pub section_io: Arc<AtomicU64>,
     /// `Vfs::list` calls (`LsmStats::vfs_lists`).
@@ -82,7 +82,7 @@ impl Check {
 }
 
 /// A `Vfs` that checks the commit section's I/O rule on every operation and every handle.
-pub(crate) struct CheckedVfs {
+pub struct CheckedVfs {
     inner: Arc<dyn Vfs>,
     check: Check,
     lists: Arc<AtomicU64>,
@@ -90,7 +90,7 @@ pub(crate) struct CheckedVfs {
 
 impl CheckedVfs {
     /// Wraps `inner`, counting violations and listings in `counters`.
-    pub(crate) fn wrap(inner: Arc<dyn Vfs>, counters: VfsCounters) -> Arc<dyn Vfs> {
+    pub fn wrap(inner: Arc<dyn Vfs>, counters: VfsCounters) -> Arc<dyn Vfs> {
         Arc::new(Self {
             inner,
             check: Check {

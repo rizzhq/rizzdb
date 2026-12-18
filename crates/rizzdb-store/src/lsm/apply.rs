@@ -207,12 +207,7 @@ impl LsmAuthority {
     /// intermediate batch of a chunked commit, `ADR-0081`), any memtable freeze is marked
     /// `spill_only` so flushing it writes L0 runs without advancing the durable manifest
     /// `replay_from`, and `self.applied` is not advanced until the final batch.
-    pub(crate) fn apply_chunk(
-        &self,
-        commit_ts: Timestamp,
-        mutations: &[Applied<'_>],
-        is_final: bool,
-    ) {
+    pub fn apply_chunk(&self, commit_ts: Timestamp, mutations: &[Applied<'_>], is_final: bool) {
         if mutations.is_empty() && is_final {
             let mut w = self.locks.lock(&self.writer, LockClass::Authority);
             self.write_gen.fetch_add(1, Ordering::SeqCst);

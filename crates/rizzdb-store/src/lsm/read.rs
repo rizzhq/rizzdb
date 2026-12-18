@@ -27,7 +27,7 @@ use super::{LsmAuthority, LsmRoot, std_lock};
 
 /// Runs `f` with this thread's table-columns scans on the merge-all oracle (tests).
 #[cfg(feature = "testing")]
-pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
+pub fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     with_merge_all(f)
 }
 
@@ -74,7 +74,7 @@ impl<S: ColumnChunks> ChunkedRead for ColumnRead<S> {
 }
 
 /// The row tree's block format of `def`: columns for a column-primary table.
-pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
+pub fn block_format(def: &TableDef) -> BlockFormat {
     match def.storage {
         rizzdb_core::TableStorage::Column => BlockFormat::Columns(
             def.columns
@@ -94,7 +94,7 @@ pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
 
 /// What the storage rules read of one table (one root load; `LsmAuthority::storage_view`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StorageView {
+pub struct StorageView {
     /// Frozen memtables.
     pub frozen: usize,
     /// Heap bytes of the active memtable.
@@ -180,7 +180,7 @@ fn in_upper_bound(upper: &Bound<Key>, key: &[u8]) -> bool {
 
 impl LsmAuthority {
     /// Keys walked per root load in `scan_key_range` (tests lower it).
-    pub(crate) fn with_batch(mut self, batch: usize) -> Self {
+    pub fn with_batch(mut self, batch: usize) -> Self {
         self.batch = batch.max(1);
         self
     }
@@ -191,7 +191,7 @@ impl LsmAuthority {
     }
 
     /// What the storage rules read from the published root (one root load).
-    pub(crate) fn storage_view(&self) -> StorageView {
+    pub fn storage_view(&self) -> StorageView {
         let root = self.load();
         let has_entry = std_lock(&self.durability).component.is_some();
         let compactable = root.uninstalled == 0 && has_entry;
@@ -664,37 +664,35 @@ impl LsmAuthority {
 }
 
 impl TableReader for LsmAuthority {
-    fn index_entries_estimate(
-        &self,
-        index: rizzdb_core::IndexId,
-        range: &rizzdb_core::KeyRange,
-    ) -> Option<u64> {
-        if range.is_empty() {
-            return Some(0);
+    fn estimate(&self, req: crate::table::EstimateRequest<'_>) -> Option<u64> {
+        match req {
+            crate::table::EstimateRequest::RunRows => {
+                let root = self.load();
+                let levels = root.version.get(Tree::Rows)?;
+                Some(levels.runs().map(|(_, r)| r.props().distinct_keys).sum())
+            }
+            crate::table::EstimateRequest::MemtableRows => Some(
+                self.load()
+                    .row_mems()
+                    .iter()
+                    .map(|m| match m {
+                        rizzdb_lsm::Mem::Rows(d) => d.len() as u64,
+                        _ => 0,
+                    })
+                    .sum(),
+            ),
+            crate::table::EstimateRequest::IndexEntries { index, range } => {
+                if range.is_empty() {
+                    return Some(0);
+                }
+                let root = self.load();
+                let levels = root.version.get(Tree::Index(index))?;
+                Some(levels.estimate_entries(
+                    bound_key(range.lower.as_ref()),
+                    bound_key(range.upper.as_ref()),
+                ))
+            }
         }
-        let root = self.load();
-        let levels = root.version.get(Tree::Index(index))?;
-        Some(levels.estimate_entries(
-            bound_key(range.lower.as_ref()),
-            bound_key(range.upper.as_ref()),
-        ))
-    }
-
-    fn rows_estimate(&self) -> Option<u64> {
-        let root = self.load();
-        let levels = root.version.get(Tree::Rows)?;
-        Some(levels.runs().map(|(_, r)| r.props().distinct_keys).sum())
-    }
-
-    fn memtable_entries(&self) -> u64 {
-        self.load()
-            .row_mems()
-            .iter()
-            .map(|m| match m {
-                rizzdb_lsm::Mem::Rows(d) => d.len() as u64,
-                _ => 0,
-            })
-            .sum()
     }
 
     fn lower(&self) -> Timestamp {
@@ -712,51 +710,7 @@ impl TableReader for LsmAuthority {
         ts: Timestamp,
         index: rizzdb_core::IndexId,
         prefix: &Key,
-    ) -> Result<Option<(RowId, Row)>> {
-        assert_outside_commit_section();
-        let is_pk = self.def.primary_key_index == Some(index);
-        let key_bytes = prefix.as_bytes();
-        if is_pk && let Some(hit) = self.row_cache.get(key_bytes, ts) {
-            return Ok(Some(hit));
-        }
-        let wgen = if is_pk {
-            self.write_gen.load(Ordering::Acquire)
-        } else {
-            0
-        };
-        // One root for both trees (review 13b-6).
-        let root = self.load();
-        let Some(seq) = Self::index_owner_in(&root, index, key_bytes, ts)? else {
-            return Ok(None);
-        };
-        match Self::row_in(&root, seq, ts)? {
-            Some(row) => {
-                let rid = row_id(seq);
-                if is_pk && self.row_cache.enabled() && (wgen & 1) == 0 {
-                    let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
-                    if ts >= applied {
-                        self.row_cache.insert_if_clean(
-                            key_bytes,
-                            applied,
-                            rid,
-                            row.clone(),
-                            &self.write_gen,
-                            wgen,
-                        );
-                    }
-                }
-                Ok(Some((rid, row)))
-            }
-            None => Err(self.missing_row(ts, prefix, seq)),
-        }
-    }
-
-    fn index_get_projected(
-        &self,
-        ts: Timestamp,
-        index: rizzdb_core::IndexId,
-        prefix: &Key,
-        slots: &[usize],
+        slots: Option<&[usize]>,
     ) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let is_pk = self.def.primary_key_index == Some(index);
@@ -770,63 +724,70 @@ impl TableReader for LsmAuthority {
         } else {
             0
         };
+        // One root for both trees.
         let root = self.load();
         let Some(seq) = Self::index_owner_in(&root, index, key_bytes, ts)? else {
             return Ok(None);
         };
-        // When RowCache is enabled and this is a current-snapshot read on a row-primary table
-        // (or a full-row read on a column-primary table), load the full row once so subsequent
-        // reads hit the O(1) RowCache. For partial projections on a column-primary table, read
-        // only the requested column chunks instead of every column.
-        let fills_row_cache = is_pk
-            && (self.def.storage != rizzdb_core::TableStorage::Column
-                || self
-                    .def
-                    .live_columns()
-                    .all(|(c, _)| slots.contains(&c.index())));
-        if fills_row_cache && self.row_cache.enabled() && (wgen & 1) == 0 {
-            let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
-            if ts >= applied {
-                return match Self::row_in(&root, seq, ts)? {
-                    Some(row) => {
-                        let rid = row_id(seq);
-                        self.row_cache.insert_if_clean(
-                            key_bytes,
-                            applied,
-                            rid,
-                            row.clone(),
-                            &self.write_gen,
-                            wgen,
-                        );
-                        Ok(Some((rid, row)))
+        match slots {
+            None => match Self::row_in(&root, seq, ts)? {
+                Some(row) => {
+                    let rid = row_id(seq);
+                    if is_pk && self.row_cache.enabled() && (wgen & 1) == 0 {
+                        let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+                        if ts >= applied {
+                            self.row_cache.insert_if_clean(
+                                key_bytes,
+                                applied,
+                                rid,
+                                row.clone(),
+                                &self.write_gen,
+                                wgen,
+                            );
+                        }
                     }
+                    Ok(Some((rid, row)))
+                }
+                None => Err(self.missing_row(ts, prefix, seq)),
+            },
+            Some(slots) => {
+                // When RowCache is enabled and this is a current-snapshot read on a row-primary
+                // table (or a full-row read on a column-primary table), load the full row once so
+                // subsequent reads hit the O(1) RowCache. For partial projections on a
+                // column-primary table, read only the requested column chunks instead of every
+                // column.
+                let fills_row_cache = is_pk
+                    && (self.def.storage != rizzdb_core::TableStorage::Column
+                        || self
+                            .def
+                            .live_columns()
+                            .all(|(c, _)| slots.contains(&c.index())));
+                if fills_row_cache && self.row_cache.enabled() && (wgen & 1) == 0 {
+                    let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+                    if ts >= applied {
+                        return match Self::row_in(&root, seq, ts)? {
+                            Some(row) => {
+                                let rid = row_id(seq);
+                                self.row_cache.insert_if_clean(
+                                    key_bytes,
+                                    applied,
+                                    rid,
+                                    row.clone(),
+                                    &self.write_gen,
+                                    wgen,
+                                );
+                                Ok(Some((rid, row)))
+                            }
+                            None => Err(self.missing_row(ts, prefix, seq)),
+                        };
+                    }
+                }
+                match Self::row_in_projected(&root, seq, ts, slots)? {
+                    Some(row) => Ok(Some((row_id(seq), row))),
                     None => Err(self.missing_row(ts, prefix, seq)),
-                };
+                }
             }
         }
-        match Self::row_in_projected(&root, seq, ts, slots)? {
-            Some(row) => Ok(Some((row_id(seq), row))),
-            None => Err(self.missing_row(ts, prefix, seq)),
-        }
-    }
-
-    /// ADR-0029 decision 3 & ADR-0090: one root; probes the ordered-index tree (including PK)
-    /// directly via [`prefix_probe`] with Bloom-filter pruning and zero cursor allocation.
-    fn index_probe(
-        &self,
-        ts: Timestamp,
-        index: rizzdb_core::IndexId,
-        prefix: &Key,
-    ) -> Result<Option<RowId>> {
-        assert_outside_commit_section();
-        let key_bytes = prefix.as_bytes();
-        if self.def.primary_key_index == Some(index)
-            && let Some((id, _)) = self.row_cache.get(key_bytes, ts)
-        {
-            return Ok(Some(id));
-        }
-        let root = self.load();
-        Ok(Self::index_owner_in(&root, index, key_bytes, ts)?.map(row_id))
     }
 
     fn index_probes(
@@ -834,10 +795,25 @@ impl TableReader for LsmAuthority {
         ts: Timestamp,
         index: rizzdb_core::IndexId,
         prefixes: &[Key],
-    ) -> Result<Vec<Option<RowId>>> {
+        out: &mut [Option<RowId>],
+    ) -> Result<()> {
         assert_outside_commit_section();
+        debug_assert_eq!(out.len(), prefixes.len());
         let is_pk = self.def.primary_key_index == Some(index);
-        let mut out = vec![None; prefixes.len()];
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        if prefixes.len() == 1 {
+            let key_bytes = prefixes[0].as_bytes();
+            if is_pk && let Some((id, _)) = self.row_cache.get(key_bytes, ts) {
+                out[0] = Some(id);
+                return Ok(());
+            }
+            let root = self.load();
+            out[0] = Self::index_owner_in(&root, index, key_bytes, ts)?.map(row_id);
+            return Ok(());
+        }
+        out.fill(None);
         let mut misses = Vec::with_capacity(prefixes.len());
         if is_pk {
             for (i, key) in prefixes.iter().enumerate() {
@@ -851,7 +827,7 @@ impl TableReader for LsmAuthority {
             misses.extend(0..prefixes.len());
         }
         if misses.is_empty() {
-            return Ok(out);
+            return Ok(());
         }
         let root = self.load();
         let tree = Tree::Index(index);
@@ -863,7 +839,7 @@ impl TableReader for LsmAuthority {
             let idx = misses[0];
             out[idx] =
                 Self::index_owner_in(&root, index, prefixes[idx].as_bytes(), ts)?.map(row_id);
-            return Ok(out);
+            return Ok(());
         }
         misses.sort_unstable_by(|&a, &b| prefixes[a].as_bytes().cmp(prefixes[b].as_bytes()));
         let mut unique: Vec<&[u8]> = Vec::with_capacity(misses.len());
@@ -891,17 +867,18 @@ impl TableReader for LsmAuthority {
                 out[m] = Some(row_id(seq));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// One root; at most `max` keys of the merged index tree walked from `after` (or the range's
-    /// start), the visible ones kept.
+    /// One root; at most `max` keys of the merged index tree walked from `resume` (or the range's
+    /// start/end) in `dir` order, the visible ones kept.
     fn index_entries(
         &self,
         ts: Timestamp,
         index: rizzdb_core::IndexId,
         range: &rizzdb_core::KeyRange,
-        after: Option<&Key>,
+        resume: Option<&Key>,
+        dir: crate::table::ScanDir,
         max: usize,
     ) -> Result<crate::table::IndexChunk> {
         assert_outside_commit_section();
@@ -915,32 +892,61 @@ impl TableReader for LsmAuthority {
         if range.is_empty() {
             return Ok(chunk);
         }
-        let from = match after {
-            Some(key) => Bound::Excluded(key.as_bytes()),
-            None => bound_key(range.lower.as_ref()),
-        };
-        let upper = bound_key(range.upper.as_ref());
-        let mut cursor = MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?;
-        let mut key_buf = Vec::new();
-        let mut last_key_buf = Vec::new();
-        let mut walked = 0;
         let limit = max.max(1);
-        while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
-            if !in_upper_bound(&range.upper, &key_buf) {
-                break; // past the upper bound (the walk starts inside the range)
+        match dir {
+            crate::table::ScanDir::Forward => {
+                let from = match resume {
+                    Some(key) => Bound::Excluded(key.as_bytes()),
+                    None => bound_key(range.lower.as_ref()),
+                };
+                let upper = bound_key(range.upper.as_ref());
+                let mut cursor =
+                    MergeCursor::with_bounds(&root.log_mems(tree), levels, from, upper)?;
+                let mut key_buf = Vec::new();
+                let mut last_key_buf = Vec::new();
+                let mut walked = 0;
+                while let Some(version) = cursor.next_key_into(ts, &mut key_buf)? {
+                    if !in_upper_bound(&range.upper, &key_buf) {
+                        break; // past the upper bound (the walk starts inside the range)
+                    }
+                    walked += 1;
+                    if let Some((_, Some(RunValue::Owner(seq)))) = version {
+                        chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
+                    }
+                    std::mem::swap(&mut last_key_buf, &mut key_buf);
+                    if walked == limit {
+                        chunk.more = true;
+                        break;
+                    }
+                }
+                if walked > 0 {
+                    chunk.last = Some(Key::from_bytes(&last_key_buf));
+                }
             }
-            walked += 1;
-            if let Some((_, Some(RunValue::Owner(seq)))) = version {
-                chunk.entries.push((Key::from_bytes(&key_buf), row_id(seq)));
+            crate::table::ScanDir::Reverse => {
+                let lower = bound_key(range.lower.as_ref());
+                let upper = match resume {
+                    Some(key) => Bound::Excluded(key.as_bytes()),
+                    None => bound_key(range.upper.as_ref()),
+                };
+                let mut cursor = RevMergeCursor::new(&root.log_mems(tree), levels, lower, upper)?;
+                let mut walked = 0;
+                while let Some(kv) = cursor.prev_key(ts)? {
+                    let key = Key::from_bytes(&kv.key);
+                    if !range.contains(&key) {
+                        break; // below the lower bound (the walk starts inside the range)
+                    }
+                    walked += 1;
+                    if let Some(RunValue::Owner(seq)) = kv.visible() {
+                        chunk.entries.push((key.clone(), row_id(*seq)));
+                    }
+                    chunk.last = Some(key);
+                    if walked == limit {
+                        chunk.more = true;
+                        break;
+                    }
+                }
             }
-            std::mem::swap(&mut last_key_buf, &mut key_buf);
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-        }
-        if walked > 0 {
-            chunk.last = Some(Key::from_bytes(&last_key_buf));
         }
         Ok(chunk)
     }
@@ -988,53 +994,6 @@ impl TableReader for LsmAuthority {
         Ok(count)
     }
 
-    /// Reverse mirror of [`Self::index_entries`], walking backwards from `before`
-    /// (or `range.upper`) using [`RevMergeCursor`].
-    fn index_entries_rev(
-        &self,
-        ts: Timestamp,
-        index: rizzdb_core::IndexId,
-        range: &rizzdb_core::KeyRange,
-        before: Option<&Key>,
-        max: usize,
-    ) -> Result<crate::table::IndexChunk> {
-        assert_outside_commit_section();
-        let mut chunk = crate::table::IndexChunk::default();
-        let root = self.load();
-        let tree = Tree::Index(index);
-        let levels = root
-            .version
-            .get(tree)
-            .ok_or(Error::UnknownIndex { index })?;
-        if range.is_empty() {
-            return Ok(chunk);
-        }
-        let lower = bound_key(range.lower.as_ref());
-        let upper = match before {
-            Some(key) => Bound::Excluded(key.as_bytes()),
-            None => bound_key(range.upper.as_ref()),
-        };
-        let mut cursor = RevMergeCursor::new(&root.log_mems(tree), levels, lower, upper)?;
-        let mut walked = 0;
-        let limit = max.max(1);
-        while let Some(kv) = cursor.prev_key(ts)? {
-            let key = Key::from_bytes(&kv.key);
-            if !range.contains(&key) {
-                break; // below the lower bound (the walk starts inside the range)
-            }
-            walked += 1;
-            if let Some(RunValue::Owner(seq)) = kv.visible() {
-                chunk.entries.push((key.clone(), row_id(*seq)));
-            }
-            chunk.last = Some(key);
-            if walked == limit {
-                chunk.more = true;
-                break;
-            }
-        }
-        Ok(chunk)
-    }
-
     /// One root for the call and one batched point read of the row tree
     /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
     /// for `Projection::Columns`.
@@ -1043,9 +1002,10 @@ impl TableReader for LsmAuthority {
         ts: Timestamp,
         ids: &[RowId],
         projection: Projection<'_>,
+        cache: crate::table::ReadCache,
     ) -> Result<Fetched> {
         assert_outside_commit_section();
-        // A real check (review of items 5–8b): one pass, cheaper than sorting.
+        // A real check: one pass, cheaper than sorting.
         assert!(
             ids.windows(2).all(|w| w[0] < w[1]),
             "multi_get ids strictly ascending"
@@ -1062,156 +1022,126 @@ impl TableReader for LsmAuthority {
                 self.env.files.blob_reader().as_ref(),
             );
         }
-        let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
-        Ok(crate::chunked::shape(rows, projection, &[]))
-    }
-
-    fn multi_get_uncached(
-        &self,
-        ts: Timestamp,
-        ids: &[RowId],
-        projection: Projection<'_>,
-    ) -> Result<Fetched> {
-        assert_outside_commit_section();
-        assert!(
-            ids.windows(2).all(|w| w[0] < w[1]),
-            "multi_get ids strictly ascending"
-        );
-        let slots = crate::chunked::projected_slots(projection)?;
-        let root = self.load();
-        if let Projection::Columns { def, columns } = projection {
-            return Self::columns_in(
-                &root,
-                ids,
-                ts,
-                def,
-                columns,
-                self.env.files.blob_reader().as_ref(),
-            );
-        }
-        let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), false)?;
+        let fill_cache = cache == crate::table::ReadCache::Fill;
+        let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), fill_cache)?;
         Ok(crate::chunked::shape(rows, projection, &[]))
     }
 
     /// `Projection::Columns` over the whole table uses the columnar merge over the memtables
-    /// and runs of one root (`colscan`), for column-format runs and entries runs alike; every
-    /// other shape walks the row tree with one merge cursor of one root for the whole read
-    /// (`LsmRowScan`).
+    /// and runs of one root (`colscan`), for column-format runs and entries runs alike;
+    /// `Projection::FilteredRows` over the whole table uses `LsmFilteredRowScan`; every
+    /// other shape walks the row tree with one merge cursor of one root (`LsmRowScan`).
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        self.scan_filtered(ts, range, projection, filter, &[])
-    }
-
-    fn scan_filtered<'a>(
-        &'a self,
-        ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
-        text_filters: &'a [rizzdb_core::TextFilter],
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        self.scan_with_json(ts, range, projection, filter, text_filters, &[], &[])
-    }
-
-    fn scan_with_json<'a>(
-        &'a self,
-        ts: Timestamp,
-        range: RowIdRange,
-        projection: Projection<'a>,
-        filter: &'a [ValueRange],
-        text_filters: &'a [rizzdb_core::TextFilter],
-        json_filters: &'a [rizzdb_core::JsonPathFilter],
-        json_projs: &'a [rizzdb_core::JsonPathProj],
+        req: crate::table::ScanRequest<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
-        let has_extra =
-            !text_filters.is_empty() || !json_filters.is_empty() || !json_projs.is_empty();
-        let Projection::Columns { def, columns } = projection else {
-            if has_extra {
-                return Err(Error::Unsupported {
-                    message: "a filtered read of whole rows (the filter needs a projection's \
-                              definition)"
-                        .to_owned(),
-                });
+        let has_extra = !req.text_filters.is_empty()
+            || !req.json_filters.is_empty()
+            || !req.json_projs.is_empty();
+        match req.projection {
+            Projection::FilteredRows { def } => {
+                if has_extra {
+                    return Err(Error::Unsupported {
+                        message: "text/JSON filter pushdown on a whole-row scan".to_owned(),
+                    });
+                }
+                if req.range != RowIdRange::all() {
+                    return LsmRowScan::open(self, ts, req.range, req.projection, req.filter);
+                }
+                LsmFilteredRowScan::open(self, ts, def, req.filter)
             }
-            return LsmRowScan::open(self, ts, range, projection, filter);
-        };
-        if range != RowIdRange::all() {
-            if has_extra {
-                return Err(Error::Unsupported {
-                    message: "text/JSON filter pushdown on a row-id range scan".to_owned(),
-                });
+            Projection::Rows => {
+                if has_extra {
+                    return Err(Error::Unsupported {
+                        message: "a filtered read of whole rows (the filter needs a projection's \
+                                  definition)"
+                            .to_owned(),
+                    });
+                }
+                LsmRowScan::open(self, ts, req.range, req.projection, req.filter)
             }
-            return LsmRowScan::open(self, ts, range, projection, filter);
+            Projection::Columns { def, columns } => {
+                if req.range != RowIdRange::all() {
+                    if has_extra {
+                        return Err(Error::Unsupported {
+                            message: "text/JSON filter pushdown on a row-id range scan".to_owned(),
+                        });
+                    }
+                    return LsmRowScan::open(self, ts, req.range, req.projection, req.filter);
+                }
+                let positions = crate::chunked::column_positions(def, columns, req.filter)?;
+                crate::chunked::validate_text_filters(def, req.text_filters)?;
+                crate::chunked::validate_json_pushdown(def, req.json_filters, req.json_projs)?;
+                let counters = self.env.counters.clone();
+                let sink = Box::new(move |s: colscan::ColumnScanStats| {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    counters
+                        .column_blocks_read
+                        .fetch_add(s.blocks_read, Relaxed);
+                    counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
+                    counters
+                        .column_values_decoded
+                        .fetch_add(s.values_decoded, Relaxed);
+                    counters
+                        .column_values_skipped
+                        .fetch_add(s.values_skipped, Relaxed);
+                    counters.scan.add(&s.scan);
+                });
+                let filter: Vec<(usize, ValueRange)> = req
+                    .filter
+                    .iter()
+                    .map(|f| (f.column.index(), f.clone()))
+                    .collect();
+                let text_filters_vec: Vec<(usize, rizzdb_core::TextFilter)> = req
+                    .text_filters
+                    .iter()
+                    .map(|f| (f.column.index(), f.clone()))
+                    .collect();
+                let json_filters_vec: Vec<(usize, rizzdb_core::JsonPathFilter)> = req
+                    .json_filters
+                    .iter()
+                    .map(|f| (f.column.index(), f.clone()))
+                    .collect();
+                let json_projs_vec: Vec<(usize, rizzdb_core::JsonPathProj)> = req
+                    .json_projs
+                    .iter()
+                    .map(|p| (p.column.index(), p.clone()))
+                    .collect();
+                #[cfg(feature = "testing")]
+                if merge_all_forced()
+                    && text_filters_vec.is_empty()
+                    && json_filters_vec.is_empty()
+                    && json_projs_vec.is_empty()
+                {
+                    // The merge-all oracle for the columnar scan (tests only).
+                    return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
+                        LsmRoot::column_scan_input(self.load())
+                            .with_blobs(self.env.files.blob_reader()),
+                        ts,
+                        &self.schema().format,
+                        def,
+                        &positions,
+                        filter,
+                        sink,
+                    )?)));
+                }
+                Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_with_json(
+                    LsmRoot::column_scan_input(self.load())
+                        .with_blobs(self.env.files.blob_reader()),
+                    ts,
+                    &self.schema().format,
+                    def,
+                    &positions,
+                    filter,
+                    text_filters_vec,
+                    json_filters_vec,
+                    json_projs_vec,
+                    sink,
+                )?)))
+            }
         }
-        let positions = crate::chunked::column_positions(def, columns, filter)?;
-        crate::chunked::validate_text_filters(def, text_filters)?;
-        crate::chunked::validate_json_pushdown(def, json_filters, json_projs)?;
-        let counters = self.env.counters.clone();
-        let sink = Box::new(move |s: colscan::ColumnScanStats| {
-            use std::sync::atomic::Ordering::Relaxed;
-            counters
-                .column_blocks_read
-                .fetch_add(s.blocks_read, Relaxed);
-            counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
-            counters
-                .column_values_decoded
-                .fetch_add(s.values_decoded, Relaxed);
-            counters
-                .column_values_skipped
-                .fetch_add(s.values_skipped, Relaxed);
-            counters.scan.add(&s.scan);
-        });
-        let filter: Vec<(usize, ValueRange)> = filter
-            .iter()
-            .map(|f| (f.column.index(), f.clone()))
-            .collect();
-        let text_filters_vec: Vec<(usize, rizzdb_core::TextFilter)> = text_filters
-            .iter()
-            .map(|f| (f.column.index(), f.clone()))
-            .collect();
-        let json_filters_vec: Vec<(usize, rizzdb_core::JsonPathFilter)> = json_filters
-            .iter()
-            .map(|f| (f.column.index(), f.clone()))
-            .collect();
-        let json_projs_vec: Vec<(usize, rizzdb_core::JsonPathProj)> = json_projs
-            .iter()
-            .map(|p| (p.column.index(), p.clone()))
-            .collect();
-        #[cfg(feature = "testing")]
-        if merge_all_forced()
-            && text_filters_vec.is_empty()
-            && json_filters_vec.is_empty()
-            && json_projs_vec.is_empty()
-        {
-            // The merge-all oracle for the columnar scan (tests only).
-            return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
-                LsmRoot::column_scan_input(self.load()).with_blobs(self.env.files.blob_reader()),
-                ts,
-                &self.schema().format,
-                def,
-                &positions,
-                filter,
-                sink,
-            )?)));
-        }
-        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new_with_json(
-            LsmRoot::column_scan_input(self.load()).with_blobs(self.env.files.blob_reader()),
-            ts,
-            &self.schema().format,
-            def,
-            &positions,
-            filter,
-            text_filters_vec,
-            json_filters_vec,
-            json_projs_vec,
-            sink,
-        )?)))
     }
 
     fn scan_columns_owned(
@@ -1243,16 +1173,6 @@ impl TableReader for LsmAuthority {
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::index_range(self, ts, index, range, projection)
-    }
-
-    fn scan_rows_filtered<'a>(
-        &'a self,
-        ts: Timestamp,
-        def: &'a TableDef,
-        filter: &'a [ValueRange],
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        assert_outside_commit_section();
-        LsmFilteredRowScan::open(self, ts, def, filter)
     }
 }
 
@@ -1519,6 +1439,7 @@ impl ChunkedRead for LsmRowScan<'_> {
 /// The hold primitives of the LSM table (batching the point reads of `key_chunk` and
 /// `ids_chunk`): one root load each, no table lock.
 impl crate::chunked::ChunkSource for LsmAuthority {
+    #[cfg(feature = "testing")]
     fn row_chunk(
         &self,
         ts: Timestamp,
@@ -1791,11 +1712,13 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         Ok(Some((batch, self.resume_index_key(index, last_key)?)))
     }
 
+    #[cfg(feature = "testing")]
     fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>> {
         assert_outside_commit_section();
         Self::rows_in(&self.load(), ids, ts, None)
     }
 
+    #[cfg(feature = "testing")]
     fn batch(&self) -> usize {
         self.batch
     }
@@ -1811,7 +1734,7 @@ impl LsmAuthority {
     /// with `max_ts <= ts`, `last_seq <= u32::MAX`, and containing every slot in `slots`), returns
     /// those runs in ascending row-sequence order so bulk index builders can read shredded
     /// subcolumns and dictionaries directly without reconstructing rows or JSON strings (`ADR-0049`).
-    pub(crate) fn clean_column_runs_at(
+    pub fn clean_column_runs_at(
         &self,
         ts: Timestamp,
         slots: &[usize],
@@ -1863,7 +1786,7 @@ impl LsmAuthority {
 
 /// Fills `out` with the `u32` document IDs (row sequences) of a clean format-2 group (`g.clean`
 /// and `g.last_seq <= u32::MAX`), reading no sequences chunk when the group is dense.
-pub(crate) fn clean_group_doc_ids(
+pub fn clean_group_doc_ids(
     run: &rizzdb_lsm::RunHandle,
     g_idx: usize,
     g: &rizzdb_lsm::group::GroupMeta,

@@ -139,7 +139,7 @@ impl Sources<MemRoot, Frozen, Version> {
 }
 
 /// A computed memtable run merge (outside every lock), installed in the commit section.
-pub(crate) struct MemMerge {
+pub struct MemMerge {
     rows: Option<rizzdb_lsm::memtable::MergedRun>,
     logs: Vec<(Tree, rizzdb_lsm::keylog::MergedKeyRun)>,
 }
@@ -147,6 +147,11 @@ pub(crate) struct MemMerge {
 impl LsmAuthority {
     pub(crate) fn load(&self) -> rizzdb_sync::sync::Arc<LsmRoot> {
         self.publisher.load(&self.locks)
+    }
+
+    /// Whether this LSM table has any frozen memtables awaiting flush.
+    pub fn has_frozen(&self) -> bool {
+        !self.load().frozen.is_empty()
     }
 
     /// Empty writers of `trees` (the row tree and the key-form trees, in list order).
@@ -240,7 +245,7 @@ impl LsmAuthority {
     /// is non-empty. Returns whether it froze. The callers take `at` from
     /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
     /// sequenced, unpublished commit at or below a later freeze point.
-    pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
+    pub fn freeze_at(&self, at: Timestamp) -> bool {
         rizzdb_sync::locks::assert_held(rizzdb_sync::locks::rank::COMMIT, "freeze_at");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if w.is_empty() {
@@ -263,7 +268,7 @@ impl LsmAuthority {
 
     /// Storage step 2: the next tiered run merge of the active memtable's row and key logs,
     /// computed from the published root outside every lock (`None`: nothing to merge).
-    pub(crate) fn memtable_merge(&self) -> Option<MemMerge> {
+    pub fn memtable_merge(&self) -> Option<MemMerge> {
         let root = self.load();
         let policy = self.env.run_merge_policy;
         let rows = root.mem.rows.merge_runs(policy);
@@ -279,7 +284,7 @@ impl LsmAuthority {
     /// Installs `merged` into the active memtable's writers and publishes the root (the
     /// caller holds the commit section, maintenance priority; O(runs)). A merge of a memtable
     /// frozen meanwhile does not install. Returns whether one did.
-    pub(crate) fn install_memtable_merge(&self, merged: MemMerge) -> bool {
+    pub fn install_memtable_merge(&self, merged: MemMerge) -> bool {
         rizzdb_sync::locks::assert_held(rizzdb_sync::locks::rank::COMMIT, "install_memtable_merge");
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         let mut installed = false;

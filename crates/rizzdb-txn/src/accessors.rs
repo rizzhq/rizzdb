@@ -172,9 +172,7 @@ impl EngineInner {
         let mut cursor = reader
             .scan(
                 ts,
-                crate::table::RowIdRange::all(),
-                crate::table::Projection::Rows,
-                &[],
+                crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
             )
             .map_err(|e| format!("table scan: {e}"))?;
         let mut expected_live = rizzdb_index::pbitmap::Candidates::new();

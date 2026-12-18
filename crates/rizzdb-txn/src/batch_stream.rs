@@ -154,14 +154,16 @@ impl<'t> BatchStream<'t> {
         let ts = txn.snapshot.read_ts;
         let (cursor, columns) = match (columns, row_path) {
             (Some(columns), false) => (
-                reader.scan_with_json(
+                reader.scan(
                     ts,
-                    RowIdRange::all(),
-                    Projection::Columns { def, columns },
-                    filter,
-                    text_filters,
-                    json_filters,
-                    json_projs,
+                    crate::table::ScanRequest {
+                        range: RowIdRange::all(),
+                        projection: Projection::Columns { def, columns },
+                        filter,
+                        text_filters,
+                        json_filters,
+                        json_projs,
+                    },
                 )?,
                 columns.to_vec(),
             ),
@@ -183,7 +185,7 @@ impl<'t> BatchStream<'t> {
                         .collect(),
                 };
                 (
-                    reader.scan(ts, RowIdRange::all(), Projection::Rows, &[])?,
+                    reader.scan(ts, crate::table::ScanRequest::rows(RowIdRange::all()))?,
                     columns,
                 )
             }

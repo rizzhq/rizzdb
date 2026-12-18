@@ -65,7 +65,7 @@ pub struct LsmStatus {
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
 #[cfg(feature = "testing")]
-pub(crate) type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+pub type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for LsmAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,18 +79,18 @@ impl std::fmt::Debug for LsmAuthority {
 impl LsmAuthority {
     /// **Test only:** a hook run inside `installed` between the `Version` build and the swap.
     #[cfg(feature = "testing")]
-    pub(crate) fn set_install_hook(&self, hook: Option<InstallHook>) {
+    pub fn set_install_hook(&self, hook: Option<InstallHook>) {
         *std_lock(&self.install_hook) = hook;
     }
 
     /// **Test only:** a hook run by a flush between its job's end and its install.
     #[cfg(feature = "testing")]
-    pub(crate) fn set_flush_hook(&self, hook: Option<InstallHook>) {
+    pub fn set_flush_hook(&self, hook: Option<InstallHook>) {
         *std_lock(&self.flush_hook) = hook;
     }
 
     /// The table's trees in list order (the published `Version`'s).
-    pub(crate) fn trees(&self) -> Vec<Tree> {
+    pub fn trees(&self) -> Vec<Tree> {
         self.load()
             .version
             .trees()
@@ -103,7 +103,7 @@ impl LsmAuthority {
     /// (`>= l0_stop`) first, then slowdown trees (`>= effective_l0_slowdown()`), then trees at or
     /// above `l0_trigger` (each tier ordered by level-0 run count descending, tie-broken by list
     /// order), followed by remaining trees in list order.
-    pub(crate) fn compaction_trees(&self) -> Vec<Tree> {
+    pub fn compaction_trees(&self) -> Vec<Tree> {
         let root = self.load();
         let stop = self.config.l0_stop.max(1);
         let slowdown = self.config.effective_l0_slowdown();
@@ -132,7 +132,7 @@ impl LsmAuthority {
     }
 
     /// Level-0 runs of `tree` in the published root (0 for a tree the table lacks).
-    pub(crate) fn level0_runs(&self, tree: Tree) -> usize {
+    pub fn level0_runs(&self, tree: Tree) -> usize {
         self.load()
             .version
             .get(tree)
@@ -141,7 +141,7 @@ impl LsmAuthority {
 
     /// The row tree's runs in the published root, level 0 first (tests: the directory's
     /// exactness, review of A3–A4 L1).
-    pub(crate) fn row_runs(&self) -> Vec<std::sync::Arc<rizzdb_lsm::RunHandle>> {
+    pub fn row_runs(&self) -> Vec<std::sync::Arc<rizzdb_lsm::RunHandle>> {
         let root = self.load();
         (0..LEVELS)
             .flat_map(|l| root.version.rows().level(l).to_vec())
@@ -154,7 +154,7 @@ impl LsmAuthority {
     /// entries come from its header (the cache's bytes or the file, never inserting), an
     /// entries block's from a read that bypasses the cache. Measurement only: it reads every
     /// block of the tree.
-    pub(crate) fn group_histogram(&self) -> Result<Vec<u64>> {
+    pub fn group_histogram(&self) -> Result<Vec<u64>> {
         let root = self.load();
         let mut out = vec![0u64; 21];
         for l in 0..LEVELS {
@@ -173,7 +173,7 @@ impl LsmAuthority {
     }
 
     /// Counters.
-    pub(crate) fn status(&self) -> LsmStatus {
+    pub fn status(&self) -> LsmStatus {
         let root = self.load();
         let mut row_runs = [0; LEVELS];
         let mut key_runs = [0; LEVELS];
@@ -249,17 +249,17 @@ impl LsmAuthority {
     }
 
     /// The table's id.
-    pub(crate) fn table(&self) -> rizzdb_core::TableId {
+    pub fn table(&self) -> rizzdb_core::TableId {
         self.def.id
     }
 
     /// The configuration the authority was built with.
-    pub(crate) fn config(&self) -> &LsmConfig {
+    pub fn config(&self) -> &LsmConfig {
         &self.config
     }
 
     /// The `FileId`s of the runs the published root names (tests).
-    pub(crate) fn run_ids(&self) -> BTreeSet<FileId> {
+    pub fn run_ids(&self) -> BTreeSet<FileId> {
         let root = self.load();
         root.version
             .trees()

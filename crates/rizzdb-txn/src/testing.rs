@@ -644,8 +644,8 @@ mod faulty {
     };
     use crate::catalog::PruneStep;
     use crate::table::{
-        ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, IndexChunk, Projection, ReadChunk,
-        RowIdRange, TableReader,
+        ApplySink, ChunkedRead, DurableComponent, EstimateRequest, Fetched, Gc, IndexChunk,
+        Projection, ReadCache, ReadChunk, ScanDir, ScanRequest, TableReader,
     };
 
     /// A chunked read whose every chunk checks `op` (`scan` and `key_range` cursors).
@@ -684,142 +684,25 @@ mod faulty {
             self.faults.check_op(ReadOp::Get)?;
             self.reader.get(ts, id)
         }
-        fn index_get(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            prefix: &rizzdb_core::Key,
-        ) -> Result<Option<(RowId, Row)>> {
-            self.faults.check_op(ReadOp::IndexGet)?;
-            self.reader.index_get(ts, index, prefix)
-        }
-        fn index_get_projected(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            prefix: &rizzdb_core::Key,
-            stored_slots: &[usize],
-        ) -> Result<Option<(RowId, Row)>> {
-            self.faults.check_op(ReadOp::IndexGet)?;
-            self.reader
-                .index_get_projected(ts, index, prefix, stored_slots)
-        }
-        fn index_probe(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            prefix: &rizzdb_core::Key,
-        ) -> Result<Option<RowId>> {
-            self.faults.check_op(ReadOp::IndexProbe)?;
-            self.reader.index_probe(ts, index, prefix)
-        }
-        fn index_probes(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            prefixes: &[rizzdb_core::Key],
-        ) -> Result<Vec<Option<RowId>>> {
-            self.faults.check_op(ReadOp::IndexProbe)?;
-            self.reader.index_probes(ts, index, prefixes)
-        }
-        fn index_entries(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            range: &rizzdb_core::KeyRange,
-            after: Option<&rizzdb_core::Key>,
-            max: usize,
-        ) -> Result<IndexChunk> {
-            self.faults.check_op(ReadOp::IndexScan)?;
-            self.reader.index_entries(ts, index, range, after, max)
-        }
-        fn index_entries_rev(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            range: &rizzdb_core::KeyRange,
-            before: Option<&rizzdb_core::Key>,
-            max: usize,
-        ) -> Result<IndexChunk> {
-            self.faults.check_op(ReadOp::IndexScan)?;
-            self.reader.index_entries_rev(ts, index, range, before, max)
-        }
-        fn index_entries_count(
-            &self,
-            ts: Timestamp,
-            index: IndexId,
-            range: &rizzdb_core::KeyRange,
-            shadowed: Option<&std::collections::HashSet<RowId>>,
-            res: &dyn rizzdb_core::ctx::Resources,
-        ) -> Result<u64> {
-            self.faults.check_op(ReadOp::IndexScan)?;
-            self.reader
-                .index_entries_count(ts, index, range, shadowed, res)
-        }
         fn multi_get(
             &self,
             ts: Timestamp,
             ids: &[RowId],
             projection: Projection<'_>,
+            cache: ReadCache,
         ) -> Result<Fetched> {
             self.faults.check_op(ReadOp::MultiGet)?;
-            self.reader.multi_get(ts, ids, projection)
+            self.reader.multi_get(ts, ids, projection, cache)
         }
         /// The inner table's cursor, with the read fault checked at the start and before
         /// every chunk.
         fn scan<'a>(
             &'a self,
             ts: Timestamp,
-            range: RowIdRange,
-            projection: Projection<'a>,
-            filter: &'a [rizzdb_core::ValueRange],
+            req: ScanRequest<'a>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_op(ReadOp::Scan)?;
-            let inner = self.reader.scan(ts, range, projection, filter)?;
-            Ok(Box::new(FaultyCursor {
-                inner,
-                faults: &self.faults,
-                op: ReadOp::Scan,
-            }))
-        }
-        fn scan_filtered<'a>(
-            &'a self,
-            ts: Timestamp,
-            range: RowIdRange,
-            projection: Projection<'a>,
-            filter: &'a [rizzdb_core::ValueRange],
-            text_filters: &'a [rizzdb_core::TextFilter],
-        ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_op(ReadOp::Scan)?;
-            let inner = self
-                .reader
-                .scan_filtered(ts, range, projection, filter, text_filters)?;
-            Ok(Box::new(FaultyCursor {
-                inner,
-                faults: &self.faults,
-                op: ReadOp::Scan,
-            }))
-        }
-        fn scan_with_json<'a>(
-            &'a self,
-            ts: Timestamp,
-            range: RowIdRange,
-            projection: Projection<'a>,
-            filter: &'a [rizzdb_core::ValueRange],
-            text_filters: &'a [rizzdb_core::TextFilter],
-            json_filters: &'a [rizzdb_core::JsonPathFilter],
-            json_projs: &'a [rizzdb_core::JsonPathProj],
-        ) -> Result<Box<dyn ChunkedRead + 'a>> {
-            self.faults.check_op(ReadOp::Scan)?;
-            let inner = self.reader.scan_with_json(
-                ts,
-                range,
-                projection,
-                filter,
-                text_filters,
-                json_filters,
-                json_projs,
-            )?;
+            let inner = self.reader.scan(ts, req)?;
             Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
@@ -840,6 +723,51 @@ mod faulty {
                 op: ReadOp::Scan,
             }))
         }
+        fn index_get(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            prefix: &rizzdb_core::Key,
+            stored_slots: Option<&[usize]>,
+        ) -> Result<Option<(RowId, Row)>> {
+            self.faults.check_op(ReadOp::IndexGet)?;
+            self.reader.index_get(ts, index, prefix, stored_slots)
+        }
+        fn index_probes(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            prefixes: &[rizzdb_core::Key],
+            out: &mut [Option<RowId>],
+        ) -> Result<()> {
+            self.faults.check_op(ReadOp::IndexProbe)?;
+            self.reader.index_probes(ts, index, prefixes, out)
+        }
+        fn index_entries(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            range: &rizzdb_core::KeyRange,
+            cursor: Option<&rizzdb_core::Key>,
+            dir: ScanDir,
+            max: usize,
+        ) -> Result<IndexChunk> {
+            self.faults.check_op(ReadOp::IndexScan)?;
+            self.reader
+                .index_entries(ts, index, range, cursor, dir, max)
+        }
+        fn index_entries_count(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            range: &rizzdb_core::KeyRange,
+            shadowed: Option<&std::collections::HashSet<RowId>>,
+            res: &dyn rizzdb_core::ctx::Resources,
+        ) -> Result<u64> {
+            self.faults.check_op(ReadOp::IndexScan)?;
+            self.reader
+                .index_entries_count(ts, index, range, shadowed, res)
+        }
         fn index_range<'a>(
             &'a self,
             ts: Timestamp,
@@ -854,6 +782,9 @@ mod faulty {
                 faults: &self.faults,
                 op: ReadOp::IndexScan,
             }))
+        }
+        fn estimate(&self, req: EstimateRequest<'_>) -> Option<u64> {
+            self.reader.estimate(req)
         }
     }
 

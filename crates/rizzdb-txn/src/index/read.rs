@@ -266,6 +266,7 @@ impl Txn<'_> {
                 def: &table,
                 columns: &[def.bitmap_column().expect(BITMAP).column],
             },
+            crate::table::ReadCache::Fill,
         )?;
         let batch = fetched.into_batch().expect("a projected read");
         // Compared by code (band) at the position.
@@ -335,7 +336,9 @@ impl Txn<'_> {
         let conform = self.conformer(def.table)?;
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
         // One `multi_get` of the exact ids; each must be visible.
-        let fetched = authority.multi_get(ts, &ids, Projection::Rows)?.into_rows();
+        let fetched = authority
+            .multi_get(ts, &ids, Projection::Rows, crate::table::ReadCache::Fill)?
+            .into_rows();
         if let Some(missing) = first_missing(&ids, fetched.iter().map(|(id, _, _)| *id)) {
             return Err(self.missing_index_row(missing).expect_err("never a row"));
         }
@@ -411,6 +414,7 @@ impl Txn<'_> {
                         def: table,
                         columns,
                     },
+                    crate::table::ReadCache::Fill,
                 )?
                 .into_batch()
                 .expect("a projected read");
@@ -494,6 +498,7 @@ impl Txn<'_> {
                         self.snapshot.read_ts,
                         &committed_ids,
                         Projection::Columns { def: &def, columns },
+                        crate::table::ReadCache::Fill,
                     )?
                     .into_batch()
                     .expect("a projected read")

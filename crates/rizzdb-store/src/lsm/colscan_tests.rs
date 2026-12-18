@@ -150,7 +150,17 @@ fn scan(
         };
         let mut s = f
             .lsm
-            .scan(t, RowIdRange::all(), projection, filter)
+            .scan(
+                t,
+                ScanRequest {
+                    range: RowIdRange::all(),
+                    projection,
+                    filter,
+                    text_filters: &[],
+                    json_filters: &[],
+                    json_projs: &[],
+                },
+            )
             .unwrap();
         Box::new(move |max| {
             let chunk = s.next_chunk(max).unwrap();
@@ -562,7 +572,7 @@ fn assert_fetch_equal(h: &H, t: Timestamp, rng: &mut ChaCha8Rng) {
             };
             let got =
                 h.f.lsm
-                    .multi_get(t, ids, projection)
+                    .multi_get(t, ids, projection, ReadCache::Fill)
                     .unwrap()
                     .into_batch()
                     .unwrap();
@@ -573,7 +583,7 @@ fn assert_fetch_equal(h: &H, t: Timestamp, rng: &mut ChaCha8Rng) {
                     .into_batch()
                     .unwrap();
             let reference =
-                h.r.multi_get(t, ids, projection)
+                h.r.multi_get(t, ids, projection, ReadCache::Fill)
                     .unwrap()
                     .into_batch()
                     .unwrap();
@@ -602,9 +612,9 @@ fn counters(
     columns: &[ColumnId],
     filter: &[ValueRange],
     max: usize,
-) -> (Vec<(RowId, Vec<Value>)>, crate::ScanStats) {
+) -> (Vec<(RowId, Vec<Value>)>, rizzdb_lsm::scan_stats::ScanStats) {
     let ((rows, _), stats) =
-        crate::capture_scan_stats(|| scan(&h.f, t, columns, filter, max, false));
+        rizzdb_lsm::scan_stats::capture_scan_stats(|| scan(&h.f, t, columns, filter, max, false));
     assert_eq!(
         rows,
         want(&h.r, t, columns, filter),
@@ -1222,15 +1232,25 @@ fn chunk_results(
     h: &H,
     columns: &[ColumnId],
     filter: &[ValueRange],
-) -> (Vec<Result<usize>>, crate::ScanStats) {
-    crate::capture_scan_stats(|| {
+) -> (Vec<Result<usize>>, rizzdb_lsm::scan_stats::ScanStats) {
+    rizzdb_lsm::scan_stats::capture_scan_stats(|| {
         let projection = Projection::Columns {
             def: &h.f.def,
             columns,
         };
         let mut s =
             h.f.lsm
-                .scan(ts(h.now), RowIdRange::all(), projection, filter)
+                .scan(
+                    ts(h.now),
+                    ScanRequest {
+                        range: RowIdRange::all(),
+                        projection,
+                        filter,
+                        text_filters: &[],
+                        json_filters: &[],
+                        json_projs: &[],
+                    },
+                )
                 .unwrap();
         let mut out = Vec::new();
         loop {
@@ -1517,14 +1537,24 @@ fn cache_insert_runs_the_full_check() {
 #[test]
 fn dropped_stream_counts_live_fused_checks_as_abandoned() {
     let h = checked_table();
-    let ((), s) = crate::capture_scan_stats(|| {
+    let ((), s) = rizzdb_lsm::scan_stats::capture_scan_stats(|| {
         let projection = Projection::Columns {
             def: &h.f.def,
             columns: &KV,
         };
         let mut scan =
             h.f.lsm
-                .scan(ts(h.now), RowIdRange::all(), projection, &[])
+                .scan(
+                    ts(h.now),
+                    ScanRequest {
+                        range: RowIdRange::all(),
+                        projection,
+                        filter: &[],
+                        text_filters: &[],
+                        json_filters: &[],
+                        json_projs: &[],
+                    },
+                )
                 .unwrap();
         let c = scan.next_chunk(WORK_BOUND).unwrap();
         assert!(c.more);
@@ -1880,7 +1910,20 @@ fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
         def: &h.f.def,
         columns: &KV,
     };
-    let mut s = h.f.lsm.scan(t, RowIdRange::all(), projection, &[]).unwrap();
+    let mut s =
+        h.f.lsm
+            .scan(
+                t,
+                ScanRequest {
+                    range: RowIdRange::all(),
+                    projection,
+                    filter: &[],
+                    text_filters: &[],
+                    json_filters: &[],
+                    json_projs: &[],
+                },
+            )
+            .unwrap();
     let mut rows = Vec::new();
     let c = s.next_chunk(3).unwrap();
     rows.extend(c.fetched.into_batch().unwrap().rows());
@@ -1924,7 +1967,11 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
         def: &def,
         columns: &KV,
     };
-    let (got, g) = cache_delta(&h, || h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let (got, g) = cache_delta(&h, || {
+        h.f.lsm
+            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .unwrap()
+    });
     let (per_key, p) = cache_delta(&h, || {
         h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap()
     });
@@ -1957,7 +2004,7 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
         ids.dedup();
         let got =
             h.f.lsm
-                .multi_get(t, &ids, projection)
+                .multi_get(t, &ids, projection, ReadCache::Fill)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -1965,7 +2012,7 @@ fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
         assert_eq!(got.rows(), per_key.into_batch().unwrap().rows(), "at {t}");
         assert_eq!(
             got.rows(),
-            h.r.multi_get(t, &ids, projection)
+            h.r.multi_get(t, &ids, projection, ReadCache::Fill)
                 .unwrap()
                 .into_batch()
                 .unwrap()
@@ -2008,7 +2055,7 @@ fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
         };
         let got =
             h.f.lsm
-                .multi_get(t, &ids, projection)
+                .multi_get(t, &ids, projection, ReadCache::Fill)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -2040,7 +2087,7 @@ fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
     let t = ts(h.now);
     let got =
         h.f.lsm
-            .multi_get(t, &ids, projection)
+            .multi_get(t, &ids, projection, ReadCache::Fill)
             .unwrap()
             .into_batch()
             .unwrap();
@@ -2076,7 +2123,11 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     };
     let ids: Vec<RowId> = seqs[..16].iter().map(|s| row_id(*s)).collect();
     let t = ts(h.now);
-    let (got, d) = cache_delta(&h, || h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let (got, d) = cache_delta(&h, || {
+        h.f.lsm
+            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .unwrap()
+    });
     let got = got.into_batch().unwrap();
     let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
     assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
@@ -2110,7 +2161,7 @@ fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
     let t = ts(h.now);
     let got =
         h.f.lsm
-            .multi_get(t, &ids, projection)
+            .multi_get(t, &ids, projection, ReadCache::Fill)
             .unwrap()
             .into_batch()
             .unwrap();
@@ -2137,7 +2188,11 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
         columns: &KV,
     };
     let t = ts(h.now);
-    let (got, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let (got, p) = profile::capture(|| {
+        h.f.lsm
+            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .unwrap()
+    });
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
     let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
     let (got, per_key) = (got.into_batch().unwrap(), per_key.into_batch().unwrap());
@@ -2150,16 +2205,23 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
         def: &def,
         columns: &K,
     };
-    let (_, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, only_k).unwrap());
+    let (_, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, only_k, ReadCache::Fill).unwrap());
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
-    let (got, p) = profile::capture(|| h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let (got, p) = profile::capture(|| {
+        h.f.lsm
+            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .unwrap()
+    });
     assert_eq!(p.counter(Counter::FileReads), reads(1), "{p}");
     assert_eq!(got.into_batch().unwrap().rows(), per_key.rows());
 
     // A chunk read in the coalesced span is fully checked: the planted G7 fails the fetch.
     let h = checked_table();
     plant_low_base(&h);
-    let e = h.f.lsm.multi_get(t, &ids, projection).unwrap_err();
+    let e =
+        h.f.lsm
+            .multi_get(t, &ids, projection, ReadCache::Fill)
+            .unwrap_err();
     let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
         panic!("{e:?}")
     };
@@ -2179,7 +2241,17 @@ fn batches(
     };
     let mut s =
         h.f.lsm
-            .scan(ts(h.now), RowIdRange::all(), projection, filter)
+            .scan(
+                ts(h.now),
+                ScanRequest {
+                    range: RowIdRange::all(),
+                    projection,
+                    filter,
+                    text_filters: &[],
+                    json_filters: &[],
+                    json_projs: &[],
+                },
+            )
             .unwrap();
     let mut out = Vec::new();
     loop {

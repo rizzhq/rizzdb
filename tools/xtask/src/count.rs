@@ -76,6 +76,7 @@ const SUPPORT_FILES: &[&str] = &[
     "crates/rizzdb-log/src/testing.rs",
     "crates/rizzdb-log/src/testing/full_state.rs",
     "crates/rizzdb-lsm/src/colscan/merge_all.rs",
+    "crates/rizzdb-store/src/reference.rs",
     "crates/rizzdb-txn/src/ordered/probe.rs",
     "crates/rizzdb-txn/src/testing.rs",
     "crates/rizzdb-txn/src/testing/fuzz.rs",

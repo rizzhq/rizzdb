@@ -804,6 +804,7 @@ impl EngineInner {
                     job.index,
                     &rizzdb_core::KeyRange::all(),
                     after.as_ref(),
+                    crate::table::ScanDir::Forward,
                     self.work_batch(),
                 )?;
                 for (key, _) in &chunk.entries {

@@ -679,6 +679,7 @@ impl BitmapSegmentStore {
                                 def: &def,
                                 columns: &proj_cols,
                             },
+                            crate::table::ReadCache::Fill,
                         )?
                         .into_batch()
                         .expect("a projected read");
@@ -1452,12 +1453,7 @@ pub(crate) fn build_base_segment_with_cache(
 
     let mut cursor = reader.scan(
         at_ts,
-        RowIdRange::all(),
-        Projection::Columns {
-            def: table_def,
-            columns: &proj_cols,
-        },
-        &[],
+        crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &proj_cols, &[]),
     )?;
     loop {
         let chunk = match cursor.next_chunk(work_batch) {

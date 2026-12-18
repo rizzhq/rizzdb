@@ -21,6 +21,7 @@ rizzdb-sql = { path = "crates/rizzdb-sql" }
 rizzdb-query = { path = "crates/rizzdb-query" }
 rizzdb-exec = { path = "crates/rizzdb-exec" }
 rizzdb-lsm = { path = "crates/rizzdb-lsm" }
+rizzdb-store = { path = "crates/rizzdb-store" }
 rizzdb-events = { path = "experimental/rizzdb-events" }
 rizzdb-http = { path = "experimental/rizzdb-http" }
 rizzdb-otel = { path = "experimental/rizzdb-otel" }

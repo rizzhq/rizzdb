@@ -41,7 +41,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// `Io` from the writes or the id allocation.
-    pub(crate) fn backfill_write(
+    pub fn backfill_write(
         &self,
         index: rizzdb_core::IndexId,
         t0: Timestamp,
@@ -91,7 +91,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// A run's open or block read errors.
-    pub(crate) fn backfill_merge(
+    pub fn backfill_merge(
         &self,
         index: rizzdb_core::IndexId,
         spills: &[RunRef],
@@ -137,7 +137,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// A run's open, or the install's errors.
-    pub(crate) fn install_backfill(
+    pub fn install_backfill(
         &self,
         index: rizzdb_core::IndexId,
         t0: Timestamp,
@@ -201,7 +201,7 @@ impl LsmAuthority {
     }
 
     /// Retires backfill files (temporary runs, or outputs of a failed attempt).
-    pub(crate) fn retire_files(&self, ids: &[FileId]) {
+    pub fn retire_files(&self, ids: &[FileId]) {
         self.retire(ids.iter().copied());
     }
 
@@ -214,12 +214,12 @@ impl LsmAuthority {
     }
 
     /// Number of ordered-index trees currently attached to this table.
-    pub(crate) fn index_tree_count(&self) -> usize {
+    pub fn index_tree_count(&self) -> usize {
         std_lock(&self.index_states).len()
     }
 
     /// Bytes of index `index`'s tree above its last level (`None`: no such tree).
-    pub(crate) fn index_upper_bytes(&self, index: rizzdb_core::IndexId) -> Option<u64> {
+    pub fn index_upper_bytes(&self, index: rizzdb_core::IndexId) -> Option<u64> {
         let root = self.load();
         let levels = root.version.get(Tree::Index(index))?;
         Some((0..LEVELS - 1).map(|l| levels.level_bytes(l)).sum())

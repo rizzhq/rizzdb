@@ -719,18 +719,20 @@ impl EngineInner {
                 .tables
                 .get(&table)
                 .ok_or(Error::UnknownTable { table })?;
-            let est = authority.reader.rows_estimate();
+            let est = authority
+                .reader
+                .estimate(crate::table::EstimateRequest::RunRows);
             if est.is_some_and(|n| n > 4096) {
                 est.unwrap_or(0)
             } else {
                 let mut scan = authority.reader.scan(
                     ro.snapshot().read_ts,
-                    crate::table::RowIdRange::all(),
-                    crate::table::Projection::Columns {
-                        columns: &[],
-                        def: old_def,
-                    },
-                    &[],
+                    crate::table::ScanRequest::columns(
+                        crate::table::RowIdRange::all(),
+                        old_def,
+                        &[],
+                        &[],
+                    ),
                 )?;
                 let mut count = 0u64;
                 loop {

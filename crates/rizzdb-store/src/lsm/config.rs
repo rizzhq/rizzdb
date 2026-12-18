@@ -10,8 +10,9 @@ use rizzdb_lsm::CompactionConfig;
 pub enum RowStorage {
     /// New tables are LSM tables (the default).
     Lsm,
-    /// New tables use the reference authority (the oracle). Opening a database with LSM
-    /// tables (row- or column-primary) fails with `Unsupported`.
+    /// **Test only:** new tables use the in-memory reference authority (the oracle). Opening a
+    /// database with LSM tables (row- or column-primary) fails with `Unsupported`.
+    #[cfg(feature = "testing")]
     Reference,
     /// New tables are column-primary (LSM tables with column-format runs).
     Column,

@@ -1,7 +1,7 @@
 //! Transactional DDL staging overlay and atomic commit (`ADR-0060`).
 //!
 //! Catalog DDL executed inside an explicit [`Txn`] mutates only a transaction-private
-//! [`StagedCatalog`] overlay using deterministic virtual IDs and ephemeral in-memory `Reference`
+//! [`StagedCatalog`] overlay using deterministic virtual IDs and empty [`EphemeralTable`]
 //! authorities for tables created within the transaction. No WAL record, disk file, or published
 //! catalog change happens until [`Txn::commit`], so `ROLLBACK` and `ROLLBACK TO SAVEPOINT` unwind
 //! interleaved DDL and DML cleanly.
@@ -26,6 +26,7 @@ use rizzdb_log::recovery::OwnedPrev;
 use rizzdb_log::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
+#[cfg(feature = "testing")]
 use crate::open::lsm_unsupported;
 use crate::table::Table;
 use crate::{EngineInner, RepId, RowStorage};
@@ -354,8 +355,13 @@ impl<'e> Txn<'e> {
                 }
                 return Err(Error::TableExists { name: def.name });
             }
+            #[cfg(feature = "testing")]
             if def.storage.is_lsm() && self.engine.config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&def.name));
+            }
+            #[cfg(not(feature = "testing"))]
+            if !def.storage.is_lsm() {
+                return Err(crate::open::reference_unsupported(&def.name));
             }
             if pk_offset + unique_indexes.len() > usize::from(u16::MAX) {
                 return Err(Error::InvalidSchema {
@@ -489,19 +495,12 @@ impl<'e> Txn<'e> {
         };
 
         let id = def.id;
-        let mut ephemeral_def = def.clone();
-        ephemeral_def.storage = TableStorage::Reference;
         let ephemeral = Arc::new(Table::new(
             id,
-            Arc::new(
-                crate::reference::RefAuthority::new(
-                    ephemeral_def,
-                    self.snapshot.read_ts,
-                    0,
-                    self.engine.locks.clone(),
-                )
-                .with_blob_reader(self.engine.blob_reader.clone()),
-            ),
+            Arc::new(crate::table::EphemeralTable::new(
+                &def,
+                self.snapshot.read_ts,
+            )),
             None,
         ));
         for idx_def in &index_defs {
@@ -666,12 +665,12 @@ impl<'e> Txn<'e> {
                     let reader = self.reader_of(table);
                     let mut cursor = reader.scan(
                         self.snapshot.read_ts,
-                        crate::RowIdRange::all(),
-                        crate::table::Projection::Columns {
-                            def: &table_def,
-                            columns: &unique_cols,
-                        },
-                        &[],
+                        crate::table::ScanRequest::columns(
+                            crate::RowIdRange::all(),
+                            &table_def,
+                            &unique_cols,
+                            &[],
+                        ),
                     )?;
                     let batch_size = self.engine.work_batch().max(1_024);
                     let mut tuple: Vec<Value> = Vec::with_capacity(ix.columns().len());
@@ -1359,19 +1358,12 @@ impl<'e> Txn<'e> {
         }
 
         let new_table_id = new_def.id;
-        let mut ephemeral_def = new_def.clone();
-        ephemeral_def.storage = TableStorage::Reference;
         let ephemeral = Arc::new(Table::new(
             new_table_id,
-            Arc::new(
-                crate::reference::RefAuthority::new(
-                    ephemeral_def,
-                    self.snapshot.read_ts,
-                    0,
-                    self.engine.locks.clone(),
-                )
-                .with_blob_reader(self.engine.blob_reader.clone()),
-            ),
+            Arc::new(crate::table::EphemeralTable::new(
+                &new_def,
+                self.snapshot.read_ts,
+            )),
             None,
         ));
         for idx_def in &new_indexes {

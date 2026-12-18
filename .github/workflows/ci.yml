@@ -123,7 +123,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo check (loom)
-        run: cargo check -p rizzdb-log -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
+        run: cargo check -p rizzdb-log -p rizzdb-store -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom

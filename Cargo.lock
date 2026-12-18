@@ -720,6 +720,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizzdb-store"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
+ "rand 0.10.3",
+ "rand_chacha 0.10.0",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-lsm",
+ "rizzdb-seed",
+ "rizzdb-store",
+ "rizzdb-sync",
+ "shuttle",
+]
+
+[[package]]
 name = "rizzdb-sync"
 version = "0.1.0"
 dependencies = [
@@ -743,6 +760,7 @@ dependencies = [
  "rizzdb-lsm",
  "rizzdb-model",
  "rizzdb-seed",
+ "rizzdb-store",
  "rizzdb-sync",
  "rizzdb-txn",
  "roaring",

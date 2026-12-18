@@ -653,6 +653,7 @@ impl JsonBitmapStore {
                                 def: &def,
                                 columns: &cols,
                             },
+                            crate::table::ReadCache::Fill,
                         )?
                         .into_batch()
                         .expect("projected multi_get");
@@ -2018,12 +2019,7 @@ pub(crate) fn build_json_base_segment_with_cache(
         let cols = [column];
         let mut cursor = match reader.scan(
             at_ts,
-            RowIdRange::all(),
-            Projection::Columns {
-                def: table_def,
-                columns: &cols,
-            },
-            &[],
+            crate::table::ScanRequest::columns(RowIdRange::all(), table_def, &cols, &[]),
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -2573,6 +2569,7 @@ impl crate::Txn<'_> {
                                     def: &table_def,
                                     columns: &[col],
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected multi_get");
@@ -2796,6 +2793,7 @@ impl crate::Txn<'_> {
                                     def: &table_def,
                                     columns: &[col],
                                 },
+                                crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
                             .expect("projected multi_get");
