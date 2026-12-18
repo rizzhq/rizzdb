@@ -99,12 +99,18 @@ impl LsmEnv {
         config: &crate::EngineConfig,
         counters: std::sync::Arc<StorageCounters>,
     ) -> std::sync::Arc<Self> {
-        let memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
+        let shares = config
+            .memory_shares
+            .unwrap_or_else(|| config.lsm.memory_shares());
+        let memory = rizzdb_core::MemoryManager::with_shares(config.lsm.memory_budget, shares);
         counters.attach_memory(&memory);
-        let max_cache_bytes = config.lsm.cache_bytes();
-        let max_row_cache_bytes = config.lsm.effective_row_cache_bytes();
-        let write_buffer_bytes = config.lsm.write_buffer_bytes();
-        let cache = BlockCache::new(config.lsm.block_cache_bytes())
+        let max_cache_bytes = config.lsm.cache_bytes().min(shares.cache);
+        let max_row_cache_bytes = config
+            .lsm
+            .effective_row_cache_bytes()
+            .min(max_cache_bytes / 2);
+        let write_buffer_bytes = config.lsm.write_buffer_bytes().min(shares.write_buffer);
+        let cache = BlockCache::new(max_cache_bytes.saturating_sub(max_row_cache_bytes))
             .with_guard(rizzdb_sync::locks::in_commit_section)
             .with_memory_slot(memory.slot(rizzdb_core::MemoryClass::Cache));
         let cache = if config.lsm.scan_chunks_cached() {

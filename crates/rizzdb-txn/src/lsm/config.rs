@@ -47,8 +47,9 @@ impl RowStorage {
 /// LSM settings (`EngineConfig::lsm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LsmConfig {
-    /// Memory for all LSM tables: 1/4 write buffer (memtables), 1/2 block cache, 1/4 run
-    /// metadata (reported, not enforced). Default 256 MiB.
+    /// Total engine memory budget partitioned into fixed shares (`ADR-0088`): `1/2` read caches
+    /// (`BlockCache` + `RowCache`), `1/4` write buffers (memtables, `KeyLog`, backfill), `1/8`
+    /// derived index deltas, `1/8` query pool. Default 256 MiB.
     pub memory_budget: u64,
     /// Data block target size (4 KiB).
     pub block_bytes: usize,
@@ -266,6 +267,27 @@ impl LsmConfig {
     /// The write buffer: every memtable of every LSM table, active and frozen.
     pub fn write_buffer_bytes(&self) -> u64 {
         self.memory_budget / 4
+    }
+
+    /// Fixed share of `memory_budget` reserved for active and frozen derived index deltas
+    /// (bitmap, JSON bitmap, and full-text; `1/8` of `memory_budget`; `ADR-0088`).
+    pub fn index_delta_bytes(&self) -> u64 {
+        self.memory_budget / 8
+    }
+
+    /// Fixed share of `memory_budget` reserved for the SQL query pool (`1/8` of `memory_budget`;
+    /// `ADR-0088`).
+    pub fn query_pool_bytes(&self) -> u64 {
+        self.memory_budget / 8
+    }
+
+    /// Default fixed [`rizzdb_core::MemoryShares`] derived from this configuration (`ADR-0088`).
+    pub fn memory_shares(&self) -> rizzdb_core::MemoryShares {
+        let mut shares = rizzdb_core::MemoryShares::from_budget(self.memory_budget);
+        if !self.block_cache_enabled() {
+            shares.cache = 0;
+        }
+        shares
     }
 
     /// The memtable size at which apply freezes (`min(16 MiB, write_buffer / 4)`, at least 1

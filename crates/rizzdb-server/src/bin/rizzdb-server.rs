@@ -196,6 +196,7 @@ fn main() {
 
     let cfg = DatabaseConfig {
         storage,
+        query_memory_limit: server_cfg.query_memory_limit,
         ..Default::default()
     };
     let db = match data_dir {

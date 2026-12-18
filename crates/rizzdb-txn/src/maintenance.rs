@@ -94,6 +94,7 @@ impl EngineInner {
             ) {
                 Ok(true) => {
                     self.reconcile_memory_budget();
+                    self.lsm_env.progress.bump();
                     Step::Progress
                 }
                 Ok(false) | Err(_) => Step::Idle,
@@ -114,6 +115,7 @@ impl EngineInner {
             ) {
                 Ok(true) => {
                     self.reconcile_memory_budget();
+                    self.lsm_env.progress.bump();
                     Step::Progress
                 }
                 Ok(false) | Err(_) => Step::Idle,
@@ -134,6 +136,7 @@ impl EngineInner {
             ) {
                 Ok(true) => {
                     self.reconcile_memory_budget();
+                    self.lsm_env.progress.bump();
                     Step::Progress
                 }
                 Ok(false) | Err(_) => Step::Idle,

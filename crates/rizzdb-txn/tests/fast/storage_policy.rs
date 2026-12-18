@@ -787,7 +787,7 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         .unwrap();
 
     let held_pin = e.begin_read_only();
-    for batch in 0..16i64 {
+    for batch in 0..10i64 {
         let mut tx = e.begin();
         for i in 0..150i64 {
             let id = batch * 150 + i;
@@ -844,24 +844,29 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
     let pressured = e.lsm_stats();
     assert!(pressured.index_bytes >= (rep.fts + rep.json_bitmap) as u64);
     assert!(pressured.conflict_bytes > 64 << 10);
-    assert_eq!(
-        e.lsm_cache_stats().bytes,
-        0,
-        "resident overage exceeding resident_share + cache_bytes must evict BlockCache to 0"
-    );
-    assert!(e.lsm_cache_stats().evictions > 0);
+    // Fixed shares (`ADR-0088`): resident metadata / conflict overage never evicts BlockCache or
+    // shrinks the write buffer share.
     assert!(
-        pressured.effective_write_buffer_bytes < pressured.write_buffer_bytes,
-        "spill past cache_bytes must tighten effective_write_buffer_bytes ({:?})",
+        e.lsm_cache_stats().bytes > 0,
+        "fixed Cache share must retain cached blocks despite ResidentMeta pressure"
+    );
+    assert_eq!(
+        pressured.effective_write_buffer_bytes, pressured.write_buffer_bytes,
+        "fixed WriteBuffer share must never shrink under ResidentMeta pressure ({:?})",
         pressured
     );
+    let mem = e.metrics().memory;
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::Cache), 256 << 10);
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::WriteBuffer), 128 << 10);
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::IndexDelta), 64 << 10);
+    assert_eq!(mem.share(rizzdb_core::MemoryClass::Query), 64 << 10);
     assert!(
-        pressured.effective_write_buffer_bytes >= 32 << 10,
-        "effective_write_buffer_bytes must stay floored at memtable_bytes"
+        mem.used(rizzdb_core::MemoryClass::IndexDelta) > 0,
+        "live FTS + JSON deltas must report under MemoryClass::IndexDelta"
     );
 
     // Releasing the pin, dropping the sidecar indexes, running GC, and committing once prunes the
-    // conflict table (with 4× scaled batch under pressure) and restores write-buffer & cache room.
+    // conflict table (scaled aggressively above ResidentMeta share) and clears IndexDelta.
     drop(held_pin);
     e.drop_index(fts_idx).unwrap();
     e.drop_index(jbm_idx).unwrap();
@@ -871,10 +876,131 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
     }
     let recovered = e.lsm_stats();
     assert_eq!(recovered.index_bytes, 0);
+    assert_eq!(
+        e.metrics()
+            .memory
+            .used(rizzdb_core::MemoryClass::IndexDelta),
+        0
+    );
     assert!(recovered.conflict_bytes < pressured.conflict_bytes / 4);
     assert_eq!(
         recovered.effective_write_buffer_bytes,
         recovered.write_buffer_bytes
+    );
+}
+
+#[test]
+fn index_delta_fixed_share_enforces_backpressure_and_flushes_without_shrinking_other_shares() {
+    // Tight `IndexDelta` fixed share (8 KiB) with manual maintenance: writing rows to an indexed
+    // table crosses the 8 KiB `IndexDelta` share, triggering `Stall::IndexDelta` inline help flush
+    // on the next commit without shrinking `BlockCache` or `WriteBuffer`.
+    let lsm = LsmConfig {
+        memory_budget: 256 << 10,
+        block_bytes: 512,
+        run_target_bytes: 64 << 10,
+        level_base_bytes: 256 << 10,
+        checkpoint_wal_bytes: 4 << 20,
+        stall_timeout: Duration::from_secs(5),
+        ..LsmConfig::standard()
+    }
+    .with_memtable_bytes(32 << 10);
+    let mut cfg = config(RowStorage::Lsm, lsm);
+    cfg.memory_shares = Some(lsm.memory_shares().with_index_delta(8 << 10));
+    let vfs = SimVfs::new(4306);
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (docs, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "tag".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    e.create_fulltext_index("docs_fts", docs, vec![ColumnId::new(1)])
+        .unwrap();
+    e.create_bitmap_index(
+        "docs_bm",
+        docs,
+        &[rizzdb_core::BitmapColumn::plain(ColumnId::new(2))],
+    )
+    .unwrap();
+
+    // Commit 1 pushes aggregate `IndexDelta` bytes past the 8 KiB share.
+    {
+        let mut tx = e.begin();
+        for i in 0..160i64 {
+            let body = format!("alpha{i} beta{i} gamma{i} delta{i} epsilon{i}");
+            let tag = format!("tag_{}", i % 40);
+            tx.insert(
+                docs,
+                Row::new(vec![Value::Int64(i), Value::text(&body), Value::text(&tag)]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let before = e.metrics().memory;
+    assert_eq!(before.share(rizzdb_core::MemoryClass::IndexDelta), 8 << 10);
+    assert!(
+        before.used(rizzdb_core::MemoryClass::IndexDelta) > 8 << 10,
+        "expected IndexDelta to exceed 8 KiB share before stall, got {}",
+        before.used(rizzdb_core::MemoryClass::IndexDelta)
+    );
+    assert_eq!(
+        e.lsm_stats().effective_write_buffer_bytes,
+        e.lsm_stats().write_buffer_bytes
+    );
+
+    // Commit 2 triggers `Stall::IndexDelta`, which freezes and flushes the largest derived index
+    // delta inline (manual maintenance), bringing `IndexDelta` back within its fixed share.
+    let stalls_before = e.lsm_stats().stalls;
+    {
+        let mut tx = e.begin();
+        tx.insert(
+            docs,
+            Row::new(vec![
+                Value::Int64(9_999),
+                Value::text("after stall"),
+                Value::text("tag_after"),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let stats_after = e.lsm_stats();
+    assert!(
+        stats_after.stalls > stalls_before,
+        "expected IndexDelta cap to trigger back-pressure stall"
+    );
+    assert_eq!(stats_after.stall_timeouts, 0);
+    assert!(
+        e.metrics()
+            .memory
+            .used(rizzdb_core::MemoryClass::IndexDelta)
+            <= 8 << 10,
+        "IndexDelta should drop back within its 8 KiB share after stall help flush, got {}",
+        e.metrics()
+            .memory
+            .used(rizzdb_core::MemoryClass::IndexDelta)
+    );
+    assert_eq!(
+        stats_after.effective_write_buffer_bytes,
+        stats_after.write_buffer_bytes
     );
 }
 
@@ -914,7 +1040,7 @@ impl Executor for HoldCheckpoint {
 #[test]
 fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_single_row() {
     let lsm = LsmConfig {
-        memory_budget: 256 << 10, // write_buffer_bytes = 64 KiB, cache = 128 KiB, resident = 64 KiB
+        memory_budget: 128 << 10, // fixed write_buffer_bytes = 32 KiB, cache = 64 KiB
         block_bytes: 512,
         run_target_bytes: 64 << 10,
         level_base_bytes: 256 << 10,
@@ -925,8 +1051,6 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
     .with_memtable_bytes(32 << 10);
     let vfs = SimVfs::new(4304);
     let mut cfg = config(RowStorage::Column, lsm);
-    // The full-text inserts below make a checkpoint due (dirty index bytes), and a checkpoint
-    // would flush the two memtables and evict the index before the budget assertion: hold it.
     let hold = Arc::new(AtomicBool::new(true));
     let pool = WorkerPool::with_clock(2, cfg.clock.clone(), cfg.maintenance_tick);
     cfg.maintenance = rizzdb_txn::Maintenance::Executor(Arc::new(HoldCheckpoint {
@@ -954,11 +1078,9 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         "expected TransactionTooLarge, got {err:?}"
     );
 
-    // Two tables both accumulate ~22 KiB active memtables (below 64 KiB / 2 = 32 KiB proactive
-    // freeze threshold, so both storage tasks go Idle), then resident FTS/conflict growth shrinks
-    // `effective_write_buffer_bytes` to the 32 KiB floor (`22 + 22 = 44 KiB > 32 KiB`). A new
-    // commit must wake table 1 AND then wake table 2 as `Stall::Budget` rotates, completing well
-    // within `stall_timeout` (500 ms).
+    // Two tables both accumulate ~22 KiB active memtables (`22 + 22 = 44 KiB > 32 KiB` fixed
+    // write buffer). Writing to `t2` must wake `t1` and then `t2` as `Stall::Budget` rotates,
+    // completing well within `stall_timeout` (500 ms).
     let (t1, _) = e.create_table(table("rot1")).unwrap();
     let (t2, _) = e.create_table(table("rot2")).unwrap();
     for k in 0..18i64 {
@@ -988,22 +1110,6 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         tx.commit().unwrap();
     }
 
-    let (fts_tbl, _) = e.create_table(table("fts_resident")).unwrap();
-    e.create_fulltext_index("rot_fts", fts_tbl, vec![ColumnId::new(2)])
-        .unwrap();
-    let pin = e.begin_read_only();
-    {
-        let mut tx = e.begin();
-        for i in 0..240i64 {
-            let terms = format!("u{i} v{i} w{i} x{i} y{i} z{i} p{i} q{i}");
-            tx.insert(
-                fts_tbl,
-                Row::new(vec![Value::Int64(i), Value::Int64(i), Value::text(&terms)]),
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
     assert_eq!(e.lsm_stats().effective_write_buffer_bytes, 32 << 10);
     hold.store(false, Ordering::Release);
 
@@ -1023,7 +1129,6 @@ fn multi_table_budget_stall_wakes_rotating_target_tables_and_bulk_load_caps_sing
         tx.commit().unwrap();
     }
     assert_eq!(e.lsm_stats().stall_timeouts, 0);
-    drop(pin);
     e.close().unwrap();
     pool.shutdown();
 }

@@ -135,6 +135,9 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
         "# TYPE rizzdb_index_representation_bytes gauge",
         "# TYPE rizzdb_query_memory_used_bytes gauge",
         "rizzdb_query_memory_limit_bytes 16777216",
+        "# TYPE rizzdb_memory_share_bytes gauge",
+        "rizzdb_memory_share_bytes{class=\"index_delta\"}",
+        "rizzdb_memory_share_bytes{class=\"query\"} 16777216",
     ] {
         assert!(
             prom.contains(expected),

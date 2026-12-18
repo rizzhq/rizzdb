@@ -601,6 +601,13 @@ impl QueryMemoryPool {
         })
     }
 
+    /// A pool sized to the engine [`rizzdb_core::MemoryManager`]'s fixed `MemoryClass::Query` share.
+    pub fn from_manager(manager: Arc<rizzdb_core::MemoryManager>) -> Arc<Self> {
+        let limit =
+            usize::try_from(manager.share(rizzdb_core::MemoryClass::Query)).unwrap_or(usize::MAX);
+        Self::with_manager(limit, manager)
+    }
+
     /// A new statement charging this pool.
     #[must_use]
     pub fn statement(self: &Arc<Self>) -> Arc<Statement> {
@@ -612,26 +619,30 @@ impl QueryMemoryPool {
         self.limit
     }
 
-    /// Effective ceiling considering both `self.limit` and the attached `MemoryManager` budget.
+    /// Effective ceiling considering both `self.limit` and the attached `MemoryManager`'s fixed
+    /// `MemoryClass::Query` share.
     fn effective_limit(&self) -> usize {
         match &self.manager {
-            Some(mgr) if mgr.total_budget() != u64::MAX => {
-                let b = usize::try_from(mgr.total_budget()).unwrap_or(usize::MAX);
-                self.limit.min(b)
+            Some(mgr) => {
+                let share = mgr.share(rizzdb_core::MemoryClass::Query);
+                if share != u64::MAX {
+                    let b = usize::try_from(share).unwrap_or(usize::MAX);
+                    return self.limit.min(b);
+                }
+                self.limit
             }
-            _ => self.limit,
+            None => self.limit,
         }
     }
 
     /// Remaining bytes available before hitting either `self.limit` or the attached
-    /// `MemoryManager` ceiling.
+    /// `MemoryManager`'s fixed `MemoryClass::Query` share.
     fn remaining_bytes(&self) -> usize {
         let pool_rem = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
         match &self.manager {
-            Some(mgr) if mgr.total_budget() != u64::MAX => {
-                let mgr_rem =
-                    usize::try_from(mgr.total_budget().saturating_sub(mgr.non_cache_used()))
-                        .unwrap_or(usize::MAX);
+            Some(mgr) if mgr.share(rizzdb_core::MemoryClass::Query) != u64::MAX => {
+                let mgr_rem = usize::try_from(mgr.remaining(rizzdb_core::MemoryClass::Query))
+                    .unwrap_or(usize::MAX);
                 pool_rem.min(mgr_rem)
             }
             _ => pool_rem,
@@ -662,14 +673,13 @@ impl QueryMemoryPool {
         if let Some(mgr) = &self.manager {
             let b = bytes as u64;
             if !mgr.try_claim_bounded(rizzdb_core::MemoryClass::Query, b) {
-                mgr.reclaim();
-                if !mgr.try_claim_bounded(rizzdb_core::MemoryClass::Query, b) {
-                    self.used.fetch_sub(bytes, Ordering::Relaxed);
-                    let used = usize::try_from(mgr.non_cache_used().saturating_add(b))
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                let used =
+                    usize::try_from(mgr.used(rizzdb_core::MemoryClass::Query).saturating_add(b))
                         .unwrap_or(usize::MAX);
-                    let budget = usize::try_from(mgr.total_budget()).unwrap_or(usize::MAX);
-                    return Err(Error::MemoryBudgetExceeded { used, budget });
-                }
+                let budget = usize::try_from(mgr.share(rizzdb_core::MemoryClass::Query))
+                    .unwrap_or(usize::MAX);
+                return Err(Error::MemoryBudgetExceeded { used, budget });
             }
         }
         Ok(())
@@ -830,37 +840,46 @@ mod tests {
     }
 
     #[test]
-    fn with_manager_coordinates_reclaim_and_hard_budget() {
-        use rizzdb_core::{MemoryClass, MemoryManager};
+    fn with_manager_enforces_fixed_query_share_independently() {
+        use rizzdb_core::{MemoryClass, MemoryManager, MemoryShares};
 
-        let mgr = MemoryManager::new(10_000);
+        let shares = MemoryShares::from_budget(40_000).with_query(6_000);
+        let mgr = MemoryManager::with_shares(40_000, shares);
         let cache = Arc::new(mgr.slot(MemoryClass::Cache));
-        cache.set(6_000);
+        cache.set(18_000);
         let cache_for_hook = Arc::clone(&cache);
         mgr.set_reclaim_hook(Arc::new(move || {
-            cache_for_hook.set(1_000);
+            cache_for_hook.set(0);
         }));
 
+        // Even with a larger local pool limit (8_000), the manager's fixed Query share (6_000)
+        // governs without evicting Cache.
         let pool = QueryMemoryPool::with_manager(8_000, Arc::clone(&mgr));
         let st = statement(&pool);
 
-        // 6_000 (cache) + 5_000 (query) > 10_000 triggers reclaim, shrinking cache to 1_000 so
-        // 1_000 + 5_000 <= 10_000 succeeds.
         st.reserve(FREE_BYTES + 5_000).unwrap();
         assert_eq!(pool.used(), 5_000);
         assert_eq!(mgr.used(MemoryClass::Query), 5_000);
-        assert_eq!(mgr.used(MemoryClass::Cache), 1_000);
-        assert_eq!(mgr.snapshot().reclaims, 1);
+        assert_eq!(mgr.used(MemoryClass::Cache), 18_000);
+        assert_eq!(mgr.snapshot().reclaims, 0);
 
-        // Non-reclaimable bytes push total non-cache usage over the manager's 10_000 budget even
-        // though the query pool's own 8_000 cap would allow another 3_000.
-        let pinned = mgr.reserve_tracked(MemoryClass::WriteBuffer, 4_000);
+        // Filling WriteBuffer and ResidentMeta does not steal Query's remaining 1_000 bytes.
+        let wb = mgr.reserve_tracked(MemoryClass::WriteBuffer, 10_000);
+        let meta = mgr.reserve_tracked(MemoryClass::ResidentMeta, 20_000);
+        st.reserve(1_000).unwrap();
+        assert_eq!(pool.used(), 6_000);
+        assert_eq!(mgr.used(MemoryClass::Query), 6_000);
+
+        // Exceeding Query's fixed 6_000-byte share fails cleanly with MemoryBudgetExceeded.
         assert!(matches!(
-            st.reserve(2_000),
-            Err(Error::MemoryBudgetExceeded { .. })
+            st.reserve(1),
+            Err(Error::MemoryBudgetExceeded {
+                used: 6_001,
+                budget: 6_000
+            })
         ));
-        assert_eq!(pool.used(), 5_000);
-        assert_eq!(mgr.used(MemoryClass::Query), 5_000);
+        assert_eq!(pool.used(), 6_000);
+        assert_eq!(mgr.used(MemoryClass::Cache), 18_000);
 
         // Keep transfers bytes out of statement into MemoryReservation without double-counting.
         let kept = st.keep(3_000).unwrap().unwrap();
@@ -869,7 +888,7 @@ mod tests {
         assert_eq!(mgr.used(MemoryClass::Query), 3_000);
 
         drop(kept);
-        drop(pinned);
+        drop((wb, meta));
         assert_eq!(pool.used(), 0);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
     }

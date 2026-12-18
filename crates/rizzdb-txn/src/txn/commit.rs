@@ -722,12 +722,23 @@ impl<'e> Txn<'e> {
             freed_pk_count + tuples.freed.len() + self.key_refs.len(),
         );
         let base_batch = engine.config.test_conflict_prune_batch();
-        let batch =
-            if engine.lsm_env.counters.conflict_bytes() > engine.config.lsm.memory_budget / 16 {
-                base_batch.saturating_mul(4)
-            } else {
-                base_batch
-            };
+        let resident_share = engine
+            .lsm_env
+            .memory
+            .share(rizzdb_core::MemoryClass::ResidentMeta);
+        let conflict_bytes = engine.lsm_env.counters.conflict_bytes();
+        let batch = if conflict_bytes > resident_share {
+            base_batch.saturating_mul(16)
+        } else if conflict_bytes > resident_share / 2
+            || engine
+                .lsm_env
+                .memory
+                .is_over_share(rizzdb_core::MemoryClass::ResidentMeta)
+        {
+            base_batch.saturating_mul(4)
+        } else {
+            base_batch
+        };
         let budget = crate::conflict::ConflictTable::prune_budget(batch, recorded);
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,

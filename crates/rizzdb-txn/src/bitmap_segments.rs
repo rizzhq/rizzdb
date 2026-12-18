@@ -363,6 +363,53 @@ impl BitmapSegmentStore {
         }
     }
 
+    /// Returns `(index_id, table_id, delta_bytes)` for the live non-building bitmap index holding
+    /// the largest non-empty in-memory delta (`active + frozen`). When `skip_locked_io` is set
+    /// (re-entrant checkpoint hook on the checkpoint thread), skips indexes whose `io_lock` is
+    /// already held so the hook never self-deadlocks waiting on its own outer checkpoint.
+    pub(crate) fn largest_delta_index(
+        &self,
+        skip_locked_io: bool,
+    ) -> Option<(IndexId, TableId, u64)> {
+        let indexes: Vec<Arc<LiveBitmapIndex>> =
+            read(&self.registry).by_id.values().cloned().collect();
+        let mut best: Option<(IndexId, TableId, u64)> = None;
+        for live in indexes {
+            if skip_locked_io && live.try_lock_io().is_none() {
+                continue;
+            }
+            let st = engine_lock(&live.state);
+            if st.dropped || st.building {
+                continue;
+            }
+            let bytes = st.current_delta_bytes();
+            if bytes > 0 && best.is_none_or(|(_, _, b)| bytes > b) {
+                best = Some((live.def.id, live.def.table, bytes));
+            }
+        }
+        best
+    }
+
+    /// Freezes the active delta of `index` into `frozen` when nothing is frozen yet so background
+    /// or inline index maintenance can flush it under `IndexDelta` share pressure (`ADR-0088`).
+    pub(crate) fn freeze_active_for_budget(&self, index: IndexId) -> bool {
+        let Some(live) = self.get(index) else {
+            return false;
+        };
+        let old = {
+            let mut st = engine_lock(&live.state);
+            if st.dropped || st.building || !st.frozen.is_empty() || st.active.is_empty() {
+                return false;
+            }
+            let frozen =
+                std::mem::replace(&mut st.active, BitmapDelta::empty(live.positions.len()));
+            st.frozen.push(Arc::new(frozen));
+            live.publish_locked(&st)
+        };
+        drop(old);
+        true
+    }
+
     /// Looks up one live bitmap index by id.
     pub(crate) fn get(&self, index: IndexId) -> Option<Arc<LiveBitmapIndex>> {
         read(&self.registry).by_id.get(&index).cloned()
