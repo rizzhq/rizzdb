@@ -19,6 +19,7 @@ pub mod fts_probe;
 pub mod fts_write;
 pub mod index_recovery;
 pub mod ltm;
+pub mod ltm_oracle;
 pub mod oltp_embedded;
 pub mod otel_probe;
 pub mod peak;

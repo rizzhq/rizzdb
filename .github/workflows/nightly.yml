@@ -181,6 +181,32 @@ jobs:
       - name: Run time-bounded decoder and wire-protocol fuzz smoke
         run: python3 scripts/fuzz-smoke.py --seconds-per-target 5
 
+  # Larger-than-memory oracle: 64 MiB unified memory budget over >= 2 GiB (32x) of table,
+  # out-of-row blob, ordered, bitmap/facet, JSON bitmap, and full-text data covering load, OLTP,
+  # search, spilling analytics (sort, aggregate, distinct, hash join), and reopen.
+  ltm-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Build rizzdb-memory (release)
+        run: cargo build --release -p rizzdb-bench --bin rizzdb-memory
+      - name: Run larger-than-memory oracle (64 MiB budget / 2,048 MiB data)
+        run: |
+          dir="${RUNNER_TEMP}/ltm-oracle"
+          trap 'rm -rf "$dir"' EXIT
+          target/release/rizzdb-memory ltm-oracle \
+            --dir "$dir" \
+            --budget-mib 64 \
+            --data-mib 2048 \
+            --max-rss-multiple 2.5
+
   # Real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) over TCP and TLS against
   # the shared `rizzdb-server` binary.
   pg-drivers:

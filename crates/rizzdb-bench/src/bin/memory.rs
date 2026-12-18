@@ -5,6 +5,11 @@
 //! [--commit-rate R] [--seed X] [--representations] [--ordered] [--storage lsm|column]`: the
 //! 4× larger-than-memory run ([`rizzdb_bench::ltm`]; `--ordered` adds an ordered index).
 //!
+//! `rizzdb-memory ltm-oracle --dir D [--budget-mib 64] [--data-mib 2048] [--oltp-ops 2000]
+//! [--max-rss-multiple 2.5] [--min-ratio 10.0] [--seed 1]`: the nightly larger-than-memory oracle
+//! ([`rizzdb_bench::ltm_oracle`]) covering row/column LSM, out-of-row blobs, all five secondary
+//! index families, OLTP, search, spilling analytics, reopen, and RSS bounds.
+//!
 //! `rizzdb-memory oversized-reopen --dir D [--written-budget-mib 1024] [--budget-mib 64]
 //! [--wal-mib 128]`: the replay heap peak of a reopen with segments above the budget's cap.
 //!
@@ -434,6 +439,32 @@ fn main() {
                 "BOUND EXCEEDED"
             }
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("ltm-oracle") {
+        let mib = |name: &str, default: u64| {
+            flag(name).map_or(default, |v| v.parse::<u64>().expect("MiB")) << 20
+        };
+        let mut opts = rizzdb_bench::ltm_oracle::LtmOracleOptions {
+            dir: flag("--dir").expect("--dir <directory>").into(),
+            budget_bytes: mib("--budget-mib", 64),
+            data_bytes: mib("--data-mib", 2_048),
+            oltp_ops: flag("--oltp-ops").map_or(2_000, |v| v.parse().expect("oltp-ops")),
+            max_rss_multiple: flag("--max-rss-multiple")
+                .map_or(2.5, |v| v.parse().expect("max-rss-multiple")),
+            require_min_ratio: flag("--min-ratio").map_or(10.0, |v| v.parse().expect("min-ratio")),
+            require_spills: !args.iter().any(|a| a == "--no-require-spills"),
+            seed: flag("--seed").map_or(1, |v| v.parse().expect("seed")),
+        };
+        if flag("--data-mib").is_none() && flag("--budget-mib").is_some() {
+            opts.data_bytes = opts.budget_bytes.saturating_mul(32);
+        }
+        GLOBAL.reset_peak();
+        let report = rizzdb_bench::ltm_oracle::run_ltm_oracle(&opts, &|| GLOBAL.peak() as u64);
+        println!("ltm-oracle {opts:?}: {report:#?}");
+        println!("LTM_ORACLE_JSON: {}", report.to_json());
+        println!("verdict: {}", if report.passed { "PASS" } else { "FAILED" });
+        assert!(report.passed, "ltm-oracle failed: {:?}", report.failures);
         return;
     }
     if args.get(1).map(String::as_str) == Some("oversized-reopen") {
