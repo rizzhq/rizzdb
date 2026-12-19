@@ -111,3 +111,134 @@ impl Drop for Meter<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    struct MockResources {
+        budget: usize,
+        metered: bool,
+        used: Cell<usize>,
+        releases: Cell<usize>,
+        cancelled: Cell<bool>,
+    }
+
+    impl MockResources {
+        fn new(budget: usize, metered: bool) -> Self {
+            Self {
+                budget,
+                metered,
+                used: Cell::new(0),
+                releases: Cell::new(0),
+                cancelled: Cell::new(false),
+            }
+        }
+    }
+
+    impl Resources for MockResources {
+        fn check_cancel(&self) -> Result<()> {
+            if self.cancelled.get() {
+                Err(Error::QueryCancelled {
+                    reason: "cancelled".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            self.check_cancel()?;
+            let next = self.used.get().saturating_add(bytes);
+            if next > self.budget {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.budget,
+                });
+            }
+            self.used.set(next);
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.releases.set(self.releases.get() + 1);
+            self.used.set(self.used.get().saturating_sub(bytes));
+        }
+
+        fn metered(&self) -> bool {
+            self.metered
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn meter_hard_charge_check_cancel_and_drop_release() {
+        let res = MockResources::new(100, true);
+        {
+            let m = Meter::new(&res);
+            assert!(m.metered());
+            assert!(!m.budget_exceeded());
+            // Zero-byte charge must be a no-op and must not trigger release on drop.
+            m.charge(0);
+            assert_eq!(res.used.get(), 0);
+            m.check().unwrap();
+            m.check_cancel().unwrap();
+        }
+        assert_eq!(res.releases.get(), 0);
+
+        let unmetered = MockResources::new(100, false);
+        assert!(!Meter::new(&unmetered).metered());
+
+        {
+            let m = Meter::new(&res);
+            m.charge(60);
+            assert_eq!(res.used.get(), 60);
+            m.check().unwrap();
+            // Exceeding hard budget latches `MemoryBudgetExceeded` and ignores subsequent charges.
+            m.charge(50);
+            assert_eq!(res.used.get(), 60);
+            assert!(matches!(m.check(), Err(Error::MemoryBudgetExceeded { .. })));
+            m.charge(10);
+            assert_eq!(res.used.get(), 60);
+        }
+        assert_eq!(res.used.get(), 0);
+        assert_eq!(res.releases.get(), 1);
+
+        res.cancelled.set(true);
+        let m = Meter::new(&res);
+        assert!(matches!(
+            m.check_cancel(),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(m.check(), Err(Error::QueryCancelled { .. })));
+    }
+
+    #[test]
+    fn meter_spillable_sets_budget_exceeded_and_releases_on_drop() {
+        let res = MockResources::new(100, true);
+        {
+            let m = Meter::new_spillable(&res);
+            m.charge(40);
+            assert!(!m.budget_exceeded());
+            assert_eq!(res.used.get(), 40);
+            m.charge(80);
+            assert!(m.budget_exceeded());
+            // Subsequent charges after budget_hit must be ignored.
+            m.charge(10);
+            assert_eq!(res.used.get(), 40);
+            assert!(matches!(
+                m.check(),
+                Err(Error::MemoryBudgetExceeded {
+                    used: 40,
+                    budget: 40
+                })
+            ));
+        }
+        assert_eq!(res.used.get(), 0);
+        assert_eq!(res.releases.get(), 1);
+    }
+}

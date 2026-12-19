@@ -1,0 +1,118 @@
+name: Test strength (coverage and mutation, weekly)
+
+# Scheduled weekly measurement of branch coverage (`cargo +nightly llvm-cov --branch`) and
+# targeted mutation testing (`cargo-mutants`) across recovery, durability, storage, and spill
+# paths (`rizzdb-log`, `rizzdb-lsm`, `rizzdb-store`, `rizzdb-exec`, `rizzdb-txn`).
+on:
+  schedule:
+    # Weekly Sunday off the hour (staggered from `nightly.yml`, `crash-campaign.yml`, `sim-weekly.yml`, `fuzz-weekly.yml`).
+    - cron: "37 6 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: test-strength-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  branch-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly toolchain with llvm-tools
+        run: rustup toolchain install nightly --profile minimal --component llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: llvm-cov
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
+      - name: Measure branch coverage across core recovery and spill crates
+        env:
+          PROPTEST_CASES: "32"
+        run: |
+          mkdir -p target/test-strength
+          cargo +nightly llvm-cov nextest \
+            --branch \
+            --json \
+            --output-path target/test-strength/coverage.json \
+            -p rizzdb-log -p rizzdb-lsm -p rizzdb-store -p rizzdb-exec -p rizzdb-txn -p rizzdb-query \
+            --test fast --test diff --test suite --lib \
+            -E 'not test(/slow_/)' --no-fail-fast
+          python3 scripts/test-strength.py coverage-report target/test-strength/coverage.json \
+            | tee target/test-strength/coverage-summary.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-strength-coverage-${{ github.run_id }}
+          path: target/test-strength/
+          if-no-files-found: warn
+
+  mutants:
+    name: mutants (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: log-blob-recovery
+            package: rizzdb-log
+            file: crates/rizzdb-log/src/blob.rs
+          - label: lsm-flush
+            package: rizzdb-lsm
+            file: crates/rizzdb-lsm/src/flush.rs
+          - label: store-blobs
+            package: rizzdb-store
+            file: crates/rizzdb-store/src/blobs.rs
+          - label: exec-spill
+            package: rizzdb-exec
+            file: crates/rizzdb-exec/src/spill.rs
+          - label: txn-spill
+            package: rizzdb-txn
+            file: crates/rizzdb-txn/src/txn/spill.rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: mutants-${{ matrix.label }}
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest,cargo-mutants,mold
+      - name: Run targeted cargo-mutants campaign
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          PROPTEST_CASES: "16"
+          RIZZDB_SEED_CAP: "1"
+          PKG: ${{ matrix.package }}
+          TARGET_FILE: ${{ matrix.file }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          mkdir -p target/test-strength
+          cargo mutants \
+            --test-tool nextest \
+            --package "$PKG" \
+            --file "$TARGET_FILE" \
+            --output "target/test-strength/mutants-${LABEL}" \
+            --timeout 90 \
+            --jobs 2 \
+            -- --profile ci || true
+          if [ -f "target/test-strength/mutants-${LABEL}/mutants.out/outcomes.json" ]; then
+            python3 scripts/test-strength.py mutants-report \
+              "target/test-strength/mutants-${LABEL}/mutants.out/outcomes.json" \
+              | tee "target/test-strength/mutants-${LABEL}-summary.txt"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-strength-mutants-${{ matrix.label }}-${{ github.run_id }}
+          path: target/test-strength/
+          if-no-files-found: warn
