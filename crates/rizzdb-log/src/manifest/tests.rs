@@ -1652,3 +1652,25 @@ fn blobs_round_trip_and_edits() {
     undo.restore(&mut m);
     assert!(m.blobs.is_empty());
 }
+
+#[test]
+fn legacy_prefix_and_garbage_magic_boundaries() {
+    let name = manifest_name(1);
+    // Random non-magic bytes whose byte 7 is below format 10 must be treated as torn/Invalid
+    // (allowing fallback to an older manifest), never as `UnsupportedFormat` (`ADR-0053`).
+    let garbage = b"JUNK000\x05trailing-bytes";
+    assert!(matches!(
+        ManifestV2::decode_outcome(&name, garbage),
+        ManifestDecode::Invalid(_)
+    ));
+
+    // Legacy `NXMAN\0\0` prefix with format byte == 10 (never valid for NXMAN) must be Invalid,
+    // not `UnsupportedFormat { found: 10, expected: 10 }`.
+    let mut bad_nx = Vec::from(LEGACY_NX_MANIFEST_PREFIX);
+    bad_nx.push(MANIFEST_V10_MAGIC[7]);
+    bad_nx.extend_from_slice(&[0u8; 16]);
+    assert!(matches!(
+        ManifestV2::decode_outcome(&name, &bad_nx),
+        ManifestDecode::Invalid(_)
+    ));
+}
