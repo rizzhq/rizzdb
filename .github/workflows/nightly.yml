@@ -166,7 +166,7 @@ jobs:
           path: target
       - run: scripts/check-closeout.py --storage-column --archive-file target/release-checked-tests.tar.zst
 
-  # Time-bounded `--profile release-checked` fuzz smoke across all 9 wire and on-disk decoders
+  # Time-bounded `--profile release-checked` fuzz smoke across all 12 wire and on-disk decoders
   # plus `fuzz/Cargo.toml` target type-checking.
   fuzz-smoke:
     runs-on: ubuntu-latest
@@ -403,4 +403,78 @@ jobs:
             echo "ERROR: failed to build lazyfs binary"
             exit 1
           fi
+
+  # AddressSanitizer + LeakSanitizer over the fast-tier engine/server crates (`release-checked`,
+  # `[profile.sanitizer]`).
+  sanitizers-asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
+      RUSTFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: asan
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest
+      - name: Run ASan/LSan across fast-tier engine and server crates
+        run: >-
+          cargo +nightly nextest run
+          --profile sanitizer
+          --cargo-profile release-checked
+          --target x86_64-unknown-linux-gnu
+          -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
+          --test fast --test suite --lib
+
+  # ThreadSanitizer (`-Zbuild-std`) over the fast-tier engine/server crates to catch data races
+  # across multi-threaded server and transaction paths.
+  sanitizers-tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
+      RUSTFLAGS: -Zsanitizer=thread
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly toolchain with rust-src
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: tsan
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-nextest
+      - name: Run TSan across fast-tier engine and server crates
+        run: >-
+          cargo +nightly nextest run
+          --profile sanitizer
+          --cargo-profile release-checked
+          -Zbuild-std
+          --target x86_64-unknown-linux-gnu
+          -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
+          --test fast --test suite --lib
+
+  # Focused Miri check on `CountingAlloc` — the repository's sole `unsafe` impl (`ADR-0028`).
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly toolchain with miri and rust-src
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: miri
+      - name: Run Miri on CountingAlloc
+        run: cargo +nightly miri test -p rizzdb-bench --lib peak::
+
 

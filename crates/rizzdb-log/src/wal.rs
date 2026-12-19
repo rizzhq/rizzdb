@@ -217,12 +217,23 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
 }
 
 /// The WAL segments of a database in memory (ADR-0036 decision 6), sorted by
+#[derive(Debug, Default)]
+struct SegmentListState {
+    /// `(first_commit_ts, name, max_chunk_commit_ts)` sorted by `first_commit_ts`.
+    /// `max_chunk_commit_ts` is the highest `commit_ts` of any committed chunked transaction
+    /// (`ADR-0081`) that wrote a `KIND_TXN_CHUNK` into this segment (`Timestamp::ZERO` if none).
+    segments: Vec<(Timestamp, String, Timestamp)>,
+    /// In-flight chunked transactions mapped to the earliest segment's `first_commit_ts` holding
+    /// one of their chunks (removed on commit or abort).
+    in_flight_chunks: HashMap<TxnId, Timestamp>,
+}
+
 /// `first_commit_ts`: seeded by the writer's listing at create or recovery, appended at each
 /// rollover, and pruned by [`crate::Checkpointer::cleanup`], which deletes covered segments
 /// from it instead of listing the directory. A leaf lock: every hold is O(segments) at most,
 /// and nothing is locked under it.
 #[derive(Clone, Debug)]
-pub struct SegmentList(Arc<Mutex<Vec<(Timestamp, String)>>>);
+pub struct SegmentList(Arc<Mutex<SegmentListState>>);
 
 impl Default for SegmentList {
     fn default() -> Self {
@@ -231,49 +242,108 @@ impl Default for SegmentList {
 }
 
 impl SegmentList {
-    fn lock(&self) -> MutexGuard<'_, Vec<(Timestamp, String)>> {
+    fn lock(&self) -> MutexGuard<'_, SegmentListState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A list holding `segments` (sorted here).
     pub fn new(mut segments: Vec<(Timestamp, String)>) -> Self {
         segments.sort();
+        let entries = segments
+            .into_iter()
+            .map(|(ts, name)| (ts, name, Timestamp::ZERO))
+            .collect();
         // lock: leaf (WAL segment reader cache)
-        Self(Arc::new(Mutex::new(segments)))
+        Self(Arc::new(Mutex::new(SegmentListState {
+            segments: entries,
+            in_flight_chunks: HashMap::new(),
+        })))
     }
 
     /// The segments, in order.
     pub fn segments(&self) -> Vec<(Timestamp, String)> {
-        self.lock().clone()
+        self.lock()
+            .segments
+            .iter()
+            .map(|(ts, name, _)| (*ts, name.clone()))
+            .collect()
     }
 
     /// How many segments the list holds (WAL retained, measurement).
     pub fn count(&self) -> usize {
-        self.lock().len()
+        self.lock().segments.len()
     }
 
     fn push(&self, first_commit_ts: Timestamp) {
-        let mut list = self.lock();
+        let mut st = self.lock();
         let name = segment_name(first_commit_ts);
-        if !list.iter().any(|(_, n)| *n == name) {
-            list.push((first_commit_ts, name));
-            list.sort();
+        if !st.segments.iter().any(|(_, n, _)| *n == name) {
+            st.segments.push((first_commit_ts, name, Timestamp::ZERO));
+            st.segments.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         }
     }
 
-    /// The segments whose successor starts at or below `replayed_after`: every record they
-    /// hold is at or below it (ADR-0018).
+    /// Records that in-flight chunked transaction `txn_id` wrote a `KIND_TXN_CHUNK` into the
+    /// segment starting at `seg_first_ts`, pinning that segment and all later ones until commit
+    /// or abort (`ADR-0081`).
+    pub(crate) fn note_chunk_appended(&self, txn_id: TxnId, seg_first_ts: Timestamp) {
+        let mut st = self.lock();
+        st.in_flight_chunks
+            .entry(txn_id)
+            .and_modify(|prev| *prev = (*prev).min(seg_first_ts))
+            .or_insert(seg_first_ts);
+    }
+
+    /// Releases the in-flight chunk pin for aborted transaction `txn_id`.
+    pub(crate) fn note_chunk_aborted(&self, txn_id: TxnId) {
+        self.lock().in_flight_chunks.remove(&txn_id);
+    }
+
+    /// Transfers the in-flight chunk pin of `txn_id` to a per-segment dependency watermark at
+    /// `commit_ts` so every segment holding its chunks stays retained until `replayed_after > commit_ts`.
+    pub(crate) fn note_chunk_committed(&self, txn_id: TxnId, commit_ts: Timestamp) {
+        let mut st = self.lock();
+        let Some(first_seg_ts) = st.in_flight_chunks.remove(&txn_id) else {
+            return;
+        };
+        for (seg_ts, _, max_dep) in &mut st.segments {
+            if *seg_ts >= first_seg_ts && *seg_ts <= commit_ts {
+                *max_dep = (*max_dep).max(commit_ts);
+            }
+        }
+    }
+
+    /// Pins every segment in `[first_seg_ts, commit_ts]` against reclamation until
+    /// `replayed_after > commit_ts` (used during recovery for replayed chunked commits).
+    pub(crate) fn pin_chunk_span(&self, first_seg_ts: Timestamp, commit_ts: Timestamp) {
+        let mut st = self.lock();
+        for (seg_ts, _, max_dep) in &mut st.segments {
+            if *seg_ts >= first_seg_ts && *seg_ts <= commit_ts {
+                *max_dep = (*max_dep).max(commit_ts);
+            }
+        }
+    }
+
+    /// The segments whose successor starts at or below `replayed_after`, whose chunked-commit
+    /// dependencies are strictly below `replayed_after`, and that hold no in-flight chunked
+    /// transaction (`ADR-0018`, `ADR-0081`).
     pub fn covered(&self, replayed_after: Timestamp) -> Vec<String> {
-        self.lock()
+        let st = self.lock();
+        let min_in_flight = st.in_flight_chunks.values().copied().min();
+        st.segments
             .windows(2)
-            .filter(|w| w[1].0 <= replayed_after)
+            .filter(|w| {
+                w[1].0 <= replayed_after
+                    && w[0].2 < replayed_after
+                    && min_in_flight.is_none_or(|f| w[0].0 < f)
+            })
             .map(|w| w[0].1.clone())
             .collect()
     }
 
     /// Forgets `names` (deleted).
     pub fn remove(&self, names: &[String]) {
-        self.lock().retain(|(_, n)| !names.contains(n));
+        self.lock().segments.retain(|(_, n, _)| !names.contains(n));
     }
 }
 
@@ -2423,6 +2493,9 @@ impl WalWriter {
             self.shared.fail();
             Error::CommitOutcomeUnknown
         })?;
+        self.shared
+            .segments
+            .note_chunk_appended(chunk.txn_id, seg_ts);
         Ok((crc, seg_ts))
     }
 
@@ -2436,7 +2509,9 @@ impl WalWriter {
         self.write_untracked(&payload).map(|_| ()).map_err(|_| {
             self.shared.fail();
             Error::CommitOutcomeUnknown
-        })
+        })?;
+        self.shared.segments.note_chunk_aborted(txn_id);
+        Ok(())
     }
 
     /// Appends the final timestamped commit frame of a chunked transaction (`KIND_TXN_COMMIT`,
@@ -2455,7 +2530,9 @@ impl WalWriter {
         self.write(&payload, ts, ts).map_err(|_| {
             self.shared.fail();
             Error::CommitOutcomeUnknown
-        })
+        })?;
+        self.shared.segments.note_chunk_committed(commit.txn_id, ts);
+        Ok(())
     }
 
     fn sync_for_rollover(&mut self) -> Result<Duration> {
@@ -4592,6 +4669,59 @@ mod tests {
         }
         let taken = taken + other.join().expect("the other caller");
         assert_eq!(taken, 10_000 * START, "one skip taken per round");
+    }
+
+    #[test]
+    fn segment_list_covered_pins_chunked_segments_until_commit_covered() {
+        let segs = SegmentList::new(vec![
+            (Timestamp::new(1), segment_name(Timestamp::new(1))),
+            (Timestamp::new(7), segment_name(Timestamp::new(7))),
+            (Timestamp::new(10), segment_name(Timestamp::new(10))),
+        ]);
+        // Before any chunked txn, replayed_after = 7 covers segment 1 (successor starts at 7).
+        assert_eq!(
+            segs.covered(Timestamp::new(7)),
+            vec![segment_name(Timestamp::new(1))]
+        );
+
+        // An in-flight chunk written to segment 1 pins segment 1 and later segments.
+        segs.note_chunk_appended(TxnId::new(42), Timestamp::new(1));
+        assert!(segs.covered(Timestamp::new(7)).is_empty());
+        assert!(segs.covered(Timestamp::new(10)).is_empty());
+
+        // Committing the chunked txn at ts=7 (in segment 7) pins segment 1 until
+        // `replayed_after > 7` (i.e. `replay_from >= 7` so `replayed_after >= 8`).
+        segs.note_chunk_committed(TxnId::new(42), Timestamp::new(7));
+        assert!(segs.covered(Timestamp::new(7)).is_empty());
+        assert_eq!(
+            segs.covered(Timestamp::new(8)),
+            vec![segment_name(Timestamp::new(1))]
+        );
+
+        // Recovery re-seeds pins via `pin_chunk_span`, and aborting an in-flight chunk releases it.
+        segs.pin_chunk_span(Timestamp::new(1), Timestamp::new(9));
+        assert!(segs.covered(Timestamp::new(9)).is_empty());
+        assert_eq!(
+            segs.covered(Timestamp::new(10)),
+            vec![
+                segment_name(Timestamp::new(1)),
+                segment_name(Timestamp::new(7)),
+            ]
+        );
+
+        segs.note_chunk_appended(TxnId::new(99), Timestamp::new(7));
+        assert_eq!(
+            segs.covered(Timestamp::new(10)),
+            vec![segment_name(Timestamp::new(1))]
+        );
+        segs.note_chunk_aborted(TxnId::new(99));
+        assert_eq!(
+            segs.covered(Timestamp::new(10)),
+            vec![
+                segment_name(Timestamp::new(1)),
+                segment_name(Timestamp::new(7)),
+            ]
+        );
     }
 }
 
