@@ -1856,6 +1856,22 @@ impl WalShared {
     /// raise `durable` (decision 2.3). A sync already covered when the lock is acquired is
     /// skipped.
     fn sync(&self, file: &dyn SyncHandle, through: Timestamp) -> Result<Duration> {
+        self.sync_inner(file, through, false)
+    }
+
+    /// Syncs `file` unconditionally (even when `durable >= through`), required before rolling over
+    /// a segment that received untracked frames (`KIND_TXN_CHUNK` / `KIND_TXN_ABORT`, ADR-0081)
+    /// after `appended_through` was already synced.
+    fn sync_force(&self, file: &dyn SyncHandle, through: Timestamp) -> Result<Duration> {
+        self.sync_inner(file, through, true)
+    }
+
+    fn sync_inner(
+        &self,
+        file: &dyn SyncHandle,
+        through: Timestamp,
+        force: bool,
+    ) -> Result<Duration> {
         let _serial = self
             .sync_lock
             .lock()
@@ -1863,7 +1879,7 @@ impl WalShared {
         if self.failed() {
             return Err(Error::CommitOutcomeUnknown);
         }
-        if self.durable.load(Ordering::Acquire) >= through.get() {
+        if !force && self.durable.load(Ordering::Acquire) >= through.get() {
             return Ok(Duration::ZERO);
         }
         #[allow(clippy::disallowed_methods)] // WAL sync timing only
@@ -1950,6 +1966,9 @@ pub struct WalWriter {
     frames: u64,
     /// The highest timestamp appended (the timestamp before the first segment's at create).
     appended_through: Timestamp,
+    /// Whether the current segment holds untracked frames (`KIND_TXN_CHUNK` / `KIND_TXN_ABORT`,
+    /// ADR-0081) that did not advance `appended_through` and must still be synced before rollover.
+    untracked_dirty: bool,
     /// Whether newly created segments are preallocated to their target size.
     preallocate: bool,
     #[cfg(feature = "testing")]
@@ -2055,6 +2074,7 @@ impl WalWriter {
             len: HEADER_LEN as u64,
             frames: 0,
             appended_through: before,
+            untracked_dirty: false,
             preallocate: preallocate_future,
             #[cfg(feature = "testing")]
             probe: None,
@@ -2298,6 +2318,18 @@ impl WalWriter {
         })
     }
 
+    fn sync_for_rollover(&mut self) -> Result<Duration> {
+        let dur = if self.untracked_dirty {
+            self.shared
+                .sync_force(self.handle.as_ref(), self.appended_through)?
+        } else {
+            self.shared
+                .sync(self.handle.as_ref(), self.appended_through)?
+        };
+        self.untracked_dirty = false;
+        Ok(dur)
+    }
+
     fn write_untracked(&mut self, payload: &[u8]) -> Result<Timestamp> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
         let next_ts = self.appended_through.next();
@@ -2308,15 +2340,14 @@ impl WalWriter {
         if rollover {
             #[cfg(feature = "testing")]
             self.mark(Phase::Rollover);
-            synced = self
-                .shared
-                .sync(self.handle.as_ref(), self.appended_through)?;
+            synced = self.sync_for_rollover()?;
             self.next_segment(next_ts)?;
         }
         let framed = self.header.frame(payload, self.synced_through());
         #[cfg(feature = "testing")]
         self.mark(Phase::Append);
         self.file.append(&framed)?;
+        self.untracked_dirty = true;
         self.last = LastWrite {
             sync: synced,
             rollover,
@@ -2341,8 +2372,7 @@ impl WalWriter {
             return Err(Error::Poisoned);
         }
         if self.frames > 0 {
-            self.shared
-                .sync(self.handle.as_ref(), self.appended_through)?;
+            self.sync_for_rollover()?;
         }
         self.appended_through = synced_ts;
         self.shared
@@ -2417,6 +2447,7 @@ impl WalWriter {
         self.current_segment_size = actual_size;
         self.len = HEADER_LEN as u64;
         self.frames = 0;
+        self.untracked_dirty = false;
         self.shared.segments.push(first_commit_ts);
         Ok(())
     }
@@ -2445,9 +2476,7 @@ impl WalWriter {
             self.mark(Phase::Rollover);
             // The old segment is synced before the new one exists (decision 5: a tear can then
             // only be in the last segment).
-            synced = self
-                .shared
-                .sync(self.handle.as_ref(), self.appended_through)?;
+            synced = self.sync_for_rollover()?;
             self.next_segment(first_ts)?;
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.

@@ -41,11 +41,14 @@ pub struct BloomFilter {
 
 impl BloomFilter {
     /// A filter over the hashes of a run's distinct keys: `bits = max(64,
-    /// round_up_64(distinct × bits_per_key))`, `k` from [`probes`].
+    /// round_up_64(distinct × max(1, bits_per_key)))`, `k` from [`probes`]. Clamping to at least
+    /// 1 bit per key matches `probes(0) == 1` and guarantees `RunHandle::open`'s
+    /// `filter.bits() >= distinct_keys` invariant holds for any `bloom_bits_per_key` setting.
     pub fn build(hashes: &[u64], bits_per_key: u32) -> Self {
-        let wanted = (hashes.len() as u64).saturating_mul(u64::from(bits_per_key));
+        let bpk = bits_per_key.max(1);
+        let wanted = (hashes.len() as u64).saturating_mul(u64::from(bpk));
         let bits = wanted.div_ceil(64).max(1) * 64;
-        let k = probes(bits_per_key);
+        let k = probes(bpk);
         let len = usize::try_from(bits / 64).expect("filter fits in memory");
         let mut words = vec![0u64; len].into_boxed_slice();
         for h in hashes {
@@ -148,6 +151,12 @@ mod tests {
         assert_eq!((f.k(), f.bits()), (7, 64));
         let f = BloomFilter::build(&[1, 2, 3, 4, 5, 6, 7], 10);
         assert_eq!(f.bits(), 128, "70 bits round up to 128");
+        let many: Vec<u64> = (1..=100).collect();
+        let zero_bpk = BloomFilter::build(&many, 0);
+        assert!(zero_bpk.bits() >= many.len() as u64);
+        for &h in &many {
+            assert!(zero_bpk.may_contain(h));
+        }
     }
 
     /// The layout is the documented one, so the filter is reproducible from the spec.
