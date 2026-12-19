@@ -391,10 +391,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq fuse3 libfuse3-dev cmake g++ pkg-config git
           git clone --depth 1 https://github.com/dsrhaslab/lazyfs.git "${RUNNER_TEMP}/lazyfs"
-          (cd "${RUNNER_TEMP}/lazyfs/libs/libpcache" && cmake -B build && cmake --build build -j)
-          (cd "${RUNNER_TEMP}/lazyfs/lazyfs" && cmake -B build && cmake --build build -j)
+          (cd "${RUNNER_TEMP}/lazyfs/libs/libpcache" && cmake -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && cmake --build build -j)
+          (cd "${RUNNER_TEMP}/lazyfs/lazyfs" && cmake -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLAZYFS_BUILD_TESTS=OFF && cmake --build build -j)
           LAZYFS_BIN=$(find "${RUNNER_TEMP}/lazyfs/lazyfs/build" -maxdepth 2 -type f -name lazyfs | head -n 1)
           if [ -x "$LAZYFS_BIN" ]; then
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/lazyfs/libs/libpcache/build:${LD_LIBRARY_PATH:-}" \
             python3 scripts/real-fs-crash.py \
               --server-bin target/release-checked/rizzdb-server \
               --mode lazyfs --lazyfs-bin "$LAZYFS_BIN" \

@@ -95,6 +95,7 @@ pub struct BlobFileWriter {
     blob_count: u64,
     payload_bytes: u64,
     body_crc: u32,
+    poisoned: bool,
 }
 
 impl BlobFileWriter {
@@ -117,6 +118,7 @@ impl BlobFileWriter {
             blob_count: 0,
             payload_bytes: 0,
             body_crc,
+            poisoned: false,
         })
     }
 
@@ -150,7 +152,16 @@ impl BlobFileWriter {
     /// # Errors
     ///
     /// `Error::TransactionTooLarge` if `bytes.len() > MAX_VALUE_BYTES`, or VFS write errors.
+    /// After a VFS write error the writer is poisoned because the file may contain a torn record
+    /// whose offset cannot be reused safely (`ADR-0089`).
     pub fn append_blob(&mut self, kind: BlobKind, bytes: &[u8]) -> Result<BlobRef> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "append_blob",
+                file: self.name.clone(),
+                message: "blob writer poisoned after earlier write error".to_owned(),
+            });
+        }
         if bytes.len() > MAX_VALUE_BYTES {
             return Err(Error::TransactionTooLarge { size: bytes.len() });
         }
@@ -174,7 +185,10 @@ impl BlobFileWriter {
         hdr[8..16].copy_from_slice(&payload_len.to_le_bytes());
         hdr[16..20].copy_from_slice(&payload_crc.to_le_bytes());
         hdr[20..24].copy_from_slice(&chunk_count.to_le_bytes());
-        self.file.append(&hdr)?;
+        if let Err(e) = self.file.append(&hdr) {
+            self.poisoned = true;
+            return Err(e);
+        }
         self.body_crc = crc32c_append(self.body_crc, &hdr);
         self.offset += BLOB_RECORD_HEADER_LEN as u64;
 
@@ -184,8 +198,14 @@ impl BlobFileWriter {
             let mut chdr = [0u8; BLOB_CHUNK_HEADER_LEN];
             chdr[0..4].copy_from_slice(&clen.to_le_bytes());
             chdr[4..8].copy_from_slice(&ccrc.to_le_bytes());
-            self.file.append(&chdr)?;
-            self.file.append(chunk)?;
+            if let Err(e) = self.file.append(&chdr) {
+                self.poisoned = true;
+                return Err(e);
+            }
+            if let Err(e) = self.file.append(chunk) {
+                self.poisoned = true;
+                return Err(e);
+            }
             self.body_crc = crc32c_append(self.body_crc, &chdr);
             self.offset += (BLOB_CHUNK_HEADER_LEN + chunk.len()) as u64;
         }
@@ -207,6 +227,13 @@ impl BlobFileWriter {
     ///
     /// VFS write or sync errors.
     pub fn finish(mut self) -> Result<FileRef> {
+        if self.poisoned {
+            return Err(Error::Io {
+                op: "finish_blob",
+                file: self.name.clone(),
+                message: "blob writer poisoned after earlier write error".to_owned(),
+            });
+        }
         let footer = BlobFooter {
             blob_count: self.blob_count,
             payload_bytes: self.payload_bytes,

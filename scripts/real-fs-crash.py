@@ -174,7 +174,12 @@ def trigger_lazyfs_clear_cache(fifo_path: Path) -> None:
 
 def write_lazyfs_config(config_path: Path, fifo_path: Path) -> None:
     config_path.write_text(
-        f'[faults]\nfifo_path = "{fifo_path}"\n[filesystem]\nlog_all_operations = false\n',
+        (
+            f'[faults]\nfifo_path = "{fifo_path}"\n'
+            "[cache]\napply_eviction = false\n"
+            '[cache.simple]\ncustom_size = "256mb"\nblocks_per_page = 1\n'
+            '[filesystem]\nlog_all_operations = false\nlogfile = ""\n'
+        ),
         encoding="utf-8",
     )
 

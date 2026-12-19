@@ -488,3 +488,62 @@ fn write_set_spill_io_failure_leaves_failed_dml_unapplied() {
             .is_none()
     );
 }
+
+/// Regression test (`ADR-0089`): a mid-record VFS write error inside `BlobFileWriter::append_blob`
+/// must poison and discard the torn writer instead of leaving it active in `StagedBlobs`, so a
+/// subsequent blob write in the same transaction allocates a fresh `.blb` file and intra-txn
+/// scans never read corrupted offsets.
+#[test]
+fn blob_append_io_failure_never_corrupts_subsequent_staged_blob_reads() {
+    let vfs = SimVfs::new(0xB10B_1118);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        inline_value_threshold: 32,
+        lsm: LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (tid, _) = engine.create_table(kv_table()).unwrap();
+
+    // Case 1: first blob insert into a fresh `.blb` file fails mid-append; retrying a second blob
+    // insert after faults clear must open a clean `.blb` file, scan cleanly, and commit cleanly.
+    let mut tx = engine.begin();
+    vfs.fail_writes(0.5);
+    let mut saw_err = false;
+    let mut succeeded_keys = Vec::new();
+    for k in 1..25i64 {
+        let payload = format!("blob-{k:02}-{}", "x".repeat(96));
+        match tx.insert(tid, make_row(k, &payload)) {
+            Ok(_) => succeeded_keys.push(k),
+            Err(Error::Io { .. }) => {
+                saw_err = true;
+                if !succeeded_keys.is_empty() {
+                    break;
+                }
+            }
+            Err(other) => panic!("unexpected insert error: {other:?}"),
+        }
+    }
+    vfs.clear_faults();
+    assert!(saw_err, "expected at least one injected blob write error");
+
+    // A subsequent blob insert and full scan inside the same txn must never observe magic mismatch.
+    tx.insert(tid, make_row(100, &format!("after-{}", "y".repeat(96))))
+        .unwrap();
+    let rows = tx.scan(tid).unwrap();
+    assert_eq!(rows.len(), succeeded_keys.len() + 1);
+    // If an earlier blob succeeded in the same `.blb` file before a later failure tore it, commit
+    // must cleanly refuse rather than publishing a torn `.blb` file; otherwise commit succeeds.
+    match tx.commit() {
+        Ok(_) => {
+            let report = engine.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
+            assert!(report.is_ok(), "verify findings: {:?}", report.findings);
+        }
+        Err(Error::Io { .. }) => {
+            let report = engine.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
+            assert!(report.is_ok(), "verify findings: {:?}", report.findings);
+        }
+        Err(other) => panic!("unexpected commit error: {other:?}"),
+    }
+}

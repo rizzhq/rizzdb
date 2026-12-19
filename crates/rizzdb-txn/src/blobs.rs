@@ -81,6 +81,7 @@ pub(crate) struct StagedBlobs {
     all_files: Vec<FileId>,
     payload_bytes: u64,
     handed_off: bool,
+    torn_error: Option<rizzdb_core::Error>,
 }
 
 impl std::fmt::Debug for StagedBlobs {
@@ -91,6 +92,7 @@ impl std::fmt::Debug for StagedBlobs {
             .field("all_files", &self.all_files.len())
             .field("payload_bytes", &self.payload_bytes)
             .field("handed_off", &self.handed_off)
+            .field("torn", &self.torn_error.is_some())
             .finish()
     }
 }
@@ -111,6 +113,7 @@ impl StagedBlobs {
             all_files: Vec::new(),
             payload_bytes: 0,
             handed_off: false,
+            torn_error: None,
         }
     }
 
@@ -210,21 +213,43 @@ impl StagedBlobs {
                 created_ts: Timestamp::ZERO,
             });
         }
-        if !self.active.contains_key(&table) {
-            let id = lock_manifest(manifest).0.allocate()?;
-            self.all_files.push(id);
-            let writer = BlobFileWriter::create(self.vfs.as_ref(), id)?;
-            self.active.insert(table, writer);
+        let mut writer = match self.active.remove(&table) {
+            Some(w) => w,
+            None => {
+                let id = lock_manifest(manifest).0.allocate()?;
+                self.all_files.push(id);
+                BlobFileWriter::create(self.vfs.as_ref(), id)?
+            }
+        };
+        match writer.append_blob(kind, bytes) {
+            Ok(bref) => {
+                self.active.insert(table, writer);
+                self.payload_bytes = self.payload_bytes.saturating_add(bytes.len() as u64);
+                Ok(bref)
+            }
+            Err(e) => {
+                // Never leave a torn writer in `self.active` where a retry would append behind a
+                // partial record (`ADR-0089`). If no earlier blob was written to this file, clean
+                // it up immediately; otherwise mark staging torn so commit cannot finalize it.
+                let fid = writer.id();
+                let had_prior = writer.blob_count() > 0;
+                drop(writer);
+                if had_prior {
+                    self.torn_error.get_or_insert_with(|| e.clone());
+                } else if self.vfs.remove(&file_name(fid, FileKind::Blob)).is_ok() {
+                    self.all_files.retain(|id| *id != fid);
+                }
+                Err(e)
+            }
         }
-        let writer = self.active.get_mut(&table).expect("writer inserted above");
-        let bref = writer.append_blob(kind, bytes)?;
-        self.payload_bytes = self.payload_bytes.saturating_add(bytes.len() as u64);
-        Ok(bref)
     }
 
     /// Finishes and fsyncs all open `.blb` files and syncs the directory (called outside
     /// `CommitSection` during commit `prepare`). Idempotent if called again on retry.
     pub(crate) fn finish_and_sync(&mut self) -> Result<Vec<BlobEntry>> {
+        if let Some(err) = &self.torn_error {
+            return Err(err.clone());
+        }
         let active = std::mem::take(&mut self.active);
         for (table, writer) in active {
             let file_ref = writer.finish()?;

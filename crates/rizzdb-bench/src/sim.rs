@@ -137,10 +137,36 @@ impl SwarmProfile {
             sync_fail_prob: rng.random_range(0.08..0.25),
         }
     }
+}
 
+/// Single-threaded simulator clock wrapper: advances simulated time immediately on
+/// [`rizzdb_txn::Clock::before_wait`] and returns `Duration::ZERO` so `admit_storage` waits
+/// under `Maintenance::Manual` + fault injection resolve deterministically with zero real sleep.
+#[derive(Debug)]
+struct SimAutoClock(Arc<SimClock>);
+
+impl rizzdb_txn::Clock for SimAutoClock {
+    fn now(&self) -> rizzdb_txn::MonoTime {
+        self.0.now()
+    }
+
+    fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
+        self.0.on_advance(wake);
+    }
+
+    fn before_wait(&self, max: Duration) -> Duration {
+        self.0.advance(max);
+        Duration::ZERO
+    }
+}
+
+impl SwarmProfile {
     fn engine_config(&self, clock: Arc<SimClock>) -> EngineConfig {
         let mut lsm = LsmConfig::tiny().with_memtable_bytes(self.memtable_bytes);
         lsm.checkpoint_wal_bytes = 4 << 10;
+        // Bounded stall timeout with `SimAutoClock` lets synchronous help run first and fail
+        // cleanly with `WriteStalled` during active fault windows without real-time sleeps.
+        lsm.stall_timeout = Duration::from_secs(1);
         if self.storage == RowStorage::Column {
             lsm.group_entries = [16, 16];
             lsm.group_bytes = [512, 512];
@@ -149,7 +175,7 @@ impl SwarmProfile {
         EngineConfig {
             row_storage: self.storage,
             maintenance: Maintenance::Manual,
-            clock,
+            clock: Arc::new(SimAutoClock(clock)),
             durable: DurableConfig {
                 segment_size: self.segment_size,
                 preallocate: false,
@@ -730,6 +756,7 @@ fn is_fault_error(err: &Error) -> bool {
         Error::Io { .. }
             | Error::CommitOutcomeUnknown
             | Error::MemoryBudgetExceeded { .. }
+            | Error::WriteStalled { cause: Some(_), .. }
             | Error::Poisoned
             | Error::Closed
     )
@@ -788,6 +815,9 @@ struct OpenSlot {
     /// True once `SimClock` advanced/jumped (or slow-I/O latency ran) while this slot was open,
     /// allowing `PinPolicy` snapshot revocation (`Error::SnapshotTooOld`).
     clock_advanced: bool,
+    /// True once a staged write inside this slot hit an injected `Error::Io` (which may poison
+    /// a staged `.blb` file and cause `commit()` to reject cleanly after the fault window ends).
+    io_fault_seen: bool,
 }
 
 struct SimHarness {
@@ -991,6 +1021,11 @@ impl SimHarness {
             self.stats.fault_errors += 1;
             return Ok(());
         }
+        if matches!(err, Error::Io { .. })
+            && let Some(open) = self.slots[slot].as_mut()
+        {
+            open.io_fault_seen = true;
+        }
         self.handle_fault_or_fail(err, ctx)
     }
 
@@ -1063,6 +1098,7 @@ impl SimHarness {
                     existed_before_txn: std::collections::BTreeSet::new(),
                     staged: BTreeMap::new(),
                     clock_advanced: self.slow_io_active,
+                    io_fault_seen: false,
                 });
             }
             SimOp::BeginRo { slot } => {
@@ -1082,6 +1118,7 @@ impl SimHarness {
                     existed_before_txn: std::collections::BTreeSet::new(),
                     staged: BTreeMap::new(),
                     clock_advanced: self.slow_io_active,
+                    io_fault_seen: false,
                 });
             }
             SimOp::Put {
@@ -1376,6 +1413,10 @@ impl SimHarness {
                         self.stats.conflicts += 1;
                     }
                     Err(Error::SnapshotTooOld { .. }) if clock_advanced => {
+                        self.stats.fault_errors += 1;
+                        self.model.abort(open.mod_tx);
+                    }
+                    Err(Error::Io { .. }) if open.io_fault_seen => {
                         self.stats.fault_errors += 1;
                         self.model.abort(open.mod_tx);
                     }
