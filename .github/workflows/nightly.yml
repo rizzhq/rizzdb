@@ -475,6 +475,5 @@ jobs:
         with:
           key: miri
       - name: Run Miri on CountingAlloc
-        run: cargo +nightly miri test -p rizzdb-bench --lib peak::
-
+        run: "cargo +nightly miri test -p rizzdb-bench --lib peak::"
 
