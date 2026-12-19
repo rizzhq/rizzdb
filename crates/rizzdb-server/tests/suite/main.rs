@@ -4,3 +4,4 @@ mod implicit_txn;
 mod pgwire_basic;
 mod pgwire_extended;
 mod row_locks;
+mod sqlstate_doc_parity;
