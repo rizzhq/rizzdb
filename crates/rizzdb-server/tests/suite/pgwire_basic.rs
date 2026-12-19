@@ -4327,8 +4327,10 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
     }
 
     // 3. CLI `rizzdb-server verify --data <dir> --json` exits 0 on clean DB and 1 after bit-rot.
-    let bin = env!("CARGO_BIN_EXE_rizzdb-server");
-    let clean_out = std::process::Command::new(bin)
+    let bin = std::env::var("NEXTEST_BIN_EXE_rizzdb-server")
+        .or_else(|_| std::env::var("CARGO_BIN_EXE_rizzdb-server"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_rizzdb-server").to_string());
+    let clean_out = std::process::Command::new(&bin)
         .args(["verify", "--data"])
         .arg(dir.path())
         .arg("--json")
@@ -4357,7 +4359,7 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
     bytes[mid] ^= 0x01;
     std::fs::write(&run_path, &bytes).unwrap();
 
-    let bad_out = std::process::Command::new(bin)
+    let bad_out = std::process::Command::new(&bin)
         .args(["verify", "--data"])
         .arg(dir.path())
         .arg("--json")
