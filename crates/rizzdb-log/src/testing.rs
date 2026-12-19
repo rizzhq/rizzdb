@@ -28,11 +28,13 @@ use crate::vfs::Vfs;
 use crate::wal::{SEGMENT_FORMAT, SegmentHeader, segment_name};
 
 mod full_state;
+mod mem_vfs;
 
 pub use full_state::{
     ComponentFileWriters, FullRecovery, FullStateFiles, MirroredDurable, STATE_CHUNK_ROWS,
     StateSource, recover_full_state,
 };
+pub use mem_vfs::LoomVfs;
 
 /// The state after applying the records with `commit_ts ≤ ts` of `records` (dense from 1),
 /// each validated with every rule ([`DurableState::validate_and_apply`]).

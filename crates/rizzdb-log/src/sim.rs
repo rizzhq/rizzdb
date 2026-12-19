@@ -31,6 +31,11 @@
 //! 9. File contents are kept in [`PAGE`]-byte pages shared between the current and the durable
 //!    content, so no operation but `read_all` and a crash copy touches a whole file
 //!    (whole-file copies under the one mutex would stall the WAL behind checkpoints).
+//!
+//! **Loom caveat:** `SimVfs` uses `std::sync::Mutex` under `#[cfg(loom)]` (its page-sharing crash
+//! model exceeds Loom's state-space budget). Calling `SimVfs` from a `#[cfg(loom)]` model mutates
+//! file state outside Loom's causal graph and can cause spurious Store-Load reorderings on adjacent
+//! atomics; use `crate::testing::LoomVfs` in Loom concurrency models instead.
 
 #[cfg(all(shuttle, not(loom)))]
 use shuttle::sync::{Mutex, MutexGuard};
