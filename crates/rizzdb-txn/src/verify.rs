@@ -260,12 +260,11 @@ impl EngineInner {
         }
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
-        let (hold, transient_ids, allocated_next_id) = {
+        let (hold, transient_ids) = {
             let (mut cp, _rank) = lock_manifest(&self.checkpoint.manifest);
             let transient = cp.transient_file_ids();
-            let allocated = cp.allocated_next_id();
             let hold = cp.hold();
-            (hold, transient, allocated)
+            (hold, transient)
         };
         let held = hold.manifest();
         let mut report = VerifyReport {
@@ -388,13 +387,7 @@ impl EngineInner {
 
         // 4. Orphan file check on disk.
         if options.check_orphans {
-            self.verify_no_orphans(
-                held.next_file_id,
-                allocated_next_id,
-                &known_ids,
-                &transient_ids,
-                &mut report,
-            );
+            self.verify_no_orphans(&known_ids, &transient_ids, &mut report);
         }
 
         drop(hold);
@@ -962,8 +955,6 @@ impl EngineInner {
 
     fn verify_no_orphans(
         &self,
-        manifest_next_id: FileId,
-        allocated_next_id: FileId,
         known_ids: &HashSet<FileId>,
         transient_ids: &HashSet<FileId>,
         report: &mut VerifyReport,
@@ -979,17 +970,34 @@ impl EngineInner {
                 return;
             }
         };
+        // Snapshot the session's active allocation window and latest manifest/transient sets
+        // AFTER `vfs.list()` so concurrent background flushes/compactions allocated before or
+        // during the directory listing are never falsely flagged as orphans (`ADR-0018`, `ADR-0092`).
+        let (session_first_id, allocated_next_id, latest_transient, latest_known) = {
+            let (cp, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let latest_known: HashSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();
+            (
+                cp.session_first_id(),
+                cp.allocated_next_id(),
+                cp.transient_file_ids(),
+                latest_known,
+            )
+        };
         for name in names {
             let Some((fid, kind)) = parse_file_name(&name) else {
                 continue;
             };
-            if known_ids.contains(&fid) || transient_ids.contains(&fid) {
+            if known_ids.contains(&fid)
+                || transient_ids.contains(&fid)
+                || latest_known.contains(&fid)
+                || latest_transient.contains(&fid)
+            {
                 continue;
             }
-            // IDs in `[manifest_next_id, allocated_next_id)` may belong to concurrent in-flight
-            // writes/flushes not yet installed in the manifest. Any ID strictly below
-            // `manifest_next_id` or at/above `allocated_next_id` is an unreferenced orphan.
-            if fid < manifest_next_id || fid >= allocated_next_id {
+            // IDs in `[session_first_id, allocated_next_id)` may belong to concurrent in-flight
+            // writes/flushes/compactions not yet installed in the manifest. Any unreferenced ID
+            // strictly below `session_first_id` or at/above `allocated_next_id` is an orphan.
+            if fid < session_first_id || fid >= allocated_next_id {
                 report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::OrphanFile,
                     target: name,

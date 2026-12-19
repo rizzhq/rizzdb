@@ -4,7 +4,7 @@ title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
-issues: [ISS-0017, ISS-zgnp, ISS-z1aa, ISS-5twg]
+issues: [ISS-0017, ISS-zgnp, ISS-z1aa, ISS-5twg, ISS-aysw]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -193,3 +193,24 @@ The seeded deterministic executor of the decision exists, under `--cfg shuttle` 
   blob GC vs. snapshots, chunked txns + row locks, run-metadata cache eviction, and a whole-engine
   `SimExecutor` swarm + liveness scenario; `nightly.yml` runs `>= 1M` simulator ops per night and
   `.github/workflows/sim-weekly.yml` runs `>= 10M` ops weekly across advancing seed windows.
+
+### 2026-12-19, ISS-aysw
+
+- **Real-filesystem validation (`scripts/real-fs-crash.py`, `nightly.yml` `real-fs-crash`):**
+  Validates `SimVfs`'s conservative POSIX durability model against a real `rizzdb-server` process
+  running over `StdVfs` on real filesystems (`--mode kill9` with `SIGKILL`, and `--mode lazyfs`
+  with FUSE LazyFS `lazyfs::clear-cache` dropping unsynced page-cache writes and un-fsynced
+  directory entries). Runs `>= 1,000` crash/recovery cycles across row and column storage (with
+  out-of-row blobs, periodic checkpoints, and racing in-flight commits), asserting zero lost
+  acknowledged commits and clean `VERIFY DATABASE` / `rizzdb-server verify --json`.
+- **Post-"fsyncgate" `fsync` error semantics (`crates/rizzdb-txn/tests/fast/real_fs_durability.rs`):**
+  Verifies directly on `StdVfs` that a one-shot `EIO` from `fdatasync`/`fsync` during a WAL commit
+  returns `Error::CommitOutcomeUnknown`, **never** retries `fsync` on the same descriptor (safe
+  against Linux >= 4.13 `PG_dirty` clearing), immediately poisons the engine (`Error::Poisoned` on
+  subsequent commits), and recovers cleanly on reopen; also verifies `sync_dir` failure and
+  preallocated WAL rollover (`StdVfs::create_preallocated` writes real zero blocks rather than
+  sparse `ftruncate`).
+- **Audit result:** Zero durability mismatches found between `StdVfs` and `SimVfs`; online
+  `verify_no_orphans` was hardened with `Checkpointer::session_first_id()` after the 1,000-cycle
+  `kill -9` campaign exposed a race with concurrent background flush file-ID allocation.
+

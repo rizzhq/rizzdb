@@ -626,7 +626,20 @@ impl Checkpointer {
         ids
     }
 
-    /// Next `FileId` not yet allocated by this checkpointer (IDs in `[manifest.next_file_id,
+    /// Lowest `FileId` that could have been allocated during this engine lifetime (`ADR-0018`):
+    /// IDs in `[session_first_id, allocated_next_id)` may belong to concurrent in-flight writes,
+    /// flushes, or compactions not yet installed in the manifest.
+    pub fn session_first_id(&self) -> FileId {
+        FileId(
+            self.current
+                .next_file_id
+                .0
+                .min(self.first_id)
+                .min(self.chosen_next_file_id),
+        )
+    }
+
+    /// Next `FileId` not yet allocated by this checkpointer (IDs in `[session_first_id,
     /// allocated_next_id)` may belong to in-flight uncommitted writes or flushes).
     pub fn allocated_next_id(&self) -> FileId {
         FileId(self.allocated)

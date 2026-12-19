@@ -358,3 +358,49 @@ jobs:
           tool: cargo-nextest
       - name: Run pgwire server and embedded DB socket/VFS smoke on macOS
         run: cargo nextest run -p rizzdb-server -p rizzdb --profile ci
+
+  # Real-filesystem durability validation: >= 1,000 SIGKILL (`kill -9`) and LazyFS (unsynced page-
+  # cache drop) crash/recovery cycles against a real `rizzdb-server` process with 0 lost
+  # acknowledged commits and `rizzdb-server verify --json` clean.
+  real-fs-crash:
+    needs: [build-artifacts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rizzdb-server-bin
+          path: target/release-checked
+      - run: chmod +x target/release-checked/rizzdb-server
+      - name: Run 1,000 real-FS SIGKILL crash/recovery cycles (row + column)
+        run: |
+          python3 scripts/real-fs-crash.py \
+            --server-bin target/release-checked/rizzdb-server \
+            --mode kill9 --storage row --cycles 800 --verify-every 100 --seed 1
+          python3 scripts/real-fs-crash.py \
+            --server-bin target/release-checked/rizzdb-server \
+            --mode kill9 --storage column --cycles 200 --verify-every 100 --seed 2
+      - name: Build and run LazyFS unsynced-cache-drop crash validation (when /dev/fuse available)
+        run: |
+          if [ ! -e /dev/fuse ]; then
+            echo "SKIPPED: /dev/fuse unavailable on runner"
+            exit 0
+          fi
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fuse3 libfuse3-dev cmake g++ pkg-config git
+          git clone --depth 1 https://github.com/dsrhaslab/lazyfs.git "${RUNNER_TEMP}/lazyfs"
+          (cd "${RUNNER_TEMP}/lazyfs/libs/libpcache" && cmake -B build && cmake --build build -j)
+          (cd "${RUNNER_TEMP}/lazyfs/lazyfs" && cmake -B build && cmake --build build -j)
+          LAZYFS_BIN=$(find "${RUNNER_TEMP}/lazyfs/lazyfs/build" -maxdepth 2 -type f -name lazyfs | head -n 1)
+          if [ -x "$LAZYFS_BIN" ]; then
+            python3 scripts/real-fs-crash.py \
+              --server-bin target/release-checked/rizzdb-server \
+              --mode lazyfs --lazyfs-bin "$LAZYFS_BIN" \
+              --storage row --cycles 100 --verify-every 25 --seed 3
+          else
+            echo "ERROR: failed to build lazyfs binary"
+            exit 1
+          fi
+
