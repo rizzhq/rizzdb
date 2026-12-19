@@ -281,6 +281,7 @@ pub struct MemoryManager {
     reclaims: AtomicU64,
     reclaim_hook: OnceLock<ReclaimHook>,
     reclaiming: AtomicBool,
+    fail_allocations: AtomicBool,
 }
 
 impl std::fmt::Debug for MemoryManager {
@@ -318,6 +319,7 @@ impl MemoryManager {
             reclaims: AtomicU64::new(0),
             reclaim_hook: OnceLock::new(),
             reclaiming: AtomicBool::new(false),
+            fail_allocations: AtomicBool::new(false),
         })
     }
 
@@ -540,11 +542,27 @@ impl MemoryManager {
         }
     }
 
+    /// Forces subsequent non-zero bounded reservations (`try_reserve`, `reserve_hard`,
+    /// `try_claim_bounded`) to fail as simulated OOM / allocation failure (`ADR-0011`).
+    pub fn set_fail_allocations(&self, fail: bool) {
+        self.fail_allocations.store(fail, Ordering::Release);
+    }
+
+    /// Whether simulated bounded-path allocation failure is currently active.
+    #[inline]
+    #[must_use]
+    pub fn fail_allocations(&self) -> bool {
+        self.fail_allocations.load(Ordering::Acquire)
+    }
+
     /// Attempts to reserve `bytes` in `class` within `class`'s fixed share
     /// (`used(class) + bytes <= share(class)`). Returns `None` without charging if `class`'s
     /// share would be exceeded.
     #[must_use]
     pub fn try_reserve(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> Option<MemoryGuard> {
+        if bytes > 0 && self.fail_allocations.load(Ordering::Acquire) {
+            return None;
+        }
         if bytes == 0 || self.share(class) == u64::MAX {
             return Some(self.reserve_tracked(class, bytes));
         }
@@ -588,6 +606,9 @@ impl MemoryManager {
     pub fn try_claim_bounded(&self, class: MemoryClass, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
+        }
+        if self.fail_allocations.load(Ordering::Acquire) {
+            return false;
         }
         let cap = self.share(class);
         if cap == u64::MAX {

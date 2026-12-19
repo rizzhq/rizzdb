@@ -15,6 +15,7 @@ mod engine_close;
 mod fts_segments;
 mod fuzz_corpus;
 mod horizons;
+mod hostile_env;
 mod index;
 mod index_build;
 mod index_oracle;

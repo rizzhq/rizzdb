@@ -103,9 +103,32 @@ impl SimClock {
         Arc::new(Self::default())
     }
 
-    /// Moves the clock forward by `d`.
+    /// Moves the clock forward by `d` (saturating at `u64::MAX` ns).
     pub fn advance(&self, d: Duration) {
-        self.now.fetch_add(nanos(d), Ordering::AcqRel);
+        let delta = nanos(d);
+        let _ = self
+            .now
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(delta))
+            });
+        self.wake();
+    }
+
+    /// Jumps the clock forward by `d` (saturating), simulating a sudden forward jump (e.g. VM pause
+    /// or NTP step) and waking all registered waiters.
+    pub fn jump_forward(&self, d: Duration) {
+        self.advance(d);
+    }
+
+    /// Jumps the clock backward by `d` (saturating at 0), simulating a hostile non-monotonic clock
+    /// anomaly so callers can verify zero underflows, lost commits, or wedged timers/GC.
+    pub fn jump_backward(&self, d: Duration) {
+        let delta = nanos(d);
+        let _ = self
+            .now
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
         self.wake();
     }
 
