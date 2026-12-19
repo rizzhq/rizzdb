@@ -7,6 +7,7 @@ milestone: MS-0028
 depends: []
 created: 2026-12-12
 closed: 2026-12-12
+adrs: [ADR-0030]
 ---
 
 # ISS-acg9 — CREATE UNIQUE INDEX returns success before validation: duplicates committed, failed index silently dropped

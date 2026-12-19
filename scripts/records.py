@@ -23,9 +23,10 @@ Usage:
       Set an active or in-review milestone `done` with `closed: YYYY-MM-DD` (requires 0 open issues
       and `## Outcome`).
   scripts/records.py issue start ISS-XXXX
-  scripts/records.py issue close ISS-XXXX
-      Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`) and print
-      non-blocking closeout reminders (ADR hints, open suggestions, milestone-drift notes).
+  scripts/records.py issue close ISS-XXXX [--no-adr REASON]
+      Set an open issue `done` with `closed: YYYY-MM-DD` (requires `## Outcome`); refuses to close
+      when changes touch structural/architectural paths with no linked `ADR-NNNN` unless
+      `--no-adr REASON` is supplied, and prints closeout reminders (open suggestions, milestone notes).
   scripts/records.py suggest CONTEXT TEXT
   scripts/records.py review list [--status open|triaged] [--reviewer NAME]
       List independent reviews in docs/reviews/ with optional status/reviewer filters.
@@ -422,8 +423,17 @@ def start(records: list[Record], rid: str) -> tuple[Path, list[str]]:
     return r.path, others
 
 
-def close(records: list[Record], rid: str, today: str | None = None) -> Path:
-    """Sets an open issue `done` with `closed: YYYY-MM-DD`; requires an `## Outcome` section."""
+def close(
+    records: list[Record],
+    rid: str,
+    today: str | None = None,
+    *,
+    paths: list[str] | None = None,
+    no_adr: str | None = None,
+) -> Path:
+    """Sets an open issue `done` with `closed: YYYY-MM-DD`; requires an `## Outcome` section and,
+    when `paths` touch structural/architectural files without a linked `ADR-NNNN`, an explicit
+    non-empty `no_adr` reason."""
     r = next((x for x in records if x.kind is ISSUE and x.id == rid), None)
     if r is None:
         raise ValueError(f"{rid} does not exist")
@@ -431,6 +441,17 @@ def close(records: list[Record], rid: str, today: str | None = None) -> Path:
         raise ValueError(f"{rid} is already done")
     if "\n## Outcome\n" not in r.body:
         raise ValueError(f"{rid} has no '## Outcome' section")
+    if no_adr is not None and not no_adr.strip():
+        raise ValueError("--no-adr requires a non-empty reason")
+    if not r.refs("adrs"):
+        touched = [p for p in (paths or []) if _is_structural_path(p)]
+        if touched and no_adr is None:
+            sample = ", ".join(touched[:4]) + ("…" if len(touched) > 4 else "")
+            raise ValueError(
+                f"{rid} has no linked 'adrs:' and changes touch structural path(s) ({sample}): "
+                f"link an ADR (`scripts/records.py adr new TITLE --issue {rid}` or "
+                f'`adr amend ADR-NNNN --issue {rid}`) or pass `--no-adr "reason"`'
+            )
     date = today or datetime.datetime.now(datetime.UTC).date().isoformat()
     text = r.path.read_text(encoding="utf-8")
     text = text.replace(f"\nstatus: {r.status}\n", "\nstatus: done\n", 1)
@@ -832,23 +853,28 @@ def close_reminders(
     open_suggestions: int,
     paths: list[str] | None = None,
     records: list[Record] | None = None,
+    *,
+    no_adr: str | None = None,
 ) -> list[str]:
-    """Non-blocking closeout reminders for ADR coverage, suggestion box, and milestone hygiene."""
+    """Closeout reminders for ADR coverage, suggestion box, and milestone hygiene."""
     notes: list[str] = []
     if not record.refs("adrs"):
-        touched = [p for p in (paths or []) if _is_structural_path(p)]
-        if touched:
-            sample = ", ".join(touched[:4]) + ("…" if len(touched) > 4 else "")
-            notes.append(
-                f"no 'adrs:' linked and changes touch {sample} — check whether an ADR or "
-                f"amendment is needed (scripts/records.py adr new TITLE --issue {record.id} "
-                f"or adr amend ADR-NNNN --issue {record.id})"
-            )
+        if no_adr is not None:
+            notes.append(f"ADR check acknowledged (--no-adr): {' '.join(no_adr.split())}")
         else:
-            notes.append(
-                f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
-                f"contract, or stack decision, add or amend an ADR"
-            )
+            touched = [p for p in (paths or []) if _is_structural_path(p)]
+            if touched:
+                sample = ", ".join(touched[:4]) + ("…" if len(touched) > 4 else "")
+                notes.append(
+                    f"no 'adrs:' linked and changes touch {sample} — check whether an ADR or "
+                    f"amendment is needed (scripts/records.py adr new TITLE --issue {record.id} "
+                    f"or adr amend ADR-NNNN --issue {record.id})"
+                )
+            else:
+                notes.append(
+                    f"no 'adrs:' linked — if {record.id} made or changed a lasting design, "
+                    f"contract, or stack decision, add or amend an ADR"
+                )
     compat = sorted(COMPAT_ADRS & set(record.refs("adrs")))
     if compat:
         notes.append(
@@ -1215,9 +1241,11 @@ def main(argv: list[str]) -> int:
                     f"also in progress: {', '.join(others)} (another session's?)", file=sys.stderr
                 )
         elif cmd == "close" and kind is ISSUE:
+            no_adr = option(args, "--no-adr")
             if len(args) != 1:
-                raise ValueError("close takes one ISS-XXXX")
-            path = close(records, args[0])
+                raise ValueError("close takes one ISS-XXXX [--no-adr REASON]")
+            paths = working_paths()
+            path = close(records, args[0], paths=paths, no_adr=no_adr)
             print(path.relative_to(ROOT))
             closed_rec = parse(ISSUE, path)
             suggestions = ROOT / "docs/suggestions.md"
@@ -1228,7 +1256,7 @@ def main(argv: list[str]) -> int:
             )
             all_records = load(ISSUE) + load(MILESTONE)
             for note in close_reminders(
-                closed_rec, open_suggestions, working_paths(), records=all_records
+                closed_rec, open_suggestions, paths, records=all_records, no_adr=no_adr
             ):
                 print(f"closeout: {note}", file=sys.stderr)
         elif cmd == "review" and kind is MILESTONE:

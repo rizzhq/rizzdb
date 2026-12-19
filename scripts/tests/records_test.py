@@ -828,6 +828,86 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(records.main(["review", "list", "--status", "bogus"]), 2)
         self.assertEqual(records.main(["review", "bogus"]), 2)
 
+    def test_close_enforces_adr_or_no_adr_on_structural_paths(self) -> None:
+        self.write(self.adrs, "0001-a.md", adr(1))
+        self.write(
+            self.issues,
+            "4k9m-a.md",
+            issue("4k9m", "in-progress", section="## Outcome\n\nDone.\n"),
+        )
+        # Non-structural paths still close without an ADR or --no-adr.
+        p = records.close(
+            self.loaded(),
+            "ISS-4k9m",
+            today="2026-12-19",
+            paths=["scripts/records.py", "docs/testing.md"],
+        )
+        self.assertIn("status: done\n", p.read_text(encoding="utf-8"))
+
+        # Structural paths without linked ADR fail unless --no-adr "<reason>" is supplied.
+        self.write(
+            self.issues,
+            "7p2c-b.md",
+            issue("7p2c", "in-progress", section="## Outcome\n\nDone.\n"),
+        )
+        with self.assertRaises(ValueError) as cm:
+            records.close(
+                self.loaded(),
+                "ISS-7p2c",
+                today="2026-12-19",
+                paths=["crates/rizzdb-query/src/sql/mod.rs"],
+            )
+        self.assertIn("--no-adr", str(cm.exception))
+        self.assertIn("crates/rizzdb-query/src/sql/mod.rs", str(cm.exception))
+
+        # Blank --no-adr reason is rejected.
+        with self.assertRaises(ValueError):
+            records.close(
+                self.loaded(),
+                "ISS-7p2c",
+                today="2026-12-19",
+                paths=["crates/rizzdb-query/src/sql/mod.rs"],
+                no_adr="   ",
+            )
+
+        # Explicit --no-adr reason succeeds and is echoed in close_reminders.
+        p2 = records.close(
+            self.loaded(),
+            "ISS-7p2c",
+            today="2026-12-19",
+            paths=["crates/rizzdb-query/src/sql/mod.rs"],
+            no_adr="local bug fix within existing SQL contract",
+        )
+        self.assertIn("status: done\n", p2.read_text(encoding="utf-8"))
+        notes = records.close_reminders(
+            records.parse(records.ISSUE, p2),
+            0,
+            paths=["crates/rizzdb-query/src/sql/mod.rs"],
+            no_adr="local bug fix within existing SQL contract",
+        )
+        self.assertTrue(
+            any("ADR check acknowledged (--no-adr): local bug fix" in n for n in notes), notes
+        )
+
+        # Linked ADR closes structural paths without --no-adr.
+        self.write(
+            self.issues,
+            "9x3z-c.md",
+            issue(
+                "9x3z",
+                "in-progress",
+                extra="adrs: [ADR-0001]\n",
+                section="## Outcome\n\nDone.\n",
+            ),
+        )
+        p3 = records.close(
+            self.loaded(),
+            "ISS-9x3z",
+            today="2026-12-19",
+            paths=["crates/rizzdb/src/lib.rs"],
+        )
+        self.assertIn("status: done\n", p3.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
