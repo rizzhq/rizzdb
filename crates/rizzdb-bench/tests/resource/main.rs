@@ -52,8 +52,18 @@ const FAT_BYTES: usize = 1024 * 1024;
 /// Rows of the narrow table.
 const T_ROWS: usize = 2_000;
 
+/// Fast push-CI smoke sizing for pinned `WideRows` cases (`SMOKE_FAT_ROWS * SMOKE_FAT_BYTES`
+/// = 12 MiB, strictly above the `CAP_MULTIPLE * SMOKE_POOL_BYTES` = 9 MiB hard allocator cap so
+/// any un-streamed full-table materialization trips the cap in `< 5 s` on debug builds).
+const SMOKE_POOL_BYTES: usize = 1536 * 1024;
+const SMOKE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const SMOKE_FAT_ROWS: usize = 24;
+const SMOKE_FAT_BYTES: usize = 512 * 1024;
+const SMOKE_WIDE_CASES: &str = "0,1,2";
+
 const CHILD_VAR: &str = "RIZZDB_RESOURCE_CHILD";
 const CASE_VAR: &str = "RIZZDB_RESOURCE_CASE";
+const SMOKE_VAR: &str = "RIZZDB_RESOURCE_SMOKE";
 /// Set (to anything) to run without the cap and only report the heap each statement added: how
 /// far over the cap a finding goes.
 const UNCAPPED_VAR: &str = "RIZZDB_RESOURCE_UNCAPPED";
@@ -408,8 +418,10 @@ fn child_entry() {
     let only: Option<Vec<u64>> = std::env::var(CASE_VAR)
         .ok()
         .map(|c| c.split(',').map(|i| i.parse().expect("case")).collect());
+    let smoke = std::env::var_os(SMOKE_VAR).is_some();
+    let pool_bytes = if smoke { SMOKE_POOL_BYTES } else { POOL_BYTES };
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Arc::new(fixture(dir.path(), storage_for(seed)));
+    let db = Arc::new(fixture(dir.path(), storage_for(seed), smoke));
     let cases: Vec<u64> = match only {
         Some(c) => c,
         None => (start..CASES).collect(),
@@ -447,7 +459,7 @@ fn child_entry() {
         let base = ALLOC.live();
         ALLOC.reset_peak();
         if !uncapped {
-            ALLOC.set_cap(Some(base + CAP_MULTIPLE * POOL_BYTES));
+            ALLOC.set_cap(Some(base + CAP_MULTIPLE * pool_bytes));
         }
         let started = Instant::now();
         let db2 = Arc::clone(&db);
@@ -504,15 +516,25 @@ fn run_case(db: &Database, case: &Case) -> Result<(), String> {
     }
 }
 
-fn fixture(dir: &std::path::Path, storage: StorageKind) -> Database {
+fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database {
+    let (cache_bytes, pool_bytes, fat_rows, fat_bytes) = if smoke {
+        (
+            SMOKE_CACHE_BYTES,
+            SMOKE_POOL_BYTES,
+            SMOKE_FAT_ROWS,
+            SMOKE_FAT_BYTES,
+        )
+    } else {
+        (CACHE_BYTES, POOL_BYTES, FAT_ROWS, FAT_BYTES)
+    };
     let bounded = DatabaseConfig {
         storage,
         // No background work, and small caches warmed before the cases (`WARM`): the heap a
         // statement adds is the statement's own, not a cache filling up to its budget.
         workers: 0,
-        memory_budget: Some(CACHE_BYTES as u64),
-        row_cache_bytes: Some((CACHE_BYTES / 8) as u64),
-        query_memory_limit: Some(POOL_BYTES),
+        memory_budget: Some(cache_bytes as u64),
+        row_cache_bytes: Some((cache_bytes / 8) as u64),
+        query_memory_limit: Some(pool_bytes),
         statement_timeout: Some(TIMEOUT),
         ..DatabaseConfig::default()
     };
@@ -530,24 +552,36 @@ fn fixture(dir: &std::path::Path, storage: StorageKind) -> Database {
     ] {
         db.execute(ddl).expect(ddl);
     }
-    for id in 0..FAT_ROWS {
-        let letter = char::from(b'a' + u8::try_from(id % 26).expect("letter"));
-        let sql = format!("INSERT INTO fat VALUES ({id}, repeat('{letter}', {FAT_BYTES}))");
-        db.execute(&sql).expect("insert fat");
-    }
-    let mut values = String::new();
-    for id in 0..T_ROWS {
-        if id > 0 {
-            values.push_str(", ");
+    if smoke {
+        let mut conn = db.connect();
+        conn.begin().expect("begin smoke load");
+        for id in 0..fat_rows {
+            let letter = char::from(b'a' + u8::try_from(id % 26).expect("letter"));
+            let sql = format!("INSERT INTO fat VALUES ({id}, repeat('{letter}', {fat_bytes}))");
+            conn.execute(&sql).expect("insert fat");
         }
-        let _ = write!(values, "({id}, {}, 'row-{id}-{}')", id % 97, id % 13);
+        conn.commit().expect("commit smoke load");
+    } else {
+        for id in 0..fat_rows {
+            let letter = char::from(b'a' + u8::try_from(id % 26).expect("letter"));
+            let sql = format!("INSERT INTO fat VALUES ({id}, repeat('{letter}', {fat_bytes}))");
+            db.execute(&sql).expect("insert fat");
+        }
+        let mut values = String::new();
+        for id in 0..T_ROWS {
+            if id > 0 {
+                values.push_str(", ");
+            }
+            let _ = write!(values, "({id}, {}, 'row-{id}-{}')", id % 97, id % 13);
+        }
+        db.execute(&format!("INSERT INTO t VALUES {values}"))
+            .expect("insert t");
     }
-    db.execute(&format!("INSERT INTO t VALUES {values}"))
-        .expect("insert t");
     db.checkpoint().expect("checkpoint");
     db.close().expect("close");
     let db = Database::open_with(dir, bounded).expect("reopen");
-    for sql in WARM {
+    let warm: &[&str] = if smoke { &WARM[..3] } else { &WARM };
+    for sql in warm {
         // Under the bounds: a statement a slow build cancels warms less, which is all.
         let _ = db.execute(sql);
     }
@@ -631,7 +665,7 @@ fn parse_child(stdout: &str) -> ChildReport {
 }
 
 /// Why a child died, from its stderr.
-fn classify_death(stderr: &str, status: std::process::ExitStatus) -> String {
+fn classify_death(stderr: &str, status: std::process::ExitStatus, pool_bytes: usize) -> String {
     if let Some(line) = stderr
         .lines()
         .find(|l| l.contains("has overflowed its stack"))
@@ -641,7 +675,7 @@ fn classify_death(stderr: &str, status: std::process::ExitStatus) -> String {
     if let Some(line) = stderr.lines().find(|l| l.contains("memory allocation of")) {
         return format!(
             "cap: allocation past {} MiB over the heap at the start ({})",
-            (CAP_MULTIPLE * POOL_BYTES) >> 20,
+            (CAP_MULTIPLE * pool_bytes) >> 20,
             line.trim()
         );
     }
@@ -650,9 +684,10 @@ fn classify_death(stderr: &str, status: std::process::ExitStatus) -> String {
 }
 
 /// Runs one seed's cases in child processes and returns its findings.
-fn run_seed(seed: u64, only: Option<u64>) -> Vec<String> {
+fn run_seed(seed: u64, only: Option<&str>, smoke: bool) -> Vec<String> {
     let exe = std::env::current_exe().expect("current exe");
-    let mut next = only.unwrap_or(0);
+    let pool_bytes = if smoke { SMOKE_POOL_BYTES } else { POOL_BYTES };
+    let mut next = 0u64;
     let mut findings = Vec::new();
     let mut by_class: BTreeMap<Class, (u64, u64, u64)> = BTreeMap::new();
     for _ in 0..MAX_CHILDREN {
@@ -661,9 +696,14 @@ fn run_seed(seed: u64, only: Option<u64>) -> Vec<String> {
             .env(CHILD_VAR, format!("{seed}:{next}"))
             .env_remove(SEED_VAR);
         if let Some(c) = only {
-            cmd.env(CASE_VAR, c.to_string());
+            cmd.env(CASE_VAR, c);
         } else {
             cmd.env_remove(CASE_VAR);
+        }
+        if smoke {
+            cmd.env(SMOKE_VAR, "1");
+        } else {
+            cmd.env_remove(SMOKE_VAR);
         }
         let out = cmd.output().expect("spawn the child");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -683,7 +723,11 @@ fn run_seed(seed: u64, only: Option<u64>) -> Vec<String> {
             .filter(|s| !report.done.contains(s) && !out.status.success());
         match died_in {
             Some(idx) => {
-                findings.push(finding(seed, idx, &classify_death(&stderr, out.status)));
+                findings.push(finding(
+                    seed,
+                    idx,
+                    &classify_death(&stderr, out.status, pool_bytes),
+                ));
                 if only.is_some() || idx + 1 >= CASES {
                     break;
                 }
@@ -718,19 +762,35 @@ fn finding(seed: u64, idx: u64, what: &str) -> String {
     )
 }
 
+/// Fast push-CI smoke check: runs the pinned `WideRows` cases (`0..3`) on both `Row` (`Lsm`) and
+/// `Column` storage under the hard allocator cap.
+#[test]
+fn pinned_wide_rows_smoke() {
+    if std::env::var(CHILD_VAR).is_ok() {
+        return;
+    }
+    let mut findings = Vec::new();
+    for seed in [0u64, 1u64] {
+        findings.extend(run_seed(seed, Some(SMOKE_WIDE_CASES), true));
+    }
+    assert!(
+        findings.is_empty(),
+        "{} WideRows smoke finding(s):\n{}",
+        findings.len(),
+        findings.join("\n")
+    );
+}
+
 /// The oracle: every generated statement ends within the cap and the deadline, without a crash.
 #[test]
 fn statements_stay_within_the_memory_cap_and_the_deadline() {
     if std::env::var(CHILD_VAR).is_ok() {
         return;
     }
-    let only = std::env::var(CASE_VAR).ok().map(|c| {
-        c.parse::<u64>()
-            .expect("RIZZDB_RESOURCE_CASE is a case index")
-    });
+    let only = std::env::var(CASE_VAR).ok();
     let mut findings = Vec::new();
     for seed in history_seeds(4) {
-        findings.extend(run_seed(seed, only));
+        findings.extend(run_seed(seed, only.as_deref(), false));
     }
     assert!(
         findings.is_empty(),

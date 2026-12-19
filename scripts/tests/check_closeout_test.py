@@ -62,6 +62,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (ci)",
                 "cargo test (rizzdb-bench --no-run)",
                 "nextest (rizzdb-bench fast)",
+                "nextest (rizzdb-bench WideRows smoke)",
                 "build bench-smoke bins",
                 "bench-smoke (quick)",
                 "compat smoke",
@@ -88,6 +89,9 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("--ignore-default-filter", bench_fast)
         self.assertIn("--test", bench_fast)
         self.assertIn("fast", bench_fast)
+        wide_smoke = by_label["nextest (rizzdb-bench WideRows smoke)"][0]
+        self.assertEqual(wide_smoke, mod.bench_resource_smoke_cmd())
+        self.assertIn("pinned_wide_rows_smoke", " ".join(wide_smoke))
         bench_smoke = by_label["bench-smoke (quick)"][0]
         self.assertIn("--scale", bench_smoke)
         self.assertIn("quick", bench_smoke)
@@ -290,7 +294,11 @@ class CheckCloseoutTests(unittest.TestCase):
         import sys
 
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        ci_norm = ci.replace("\n          ", " ").replace('RUSTDOCFLAGS="-D warnings" ', "")
+        ci_norm = (
+            ci.replace("\n          ", " ")
+            .replace('RUSTDOCFLAGS="-D warnings" ', "")
+            .replace("'", "")
+        )
         for target in mod.CI_NEXTEST_TARGETS:
             self.assertIn(f"--test {target}", ci)
         self.assertIn("--exclude rizzdb-bench", ci)
