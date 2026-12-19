@@ -203,6 +203,24 @@ def bench_fast_cmd() -> list[str]:
     ]
 
 
+def bench_resource_smoke_cmd() -> list[str]:
+    """Return the fast pinned `WideRows` resource-oracle smoke check (Lsm + Column)."""
+    return [
+        "cargo",
+        "nextest",
+        "run",
+        "-p",
+        "rizzdb-bench",
+        "--test",
+        "resource",
+        "-E",
+        "test(=pinned_wide_rows_smoke)",
+        "--profile",
+        "ci",
+        "--ignore-default-filter",
+    ]
+
+
 def bench_smoke_quick_steps() -> list[Step]:
     """Return the push-CI quick-scale `bench-smoke.py` self-test steps (`--ignore-timing`)."""
     return [
@@ -346,6 +364,7 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
             {},
         ),
         ("nextest (rizzdb-bench fast)", bench_fast_cmd(), sampling),
+        ("nextest (rizzdb-bench WideRows smoke)", bench_resource_smoke_cmd(), {}),
         *bench_smoke_quick_steps(),
         ("compat smoke", [sys.executable, "scripts/compat-smoke.py"], {}),
     ]
@@ -411,6 +430,7 @@ def steps(
         "nextest (ci)",
         "cargo test (rizzdb-bench --no-run)",
         "nextest (rizzdb-bench fast)",
+        "nextest (rizzdb-bench WideRows smoke)",
     }
     plan = [
         step
