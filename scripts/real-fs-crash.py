@@ -200,6 +200,7 @@ class LazyFsMount:
         self.proc: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
+        parent_dev = self.mount_dir.parent.stat().st_dev
         with open(self.log_path, "ab") as log:
             self.proc = subprocess.Popen(
                 [
@@ -219,10 +220,10 @@ class LazyFsMount:
             if self.proc.poll() is not None:
                 log_tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
                 raise RuntimeError(f"lazyfs exited early (rc={self.proc.returncode}): {log_tail}")
-            if self.fifo_path.exists():
+            if self.fifo_path.exists() and self.mount_dir.stat().st_dev != parent_dev:
                 return
             time.sleep(0.05)
-        raise RuntimeError(f"timed out waiting for LazyFS FIFO {self.fifo_path}")
+        raise RuntimeError(f"timed out waiting for LazyFS mount at {self.mount_dir}")
 
     def clear_cache(self) -> None:
         trigger_lazyfs_clear_cache(self.fifo_path)
