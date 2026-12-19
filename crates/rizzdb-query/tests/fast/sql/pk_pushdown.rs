@@ -1510,7 +1510,7 @@ fn range_scans_stream_within_the_query_pool() {
     .unwrap();
     execute_sql(&engine, "CREATE INDEX wide_cat ON wide (cat)").unwrap();
     let tid = engine.begin_read_only().table("wide").unwrap();
-    let pad = "w".repeat(400);
+    let pad = "w".repeat(392);
     let mut tx = engine.begin();
     for id in 0..8_000i64 {
         tx.insert(
@@ -1518,7 +1518,7 @@ fn range_scans_stream_within_the_query_pool() {
             rizzdb_core::Row::new(vec![
                 Value::Int64(id),
                 Value::Int64(id % 4),
-                Value::text(&pad),
+                Value::text(&format!("{id:06}-{pad}")),
             ]),
         )
         .unwrap();

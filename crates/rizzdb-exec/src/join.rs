@@ -1380,7 +1380,7 @@ impl JoinPlan {
                 rem < env
                     .rc
                     .scan_batch_headroom()
-                    .max(held.bytes().min(64 * 1024))
+                    .max(crate::spill::OUT_BATCH_BYTES)
                     .saturating_add(8192)
             })
         {
@@ -2117,17 +2117,26 @@ impl<'a> GraceJoinStep<'a> {
                     cur_batch: None,
                 })));
             }
-            return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
-                env,
-                step,
-                hashed: Hashed {
-                    build,
-                    swapped: false,
-                },
-                _held: held,
-                probe: probe_iter,
-                cur_batch: None,
-            })));
+            let enough_headroom = !env.rc.remaining_bytes().is_some_and(|rem| {
+                rem < env
+                    .rc
+                    .scan_batch_headroom()
+                    .max(crate::spill::OUT_BATCH_BYTES)
+                    .saturating_add(8192)
+            });
+            if enough_headroom {
+                return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+                    env,
+                    step,
+                    hashed: Hashed {
+                        build,
+                        swapped: false,
+                    },
+                    _held: held,
+                    probe: probe_iter,
+                    cur_batch: None,
+                })));
+            }
         }
         drop(held);
 
