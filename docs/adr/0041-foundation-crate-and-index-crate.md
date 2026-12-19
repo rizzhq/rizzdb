@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6, ISS-0brb, ISS-d0dh, ISS-kwcs, ISS-bxvb]
+issues: [ISS-qxqz, ISS-0cx5, ISS-0rvc, ISS-mgeg, ISS-sybs, ISS-b4a6, ISS-0brb, ISS-d0dh, ISS-kwcs, ISS-bxvb, ISS-5twg]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -294,3 +294,11 @@ Added `crates/rizzdb-store` directly below `rizzdb-txn` in the workspace DAG (`A
 by `rizzdb-index`, `rizzdb-store`, and `rizzdb-txn`. Updated `WORKSPACE_DAG`, lint scopes, and
 `tests/fixtures/deps/edges.txt` in `tools/xtask/src/lint.rs`, plus `SUPPORT_FILES` in
 `tools/xtask/src/count.rs`.
+
+### 2026-12-19, ISS-5twg
+
+`rizzdb-bench` takes an optional dependency on `rizzdb-model` gated exclusively under its `verify`
+feature so the whole-engine deterministic simulator (`rizzdb-experiment sim`) checks snapshot reads,
+range scans, and commits directly against the normative MVCC model without adding `rizzdb-model` to
+plain benchmark or production builds. Updated `WORKSPACE_DAG` in
+`tools/xtask/src/lint/deps_rules.rs`.

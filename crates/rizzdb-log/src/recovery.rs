@@ -961,10 +961,14 @@ fn replay_chunked_commit(
         }
         meta.validate_chunk_mutations(ts, &mutations, &mut prev_last)
             .map_err(RecordFailure::Rule)?;
-        let any_needed = mutations
+        let any_table = mutations
             .iter()
             .any(|m| target.replay_from(m.table).is_some_and(|r| r < ts));
-        if any_needed {
+        let any_derived = !any_table
+            && mutations
+                .iter()
+                .any(|m| target.derived_replay_from(m.table).is_some_and(|r| r < ts));
+        if any_table {
             let chunk_rec = CommitRecord {
                 commit_ts: ts,
                 txn_id: tail.txn_id,
@@ -977,6 +981,17 @@ fn replay_chunked_commit(
                 .map_err(RecordFailure::Rule)?;
             target
                 .apply(&chunk_rec, &rows)
+                .map_err(RecordFailure::Fatal)?;
+            meta.apply_chunk_mutations(&chunk_rec.mutations);
+        } else if any_derived {
+            let chunk_rec = CommitRecord {
+                commit_ts: ts,
+                txn_id: tail.txn_id,
+                catalog_version: tail.catalog_version,
+                mutations,
+            };
+            target
+                .apply(&chunk_rec, &ResolvedRows::none(chunk_rec.mutations.len()))
                 .map_err(RecordFailure::Fatal)?;
             meta.apply_chunk_mutations(&chunk_rec.mutations);
         } else {

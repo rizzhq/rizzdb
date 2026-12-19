@@ -231,6 +231,7 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 17] = [
             "rizzdb-events",
             "rizzdb-log",
             "rizzdb-lsm",
+            "rizzdb-model",
             "rizzdb-otel",
             "rizzdb-query",
             "rizzdb-txn",

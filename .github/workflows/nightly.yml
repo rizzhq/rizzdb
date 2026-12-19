@@ -208,6 +208,28 @@ jobs:
             --data-mib 2048 \
             --max-rss-multiple 2.5
 
+  # Whole-engine deterministic simulator: >= 1M operations across swarm storage/index/fault
+  # profiles checked against `rizzdb-model` with post-fault liveness and delta-debugging.
+  sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Build rizzdb-experiment (release-checked, verify)
+        run: cargo build --profile release-checked --features verify -p rizzdb-bench --bin rizzdb-experiment
+      - name: Run >= 1M-op whole-engine deterministic simulation sweep
+        run: >-
+          target/release-checked/rizzdb-experiment sim
+          --first-seed "$(( (GITHUB_RUN_NUMBER - 1) * 10 + 1 ))"
+          --seeds 10
+          --ops 100000
+
   # Real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) over TCP and TLS against
   # the shared `rizzdb-server` binary.
   pg-drivers:

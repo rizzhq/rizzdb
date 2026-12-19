@@ -361,3 +361,107 @@ proptest! {
         run_txn_sequence(RowStorage::Column, &ops);
     }
 }
+
+/// Regression test (`ADR-0081`, `ADR-0083`): a chunked commit (`KIND_TXN_COMMIT`) whose table
+/// already flushed past `ts` while derived bitmap/FTS segments have `derived_replay_from < ts`
+/// must still be replayed into derived segments on recovery, and subsequent seal/backup after an
+/// aborted chunked txn must not clobber the active WAL segment.
+#[test]
+fn chunked_commit_replays_into_derived_indexes_and_survives_seal_backup() {
+    let vfs = Arc::new(SimVfs::new(0xC40C_D3A1));
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        durable: DurableConfig {
+            segment_size: 4096,
+            preallocate: false,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig::tiny(),
+        inline_value_threshold: 48,
+        write_set_spill_bytes: 128,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+    let (table, _) = engine.create_table(table_def()).unwrap();
+    let (_bm, _) = engine
+        .create_index("ix_cat_bm", table, ColumnId::new(1))
+        .unwrap();
+    let (_fts, _) = engine
+        .create_fulltext_index("ix_note_fts", table, vec![ColumnId::new(2)])
+        .unwrap();
+    engine.checkpoint().unwrap();
+
+    // Commit a chunked transaction whose rows carry blobs and exceed `write_set_spill_bytes`,
+    // then flush only the table (leaving derived index segments behind the table's `replay_from`).
+    {
+        let mut tx = engine.begin();
+        for k in 0..4i64 {
+            tx.insert(
+                table,
+                Row::new(vec![
+                    Value::Int64(k),
+                    Value::Int64(k % 3),
+                    Value::text(&format!("bravo chunked-{k}-{}", "x".repeat(140))),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.maintain_storage();
+
+    // Trigger a backup (seals WAL), then an aborted chunked write conflict on the new empty WAL
+    // segment, then a second backup (must sync untracked frames in place without overwriting the
+    // active segment or violating `CheckedVfs`).
+    let backup1 = Arc::new(SimVfs::new(0xBACC_0011));
+    engine
+        .backup(backup1.clone(), rizzdb_txn::BackupOptions {})
+        .unwrap();
+
+    let mut conflicting = engine.begin();
+    let mut winner = engine.begin();
+    winner
+        .insert(
+            table,
+            Row::new(vec![
+                Value::Int64(99),
+                Value::Int64(1),
+                Value::text(&format!("alpha winner-{}", "w".repeat(100))),
+            ]),
+        )
+        .unwrap();
+    winner.commit().unwrap();
+    for k in 50..54i64 {
+        conflicting
+            .insert(
+                table,
+                Row::new(vec![
+                    Value::Int64(k),
+                    Value::Int64(2),
+                    Value::text(&format!("delta conflict-{k}-{}", "c".repeat(100))),
+                ]),
+            )
+            .unwrap();
+    }
+    assert!(conflicting.commit().is_err());
+
+    let backup2 = Arc::new(SimVfs::new(0xBACC_0022));
+    engine
+        .backup(backup2.clone(), rizzdb_txn::BackupOptions {})
+        .unwrap();
+    drop(engine);
+
+    // Both crash recovery and backup restores must recover all bitmap and FTS index entries.
+    for (label, open_vfs) in [
+        ("crash", Arc::new(vfs.crash(0xC0A5_0001))),
+        ("backup1", backup1),
+        ("backup2", backup2),
+    ] {
+        let reopened = Engine::open(open_vfs, cfg.clone())
+            .unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
+        let stats = rizzdb_txn::testing::check_engine_indexes_vs_scan(&reopened, 7);
+        assert!(stats.bitmap_checked >= 1, "{label}: {stats:?}");
+        assert!(stats.fulltext_checked >= 1, "{label}: {stats:?}");
+    }
+}

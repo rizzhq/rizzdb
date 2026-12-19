@@ -120,7 +120,7 @@ pub use events::{BackgroundError, Event, EventSink, StderrSink};
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
 #[cfg(all(shuttle, not(loom), feature = "testing"))]
-pub use executor::{SimConfig, SimExecutor, SimReport, SimTime};
+pub use executor::{SimConfig, SimExecutor, SimNetwork, SimNodeId, SimPacket, SimReport, SimTime};
 pub use fts::{FtsHits, FtsStats};
 pub use index::IndexStats;
 pub use json_bitmap::{JsonBitmapPred, JsonFacetResult};

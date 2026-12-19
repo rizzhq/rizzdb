@@ -313,3 +313,55 @@ fn chunked_commit_rollover_syncs_preceding_chunk_segment_before_crash() {
         );
     }
 }
+
+/// Regression test (`ADR-0081`, `ADR-0038`): sealing a WAL segment whose tail holds untracked
+/// `KIND_TXN_CHUNK` + `KIND_TXN_ABORT` frames (with `durable == appended_through`) must still
+/// `sync_data()` the segment so `Vfs::export` during online backup never reads unsynced bytes.
+#[test]
+fn seal_syncs_untracked_chunked_abort_for_backup_export() {
+    use rizzdb_log::{TxnChunkRecord, wal};
+
+    let vfs = SimVfs::new(0x5EA1_C40C);
+    let mut db = MirroredDurable::create(Arc::new(vfs.clone()), durable_cfg()).unwrap();
+    db.commit(create_table_record()).unwrap();
+    db.commit(Record::Commit(CommitRecord {
+        commit_ts: Timestamp::new(2),
+        txn_id: TxnId::new(2),
+        catalog_version: CatalogVersion::new(1),
+        mutations: vec![RowMutation {
+            table: TableId::ZERO,
+            row_id: RowId::new(1),
+            op: MutationOp::Put(Row::new(vec![Value::Int64(1), Value::text("seed")])),
+        }],
+    }))
+    .unwrap();
+
+    // Append an aborted chunked txn (`write_untracked`, leaving `appended_through == durable == 2`),
+    // then seal the WAL as online backup does before exporting the sealed segment.
+    let (mut durable, _cp, _state) = db.into_parts();
+    let appender = durable.wal_appender();
+    let chunk = TxnChunkRecord {
+        txn_id: TxnId::new(3),
+        chunk_no: 0,
+        mutations: vec![RowMutation {
+            table: TableId::ZERO,
+            row_id: RowId::new(2),
+            op: MutationOp::Put(Row::new(vec![
+                Value::Int64(2),
+                Value::text(&"x".repeat(200)),
+            ])),
+        }],
+    };
+    appender.append_chunk(&chunk).unwrap();
+    appender.append_abort(TxnId::new(3)).unwrap();
+    drop(appender);
+
+    durable.seal_wal().unwrap();
+    drop(durable);
+
+    let seg = wal::segment_name(Timestamp::new(1));
+    let verified_len = wal::verified_frames_end(&vfs, &seg).unwrap();
+    let dest = SimVfs::new(0xBACC_0001);
+    let exported = vfs.export(&seg, verified_len, &dest, &seg).unwrap();
+    assert_eq!(exported, verified_len);
+}
