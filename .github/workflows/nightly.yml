@@ -40,8 +40,8 @@ jobs:
         run: >-
           cargo nextest archive --workspace --cargo-profile release-checked
           --archive-file target/release-checked-tests.tar.zst
-      - name: Build rizzdb-server
-        run: cargo build -p rizzdb-server --bin rizzdb-server
+      - name: Build rizzdb-server (release-checked)
+        run: cargo build -p rizzdb-server --bin rizzdb-server --profile release-checked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-checked-tests
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rizzdb-server-bin
-          path: target/debug/rizzdb-server
+          path: target/release-checked/rizzdb-server
           retention-days: 1
 
   full:
@@ -113,7 +113,7 @@ jobs:
       # unify away (`rizzdb-log` with `testing`, engine crates above it without).
       - name: single-crate checks
         run: |
-          for p in rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-txn rizzdb-model; do
+          for p in rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-txn rizzdb-exec rizzdb-query rizzdb-model rizzdb-demo-shop; do
             cargo check -p "$p" --all-targets
           done
 
@@ -219,12 +219,12 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: rizzdb-server-bin
-          path: target/debug
-      - run: chmod +x target/debug/rizzdb-server
+          path: target/release-checked
+      - run: chmod +x target/release-checked/rizzdb-server
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2"
       - name: Run psycopg, tokio-postgres, and sqlx E2E tests
-        run: python3 scripts/test-pg-drivers.py --server-bin target/debug/rizzdb-server
+        run: python3 scripts/test-pg-drivers.py --server-bin target/release-checked/rizzdb-server
 
   # Black-box scenarios a real server process needs (fd exhaustion, RSS bounds, SIGKILL during
   # DDL, bit flips on disk, a full file system) against the shared `rizzdb-server` binary.
@@ -237,12 +237,12 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: rizzdb-server-bin
-          path: target/debug
-      - run: chmod +x target/debug/rizzdb-server
+          path: target/release-checked
+      - run: chmod +x target/release-checked/rizzdb-server
       - name: Install psycopg v3
         run: python3 -m pip install --quiet "psycopg[binary]>=3.2"
       - name: Run the black-box scenarios (enospc mounts a tmpfs with passwordless sudo)
-        run: python3 scripts/verify-blackbox.py --server-bin target/debug/rizzdb-server
+        run: python3 scripts/verify-blackbox.py --server-bin target/release-checked/rizzdb-server
 
   # Live PostgreSQL 19 differential, SQLancer TLP/NoREC/DQE/SQLsmith, Hermitage + Elle isolation,
   # and pgwire binary/SQLSTATE verification (0 failures enforced) against the shared `rizzdb-server`.
@@ -255,8 +255,8 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: rizzdb-server-bin
-          path: target/debug
-      - run: chmod +x target/debug/rizzdb-server
+          path: target/release-checked
+      - run: chmod +x target/release-checked/rizzdb-server
       - name: Ensure PostgreSQL 19 server binaries and psycopg v3 are installed
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
@@ -273,7 +273,7 @@ jobs:
           python3 scripts/verify-pg-compat.py
           --pg-bin /usr/lib/postgresql/19/bin
           --expect-pg-major 19
-          --server-bin target/debug/rizzdb-server
+          --server-bin target/release-checked/rizzdb-server
 
   # Expanded ORM compatibility suite (SQLAlchemy upstream + ORM, Drizzle, sqlx, psql 19, psycopg)
   # against the shared `rizzdb-server` binary.
@@ -286,8 +286,8 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: rizzdb-server-bin
-          path: target/debug
-      - run: chmod +x target/debug/rizzdb-server
+          path: target/release-checked
+      - run: chmod +x target/release-checked/rizzdb-server
       - name: Install ORM test dependencies (psql 19, SQLAlchemy, pytest, psycopg)
         run: |
           if [ ! -x /usr/lib/postgresql/19/bin/psql ]; then
@@ -300,7 +300,7 @@ jobs:
           fi
           python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
       - name: Run ORM compatibility verification suite
-        run: python3 scripts/verify-orm-compat.py --server-bin target/debug/rizzdb-server --require-all
+        run: python3 scripts/verify-orm-compat.py --server-bin target/release-checked/rizzdb-server --require-all
 
   # Cross-OS Darwin/BSD socket, TLS, directory flock, and POSIX VFS smoke (`macos-latest`) to catch
   # Linux-only assumptions (e.g. BSD inherited `O_NONBLOCK` on accepted sockets or `SO_RCVTIMEO`).
