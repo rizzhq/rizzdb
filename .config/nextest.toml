@@ -36,11 +36,12 @@ not (
 [profile.ci.junit]
 path = "junit.xml"
 
-# Each `rizzdb-demo-shop::suite`, `rizzdb-server::suite`, and `rizzdb-txn::chunked_memory_bound`
-# test spins up real HTTP/TCP servers or background storage/checkpoint workers on `StdVfs`;
-# reserving 2 scheduler slots avoids oversubscribing 2–4 vCPU hosts under `[profile.ci]`.
+# Each `rizzdb::suite`, `rizzdb-demo-shop::suite`, `rizzdb-server::suite`, and
+# `rizzdb-txn::chunked_memory_bound` test spins up real HTTP/TCP servers or background
+# storage/checkpoint workers on `StdVfs`; reserving 2 scheduler slots avoids oversubscribing
+# 2–4 vCPU hosts under `[profile.ci]`.
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-server::suite) | binary_id(rizzdb-txn::chunked_memory_bound)"
+filter = "binary_id(rizzdb::suite) | binary_id(rizzdb-demo-shop::suite) | binary_id(rizzdb-server::suite) | binary_id(rizzdb-txn::chunked_memory_bound)"
 threads-required = 2
 
 # The resource oracle (ADR-0085) checks statement deadlines on the wall clock: it runs alone, so

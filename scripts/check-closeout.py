@@ -56,6 +56,7 @@ DIFFERENTIAL_CRATES = (
     "rizzdb-txn",
 )
 DIFFERENTIALS_ARCHIVE = "target/differentials-tests.tar.zst"
+PRE_NIGHTLY_ARCHIVE = "target/pre-nightly-tests.tar.zst"
 
 # Crates whose `loom_` tests `nightly.yml` runs under `--cfg loom`.
 LOOM_CRATES = ("rizzdb-log", "rizzdb-store", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
@@ -260,9 +261,60 @@ def bench_smoke_quick_steps() -> list[Step]:
     ]
 
 
-def pre_nightly_steps(cargo_profile: str | None = None) -> list[Step]:
+def pre_nightly_steps(
+    cargo_profile: str | None = None,
+    *,
+    build_only: bool = False,
+    no_build: bool = False,
+    archive_file: str | None = None,
+) -> list[Step]:
     """Return the fast local closeout sweep run ahead of hosted `nightly.yml`."""
+    if build_only and no_build:
+        raise ValueError("build_only and no_build are mutually exclusive")
     profile = cargo_profile or STORAGE_PROFILE
+    archive = archive_file or PRE_NIGHTLY_ARCHIVE
+    if build_only:
+        return [
+            (
+                "nextest (build pre-nightly archive)",
+                [
+                    "cargo",
+                    "nextest",
+                    "archive",
+                    "--workspace",
+                    "--cargo-profile",
+                    profile,
+                    "--archive-file",
+                    archive,
+                ],
+                {},
+            )
+        ]
+    if no_build or archive_file:
+        base_run = [
+            "cargo",
+            "nextest",
+            "run",
+            "--archive-file",
+            archive,
+            "--workspace-remap",
+            ".",
+            "--no-fail-fast",
+        ]
+        query_fast = [*base_run, "-E", "binary_id(rizzdb-query::fast)"]
+        return [
+            ("nextest (slow tier, no-build)", [*base_run, "-E", PRE_NIGHTLY_SLOW_FILTER], {}),
+            (
+                "nextest (rizzdb-query::fast column, no-build)",
+                query_fast,
+                {"RIZZDB_STORAGE": "column"},
+            ),
+            (
+                "nextest (rizzdb-query::fast lsm-tiny, no-build)",
+                query_fast,
+                {"RIZZDB_LSM_TINY": "1"},
+            ),
+        ]
     query_fast = [
         "cargo",
         "nextest",
@@ -388,7 +440,12 @@ def steps(
     if pre_push:
         return pre_push_steps(caller_env)
     if pre_nightly:
-        return pre_nightly_steps(cargo_profile)
+        return pre_nightly_steps(
+            cargo_profile,
+            build_only=build_only,
+            no_build=no_build,
+            archive_file=archive_file,
+        )
     if differentials_only:
         label = (
             "nextest (build release differentials archive)"
@@ -572,12 +629,12 @@ def main(argv: list[str] | None = None) -> int:
     build_split.add_argument(
         "--build-only",
         action="store_true",
-        help="with --differentials: build the release differentials nextest archive without running",
+        help="with --differentials or --pre-nightly: build the nextest archive without running",
     )
     build_split.add_argument(
         "--no-build",
         action="store_true",
-        help="with --differentials: run from a prebuilt differentials archive without compiling",
+        help="with --differentials or --pre-nightly: run from a prebuilt archive without compiling",
     )
     parser.add_argument(
         "--cargo-profile",
@@ -587,14 +644,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--archive-file",
         metavar="PATH",
-        help="nextest archive path for --differentials (--build-only/--no-build) or storage modes",
+        help="nextest archive path for --differentials, --pre-nightly, or storage modes",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print planned steps without executing them"
     )
     args = parser.parse_args(argv)
-    if (args.build_only or args.no_build) and not args.differentials:
-        parser.error("--build-only and --no-build require --differentials")
+    if (args.build_only or args.no_build) and not (args.differentials or args.pre_nightly):
+        parser.error("--build-only and --no-build require --differentials or --pre-nightly")
 
     plan = steps(
         pre_push=args.pre_push,
