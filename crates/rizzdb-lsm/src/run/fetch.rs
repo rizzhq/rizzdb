@@ -23,8 +23,7 @@ enum ChunkMode {
     Cached,
     /// Structurally checked, not inserted (scans).
     Scan,
-    /// Fully checked, outside the cache and the counters (debug checks).
-    #[cfg(debug_assertions)]
+    /// Fully checked, outside the cache and the counters (verification and debug checks).
     Unaccounted,
 }
 
@@ -1086,7 +1085,6 @@ impl RunHandle {
                             self.chunk_for_scan_read_with(g, ChunkId::Sequences, false, index, dir)?
                                 .0
                         }
-                        #[cfg(debug_assertions)]
                         ChunkMode::Unaccounted => Arc::new(self.read_chunk_with(
                             g,
                             ChunkId::Sequences,
