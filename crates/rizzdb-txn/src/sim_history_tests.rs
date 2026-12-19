@@ -367,3 +367,243 @@ fn shuttle_sim_bank_history_reproduces_and_holds_its_oracles() {
         );
     }
 }
+
+fn swarm_table() -> TableDefInput {
+    TableDefInput {
+        name: "swarm_docs".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "cat".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "body".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            ColumnDef {
+                name: "meta".to_owned(),
+                data_type: DataType::Json,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn swarm_config(sim: &Arc<SimExecutor>, storage: RowStorage) -> EngineConfig {
+    EngineConfig {
+        row_storage: storage,
+        maintenance: Maintenance::Executor(sim.clone()),
+        clock: sim.clock(),
+        durable: DurableConfig {
+            segment_size: 2048,
+            preallocate: false,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            checkpoint_wal_bytes: 2 << 10,
+            max_open_runs: 4,
+            ..LsmConfig::tiny()
+        },
+        inline_value_threshold: 48,
+        write_set_spill_bytes: 256,
+        gc_interval: Duration::from_millis(50),
+        ..EngineConfig::default()
+    }
+}
+
+fn whole_engine_swarm_seed(seed: u64) -> crate::SimReport {
+    let storage = if seed % 2 == 0 {
+        RowStorage::Lsm
+    } else {
+        RowStorage::Column
+    };
+    SimExecutor::run(SimConfig::new(seed), move |sim| {
+        let vfs = SimVfs::new(seed);
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let engine = Arc::new(Engine::create(shared, swarm_config(sim, storage)).unwrap());
+        let (t, _) = engine.create_table(swarm_table()).unwrap();
+        let (_ord, _) = engine
+            .create_ordered_index("ix_swarm_cat", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let (_bm, _) = engine
+            .create_index("ix_swarm_cat_bm", t, ColumnId::new(1))
+            .unwrap();
+        let (_jbm, _) = engine
+            .create_json_bitmap_index("ix_swarm_jbm", t, ColumnId::new(3))
+            .unwrap();
+        let (_fts, _) = engine
+            .create_fulltext_index("ix_swarm_fts", t, vec![ColumnId::new(2)])
+            .unwrap();
+
+        let acked: Arc<Mutex<BTreeMap<i64, (i64, String)>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let backup_vfs = Arc::new(SimVfs::new(seed ^ 0xBACC_0001));
+        let backup_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Stage 1: concurrent writers (blobs, JSON, chunked batches, row locks, backup, GC).
+        let drivers: Vec<_> = (0..3usize)
+            .map(|d| {
+                let (sim, engine, acked, backup_vfs, backup_done) = (
+                    sim.clone(),
+                    engine.clone(),
+                    acked.clone(),
+                    backup_vfs.clone(),
+                    backup_done.clone(),
+                );
+                sim.clone().spawn_driver(move || {
+                    for step in 0..32usize {
+                        let key = i64::try_from(sim.random() % 10).unwrap();
+                        let cat = key % 4;
+                        let body = if step % 3 == 0 {
+                            format!("alpha blob-{d}-{step}-{}", "x".repeat(96))
+                        } else {
+                            format!("alpha short-{d}-{step}")
+                        };
+                        let meta =
+                            rizzdb_core::Json::parse(&format!(r#"{{"tag":"t{}","d":{d}}}"#, cat))
+                                .unwrap();
+                        let row = Row::new(vec![
+                            Value::Int64(key),
+                            Value::Int64(cat),
+                            Value::text(&body),
+                            Value::Json(meta),
+                        ]);
+
+                        let mut tx = engine.begin();
+                        let existing = match tx.get_by_pk(t, &[Value::Int64(key)]) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        if let Some((rid, _)) = existing {
+                            if step % 5 == 0 {
+                                let _ = tx.lock_row(
+                                    t,
+                                    rid,
+                                    rizzdb_core::LockMode::Exclusive,
+                                    rizzdb_core::LockWait::NoWait,
+                                );
+                            }
+                            if tx.update(t, rid, row).is_err() {
+                                continue;
+                            }
+                        } else if tx.insert(t, row).is_err() {
+                            continue;
+                        }
+                        if tx.commit().is_ok() {
+                            lock(&acked).insert(key, (cat, body));
+                        }
+                        if d == 0
+                            && step == 16
+                            && !backup_done.swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            let _ = engine.backup(backup_vfs.clone(), crate::BackupOptions {});
+                            sim.record("backup");
+                        }
+                        if step % 11 == 0 {
+                            let _ = engine.gc();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for d in drivers {
+            d.join().unwrap();
+        }
+
+        // Stage 2: brief fault injection window (swarm-selected transient fault), then clear all
+        // faults and verify liveness (engine recovers or continues and makes forward progress).
+        match seed % 3 {
+            0 => vfs.fail_writes(0.35),
+            1 => vfs.set_enospc(true),
+            _ => vfs.fail_syncs(0.35),
+        }
+        for step in 0..8usize {
+            let mut tx = engine.begin();
+            let key = 100 + i64::try_from(step).unwrap();
+            let row = Row::new(vec![
+                Value::Int64(key),
+                Value::Int64(1),
+                Value::text(&format!("alpha fault-{step}-{}", "y".repeat(80))),
+                Value::Json(rizzdb_core::Json::parse(r#"{"tag":"t1"}"#).unwrap()),
+            ]);
+            if tx.insert(t, row).is_ok() {
+                let _ = tx.commit();
+            }
+        }
+        // Disable all faults -> liveness recovery phase.
+        vfs.fail_writes(0.0);
+        vfs.fail_syncs(0.0);
+        vfs.set_enospc(false);
+
+        let was_poisoned = engine.poisoned();
+        drop(engine);
+
+        let recovered_vfs = if was_poisoned {
+            vfs.crash(seed ^ 0xFA01)
+        } else {
+            vfs
+        };
+        let live = Engine::open(Arc::new(recovered_vfs), swarm_config(sim, storage)).unwrap();
+        // Liveness assertion: after faults stop and clean/crash reopen, fresh commits, reads,
+        // checkpoint, and GC must all succeed.
+        let liveness_key = 999i64;
+        let mut ltx = live.begin();
+        ltx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(liveness_key),
+                Value::Int64(3),
+                Value::text(&format!("alpha liveness-ok-{}", "z".repeat(80))),
+                Value::Json(rizzdb_core::Json::parse(r#"{"tag":"live"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        ltx.commit().unwrap();
+        live.checkpoint().unwrap();
+        let _ = live.gc();
+
+        let ro = live.begin_read_only();
+        let found = ro.get_by_pk(t, &[Value::Int64(liveness_key)]).unwrap();
+        assert!(
+            found.is_some(),
+            "liveness commit not readable after post-fault recovery"
+        );
+        drop(ro);
+        drop(live);
+
+        // If online backup completed, verify it opens cleanly and is readable.
+        if backup_done.load(std::sync::atomic::Ordering::Acquire)
+            && !backup_vfs.list().unwrap().is_empty()
+        {
+            let b_eng = Engine::open(backup_vfs, swarm_config(sim, storage)).unwrap();
+            let bro = b_eng.begin_read_only();
+            let _ = bro.scan(t).unwrap();
+        }
+    })
+}
+
+#[test]
+fn shuttle_sim_whole_engine_swarm_faults_and_liveness() {
+    let mut seeds = rizzdb_seed::history_seeds(4);
+    seeds.truncate(if rizzdb_seed::env_seed().is_some() {
+        1
+    } else {
+        4
+    });
+    let shuttle = |test: &str| rizzdb_seed::shuttle_command("rizzdb-txn", test);
+    rizzdb_seed::for_seeds_reproducing(seeds, shuttle, |seed| {
+        let first = whole_engine_swarm_seed(seed);
+        assert_eq!(
+            first,
+            whole_engine_swarm_seed(seed),
+            "seed {seed}: whole-engine SimExecutor history must be deterministic"
+        );
+    });
+}

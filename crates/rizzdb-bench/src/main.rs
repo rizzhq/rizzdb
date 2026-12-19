@@ -162,6 +162,10 @@ const SUBCOMMANDS: &[(&str, &[&str])] = &[
         "recovery",
         &["--rows", "--storage", "--dirty-updates", "--runs"],
     ),
+    (
+        "sim",
+        &["--seeds", "--ops", "--first-seed", "--jobs", "--json"],
+    ),
 ];
 
 /// The flags read so far (`str_arg`, `flag`).
@@ -786,6 +790,31 @@ fn main() {
             }
         }
         Some("recovery") => recovery(),
+        Some("sim") => {
+            needs_verify("sim");
+            #[cfg(feature = "verify")]
+            {
+                let first_seed = str_arg("--first-seed")
+                    .map(|v| v.parse().expect("first-seed"))
+                    .or_else(rizzdb_bench::sim::env_seed)
+                    .unwrap_or(seed);
+                let opts = rizzdb_bench::sim::SimRunOptions {
+                    first_seed,
+                    seeds: usize::try_from(arg("--seeds", 10)).expect("seeds"),
+                    ops_per_seed: usize::try_from(arg("--ops", 100_000)).expect("ops"),
+                    jobs: usize::try_from(arg("--jobs", 0)).expect("jobs"),
+                };
+                let report = rizzdb_bench::sim::run_sweep(&opts);
+                if flag("--json") {
+                    println!("{}", report.render_json());
+                } else {
+                    print!("{}", report.render());
+                }
+                if report.failure.is_some() {
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => usage(),
     }
     // A flag the run read but `SUBCOMMANDS` does not list would be refused next time.

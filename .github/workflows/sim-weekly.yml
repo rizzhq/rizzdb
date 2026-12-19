@@ -1,0 +1,79 @@
+name: Whole-engine simulator (weekly)
+
+# Runs >= 10M deterministic whole-engine simulation operations weekly (100 seeds x 100,000 ops,
+# advancing `FIRST_SEED` across non-overlapping 100-seed windows by `github.run_number`) and on
+# manual `workflow_dispatch`.
+on:
+  schedule:
+    # Weekly Sunday off the hour (staggered from `nightly.yml` and `crash-campaign.yml`).
+    - cron: "23 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: "First seed (default: derived from run number)"
+        required: false
+        default: ""
+      seeds:
+        description: "Number of seeds to run"
+        required: false
+        default: "100"
+      ops:
+        description: "Operations per seed"
+        required: false
+        default: "100000"
+
+concurrency:
+  group: sim-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+
+permissions:
+  contents: read
+
+jobs:
+  sim-weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: mold
+      - name: Resolve first seed
+        env:
+          INPUT_FIRST_SEED: ${{ inputs.first_seed }}
+          INPUT_SEEDS: ${{ inputs.seeds }}
+          INPUT_OPS: ${{ inputs.ops }}
+        run: |
+          seeds="${INPUT_SEEDS:-100}"
+          ops="${INPUT_OPS:-100000}"
+          if [ -n "$INPUT_FIRST_SEED" ]; then
+            first_seed="$INPUT_FIRST_SEED"
+          else
+            first_seed=$(( (GITHUB_RUN_NUMBER - 1) * seeds + 1 ))
+          fi
+          echo "FIRST_SEED=$first_seed" >> "$GITHUB_ENV"
+          echo "SIM_SEEDS=$seeds" >> "$GITHUB_ENV"
+          echo "SIM_OPS=$ops" >> "$GITHUB_ENV"
+      - name: Build rizzdb-experiment (release-checked, verify)
+        run: cargo build --profile release-checked --features verify -p rizzdb-bench --bin rizzdb-experiment
+      - name: Run >= 10M-op whole-engine deterministic simulation sweep
+        run: |
+          mkdir -p target/sim-weekly
+          target/release-checked/rizzdb-experiment sim \
+            --first-seed "$FIRST_SEED" \
+            --seeds "$SIM_SEEDS" \
+            --ops "$SIM_OPS" \
+            --json | tee target/sim-weekly/summary.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: sim-weekly-${{ env.FIRST_SEED }}
+          path: target/sim-weekly/summary.json
+          if-no-files-found: warn

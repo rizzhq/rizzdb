@@ -19,7 +19,7 @@ pub use pool::{DEFAULT_TICK, PoolStats, WorkerPool};
 #[cfg(feature = "testing")]
 pub use seeded::SeededExecutor;
 #[cfg(all(shuttle, not(loom), feature = "testing"))]
-pub use sim::{SimConfig, SimExecutor, SimReport, SimTime};
+pub use sim::{SimConfig, SimExecutor, SimNetwork, SimNodeId, SimPacket, SimReport, SimTime};
 
 /// Result of one task step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

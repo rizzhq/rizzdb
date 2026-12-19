@@ -42,7 +42,10 @@ impl Check {
         let (allowed, next) = match name {
             Some(n) if n.starts_with("wal-") => {
                 let next = match (op, state) {
-                    // A rollover renames a preallocated spare to the new segment.
+                    // `new_segment` replacing an existing segment syncs a temp WAL file first,
+                    // then renames it into place immediately before `sync_dir`.
+                    ("rename", Rollover::Armed) => Rollover::Armed,
+                    // A rollover creates a segment or renames an unsynced preallocated spare.
                     ("create" | "rename", _) => Rollover::Created,
                     ("append", Rollover::Created) => Rollover::Created,
                     ("sync" | "sync_data", Rollover::Created) => Rollover::Armed,

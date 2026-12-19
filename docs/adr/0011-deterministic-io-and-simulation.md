@@ -4,7 +4,7 @@ title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
-issues: [ISS-0017, ISS-zgnp, ISS-z1aa]
+issues: [ISS-0017, ISS-zgnp, ISS-z1aa, ISS-5twg]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -173,3 +173,23 @@ The seeded deterministic executor of the decision exists, under `--cfg shuttle` 
   every commit acknowledged before it, and the same seed gives the same fingerprint.
   `SeededExecutor` stays for tests that step tasks between foreground operations on one
   thread.
+
+### 2026-12-19, ISS-5twg
+
+- **Simulated network seam (`SimNetwork`):** `crates/rizzdb-txn/src/executor/sim.rs` adds
+  `SimNodeId`, `SimPacket`, and `SimNetwork` driven solely by `SimExecutor`'s clock and RNG
+  (unidirectional partitions, healing, probabilistic packet drop, and bounded delivery jitter),
+  giving future replication protocols (`ISS-0021`) a deterministic transport seam without adding
+  any OS sockets or threads.
+- **Whole-engine deterministic simulator (`rizzdb-experiment sim`):** `crates/rizzdb-bench/src/sim.rs`
+  (gated under `feature = "verify"`) drives the full `Engine` (`RowStorage::Lsm` and
+  `RowStorage::Column`, out-of-row `.blb` blobs + GC, ordered/bitmap/JSON/FTS indexes, chunked
+  transactions, row locks, online backup, clean reopen, and crash/restart) under swarm-style
+  per-seed feature and `SimVfs` fault mixes (`fail_writes`, `fail_syncs`, `ENOSPC`, torn-write
+  crashes, bit-rot detection probes), validating snapshot reads, range scans, and commits against
+  `rizzdb-model`, asserting post-fault liveness, and minimizing any failure via delta-debugging
+  into a compact operation log plus a one-line `RIZZDB_SEED=` reproducer.
+- **CI cadence & Shuttle expansion:** `rizzdb-txn` adds targeted `shuttle_` concurrency models for
+  blob GC vs. snapshots, chunked txns + row locks, run-metadata cache eviction, and a whole-engine
+  `SimExecutor` swarm + liveness scenario; `nightly.yml` runs `>= 1M` simulator ops per night and
+  `.github/workflows/sim-weekly.yml` runs `>= 10M` ops weekly across advancing seed windows.

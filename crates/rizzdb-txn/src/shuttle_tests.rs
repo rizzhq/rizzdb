@@ -754,3 +754,259 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         assert_eq!(cands2.len() as usize, expected_rows);
     });
 }
+
+fn items_table() -> TableDefInput {
+    TableDefInput {
+        name: "items".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+/// Concurrent out-of-row `.blb` blob overwrites + `checkpoint()` + `gc()` must never delete or
+/// corrupt a blob file still referenced by an active pinned snapshot (`ADR-0089`).
+#[test]
+fn shuttle_blob_gc_races_active_snapshots_and_reopen() {
+    check_pct("blob_gc_races_active_snapshots", 3, 20, || {
+        let vfs = SimVfs::new(0xB10B_6C01);
+        let cfg = EngineConfig {
+            inline_value_threshold: 32,
+            ..lsm_config(LsmConfig::tiny())
+        };
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+        let (tid, _) = engine.create_table(items_table()).unwrap();
+
+        let v0 = format!("v0-{}", "a".repeat(120));
+        let mut tx = engine.begin();
+        let rid = tx
+            .insert(tid, Row::new(vec![Value::Int64(1), Value::text(&v0)]))
+            .unwrap();
+        tx.commit().unwrap();
+        engine.checkpoint().unwrap();
+
+        // Pin a snapshot holding the v0 out-of-row blob across concurrent overwrites and GC.
+        let e_snap = Arc::clone(&engine);
+        let t_snap = thread::spawn(move || {
+            let ro = e_snap.begin_read_only();
+            let got = ro.get_by_pk(tid, &[Value::Int64(1)]).unwrap().unwrap().1;
+            let got2 = ro.scan(tid).unwrap();
+            assert_eq!(got2.len(), 1);
+            assert_eq!(got.values()[1], got2[0].1.values()[1]);
+        });
+        let e_w = Arc::clone(&engine);
+        let t_writer = thread::spawn(move || {
+            for rev in 1..=4usize {
+                let mut tx = e_w.begin();
+                let payload = format!("v{rev}-{}", "b".repeat(120));
+                if tx
+                    .update(
+                        tid,
+                        rid,
+                        Row::new(vec![Value::Int64(1), Value::text(&payload)]),
+                    )
+                    .is_ok()
+                {
+                    let _ = tx.commit();
+                }
+            }
+        });
+        let e_gc = Arc::clone(&engine);
+        let t_gc = thread::spawn(move || {
+            let _ = e_gc.checkpoint();
+            let _ = e_gc.gc();
+        });
+
+        t_snap.join().unwrap();
+        t_writer.join().unwrap();
+        t_gc.join().unwrap();
+
+        let expected = engine
+            .begin_read_only()
+            .get_by_pk(tid, &[Value::Int64(1)])
+            .unwrap()
+            .unwrap()
+            .1;
+        drop(engine);
+        let reopened = Engine::open(shared(&vfs), cfg).unwrap();
+        let got = reopened
+            .begin_read_only()
+            .get_by_pk(tid, &[Value::Int64(1)])
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(got, expected);
+    });
+}
+
+/// Concurrent chunked multi-row transactions (`write_set_spill_bytes = 256`) competing over
+/// explicit row locks (`ADR-0081`, `ADR-0082`) must never deadlock/corrupt and must survive crash.
+#[test]
+fn shuttle_chunked_txn_races_row_locks_and_crash() {
+    check_pct("chunked_txn_races_row_locks_and_crash", 3, 20, || {
+        let vfs = SimVfs::new(0xC40C_10CC);
+        let cfg = EngineConfig {
+            write_set_spill_bytes: 256,
+            durable: DurableConfig {
+                segment_size: 512,
+                preallocate: false,
+                ..DurableConfig::default()
+            },
+            ..lsm_config(LsmConfig::tiny())
+        };
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+        let (tid, _) = engine.create_table(items_table()).unwrap();
+        let mut rids = Vec::new();
+        {
+            let mut tx = engine.begin();
+            for k in 0..6i64 {
+                let id = tx
+                    .insert(tid, Row::new(vec![Value::Int64(k), Value::text("init")]))
+                    .unwrap();
+                rids.push((k, id));
+            }
+            tx.commit().unwrap();
+        }
+        let rids = Arc::new(rids);
+        let committed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut threads = Vec::new();
+        for w in 0..2usize {
+            let e = Arc::clone(&engine);
+            let rids = Arc::clone(&rids);
+            let committed = Arc::clone(&committed);
+            threads.push(thread::spawn(move || {
+                let mut tx = e.begin();
+                let mut locked = true;
+                for &(_, rid) in rids.iter() {
+                    match tx.lock_row(
+                        tid,
+                        rid,
+                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockWait::NoWait,
+                    ) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            locked = false;
+                            break;
+                        }
+                    }
+                }
+                if !locked {
+                    tx.abort();
+                    return;
+                }
+                for &(k, rid) in rids.iter() {
+                    let val = format!("w{w}-k{k}-{}", "z".repeat(90));
+                    if tx
+                        .update(tid, rid, Row::new(vec![Value::Int64(k), Value::text(&val)]))
+                        .is_err()
+                    {
+                        tx.abort();
+                        return;
+                    }
+                }
+                if tx.commit().is_ok() {
+                    committed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(committed.load(std::sync::atomic::Ordering::Acquire) >= 1);
+        let expected = engine.begin_read_only().scan(tid).unwrap();
+        drop(engine);
+
+        let crashed = vfs.crash(0x5EED_C40C);
+        let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+        let got = recovered.begin_read_only().scan(tid).unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+    });
+}
+
+/// Concurrent readers, writers, and compactions under `max_open_runs = 2` (forcing run-file and
+/// metadata cache eviction/reopen; `ADR-0043`) must always return exact committed rows.
+#[test]
+fn shuttle_run_metadata_cache_eviction_races_readers_and_compaction() {
+    check_pct("run_metadata_cache_eviction_races", 3, 20, || {
+        let vfs = SimVfs::new(0x09E1_E71C);
+        let cfg = lsm_config(LsmConfig {
+            max_open_runs: 2,
+            l0_trigger: 2,
+            ..LsmConfig::tiny()
+        });
+        let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+        let (tid, _) = engine.create_table(items_table()).unwrap();
+
+        for batch in 0..4i64 {
+            let mut tx = engine.begin();
+            for j in 0..4i64 {
+                let k = batch * 4 + j;
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(k),
+                        Value::text(&format!("seed-{k}-{}", "p".repeat(64))),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            engine.checkpoint().unwrap();
+        }
+
+        let e_r1 = Arc::clone(&engine);
+        let t_r1 = thread::spawn(move || {
+            let ro = e_r1.begin_read_only();
+            let rows = ro.scan(tid).unwrap();
+            assert!(rows.len() >= 16);
+            for k in 0..16i64 {
+                assert!(ro.get_by_pk(tid, &[Value::Int64(k)]).unwrap().is_some());
+            }
+        });
+        let e_w = Arc::clone(&engine);
+        let t_w = thread::spawn(move || {
+            for k in 16..22i64 {
+                let mut tx = e_w.begin();
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(k),
+                        Value::text(&format!("live-{k}-{}", "q".repeat(64))),
+                    ]),
+                )
+                .unwrap();
+                let _ = tx.commit();
+            }
+        });
+        let e_m = Arc::clone(&engine);
+        let t_m = thread::spawn(move || {
+            let _ = e_m.maintain_storage();
+            let _ = e_m.checkpoint();
+        });
+
+        t_r1.join().unwrap();
+        t_w.join().unwrap();
+        t_m.join().unwrap();
+
+        let ro = engine.begin_read_only();
+        for k in 0..22i64 {
+            assert!(
+                ro.get_by_pk(tid, &[Value::Int64(k)]).unwrap().is_some(),
+                "key {k} missing after max_open_runs=2 eviction + compaction race"
+            );
+        }
+    });
+}

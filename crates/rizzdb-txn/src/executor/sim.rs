@@ -652,6 +652,134 @@ impl Executor for SimExecutor {
     }
 }
 
+/// Logical node identifier on [`SimNetwork`] (replication seam for deterministic multi-node
+/// simulation; `ADR-0011`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SimNodeId(pub u16);
+
+/// One in-flight simulated network packet delivered at `deliver_at` on [`SimExecutor`]'s clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimPacket {
+    /// Sender node.
+    pub from: SimNodeId,
+    /// Destination node.
+    pub to: SimNodeId,
+    /// Simulated monotonic delivery time.
+    pub deliver_at: MonoTime,
+    /// Opaque framed payload bytes.
+    pub payload: Vec<u8>,
+}
+
+struct NetState {
+    queues: BTreeMap<SimNodeId, Vec<SimPacket>>,
+    partitions: std::collections::BTreeSet<(SimNodeId, SimNodeId)>,
+    drop_permille: u16,
+    base_delay: Duration,
+    max_jitter: Duration,
+}
+
+/// Deterministic in-memory simulated network attached to a [`SimExecutor`], giving future
+/// replication protocols a seeded transport with partitions, packet drops, and bounded jitter
+/// driven solely by `SimExecutor`'s clock and RNG (`ADR-0011`).
+pub struct SimNetwork {
+    sim: Arc<SimExecutor>,
+    state: Mutex<NetState>,
+}
+
+impl SimNetwork {
+    /// Creates a new simulated network driven by `sim`.
+    #[must_use]
+    pub fn new(sim: Arc<SimExecutor>) -> Self {
+        Self {
+            sim,
+            state: Mutex::new(NetState {
+                queues: BTreeMap::new(),
+                partitions: std::collections::BTreeSet::new(),
+                drop_permille: 0,
+                base_delay: Duration::from_millis(1),
+                max_jitter: Duration::from_millis(4),
+            }),
+        }
+    }
+
+    /// Configures packet-drop rate in permille (`0..=1000`) and delivery latency bounds.
+    pub fn configure(&self, drop_permille: u16, base_delay: Duration, max_jitter: Duration) {
+        let mut s = rizzdb_sync::sync::lock(&self.state);
+        s.drop_permille = drop_permille.min(1000);
+        s.base_delay = base_delay;
+        s.max_jitter = max_jitter;
+    }
+
+    /// Cuts unidirectional delivery from `from` to `to` until [`Self::heal`].
+    pub fn partition(&self, from: SimNodeId, to: SimNodeId) {
+        rizzdb_sync::sync::lock(&self.state)
+            .partitions
+            .insert((from, to));
+    }
+
+    /// Restores unidirectional delivery from `from` to `to`.
+    pub fn heal(&self, from: SimNodeId, to: SimNodeId) {
+        rizzdb_sync::sync::lock(&self.state)
+            .partitions
+            .remove(&(from, to));
+    }
+
+    /// Heals all active partitions and restores full connectivity.
+    pub fn heal_all(&self) {
+        rizzdb_sync::sync::lock(&self.state).partitions.clear();
+    }
+
+    /// Enqueues a packet from `from` to `to` unless partitioned or dropped by the seeded RNG.
+    /// Returns `true` if queued for delivery.
+    pub fn send(&self, from: SimNodeId, to: SimNodeId, payload: Vec<u8>) -> bool {
+        let mut s = rizzdb_sync::sync::lock(&self.state);
+        if s.partitions.contains(&(from, to)) {
+            self.sim.record("net_partition_drop");
+            return false;
+        }
+        if s.drop_permille > 0 && (self.sim.random() % 1000) < u64::from(s.drop_permille) {
+            self.sim.record("net_random_drop");
+            return false;
+        }
+        let jitter_ns = if s.max_jitter.is_zero() {
+            0
+        } else {
+            self.sim.random() % (s.max_jitter.as_nanos() as u64).max(1)
+        };
+        let delay = s.base_delay + Duration::from_nanos(jitter_ns);
+        let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        let deliver_at = MonoTime(self.sim.now().0.saturating_add(delay_ns));
+        s.queues.entry(to).or_default().push(SimPacket {
+            from,
+            to,
+            deliver_at,
+            payload,
+        });
+        true
+    }
+
+    /// Drains all packets addressed to `node` whose `deliver_at <= sim.now()`.
+    pub fn recv_due(&self, node: SimNodeId) -> Vec<SimPacket> {
+        let now = self.sim.now();
+        let mut s = rizzdb_sync::sync::lock(&self.state);
+        let Some(q) = s.queues.get_mut(&node) else {
+            return Vec::new();
+        };
+        let mut due = Vec::new();
+        let mut pending = Vec::new();
+        for pkt in q.drain(..) {
+            if pkt.deliver_at <= now {
+                due.push(pkt);
+            } else {
+                pending.push(pkt);
+            }
+        }
+        *q = pending;
+        due.sort_by_key(|p| p.deliver_at);
+        due
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -788,5 +916,55 @@ mod tests {
             );
             shuttle::thread::yield_now();
         });
+    }
+
+    #[test]
+    fn shuttle_sim_network_seam_delivers_and_heals_partitions() {
+        let report_a = SimExecutor::run(SimConfig::new(11), |sim| {
+            let net = SimNetwork::new(sim.clone());
+            let n1 = SimNodeId(1);
+            let n2 = SimNodeId(2);
+            net.configure(0, Duration::from_millis(5), Duration::from_millis(5));
+            assert!(net.send(n1, n2, b"hello".to_vec()));
+            assert!(
+                net.recv_due(n2).is_empty(),
+                "packet must respect min latency"
+            );
+            sim.sleep(Duration::from_millis(15));
+            let got = net.recv_due(n2);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].from, n1);
+            assert_eq!(got[0].payload, b"hello");
+
+            net.partition(n1, n2);
+            assert!(!net.send(n1, n2, b"dropped".to_vec()));
+            sim.sleep(Duration::from_millis(20));
+            assert!(net.recv_due(n2).is_empty());
+
+            net.heal(n1, n2);
+            assert!(net.send(n1, n2, b"healed".to_vec()));
+            sim.sleep(Duration::from_millis(15));
+            let after_heal = net.recv_due(n2);
+            assert_eq!(after_heal.len(), 1);
+            assert_eq!(after_heal[0].payload, b"healed");
+        });
+        let report_b = SimExecutor::run(SimConfig::new(11), |sim| {
+            let net = SimNetwork::new(sim.clone());
+            let n1 = SimNodeId(1);
+            let n2 = SimNodeId(2);
+            net.configure(0, Duration::from_millis(5), Duration::from_millis(5));
+            assert!(net.send(n1, n2, b"hello".to_vec()));
+            sim.sleep(Duration::from_millis(15));
+            assert_eq!(net.recv_due(n2).len(), 1);
+            net.partition(n1, n2);
+            assert!(!net.send(n1, n2, b"dropped".to_vec()));
+            sim.sleep(Duration::from_millis(20));
+            assert!(net.recv_due(n2).is_empty());
+            net.heal(n1, n2);
+            assert!(net.send(n1, n2, b"healed".to_vec()));
+            sim.sleep(Duration::from_millis(15));
+            assert_eq!(net.recv_due(n2).len(), 1);
+        });
+        assert_eq!(report_a, report_b);
     }
 }

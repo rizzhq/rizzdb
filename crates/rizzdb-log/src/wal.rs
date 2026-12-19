@@ -2163,9 +2163,22 @@ impl WalWriter {
             return Ok(());
         }
         let next = self.appended_through.next();
+        // If no committed record has been appended to the current segment yet (only untracked
+        // `KIND_TXN_CHUNK` / `KIND_TXN_ABORT` frames from aborted or in-flight chunked txns),
+        // every committed record `<= appended_through` is already in an earlier sealed segment.
+        // Sync any untracked frames in place rather than replacing the active segment (which
+        // shares `first_commit_ts == next` and may hold an in-flight chunked txn's chunks).
+        if next <= self.header.first_commit_ts {
+            if self.untracked_dirty {
+                self.sync_for_rollover().map_err(|_: Error| {
+                    self.shared.fail();
+                    Error::CommitOutcomeUnknown
+                })?;
+            }
+            return Ok(());
+        }
         let sealed = (|| {
-            self.shared
-                .sync(self.handle.as_ref(), self.appended_through)?;
+            self.sync_for_rollover()?;
             self.next_segment(next)
         })();
         sealed.map_err(|_: Error| {

@@ -25,6 +25,8 @@ pub mod otel_probe;
 pub mod peak;
 pub mod recovery;
 pub mod shadow;
+#[cfg(feature = "verify")]
+pub mod sim;
 pub mod standing;
 pub mod validation;
 pub mod workload;

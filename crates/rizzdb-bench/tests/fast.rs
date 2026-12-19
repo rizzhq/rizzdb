@@ -49,3 +49,14 @@ fn ltm_oracle_smoke() {
         report.failures
     );
 }
+
+#[test]
+fn whole_engine_sim_smoke() {
+    seed::for_each_seed(2, |s| {
+        let stats =
+            rizzdb_bench::sim::run_seed(s, 600).unwrap_or_else(|f| panic!("{}", f.render()));
+        assert_eq!(stats.ops, 600, "seed {s}: {stats:?}");
+        assert!(stats.commits > 0, "seed {s}: {stats:?}");
+        assert!(stats.liveness_ok, "seed {s}: {stats:?}");
+    });
+}
