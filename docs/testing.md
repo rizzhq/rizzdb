@@ -128,11 +128,11 @@ scripts/check-closeout.py --pre-push && git push origin HEAD:main   # a failing 
 
 # 3. Deeper local verification or full hosted matrix
 scripts/check-closeout.py --pre-nightly              # slow tier + rizzdb-query::fast in column & lsm-tiny (release-checked)
-scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
+scripts/check-closeout.py --differentials            # release [profile.differentials] oracles (or split with --build-only / --no-build)
 scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on rdeps(rizzdb-store), release-checked
 scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on rdeps(rizzdb-store), release-checked
 scripts/check-closeout.py                            # full local closeout matrix (incl. loom, shuttle, doctests, release)
-gh workflow run nightly.yml                          # hosted full matrix (recommended on 2-vCPU cloud devboxes)
+gh workflow run nightly.yml                          # hosted full matrix (watch with `scripts/watch-ci.py --workflow nightly.yml`)
 ```
 
 For targeted non-Rust checks:

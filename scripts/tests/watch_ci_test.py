@@ -563,5 +563,185 @@ class NightlyAndCodeAncestorTests(unittest.TestCase):
         self.assertIsNone(mod.nearest_code_ancestor("a", with_ci.__contains__, ["c", "e"]))
 
 
+class WorkflowAndRunIdTests(unittest.TestCase):
+    def test_format_jobs_table_formats_statuses_durations_and_steps(self) -> None:
+        jobs = [
+            {
+                "name": "build-artifacts",
+                "status": "completed",
+                "conclusion": "success",
+                "startedAt": "2026-12-19T10:00:00Z",
+                "completedAt": "2026-12-19T10:03:05Z",
+                "steps": [{"name": "build", "conclusion": "success"}],
+            },
+            {
+                "name": "macos-smoke",
+                "status": "completed",
+                "conclusion": "cancelled",
+                "steps": [],
+            },
+            {
+                "name": "macos-smoke-retry",
+                "status": "completed",
+                "conclusion": "skipped",
+                "steps": [],
+            },
+            {
+                "name": "full",
+                "status": "in_progress",
+                "conclusion": "",
+                "steps": [],
+            },
+            {
+                "name": "lsm-tiny",
+                "status": "completed",
+                "conclusion": "failure",
+                "startedAt": "2026-12-19T10:03:10Z",
+                "completedAt": "2026-12-19T10:03:55Z",
+                "steps": [{"name": "Run lsm-tiny", "conclusion": "failure"}],
+            },
+        ]
+        lines = mod.format_jobs_table(jobs)
+        self.assertEqual(
+            lines,
+            [
+                "  [PASS] build-artifacts: success (3m05s)",
+                "  [WARN] macos-smoke: cancelled before any step ran (no runner?)",
+                "  [SKIP] macos-smoke-retry: skipped",
+                "  [WAIT] full: in_progress",
+                "  [FAIL] lsm-tiny: failure (45s) — failed steps: Run lsm-tiny",
+            ],
+        )
+
+    def test_watch_single_run_waits_for_completion_with_no_runner_warning(self) -> None:
+        fc = FakeClock()
+        polls = [
+            None,
+            make_run(
+                900,
+                "Nightly",
+                event="workflow_dispatch",
+                status="in_progress",
+                conclusion="",
+                head_sha="a" * 40,
+            ),
+            make_run(
+                900,
+                "Nightly",
+                event="workflow_dispatch",
+                status="completed",
+                conclusion="cancelled",
+                head_sha="a" * 40,
+            ),
+        ]
+        job_polls = [
+            [{"name": "full", "status": "in_progress", "conclusion": "", "steps": []}],
+            [
+                {"name": "full", "status": "completed", "conclusion": "success", "steps": []},
+                {
+                    "name": "macos-smoke",
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "steps": [],
+                },
+            ],
+        ]
+        p_idx = 0
+        j_idx = 0
+
+        def fetch_run() -> object:
+            nonlocal p_idx
+            out = polls[min(p_idx, len(polls) - 1)]
+            p_idx += 1
+            return out
+
+        def run_jobs(_rid: int) -> list[dict[str, object]]:
+            nonlocal j_idx
+            out = job_polls[min(j_idx, len(job_polls) - 1)]
+            j_idx += 1
+            return out
+
+        code, lines = mod.watch_single_run(
+            fetch_run=fetch_run,
+            run_jobs_fn=run_jobs,
+            log_fn=lambda _rid, _n: [],
+            target_label="nightly.yml",
+            interval=10.0,
+            appear_timeout=30.0,
+            clock=fc.clock,
+            sleep=fc.sleep,
+        )
+        self.assertEqual(code, 0)
+        joined = "\n".join(lines)
+        self.assertIn("[PASS] full: success", joined)
+        self.assertIn("[WARN] macos-smoke:", joined)
+        self.assertIn("passed (1/2 jobs) (1 no-runner warning(s))", joined)
+
+    def test_watch_single_run_fails_fast_on_failed_job_and_supports_once(self) -> None:
+        fc = FakeClock()
+        running = make_run(
+            901,
+            "Nightly",
+            event="workflow_dispatch",
+            status="in_progress",
+            conclusion="",
+            head_sha="b" * 40,
+        )
+        jobs = [
+            {
+                "name": "build-artifacts",
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [],
+            },
+            {
+                "name": "differentials",
+                "status": "completed",
+                "conclusion": "failure",
+                "steps": [{"name": "Run differentials", "conclusion": "failure"}],
+            },
+            {"name": "full", "status": "in_progress", "conclusion": "", "steps": []},
+        ]
+        code_once, lines_once = mod.watch_single_run(
+            fetch_run=lambda: running,
+            run_jobs_fn=lambda _rid: jobs,
+            log_fn=lambda _rid, _n: ["should not fetch"],
+            target_label="run 901",
+            once=True,
+            clock=fc.clock,
+            sleep=fc.sleep,
+        )
+        self.assertEqual(code_once, 4)
+        self.assertIn("still running (1 job(s) active)", "\n".join(lines_once))
+
+        code, lines = mod.watch_single_run(
+            fetch_run=lambda: running,
+            run_jobs_fn=lambda _rid: jobs,
+            log_fn=lambda _rid, _n: ["assertion failed in diff"],
+            target_label="run 901",
+            clock=fc.clock,
+            sleep=fc.sleep,
+        )
+        self.assertEqual(code, 1)
+        joined = "\n".join(lines)
+        self.assertIn("[FAIL] differentials: failure", joined)
+        self.assertIn("assertion failed in diff", joined)
+
+    def test_parser_accepts_workflow_and_run_id_mutually_exclusively(self) -> None:
+        p = mod.build_parser()
+        args = p.parse_args(["--workflow", "nightly.yml", "--branch", "main", "--once"])
+        self.assertEqual(args.workflow, "nightly.yml")
+        self.assertEqual(args.branch, "main")
+        self.assertIsNone(args.run_id)
+        self.assertTrue(args.once)
+
+        args2 = p.parse_args(["--run-id", "50459217041"])
+        self.assertEqual(args2.run_id, 50459217041)
+        self.assertIsNone(args2.workflow)
+
+        with self.assertRaises(SystemExit):
+            p.parse_args(["--workflow", "nightly.yml", "--run-id", "123"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -355,6 +355,37 @@ class GhCli:
             return []
         return parse_runs(data)
 
+    def list_workflow_runs(
+        self, workflow: str, *, branch: str = "main", limit: int = 10
+    ) -> list[WorkflowRun]:
+        cmd = self._base(
+            "run",
+            "list",
+            "--workflow",
+            workflow,
+            "--branch",
+            branch,
+            "--limit",
+            str(limit),
+            "--json",
+            RUN_FIELDS,
+        )
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"gh run list --workflow {workflow} failed: {detail}")
+        data = json.loads(proc.stdout or "[]")
+        return parse_runs(data)
+
+    def view_run(self, run_id: int) -> WorkflowRun:
+        cmd = self._base("run", "view", str(run_id), "--json", RUN_FIELDS)
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"gh run view {run_id} failed: {detail}")
+        payload = json.loads(proc.stdout or "{}")
+        return parse_runs([payload])[0]
+
     def latest_nightly(self) -> WorkflowRun | None:
         cmd = self._base(
             "run",
@@ -464,6 +495,57 @@ class GhCli:
             if attempt == 0:
                 self._sleep(2.0)
         return []
+
+
+def format_duration(started_at: str, completed_at: str) -> str:
+    t0 = parse_iso_timestamp(started_at)
+    t1 = parse_iso_timestamp(completed_at)
+    if t0 is None or t1 is None or t1 < t0:
+        return ""
+    secs = round(t1 - t0)
+    if secs < 60:
+        return f"{secs}s"
+    return f"{secs // 60}m{secs % 60:02d}s"
+
+
+def format_jobs_table(jobs: list[dict[str, Any]]) -> list[str]:
+    """Format a compact per-job status summary for a workflow run."""
+    lines: list[str] = []
+    for job in jobs:
+        name = str(job.get("name") or "unknown")
+        status = str(job.get("status") or "")
+        conclusion = str(job.get("conclusion") or "")
+        dur = format_duration(str(job.get("startedAt") or ""), str(job.get("completedAt") or ""))
+        dur_suffix = f" ({dur})" if dur else ""
+        if status != "completed":
+            lines.append(f"  [WAIT] {name}: {status or 'pending'}")
+            continue
+        if conclusion == "skipped":
+            lines.append(f"  [SKIP] {name}: skipped")
+            continue
+        if conclusion in PASS_CONCLUSIONS:
+            lines.append(f"  [PASS] {name}: {conclusion}{dur_suffix}")
+            continue
+        if conclusion in CANCEL_CONCLUSIONS:
+            ran = [
+                st
+                for st in job.get("steps", [])
+                if str(st.get("conclusion") or "") not in ("", "skipped")
+            ]
+            if not ran:
+                lines.append(f"  [WARN] {name}: cancelled before any step ran (no runner?)")
+                continue
+            lines.append(f"  [FAIL] {name}: {conclusion} after starting{dur_suffix}")
+            continue
+        failed_steps = [
+            str(step.get("name") or "")
+            for step in job.get("steps", [])
+            if str(step.get("conclusion") or "") not in PASS_CONCLUSIONS
+            and str(step.get("conclusion") or "") != ""
+        ]
+        step_note = f" — failed steps: {', '.join(failed_steps)}" if failed_steps else ""
+        lines.append(f"  [FAIL] {name}: {conclusion}{dur_suffix}{step_note}")
+    return lines
 
 
 def format_summary(sha: str, runs: list[WorkflowRun]) -> list[str]:
@@ -652,12 +734,147 @@ def watch(
         sleep(max(0.0, step))
 
 
+def watch_single_run(
+    *,
+    fetch_run: Callable[[], WorkflowRun | None],
+    run_jobs_fn: Callable[[int], list[dict[str, Any]]],
+    log_fn: Callable[[int, int], list[str]],
+    target_label: str,
+    interval: float = 20.0,
+    appear_timeout: float = 60.0,
+    timeout: float = 1800.0,
+    wait_all: bool = False,
+    once: bool = False,
+    max_log_lines: int = 120,
+    max_gh_errors: int = 3,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[int, list[str]]:
+    """Watch one workflow run (by `--workflow` or `--run-id`) and print per-job status."""
+    start = clock()
+    consecutive_errors = 0
+
+    def header(run: WorkflowRun) -> list[str]:
+        outcome = run.conclusion if run.completed else run.status
+        sha_part = f", {run.head_sha[:7]}" if run.head_sha else ""
+        return [
+            (
+                f"watch-ci: {run.workflow_name or target_label} [{run.event}] "
+                f"(id={run.database_id}{sha_part}): {outcome} {run.url}"
+            )
+        ]
+
+    while True:
+        now = clock()
+        try:
+            run = fetch_run()
+            consecutive_errors = 0
+        except RuntimeError as exc:
+            consecutive_errors += 1
+            if once or consecutive_errors >= max_gh_errors:
+                return 2, [f"watch-ci: {exc}"]
+            if now - start >= timeout:
+                return 2, [f"watch-ci: timed out after {int(now - start)}s (last error: {exc})"]
+            sleep(min(interval, max(0.0, timeout - (now - start))))
+            continue
+
+        if run is None:
+            if once or (now - start) >= appear_timeout:
+                return 2, [f"watch-ci: no workflow run found for {target_label}"]
+        else:
+            jobs = run_jobs_fn(run.database_id)
+            failed_jobs, warnings = nightly_verdict(jobs)
+            if failed_jobs and (run.completed or not wait_all) and not once:
+                lines = header(run) + format_jobs_table(jobs)
+                lines.append("")
+                lines.append(
+                    f"FAILED: {run.workflow_name or target_label} "
+                    f"(id={run.database_id}, conclusion={run.conclusion or 'in_progress'})"
+                )
+                lines.append(f"  inspect: gh run view {run.database_id} --log-failed")
+                tail = log_fn(run.database_id, max_log_lines)
+                if tail:
+                    lines.append("  --- failed log tail ---")
+                    lines.extend(tail)
+                return 1, lines
+
+            if run.completed:
+                lines = header(run) + format_jobs_table(jobs)
+                if failed_jobs or (run.failed and not warnings):
+                    lines.append("")
+                    lines.append(
+                        f"FAILED: {run.workflow_name or target_label} "
+                        f"(id={run.database_id}, conclusion={run.conclusion})"
+                    )
+                    lines.append(f"  inspect: gh run view {run.database_id} --log-failed")
+                    tail = log_fn(run.database_id, max_log_lines)
+                    if tail:
+                        lines.append("  --- failed log tail ---")
+                        lines.extend(tail)
+                    return 1, lines
+                if run.cancelled and not warnings:
+                    lines.append(f"watch-ci: run {run.database_id} was cancelled")
+                    return 3, lines
+                passed = sum(1 for j in jobs if str(j.get("conclusion") or "") in PASS_CONCLUSIONS)
+                warn_note = f" ({len(warnings)} no-runner warning(s))" if warnings else ""
+                lines.append(
+                    f"watch-ci: {run.workflow_name or target_label} passed "
+                    f"({passed}/{len(jobs)} jobs){warn_note}"
+                    if jobs
+                    else f"watch-ci: {run.workflow_name or target_label} passed"
+                )
+                return 0, lines
+
+            if once:
+                lines = header(run) + format_jobs_table(jobs)
+                running = sum(1 for j in jobs if str(j.get("status") or "") != "completed")
+                lines.append(
+                    f"watch-ci: run {run.database_id} still running ({running} job(s) active)"
+                )
+                return 4, lines
+
+        elapsed = clock() - start
+        if elapsed >= timeout:
+            lines = (header(run) + format_jobs_table(run_jobs_fn(run.database_id))) if run else []
+            lines.append(f"watch-ci: timed out after {int(elapsed)}s watching {target_label}")
+            return 2, lines
+
+        remaining = timeout - elapsed
+        step = min(interval, remaining)
+        if run is None:
+            step = min(step, max(1.0, appear_timeout - elapsed))
+        sleep(max(0.0, step))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Wait for push-triggered GitHub Actions workflows (including Deploy demo) for a commit."
+        description=(
+            "Wait for push-triggered GitHub Actions workflows (including Deploy demo) for a commit, "
+            "or watch a specific workflow (`--workflow`) or run (`--run-id`)."
+        )
     )
     p.add_argument(
-        "commit", nargs="?", default="HEAD", help="Git ref or 40-char SHA to watch (default: HEAD)."
+        "commit",
+        nargs="?",
+        default=None,
+        help="Git ref or 40-char SHA to watch (default: HEAD in commit mode; optional filter with --workflow).",
+    )
+    target = p.add_mutually_exclusive_group()
+    target.add_argument(
+        "--workflow",
+        default=None,
+        help="Watch the latest run of this workflow (e.g. nightly.yml) with per-job status.",
+    )
+    target.add_argument(
+        "--run-id",
+        type=int,
+        default=None,
+        help="Watch a specific GitHub Actions run ID with per-job status.",
+    )
+    p.add_argument(
+        "--branch",
+        default="main",
+        help="Branch filter for --workflow (default: main).",
     )
     p.add_argument(
         "--interval", type=float, default=20.0, help="Poll interval in seconds (default: 20)."
@@ -683,7 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--wait-all",
         action="store_true",
-        help="Wait for remaining workflows even after one fails (default: fail fast).",
+        help="Wait for remaining workflows/jobs even after one fails (default: fail fast).",
     )
     p.add_argument(
         "--once",
@@ -715,25 +932,79 @@ def main(argv: list[str] | None = None) -> int:
     if shutil.which("gh") is None:
         print("watch-ci: 'gh' CLI is not installed or not on PATH", file=sys.stderr)
         return 2
-    try:
-        sha = resolve_commit(args.commit)
-    except RuntimeError as exc:
-        print(f"watch-ci: {exc}", file=sys.stderr)
-        return 2
 
     gh = GhCli(repo=args.repo)
-    code, lines = watch_commit(sha, gh, args)
-    if code == 0 and not args.once:
-        parent = nearest_code_ancestor(sha, gh.has_code_run, ancestors_of(sha))
-        if parent is not None:
-            lines.append(
-                f"watch-ci: {sha[:7]} ran no {CODE_WORKFLOW}; watching code commit {parent[:7]}"
-            )
-            code, more = watch_commit(parent, gh, args)
+    if args.run_id is not None:
+        run_id = args.run_id
+        code, lines = watch_single_run(
+            fetch_run=lambda: gh.view_run(run_id),
+            run_jobs_fn=gh.run_jobs,
+            log_fn=gh.failed_log_tail,
+            target_label=f"run {run_id}",
+            interval=args.interval,
+            appear_timeout=args.appear_timeout,
+            timeout=args.timeout,
+            wait_all=args.wait_all,
+            once=args.once,
+            max_log_lines=args.max_log_lines,
+        )
+    elif args.workflow is not None:
+        filter_sha: str | None = None
+        if args.commit is not None:
+            try:
+                filter_sha = resolve_commit(args.commit)
+            except RuntimeError as exc:
+                print(f"watch-ci: {exc}", file=sys.stderr)
+                return 2
+        workflow = args.workflow
+        branch = args.branch
+        pinned_id: int | None = None
+
+        def fetch_workflow_run() -> WorkflowRun | None:
+            nonlocal pinned_id
+            if pinned_id is not None:
+                return gh.view_run(pinned_id)
+            runs = gh.list_workflow_runs(workflow, branch=branch)
+            if filter_sha is not None:
+                runs = [r for r in runs if r.head_sha.lower() == filter_sha.lower()]
+            if not runs:
+                return None
+            chosen = max(runs, key=lambda r: (r.database_id, r.created_at))
+            pinned_id = chosen.database_id
+            return chosen
+
+        label = f"{workflow} ({filter_sha[:7]})" if filter_sha else workflow
+        code, lines = watch_single_run(
+            fetch_run=fetch_workflow_run,
+            run_jobs_fn=gh.run_jobs,
+            log_fn=gh.failed_log_tail,
+            target_label=label,
+            interval=args.interval,
+            appear_timeout=args.appear_timeout,
+            timeout=args.timeout,
+            wait_all=args.wait_all,
+            once=args.once,
+            max_log_lines=args.max_log_lines,
+        )
+    else:
+        try:
+            sha = resolve_commit(args.commit or "HEAD")
+        except RuntimeError as exc:
+            print(f"watch-ci: {exc}", file=sys.stderr)
+            return 2
+
+        code, lines = watch_commit(sha, gh, args)
+        if code == 0 and not args.once:
+            parent = nearest_code_ancestor(sha, gh.has_code_run, ancestors_of(sha))
+            if parent is not None:
+                lines.append(
+                    f"watch-ci: {sha[:7]} ran no {CODE_WORKFLOW}; watching code commit {parent[:7]}"
+                )
+                code, more = watch_commit(parent, gh, args)
+                lines.extend(more)
+        if code == 0 and not args.no_nightly:
+            code, more = check_nightly(gh, args.max_log_lines)
             lines.extend(more)
-    if code == 0 and not args.no_nightly:
-        code, more = check_nightly(gh, args.max_log_lines)
-        lines.extend(more)
     stream = sys.stdout if code == 0 else sys.stderr
     for line in lines:
         print(line, file=stream)

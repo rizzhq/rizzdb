@@ -55,6 +55,7 @@ DIFFERENTIAL_CRATES = (
     "rizzdb-store",
     "rizzdb-txn",
 )
+DIFFERENTIALS_ARCHIVE = "target/differentials-tests.tar.zst"
 
 # Crates whose `loom_` tests `nightly.yml` runs under `--cfg loom`.
 LOOM_CRATES = ("rizzdb-log", "rizzdb-store", "rizzdb-txn", "rizzdb-lsm", "rizzdb-index")
@@ -97,23 +98,36 @@ def ci_nextest_cmd() -> list[str]:
     return cmd
 
 
-def differentials_cmd() -> list[str]:
-    """Return the release `[profile.differentials]` nextest command."""
-    cmd = ["cargo", "nextest", "run"]
-    for pkg in DIFFERENTIAL_CRATES:
-        cmd.extend(["-p", pkg])
-    cmd.extend(
-        [
-            "--lib",
-            "--test",
-            "diff",
-            "--test",
-            "column_scan",
-            "--release",
+def differentials_cmd(
+    *,
+    build_only: bool = False,
+    no_build: bool = False,
+    archive_file: str | None = None,
+) -> list[str]:
+    """Return the release `[profile.differentials]` build, archive, or run command."""
+    if build_only and no_build:
+        raise ValueError("build_only and no_build are mutually exclusive")
+    if no_build or (archive_file and not build_only):
+        archive = archive_file or DIFFERENTIALS_ARCHIVE
+        return [
+            "cargo",
+            "nextest",
+            "run",
+            "--archive-file",
+            archive,
+            "--workspace-remap",
+            ".",
             "--profile",
             "differentials",
         ]
-    )
+    cmd = ["cargo", "nextest", "archive" if build_only else "run"]
+    for pkg in DIFFERENTIAL_CRATES:
+        cmd.extend(["-p", pkg])
+    cmd.extend(["--lib", "--test", "diff", "--test", "column_scan", "--release"])
+    if build_only:
+        cmd.extend(["--archive-file", archive_file or DIFFERENTIALS_ARCHIVE])
+    else:
+        cmd.extend(["--profile", "differentials"])
     return cmd
 
 
@@ -344,6 +358,8 @@ def steps(
     differentials_only: bool = False,
     lsm_tiny_only: bool = False,
     storage_column_only: bool = False,
+    build_only: bool = False,
+    no_build: bool = False,
     cargo_profile: str | None = None,
     archive_file: str | None = None,
     base_env: Mapping[str, str] | None = None,
@@ -355,7 +371,22 @@ def steps(
     if pre_nightly:
         return pre_nightly_steps(cargo_profile)
     if differentials_only:
-        return [("nextest (release differentials)", differentials_cmd(), {})]
+        label = (
+            "nextest (build release differentials archive)"
+            if build_only
+            else "nextest (release differentials, no-build)"
+            if (no_build or archive_file)
+            else "nextest (release differentials)"
+        )
+        return [
+            (
+                label,
+                differentials_cmd(
+                    build_only=build_only, no_build=no_build, archive_file=archive_file
+                ),
+                {},
+            )
+        ]
     if lsm_tiny_only:
         return [
             (
@@ -517,6 +548,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run RIZZDB_STORAGE=column on storage-dependent crates",
     )
+    build_split = parser.add_mutually_exclusive_group()
+    build_split.add_argument(
+        "--build-only",
+        action="store_true",
+        help="with --differentials: build the release differentials nextest archive without running",
+    )
+    build_split.add_argument(
+        "--no-build",
+        action="store_true",
+        help="with --differentials: run from a prebuilt differentials archive without compiling",
+    )
     parser.add_argument(
         "--cargo-profile",
         metavar="PROFILE",
@@ -525,12 +567,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--archive-file",
         metavar="PATH",
-        help="prebuilt `cargo nextest archive` tarball for --lsm-tiny / --storage-column",
+        help="nextest archive path for --differentials (--build-only/--no-build) or storage modes",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print planned steps without executing them"
     )
     args = parser.parse_args(argv)
+    if (args.build_only or args.no_build) and not args.differentials:
+        parser.error("--build-only and --no-build require --differentials")
 
     plan = steps(
         pre_push=args.pre_push,
@@ -538,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
         differentials_only=args.differentials,
         lsm_tiny_only=args.lsm_tiny,
         storage_column_only=args.storage_column,
+        build_only=args.build_only,
+        no_build=args.no_build,
         cargo_profile=args.cargo_profile,
         archive_file=args.archive_file,
         base_env=os.environ,
