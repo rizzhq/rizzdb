@@ -1,8 +1,9 @@
 ---
 id: MS-0031
 title: "Developer tooling, CI ergonomics, and static guardrails"
-status: in-review
+status: done
 created: 2026-12-14
+closed: 2026-12-19
 ---
 
 # MS-0031 — Developer tooling, CI ergonomics, and static guardrails

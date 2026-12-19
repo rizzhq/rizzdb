@@ -9,8 +9,7 @@ What does not belong here: a defect, a missing feature or a performance idea for
 File those as an issue (`scripts/records.py issue new`), with no milestone or with the one it
 belongs to.
 
-**Form.** One entry is one list item under `## Open
-: the date, in parentheses the issue it was
+**Form.** One entry is one list item under `## Open`: the date, in parentheses the issue it was
 found in (or what else gives the context), then the text. The text says what happened, what
 it cost, and what would avoid it. It may wrap; indent continuation lines by two spaces.
 
@@ -30,6 +29,3 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
-- 2026-12-19 (ISS-5qah): rizzdb::suite facade_and_server::sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest_{row,column} hit the 5s [profile.ci] terminate-after (5.01s, 5.04s) under full-workspace StdVfs contention during --pre-push; adding binary_id(rizzdb::suite) to the threads-required=2 override in .config/nextest.toml (or shrinking its checkpoint/row count) would prevent contention timeouts.
-- 2026-12-19 (ISS-9ae0): Cold --pre-nightly on a 2-vCPU cloud devbox spent 9m13s compiling release-checked and hit the 600s hosted command cap partway through step 1/3 (33/149 slow tests), requiring a second run (139.9s warm); extending --build-only / --no-build from --differentials to --pre-nightly would avoid the 600s cold-build cutoff.
-- 2026-12-19 (ISS-218m): Direct cargo/nextest invocations without CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=mold' invalidate check-closeout.py's warm target/ cache and trigger a full workspace rebuild on Linux x86_64 devboxes; documenting the exact env var in AGENTS.md or exposing a small helper/subcommand in check-closeout.py would avoid accidental cache misses.

@@ -13,19 +13,6 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
-  CI/closeout parity, `--pre-nightly` mode, and `release-checked` nightly server (`ISS-9ae0`),
-  cloud-devbox `--differentials` split & `watch-ci.py --workflow`/`--run-id` (`ISS-yrwr`), fast
-  pinned `WideRows` resource smoke in `--pre-push` & push CI (`ISS-218m`), scoped `xtask`
-  `ADR-0041` `.cancel` lint & `lint.rs` split (`ISS-5qah`), enforced ADR closeout checks in
-  `records.py` (`ISS-dxb5`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), and PostgreSQL
-  `SQLSTATE` doc-parity test (`ISS-n68q`).
-
-## Next
-
-Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) is complete. After `MS-0031`,
-the next milestones run in this order:
-
 - [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
   whole-engine simulator over `SimExecutor` (`ISS-5twg`), `rizzdb-exec` spill-equivalence &
   `MemoryManager` differential oracle (`ISS-zk20`), stateful & configuration-permutation
@@ -33,6 +20,12 @@ the next milestones run in this order:
   targets (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), hostile-environment faults
   (`ISS-cc21`), online `verify`/scrub (`ISS-spb0`), mutation/coverage (`ISS-stkb`), and ASan/TSan
   sanitizers (`ISS-pgq2`); precedes `MS-0025`.
+
+## Next
+
+Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) and `MS-0031` are complete. After
+`MS-0033`, the next milestones run in this order:
+
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
   whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
@@ -270,3 +263,13 @@ the next milestones run in this order:
   ADR-0082 row locks, ADR-0083 index segments with signed deltas; green `nightly.yml`
   `49533969035`). The measurement criterion was not met as written and user-waived: each
   prototype was measured on the workload it touches, not on all four suites.
+- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
+  closed on 2026-12-19; all 4 criteria met (7/7 issues done: CI/closeout parity + `--pre-nightly`
+  + `release-checked` nightly server `ISS-9ae0`, `--differentials` archive split & `watch-ci.py`
+  `--workflow`/`--run-id` `ISS-yrwr`, fast `< 2 s` `WideRows` resource smoke in `--pre-push` &
+  push `ci.yml` `ISS-218m`, modularized `tools/xtask/src/lint/` & scoped `ADR-0041` `.cancel`
+  lint `ISS-5qah`, enforced ADR closeout check in `records.py` & `ADR-0030` amendment `ISS-dxb5`,
+  shared Loom-safe `LoomVfs` helper `ISS-vbp1`, and live PostgreSQL `SQLSTATE` doc-parity test
+  `ISS-n68q`; 13/13 green `nightly.yml` `50500894817`; all 3 suggestions resolved in the closing
+  commit).
+

@@ -1,7 +1,7 @@
 ---
 id: MS-0033
 title: "Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing"
-status: planned
+status: active
 created: 2026-12-14
 ---
 
@@ -42,21 +42,38 @@ oracles to production-critical verification practices, before `MS-0025` replicat
 
 ## Exit criteria
 
-To be finalized with the user before activating `MS-0033`. Draft proposal:
+1. **Whole-engine simulator (`ISS-5twg`):** The whole-engine simulator runs >= 1M operations per
+   nightly sweep and >= 10M per weekly scheduled GH Actions sweep with 0 unexplained failures; every
+   failure reproduces from one `RIZZDB_SEED=`.
+2. **Spill-equivalence & `MemoryManager` oracle (`ISS-zk20`):** Spill-equivalence differential
+   oracle passes uncapped in `nightly.yml` with 0 result mismatches, 0 leaked spill files, and 0
+   leaked `MemoryManager` reservations.
+3. **Stateful, metamorphic, and injected-defect check (`ISS-fv1n`, `ISS-5twg`, `ISS-zk20`):**
+   >= 8 of 10 deliberately seeded durability/MVCC/spill bugs are caught by the simulator, stateful,
+   or spill-equivalence tests within the nightly budget.
+4. **Continuous fuzzing (`ISS-m21t`):** All fuzz targets (including `.blb`, spill, enriched
+   manifest, and structure-aware SQL) run in scheduled weekly sharded coverage-guided fuzzing with
+   0 open crashes.
+5. **Real-filesystem crash validation (`ISS-aysw`):** 0 lost acknowledged commits across >= 1,000
+   LazyFS/`kill -9` cycles, with documented `fsync`-failure behavior.
+6. **Hostile environments & online verification (`ISS-cc21`, `ISS-spb0`):** Hostile-environment
+   fault tests pass deterministically, and online read-only `verify` + background scrub detect
+   seeded corruption across manifest, `.run`, segmented indexes, `.blb`, and PK unique indexes
+   with 0 false positives.
+7. **Test strength & sanitizers (`ISS-stkb`, `ISS-pgq2`):** Mutation kill rate and branch coverage
+   of `rizzdb-log`, `rizzdb-txn`, `rizzdb-lsm`, `rizzdb-store`, and `rizzdb-exec` spill/recovery
+   recorded as a baseline with surviving recovery mutants triaged; ASan and TSan jobs green in
+   `nightly.yml`.
 
-- The whole-engine simulator runs >= 1M operations per nightly sweep and >= 10M per weekly
-  scheduled GH Actions sweep with 0 unexplained failures; every failure reproduces from one
-  `RIZZDB_SEED=`.
-- Spill-equivalence differential oracle passes uncapped in `nightly.yml` with 0 result mismatches,
-  0 leaked spill files, and 0 leaked `MemoryManager` reservations.
-- Injected-defect check: >= 8 of 10 deliberately seeded durability/MVCC/spill bugs are caught by
-  the simulator, stateful, or spill-equivalence tests within the nightly budget.
-- All fuzz targets (including `.blb`, spill, enriched manifest, and structure-aware SQL) run in
-  scheduled weekly sharded coverage-guided fuzzing with 0 open crashes.
-- Real-filesystem crash job: 0 lost acknowledged commits across >= 1,000 LazyFS/`kill -9` cycles.
-- Mutation kill rate and branch coverage of `rizzdb-log`, `rizzdb-txn`, `rizzdb-lsm`,
-  `rizzdb-store`, and `rizzdb-exec` spill/recovery recorded as a baseline, with surviving recovery
-  mutants triaged; ASan and TSan jobs green in `nightly.yml`.
+## Protocol
+
+- Every issue closes through `scripts/check-closeout.py --pre-push`, push to `main`, and
+  background `scripts/watch-ci.py` (plus `scripts/check-scripts.py` whenever `scripts/` changes,
+  and `--differentials` / `--cfg shuttle` / sanitizer verification where applicable).
+- Any real engine defect surfaced by a new oracle or fuzzer is fixed with a minimized deterministic
+  regression test before closing the issue (or filed as `P0` if structural).
+- At milestone close, transition to `in-review` and run full hosted `nightly.yml` on the closing
+  commit (watched with `scripts/watch-ci.py --workflow nightly.yml`).
 
 ## Scope
 

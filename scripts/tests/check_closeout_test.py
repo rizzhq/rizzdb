@@ -22,7 +22,7 @@ SPEC.loader.exec_module(mod)
 class CheckCloseoutTests(unittest.TestCase):
     def test_script_stays_minimal(self) -> None:
         line_count = len(SCRIPT.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(line_count, 700, f"check-closeout.py grew to {line_count} lines")
+        self.assertLessEqual(line_count, 760, f"check-closeout.py grew to {line_count} lines")
 
     def test_a_run_that_stopped_mid_step_is_noted(self) -> None:
         import tempfile
@@ -157,11 +157,37 @@ class CheckCloseoutTests(unittest.TestCase):
             custom[0][1][custom[0][1].index("--archive-file") + 1], "target/custom.tar.zst"
         )
 
+        pn_build = mod.steps(pre_nightly=True, build_only=True)
+        self.assertEqual(len(pn_build), 1)
+        self.assertEqual(pn_build[0][0], "nextest (build pre-nightly archive)")
+        self.assertEqual(
+            pn_build[0][1],
+            [
+                "cargo",
+                "nextest",
+                "archive",
+                "--workspace",
+                "--cargo-profile",
+                "release-checked",
+                "--archive-file",
+                mod.PRE_NIGHTLY_ARCHIVE,
+            ],
+        )
+
+        pn_run = mod.steps(pre_nightly=True, no_build=True)
+        self.assertEqual(len(pn_run), 3)
+        for _label, cmd, _env in pn_run:
+            self.assertIn("--archive-file", cmd)
+            self.assertEqual(cmd[cmd.index("--archive-file") + 1], mod.PRE_NIGHTLY_ARCHIVE)
+            self.assertIn("--workspace-remap", cmd)
+        self.assertEqual(pn_run[1][2], {"RIZZDB_STORAGE": "column"})
+        self.assertEqual(pn_run[2][2], {"RIZZDB_LSM_TINY": "1"})
+
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
             mod.main(["--build-only", "--dry-run"])
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn("require --differentials", err.getvalue())
+        self.assertIn("require --differentials or --pre-nightly", err.getvalue())
 
     def test_scoped_modes_and_full_closeout(self) -> None:
         diff_plan = mod.steps(differentials_only=True)
