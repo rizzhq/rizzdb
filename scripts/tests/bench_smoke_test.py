@@ -90,6 +90,20 @@ class BenchSmokeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mod.sql_metrics([{"name": "explain_empty", "ms": [0.1], "rows": [["Rows: 0"]]}])
 
+        # Sub-10 us queries (e.g. 6.35 vs 6.65 us) must preserve sub-microsecond resolution so
+        # a small timing shift does not quantize across a 1 us step (+16.7%) and trip the 10% gate.
+        base_m, _, _ = mod.sql_metrics(
+            [{"name": "pk", "ms": [0.006342, 0.006351, 0.006360], "rows": [[1]]}]
+        )
+        cand_m, _, _ = mod.sql_metrics(
+            [{"name": "pk", "ms": [0.006640, 0.006650, 0.006660], "rows": [[1]]}]
+        )
+        self.assertAlmostEqual(base_m["sql/pk"], 0.006351, places=6)
+        self.assertAlmostEqual(cand_m["sql/pk"], 0.006650, places=6)
+        lines, failed = mod.compare({"metrics": base_m}, {"metrics": cand_m}, 10.0)
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertTrue(any("0.0064" in line and "0.0066" in line for line in lines), lines)
+
     def test_compare_flags_regressions_plan_and_row_changes(self) -> None:
         base = {
             "metrics": {"a": 1.0, "b": 1.0, "gone": 1.0},

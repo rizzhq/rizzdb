@@ -116,7 +116,7 @@ fn read(path: &str) -> Res<String> {
 }
 
 fn ms(d: Duration) -> f64 {
-    (d.as_secs_f64() * 1e6).round() / 1e3
+    (d.as_secs_f64() * 1e9).round() / 1e6
 }
 
 /// `--name value` pairs; a name may repeat.
@@ -677,6 +677,20 @@ mod tests {
                 .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
             "expected memory budget error, got: {}",
             lines[0]
+        );
+    }
+
+    #[test]
+    fn ms_preserves_sub_microsecond_resolution() {
+        assert_eq!(ms(Duration::from_nanos(6_342)), 0.006342);
+        assert_eq!(ms(Duration::from_nanos(6_789)), 0.006789);
+        assert_ne!(
+            ms(Duration::from_nanos(6_200)),
+            ms(Duration::from_nanos(6_400))
+        );
+        assert_eq!(
+            ms(Duration::from_millis(12) + Duration::from_nanos(345_678)),
+            12.345678
         );
     }
 }
