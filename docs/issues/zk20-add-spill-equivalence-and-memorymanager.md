@@ -1,11 +1,12 @@
 ---
 id: ISS-zk20
 title: "Add spill-equivalence and MemoryManager differential oracle for rizzdb-exec"
-status: planned
+status: done
 priority: P1
 milestone: MS-0033
 depends: []
 created: 2026-12-19
+closed: 2026-12-19
 ---
 
 # ISS-zk20 — Add spill-equivalence and MemoryManager differential oracle for rizzdb-exec
@@ -27,3 +28,29 @@ and once with a tight budget that forces every spilling operator to spill — an
 
 A fast deterministic smoke case runs in `[profile.ci]`, full seeded sweeps run in `tests/diff/`
 and `[profile.differentials]`, and failures reproduce from a single `RIZZDB_SEED=`.
+
+## Outcome
+
+- Added shared seeded harness `crates/rizzdb-query/tests/spill_oracle_harness/mod.rs` verifying
+  spill-vs-in-memory equivalence and `MemoryManager` accounting (`ADR-0080`, `ADR-0088`,
+  `ADR-0089`):
+  - Builds seeded multi-table datasets (`t_main`, `t_right`, `t_third`) with `NULL`s, skew,
+    negative/fractional `DECIMAL(12, 2)`, wide `TEXT` & `BYTEA` stored out-of-row in `.blb` files
+    (`inline_value_threshold = 128`, verified via `SimVfs::list()` after `CHECKPOINT`) across both
+    `RowStorage::Lsm` and `RowStorage::Column`.
+  - Executes randomized SQL queries across every spilling operator family (`ORDER BY` with
+    `NULLS FIRST/LAST` + `LIMIT`/`OFFSET`, `GROUP BY` with `COUNT(DISTINCT)`/`SUM`/`AVG`/`HAVING`,
+    `DISTINCT`, `UNION`/`UNION ALL`, 2-way `INNER`/`LEFT` Grace hash `JOIN`, 3-way `JOIN`, and
+    combined multi-operator pipelines) twice through `QueryMemoryPool::with_manager(...,
+    engine.memory_manager())`: once under a generous 256 MiB pool (asserting `SpillBytes == 0`)
+    and once under a tight pool (asserting every core operator family actually spills).
+  - Enforces strict zero-allocation row equality (including `NULL` ordering, deterministic
+    tie-breaking, and exact `Value::Decimal` scale), zero leaked `QueryMemoryPool` bytes, zero
+    leaked `MemoryManager(MemoryClass::Query)` bytes, and zero leftover `query-spill-*` files after
+    every statement, after mid-stream cancellation (`with_cancel_flag`), and after runtime
+    division-by-zero errors during spilling execution.
+- Wired deterministic sub-second CI smoke tests (`0.77 s` column, `0.95 s` row) in
+  `crates/rizzdb-query/tests/fast/spill_oracle_smoke.rs` and deep 12-seed sweeps (`12.2 s` in
+  `release-checked`) in `crates/rizzdb-query/tests/diff/spill_oracle.rs`, both reproducing any
+  failure via `RIZZDB_SEED=<seed>`.
+
