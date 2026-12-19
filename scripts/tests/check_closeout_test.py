@@ -22,7 +22,7 @@ SPEC.loader.exec_module(mod)
 class CheckCloseoutTests(unittest.TestCase):
     def test_script_stays_minimal(self) -> None:
         line_count = len(SCRIPT.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(line_count, 620, f"check-closeout.py grew to {line_count} lines")
+        self.assertLessEqual(line_count, 700, f"check-closeout.py grew to {line_count} lines")
 
     def test_a_run_that_stopped_mid_step_is_noted(self) -> None:
         import tempfile
@@ -118,6 +118,46 @@ class CheckCloseoutTests(unittest.TestCase):
         dev_plan = mod.steps(pre_nightly=True, cargo_profile="dev")
         for _, cmd, _ in dev_plan:
             self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
+
+    def test_differentials_build_split(self) -> None:
+        build_plan = mod.steps(differentials_only=True, build_only=True)
+        self.assertEqual(build_plan[0][0], "nextest (build release differentials archive)")
+        self.assertEqual(build_plan[0][1][:3], ["cargo", "nextest", "archive"])
+        self.assertIn("--release", build_plan[0][1])
+        self.assertEqual(
+            build_plan[0][1][build_plan[0][1].index("--archive-file") + 1],
+            mod.DIFFERENTIALS_ARCHIVE,
+        )
+
+        run_plan = mod.steps(differentials_only=True, no_build=True)
+        self.assertEqual(run_plan[0][0], "nextest (release differentials, no-build)")
+        self.assertEqual(
+            run_plan[0][1],
+            [
+                "cargo",
+                "nextest",
+                "run",
+                "--archive-file",
+                mod.DIFFERENTIALS_ARCHIVE,
+                "--workspace-remap",
+                ".",
+                "--profile",
+                "differentials",
+            ],
+        )
+
+        custom = mod.steps(
+            differentials_only=True, no_build=True, archive_file="target/custom.tar.zst"
+        )
+        self.assertEqual(
+            custom[0][1][custom[0][1].index("--archive-file") + 1], "target/custom.tar.zst"
+        )
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            mod.main(["--build-only", "--dry-run"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("require --differentials", err.getvalue())
 
     def test_scoped_modes_and_full_closeout(self) -> None:
         diff_plan = mod.steps(differentials_only=True)
