@@ -102,6 +102,13 @@ LIMIT 20;
   `ENOSPC`, torn writes, I/O errors) through the injectable `Vfs`, `Clock`, and `Executor` seams.
 - **Fuzzing & concurrency models:** `cargo-fuzz` harnesses across SQL, `pgwire`, and all on-disk
   decoders, plus `loom` and `shuttle` concurrency tests over production engine primitives.
+- **Online consistency checking & background scrubbing:** Read-only whole-database verification
+  (`rizzdb-server verify --data <dir>`, `VERIFY DATABASE` over `pgwire` with
+  `--allow-maintenance`, and `Database::verify`) checks manifest, WAL, `.run`, `.seg`, and `.blb`
+  checksums plus cross-structure invariants (PK/ordered/bitmap/JSON/FTS indexes and blob references)
+  with bounded memory; opt-in rate-limited background scrubbing (`--scrub-interval-secs`,
+  `--scrub-bytes-per-sec`, `DatabaseConfig::scrub`) reports latent corruption via logs and
+  `rizzdb_scrub_*` metrics.
 - **Memory safety:** Pure safe Rust across the engine (`#![deny(unsafe_code)]`).
 
 See [docs/testing.md](docs/testing.md) for test tiers, commands, and verification suites.

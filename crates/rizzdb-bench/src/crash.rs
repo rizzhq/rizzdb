@@ -47,7 +47,7 @@ use rizzdb_log::checkpoint::manifest_name;
 use rizzdb_log::files::file_name;
 use rizzdb_log::{DurableState, SimVfs, Vfs};
 use rizzdb_txn::testing::{ShadowValidator, manifest_contents};
-use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
+use rizzdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage, VerifyOptions};
 
 use crate::data::{ITEMS, Zipf, gen_row};
 use crate::shadow::{Change, Commit, change_of};
@@ -302,6 +302,20 @@ fn check_backup_restore(
             &restored,
             crash_seed ^ 0x5ca1_02ac,
         ));
+    let verify_report = restored
+        .verify(VerifyOptions::default())
+        .expect("backup restore verify");
+    assert!(
+        verify_report.is_ok(),
+        "backup restore verify findings: {:?}",
+        verify_report.findings
+    );
+    let scrub_report = restored.scrub_step().expect("backup restore scrub_step");
+    assert!(
+        scrub_report.is_ok(),
+        "backup restore scrub_step findings: {:?}",
+        scrub_report.findings
+    );
     stats.backups_restored += 1;
 }
 
@@ -2223,6 +2237,20 @@ fn crash_loop_inner(
             engine.checkpoint_stats().derived_mismatches,
             0,
             "re-persist"
+        );
+        let verify_report = engine
+            .verify(VerifyOptions::default())
+            .expect("post-crash verify");
+        assert!(
+            verify_report.is_ok(),
+            "post-crash verify findings: {:?}",
+            verify_report.findings
+        );
+        let scrub_report = engine.scrub_step().expect("post-crash scrub_step");
+        assert!(
+            scrub_report.is_ok(),
+            "post-crash scrub_step findings: {:?}",
+            scrub_report.findings
         );
         validator = ShadowValidator::attach_with_history(&engine).expect("validator");
         let recovered = engine.visible_ts();

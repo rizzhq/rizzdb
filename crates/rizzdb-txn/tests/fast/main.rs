@@ -39,3 +39,4 @@ mod stateful_sequence;
 mod storage_policy;
 mod touched_apply;
 mod transactional_ddl;
+mod verify_scrub;

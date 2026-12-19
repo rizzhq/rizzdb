@@ -314,12 +314,39 @@ pub struct EngineConfig {
     /// Byte threshold above which non-key `Text`, `Json`, and `Bytes` values are stored out-of-row
     /// in `.blb` blob files (default `4 KiB`; ADR-0089).
     pub inline_value_threshold: usize,
+    /// Rate-limited background checksum scrubbing configuration (disabled by default; enable in
+    /// long-running servers to detect latent bit-rot before a read hits it).
+    pub scrub: ScrubConfig,
     /// **Test only:** test hooks and fault injection, separate from tuning. Only with the
     /// `testing` feature: build an `EngineConfig` with `..Default::default()`; the engine
     /// reads it through the `test_*` accessors.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub test: TestHooks,
+}
+
+/// Configuration for rate-limited background checksum scrubbing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubConfig {
+    /// Whether the background scrub task is spawned when background maintenance is active.
+    pub enabled: bool,
+    /// Minimum pause between consecutive scrub steps (and full-pass cadence floor).
+    pub interval: std::time::Duration,
+    /// Maximum scrub read throughput in bytes per second (`0` = unlimited).
+    pub bytes_per_sec: u64,
+    /// Maximum number of files verified per incremental `scrub_step`.
+    pub max_files_per_step: usize,
+}
+
+impl Default for ScrubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: std::time::Duration::from_secs(60),
+            bytes_per_sec: 16 << 20,
+            max_files_per_step: 4,
+        }
+    }
 }
 
 /// Default `EngineConfig::max_index_codes` (`16_777_216` live distinct values per index position).
@@ -462,6 +489,7 @@ impl Default for EngineConfig {
             max_transaction_bytes: None,
             max_row_locks_per_transaction: DEFAULT_MAX_ROW_LOCKS_PER_TRANSACTION,
             inline_value_threshold: rizzdb_core::DEFAULT_INLINE_VALUE_THRESHOLD,
+            scrub: ScrubConfig::default(),
             #[cfg(feature = "testing")]
             test: TestHooks::default(),
         }
@@ -498,7 +526,8 @@ impl std::fmt::Debug for EngineConfig {
                 "max_row_locks_per_transaction",
                 &self.max_row_locks_per_transaction,
             )
-            .field("inline_value_threshold", &self.inline_value_threshold);
+            .field("inline_value_threshold", &self.inline_value_threshold)
+            .field("scrub", &self.scrub);
         #[cfg(feature = "testing")]
         d.field("test", &self.test);
         d.finish()

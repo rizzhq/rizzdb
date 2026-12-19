@@ -475,6 +475,7 @@ fn kind(name: TaskName) -> &'static str {
         TaskName::WalSpare => "wal-spare",
         TaskName::Build(_) => "build",
         TaskName::Gc => "gc",
+        TaskName::Scrub => "scrub",
     }
 }
 

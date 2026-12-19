@@ -192,6 +192,7 @@ impl EngineInner {
                 representation_bytes: rep_bytes.total() as u64,
             },
             memory: self.lsm_env.memory.snapshot(),
+            scrub: self.scrub_metrics(),
         }
     }
 }
@@ -275,4 +276,22 @@ pub struct EngineMetrics {
     pub indexes: IndexMetrics,
     /// Unified engine memory-manager accounting across all memory classes.
     pub memory: rizzdb_core::MemorySnapshot,
+    /// Background checksum scrubbing counters and health status.
+    pub scrub: ScrubMetrics,
+}
+
+/// Background checksum scrubbing counters reported via [`EngineMetrics::scrub`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrubMetrics {
+    /// Total incremental scrub steps executed.
+    pub steps: u64,
+    /// Total files verified across all scrub steps.
+    pub files_scrubbed: u64,
+    /// Total bytes verified across all scrub steps.
+    pub bytes_scrubbed: u64,
+    /// Total corruption findings detected by scrubbing.
+    pub corruption_count: u64,
+    /// Whether the most recent scrub step completed with zero corruption findings (`true` before
+    /// the first scrub step).
+    pub last_step_ok: bool,
 }

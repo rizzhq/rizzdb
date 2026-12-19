@@ -53,7 +53,8 @@ pub use rizzdb_query::{
 pub use rizzdb_txn::{
     BackupReport, BlockCacheMetrics, BulkLoadMode, BulkLoadPath, BulkLoadReport, Durability,
     EngineMetrics, FacetCounts, FtsStats, Horizons, IndexMetrics, JsonBitmapStats, LsmStats,
-    PinAge, PinAges, RetentionStats, ScanStats, Session, fts_tokenize,
+    PinAge, PinAges, RetentionStats, ScanStats, ScrubConfig, ScrubMetrics, ScrubReport, Session,
+    VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport, fts_tokenize,
 };
 
 /// Default physical storage layout for newly created tables.
@@ -87,6 +88,8 @@ pub struct DatabaseConfig {
     /// Optional cooperative statement timeout for queries executed through [`Database`],
     /// [`Connection`], [`PreparedStatement`], or `rizzdb-server`. `None`: no timeout.
     pub statement_timeout: Option<Duration>,
+    /// Rate-limited background checksum scrubbing configuration (disabled by default).
+    pub scrub: ScrubConfig,
 }
 
 impl Default for DatabaseConfig {
@@ -99,6 +102,7 @@ impl Default for DatabaseConfig {
             wal_segment_size: None,
             query_memory_limit: None,
             statement_timeout: None,
+            scrub: ScrubConfig::default(),
         }
     }
 }
@@ -115,6 +119,7 @@ impl DatabaseConfig {
             wal_segment_size: Some(1024 * 1024),
             query_memory_limit: None,
             statement_timeout: None,
+            scrub: ScrubConfig::default(),
         }
     }
 
@@ -131,6 +136,7 @@ impl DatabaseConfig {
                     workers: self.workers,
                 }
             },
+            scrub: self.scrub,
             ..Default::default()
         };
         if let Some(budget) = self.memory_budget {
@@ -781,6 +787,17 @@ impl Database {
     pub fn backup(&self, dest: impl AsRef<Path>) -> Result<BackupReport> {
         let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dest)?);
         self.engine.backup(vfs, BackupOptions::default())
+    }
+
+    /// Runs a read-only online consistency check over the manifest, every data/index/blob file's
+    /// checksums, retained WAL segments, orphan files, and cross-structure invariants.
+    pub fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
+        self.engine.verify(options)
+    }
+
+    /// Runs one incremental, rate-limited background checksum scrub step and returns its report.
+    pub fn scrub_step(&self) -> Result<ScrubReport> {
+        self.engine.scrub_step()
     }
 
     /// Waits up to `timeout` for background maintenance tasks to go idle.

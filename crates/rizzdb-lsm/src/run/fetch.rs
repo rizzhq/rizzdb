@@ -686,6 +686,41 @@ impl RunHandle {
         self.check_chunk_with(g, c, mode, bytes, index, dir)
     }
 
+    /// Streams and verifies every metadata block (index, Bloom filter, group directory) and every
+    /// data block / column chunk in this run in bounded memory without populating `BlockCache`,
+    /// returning the verified run byte length.
+    ///
+    /// # Errors
+    ///
+    /// `Error::StorageCorrupted` or `Error::Io` on any checksum, framing, or structural failure.
+    pub fn verify_all_blocks(&self) -> Result<u64> {
+        let index = self.load_index_as(false)?;
+        let _filter = self.load_filter_as(false)?;
+        if self.meta.grouped {
+            let dir = self.load_dir_with_index(false, Some(&index))?;
+            for g in 0..dir.len() {
+                let m = &dir[g];
+                for ci in 0..m.chunk_lens.len() {
+                    if m.chunk_lens[ci] == 0 {
+                        continue;
+                    }
+                    let cid = match ci {
+                        0 => ChunkId::Sequences,
+                        1 => ChunkId::Timestamps,
+                        2 => ChunkId::Kinds,
+                        n => ChunkId::Slot(u16::try_from(n - 3).expect("slot index fits u16")),
+                    };
+                    let _ = self.read_chunk_with(g, cid, ChunkMode::Unaccounted, &index, &dir)?;
+                }
+            }
+        } else {
+            for b in 0..self.meta.block_count {
+                let _ = self.read_block(b)?;
+            }
+        }
+        Ok(self.run.file.len)
+    }
+
     /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
     /// order asked: [`RunHandle::chunk`] for each, probing the cache once per chunk and reading
     /// missed chunks through greedily coalesced spans (up to [`COALESCE_SPAN`] bytes and

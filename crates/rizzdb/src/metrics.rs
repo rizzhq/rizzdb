@@ -311,6 +311,39 @@ impl DatabaseMetrics {
             "Cache reclamation passes triggered by unified memory pressure.",
             m.reclaims,
         );
+        // Background checksum scrubbing
+        let s = &e.scrub;
+        metric(
+            "rizzdb_scrub_steps_total",
+            "counter",
+            "Incremental background scrub steps executed.",
+            s.steps,
+        );
+        metric(
+            "rizzdb_scrub_files_total",
+            "counter",
+            "Total files checksum-verified by background scrubbing.",
+            s.files_scrubbed,
+        );
+        metric(
+            "rizzdb_scrub_bytes_total",
+            "counter",
+            "Total on-disk bytes verified by background scrubbing.",
+            s.bytes_scrubbed,
+        );
+        metric(
+            "rizzdb_scrub_corruptions_total",
+            "counter",
+            "Total latent corruption findings reported by background scrubbing.",
+            s.corruption_count,
+        );
+        metric(
+            "rizzdb_scrub_last_step_ok",
+            "gauge",
+            "Whether the most recent background scrub step found zero corruptions (1=ok, 0=failed).",
+            u64::from(s.last_step_ok),
+        );
+
         let _ = writeln!(
             out,
             "# HELP rizzdb_memory_class_bytes Live bytes accounted per memory class."
@@ -349,6 +382,7 @@ impl DatabaseMetrics {
         let l = &e.lsm;
         let c = &e.block_cache;
         let i = &e.indexes;
+        let s = &e.scrub;
         let limit_json = match self.query_memory_limit_bytes {
             Some(v) => v.to_string(),
             None => "null".to_owned(),
@@ -370,6 +404,7 @@ impl DatabaseMetrics {
                 "\"bytes\":{},\"capacity_bytes\":{},\"blocks\":{}}},",
                 "\"indexes\":{{\"builds\":{},\"index_scans\":{},\"candidates\":{},\"false_positives\":{},",
                 "\"ordered_entries_asked\":{},\"representation_bytes\":{}}},",
+                "\"scrub\":{{\"steps\":{},\"files_scrubbed\":{},\"bytes_scrubbed\":{},\"corruption_count\":{},\"last_step_ok\":{}}},",
                 "\"query_memory\":{{\"used_bytes\":{},\"limit_bytes\":{}}}}}"
             ),
             e.assigned_ts.get(),
@@ -415,6 +450,11 @@ impl DatabaseMetrics {
             i.false_positives,
             i.ordered_entries_asked,
             i.representation_bytes,
+            s.steps,
+            s.files_scrubbed,
+            s.bytes_scrubbed,
+            s.corruption_count,
+            s.last_step_ok,
             self.query_memory_used_bytes,
             limit_json,
         )

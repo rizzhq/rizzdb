@@ -45,6 +45,13 @@ pub enum Event {
         /// The close's first error, if any.
         error: Option<Error>,
     },
+    /// Background scrubbing detected latent on-disk corruption in `file`.
+    ScrubCorruption {
+        /// Affected file or structure name.
+        file: String,
+        /// Diagnostic description of the checksum or structural failure.
+        detail: String,
+    },
 }
 
 impl Event {
@@ -64,6 +71,9 @@ impl Event {
             )),
             Event::Closed { error: Some(e) } => Some(format!("closed by drop: {e}")),
             Event::Closed { error: None } => None,
+            Event::ScrubCorruption { file, detail } => Some(format!(
+                "background scrub detected corruption in {file}: {detail}"
+            )),
         }
     }
 }

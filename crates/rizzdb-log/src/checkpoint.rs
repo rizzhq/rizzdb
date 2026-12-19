@@ -608,6 +608,30 @@ impl Checkpointer {
         self.retired.clone()
     }
 
+    /// File IDs that legitimately exist on disk outside the current manifest while awaiting
+    /// deferred cleanup (retired, stranded, or deferred orphans from recovery).
+    pub fn transient_file_ids(&self) -> std::collections::HashSet<FileId> {
+        let mut ids: std::collections::HashSet<FileId> = self
+            .retired
+            .queued()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.extend(self.stranded.iter().copied());
+        for name in &self.deferred {
+            if let Some((id, _)) = crate::files::parse_file_name(name) {
+                ids.insert(id);
+            }
+        }
+        ids
+    }
+
+    /// Next `FileId` not yet allocated by this checkpointer (IDs in `[manifest.next_file_id,
+    /// allocated_next_id)` may belong to in-flight uncommitted writes or flushes).
+    pub fn allocated_next_id(&self) -> FileId {
+        FileId(self.allocated)
+    }
+
     /// Bytes written per kind, installs, `max_buffered`, deletions.
     pub fn stats(&self) -> &CheckpointStats {
         &self.stats

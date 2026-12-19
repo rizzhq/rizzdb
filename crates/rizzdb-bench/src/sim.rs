@@ -27,6 +27,7 @@ use rizzdb_model::{Model, ModelTxn};
 use rizzdb_txn::testing::check_engine_indexes_vs_scan;
 use rizzdb_txn::{
     BackupOptions, Engine, EngineConfig, LsmConfig, Maintenance, OwnedTxn, RowStorage, SimClock,
+    VerifyOptions,
 };
 
 const MAX_SLOTS: usize = 3;
@@ -927,6 +928,28 @@ impl SimHarness {
         let _ = check_engine_indexes_vs_scan(&reopened, self.stats.seed ^ 0x1D3C);
         self.stats.index_checks += 1;
 
+        // Run full read-only online consistency check + incremental scrub step after recovery.
+        let verify_report = reopened
+            .verify(VerifyOptions::default())
+            .map_err(|e| format!("post-recovery verify error (crashed={crashed}): {e}"))?;
+        if !verify_report.is_ok() {
+            return Err(format!(
+                "post-recovery verify reported {} finding(s) (crashed={crashed}): {:?}",
+                verify_report.findings.len(),
+                verify_report.findings
+            ));
+        }
+        let scrub_report = reopened
+            .scrub_step()
+            .map_err(|e| format!("post-recovery scrub_step error (crashed={crashed}): {e}"))?;
+        if !scrub_report.is_ok() {
+            return Err(format!(
+                "post-recovery scrub_step reported {} finding(s) (crashed={crashed}): {:?}",
+                scrub_report.findings.len(),
+                scrub_report.findings
+            ));
+        }
+
         self.vfs = next_vfs;
         self.engine = Some(reopened);
         self.ambiguous_candidates.clear();
@@ -1708,6 +1731,29 @@ impl SimHarness {
         }
         let _ = check_engine_indexes_vs_scan(self.engine(), self.stats.seed ^ 0x11FE);
         self.stats.index_checks += 1;
+
+        let verify_report = self
+            .engine()
+            .verify(VerifyOptions::default())
+            .map_err(|e| format!("liveness verify error: {e}"))?;
+        if !verify_report.is_ok() {
+            return Err(format!(
+                "liveness verify reported {} finding(s): {:?}",
+                verify_report.findings.len(),
+                verify_report.findings
+            ));
+        }
+        let scrub_report = self
+            .engine()
+            .scrub_step()
+            .map_err(|e| format!("liveness scrub_step error: {e}"))?;
+        if !scrub_report.is_ok() {
+            return Err(format!(
+                "liveness scrub_step reported {} finding(s): {:?}",
+                scrub_report.findings.len(),
+                scrub_report.findings
+            ));
+        }
         self.stats.liveness_ok = true;
         Ok(())
     }
