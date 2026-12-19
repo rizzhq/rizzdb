@@ -334,10 +334,29 @@ fn apply_dir_op(entries: &mut BTreeMap<String, FileId>, op: &DirOp) {
     }
 }
 
+/// Callback invoked outside [`SimVfs`]'s mutex whenever an injected I/O delay or stall fires
+/// (for example advancing a `SimClock` without sleeping; `ADR-0011`).
+pub type IoDelayHook = Arc<dyn Fn(&'static str, &str, Duration) + Send + Sync>;
+
+#[derive(Clone)]
+struct DebugDelayHook(IoDelayHook);
+
+impl std::fmt::Debug for DebugDelayHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IoDelayHook(..)")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ExtraFaults {
     enospc: bool,
     max_bytes: Option<usize>,
+    max_open_handles: Option<usize>,
+    io_delay: Duration,
+    io_stall_prefix: Option<String>,
+    io_stall_delay: Duration,
+    io_delay_hook: Option<DebugDelayHook>,
+    total_injected_delay: Duration,
     fail_creates: f64,
     fail_create_prefix: Option<String>,
     fail_renames: f64,
@@ -552,45 +571,54 @@ impl HoldInstant {
 }
 
 /// The file system's mutex guard; while measuring, records the hold and the wait before it
-/// when dropped (before the release).
+/// when dropped (before the release), and dispatches any injected I/O delay hook strictly after
+/// releasing the mutex so clock wakes never invert lock order.
 struct Held<'a> {
-    guard: MutexGuard<'a, Inner>,
+    guard: Option<MutexGuard<'a, Inner>>,
     /// The acquisition (taken after the mutex was acquired) and the wait before it.
     started: Option<(HoldInstant, Duration)>,
+    /// Deferred `(hook, op, file, delay)` invoked after `guard` drops.
+    pending_delay: Option<(IoDelayHook, &'static str, String, Duration)>,
 }
 
 impl std::ops::Deref for Held<'_> {
     type Target = Inner;
     fn deref(&self) -> &Inner {
-        &self.guard
+        self.guard.as_ref().expect("Held guard live")
     }
 }
 
 impl std::ops::DerefMut for Held<'_> {
     fn deref_mut(&mut self) -> &mut Inner {
-        &mut self.guard
+        self.guard.as_mut().expect("Held guard live")
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        if let Some((ref acquired, waited)) = self.started {
-            let duration = acquired.elapsed();
-            let log = &mut self.guard.holds;
-            if log.on {
-                let label = |duration| SimHold {
-                    duration,
-                    op: log.op,
-                    file: log.file.clone(),
-                    len: log.len,
-                };
-                if duration > log.longest.duration {
-                    log.longest = label(duration);
-                }
-                if waited > log.longest_wait.duration {
-                    log.longest_wait = label(waited);
+        if let Some(mut guard) = self.guard.take() {
+            if let Some((ref acquired, waited)) = self.started {
+                let duration = acquired.elapsed();
+                let log = &mut guard.holds;
+                if log.on {
+                    let label = |duration| SimHold {
+                        duration,
+                        op: log.op,
+                        file: log.file.clone(),
+                        len: log.len,
+                    };
+                    if duration > log.longest.duration {
+                        log.longest = label(duration);
+                    }
+                    if waited > log.longest_wait.duration {
+                        log.longest_wait = label(waited);
+                    }
                 }
             }
+            drop(guard);
+        }
+        if let Some((hook, op, file, delay)) = self.pending_delay.take() {
+            hook(op, &file, delay);
         }
     }
 }
@@ -672,7 +700,11 @@ impl SimVfs {
         if started.is_some() {
             guard.holds.label("other", "");
         }
-        Held { guard, started }
+        Held {
+            guard: Some(guard),
+            started,
+            pending_delay: None,
+        }
     }
 
     /// **Measurement only**: times every hold of the file system's mutex
@@ -826,6 +858,46 @@ impl SimVfs {
         };
         self.corrupt_synced_bit(name, offset, bit)
             .then_some((offset, bit))
+    }
+
+    /// Caps the total number of simultaneously open handles across all files; once reached,
+    /// `create`, `open`, `open_read`, and `sync_handle` return `Error::Io` (`EMFILE`).
+    pub fn set_max_open_handles(&self, limit: Option<usize>) {
+        self.state().extra.max_open_handles = limit;
+    }
+
+    /// Total number of simultaneously open file/read/sync handles across the entire `SimVfs`.
+    pub fn open_handles_total(&self) -> usize {
+        self.state().handles.values().sum()
+    }
+
+    /// Injects a fixed per-operation I/O delay recorded in [`Self::injected_delay`] and reported
+    /// to [`Self::set_io_delay_hook`] (if installed) outside the `SimVfs` mutex (`ADR-0011`).
+    pub fn set_io_delay(&self, delay: Duration) {
+        self.state().extra.io_delay = delay;
+    }
+
+    /// Injects an extra I/O stall delay on operations targeting files whose name starts with
+    /// `prefix` (empty `prefix` matches all files).
+    pub fn set_io_stall_matching(&self, prefix: &str, delay: Duration) {
+        let mut inner = self.state();
+        inner.extra.io_stall_prefix = if delay.is_zero() {
+            None
+        } else {
+            Some(prefix.to_owned())
+        };
+        inner.extra.io_stall_delay = delay;
+    }
+
+    /// Installs (or clears) the callback invoked outside the `SimVfs` mutex when an injected I/O
+    /// delay or stall fires (e.g. advancing a `SimClock` deterministically without sleeping).
+    pub fn set_io_delay_hook(&self, hook: Option<IoDelayHook>) {
+        self.state().extra.io_delay_hook = hook.map(DebugDelayHook);
+    }
+
+    /// Cumulative simulated I/O latency injected since the last [`Self::clear_faults`].
+    pub fn injected_delay(&self) -> Duration {
+        self.state().extra.total_injected_delay
     }
 
     /// Turns off all fault injection.
@@ -1013,12 +1085,29 @@ impl SimVfs {
         file.lost.clear();
     }
 
-    /// Counts a call and fails if halted (or if `halt_on_next` matches this call).
-    fn begin(inner: &mut Inner, op: &'static str, file: &str) -> Result<()> {
-        inner.holds.label(op, file);
-        inner.ops += 1;
-        if inner.halt_after.is_none()
-            && inner
+    /// Counts a call, arms any configured I/O latency/stall hook to fire after the mutex drops,
+    /// and fails if halted (or if `halt_on_next` matches this call).
+    fn begin(held: &mut Held<'_>, op: &'static str, file: &str) -> Result<()> {
+        let mut delay = held.extra.io_delay;
+        if !held.extra.io_stall_delay.is_zero()
+            && held
+                .extra
+                .io_stall_prefix
+                .as_deref()
+                .is_some_and(|pfx| file.starts_with(pfx))
+        {
+            delay = delay.saturating_add(held.extra.io_stall_delay);
+        }
+        if !delay.is_zero() {
+            held.extra.total_injected_delay = held.extra.total_injected_delay.saturating_add(delay);
+            if let Some(hook) = held.extra.io_delay_hook.as_ref() {
+                held.pending_delay = Some((Arc::clone(&hook.0), op, file.to_owned(), delay));
+            }
+        }
+        held.holds.label(op, file);
+        held.ops += 1;
+        if held.halt_after.is_none()
+            && held
                 .extra
                 .halt_trigger
                 .as_ref()
@@ -1026,15 +1115,29 @@ impl SimVfs {
                     (want_op.is_empty() || *want_op == op) && file.starts_with(pfx)
                 })
         {
-            inner.extra.halt_trigger = None;
-            inner.halt_after = Some(inner.ops - 1);
+            held.extra.halt_trigger = None;
+            held.halt_after = Some(held.ops - 1);
         }
-        if inner.halt_after.is_some_and(|h| inner.ops > h) {
+        if held.halt_after.is_some_and(|h| held.ops > h) {
             return Err(Error::Io {
                 op,
                 file: file.to_owned(),
                 message: "halted".to_owned(),
             });
+        }
+        Ok(())
+    }
+
+    fn check_fd_limit(inner: &Inner, op: &'static str, file: &str) -> Result<()> {
+        if let Some(limit) = inner.extra.max_open_handles {
+            let open: usize = inner.handles.values().sum();
+            if open >= limit {
+                return Err(Error::Io {
+                    op,
+                    file: file.to_owned(),
+                    message: format!("too many open files (EMFILE: {open}/{limit})"),
+                });
+            }
         }
         Ok(())
     }
@@ -1122,6 +1225,7 @@ impl Vfs for SimVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "create", name)?;
+        Self::check_fd_limit(&inner, "create", name)?;
         Self::check_space(&inner, "create", name, 0)?;
         let (p, pfx) = (
             inner.extra.fail_creates,
@@ -1184,6 +1288,7 @@ impl Vfs for SimVfs {
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "open", name)?;
+        Self::check_fd_limit(&inner, "open", name)?;
         let (p, pfx) = (inner.extra.fail_opens, inner.extra.fail_open_prefix.clone());
         Self::check_fault(&mut inner.rng, p, pfx.as_deref(), &[name], "open", name)?;
         let id = *inner.current.get(name).ok_or_else(|| Error::Io {
@@ -1201,6 +1306,7 @@ impl Vfs for SimVfs {
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
         let mut inner = self.state();
         Self::begin(&mut inner, "open_read", name)?;
+        Self::check_fd_limit(&inner, "open_read", name)?;
         let (p, pfx) = (inner.extra.fail_opens, inner.extra.fail_open_prefix.clone());
         Self::check_fault(
             &mut inner.rng,
@@ -1481,6 +1587,7 @@ impl VfsFile for SimFile {
         let mut inner = self.vfs.state();
         let name = inner.files[&self.id].name.clone();
         SimVfs::begin(&mut inner, "sync_handle", &name)?;
+        SimVfs::check_fd_limit(&inner, "sync_handle", &name)?;
         *inner.handles.entry(self.id).or_default() += 1;
         Ok(Box::new(SimSyncHandle(SimFile {
             vfs: self.vfs.clone(),

@@ -41,6 +41,12 @@ pub enum SimFaultKind {
     SyncErrors,
     /// Out-of-space (`ENOSPC`) fault on `SimVfs`.
     NoSpace,
+    /// File-descriptor exhaustion (`EMFILE`) via `SimVfs::set_max_open_handles`.
+    FdExhaustion,
+    /// Deterministic I/O latency & WAL stall injection advancing `SimClock`.
+    SlowIo,
+    /// Bounded-path memory allocation failure (`MemoryManager::set_fail_allocations`).
+    AllocFailure,
 }
 
 /// Swarm-style per-seed configuration and feature mix derived deterministically from one seed.
@@ -271,6 +277,12 @@ pub enum SimOp {
     AdvanceClock {
         /// Milliseconds to advance simulated monotonic time.
         millis: u64,
+    },
+    /// Jumps `SimClock` forward (`delta_ms >= 0`) or backward (`delta_ms < 0`) to test resilience
+    /// against hostile non-monotonic clock steps.
+    JumpClock {
+        /// Signed millisecond delta (positive = forward jump, negative = backward jump).
+        delta_ms: i64,
     },
 }
 
@@ -573,10 +585,13 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
                     continue;
                 }
                 _ if profile.enable_faults && !fault_active => {
-                    let kind = match rng.random_range(0..3u8) {
+                    let kind = match rng.random_range(0..6u8) {
                         0 => SimFaultKind::WriteErrors,
                         1 => SimFaultKind::SyncErrors,
-                        _ => SimFaultKind::NoSpace,
+                        2 => SimFaultKind::NoSpace,
+                        3 => SimFaultKind::FdExhaustion,
+                        4 => SimFaultKind::SlowIo,
+                        _ => SimFaultKind::AllocFailure,
                     };
                     fault_active = true;
                     fault_ops_remaining = rng.random_range(6..18usize);
@@ -613,9 +628,18 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
         }
 
         if roll < 12 {
-            ops.push(SimOp::AdvanceClock {
-                millis: rng.random_range(1..250u64),
-            });
+            if roll < 4 {
+                let delta_ms = if rng.random_bool(0.5) {
+                    rng.random_range(1_000..86_400_000i64)
+                } else {
+                    -rng.random_range(1_000..86_400_000i64)
+                };
+                ops.push(SimOp::JumpClock { delta_ms });
+            } else {
+                ops.push(SimOp::AdvanceClock {
+                    millis: rng.random_range(1..250u64),
+                });
+            }
             continue;
         }
 
@@ -702,7 +726,11 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
 fn is_fault_error(err: &Error) -> bool {
     matches!(
         err,
-        Error::Io { .. } | Error::CommitOutcomeUnknown | Error::Poisoned | Error::Closed
+        Error::Io { .. }
+            | Error::CommitOutcomeUnknown
+            | Error::MemoryBudgetExceeded { .. }
+            | Error::Poisoned
+            | Error::Closed
     )
 }
 
@@ -752,10 +780,13 @@ struct OpenSlot {
     read_only: bool,
     eng_tx: OwnedTxn,
     mod_tx: ModelTxn,
-    /// Keys freshly inserted by this transaction (not pre-existing in its snapshot).
-    inserted_in_txn: std::collections::BTreeSet<i64>,
+    /// Keys that already existed in this transaction's starting snapshot before its first write.
+    existed_before_txn: std::collections::BTreeSet<i64>,
     /// Net staged key -> `Some(row)` / `None` (deleted pre-existing row) for commit/crash tracking.
     staged: BTreeMap<i64, Option<Row>>,
+    /// True once `SimClock` advanced/jumped (or slow-I/O latency ran) while this slot was open,
+    /// allowing `PinPolicy` snapshot revocation (`Error::SnapshotTooOld`).
+    clock_advanced: bool,
 }
 
 struct SimHarness {
@@ -774,6 +805,7 @@ struct SimHarness {
     ambiguous_candidates: Vec<BTreeMap<i64, Row>>,
     slots: [Option<OpenSlot>; MAX_SLOTS],
     faults_enabled: bool,
+    slow_io_active: bool,
     stats: SeedStats,
 }
 
@@ -828,6 +860,7 @@ impl SimHarness {
             ambiguous_candidates: Vec::new(),
             slots: [None, None, None],
             faults_enabled: false,
+            slow_io_active: false,
             stats: SeedStats {
                 seed,
                 ..SeedStats::default()
@@ -863,6 +896,7 @@ impl SimHarness {
 
         next_vfs.clear_faults();
         self.faults_enabled = false;
+        self.slow_io_active = false;
         let shared: Arc<dyn Vfs> = Arc::new(next_vfs.clone());
         let reopened = Arc::new(
             Engine::open(shared, self.profile.engine_config(Arc::clone(&self.clock)))
@@ -903,6 +937,12 @@ impl SimHarness {
         Ok(())
     }
 
+    fn mark_slots_clock_advanced(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.clock_advanced = true;
+        }
+    }
+
     fn handle_fault_or_fail(&mut self, err: &Error, ctx: &str) -> Result<(), String> {
         if (self.faults_enabled || self.engine().poisoned()) && is_fault_error(err) {
             self.stats.fault_errors += 1;
@@ -910,6 +950,25 @@ impl SimHarness {
         } else {
             Err(format!("{ctx}: unexpected engine error {err:?}"))
         }
+    }
+
+    fn handle_slot_fault_or_fail(
+        &mut self,
+        slot: usize,
+        err: &Error,
+        ctx: &str,
+    ) -> Result<(), String> {
+        if matches!(err, Error::SnapshotTooOld { .. })
+            && (self.slow_io_active || self.slots[slot].as_ref().is_some_and(|s| s.clock_advanced))
+        {
+            if let Some(open) = self.slots[slot].take() {
+                open.eng_tx.abort();
+                self.model.abort(open.mod_tx);
+            }
+            self.stats.fault_errors += 1;
+            return Ok(());
+        }
+        self.handle_fault_or_fail(err, ctx)
     }
 
     fn record_ambiguous_state(&mut self, staged: &BTreeMap<i64, Option<Row>>) {
@@ -951,6 +1010,7 @@ impl SimHarness {
                     | SimOp::CrashRestart { .. }
                     | SimOp::CleanReopen
                     | SimOp::AdvanceClock { .. }
+                    | SimOp::JumpClock { .. }
             )
         {
             if !self.faults_enabled {
@@ -977,8 +1037,9 @@ impl SimHarness {
                     read_only: false,
                     eng_tx,
                     mod_tx,
-                    inserted_in_txn: std::collections::BTreeSet::new(),
+                    existed_before_txn: std::collections::BTreeSet::new(),
                     staged: BTreeMap::new(),
+                    clock_advanced: self.slow_io_active,
                 });
             }
             SimOp::BeginRo { slot } => {
@@ -995,8 +1056,9 @@ impl SimHarness {
                     read_only: true,
                     eng_tx,
                     mod_tx,
-                    inserted_in_txn: std::collections::BTreeSet::new(),
+                    existed_before_txn: std::collections::BTreeSet::new(),
                     staged: BTreeMap::new(),
+                    clock_advanced: self.slow_io_active,
                 });
             }
             SimOp::Put {
@@ -1017,7 +1079,7 @@ impl SimHarness {
                 let row = make_row(key, val, cat, blob);
                 let eng_found = match open.eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
                     Ok(v) => v,
-                    Err(e) => return self.handle_fault_or_fail(&e, "put get_by_pk"),
+                    Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "put get_by_pk"),
                 };
                 let mod_found = open
                     .mod_tx
@@ -1047,13 +1109,18 @@ impl SimHarness {
                                 self.stats.conflicts += 1;
                                 return Ok(());
                             }
-                            Err(e) => return self.handle_fault_or_fail(&e, "update lock_row"),
+                            Err(e) => {
+                                return self.handle_slot_fault_or_fail(idx, &e, "update lock_row");
+                            }
                         }
                         match open.eng_tx.update(self.table, erid, row.clone()) {
                             Ok(()) => {
                                 open.mod_tx
                                     .update(&self.model, self.model_table, mrid, row.clone())
                                     .map_err(|e| format!("model update failed: {e}"))?;
+                                if !open.staged.contains_key(&key) {
+                                    open.existed_before_txn.insert(key);
+                                }
                                 open.staged.insert(key, Some(row));
                             }
                             Err(Error::WriteConflict { .. } | Error::LockNotAvailable { .. })
@@ -1061,7 +1128,7 @@ impl SimHarness {
                             {
                                 self.stats.conflicts += 1;
                             }
-                            Err(e) => return self.handle_fault_or_fail(&e, "update"),
+                            Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "update"),
                         }
                     }
                     (None, None) => match open.eng_tx.insert(self.table, row.clone()) {
@@ -1069,7 +1136,6 @@ impl SimHarness {
                             open.mod_tx
                                 .insert(&mut self.model, self.model_table, row.clone())
                                 .map_err(|e| format!("model insert failed: {e}"))?;
-                            open.inserted_in_txn.insert(key);
                             open.staged.insert(key, Some(row));
                         }
                         Err(Error::WriteConflict { .. } | Error::LockNotAvailable { .. })
@@ -1077,7 +1143,7 @@ impl SimHarness {
                         {
                             self.stats.conflicts += 1;
                         }
-                        Err(e) => return self.handle_fault_or_fail(&e, "insert"),
+                        Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "insert"),
                     },
                     _ => unreachable!("matched above"),
                 }
@@ -1093,7 +1159,7 @@ impl SimHarness {
                 }
                 let eng_found = match open.eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
                     Ok(v) => v,
-                    Err(e) => return self.handle_fault_or_fail(&e, "delete get_by_pk"),
+                    Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "delete get_by_pk"),
                 };
                 let mod_found = open
                     .mod_tx
@@ -1118,17 +1184,22 @@ impl SimHarness {
                             self.stats.conflicts += 1;
                             return Ok(());
                         }
-                        Err(e) => return self.handle_fault_or_fail(&e, "delete lock_row"),
+                        Err(e) => {
+                            return self.handle_slot_fault_or_fail(idx, &e, "delete lock_row");
+                        }
                     }
                     match open.eng_tx.delete(self.table, erid) {
                         Ok(()) => {
                             open.mod_tx
                                 .delete(&self.model, self.model_table, mrid)
                                 .map_err(|e| format!("model delete failed: {e}"))?;
-                            if open.inserted_in_txn.remove(&key) {
-                                open.staged.remove(&key);
-                            } else {
+                            if !open.staged.contains_key(&key) {
+                                open.existed_before_txn.insert(key);
+                            }
+                            if open.existed_before_txn.contains(&key) {
                                 open.staged.insert(key, None);
+                            } else {
+                                open.staged.remove(&key);
                             }
                         }
                         Err(Error::WriteConflict { .. } | Error::LockNotAvailable { .. })
@@ -1136,7 +1207,7 @@ impl SimHarness {
                         {
                             self.stats.conflicts += 1;
                         }
-                        Err(e) => return self.handle_fault_or_fail(&e, "delete"),
+                        Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "delete"),
                     }
                 }
             }
@@ -1147,7 +1218,7 @@ impl SimHarness {
                 };
                 let eng_found = match open.eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
                     Ok(v) => v,
-                    Err(e) => return self.handle_fault_or_fail(&e, "point read"),
+                    Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "point read"),
                 };
                 let mod_found = open
                     .mod_tx
@@ -1176,7 +1247,7 @@ impl SimHarness {
                 };
                 let eng_rows = match open.eng_tx.scan_range(self.table, &kr) {
                     Ok(v) => v,
-                    Err(e) => return self.handle_fault_or_fail(&e, "range scan"),
+                    Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "range scan"),
                 };
                 let mod_rows = open
                     .mod_tx
@@ -1185,8 +1256,20 @@ impl SimHarness {
                 let em = rows_to_pk_map(eng_rows)?;
                 let mm = rows_to_pk_map(mod_rows)?;
                 if em != mm {
+                    let diff_detail = em
+                        .keys()
+                        .chain(mm.keys())
+                        .find(|k| em.get(k) != mm.get(k))
+                        .map(|k| {
+                            format!(
+                                "first diff key={k}: engine={:?} model={:?}",
+                                em.get(k),
+                                mm.get(k)
+                            )
+                        })
+                        .unwrap_or_default();
                     return Err(format!(
-                        "range scan [{lo}..={hi}] mismatch: engine keys {:?} vs model keys {:?}",
+                        "range scan [{lo}..={hi}] mismatch: engine keys {:?} vs model keys {:?} ({diff_detail})",
                         em.keys().collect::<Vec<_>>(),
                         mm.keys().collect::<Vec<_>>()
                     ));
@@ -1203,7 +1286,7 @@ impl SimHarness {
                 };
                 let eng_found = match open.eng_tx.get_by_pk(self.table, &[Value::Int64(key)]) {
                     Ok(v) => v,
-                    Err(e) => return self.handle_fault_or_fail(&e, "lock lookup"),
+                    Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "lock lookup"),
                 };
                 if let Some((rid, _)) = eng_found {
                     let mode = if exclusive {
@@ -1219,7 +1302,7 @@ impl SimHarness {
                         | Err(Error::LockNotAvailable { .. } | Error::WriteConflict { .. }) => {
                             self.stats.row_locks += 1;
                         }
-                        Err(e) => return self.handle_fault_or_fail(&e, "lock_row"),
+                        Err(e) => return self.handle_slot_fault_or_fail(idx, &e, "lock_row"),
                     }
                 }
             }
@@ -1229,6 +1312,7 @@ impl SimHarness {
                     return Ok(());
                 };
                 let staged = open.staged;
+                let clock_advanced = open.clock_advanced || self.slow_io_active;
                 match open.eng_tx.commit() {
                     Ok(ts) => {
                         match self.model.commit(open.mod_tx) {
@@ -1267,6 +1351,10 @@ impl SimHarness {
                             );
                         }
                         self.stats.conflicts += 1;
+                    }
+                    Err(Error::SnapshotTooOld { .. }) if clock_advanced => {
+                        self.stats.fault_errors += 1;
+                        self.model.abort(open.mod_tx);
                     }
                     Err(e)
                         if is_fault_error(&e)
@@ -1473,10 +1561,31 @@ impl SimHarness {
                         SimFaultKind::NoSpace => {
                             self.vfs.set_enospc(true);
                         }
+                        SimFaultKind::FdExhaustion => {
+                            let open = self.vfs.open_handles_total();
+                            self.vfs.set_max_open_handles(Some(open.saturating_add(1)));
+                        }
+                        SimFaultKind::SlowIo => {
+                            self.slow_io_active = true;
+                            self.mark_slots_clock_advanced();
+                            let clock_hook = Arc::clone(&self.clock);
+                            self.vfs.set_io_delay(Duration::from_millis(2));
+                            self.vfs
+                                .set_io_stall_matching("wal-", Duration::from_millis(25));
+                            self.vfs
+                                .set_io_delay_hook(Some(Arc::new(move |_op, _file, delay| {
+                                    clock_hook.advance(delay);
+                                })));
+                        }
+                        SimFaultKind::AllocFailure => {
+                            self.engine().memory_manager().set_fail_allocations(true);
+                        }
                     }
                 } else {
                     self.vfs.clear_faults();
+                    self.engine().memory_manager().set_fail_allocations(false);
                     self.faults_enabled = false;
+                    self.slow_io_active = false;
                 }
             }
             SimOp::BitRotProbe { probe_seed } => {
@@ -1528,6 +1637,17 @@ impl SimHarness {
             }
             SimOp::AdvanceClock { millis } => {
                 self.clock.advance(Duration::from_millis(millis));
+                self.mark_slots_clock_advanced();
+            }
+            SimOp::JumpClock { delta_ms } => {
+                if delta_ms >= 0 {
+                    self.clock
+                        .jump_forward(Duration::from_millis(delta_ms.unsigned_abs()));
+                } else {
+                    self.clock
+                        .jump_backward(Duration::from_millis(delta_ms.unsigned_abs()));
+                }
+                self.mark_slots_clock_advanced();
             }
         }
 
@@ -1538,7 +1658,9 @@ impl SimHarness {
     /// blob-carrying commits, checkpoints, GC, full model equality, and index parity all succeed.
     fn verify_liveness(&mut self) -> Result<(), String> {
         self.vfs.clear_faults();
+        self.engine().memory_manager().set_fail_allocations(false);
         self.faults_enabled = false;
+        self.slow_io_active = false;
         self.drop_all_slots();
 
         if self.engine().poisoned() {

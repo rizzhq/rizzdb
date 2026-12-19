@@ -146,66 +146,72 @@ struct SpillRun {
 }
 
 impl SpillRun {
-    fn write_from_iter(
+    fn write_from_iter<O: std::borrow::Borrow<WriteOp>>(
         vfs: &dyn Vfs,
         file: String,
-        iter: impl Iterator<Item = Result<(TableId, RowId, WriteOp)>>,
+        iter: impl Iterator<Item = Result<(TableId, RowId, O)>>,
     ) -> Result<Self> {
         let mut f = vfs.create(&file)?;
-        let mut blocks = Vec::new();
-        let mut offset = 0u64;
-        let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
-        let mut block_first: Option<(TableId, RowId)> = None;
-        let mut last_key: Option<(TableId, RowId)> = None;
+        let res = (|| -> Result<Self> {
+            let mut blocks = Vec::new();
+            let mut offset = 0u64;
+            let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
+            let mut block_first: Option<(TableId, RowId)> = None;
+            let mut last_key: Option<(TableId, RowId)> = None;
 
-        let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
-                           block: &mut Writer,
-                           block_first: &mut Option<(TableId, RowId)>,
-                           offset: &mut u64,
-                           blocks: &mut Vec<((TableId, RowId), u64, u32)>|
-         -> Result<()> {
-            let Some(first) = block_first.take() else {
-                return Ok(());
+            let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+                               block: &mut Writer,
+                               block_first: &mut Option<(TableId, RowId)>,
+                               offset: &mut u64,
+                               blocks: &mut Vec<((TableId, RowId), u64, u32)>|
+             -> Result<()> {
+                let Some(first) = block_first.take() else {
+                    return Ok(());
+                };
+                let bytes = std::mem::take(block).into_bytes();
+                let len = u32::try_from(bytes.len()).expect("spill block fits u32");
+                f.append(&bytes)?;
+                blocks.push((first, *offset, len));
+                *offset += u64::from(len);
+                Ok(())
             };
-            let bytes = std::mem::take(block).into_bytes();
-            let len = u32::try_from(bytes.len()).expect("spill block fits u32");
-            f.append(&bytes)?;
-            blocks.push((first, *offset, len));
-            *offset += u64::from(len);
-            Ok(())
-        };
 
-        for item in iter {
-            let (t, id, op) = item?;
-            if block_first.is_none() {
-                block_first = Some((t, id));
+            for item in iter {
+                let (t, id, op) = item?;
+                if block_first.is_none() {
+                    block_first = Some((t, id));
+                }
+                last_key = Some((t, id));
+                encode_write_entry(&mut block, t, id, op.borrow());
+                if block.byte_len() >= SPILL_BLOCK_BYTES {
+                    flush_block(
+                        &mut f,
+                        &mut block,
+                        &mut block_first,
+                        &mut offset,
+                        &mut blocks,
+                    )?;
+                }
             }
-            last_key = Some((t, id));
-            encode_write_entry(&mut block, t, id, &op);
-            if block.byte_len() >= SPILL_BLOCK_BYTES {
-                flush_block(
-                    &mut f,
-                    &mut block,
-                    &mut block_first,
-                    &mut offset,
-                    &mut blocks,
-                )?;
-            }
-        }
-        flush_block(
-            &mut f,
-            &mut block,
-            &mut block_first,
-            &mut offset,
-            &mut blocks,
-        )?;
+            flush_block(
+                &mut f,
+                &mut block,
+                &mut block_first,
+                &mut offset,
+                &mut blocks,
+            )?;
+            Ok(Self {
+                file: file.clone(),
+                blocks,
+                last_key,
+                bytes: offset,
+            })
+        })();
         drop(f);
-        Ok(Self {
-            file,
-            blocks,
-            last_key,
-            bytes: offset,
-        })
+        if res.is_err() {
+            let _ = vfs.remove(&file);
+        }
+        res
     }
 
     fn get(&self, vfs: &dyn Vfs, t: TableId, id: RowId) -> Result<Option<WriteOp>> {
@@ -298,66 +304,73 @@ struct KeySpillRun {
 }
 
 impl KeySpillRun {
-    fn write_from_sorted(
+    fn write_from_sorted<K: std::borrow::Borrow<Key>>(
         vfs: &dyn Vfs,
         file: String,
-        iter: impl Iterator<Item = Result<(TableId, Key, u32, RowId)>>,
+        iter: impl Iterator<Item = Result<(TableId, K, u32, RowId)>>,
     ) -> Result<Self> {
         let mut f = vfs.create(&file)?;
-        let mut blocks = Vec::new();
-        let mut offset = 0u64;
-        let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
-        let mut block_first: Option<(TableId, Key)> = None;
-        let mut last_key: Option<(TableId, Key)> = None;
+        let res = (|| -> Result<Self> {
+            let mut blocks = Vec::new();
+            let mut offset = 0u64;
+            let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
+            let mut block_first: Option<(TableId, Key)> = None;
+            let mut last_key: Option<(TableId, Key)> = None;
 
-        let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
-                           block: &mut Writer,
-                           block_first: &mut Option<(TableId, Key)>,
-                           offset: &mut u64,
-                           blocks: &mut Vec<((TableId, Key), u64, u32)>|
-         -> Result<()> {
-            let Some(first) = block_first.take() else {
-                return Ok(());
+            let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
+                               block: &mut Writer,
+                               block_first: &mut Option<(TableId, Key)>,
+                               offset: &mut u64,
+                               blocks: &mut Vec<((TableId, Key), u64, u32)>|
+             -> Result<()> {
+                let Some(first) = block_first.take() else {
+                    return Ok(());
+                };
+                let bytes = std::mem::take(block).into_bytes();
+                let len = u32::try_from(bytes.len()).expect("key spill block fits u32");
+                f.append(&bytes)?;
+                blocks.push((first, *offset, len));
+                *offset += u64::from(len);
+                Ok(())
             };
-            let bytes = std::mem::take(block).into_bytes();
-            let len = u32::try_from(bytes.len()).expect("key spill block fits u32");
-            f.append(&bytes)?;
-            blocks.push((first, *offset, len));
-            *offset += u64::from(len);
-            Ok(())
-        };
 
-        for item in iter {
-            let (t, key, count, row_id) = item?;
-            if block_first.is_none() {
-                block_first = Some((t, key.clone()));
+            for item in iter {
+                let (t, key, count, row_id) = item?;
+                let key_ref = key.borrow();
+                if block_first.is_none() {
+                    block_first = Some((t, key_ref.clone()));
+                }
+                encode_key_entry(&mut block, t, key_ref, count, row_id);
+                last_key = Some((t, key_ref.clone()));
+                if block.byte_len() >= SPILL_BLOCK_BYTES {
+                    flush_block(
+                        &mut f,
+                        &mut block,
+                        &mut block_first,
+                        &mut offset,
+                        &mut blocks,
+                    )?;
+                }
             }
-            encode_key_entry(&mut block, t, &key, count, row_id);
-            last_key = Some((t, key));
-            if block.byte_len() >= SPILL_BLOCK_BYTES {
-                flush_block(
-                    &mut f,
-                    &mut block,
-                    &mut block_first,
-                    &mut offset,
-                    &mut blocks,
-                )?;
-            }
-        }
-        flush_block(
-            &mut f,
-            &mut block,
-            &mut block_first,
-            &mut offset,
-            &mut blocks,
-        )?;
+            flush_block(
+                &mut f,
+                &mut block,
+                &mut block_first,
+                &mut offset,
+                &mut blocks,
+            )?;
+            Ok(Self {
+                file: file.clone(),
+                blocks,
+                last_key,
+                bytes: offset,
+            })
+        })();
         drop(f);
-        Ok(Self {
-            file,
-            blocks,
-            last_key,
-            bytes: offset,
-        })
+        if res.is_err() {
+            let _ = vfs.remove(&file);
+        }
+        res
     }
 
     fn get(&self, vfs: &dyn Vfs, t: TableId, key: &Key) -> Result<Option<(u32, RowId)>> {
@@ -619,48 +632,78 @@ impl SpilledWriteSet {
     }
 
     /// Spills `writes` and `own_keys` to private sorted runs on disk and clears both maps.
-    /// Merges runs whenever the run count exceeds [`MAX_SPILL_RUNS`].
+    ///
+    /// Both runs are written by reference before either map is cleared: if writing either spill
+    /// file fails (e.g. `ENOSPC`, `EMFILE`, disk write error), any partial file is removed and
+    /// `writes` / `own_keys` remain completely intact. Merges runs whenever the run count exceeds
+    /// [`MAX_SPILL_RUNS`] (best-effort after the new runs are safely installed).
     pub(crate) fn spill(
         &mut self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
         own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
     ) -> Result<()> {
-        if !writes.is_empty() {
-            for &(t, _) in writes.keys() {
-                self.tables.insert(t);
-            }
+        let write_run = if !writes.is_empty() {
             let file = self.alloc_name();
-            let drained = std::mem::take(writes);
-            let run = SpillRun::write_from_iter(
+            Some(SpillRun::write_from_iter(
                 self.vfs.as_ref(),
                 file,
-                drained.into_iter().map(|((t, id), op)| Ok((t, id, op))),
-            )?;
-            self.runs.push(run);
-            if self.runs.len() > MAX_SPILL_RUNS {
-                self.merge_write_runs()?;
-            }
-        }
-        if !own_keys.is_empty() {
-            let mut entries: Vec<(TableId, Key, u32, RowId)> = Vec::new();
-            for (t, map) in own_keys.drain() {
-                for (k, (cnt, id)) in map {
+                writes.iter().map(|(&(t, id), op)| Ok((t, id, op))),
+            )?)
+        } else {
+            None
+        };
+
+        let key_run = if !own_keys.is_empty() {
+            let mut entries: Vec<(TableId, &Key, u32, RowId)> = Vec::new();
+            for (&t, map) in own_keys.iter() {
+                for (k, &(cnt, id)) in map {
                     entries.push((t, k, cnt, id));
                 }
             }
             if !entries.is_empty() {
-                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
                 let file = self.alloc_name();
-                let run = KeySpillRun::write_from_sorted(
+                match KeySpillRun::write_from_sorted(
                     self.vfs.as_ref(),
                     file,
                     entries.into_iter().map(Ok),
-                )?;
-                self.key_runs.push(run);
-                if self.key_runs.len() > MAX_SPILL_RUNS {
-                    self.merge_key_runs()?;
+                ) {
+                    Ok(run) => Some(run),
+                    Err(e) => {
+                        if let Some(wr) = write_run {
+                            let _ = self.vfs.remove(&wr.file);
+                        }
+                        return Err(e);
+                    }
                 }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(run) = write_run {
+            for &(t, _) in writes.keys() {
+                self.tables.insert(t);
+            }
+            writes.clear();
+            self.runs.push(run);
+        }
+        if let Some(run) = key_run {
+            own_keys.clear();
+            self.key_runs.push(run);
+        } else if !own_keys.is_empty() {
+            own_keys.clear();
+        }
+
+        // Compaction of old runs is an optimization after the new runs are safely persisted;
+        // ignore transient I/O errors during merge rather than failing after writes were cleared.
+        if self.runs.len() > MAX_SPILL_RUNS {
+            let _ = self.merge_write_runs();
+        }
+        if self.key_runs.len() > MAX_SPILL_RUNS {
+            let _ = self.merge_key_runs();
         }
         Ok(())
     }

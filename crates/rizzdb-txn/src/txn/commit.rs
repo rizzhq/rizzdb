@@ -1162,6 +1162,15 @@ impl<'e> Txn<'e> {
         let mut chunk_index: u32 = 0;
         let mut chunks_crc: u32 = 0;
 
+        let append_wal_abort = || {
+            if matches!(
+                engine.commit.wal_appender.append_abort(self.txn_id),
+                Err(Error::CommitOutcomeUnknown | Error::Poisoned)
+            ) {
+                engine.poison();
+            }
+        };
+
         let flush_chunk = |chunk_mutations: &mut Vec<RowMutation>,
                            chunk_bytes: &mut usize,
                            chunk_index: &mut u32,
@@ -1175,7 +1184,14 @@ impl<'e> Txn<'e> {
                 chunk_no: *chunk_index,
                 mutations: std::mem::take(chunk_mutations),
             };
-            let (crc, _seg_ts) = engine.commit.wal_appender.append_chunk(&chunk)?;
+            let (crc, _seg_ts) = match engine.commit.wal_appender.append_chunk(&chunk) {
+                Ok(v) => v,
+                Err(e @ (Error::CommitOutcomeUnknown | Error::Poisoned)) => {
+                    engine.poison();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             *chunks_crc = rizzdb_log::codec::accumulate_chunks_crc(*chunks_crc, crc);
             *chunk_index = chunk_index
                 .checked_add(1)
@@ -1262,7 +1278,7 @@ impl<'e> Txn<'e> {
 
         if let Some(e) = append_err {
             if chunk_index > 0 {
-                let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+                append_wal_abort();
             }
             drop(wal_hold);
             return (Err(e), None);
@@ -1280,7 +1296,7 @@ impl<'e> Txn<'e> {
         let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
             Ok(section) => section,
             Err(e) => {
-                let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+                append_wal_abort();
                 drop(wal_hold);
                 return (Err(e), None);
             }
@@ -1295,7 +1311,7 @@ impl<'e> Txn<'e> {
                                 err: Error|
          -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
             drop(section);
-            let _ = engine.commit.wal_appender.append_abort(self.txn_id);
+            append_wal_abort();
             drop(wal_hold);
             (Err(err), Some(trace))
         };

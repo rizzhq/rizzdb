@@ -218,14 +218,18 @@ impl<'e> Txn<'e> {
         let blob_mark = self.staged_blob_mark();
         let (row, _) = self.externalize_row_for(t, row)?;
         let op = WriteOp::Insert(row);
-        let (next_bytes, next_total) =
-            match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.rollback_staged_blobs(blob_mark);
-                    return Err(e);
-                }
-            };
+        let op_bytes = estimate_write_op_bytes(&op);
+        if let Err(e) = self.maybe_spill_before(op_bytes) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
+        let (next_bytes, next_total) = match self.check_write_budget(op_bytes, 0) {
+            Ok(b) => b,
+            Err(e) => {
+                self.rollback_staged_blobs(blob_mark);
+                return Err(e);
+            }
+        };
         let id = RowId::new(self.catalog_view().table(t).sink.allocate_sequence());
         self.record_fresh_insert_write(t, id, op, next_bytes, next_total);
         if let Some(key) = key {
@@ -233,7 +237,6 @@ impl<'e> Txn<'e> {
         }
         self.indexes
             .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
-        self.maybe_spill()?;
         Ok(id)
     }
 
@@ -293,14 +296,18 @@ impl<'e> Txn<'e> {
                 let blob_mark = self.staged_blob_mark();
                 let (row, _) = self.externalize_row(&def, row)?;
                 let op = WriteOp::Insert(row);
-                let (next_bytes, next_total) =
-                    match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.rollback_staged_blobs(blob_mark);
-                            return Err(e);
-                        }
-                    };
+                let op_bytes = estimate_write_op_bytes(&op);
+                if let Err(e) = self.maybe_spill_before(op_bytes) {
+                    self.rollback_staged_blobs(blob_mark);
+                    return Err(e);
+                }
+                let (next_bytes, next_total) = match self.check_write_budget(op_bytes, 0) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.rollback_staged_blobs(blob_mark);
+                        return Err(e);
+                    }
+                };
                 let id = RowId::new(authority.sink.allocate_sequence());
                 self.record_fresh_insert_write(t, id, op, next_bytes, next_total);
                 if let Some(key) = key {
@@ -318,14 +325,18 @@ impl<'e> Txn<'e> {
                 let blob_mark = self.staged_blob_mark();
                 let (row, _) = self.externalize_row(&def, row)?;
                 let op = WriteOp::Insert(row);
-                let (next_bytes, next_total) =
-                    match self.check_write_budget(estimate_write_op_bytes(&op), 0) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.rollback_staged_blobs(blob_mark);
-                            return Err(e);
-                        }
-                    };
+                let op_bytes = estimate_write_op_bytes(&op);
+                if let Err(e) = self.maybe_spill_before(op_bytes) {
+                    self.rollback_staged_blobs(blob_mark);
+                    return Err(e);
+                }
+                let (next_bytes, next_total) = match self.check_write_budget(op_bytes, 0) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.rollback_staged_blobs(blob_mark);
+                        return Err(e);
+                    }
+                };
                 if let Some(key) = key {
                     self.pin.check_live()?;
                     let id = RowId::new(authority.sink.allocate_sequence());
@@ -345,7 +356,6 @@ impl<'e> Txn<'e> {
                     self.record_fresh_insert_write(t, id, op, next_bytes, next_total);
                 }
             }
-            self.maybe_spill()?;
             count += 1;
         }
         Ok(count)
@@ -509,6 +519,10 @@ impl<'e> Txn<'e> {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
         };
+        if let Err(e) = self.maybe_spill_before(estimate_write_op_bytes(&op)) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
         // A visible row's write is no `Delete`: a row without one enters the key count.
         let had_existing = match self.insert_write(t, id, op) {
             Ok(b) => b,
@@ -522,7 +536,6 @@ impl<'e> Txn<'e> {
         }
         self.indexes
             .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
-        self.maybe_spill()?;
         Ok(())
     }
 
@@ -586,6 +599,10 @@ impl<'e> Txn<'e> {
             }
             (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
         };
+        if let Err(e) = self.maybe_spill_before(estimate_write_op_bytes(&op)) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
         if let Err(e) = self.insert_write(t, id, op) {
             self.rollback_staged_blobs(blob_mark);
             return Err(e);
@@ -595,7 +612,6 @@ impl<'e> Txn<'e> {
         }
         self.indexes
             .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
-        self.maybe_spill()?;
         Ok(())
     }
 
@@ -881,6 +897,10 @@ impl<'e> Txn<'e> {
             self.rollback_staged_blobs(blob_mark);
             return Err(e);
         }
+        if let Err(e) = self.maybe_spill_before(estimate_write_op_bytes(&op)) {
+            self.rollback_staged_blobs(blob_mark);
+            return Err(e);
+        }
         if let Err(e) = self.insert_write(plan.t, id, op) {
             self.rollback_staged_blobs(blob_mark);
             return Err(e);
@@ -892,7 +912,6 @@ impl<'e> Txn<'e> {
             self.indexes
                 .record_with_undo(plan.t, id, indexed, !self.savepoints.is_empty());
         }
-        self.maybe_spill()?;
         Ok(())
     }
 
@@ -910,6 +929,7 @@ impl<'e> Txn<'e> {
         let key = def.key_of(current);
         match prev_len {
             None => {
+                self.maybe_spill_before(64)?;
                 if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
@@ -949,6 +969,7 @@ impl<'e> Txn<'e> {
                 } else {
                     IndexWrite::default()
                 };
+                self.maybe_spill_before(64)?;
                 if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
                 {
@@ -958,7 +979,6 @@ impl<'e> Txn<'e> {
                     .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             }
         }
-        self.maybe_spill()?;
         Ok(())
     }
 
@@ -1430,6 +1450,7 @@ impl<'e> Txn<'e> {
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
             (key, None, _, _) => {
+                self.maybe_spill_before(64)?;
                 if self.remove_write(t, id)?
                     && let Some(key) = &key
                 {
@@ -1447,6 +1468,7 @@ impl<'e> Txn<'e> {
                         rizzdb_core::LockWait::Wait,
                     )?;
                 }
+                self.maybe_spill_before(64)?;
                 // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
                 if self.insert_write(t, id, WriteOp::Delete(key.clone(), len))?
                     && let Some(key) = &key
@@ -1460,7 +1482,6 @@ impl<'e> Txn<'e> {
                     .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
             }
         }
-        self.maybe_spill()?;
         Ok(())
     }
 

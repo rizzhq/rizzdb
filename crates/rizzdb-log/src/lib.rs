@@ -35,7 +35,7 @@ pub use record::{
     TxnChunkRecord, TxnCommitRecord,
 };
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
-pub use sim::{SimHold, SimHolds, SimVfs};
+pub use sim::{IoDelayHook, SimHold, SimHolds, SimVfs};
 #[cfg(feature = "testing")]
 pub use state::{DurableState, TableState};
 #[cfg(unix)]

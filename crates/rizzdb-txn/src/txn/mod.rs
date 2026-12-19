@@ -781,10 +781,14 @@ impl<'e> Txn<'e> {
         Ok(spilled.get_own_key(t, key)?.filter(|(cnt, _)| *cnt > 0))
     }
 
-    /// Spills the in-memory write set and `own_keys` to private disk runs when approximate
-    /// in-memory heap bytes reach the effective spill budget and no staged DDL or savepoint is
-    /// active (`ADR-0081`).
-    pub(super) fn maybe_spill(&mut self) -> Result<()> {
+    /// Spills existing in-memory writes and `own_keys` to private disk runs **before** buffering
+    /// a new write of `additional_bytes` when approximate in-memory heap bytes would reach the
+    /// effective spill budget and no staged DDL or savepoint is active (`ADR-0081`).
+    ///
+    /// Running the spill before mutating `self.writes` / `self.own_keys` / `self.indexes` ensures
+    /// that a spill I/O error (`ENOSPC`, `EMFILE`, disk write failure) leaves the failing DML
+    /// call completely unapplied rather than half-buffered in `self.writes`.
+    pub(super) fn maybe_spill_before(&mut self, additional_bytes: usize) -> Result<()> {
         // Count per-entry `BTreeMap` + `WriteOp`/`Row` heap overhead and `own_keys` `HashMap`
         // bucket overhead alongside encoded payload bytes so the spill trigger reflects actual RAM
         // without over-splitting into tiny runs.
@@ -799,7 +803,13 @@ impl<'e> Txn<'e> {
         if approx_heap.abs_diff(self.write_mem_guard.bytes() as usize) >= CHARGE_QUANTUM {
             self.write_mem_guard.resize_tracked(approx_heap as u64);
         }
-        if approx_heap < self.effective_spill_bytes() {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        let projected = approx_heap
+            .saturating_add(additional_bytes)
+            .saturating_add(WRITE_ENTRY_OVERHEAD);
+        if projected < self.effective_spill_bytes() {
             return Ok(());
         }
         if self.has_staged_ddl() || !self.savepoints.is_empty() {
