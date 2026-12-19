@@ -2,8 +2,7 @@
 id: ISS-hktr
 title: "Pilot Hegel for stateful property tests against proptest"
 status: planned
-priority: P2
-milestone: MS-0033
+priority: P3
 depends: []
 created: 2026-12-14
 ---

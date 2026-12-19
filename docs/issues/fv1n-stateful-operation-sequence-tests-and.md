@@ -20,9 +20,10 @@ unlike Pebble's metamorphic test that runs one operation sequence across many ra
 configurations and compares outputs.
 
 When this closes: stateful sequence tests (with crash/reopen operations interleaved) cover the
-`rizzdb-lsm` store, the WAL/manifest recovery path, and the `Txn` API against `rizzdb-model`,
-shrinking to minimal operation sequences; a metamorphic test runs each generated sequence
-across randomized engine configurations (memtable/block/run sizes, compaction triggers, cache
-sizes, row/column storage, sync modes) and asserts identical observable results; cheap cases run
-in `[profile.ci]`, sweeps in `tests/diff/`; seeds reproduce via `rizzdb-seed`. Study:
-Pebble's `internal/metamorphic` (CockroachDB), `refs/rocksdb/tools/db_crashtest.py`.
+`rizzdb-lsm` / `rizzdb-store` layer, the WAL/manifest recovery path, and the `Txn` API against
+`rizzdb-model`, shrinking to minimal operation sequences; a metamorphic test runs each generated
+sequence across randomized engine configurations (memtable/block/run sizes, compaction triggers,
+blob out-of-row thresholds, metadata cache shares, spill budgets, cache sizes, row/column storage,
+sync modes) and asserts identical observable results; cheap cases run in `[profile.ci]`, sweeps in
+`tests/diff/`; seeds reproduce via `rizzdb-seed`. Study: Pebble's `internal/metamorphic`
+(CockroachDB), `refs/rocksdb/tools/db_crashtest.py`.

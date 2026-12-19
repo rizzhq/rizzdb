@@ -15,5 +15,6 @@ created: 2026-12-14
 The `ADR-0041` hidden-method lint in `tools/xtask` currently matches bare `.cancel` tokens across
 `rizzdb-query`, causing false positives on local `ExecCtx`/`BudgetGuard`/`CancelToken` fields and
 methods unrelated to `rizzdb-txn`. Narrow the rule so it flags `rizzdb-txn` hidden methods without
-rejecting legitimate `CancelToken::cancel` or query-layer cancellation helpers, and add fixture
-regression coverage in `tools/xtask`.
+rejecting legitimate `CancelToken::cancel` or query-layer cancellation helpers, add fixture
+regression coverage in `tools/xtask`, and split the 84 KiB `tools/xtask/src/lint.rs` monolith into
+focused per-domain modules under `tools/xtask/src/lint/`.

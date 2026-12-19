@@ -12,10 +12,14 @@ created: 2026-12-14
 
 ## Goal
 
-The workspace has ~11 `unsafe` sites and many hand-written binary decoders. Neither Miri nor
-sanitizers run in CI, and decoder allocation bounds are tested and fuzzed but not proven.
+Production crates now enforce zero `unsafe` code via `ADR-0028` (`tools/xtask` confines the only
+`unsafe` impl to the test-only `CountingAlloc` in `crates/rizzdb-bench/src/peak.rs`), so Miri over
+production `unsafe` is no longer the primary risk. However, real multi-threaded paths in
+`rizzdb-server` and `rizzdb-txn`, native/SIMD dependencies, and hand-written binary decoders do
+not yet run under sanitizers in CI.
 
-When this closes: `nightly.yml` runs Miri on the crates with `unsafe` (and their pure codec
-tests) and AddressSanitizer + ThreadSanitizer builds of the fast tier; Kani harnesses prove
-bounded allocation and no panics for the WAL record, manifest, and index-block header decoders
-on bounded inputs; any finding is fixed or filed.
+When this closes: `nightly.yml` runs AddressSanitizer (ASan/LSan) and ThreadSanitizer (TSan)
+builds over the fast tier (`rizzdb-txn`, `rizzdb-server`, `rizzdb-lsm`, `rizzdb-store`,
+`rizzdb-exec`), plus a focused Miri check on `CountingAlloc` if feasible; optionally, narrow Kani
+harnesses may cover the smallest fixed-header/varint decoders if maintenance cost stays bounded;
+any finding is fixed or filed.

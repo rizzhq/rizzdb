@@ -3,6 +3,7 @@ id: ISS-218m
 title: "Run pinned WideRows resource smoke check in pre-push and push CI"
 status: planned
 priority: P2
+milestone: MS-0031
 depends: []
 created: 2026-12-17
 ---

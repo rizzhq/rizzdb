@@ -22,7 +22,7 @@ SPEC.loader.exec_module(mod)
 class CheckCloseoutTests(unittest.TestCase):
     def test_script_stays_minimal(self) -> None:
         line_count = len(SCRIPT.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(line_count, 550, f"check-closeout.py grew to {line_count} lines")
+        self.assertLessEqual(line_count, 620, f"check-closeout.py grew to {line_count} lines")
 
     def test_a_run_that_stopped_mid_step_is_noted(self) -> None:
         import tempfile
@@ -62,6 +62,8 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (ci)",
                 "cargo test (rizzdb-bench --no-run)",
                 "nextest (rizzdb-bench fast)",
+                "build bench-smoke bins",
+                "bench-smoke (quick)",
                 "compat smoke",
             ],
         )
@@ -86,11 +88,36 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("--ignore-default-filter", bench_fast)
         self.assertIn("--test", bench_fast)
         self.assertIn("fast", bench_fast)
+        bench_smoke = by_label["bench-smoke (quick)"][0]
+        self.assertIn("--scale", bench_smoke)
+        self.assertIn("quick", bench_smoke)
+        self.assertIn("--ignore-timing", bench_smoke)
 
     def test_caller_sampling_env_is_preserved(self) -> None:
         env = mod.ci_nextest_env({"PROPTEST_CASES": "256"})
         self.assertEqual(env, {"RIZZDB_SEED_CAP": "1"})
         self.assertEqual(mod.ci_nextest_env({"PROPTEST_CASES": "8", "RIZZDB_SEED_CAP": "4"}), {})
+
+    def test_pre_nightly_mode(self) -> None:
+        plan = mod.steps(pre_nightly=True)
+        self.assertEqual(
+            [label for label, _, _ in plan],
+            [
+                "nextest (slow tier)",
+                "nextest (rizzdb-query::fast column)",
+                "nextest (rizzdb-query::fast lsm-tiny)",
+            ],
+        )
+        slow_cmd = plan[0][1]
+        self.assertIn("--no-fail-fast", slow_cmd)
+        self.assertEqual(slow_cmd[slow_cmd.index("--cargo-profile") + 1], "release-checked")
+        self.assertEqual(slow_cmd[slow_cmd.index("-E") + 1], mod.PRE_NIGHTLY_SLOW_FILTER)
+        self.assertEqual(plan[1][2], {"RIZZDB_STORAGE": "column"})
+        self.assertEqual(plan[2][2], {"RIZZDB_LSM_TINY": "1"})
+
+        dev_plan = mod.steps(pre_nightly=True, cargo_profile="dev")
+        for _, cmd, _ in dev_plan:
+            self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
 
     def test_scoped_modes_and_full_closeout(self) -> None:
         diff_plan = mod.steps(differentials_only=True)
@@ -111,7 +138,9 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("release-checked", col_plan[0][1])
         self.assertIn("--no-fail-fast", col_plan[0][1])
 
-        full_labels = [label for label, _, _ in mod.steps()]
+        full_plan = mod.steps()
+        full_by_label = {label: (cmd, env) for label, cmd, env in full_plan}
+        full_labels = [label for label, _, _ in full_plan]
         for required in (
             "fmt",
             "records check",
@@ -131,6 +160,9 @@ class CheckCloseoutTests(unittest.TestCase):
             "compat smoke",
         ):
             self.assertIn(required, full_labels)
+        loom_cmd, _ = full_by_label["loom tests"]
+        for pkg in mod.LOOM_CRATES:
+            self.assertIn(pkg, loom_cmd, f"full loom tests missing {pkg}")
 
     def test_detect_fast_linker_env(self) -> None:
         env, linker = mod.detect_fast_linker_env(
@@ -171,6 +203,12 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("nextest (ci):", out.getvalue())
 
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = mod.main(["--pre-nightly", "--dry-run"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("nextest (slow tier):", out2.getvalue())
+
     def test_explicit_target_lists_match_workspace_metadata(self) -> None:
         raw = subprocess.check_output(
             ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, text=True
@@ -209,7 +247,10 @@ class CheckCloseoutTests(unittest.TestCase):
         )
 
     def test_workflows_stay_aligned(self) -> None:
+        import sys
+
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci_norm = ci.replace("\n          ", " ").replace('RUSTDOCFLAGS="-D warnings" ', "")
         for target in mod.CI_NEXTEST_TARGETS:
             self.assertIn(f"--test {target}", ci)
         self.assertIn("--exclude rizzdb-bench", ci)
@@ -218,11 +259,8 @@ class CheckCloseoutTests(unittest.TestCase):
         for label, cmd, _ in mod.steps(pre_push=True, base_env={}):
             if label in ("fmt", "records check", "xtask check-disallowed", "compat smoke"):
                 continue
-            self.assertIn(
-                " ".join(cmd),
-                ci.replace("\n          ", " ").replace('RUSTDOCFLAGS="-D warnings" ', ""),
-                label,
-            )
+            normalized = ["python3" if c == sys.executable else c for c in cmd]
+            self.assertIn(" ".join(normalized), ci_norm, label)
         self.assertIn("scripts/compat-smoke.py --require", ci)
         self.assertNotIn("nightly-smoke", ci)
         self.assertNotIn("--check-junit", ci)
@@ -240,8 +278,19 @@ class CheckCloseoutTests(unittest.TestCase):
             "scripts/check-closeout.py --storage-column --archive-file target/release-checked-tests.tar.zst",
             nightly,
         )
-        # Only `build-artifacts` builds `rizzdb-server` in `nightly.yml`.
-        self.assertEqual(nightly.count("cargo build -p rizzdb-server --bin rizzdb-server"), 1)
+        # Loom and per-crate checks stay aligned between check-closeout.py and nightly.yml.
+        expected_loom_flags = " ".join(f"-p {pkg}" for pkg in mod.LOOM_CRATES)
+        self.assertIn(f"cargo test {expected_loom_flags} --release --lib loom_", nightly)
+        expected_per_crate = " ".join(mod.PER_CRATE_CHECKS)
+        self.assertIn(f"for p in {expected_per_crate}; do", nightly)
+        # Only `build-artifacts` builds `rizzdb-server` (in release-checked) in `nightly.yml`.
+        self.assertEqual(
+            nightly.count(
+                "cargo build -p rizzdb-server --bin rizzdb-server --profile release-checked"
+            ),
+            1,
+        )
+        self.assertNotIn("target/debug/rizzdb-server", nightly)
 
         for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
             text = path.read_text(encoding="utf-8")

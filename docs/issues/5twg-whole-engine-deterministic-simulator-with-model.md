@@ -19,13 +19,15 @@ randomized histories with aggressive fault injection, check every result against
 also check liveness (the system always makes progress after faults stop). RizzDB has no such
 harness, and `MS-0025` replication will need one before its protocol code lands.
 
-When this closes: a `rizzdb-sim` harness (test-only, behind `testing`) drives the full engine
-(`rizzdb` facade, all storage modes, background maintenance on the `ISS-z1aa` executor) with a
-seeded workload generator (DDL, DML, multi-statement transactions, backup, close/reopen,
-crash/restart) under `SimVfs` faults (torn writes, I/O/`fsync` errors, `ENOSPC`, bit-rot) and
-swarm-style randomized fault/feature mixes per seed; results are checked against
-`rizzdb-model` (committed state, snapshot reads, isolation via the existing SI checker), a
-liveness phase asserts progress after faults are disabled, failures print a one-line
-`RIZZDB_SEED=` reproducer and a minimized operation log, a short sweep runs in `nightly.yml`, and
-long sweeps run on the dedicated bench host. The design leaves a seam for a simulated network so
-`ISS-0021` replication can join it.
+When this closes: the existing `SimExecutor` (`crates/rizzdb-txn/src/executor/sim.rs`, shipped in
+`ISS-z1aa`) is expanded into a whole-engine simulator driving the full `rizzdb` engine across row
+and column storage, out-of-row `.blb` blobs and GC, segmented bitmap/JSON/FTS indexes, chunked
+transactions, row locks, backup, close/reopen, and crash/restart under live `SimVfs` fault
+injection (torn writes, I/O/`fsync` errors, `ENOSPC`, bit-rot) with swarm-style randomized fault
+and feature mixes per seed; results are checked against `rizzdb-model` (committed state, snapshot
+reads, isolation via the existing SI checker); a liveness phase asserts progress after faults are
+disabled; targeted `shuttle_` models cover concurrent blob GC vs. snapshots, chunked txn + row
+locks, and run-metadata cache eviction; failures print a one-line `RIZZDB_SEED=` reproducer and a
+minimized operation log; a short sweep runs in `nightly.yml` and longer sweeps run in a weekly
+scheduled workflow. The design leaves a seam for a simulated network so `ISS-0021` replication can
+join it.

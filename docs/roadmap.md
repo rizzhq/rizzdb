@@ -13,13 +13,26 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-*(No active milestone; next up is `MS-0010` below.)*
+- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
+  CI/closeout parity, `--pre-nightly` mode, and `release-checked` nightly server (`ISS-9ae0`),
+  cloud-devbox `--differentials` split & `watch-ci.py --workflow`/`--run-id` (`ISS-yrwr`), fast
+  pinned `WideRows` resource smoke in `--pre-push` & push CI (`ISS-218m`), scoped `xtask`
+  `ADR-0041` `.cancel` lint & `lint.rs` split (`ISS-5qah`), enforced ADR closeout checks in
+  `records.py` (`ISS-dxb5`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`), and PostgreSQL
+  `SQLSTATE` doc-parity test (`ISS-n68q`).
 
 ## Next
 
-Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) is complete. The next milestones
-run in this order:
+Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) is complete. After `MS-0031`,
+the next milestones run in this order:
 
+- [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
+  whole-engine simulator over `SimExecutor` (`ISS-5twg`), `rizzdb-exec` spill-equivalence &
+  `MemoryManager` differential oracle (`ISS-zk20`), stateful & configuration-permutation
+  metamorphic tests (`ISS-fv1n`), continuous sharded fuzzing + `.blb`/spill/structure-aware SQL
+  targets (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), hostile-environment faults
+  (`ISS-cc21`), online `verify`/scrub (`ISS-spb0`), mutation/coverage (`ISS-stkb`), and ASan/TSan
+  sanitizers (`ISS-pgq2`); precedes `MS-0025`.
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
   whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
@@ -43,20 +56,10 @@ run in this order:
   schemas and query shapes of open-source apps that run PostgreSQL + ClickHouse / OpenSearch
   today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured on RizzDB against the
   reference databases; after `MS-0023`, `UUID` / `TIMESTAMPTZ` (`ISS-6bgk`) and ideally `MS-0010`.
-- [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
-  whole-engine simulator (`ISS-5twg`) on the `MS-0037` executor, stateful &
-  configuration-metamorphic tests (`ISS-fv1n`), Hegel pilot (`ISS-hktr`), continuous fuzzing
-  (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), mutation/coverage (`ISS-stkb`),
-  Miri/sanitizers/Kani (`ISS-pgq2`), hostile-environment faults (`ISS-cc21`), and online
-  `verify`/scrub (`ISS-spb0`); precedes `MS-0025`.
 - [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
   primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
   cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
   stability / versioning contract & cross-version upgrade transitions (`ISS-t5ag`).
-- [MS-0031 — Developer tooling, CI ergonomics, and static guardrails](milestones/0031-developer-tooling-ci-ergonomics-and-static.md):
-  scope `xtask` `ADR-0041` `.cancel` lint (`ISS-5qah`), enforce ADR closeout checks in
-  `records.py` (`ISS-dxb5`), cloud-devbox `--differentials` split & `watch-ci.py --workflow`
-  (`ISS-yrwr`), Loom-safe in-memory `Vfs` helper (`ISS-vbp1`).
 
 ## Later
 

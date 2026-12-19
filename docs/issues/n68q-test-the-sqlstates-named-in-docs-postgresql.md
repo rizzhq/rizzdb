@@ -3,6 +3,7 @@ id: ISS-n68q
 title: "Test the SQLSTATEs named in docs/postgresql-compatibility.md against the server"
 status: planned
 priority: P2
+milestone: MS-0031
 depends: []
 created: 2026-12-15
 ---
