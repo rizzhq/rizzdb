@@ -757,6 +757,9 @@ pub struct Replayed {
     /// The `first_commit_ts` of the segment holding the first lost record (the quarantine
     /// starts there).
     pub lost_segment: Option<Timestamp>,
+    /// `(earliest_chunk_seg_first_ts, commit_ts)` spans for replayed chunked commits so WAL
+    /// cleanup retains earlier segments holding chunks until `commit_ts` is checkpointed.
+    pub chunk_segment_pins: Vec<(Timestamp, Timestamp)>,
 }
 
 /// Why a record failed.
@@ -817,6 +820,7 @@ pub fn replay(
     let mut last = None::<Timestamp>;
     let mut replayed = 0usize;
     let mut stopped: Option<(Truncation, Timestamp)> = None;
+    let mut chunk_segment_pins: Vec<(Timestamp, Timestamp)> = Vec::new();
     while let Some(entry) = reader.next_entry()? {
         let segment_first_ts = reader
             .current_segment_first_ts()
@@ -835,6 +839,15 @@ pub fn replay(
         };
         match replay_res {
             Ok(()) => {
+                if !entry.chunks.is_empty()
+                    && let Some(first_seg_ts) = entry
+                        .chunks
+                        .iter()
+                        .filter_map(|c| crate::wal::parse_segment_name(&c.file))
+                        .min()
+                {
+                    chunk_segment_pins.push((first_seg_ts, ts));
+                }
                 replayed += 1;
                 last = Some(ts);
             }
@@ -924,6 +937,7 @@ pub fn replay(
         torn_tail,
         truncated,
         lost_segment,
+        chunk_segment_pins,
     })
 }
 
@@ -1391,7 +1405,11 @@ pub fn finish(
         fs.sync_dir()?;
     }
     // Cleanup deletes covered segments from the writer's list, never listing.
-    checkpointer.set_segments(wal.segment_list());
+    let seg_list = wal.segment_list();
+    for &(first_seg_ts, commit_ts) in &replayed.chunk_segment_pins {
+        seg_list.pin_chunk_span(first_seg_ts, commit_ts);
+    }
+    checkpointer.set_segments(seg_list);
 
     if wrote_manifest && !newer_manifest_exists {
         // Reported as the recovery's cleanup, not as a checkpoint's.
