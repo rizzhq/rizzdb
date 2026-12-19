@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 ## Open
 
 - 2026-12-19 (ISS-zk20): bench-smoke --scale quick failed with ROWS CHANGED dml/dml_delete_range_100 during debug --pre-push because dml.json sets budget_ms=3000 while dml_insert_row/dml_delete_range_100 mutate row count; a brief host I/O stall stopped the SQL array early under budget_ms so SELECT count(*) differed between baseline and candidate. Disabling budget_ms (or enforcing full SQL array execution on DML plans / --ignore-timing runs) would make the row-digest check host-speed-independent.
+- 2026-12-19 (ISS-spb0): check-closeout.py --pre-push and push ci.yml only run dev (debug_assertions=true) builds, so a #[cfg(debug_assertions)]-gated enum variant (ChunkMode::Unaccounted) broke downstream Deploy demo's --release build; add a fast release cargo check or catch cfg(debug_assertions) drift in --pre-push
