@@ -12,4 +12,5 @@ mod index_differential;
 mod lsm_campaign;
 mod ordered_indexes;
 mod schema_evolution;
+mod stateful_metamorphic;
 mod stress;

@@ -1,0 +1,363 @@
+//! Shrinking stateful operation-sequence `proptest` on the `Txn` API against `rizzdb-model`:
+//! interleaves point writes, multi-row chunked writes (write-set spill), out-of-row `.blb`
+//! payloads, aborted transactions, pinned MVCC snapshots, `checkpoint`, `maintain` (flush/compact/
+//! GC), clean reopens, and `SimVfs::crash` power-loss recovery across `RowStorage::Lsm` and
+//! `RowStorage::Column`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use proptest::prelude::*;
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Timestamp, Value};
+use rizzdb_log::{DurableConfig, SimVfs};
+use rizzdb_model::Model;
+use rizzdb_model::history::HistoryTarget;
+use rizzdb_txn::{Engine, EngineConfig, LsmConfig, Maintenance, RowStorage, Txn};
+
+const KEY_SPACE: i64 = 12;
+
+#[derive(Clone, Debug)]
+enum PayloadKind {
+    Short(u16),
+    Blob(u16),
+    Null,
+}
+
+#[derive(Clone, Debug)]
+enum TxnOp {
+    Upsert {
+        key: i64,
+        cat: i64,
+        payload: PayloadKind,
+    },
+    Delete {
+        key: i64,
+    },
+    MultiRowBatch {
+        start_key: i64,
+        count: u8,
+        tag: u16,
+    },
+    AbortedWrite {
+        key: i64,
+        tag: u16,
+    },
+    PinSnapshot,
+    DropOldestSnapshot,
+    Checkpoint,
+    Maintain,
+    CleanReopen,
+    CrashReopen {
+        crash_seed: u64,
+    },
+}
+
+fn payload_strategy() -> impl Strategy<Value = PayloadKind> {
+    prop_oneof![
+        4 => (0u16..200).prop_map(PayloadKind::Short),
+        3 => (0u16..200).prop_map(PayloadKind::Blob),
+        2 => Just(PayloadKind::Null),
+    ]
+}
+
+fn txn_op_strategy() -> impl Strategy<Value = TxnOp> {
+    prop_oneof![
+        6 => (0..KEY_SPACE, 0i64..4, payload_strategy())
+            .prop_map(|(key, cat, payload)| TxnOp::Upsert { key, cat, payload }),
+        3 => (0..KEY_SPACE).prop_map(|key| TxnOp::Delete { key }),
+        2 => (0..KEY_SPACE, 2u8..6, 0u16..100)
+            .prop_map(|(start_key, count, tag)| TxnOp::MultiRowBatch { start_key, count, tag }),
+        2 => (0..KEY_SPACE, 0u16..100).prop_map(|(key, tag)| TxnOp::AbortedWrite { key, tag }),
+        2 => Just(TxnOp::PinSnapshot),
+        2 => Just(TxnOp::DropOldestSnapshot),
+        2 => Just(TxnOp::Checkpoint),
+        3 => Just(TxnOp::Maintain),
+        2 => Just(TxnOp::CleanReopen),
+        2 => any::<u64>().prop_map(|crash_seed| TxnOp::CrashReopen { crash_seed }),
+    ]
+}
+
+fn table_def() -> TableDefInput {
+    TableDefInput {
+        name: "items".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "cat".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn make_value(p: &PayloadKind) -> Value {
+    match p {
+        PayloadKind::Short(tag) => Value::text(&format!("s-{tag:03}")),
+        PayloadKind::Blob(tag) => Value::text(&format!("b-{tag:03}-{}", "x".repeat(96))),
+        PayloadKind::Null => Value::Null,
+    }
+}
+
+fn engine_cfg(storage: RowStorage) -> EngineConfig {
+    EngineConfig {
+        row_storage: storage,
+        durable: DurableConfig {
+            segment_size: 1024,
+            preallocate: false,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            memory_budget: 2 << 20,
+            block_bytes: 256,
+            run_target_bytes: 2048,
+            level_base_bytes: 4096,
+            l0_trigger: 2,
+            max_open_runs: 4,
+            manifest_roll_min: 1024,
+            ..LsmConfig::tiny()
+        }
+        .with_memtable_bytes(2048),
+        inline_value_threshold: 48,
+        write_set_spill_bytes: 256,
+        stream_batch_rows: 8,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    }
+}
+
+fn canonical_rows(rows: Vec<(rizzdb_core::RowId, Row)>) -> BTreeMap<i64, Vec<Value>> {
+    let mut out = BTreeMap::new();
+    for (_, r) in rows {
+        let Value::Int64(k) = r.values()[0] else {
+            panic!("expected Int64 key");
+        };
+        out.insert(k, r.values().to_vec());
+    }
+    out
+}
+
+fn verify_state(
+    engine: &Engine,
+    model: &Model,
+    table: TableId,
+    pins: &VecDeque<(Txn<'_>, Timestamp)>,
+    step_label: &str,
+) {
+    let latest_ts = model.visible_ts();
+    let expected_latest = canonical_rows(model.scan_at(table, latest_ts).unwrap());
+    let ro = engine.begin_read_only();
+    let got_latest = canonical_rows(ro.scan(table).unwrap());
+    assert_eq!(
+        got_latest, expected_latest,
+        "full scan mismatch against rizzdb-model after {step_label}"
+    );
+    for k in 0..KEY_SPACE {
+        let got_pk = ro
+            .get_by_pk(table, &[Value::Int64(k)])
+            .unwrap()
+            .map(|(_, r)| r.values().to_vec());
+        let want_pk = expected_latest.get(&k).cloned();
+        assert_eq!(
+            got_pk, want_pk,
+            "get_by_pk({k}) mismatch against rizzdb-model after {step_label}"
+        );
+    }
+    drop(ro);
+
+    for (snap_tx, ts) in pins {
+        let want_snap = canonical_rows(model.scan_at(table, *ts).unwrap());
+        let got_snap = canonical_rows(snap_tx.scan(table).unwrap());
+        assert_eq!(
+            got_snap, want_snap,
+            "pinned snapshot at ts={ts} diverged after {step_label}"
+        );
+    }
+}
+
+fn run_epoch(
+    engine: &Engine,
+    model: &mut Model,
+    table: TableId,
+    ops: &[TxnOp],
+    start_idx: usize,
+) -> Option<(usize, Option<u64>)> {
+    let mut pins: VecDeque<(Txn<'_>, Timestamp)> = VecDeque::new();
+    for (offset, op) in ops[start_idx..].iter().enumerate() {
+        let idx = start_idx + offset;
+        match op {
+            TxnOp::Upsert { key, cat, payload } => {
+                let row = Row::new(vec![
+                    Value::Int64(*key),
+                    Value::Int64(*cat),
+                    make_value(payload),
+                ]);
+                let mut tx = engine.begin();
+                let mut mtx = model.begin();
+                let eng_existing = tx.get_by_pk(table, &[Value::Int64(*key)]).unwrap();
+                let mod_existing = model.get_by_pk(&mtx, table, &[Value::Int64(*key)]).unwrap();
+                assert_eq!(eng_existing.is_some(), mod_existing.is_some());
+                if let (Some((eid, _)), Some((mid, _))) = (eng_existing, mod_existing) {
+                    tx.update(table, eid, row.clone()).unwrap();
+                    model.update(&mut mtx, table, mid, row).unwrap();
+                } else {
+                    tx.insert(table, row.clone()).unwrap();
+                    model.insert(&mut mtx, table, row).unwrap();
+                }
+                tx.commit().unwrap();
+                model.commit(mtx).unwrap();
+            }
+            TxnOp::Delete { key } => {
+                let mut tx = engine.begin();
+                let mut mtx = model.begin();
+                let eng_existing = tx.get_by_pk(table, &[Value::Int64(*key)]).unwrap();
+                let mod_existing = model.get_by_pk(&mtx, table, &[Value::Int64(*key)]).unwrap();
+                assert_eq!(eng_existing.is_some(), mod_existing.is_some());
+                if let (Some((eid, _)), Some((mid, _))) = (eng_existing, mod_existing) {
+                    tx.delete(table, eid).unwrap();
+                    model.delete(&mut mtx, table, mid).unwrap();
+                    tx.commit().unwrap();
+                    model.commit(mtx).unwrap();
+                } else {
+                    tx.abort();
+                    model.abort(mtx);
+                }
+            }
+            TxnOp::MultiRowBatch {
+                start_key,
+                count,
+                tag,
+            } => {
+                let mut tx = engine.begin();
+                let mut mtx = model.begin();
+                for d in 0..i64::from(*count) {
+                    let k = (*start_key + d) % KEY_SPACE;
+                    let row = Row::new(vec![
+                        Value::Int64(k),
+                        Value::Int64(k % 4),
+                        Value::text(&format!("batch-{tag:03}-{k}-{}", "z".repeat(88))),
+                    ]);
+                    let eng_existing = tx.get_by_pk(table, &[Value::Int64(k)]).unwrap();
+                    let mod_existing = model.get_by_pk(&mtx, table, &[Value::Int64(k)]).unwrap();
+                    assert_eq!(eng_existing.is_some(), mod_existing.is_some());
+                    if let (Some((eid, _)), Some((mid, _))) = (eng_existing, mod_existing) {
+                        tx.update(table, eid, row.clone()).unwrap();
+                        model.update(&mut mtx, table, mid, row).unwrap();
+                    } else {
+                        tx.insert(table, row.clone()).unwrap();
+                        model.insert(&mut mtx, table, row).unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+                model.commit(mtx).unwrap();
+            }
+            TxnOp::AbortedWrite { key, tag } => {
+                let row = Row::new(vec![
+                    Value::Int64(*key),
+                    Value::Int64(99),
+                    Value::text(&format!("aborted-{tag:03}-{}", "q".repeat(80))),
+                ]);
+                let mut tx = engine.begin();
+                if let Some((eid, _)) = tx.get_by_pk(table, &[Value::Int64(*key)]).unwrap() {
+                    tx.update(table, eid, row).unwrap();
+                } else {
+                    tx.insert(table, row).unwrap();
+                }
+                tx.abort();
+            }
+            TxnOp::PinSnapshot => {
+                if pins.len() < 3 {
+                    let snap_tx = engine.begin_read_only();
+                    let ts = model.visible_ts();
+                    pins.push_back((snap_tx, ts));
+                }
+            }
+            TxnOp::DropOldestSnapshot => {
+                pins.pop_front();
+            }
+            TxnOp::Checkpoint => {
+                engine.checkpoint().unwrap();
+            }
+            TxnOp::Maintain => {
+                for _ in 0..4 {
+                    engine.maintain();
+                    engine.maintain_storage();
+                }
+            }
+            TxnOp::CleanReopen => {
+                verify_state(
+                    engine,
+                    model,
+                    table,
+                    &pins,
+                    &format!("before step {idx} CleanReopen"),
+                );
+                return Some((idx + 1, None));
+            }
+            TxnOp::CrashReopen { crash_seed } => {
+                return Some((idx + 1, Some(*crash_seed)));
+            }
+        }
+    }
+    verify_state(engine, model, table, &pins, "final");
+    None
+}
+
+fn run_txn_sequence(storage: RowStorage, ops: &[TxnOp]) {
+    let mut vfs = Arc::new(SimVfs::new(0x7478_0001));
+    let cfg = engine_cfg(storage);
+    let mut engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+    let mut model = Model::new();
+
+    let (table, _) = engine.create_table(table_def()).unwrap();
+    let (model_table, _) = model.create_table(table_def()).unwrap();
+    assert_eq!(table, model_table);
+
+    let mut pos = 0;
+    while let Some((next_pos, crash_seed)) = run_epoch(&engine, &mut model, table, ops, pos) {
+        drop(engine);
+        if let Some(seed) = crash_seed {
+            vfs = Arc::new(vfs.crash(seed));
+        }
+        engine = Engine::open(vfs.clone(), cfg.clone()).unwrap();
+        let empty = VecDeque::new();
+        verify_state(
+            &engine,
+            &model,
+            table,
+            &empty,
+            &format!("reopen after step {} (crash={crash_seed:?})", next_pos - 1),
+        );
+        pos = next_pos;
+    }
+}
+
+proptest! {
+    #![proptest_config(rizzdb_seed::proptest_config())]
+
+    #[test]
+    fn stateful_txn_sequence_matches_model_row(
+        ops in proptest::collection::vec(txn_op_strategy(), 1..20),
+    ) {
+        run_txn_sequence(RowStorage::Lsm, &ops);
+    }
+
+    #[test]
+    fn stateful_txn_sequence_matches_model_column(
+        ops in proptest::collection::vec(txn_op_strategy(), 1..20),
+    ) {
+        run_txn_sequence(RowStorage::Column, &ops);
+    }
+}
