@@ -6,7 +6,7 @@ created: 2026-11-16
 superseded-in-part-by: [ADR-0035]
 amended-by: [ADR-0041]
 note: "(Phase 23); (Phase 29c)"
-issues: [ISS-0051]
+issues: [ISS-0051, ISS-acg9]
 ---
 
 # ADR-0030 — Online index build, and dropping indexes and projections
@@ -170,3 +170,17 @@ Amends decision 5 and Consequences for permanent non-retryable ordered-index bui
   ordered index, `start_index_builds` does not restart the failing build, reads return `NotCovered`
   for automatic table fallback, `wait_index_ready` immediately returns `Error::IndexBuildFailed`,
   and `drop_index` removes the failed definition and releases its name and `ColumnInUse`.
+
+### 2026-12-12, ISS-acg9 (backfilled 2026-12-19, ISS-dxb5)
+
+Amends Consequences for the SQL layer (`CREATE [UNIQUE] INDEX`, embedded `Connection` and
+`pgwire`):
+- The engine-level `create_ordered_index` API continues to return at `T0` and build online without
+  blocking commits, but SQL `Statement::CreateIndex` now waits synchronously via
+  `Engine::wait_index_ready` (polling in 50 ms cooperative-cancellation slices) before returning
+  `SqlResult::Ddl`.
+- If validation finds duplicates (`Error::UniqueViolation` / `SQLSTATE 23505`), fails permanently
+  (`Error::IndexBuildFailed`), or is cancelled/timed out, SQL cleans up any non-dropped incomplete
+  index via `drop_index` and returns the error directly from `CREATE [UNIQUE] INDEX`.
+- Once SQL `CREATE UNIQUE INDEX` returns `Ok`, the index is `Ready` and immediately enforces
+  uniqueness on the next statement with zero race window.
