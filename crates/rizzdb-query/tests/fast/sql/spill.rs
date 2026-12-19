@@ -107,7 +107,7 @@ fn setup_events(seed: u64) -> (Arc<SimVfs>, Engine) {
     .expect("create events");
     let pad = "a".repeat(56);
     let mut vals = Vec::with_capacity(5000);
-    // 5,000 rows across 2,500 distinct groups (> 256 KiB free + 384 KiB pool).
+    // 5,000 rows across 2,500 distinct groups and 4,800 distinct tags (> 256 KiB free + 384 KiB pool).
     for i in 0..5000_i64 {
         let g = i % 2500;
         let grp_sql = if g == 0 {
@@ -120,7 +120,7 @@ fn setup_events(seed: u64) -> (Arc<SimVfs>, Engine) {
         } else {
             ((i * 7) % 90).to_string()
         };
-        let tag = format!("t{:04}-{pad}", i % 2400);
+        let tag = format!("t{:04}-{pad}", i % 4800);
         vals.push(format!(
             "({i}, {grp_sql}, {v}, DECIMAL '{}.25', '{tag}')",
             (i % 40) + 1
@@ -410,8 +410,8 @@ fn hash_join_spills_skewed_single_key_bnl() {
     for sql in [
         "SELECT sk_l.id, sk_r.id, sk_l.pad, sk_r.pad FROM sk_l INNER JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
         "SELECT sk_l.id, sk_r.id, sk_r.pad FROM sk_l LEFT JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
-        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) > 0)",
-        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND NOT EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) > 0)",
+        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) = LENGTH(sk_l.pad))",
+        "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND NOT EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) = LENGTH(sk_l.pad))",
     ] {
         let mut expected = query_rows(&engine, sql);
         let (mut got, spill_bytes, _) = stream_under_pool(&engine, &pool, sql);
