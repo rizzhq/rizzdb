@@ -1,0 +1,210 @@
+use super::*;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+fn lines(rule: Rule<'_>, rel: &str, text: &str) -> Vec<usize> {
+    rule(&Source::from_rust(rel, text).unwrap())
+        .into_iter()
+        .collect()
+}
+
+/// Every fixture: the rule reports exactly the marked lines (what a run checks first).
+#[test]
+fn every_rule_reports_exactly_its_fixture_lines() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lint = Lint::new(&root);
+    let cases: &[(&str, &[&str], Rule<'_>)] = &[
+        ("slot", &["slot/reads.rs"], &slot_reads),
+        ("std-locks", &["locks/std_locks.rs"], &std_locks),
+        ("dispatch", &["dispatch/types.rs"], &|s| {
+            dispatch_uses(s, &CODEC_FNS)
+        }),
+        (
+            "loom",
+            &["loom/names.rs", "loom/gated_loom.rs"],
+            &loom_names,
+        ),
+        ("raw-parts", &["raw_parts/uses.rs"], &raw_parts_uses),
+        (
+            "canonical-semantics",
+            &["semantics/canonical.rs"],
+            &canonical_semantics,
+        ),
+        ("query-limits", &["limits/uses.rs"], &limit_uses),
+        ("whole-reads", &["reads/whole.rs"], &whole_reads),
+        ("thread-locals", &["thread_locals/uses.rs"], &thread_locals),
+        ("scope-rules", &["scope/rules.rs"], &scope_rules),
+        ("tree", &["testing/tree.txt"], &tree_features),
+        ("gates", &["testing/gates.rs"], &testing_gates),
+        ("cfgs", &["testing/cfgs.rs"], &test_feature_cfgs),
+        ("index-gates", &["index_gates/gates.rs"], &index_gates),
+        ("model", &["model/uses.rs"], &model_uses),
+        ("edges", &["deps/edges.txt"], &edge_lines),
+        ("hidden", &["deps/hidden_calls.rs"], &hidden_calls),
+    ];
+    for &(name, fixtures, rule) in cases {
+        lint.fixture(name, fixtures, rule).unwrap();
+    }
+}
+
+/// What reading tokens adds over reading lines: code in a macro's input, code split over
+/// lines, and code after a test module.
+#[test]
+fn rules_see_macro_input_and_split_code() {
+    assert_eq!(
+        lines(
+            &|s| dispatch_uses(s, &[]),
+            "a.rs",
+            "fn f() {\n    assert!(matches!(t, DataType\n        ::Date));\n}"
+        ),
+        [3]
+    );
+    assert_eq!(
+        lines(
+            &slot_reads,
+            "a.rs",
+            "fn f() {\n    dbg!(row\n        .values()\n        [0]);\n}"
+        ),
+        [3]
+    );
+    assert_eq!(
+        lines(
+            &slot_reads,
+            "a.rs",
+            "#[cfg(test)]\nmod tests {\n    fn t() { r.values()[0]; }\n}\nfn after() { r.values()[1]; }"
+        ),
+        [5]
+    );
+    assert_eq!(
+        lines(
+            &raw_parts_uses,
+            "a.rs",
+            "fn f() { vec![c.raw_parts_mut()]; }"
+        ),
+        [1]
+    );
+    assert_eq!(
+        lines(
+            &std_locks,
+            "a.rs",
+            "use std::sync::Mutex;\nfn f() {\n    let _ = vec![Mutex\n        ::new(1)];\n}"
+        ),
+        [3]
+    );
+}
+
+#[test]
+fn a_fixture_must_be_reported_exactly() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lint = Lint::new(&root);
+    // A rule that reports nothing, and a rule that reports an unmarked line, both fail.
+    assert!(
+        lint.fixture("slot", &["slot/reads.rs"], &|_| BTreeSet::new())
+            .is_err()
+    );
+    assert!(
+        lint.fixture("slot", &["slot/reads.rs"], &|s| {
+            let mut all = slot_reads(s);
+            all.insert(1);
+            all
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn lock_reexports_are_exact() {
+    let check = |rel: &str, text: &str| lock_reexports(&Source::from_rust(rel, text).unwrap());
+    let six = "pub use rizzdb_sync::locks::{\n    BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND, rank};";
+    assert_eq!(check("crates/rizzdb-txn/src/locks.rs", six), (vec![], true));
+    assert_eq!(
+        check(
+            "crates/rizzdb-txn/src/lib.rs",
+            "pub use rizzdb_sync::locks::WaitHistogram;"
+        ),
+        (vec![], true)
+    );
+    // The same statement in another file, one name more, and a brace group naming `locks`.
+    assert_eq!(check("crates/rizzdb-txn/src/other.rs", six).0.len(), 1);
+    assert_eq!(
+        check(
+            "crates/rizzdb-txn/src/lib.rs",
+            "pub use rizzdb_sync::locks::{WaitHistogram, Timed};"
+        )
+        .0
+        .len(),
+        1
+    );
+    assert_eq!(
+        check(
+            "crates/rizzdb-txn/src/lib.rs",
+            "pub use ::rizzdb_sync::{locks, x};"
+        )
+        .0
+        .len(),
+        1
+    );
+    // Not a re-export of the locks, and not `pub`.
+    assert_eq!(
+        check(
+            "crates/rizzdb-txn/src/lib.rs",
+            "pub use rizzdb_sync::section::X; use rizzdb_sync::locks::Y;"
+        ),
+        (vec![], false)
+    );
+}
+
+#[test]
+fn words_have_boundaries() {
+    assert!(has_word("a rizzdb-sync b", "rizzdb-sync", "-"));
+    assert!(!has_word("rizzdb-sync-x", "rizzdb-sync", "-"));
+    assert!(!has_word("my_unsafe", "unsafe", ""));
+    assert!(has_word("x(unsafe)", "unsafe", ""));
+}
+
+#[test]
+fn unsafe_words_ignores_strings_and_comments_and_flags_code() {
+    let code = r##"
+// unsafe and unsafe_code in a comment are ignored
+/// doc comment mentioning unsafe_code
+fn ok() {
+let _a = "unsafe page_path rejected";
+let _b = r#"allow(unsafe_code)"#;
+}
+#[allow(unsafe_code)]
+fn bad_attr() {}
+unsafe fn bad_fn() {}
+fn bad_block() { unsafe {} }
+macro_rules! bad_mac { () => { unsafe {} }; }
+"##;
+    let src = Source::from_rust("sample.rs", code).unwrap();
+    assert_eq!(
+        unsafe_words(&src),
+        BTreeSet::from([8, 10, 11, 12]),
+        "expected only code/attribute/macro lines to be flagged"
+    );
+}
+
+#[test]
+fn hidden_calls_scopes_cancel_to_non_query_calls() {
+    let code = r#"
+fn ok(ctx: &ExecCtx, cancel_token: &CancelToken, guard: &BudgetGuard) {
+    let _ = ctx.cancel;
+    let _ = self.cancel;
+    CancelToken::cancel(cancel_token);
+    ExecCtx::cancel(ctx);
+    ctx.cancel();
+    cancel_token.cancel();
+    guard.cancel();
+}
+fn bad(sub: &S) {
+    sub.cancel();
+    S::cancel(sub);
+    get_sub().cancel();
+}
+"#;
+    assert_eq!(
+        lines(&hidden_calls, "crates/rizzdb-query/src/sample.rs", code),
+        vec![12, 13, 14]
+    );
+}

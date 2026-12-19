@@ -40,4 +40,12 @@ fn f(sub: &S, stats: &rizzdb_txn::locks::LockStats, record: Record) { // VIOLATI
         spanning lines: Subscription::new"; // likewise
     let _ = b'\''; let _ = 'a; // a byte literal and a lifetime-like label are not strings
     let _ = LockStatsSnapshot::default(); // a longer type name: not `LockStats`
+    let _ = ctx.cancel; // a field read on ExecCtx/CancelToken: not a call
+    let _ = self.cancel; // a field read: not a call
+    CancelToken::cancel(&cancel_token); // query-layer cancellation helper: allowed
+    ExecCtx::cancel(&exec_ctx); // query-layer cancellation helper: allowed
+    cancel_token.cancel(); // query-layer cancellation receiver: allowed
+    exec_ctx.cancel(); // query-layer cancellation receiver: allowed
+    budget_guard.cancel(); // query-layer cancellation receiver: allowed
+    S::cancel(sub); // VIOLATION: associated cancel call on a non-query receiver
 }

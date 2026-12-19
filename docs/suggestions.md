@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-19 (ISS-5qah): rizzdb::suite facade_and_server::sql_compact_after_multiple_checkpoints_and_middle_update_preserves_manifest_{row,column} hit the 5s [profile.ci] terminate-after (5.01s, 5.04s) under full-workspace StdVfs contention during --pre-push; adding binary_id(rizzdb::suite) to the threads-required=2 override in .config/nextest.toml (or shrinking its checkpoint/row count) would prevent contention timeouts.
