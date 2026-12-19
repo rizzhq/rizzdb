@@ -1784,6 +1784,109 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
             file: idx_file,
         }),
     );
+    let mut index_segments = BTreeMap::new();
+    let bmp_base = IndexSegmentRef {
+        file: FileRef {
+            id: FileId(10),
+            len: 640,
+            footer_crc: 0x1010_2020,
+        },
+        is_base: true,
+        min_ts: Timestamp::ZERO,
+        max_ts: Timestamp::new(8),
+        row_count: 100,
+    };
+    let bmp_delta = IndexSegmentRef {
+        file: FileRef {
+            id: FileId(11),
+            len: 256,
+            footer_crc: 0x1111_2222,
+        },
+        is_base: false,
+        min_ts: Timestamp::new(9),
+        max_ts: Timestamp::new(10),
+        row_count: 12,
+    };
+    index_segments.insert(
+        IndexId::new(2),
+        rizzdb_log::manifest::IndexSegmentsEntry {
+            index: IndexId::new(2),
+            table: TableId::new(1),
+            family: rizzdb_log::manifest::IndexSegmentFamily::Bitmap,
+            replay_from: Timestamp::new(10),
+            base: Some(bmp_base),
+            deltas: vec![bmp_delta],
+        },
+    );
+    index_segments.insert(
+        IndexId::new(3),
+        rizzdb_log::manifest::IndexSegmentsEntry {
+            index: IndexId::new(3),
+            table: TableId::new(1),
+            family: rizzdb_log::manifest::IndexSegmentFamily::JsonBitmap,
+            replay_from: Timestamp::new(10),
+            base: Some(IndexSegmentRef {
+                file: FileRef {
+                    id: FileId(12),
+                    len: 512,
+                    footer_crc: 0x1212_3434,
+                },
+                is_base: true,
+                min_ts: Timestamp::ZERO,
+                max_ts: Timestamp::new(10),
+                row_count: 80,
+            }),
+            deltas: Vec::new(),
+        },
+    );
+    index_segments.insert(
+        IndexId::new(4),
+        rizzdb_log::manifest::IndexSegmentsEntry {
+            index: IndexId::new(4),
+            table: TableId::new(1),
+            family: rizzdb_log::manifest::IndexSegmentFamily::Fulltext,
+            replay_from: Timestamp::new(10),
+            base: Some(IndexSegmentRef {
+                file: FileRef {
+                    id: FileId(13),
+                    len: 768,
+                    footer_crc: 0x1313_4545,
+                },
+                is_base: true,
+                min_ts: Timestamp::ZERO,
+                max_ts: Timestamp::new(10),
+                row_count: 90,
+            }),
+            deltas: Vec::new(),
+        },
+    );
+
+    let mut blobs = BTreeMap::new();
+    blobs.insert(
+        FileId(20),
+        rizzdb_log::manifest::BlobEntry {
+            table: TableId::new(1),
+            file: FileRef {
+                id: FileId(20),
+                len: 4096,
+                footer_crc: 0x2020_BEEF,
+            },
+            created_ts: Timestamp::new(5),
+        },
+    );
+    blobs.insert(
+        FileId(21),
+        rizzdb_log::manifest::BlobEntry {
+            table: TableId::new(1),
+            file: FileRef {
+                id: FileId(21),
+                len: 8192,
+                footer_crc: 0x2121_CAFE,
+            },
+            created_ts: Timestamp::new(9),
+        },
+    );
+
     let m = ManifestV2 {
         n: 1,
         checkpoint_ts: Timestamp::new(10),
@@ -1794,19 +1897,51 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
         },
         tables,
         derived,
-        index_segments: BTreeMap::new(),
-        blobs: BTreeMap::new(),
+        index_segments,
+        blobs,
     };
     let snap = m.encode(salt).expect("valid snapshot");
 
-    let edit = ManifestEdit::new(vec![EditOp::Checkpoint {
-        checkpoint_ts: Timestamp::new(15),
-        system: FileRef {
-            id: FileId(5),
-            len: 160,
-            footer_crc: 0xDEAD_BEEF,
+    let edit = ManifestEdit::new(vec![
+        EditOp::Checkpoint {
+            checkpoint_ts: Timestamp::new(15),
+            system: FileRef {
+                id: FileId(5),
+                len: 160,
+                footer_crc: 0xDEAD_BEEF,
+            },
         },
-    }]);
+        EditOp::IndexSegments {
+            index: IndexId::new(2),
+            edit: rizzdb_log::manifest::IndexSegmentsEdit::Flush {
+                table: TableId::new(1),
+                family: rizzdb_log::manifest::IndexSegmentFamily::Bitmap,
+                segment: IndexSegmentRef {
+                    file: FileRef {
+                        id: FileId(22),
+                        len: 300,
+                        footer_crc: 0x2222_3333,
+                    },
+                    is_base: false,
+                    min_ts: Timestamp::new(11),
+                    max_ts: Timestamp::new(15),
+                    row_count: 5,
+                },
+                replay_from: Timestamp::new(15),
+            },
+        },
+        EditOp::AddBlobs {
+            blobs: vec![rizzdb_log::manifest::BlobEntry {
+                table: TableId::new(1),
+                file: FileRef {
+                    id: FileId(23),
+                    len: 2048,
+                    footer_crc: 0x2323_F00D,
+                },
+                created_ts: Timestamp::new(14),
+            }],
+        },
+    ]);
     let edit_payload = edit.encode();
     let mut with_edit = snap.clone();
     let mut ehdr = [0u8; EDIT_HEADER_LEN];
@@ -1824,4 +1959,115 @@ pub fn seed_corpus_manifest() -> Vec<(&'static str, Vec<u8>)> {
         ("manifest_v9_with_edit", with_edit),
         ("manifest_raw_edit_payload", edit_payload),
     ]
+}
+
+/// Fuzzing entrypoint for `.blb` out-of-row blob files (`ADR-0089`): exercises `BlobFooter::decode`,
+/// `validate_blob_file_unreferenced`, `verify_blob_file_full`, and `read_blob` on both raw bytes
+/// and a footer-CRC-recomputed copy so mutations reach chunk and payload validation.
+pub fn fuzz_blob_bytes(data: &[u8]) {
+    use rizzdb_core::{BlobKind, BlobRef};
+    use rizzdb_log::blob::{
+        BLOB_FOOTER_LEN, BlobFooter, read_blob, validate_blob_file_unreferenced,
+        verify_blob_file_full,
+    };
+
+    let data = &data[..data.len().min(MAX_FUZZ_DECODER_BYTES)];
+    let _ = BlobFooter::decode(data);
+
+    let run_once = |bytes: &[u8]| {
+        let vfs = SimVfs::new(0xB10B_0001);
+        let id = FileId(1);
+        let name = file_name(id, FileKind::Blob);
+        if write_sim_file(&vfs, &name, bytes).is_err() {
+            return;
+        }
+        let footer_crc = if bytes.len() >= 4 {
+            u32::from_le_bytes([
+                bytes[bytes.len() - 4],
+                bytes[bytes.len() - 3],
+                bytes[bytes.len() - 2],
+                bytes[bytes.len() - 1],
+            ])
+        } else {
+            0
+        };
+        let expected = FileRef {
+            id,
+            len: bytes.len() as u64,
+            footer_crc,
+        };
+        let _ = validate_blob_file_unreferenced(&vfs, id);
+        let _ = verify_blob_file_full(&vfs, expected);
+        for kind in [BlobKind::Text, BlobKind::Json, BlobKind::Bytes] {
+            let bref = BlobRef {
+                file_id: id.0,
+                offset: rizzdb_log::files::HEADER_LEN as u64,
+                len: bytes.len().min(u32::MAX as usize) as u32,
+                crc: 0,
+            };
+            let _ = read_blob(&vfs, kind, bref);
+        }
+    };
+
+    run_once(data);
+    if data.len() >= rizzdb_log::files::HEADER_LEN + BLOB_FOOTER_LEN {
+        let mut patched = data.to_vec();
+        let footer_start = patched.len() - BLOB_FOOTER_LEN;
+        patched[footer_start + 24..footer_start + 28]
+            .copy_from_slice(&rizzdb_log::blob::BLOB_FOOTER_MAGIC);
+        let fcrc = crc32c(&patched[footer_start..footer_start + 28]);
+        patched[footer_start + 28..footer_start + 32].copy_from_slice(&fcrc.to_le_bytes());
+        run_once(&patched);
+    }
+}
+
+/// Builds valid baseline `.blb` out-of-row blob file seeds (`Text`, `Json`, `Bytes`, multi-record).
+pub fn seed_corpus_blob() -> Vec<(&'static str, Vec<u8>)> {
+    use rizzdb_core::BlobKind;
+    use rizzdb_log::blob::BlobFileWriter;
+
+    let vfs = SimVfs::new(0xB10B_5EED);
+    let id1 = FileId(1);
+    let mut w1 = BlobFileWriter::create(&vfs, id1).expect("create blob seed 1");
+    w1.append_blob(
+        BlobKind::Text,
+        "hello out-of-row text blob ".repeat(8).as_bytes(),
+    )
+    .expect("append text blob");
+    w1.append_blob(
+        BlobKind::Json,
+        br#"{"title":"rizzdb","tags":["blob","fuzz"],"count":42}"#,
+    )
+    .expect("append json blob");
+    w1.append_blob(BlobKind::Bytes, &[0x00, 0xFF, 0x10, 0x20, 0xAB, 0xCD])
+        .expect("append bytes blob");
+    let _ = w1.finish().expect("finish blob seed 1");
+    let multi = vfs
+        .open_read(&file_name(id1, FileKind::Blob))
+        .expect("read blob seed 1")
+        .read_all()
+        .expect("read_all blob seed 1");
+
+    let id2 = FileId(2);
+    let mut w2 = BlobFileWriter::create(&vfs, id2).expect("create blob seed 2");
+    w2.append_blob(BlobKind::Text, b"single small blob payload")
+        .expect("append small blob");
+    let _ = w2.finish().expect("finish blob seed 2");
+    let single = vfs
+        .open_read(&file_name(id2, FileKind::Blob))
+        .expect("read blob seed 2")
+        .read_all()
+        .expect("read_all blob seed 2");
+
+    vec![("blob_multi_record", multi), ("blob_single_record", single)]
+}
+
+/// Fuzzing entrypoint for operator query spill chunks and transaction write-set spill records.
+pub fn fuzz_spill_bytes(data: &[u8]) {
+    crate::txn::spill::fuzz_spill_bytes_inner(data);
+}
+
+/// Builds valid baseline operator and write-set spill corpus seeds.
+pub fn seed_corpus_spill() -> Vec<(&'static str, Vec<u8>)> {
+    crate::txn::spill::seed_corpus_spill_inner()
 }

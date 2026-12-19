@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rizzdb = { path = "../crates/rizzdb", features = ["testing"] }
 rizzdb-http = { path = "../experimental/rizzdb-http" }
 rizzdb-server = { path = "../crates/rizzdb-server" }
 rizzdb-sql = { path = "../crates/rizzdb-sql" }
@@ -17,6 +18,13 @@ rizzdb-txn = { path = "../crates/rizzdb-txn", features = ["testing"] }
 [[bin]]
 name = "sql_frontend"
 path = "fuzz_targets/sql_frontend.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_structured"
+path = "fuzz_targets/sql_structured.rs"
 test = false
 doc = false
 bench = false
@@ -73,6 +81,20 @@ bench = false
 [[bin]]
 name = "manifest_decoder"
 path = "fuzz_targets/manifest_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_decoder"
+path = "fuzz_targets/blob_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spill_decoder"
+path = "fuzz_targets/spill_decoder.rs"
 test = false
 doc = false
 bench = false

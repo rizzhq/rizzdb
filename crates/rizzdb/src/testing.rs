@@ -1,0 +1,616 @@
+//! Structure-aware SQL fuzzing harness using [`arbitrary`] (`ADR-0011`, `ADR-0080`).
+//!
+//! Generates syntactically valid multi-statement SQL workloads (DDL, DML, savepoints/transactions,
+//! joins, aggregates, `DISTINCT`, `ORDER BY`/`LIMIT`, CTEs, JSON paths, and full-text predicates)
+//! from arbitrary bytes and executes them differentially against row-primary and column-primary
+//! in-memory [`Database`] instances, asserting zero panics, zero leaked query-memory reservations,
+//! and exact result equivalence.
+
+use std::fmt::Write as _;
+
+use arbitrary::{Arbitrary, Unstructured};
+
+use crate::{Database, DatabaseConfig, Error, QueryRows, StorageKind, Value};
+
+const MAX_FUZZ_BYTES: usize = 16 * 1024;
+const MAX_DML_OPS: usize = 24;
+const MAX_QUERIES: usize = 12;
+
+/// Small domain of SQL string tags so joins, predicates, and `GROUP BY` frequently hit matches.
+const TAGS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "quantum", "ledger"];
+const TIERS: [&str; 3] = ["gold", "silver", "bronze"];
+
+/// Optional index configuration enabled on the fuzz schema before running DML/queries.
+#[derive(Clone, Copy, Debug, Arbitrary)]
+struct IndexSetup {
+    ordered_t1_grp_val: bool,
+    bitmap_t1_tag: bool,
+    fts_t1_tag: bool,
+    ordered_t2_t1id: bool,
+}
+
+/// Binary comparison operator used in generated SQL predicates.
+#[derive(Clone, Copy, Debug, Arbitrary)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "<>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Atomic SQL predicate over `t1` columns.
+#[derive(Clone, Debug, Arbitrary)]
+enum AtomPred {
+    GrpCmp { op: CmpOp, rhs: u8 },
+    ValCmp { op: CmpOp, rhs: i8 },
+    ValNull { is_null: bool },
+    TagEq { tag_idx: u8, negated: bool },
+    FlagEq { val: bool },
+    GrpIn { a: u8, b: u8, c: u8 },
+    ValBetween { lo: i8, hi: i8 },
+    JsonTierEq { tier_idx: u8 },
+}
+
+impl AtomPred {
+    fn render(&self, alias: &str, out: &mut String) {
+        let p = if alias.is_empty() {
+            String::new()
+        } else {
+            format!("{alias}.")
+        };
+        match *self {
+            Self::GrpCmp { op, rhs } => {
+                let _ = write!(out, "{p}grp {} {}", op.as_sql(), i64::from(rhs % 8));
+            }
+            Self::ValCmp { op, rhs } => {
+                let _ = write!(out, "{p}val {} {}", op.as_sql(), i64::from(rhs) % 40);
+            }
+            Self::ValNull { is_null } => {
+                if is_null {
+                    let _ = write!(out, "{p}val IS NULL");
+                } else {
+                    let _ = write!(out, "{p}val IS NOT NULL");
+                }
+            }
+            Self::TagEq { tag_idx, negated } => {
+                let tag = TAGS[usize::from(tag_idx) % TAGS.len()];
+                let op = if negated { "<>" } else { "=" };
+                let _ = write!(out, "{p}tag {op} '{tag}'");
+            }
+            Self::FlagEq { val } => {
+                let lit = if val { "TRUE" } else { "FALSE" };
+                let _ = write!(out, "{p}flag = {lit}");
+            }
+            Self::GrpIn { a, b, c } => {
+                let _ = write!(out, "{p}grp IN ({}, {}, {})", a % 8, b % 8, c % 8);
+            }
+            Self::ValBetween { lo, hi } => {
+                let a = i64::from(lo) % 40;
+                let b = i64::from(hi) % 40;
+                let (min_v, max_v) = if a <= b { (a, b) } else { (b, a) };
+                let _ = write!(out, "{p}val BETWEEN {min_v} AND {max_v}");
+            }
+            Self::JsonTierEq { tier_idx } => {
+                let tier = TIERS[usize::from(tier_idx) % TIERS.len()];
+                let _ = write!(out, "{p}meta.tier = '{tier}'");
+            }
+        }
+    }
+}
+
+/// Compound boolean predicate combining up to two atomic predicates.
+#[derive(Clone, Debug, Arbitrary)]
+enum PredExpr {
+    Single(AtomPred),
+    And(AtomPred, AtomPred),
+    Or(AtomPred, AtomPred),
+    Not(AtomPred),
+}
+
+impl PredExpr {
+    fn render(&self, alias: &str) -> String {
+        let mut s = String::new();
+        match self {
+            Self::Single(a) => a.render(alias, &mut s),
+            Self::And(a, b) => {
+                s.push('(');
+                a.render(alias, &mut s);
+                s.push_str(" AND ");
+                b.render(alias, &mut s);
+                s.push(')');
+            }
+            Self::Or(a, b) => {
+                s.push('(');
+                a.render(alias, &mut s);
+                s.push_str(" OR ");
+                b.render(alias, &mut s);
+                s.push(')');
+            }
+            Self::Not(a) => {
+                s.push_str("NOT (");
+                a.render(alias, &mut s);
+                s.push(')');
+            }
+        }
+        s
+    }
+}
+
+/// One DML or transaction-control operation over `t1` / `t2`.
+#[derive(Clone, Debug, Arbitrary)]
+enum DmlOp {
+    InsertT1 {
+        id: u8,
+        grp: u8,
+        val: Option<i8>,
+        tag_idx: u8,
+        flag: bool,
+        tier_idx: u8,
+        on_conflict_update: bool,
+    },
+    InsertT2 {
+        id: u8,
+        t1_id: u8,
+        score: Option<i8>,
+        note_idx: u8,
+        on_conflict_nothing: bool,
+    },
+    UpdateT1 {
+        pred: AtomPred,
+        new_val: Option<i8>,
+        new_tag_idx: u8,
+    },
+    DeleteT1 {
+        pred: AtomPred,
+    },
+    DeleteT2 {
+        id_mod: u8,
+    },
+    SavepointBlock {
+        id: u8,
+        grp: u8,
+        val: i8,
+        rollback_savepoint: bool,
+        commit_outer: bool,
+    },
+}
+
+/// One structured analytical or OLTP `SELECT` query.
+#[derive(Clone, Debug, Arbitrary)]
+enum QueryOp {
+    FilterScan {
+        pred: Option<PredExpr>,
+        distinct: bool,
+        order_desc: bool,
+        limit: Option<u8>,
+        offset: Option<u8>,
+    },
+    GroupAgg {
+        pred: Option<PredExpr>,
+        having_min_cnt: Option<u8>,
+        order_desc: bool,
+    },
+    JoinT1T2 {
+        left_join: bool,
+        pred: Option<PredExpr>,
+        group_by_tag: bool,
+        limit: Option<u8>,
+    },
+    CteFilter {
+        pred: PredExpr,
+        min_val: i8,
+    },
+    ScalarFuncs {
+        pred: Option<AtomPred>,
+    },
+    FtsSearch {
+        term_idx: u8,
+        limit: u8,
+    },
+}
+
+/// Complete structure-aware SQL program derived via [`arbitrary::Arbitrary`].
+#[derive(Clone, Debug, Arbitrary)]
+pub struct StructuredSqlProgram {
+    indexes: IndexSetup,
+    dml: Vec<DmlOp>,
+    queries: Vec<QueryOp>,
+}
+
+impl StructuredSqlProgram {
+    fn render_setup(&self) -> Vec<String> {
+        let mut stmts = vec![
+            "CREATE TABLE t1 (id INT PRIMARY KEY, grp INT NOT NULL, val INT, tag TEXT NOT NULL, flag BOOL NOT NULL, meta JSON NOT NULL)".to_owned(),
+            "CREATE TABLE t2 (id INT PRIMARY KEY, t1_id INT NOT NULL, score INT, note TEXT NOT NULL)".to_owned(),
+        ];
+        if self.indexes.ordered_t1_grp_val {
+            stmts.push(
+                "CREATE INDEX idx_t1_grp_val ON t1 USING ORDERED (grp ASC, val DESC, id ASC)"
+                    .to_owned(),
+            );
+        }
+        if self.indexes.bitmap_t1_tag {
+            stmts.push("CREATE INDEX idx_t1_tag_bmp ON t1 USING BITMAP (tag, grp)".to_owned());
+        }
+        if self.indexes.fts_t1_tag {
+            stmts.push("CREATE INDEX idx_t1_tag_fts ON t1 USING FULLTEXT (tag)".to_owned());
+        }
+        if self.indexes.ordered_t2_t1id {
+            stmts.push(
+                "CREATE INDEX idx_t2_t1id ON t2 USING ORDERED (t1_id ASC, id ASC)".to_owned(),
+            );
+        }
+        stmts
+    }
+}
+
+fn render_opt_i64(v: Option<i8>) -> String {
+    match v {
+        Some(n) => (i64::from(n) % 40).to_string(),
+        None => "NULL".to_owned(),
+    }
+}
+
+fn render_dml(op: &DmlOp) -> Vec<String> {
+    match op {
+        DmlOp::InsertT1 {
+            id,
+            grp,
+            val,
+            tag_idx,
+            flag,
+            tier_idx,
+            on_conflict_update,
+        } => {
+            let id_v = i64::from(id % 32);
+            let grp_v = i64::from(grp % 8);
+            let val_s = render_opt_i64(*val);
+            let tag = TAGS[usize::from(*tag_idx) % TAGS.len()];
+            let flag_s = if *flag { "TRUE" } else { "FALSE" };
+            let tier = TIERS[usize::from(*tier_idx) % TIERS.len()];
+            let meta = format!(r#"{{"tier":"{tier}","rank":{}}}"#, grp_v);
+            let suffix = if *on_conflict_update {
+                format!(
+                    " ON CONFLICT (id) DO UPDATE SET grp = {grp_v}, val = {val_s}, tag = '{tag}'"
+                )
+            } else {
+                " ON CONFLICT DO NOTHING".to_owned()
+            };
+            vec![format!(
+                "INSERT INTO t1 (id, grp, val, tag, flag, meta) VALUES ({id_v}, {grp_v}, {val_s}, '{tag}', {flag_s}, '{meta}'){suffix}"
+            )]
+        }
+        DmlOp::InsertT2 {
+            id,
+            t1_id,
+            score,
+            note_idx,
+            on_conflict_nothing,
+        } => {
+            let id_v = i64::from(id % 32);
+            let fk_v = i64::from(t1_id % 32);
+            let score_s = render_opt_i64(*score);
+            let note = TAGS[usize::from(*note_idx) % TAGS.len()];
+            let suffix = if *on_conflict_nothing {
+                " ON CONFLICT DO NOTHING"
+            } else {
+                ""
+            };
+            vec![format!(
+                "INSERT INTO t2 (id, t1_id, score, note) VALUES ({id_v}, {fk_v}, {score_s}, '{note}'){suffix}"
+            )]
+        }
+        DmlOp::UpdateT1 {
+            pred,
+            new_val,
+            new_tag_idx,
+        } => {
+            let mut cond = String::new();
+            pred.render("", &mut cond);
+            let val_s = render_opt_i64(*new_val);
+            let tag = TAGS[usize::from(*new_tag_idx) % TAGS.len()];
+            vec![format!(
+                "UPDATE t1 SET val = {val_s}, tag = '{tag}' WHERE {cond}"
+            )]
+        }
+        DmlOp::DeleteT1 { pred } => {
+            let mut cond = String::new();
+            pred.render("", &mut cond);
+            vec![format!("DELETE FROM t1 WHERE {cond}")]
+        }
+        DmlOp::DeleteT2 { id_mod } => {
+            vec![format!("DELETE FROM t2 WHERE id = {}", id_mod % 32)]
+        }
+        DmlOp::SavepointBlock {
+            id,
+            grp,
+            val,
+            rollback_savepoint,
+            commit_outer,
+        } => {
+            let id_v = i64::from(id % 32);
+            let grp_v = i64::from(grp % 8);
+            let val_v = i64::from(*val) % 40;
+            let mut seq = vec![
+                "BEGIN".to_owned(),
+                format!(
+                    "INSERT INTO t1 (id, grp, val, tag, flag, meta) VALUES ({id_v}, {grp_v}, {val_v}, 'alpha', TRUE, '{{\"tier\":\"gold\"}}') ON CONFLICT (id) DO UPDATE SET val = {val_v}"
+                ),
+                "SAVEPOINT sp1".to_owned(),
+                format!("DELETE FROM t1 WHERE id = {}", (id_v + 1) % 32),
+            ];
+            if *rollback_savepoint {
+                seq.push("ROLLBACK TO SAVEPOINT sp1".to_owned());
+            } else {
+                seq.push("RELEASE SAVEPOINT sp1".to_owned());
+            }
+            if *commit_outer {
+                seq.push("COMMIT".to_owned());
+            } else {
+                seq.push("ROLLBACK".to_owned());
+            }
+            seq
+        }
+    }
+}
+
+/// Returns `(sql, deterministic_order)`.
+fn render_query(op: &QueryOp, has_fts: bool) -> Option<(String, bool)> {
+    match op {
+        QueryOp::FilterScan {
+            pred,
+            distinct,
+            order_desc,
+            limit,
+            offset,
+        } => {
+            let dist = if *distinct { "DISTINCT " } else { "" };
+            let where_clause = pred
+                .as_ref()
+                .map_or(String::new(), |p| format!(" WHERE {}", p.render("")));
+            let dir = if *order_desc { "DESC" } else { "ASC" };
+            let mut sql = if *distinct {
+                format!(
+                    "SELECT {dist}grp, tag, flag FROM t1{where_clause} ORDER BY grp {dir}, tag ASC, flag ASC"
+                )
+            } else {
+                format!(
+                    "SELECT id, grp, val, tag, flag FROM t1{where_clause} ORDER BY val {dir} NULLS LAST, id ASC"
+                )
+            };
+            if let Some(lim) = limit {
+                let _ = write!(sql, " LIMIT {}", (*lim % 16) + 1);
+            }
+            if let Some(off) = offset {
+                let _ = write!(sql, " OFFSET {}", *off % 5);
+            }
+            Some((sql, true))
+        }
+        QueryOp::GroupAgg {
+            pred,
+            having_min_cnt,
+            order_desc,
+        } => {
+            let where_clause = pred
+                .as_ref()
+                .map_or(String::new(), |p| format!(" WHERE {}", p.render("")));
+            let having =
+                having_min_cnt.map_or(String::new(), |c| format!(" HAVING COUNT(*) >= {}", c % 4));
+            let dir = if *order_desc { "DESC" } else { "ASC" };
+            let sql = format!(
+                "SELECT grp, COUNT(*) AS cnt, SUM(val) AS sum_v, MIN(val) AS min_v, MAX(val) AS max_v FROM t1{where_clause} GROUP BY grp{having} ORDER BY grp {dir}"
+            );
+            Some((sql, true))
+        }
+        QueryOp::JoinT1T2 {
+            left_join,
+            pred,
+            group_by_tag,
+            limit,
+        } => {
+            let kind = if *left_join {
+                "LEFT JOIN"
+            } else {
+                "INNER JOIN"
+            };
+            let where_clause = pred
+                .as_ref()
+                .map_or(String::new(), |p| format!(" WHERE {}", p.render("a")));
+            let mut sql = if *group_by_tag {
+                format!(
+                    "SELECT a.tag, COUNT(*) AS cnt, SUM(b.score) AS total_score FROM t1 a {kind} t2 b ON a.id = b.t1_id{where_clause} GROUP BY a.tag ORDER BY a.tag ASC"
+                )
+            } else {
+                format!(
+                    "SELECT a.id, a.tag, b.id AS b_id, b.score FROM t1 a {kind} t2 b ON a.id = b.t1_id{where_clause} ORDER BY a.id ASC, b.id ASC NULLS LAST"
+                )
+            };
+            if let Some(lim) = limit {
+                let _ = write!(sql, " LIMIT {}", (*lim % 20) + 1);
+            }
+            Some((sql, true))
+        }
+        QueryOp::CteFilter { pred, min_val } => {
+            let cond = pred.render("");
+            let thresh = i64::from(*min_val) % 40;
+            let sql = format!(
+                "WITH base AS (SELECT id, grp, COALESCE(val, 0) AS v, tag FROM t1 WHERE {cond}) \
+                 SELECT id, grp, v, tag FROM base WHERE v >= {thresh} ORDER BY id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::ScalarFuncs { pred } => {
+            let where_clause = pred.as_ref().map_or(String::new(), |p| {
+                let mut s = String::from(" WHERE ");
+                p.render("", &mut s);
+                s
+            });
+            let sql = format!(
+                "SELECT id, ABS(COALESCE(val, -1)) AS abs_v, LOWER(tag) AS ltag, LENGTH(tag) AS tlen \
+                 FROM t1{where_clause} ORDER BY id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::FtsSearch { term_idx, limit } => {
+            if !has_fts {
+                return None;
+            }
+            let term = TAGS[usize::from(*term_idx) % TAGS.len()];
+            let lim = (*limit % 12) + 1;
+            let sql = format!(
+                "SELECT id, tag FROM t1 WHERE fts_match('{term}') ORDER BY id ASC LIMIT {lim}"
+            );
+            Some((sql, true))
+        }
+    }
+}
+
+fn canonical_rows(rows: &QueryRows, ordered: bool) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = (0..rows.len())
+        .map(|i| {
+            let r = rows.row(i);
+            (0..rows.columns().len())
+                .map(|c| match r.at(c) {
+                    Some(Value::Float64(f)) if f.get().is_nan() => "NaN".to_owned(),
+                    Some(v) => format!("{v:?}"),
+                    None => "MISSING".to_owned(),
+                })
+                .collect()
+        })
+        .collect();
+    if !ordered {
+        out.sort();
+    }
+    out
+}
+
+/// Structure-aware SQL fuzzing entrypoint (`ADR-0011`, `ADR-0080`): decodes `data` into a
+/// [`StructuredSqlProgram`] via [`arbitrary`], runs every statement against both a row-primary
+/// and a column-primary + memory-capped in-memory [`Database`], and asserts exact differential
+/// equivalence and zero leaked query-memory reservations.
+pub fn fuzz_sql_structured_bytes(data: &[u8]) {
+    let slice = &data[..data.len().min(MAX_FUZZ_BYTES)];
+    let mut u = Unstructured::new(slice);
+    let Ok(prog) = StructuredSqlProgram::arbitrary(&mut u) else {
+        return;
+    };
+
+    let row_cfg = DatabaseConfig {
+        storage: StorageKind::Row,
+        workers: 0,
+        query_memory_limit: None,
+        ..DatabaseConfig::default()
+    };
+    let col_cfg = DatabaseConfig {
+        storage: StorageKind::Column,
+        workers: 0,
+        query_memory_limit: Some(512 * 1024),
+        ..DatabaseConfig::default()
+    };
+    let Ok(db_row) = Database::in_memory_with(row_cfg) else {
+        return;
+    };
+    let Ok(db_col) = Database::in_memory_with(col_cfg) else {
+        return;
+    };
+
+    for ddl in prog.render_setup() {
+        let r1 = db_row.execute(&ddl);
+        let r2 = db_col.execute(&ddl);
+        assert_eq!(
+            r1.is_ok(),
+            r2.is_ok(),
+            "DDL parity mismatch on `{ddl}`: row={r1:?} col={r2:?}"
+        );
+    }
+
+    let mut conn_row = db_row.connect();
+    let mut conn_col = db_col.connect();
+    for op in prog.dml.iter().take(MAX_DML_OPS) {
+        for stmt in render_dml(op) {
+            let r1 = conn_row.execute(&stmt);
+            let r2 = conn_col.execute(&stmt);
+            assert_eq!(
+                r1.is_ok(),
+                r2.is_ok(),
+                "DML parity mismatch on `{stmt}`: row={r1:?} col={r2:?}"
+            );
+        }
+    }
+    drop(conn_row);
+    drop(conn_col);
+
+    for q in prog.queries.iter().take(MAX_QUERIES) {
+        let Some((sql, ordered)) = render_query(q, prog.indexes.fts_t1_tag) else {
+            continue;
+        };
+        let r1 = db_row.query(&sql);
+        let r2 = db_col.query(&sql);
+        assert_eq!(
+            db_col.metrics().query_memory_used_bytes,
+            0,
+            "query memory leaked after `{sql}`"
+        );
+        match (r1, r2) {
+            (Ok(rows1), Ok(rows2)) => {
+                let c1 = canonical_rows(&rows1, ordered);
+                let c2 = canonical_rows(&rows2, ordered);
+                assert_eq!(
+                    c1, c2,
+                    "SQL differential mismatch on `{sql}` (row vs column+memory-limit)"
+                );
+            }
+            (Ok(_), Err(Error::MemoryBudgetExceeded { .. })) => {
+                // Tight memory cap legitimately rejected an oversized working set.
+            }
+            (Err(_), Err(_)) => {}
+            (a, b) => {
+                panic!("SQL error-status mismatch on `{sql}`: row={a:?} col={b:?}");
+            }
+        }
+    }
+}
+
+/// Deterministic baseline seed corpus for the `sql_structured` fuzz target.
+#[must_use]
+pub fn seed_corpus_sql_structured() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "sql_structured_seed_joins_aggs",
+            vec![
+                1, 1, 1, 1, 8, 0, 1, 2, 1, 10, 0, 1, 0, 1, 0, 2, 3, 1, 20, 1, 0, 1, 0, 0, 3, 2, 1,
+                15, 2, 1, 2, 1, 1, 1, 1, 1, 12, 0, 1, 1, 2, 2, 1, 18, 1, 1, 2, 0, 1, 1, 1, 1, 3, 5,
+                0, 0, 0, 1, 1, 2, 0, 1, 3, 0, 1, 4, 0, 5, 0, 5,
+            ],
+        ),
+        (
+            "sql_structured_seed_savepoints_ctes",
+            vec![
+                1, 0, 0, 1, 6, 5, 4, 1, 7, 1, 1, 5, 5, 2, 9, 0, 1, 0, 6, 2, 1, 11, 3, 0, 0, 0, 0,
+                7, 2, 0, 4, 1, 2, 1, 1, 4, 6, 1, 8, 2, 0, 3, 1, 0, 1, 3, 0, 2, 0, 4, 0, 1,
+            ],
+        ),
+        (
+            "sql_structured_seed_nulls_fts_distinct",
+            vec![
+                0, 1, 1, 0, 7, 0, 0, 0, 0, 4, 1, 1, 1, 0, 1, 0, 1, 5, 5, 0, 2, 0, 0, 2, 1, 1, 30,
+                4, 1, 0, 1, 2, 0, 1, 0, 0, 2, 3, 0, 0, 1, 5, 4, 4, 0, 1, 1, 1, 0, 5, 4, 8,
+            ],
+        ),
+    ]
+}

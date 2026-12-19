@@ -11,10 +11,11 @@ repository.workspace = true
 workspace = true
 
 [features]
-# The type oracle and storage test hooks, for tests only (`rizzdb-query`'s `testing`).
-testing = ["rizzdb-query/testing"]
+# The type oracle, storage test hooks, and structure-aware SQL fuzzer (`testing` only).
+testing = ["rizzdb-query/testing", "dep:arbitrary"]
 
 [dependencies]
+arbitrary = { workspace = true, optional = true }
 rizzdb-core.workspace = true
 rizzdb-log.workspace = true
 rizzdb-query.workspace = true

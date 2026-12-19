@@ -1,0 +1,107 @@
+name: Coverage-guided fuzzing (weekly)
+
+# Scheduled weekly sharded coverage-guided fuzzing across all 12 `cargo-fuzz` targets using
+# nightly `libFuzzer` + ASan, with corpus minimization (`cargo fuzz cmin`), coverage summary
+# (`cargo fuzz coverage` + `llvm-cov`), and artifact upload for minimized corpora, coverage
+# reports, and any discovered crash reproducers.
+on:
+  schedule:
+    # Weekly Saturday off the hour (staggered from `nightly.yml`, `crash-campaign.yml`, `sim-weekly.yml`).
+    - cron: "17 4 * * 6"
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: "LibFuzzer max_total_time per target in seconds"
+        required: false
+        default: "120"
+
+concurrency:
+  group: fuzz-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - sql_frontend
+          - sql_structured
+          - pgwire_protocol
+          - http_request
+          - lsm_run
+          - fts_decoder
+          - jbm_decoder
+          - idx_decoder
+          - wal_decoder
+          - manifest_decoder
+          - blob_decoder
+          - spill_decoder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install nightly toolchain with llvm-tools
+        run: |
+          rustup toolchain install nightly --profile minimal --component llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: fuzz-${{ matrix.target }}
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-fuzz,mold
+      - name: Restore cached fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+      - name: Run coverage-guided cargo-fuzz campaign
+        env:
+          FUZZ_SECS: ${{ inputs.seconds_per_target || '120' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p target/fuzz-reports
+          cargo +nightly fuzz run "$TARGET" \
+            -- \
+            -max_total_time="$FUZZ_SECS" \
+            -print_final_stats=1 \
+            2>&1 | tee "target/fuzz-reports/${TARGET}-run.log"
+      - name: Minimize corpus (cargo fuzz cmin)
+        if: success()
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo +nightly fuzz cmin "$TARGET" \
+            2>&1 | tee "target/fuzz-reports/${TARGET}-cmin.log"
+      - name: Generate coverage report (cargo fuzz coverage)
+        if: success()
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo +nightly fuzz coverage "$TARGET"
+          COV_BIN=$(find fuzz/target -type f -path "*/coverage/*/${TARGET}" | head -n 1)
+          LLVM_COV=$(rustc +nightly --print target-libdir)/../bin/llvm-cov
+          if [ -n "$COV_BIN" ] && [ -x "$LLVM_COV" ]; then
+            "$LLVM_COV" report "$COV_BIN" \
+              --instr-profile="fuzz/coverage/${TARGET}/coverage.profdata" \
+              --ignore-filename-regex='(\.cargo|rustc|registry)' \
+              | tee "target/fuzz-reports/${TARGET}-coverage.txt"
+          fi
+      - name: Upload fuzz reports and crash artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          path: |
+            target/fuzz-reports/
+            fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: warn
