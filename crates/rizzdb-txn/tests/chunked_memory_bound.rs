@@ -7,8 +7,9 @@
 //! 5. Columnar scan (`RowStorage::Column`).
 //!
 //! Uses a counting global allocator (`stats_alloc`) over `StdVfs` (so on-disk spill/WAL/run files
-//! do not count toward heap) and runs a single test function so concurrent tests cannot perturb
-//! process-wide live-byte readings.
+//! do not count toward heap). Under `cargo nextest`, each test runs in its own process; a static
+//! mutex also serializes tests under plain `cargo test` so process-wide live-byte readings stay
+//! isolated.
 
 // Uses `StdVfs` over a temporary directory so on-disk spill/WAL/run files do not count toward
 // `stats_alloc` live heap bytes (`ADR-0011` test seam exception for temp dir creation/cleanup).
@@ -342,10 +343,25 @@ fn run_columnar_scan_workload(dir: &Path, rows: usize) -> usize {
     peak
 }
 
+const CEILING_BYTES: usize = 8 << 20;
+const MAX_GROWTH_BYTES: usize = 2 << 20;
+
+// Under `cargo nextest`, each `#[test]` runs in its own OS process; this lock also keeps
+// process-wide `stats_alloc` readings isolated when run via plain `cargo test`.
+// lock: test-only serialization for process-wide stats_alloc readings
+static ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn workload_base_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "rizzdb-unified-mem-bound-{name}-{}",
+        std::process::id()
+    ))
+}
+
 #[test]
-fn unified_memory_bounds_hold_across_4x_row_scaling() {
-    let base =
-        std::env::temp_dir().join(format!("rizzdb-unified-mem-bound-{}", std::process::id()));
+fn chunked_dml_and_recovery_memory_bounds_hold_across_4x_row_scaling() {
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = workload_base_dir("chunked");
 
     // 1 + 2. Chunked DML (INSERT + UPDATE) & WAL recovery replay.
     let small = run_chunked_and_recovery_workload(&base.join("chunked-n"), 400);
@@ -368,45 +384,60 @@ fn unified_memory_bounds_hold_across_4x_row_scaling() {
         large.mem_after_update,
         large.write_buffer_bytes
     );
-    let ceiling = 8 << 20;
     assert!(
-        large.peak_live_bytes <= ceiling,
+        large.peak_live_bytes <= CEILING_BYTES,
         "chunked 4*N peak live heap {} bytes exceeded ceiling {} bytes (N peak={})",
         large.peak_live_bytes,
-        ceiling,
+        CEILING_BYTES,
         small.peak_live_bytes
     );
     let chunked_growth = large.peak_live_bytes.saturating_sub(small.peak_live_bytes);
     assert!(
-        chunked_growth <= 2 << 20,
+        chunked_growth <= MAX_GROWTH_BYTES,
         "chunked 4*N peak live heap grew by {} bytes over N (N={}, 4*N={}); expected O(1) bound",
         chunked_growth,
         small.peak_live_bytes,
         large.peak_live_bytes
     );
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn compaction_and_index_build_memory_bounds_hold_across_4x_row_scaling() {
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = workload_base_dir("compaction");
+
     // 3 + 4. LSM compaction + online ordered-index build.
     let cmp_n = run_compaction_and_index_build_workload(&base.join("cmp-n"), 400);
     let cmp_4n = run_compaction_and_index_build_workload(&base.join("cmp-4n"), 1_600);
     assert!(
-        cmp_4n <= ceiling,
-        "compaction+index 4*N peak live heap {cmp_4n} exceeded ceiling {ceiling} (N={cmp_n})"
+        cmp_4n <= CEILING_BYTES,
+        "compaction+index 4*N peak live heap {cmp_4n} exceeded ceiling {CEILING_BYTES} (N={cmp_n})"
     );
     assert!(
-        cmp_4n.saturating_sub(cmp_n) <= 2 << 20,
+        cmp_4n.saturating_sub(cmp_n) <= MAX_GROWTH_BYTES,
         "compaction+index 4*N grew by {} bytes over N (N={cmp_n}, 4*N={cmp_4n})",
         cmp_4n.saturating_sub(cmp_n)
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn columnar_scan_memory_bounds_hold_across_4x_row_scaling() {
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = workload_base_dir("columnar");
 
     // 5. Columnar bulk_load + streaming columnar scan.
     let col_n = run_columnar_scan_workload(&base.join("col-n"), 400);
     let col_4n = run_columnar_scan_workload(&base.join("col-4n"), 1_600);
     assert!(
-        col_4n <= ceiling,
-        "columnar 4*N peak live heap {col_4n} exceeded ceiling {ceiling} (N={col_n})"
+        col_4n <= CEILING_BYTES,
+        "columnar 4*N peak live heap {col_4n} exceeded ceiling {CEILING_BYTES} (N={col_n})"
     );
     assert!(
-        col_4n.saturating_sub(col_n) <= 2 << 20,
+        col_4n.saturating_sub(col_n) <= MAX_GROWTH_BYTES,
         "columnar 4*N grew by {} bytes over N (N={col_n}, 4*N={col_4n})",
         col_4n.saturating_sub(col_n)
     );

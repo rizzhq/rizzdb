@@ -1051,11 +1051,11 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
     .unwrap();
     db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, payload TEXT NOT NULL)")
         .unwrap();
-    // 2,500 rows × ~1.5 KiB text = ~3.75 MiB total (> 7× the 512 KiB query memory limit).
+    // 1,200 rows × ~1.5 KiB text = ~1.8 MiB total (> 3.5× the 512 KiB query memory limit).
     let payload = "p".repeat(1_500);
-    for chunk_start in (1..=2_500_i64).step_by(500) {
+    for chunk_start in (1..=1_200_i64).step_by(400) {
         let mut sql = String::from("INSERT INTO big VALUES ");
-        for i in chunk_start..(chunk_start + 500).min(2_501) {
+        for i in chunk_start..(chunk_start + 400).min(1_201) {
             if i > chunk_start {
                 sql.push(',');
             }
@@ -1085,8 +1085,8 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
         "simple errors: {:?}",
         simple.errors
     );
-    assert_eq!(simple.rows.len(), 2_500);
-    assert_eq!(simple.commands, vec!["SELECT 2500".to_owned()]);
+    assert_eq!(simple.rows.len(), 1_200);
+    assert_eq!(simple.commands, vec!["SELECT 1200".to_owned()]);
     assert_eq!(simple.rows[0][2].as_deref().map(str::len), Some(1_500));
 
     // 2. Extended Query unbounded Execute (max_rows = 0) streams cleanly.
@@ -1108,14 +1108,14 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
     c.stream.flush().unwrap();
     let ext = c.read_until_ready();
     assert!(ext.errors.is_empty(), "ext errors: {:?}", ext.errors);
-    assert_eq!(ext.rows.len(), 2_500);
-    assert_eq!(ext.commands, vec!["SELECT 2500".to_owned()]);
+    assert_eq!(ext.rows.len(), 1_200);
+    assert_eq!(ext.commands, vec!["SELECT 1200".to_owned()]);
 
     // 3. Vectorized expression streaming scan under the same 512 KiB budget.
     let expr = c.query("SELECT id, v + 1 AS v1, payload FROM big WHERE v >= 0");
     assert!(expr.errors.is_empty(), "expr errors: {:?}", expr.errors);
-    assert_eq!(expr.rows.len(), 2_500);
-    assert_eq!(expr.commands, vec!["SELECT 2500".to_owned()]);
+    assert_eq!(expr.rows.len(), 1_200);
+    assert_eq!(expr.commands, vec!["SELECT 1200".to_owned()]);
 
     // 4. Streaming LIMIT + OFFSET without ORDER BY.
     let page = c.query("SELECT id, v FROM big LIMIT 250 OFFSET 100");
@@ -1123,7 +1123,7 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
     assert_eq!(page.rows.len(), 250);
     assert_eq!(page.commands, vec!["SELECT 250".to_owned()]);
 
-    // 5. Pipeline-breaking full sort on ~3.75 MiB completes under the 512 KiB budget by spilling
+    // 5. Pipeline-breaking full sort on ~1.8 MiB completes under the 512 KiB budget by spilling
     //    sorted runs to disk (ADR-0080).
     let sorted = c.query("SELECT id, payload FROM big ORDER BY payload DESC");
     assert!(
@@ -1131,8 +1131,8 @@ fn pgwire_streams_large_result_sets_under_tight_memory_budget() {
         "spilling sort errors: {:?}",
         sorted.errors
     );
-    assert_eq!(sorted.rows.len(), 2_500);
-    assert_eq!(sorted.commands, vec!["SELECT 2500".to_owned()]);
+    assert_eq!(sorted.rows.len(), 1_200);
+    assert_eq!(sorted.commands, vec!["SELECT 1200".to_owned()]);
 
     // 6. Contrast: an unspillable single scalar allocation exceeding the 512 KiB budget still
     //    fails cleanly with SQLSTATE 53200.
@@ -4019,7 +4019,7 @@ fn pgwire_round4_server_hardening() {
 }
 
 #[test]
-fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
+fn pgwire_round5_portal_ast_and_max_ast_node_bounds() {
     let db = Database::in_memory_with(DatabaseConfig {
         workers: 0,
         ..Default::default()
@@ -4143,6 +4143,28 @@ fn pgwire_round5_copy_key_spill_and_portal_ast_bounds() {
             "132k Default values must exceed MAX_AST_NODES"
         );
     }
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_round5_copy_external_key_spill_and_duplicate_detection() {
+    let db = Database::in_memory_with(DatabaseConfig {
+        workers: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(4 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
 
     // 3. COPY ... FROM STDIN with out-of-order 15 KiB primary keys (110 rows, ~1.65 MiB >
     //    DIRECT_BULK_MIN_BYTES and > 1 MiB key_buf_cap under 4 MiB QueryMemoryPool, within

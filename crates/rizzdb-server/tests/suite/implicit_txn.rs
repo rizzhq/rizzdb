@@ -1146,7 +1146,16 @@ fn quoted_savepoint_case_identity_row_and_column() {
 }
 
 #[test]
-fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
+fn explicit_txn_mixed_ddl_never_commits_prior_dml_row() {
+    run_explicit_txn_mixed_ddl_never_commits_prior_dml("row", "");
+}
+
+#[test]
+fn explicit_txn_mixed_ddl_never_commits_prior_dml_column() {
+    run_explicit_txn_mixed_ddl_never_commits_prior_dml("column", " WITH (storage = 'column')");
+}
+
+fn run_explicit_txn_mixed_ddl_never_commits_prior_dml(layout: &str, with_clause: &str) {
     let dir = tempfile::TempDir::new().expect("tempdir");
     {
         let db =
@@ -1172,7 +1181,7 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
         let mut w = WireClient::connect(addr);
         let mut obs = WireClient::connect(addr);
 
-        for (layout, with_clause) in [("row", ""), ("column", " WITH (storage = 'column')")] {
+        {
             let t = format!("ddl_mix_{layout}");
             let (_, status) = w.simple_query(&format!(
                 "CREATE TABLE {t} (id INT PRIMARY KEY, qty INT){with_clause}"
@@ -1482,8 +1491,8 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
     }
 
     // Reopen on disk and verify committed rows, staged DDL+DML durability, and absence of
-    // rolled-back/conflicted tables on both layouts.
-    let db = Database::open(dir.path()).expect("reopen");
+    // rolled-back/conflicted tables on this layout.
+    let db = Database::open_with(dir.path(), rizzdb::DatabaseConfig::embedded()).expect("reopen");
     let handle = Server::start(
         db,
         ServerConfig {
@@ -1493,16 +1502,14 @@ fn explicit_txn_mixed_ddl_never_commits_prior_dml() {
     )
     .expect("restart");
     let mut obs = WireClient::connect(handle.local_addr());
-    for layout in ["row", "column"] {
-        assert_eq!(obs.query_ids(&format!("ddl_mix_{layout}")), vec![10]);
-        assert_eq!(obs.query_ids(&format!("orm_a_{layout}")), vec![1]);
-        assert_eq!(obs.query_ids(&format!("orm_b_{layout}")), vec![10]);
-        assert_eq!(obs.query_ids(&format!("orm_d_{layout}")), Vec::<i64>::new());
-        let (msgs, _) = obs.simple_query(&format!("SELECT * FROM orm_c_{layout}"));
-        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
-        let (msgs, _) = obs.simple_query(&format!("SELECT * FROM ddl_never_created_{layout}"));
-        assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
-    }
+    assert_eq!(obs.query_ids(&format!("ddl_mix_{layout}")), vec![10]);
+    assert_eq!(obs.query_ids(&format!("orm_a_{layout}")), vec![1]);
+    assert_eq!(obs.query_ids(&format!("orm_b_{layout}")), vec![10]);
+    assert_eq!(obs.query_ids(&format!("orm_d_{layout}")), Vec::<i64>::new());
+    let (msgs, _) = obs.simple_query(&format!("SELECT * FROM orm_c_{layout}"));
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
+    let (msgs, _) = obs.simple_query(&format!("SELECT * FROM ddl_never_created_{layout}"));
+    assert_eq!(error_sqlstate(&msgs).as_deref(), Some("42P01"));
     obs.terminate();
     handle.shutdown().expect("shutdown");
 }
