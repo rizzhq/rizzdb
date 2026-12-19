@@ -178,6 +178,15 @@ impl BlobCatalog {
         inner.pending_add.values().copied().collect()
     }
 
+    /// Returns a snapshot of all committed `.blb` entries known to this catalog.
+    pub fn all_entries(&self) -> Vec<BlobEntry> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.values().copied().collect()
+    }
+
     /// Returns committed `BlobEntry` records for `ids` known to this catalog (in `FileId` order).
     pub fn entries_for_ids(&self, ids: &HashSet<FileId>) -> Vec<BlobEntry> {
         if ids.is_empty() {

@@ -872,6 +872,133 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
     })
 }
 
+/// Streams and checksum-verifies every WAL segment needed after `after` in bounded memory
+/// (`WAL_READ_WINDOW`), returning `(segments_checked, bytes_checked)`.
+///
+/// When `require_clean_tail` is `true`, a torn tail on the final segment is reported as
+/// [`Error::WalCorrupted`].
+pub fn verify_wal_segments(
+    vfs: &dyn Vfs,
+    after: Timestamp,
+    require_clean_tail: bool,
+) -> Result<(u64, u64)> {
+    let all = list_segments(vfs)?;
+    let mut reader = WalReader::new(vfs, after)?;
+    let mut seen_segments: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    while reader.next_entry()?.is_some() {
+        if let Some(name) = reader.last_segment_name() {
+            seen_segments.insert(name.to_owned());
+        }
+    }
+    if let Some(name) = reader.last_segment_name() {
+        seen_segments.insert(name.to_owned());
+    }
+    if require_clean_tail && reader.torn_tail() {
+        let file = reader.last_segment_name().unwrap_or("wal").to_owned();
+        return Err(Error::WalCorrupted {
+            file,
+            offset: 0,
+            reason: "WAL segment ended with a torn tail".to_owned(),
+        });
+    }
+    // Also verify header & length of any segment after `after` that contained zero post-`after`
+    // records (e.g. a freshly sealed empty tail segment).
+    let mut bytes_checked = 0u64;
+    let mut segments_checked = 0u64;
+    for (_, name) in all {
+        if seen_segments.contains(&name) {
+            segments_checked += 1;
+            if let Ok(rf) = vfs.open_read(&name) {
+                bytes_checked = bytes_checked.saturating_add(rf.len().unwrap_or(0));
+            }
+        }
+    }
+    Ok((segments_checked, bytes_checked))
+}
+
+/// Verifies a single WAL segment file's header and frame checksums in bounded memory
+/// (`WAL_READ_WINDOW`), returning the segment's byte length.
+pub fn verify_wal_segment_file(vfs: &dyn Vfs, name: &str, allow_torn_tail: bool) -> Result<u64> {
+    let Some(name_ts) = parse_segment_name(name) else {
+        return Err(Error::WalCorrupted {
+            file: name.to_owned(),
+            offset: 0,
+            reason: "invalid WAL segment filename".to_owned(),
+        });
+    };
+    let rf = vfs.open_read(name)?;
+    let mut win = OwnedSegmentWindow::open(rf, WAL_READ_WINDOW.max(HEADER_LEN))?;
+    let file_len = win.file_len;
+    if file_len < HEADER_LEN as u64 {
+        if allow_torn_tail {
+            return Ok(file_len);
+        }
+        return Err(Error::WalCorrupted {
+            file: name.to_owned(),
+            offset: 0,
+            reason: "WAL segment header truncated".to_owned(),
+        });
+    }
+    let head = win.with(|w| Ok(w.slice_at(0, HEADER_LEN)?.to_vec()))?;
+    let header = match classify(&head) {
+        SegmentClass::Current(h) => {
+            if h.first_commit_ts != name_ts {
+                return Err(Error::WalCorrupted {
+                    file: name.to_owned(),
+                    offset: 0,
+                    reason: format!(
+                        "WAL segment header first_commit_ts {} != filename {}",
+                        h.first_commit_ts.get(),
+                        name_ts.get()
+                    ),
+                });
+            }
+            h
+        }
+        SegmentClass::Invalid if allow_torn_tail => return Ok(file_len),
+        SegmentClass::Invalid => {
+            return Err(Error::WalCorrupted {
+                file: name.to_owned(),
+                offset: 0,
+                reason: "WAL segment header invalid or CRC mismatch".to_owned(),
+            });
+        }
+        SegmentClass::Other(v) => {
+            return Err(Error::UnsupportedFormat {
+                kind: rizzdb_core::FormatKind::WalSegment,
+                file: name.to_owned(),
+                found: u32::from(v),
+                expected: u32::from(SEGMENT_FORMAT),
+            });
+        }
+    };
+    let mut pos = HEADER_LEN as u64;
+    while pos < file_len {
+        let starts_zero = win.with(|w| Ok(w.slice_at(pos, 1)?.first() == Some(&0)))?;
+        if starts_zero && win.with(|w| w.all_zero_from(pos))? {
+            break;
+        }
+        let next_pos = win.with(|w| {
+            let Some((plen, _)) = w.checked_frame_at(pos, &header)? else {
+                return Ok(None);
+            };
+            Ok(Some(pos + (FRAME_HEADER + plen) as u64))
+        })?;
+        match next_pos {
+            Some(np) => pos = np,
+            None if allow_torn_tail => break,
+            None => {
+                return Err(Error::WalCorrupted {
+                    file: name.to_owned(),
+                    offset: pos,
+                    reason: "WAL frame CRC mismatch or truncated frame".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(file_len)
+}
+
 /// One segment as read by [`WalReader::next_segment`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalSegment {

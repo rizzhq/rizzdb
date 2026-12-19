@@ -673,6 +673,21 @@ impl BitmapSegmentReader {
         }
     }
 
+    /// Streams and CRC-verifies every data block in this segment without populating `BlockCache`,
+    /// returning the verified segment byte length.
+    ///
+    /// # Errors
+    ///
+    /// `Error::CheckpointCorrupted` or `Error::Io` on any block checksum or decode failure.
+    pub fn verify_all_blocks(&self) -> Result<u64> {
+        for p in &self.meta.positions {
+            for entry in p.add_blocks.iter().chain(&p.del_blocks) {
+                let _ = self.read_block_uncached(entry)?;
+            }
+        }
+        Ok(self.file_ref.len)
+    }
+
     /// Reads and decodes the block at `entry`, using the shared `BlockCache`.
     pub fn read_block(&self, entry: &BlockIndexEntry) -> Result<Arc<BitmapBlock>> {
         if let Some(cached) =

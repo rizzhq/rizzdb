@@ -256,6 +256,7 @@ impl EngineInner {
                 StorageTask::WalSpare => TaskName::WalSpare,
                 StorageTask::Build(i) => TaskName::Build(i),
                 StorageTask::Gc => TaskName::Gc,
+                StorageTask::Scrub => TaskName::Scrub,
             }));
         }
         names
@@ -271,6 +272,7 @@ impl EngineInner {
             TaskName::WalSpare => StorageTask::WalSpare,
             TaskName::Build(i) => StorageTask::Build(i),
             TaskName::Gc => StorageTask::Gc,
+            TaskName::Scrub => StorageTask::Scrub,
         };
         self.wake_task_to_look(key);
     }

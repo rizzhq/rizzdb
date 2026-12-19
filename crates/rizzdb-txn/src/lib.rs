@@ -93,6 +93,7 @@ mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod txn;
+mod verify;
 
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
@@ -114,7 +115,9 @@ pub(crate) use checkpoint_capture::{
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
-pub use config::{EngineConfig, Maintenance, PinPolicy, RetentionBudget, WalPreallocation};
+pub use config::{
+    EngineConfig, Maintenance, PinPolicy, RetentionBudget, ScrubConfig, WalPreallocation,
+};
 pub use events::{BackgroundError, Event, EventSink, StderrSink};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
@@ -150,7 +153,7 @@ pub use rizzdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use rizzdb_sync::locks::WaitHistogram;
 pub use rizzdb_sync::stream::{Published, Subscription};
 pub use row_cursor::RowCursor;
-pub use stats::{BlockCacheMetrics, EngineMetrics, IndexMetrics};
+pub use stats::{BlockCacheMetrics, EngineMetrics, IndexMetrics, ScrubMetrics};
 pub use storage::LsmStats;
 #[cfg(feature = "testing")]
 pub use table::SinkCalls;
@@ -163,6 +166,7 @@ pub use txn::spill::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile,
 pub use txn::{
     CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, StatementGuard, Txn, TxnKind, TxnSavepoint,
 };
+pub use verify::{ScrubReport, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport};
 
 use rizzdb_core::{Result, TableId, Timestamp};
 use rizzdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
@@ -437,6 +441,7 @@ impl Engine {
         }
         inner.spawn_wal_spare_task();
         inner.spawn_gc_task();
+        inner.spawn_scrub_task();
         // After recovery's re-persist: one storage task per LSM table.
         for storage in inner.storage_tables() {
             inner.spawn_storage_task(storage.table());
@@ -757,6 +762,8 @@ struct Tasks {
     spares_seen: AtomicU64,
     /// The GC task's due rule (ADR-0042 decision 3; a leaf lock, never held across a pass).
     gc_task: rizzdb_sync::sync::Mutex<retention::GcTaskState>,
+    /// Incremental background checksum scrubbing state and counters.
+    scrub: verify::ScrubState,
     /// The tasks' unresolved failures (ADR-0042 decision 4).
     errors: events::BackgroundErrors,
     /// What the tasks' last steps found (`Engine::settle`).
@@ -901,6 +908,8 @@ enum StorageTask {
     Build(rizzdb_core::IndexId),
     /// Version garbage collection (ADR-0042 decision 3).
     Gc,
+    /// Rate-limited background checksum scrubbing.
+    Scrub,
 }
 
 /// Spawns a task into `map` under `key`: nothing once the map is stopped (`None`,

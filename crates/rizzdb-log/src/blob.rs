@@ -275,6 +275,136 @@ pub fn validate_blob_file(vfs: &dyn Vfs, expected: FileRef) -> Result<BlobFooter
     Ok(footer)
 }
 
+/// Streams and CRC-verifies an entire `.blb` file in bounded memory (`<= 1 MiB` reusable chunk
+/// buffer): 16-byte header, every record header and chunk CRC-32C, every record payload CRC,
+/// rolling `body_crc`, `blob_count`, `payload_bytes`, and 32-byte `RZBF` footer (`ADR-0089`).
+///
+/// Returns `(footer, file_len_bytes)`.
+///
+/// # Errors
+///
+/// `Error::CheckpointCorrupted` or VFS I/O errors if missing, truncated, or any byte is corrupt.
+pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFooter, u64)> {
+    let footer = validate_blob_file(vfs, expected)?;
+    let name = file_name(expected.id, FileKind::Blob);
+    let rf = vfs.open_read(&name)?;
+    let hdr = rf.read_at(0, HEADER_LEN)?;
+    let mut body_crc = crc32c(&hdr);
+    let footer_at = expected.len - BLOB_FOOTER_LEN as u64;
+    let mut pos = HEADER_LEN as u64;
+    let mut blob_count = 0u64;
+    let mut payload_bytes = 0u64;
+    let mut chunk_buf: Vec<u8> = Vec::new();
+
+    while pos < footer_at {
+        let rec_end = pos
+            .checked_add(BLOB_RECORD_HEADER_LEN as u64)
+            .ok_or_else(|| corrupt(&name, pos, "blob record header overflow"))?;
+        if rec_end > footer_at {
+            return Err(corrupt(&name, pos, "truncated blob record header"));
+        }
+        let rhdr = rf.read_at(pos, BLOB_RECORD_HEADER_LEN)?;
+        if rhdr[0..4] != BLOB_RECORD_MAGIC {
+            return Err(corrupt(&name, pos, "blob record magic mismatch"));
+        }
+        if BlobKind::from_tag(rhdr[4]).is_none() {
+            return Err(corrupt(
+                &name,
+                pos,
+                format!("unknown blob kind {}", rhdr[4]),
+            ));
+        }
+        if rhdr[5] != 0 || rhdr[6] != 0 || rhdr[7] != 0 {
+            return Err(corrupt(&name, pos, "non-zero blob record flags/reserved"));
+        }
+        let payload_len = u64::from_le_bytes(rhdr[8..16].try_into().expect("8 bytes"));
+        if payload_len > MAX_VALUE_BYTES as u64 {
+            return Err(corrupt(
+                &name,
+                pos,
+                "blob payload_len exceeds MAX_VALUE_BYTES",
+            ));
+        }
+        let expected_payload_crc = u32::from_le_bytes(rhdr[16..20].try_into().expect("4 bytes"));
+        let chunk_count = u32::from_le_bytes(rhdr[20..24].try_into().expect("4 bytes"));
+        body_crc = crc32c_append(body_crc, &rhdr);
+        pos = rec_end;
+
+        let mut running_payload_crc = 0u32;
+        let mut read_payload_len = 0u64;
+        for _ in 0..chunk_count {
+            let chdr_end = pos
+                .checked_add(BLOB_CHUNK_HEADER_LEN as u64)
+                .ok_or_else(|| corrupt(&name, pos, "chunk header overflow"))?;
+            if chdr_end > footer_at {
+                return Err(corrupt(&name, pos, "truncated blob chunk header"));
+            }
+            let chdr = rf.read_at(pos, BLOB_CHUNK_HEADER_LEN)?;
+            let clen = u32::from_le_bytes(chdr[0..4].try_into().expect("4 bytes")) as usize;
+            let ccrc = u32::from_le_bytes(chdr[4..8].try_into().expect("4 bytes"));
+            if clen == 0 || clen > BLOB_CHUNK_BYTES {
+                return Err(corrupt(&name, pos, format!("invalid chunk length {clen}")));
+            }
+            let data_end = chdr_end
+                .checked_add(clen as u64)
+                .ok_or_else(|| corrupt(&name, pos, "chunk data overflow"))?;
+            if data_end > footer_at {
+                return Err(corrupt(&name, pos, "blob chunk exceeds footer offset"));
+            }
+            chunk_buf.resize(clen, 0);
+            rf.read_into(chdr_end, &mut chunk_buf)?;
+            if crc32c(&chunk_buf) != ccrc {
+                return Err(corrupt(&name, chdr_end, "blob chunk CRC mismatch"));
+            }
+            running_payload_crc = crc32c_append(running_payload_crc, &chunk_buf);
+            body_crc = crc32c_append(body_crc, &chdr);
+            read_payload_len = read_payload_len.saturating_add(clen as u64);
+            pos = data_end;
+        }
+
+        if read_payload_len != payload_len {
+            return Err(corrupt(
+                &name,
+                pos,
+                format!("blob record payload length {read_payload_len} != header {payload_len}"),
+            ));
+        }
+        if running_payload_crc != expected_payload_crc {
+            return Err(corrupt(&name, pos, "blob record payload CRC mismatch"));
+        }
+        blob_count = blob_count.saturating_add(1);
+        payload_bytes = payload_bytes.saturating_add(payload_len);
+    }
+
+    if pos != footer_at {
+        return Err(corrupt(&name, pos, "blob body did not align with footer"));
+    }
+    if blob_count != footer.blob_count {
+        return Err(corrupt(
+            &name,
+            footer_at,
+            format!(
+                "blob footer blob_count {} != actual {blob_count}",
+                footer.blob_count
+            ),
+        ));
+    }
+    if payload_bytes != footer.payload_bytes {
+        return Err(corrupt(
+            &name,
+            footer_at,
+            format!(
+                "blob footer payload_bytes {} != actual {payload_bytes}",
+                footer.payload_bytes
+            ),
+        ));
+    }
+    if body_crc != footer.body_crc {
+        return Err(corrupt(&name, footer_at, "blob footer body_crc mismatch"));
+    }
+    Ok((footer, expected.len))
+}
+
 /// Validates an on-disk `.blb` file discovered via WAL replay (before manifest registration) and
 /// returns its verified [`FileRef`] (`ADR-0089`).
 ///

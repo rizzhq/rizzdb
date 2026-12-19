@@ -1,10 +1,13 @@
 //! Standalone RizzDB PostgreSQL-wire server binary (`rizzdb-server`).
 //!
-//! Usage: `rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] [--storage row|column]
-//! [--user <name>] [--password-file <path> | --password <pw>] [--tls-cert <pem> --tls-key <pem>]
-//! [--require-tls] [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>]
-//! [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
-//! [--statement-timeout-secs <n>] [--max-connections <n>]`
+//! Usage:
+//! - Server: `rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] [--storage row|column]
+//!   [--user <name>] [--password-file <path> | --password <pw>] [--tls-cert <pem> --tls-key <pem>]
+//!   [--require-tls] [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>]
+//!   [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>]
+//!   [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>]
+//!   [--statement-timeout-secs <n>] [--max-connections <n>]`
+//! - Verify: `rizzdb-server verify --data <dir> [--storage row|column] [--json]`
 //!
 //! Environment variable `RIZZDB_PASSWORD` is used when `--password-file` and `--password` are
 //! omitted, avoiding plaintext passwords in process argument lists.
@@ -15,7 +18,7 @@ use std::process;
 use std::thread;
 use std::time::Duration;
 
-use rizzdb::{Database, DatabaseConfig, StorageKind};
+use rizzdb::{Database, DatabaseConfig, ScrubConfig, StorageKind, VerifyOptions, VerifyReport};
 use rizzdb_server::{AuthConfig, AuthMethod, Server, ServerConfig, TlsConfig};
 
 fn parse_u64_flag(flag: &str, val: Option<String>) -> u64 {
@@ -43,7 +46,166 @@ fn read_password_file(path: &str) -> String {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_verify_json(report: &VerifyReport) -> String {
+    let mut findings_json = String::from("[");
+    for (idx, f) in report.findings.iter().enumerate() {
+        if idx > 0 {
+            findings_json.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            findings_json,
+            "{{\"kind\":\"{}\",\"target\":\"{}\",\"detail\":\"{}\"}}",
+            f.kind,
+            json_escape(&f.target),
+            json_escape(&f.detail),
+        );
+    }
+    findings_json.push(']');
+    format!(
+        "{{\"ok\":{},\"manifest_n\":{},\"files_checked\":{},\"wal_segments_checked\":{},\"tables_checked\":{},\"indexes_checked\":{},\"blobs_checked\":{},\"bytes_checked\":{},\"findings\":{}}}",
+        report.is_ok(),
+        report.manifest_n,
+        report.files_checked,
+        report.wal_segments_checked,
+        report.tables_checked,
+        report.indexes_checked,
+        report.blobs_checked,
+        report.bytes_checked,
+        findings_json,
+    )
+}
+
+fn run_verify_subcommand(mut args: impl Iterator<Item = String>) {
+    let mut data_dir: Option<String> = None;
+    let mut storage = StorageKind::Row;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data" => data_dir = args.next(),
+            "--storage" => match args.next().as_deref() {
+                Some("row") => storage = StorageKind::Row,
+                Some("column") => storage = StorageKind::Column,
+                other => {
+                    eprintln!("invalid --storage value: {other:?} (expected 'row' or 'column')");
+                    process::exit(2);
+                }
+            },
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!(
+                    "Usage: rizzdb-server verify --data <dir> [--storage row|column] [--json]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("unknown verify argument: {other}");
+                process::exit(2);
+            }
+        }
+    }
+    let Some(dir) = data_dir else {
+        eprintln!("verify requires --data <dir>");
+        process::exit(2);
+    };
+    let cfg = DatabaseConfig {
+        storage,
+        workers: 0,
+        ..Default::default()
+    };
+    let db = match Database::open_with(&dir, cfg) {
+        Ok(db) => db,
+        Err(e) => {
+            if json {
+                println!(
+                    "{{\"ok\":false,\"error\":\"{}\",\"findings\":[]}}",
+                    json_escape(&format!("failed to open database: {e}"))
+                );
+            } else {
+                eprintln!("verify failed to open database at {dir:?}: {e}");
+            }
+            process::exit(1);
+        }
+    };
+    let report = match db.verify(VerifyOptions::default()) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = db.close();
+            if json {
+                println!(
+                    "{{\"ok\":false,\"error\":\"{}\",\"findings\":[]}}",
+                    json_escape(&format!("verify failed: {e}"))
+                );
+            } else {
+                eprintln!("verify failed: {e}");
+            }
+            process::exit(1);
+        }
+    };
+    if let Err(e) = db.close() {
+        eprintln!("warning: database close after verify failed: {e}");
+    }
+    if json {
+        println!("{}", format_verify_json(&report));
+    } else if report.is_ok() {
+        println!(
+            "VERIFY OK: manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}",
+            report.manifest_n,
+            report.files_checked,
+            report.wal_segments_checked,
+            report.tables_checked,
+            report.indexes_checked,
+            report.blobs_checked,
+            report.bytes_checked,
+        );
+    } else {
+        eprintln!(
+            "VERIFY FAILED ({} finding(s)): manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}",
+            report.findings.len(),
+            report.manifest_n,
+            report.files_checked,
+            report.wal_segments_checked,
+            report.tables_checked,
+            report.indexes_checked,
+            report.blobs_checked,
+            report.bytes_checked,
+        );
+        for f in &report.findings {
+            eprintln!("  - {f}");
+        }
+    }
+    if !report.is_ok() {
+        process::exit(1);
+    }
+}
+
 fn main() {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("verify") {
+        let _ = args.next();
+        run_verify_subcommand(args);
+        return;
+    }
+
     let mut data_dir: Option<String> = None;
     let mut storage = StorageKind::Row;
     let mut user: Option<String> = None;
@@ -53,9 +215,9 @@ fn main() {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut require_tls = false;
+    let mut scrub = ScrubConfig::default();
     let mut server_cfg = ServerConfig::default();
 
-    let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data" => data_dir = args.next(),
@@ -106,6 +268,16 @@ fn main() {
             "--backup-root" => server_cfg.backup_root = args.next().map(PathBuf::from),
             "--allow-maintenance" => server_cfg.allow_maintenance = true,
             "--metrics-listen" => server_cfg.metrics_addr = args.next(),
+            "--scrub-interval-secs" => {
+                let n = parse_u64_flag("--scrub-interval-secs", args.next());
+                scrub.enabled = true;
+                scrub.interval = Duration::from_secs(n);
+            }
+            "--scrub-bytes-per-sec" => {
+                let n = parse_u64_flag("--scrub-bytes-per-sec", args.next());
+                scrub.enabled = true;
+                scrub.bytes_per_sec = n;
+            }
             "--connection-timeout-secs" => {
                 let n = parse_u64_flag("--connection-timeout-secs", args.next());
                 server_cfg.connection_timeout = (n > 0).then(|| Duration::from_secs(n));
@@ -137,13 +309,16 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] \
+                    "Usage:\n  \
+                     rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] \
                      [--storage row|column] [--user <name>] [--password-file <path> | --password <pw>] \
                      [--auth-method scram|cleartext] [--tls-cert <pem> --tls-key <pem>] [--require-tls] \
                      [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>] \
+                     [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>] \
                      [--connection-timeout-secs <n>] [--idle-in-txn-timeout-secs <n>] \
                      [--statement-timeout-secs <n>] [--max-connections <n>] \
-                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>]\n\
+                     [--max-pre-auth-connections <n>] [--query-memory-limit-mb <n>]\n  \
+                     rizzdb-server verify --data <dir> [--storage row|column] [--json]\n\
                      Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
                 );
                 return;
@@ -197,6 +372,7 @@ fn main() {
     let cfg = DatabaseConfig {
         storage,
         query_memory_limit: server_cfg.query_memory_limit,
+        scrub,
         ..Default::default()
     };
     let db = match data_dir {

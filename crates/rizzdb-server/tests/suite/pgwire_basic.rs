@@ -4260,3 +4260,117 @@ fn pgwire_round5_copy_external_key_spill_and_duplicate_detection() {
     c.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // CLI verify test injects on-disk bit-rot on real tempdir files
+fn pgwire_verify_and_cli_and_scrub_metrics() {
+    let dir = tempdir().unwrap();
+
+    // 1. Default config (`allow_maintenance: false`) rejects `VERIFY` over pgwire.
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::default()).unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY, body TEXT NOT NULL)")
+            .unwrap();
+        db.execute(&format!(
+            "INSERT INTO items VALUES (1, '{}'), (2, 'short')",
+            "blob-payload-".repeat(20)
+        ))
+        .unwrap();
+        db.checkpoint().unwrap();
+
+        let handle = Server::start(db, ServerConfig::default()).unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+        let denied = c.query("VERIFY DATABASE");
+        assert!(
+            !denied.errors.is_empty(),
+            "expected VERIFY to be rejected when allow_maintenance=false: {denied:?}"
+        );
+        c.terminate();
+        handle.shutdown().unwrap();
+    }
+
+    // 2. With `allow_maintenance: true`, `VERIFY` succeeds outside a transaction, fails inside
+    //    `BEGIN`, and scrub metrics appear in both Prometheus and JSON formats.
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::default()).unwrap();
+        let scrub_step = db.scrub_step().unwrap();
+        assert!(scrub_step.is_ok(), "{scrub_step:?}");
+        let metrics = db.metrics();
+        assert!(metrics.to_prometheus().contains("rizzdb_scrub_steps_total"));
+        assert!(metrics.to_json().contains("\"scrub\":{"));
+
+        let cfg = ServerConfig {
+            allow_maintenance: true,
+            ..ServerConfig::default()
+        };
+        let handle = Server::start(db, cfg).unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+
+        let ok = c.query("VERIFY DATABASE");
+        assert!(ok.errors.is_empty(), "{ok:?}");
+        assert_eq!(ok.commands, vec!["VERIFY".to_owned()]);
+        assert_eq!(ok.rows.len(), 1);
+        assert_eq!(ok.rows[0][0].as_deref(), Some("OK"));
+        assert_eq!(ok.rows[0][8].as_deref(), Some("0"));
+
+        // Inside BEGIN, VERIFY fails cleanly.
+        assert!(c.query("BEGIN").errors.is_empty());
+        let in_tx = c.query("VERIFY");
+        assert!(
+            !in_tx.errors.is_empty(),
+            "expected VERIFY inside BEGIN to fail: {in_tx:?}"
+        );
+        assert!(c.query("ROLLBACK").errors.is_empty());
+
+        c.terminate();
+        handle.shutdown().unwrap();
+    }
+
+    // 3. CLI `rizzdb-server verify --data <dir> --json` exits 0 on clean DB and 1 after bit-rot.
+    let bin = env!("CARGO_BIN_EXE_rizzdb-server");
+    let clean_out = std::process::Command::new(bin)
+        .args(["verify", "--data"])
+        .arg(dir.path())
+        .arg("--json")
+        .output()
+        .expect("run rizzdb-server verify");
+    assert!(
+        clean_out.status.success(),
+        "expected exit 0 on clean DB, stderr={}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    assert!(
+        clean_stdout.contains("\"ok\":true"),
+        "expected ok:true JSON, got {clean_stdout}"
+    );
+
+    // Flip a byte in a `.run` file and confirm CLI `verify` exits non-zero with `"ok":false`.
+    let run_path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("run"))
+        .expect("at least one .run file in data dir");
+    let mut bytes = std::fs::read(&run_path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    std::fs::write(&run_path, &bytes).unwrap();
+
+    let bad_out = std::process::Command::new(bin)
+        .args(["verify", "--data"])
+        .arg(dir.path())
+        .arg("--json")
+        .output()
+        .expect("run rizzdb-server verify on corrupted DB");
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit on corrupted DB, stdout={}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        bad_stdout.contains("\"ok\":false"),
+        "expected ok:false JSON, got {bad_stdout}"
+    );
+}

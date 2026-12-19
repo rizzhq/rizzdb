@@ -1090,6 +1090,30 @@ impl FtsSegmentReader {
         decode_doc_len_block(&self.file_name, &raw)
     }
 
+    /// Streams and verifies every doc-length block, dictionary block, posting list, and position
+    /// list in this full-text segment without populating `SegmentCache`, returning the verified
+    /// segment byte length.
+    ///
+    /// # Errors
+    ///
+    /// `Error::CheckpointCorrupted` or `Error::Io` on any framing, checksum, or decode failure.
+    pub fn verify_all_blocks(&self) -> Result<u64> {
+        for idx in 0..self.meta.doc_len_dir.len() {
+            let _ = self.read_doc_len_block_uncached(idx)?;
+        }
+        for bidx in 0..self.meta.dict_dir.len() {
+            let entries = self.read_dict_block_uncached(bidx)?;
+            for entry in entries {
+                let all_posting = self.read_all_posting_uncached(entry.all)?;
+                let _ = self.read_positions_uncached(entry.all)?;
+                if let Some(title_ref) = entry.title {
+                    let _ = self.read_title_posting_uncached(title_ref, &all_posting)?;
+                }
+            }
+        }
+        Ok(self.file_ref.len)
+    }
+
     /// Looks up the document length of 64-bit `doc_id` in this segment (`None` if absent).
     pub fn doc_len(&self, doc_id: u64) -> Result<Option<u16>> {
         let dir = &self.meta.doc_len_dir;

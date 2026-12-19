@@ -17,7 +17,7 @@ use rizzdb_query::{
     MemoryReservation, PreparedDescription, PreparedSql, QueryMemoryPool, SqlResult,
     estimate_result_set_bytes,
 };
-use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session, TxnSavepoint};
+use rizzdb_txn::{BackupOptions, Engine, OwnedTxn, Session, TxnSavepoint, VerifyOptions};
 
 use crate::scram::{ScramChallenge, constant_time_eq, random_cancel_key};
 use crate::wire::{
@@ -78,6 +78,7 @@ enum ControlCommand {
     CloseAll,
     Copy(crate::copy::CopySpec),
     Backup(String),
+    Verify,
 }
 
 impl ControlCommand {
@@ -1596,7 +1597,8 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         || first_raw.eq_ignore_ascii_case("DEALLOCATE")
         || first_raw.eq_ignore_ascii_case("DISCARD")
         || first_raw.eq_ignore_ascii_case("CLOSE")
-        || first_raw.eq_ignore_ascii_case("BACKUP");
+        || first_raw.eq_ignore_ascii_case("BACKUP")
+        || first_raw.eq_ignore_ascii_case("VERIFY");
     if !is_control {
         return Ok(None);
     }
@@ -1656,6 +1658,12 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
             let dest = parse_backup_dest(clean)?;
             Ok(Some(ControlCommand::Backup(dest)))
         }
+        "VERIFY" => match words.as_slice() {
+            ["VERIFY"] | ["VERIFY", "DATABASE"] => Ok(Some(ControlCommand::Verify)),
+            _ => Err(Error::InvalidQuery {
+                message: "syntax: VERIFY [DATABASE]".to_owned(),
+            }),
+        },
         _ => Ok(None),
     }
 }
@@ -2450,7 +2458,70 @@ fn execute_control(
                 mem: None,
             })
         }
+        ControlCommand::Verify => {
+            if !state.allow_maintenance {
+                return Err(Error::Unsupported {
+                    message: "maintenance statements (CHECKPOINT, COMPACT, VERIFY) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
+                });
+            }
+            if state.in_transaction() || in_multi_simple {
+                return Err(Error::InvalidQuery {
+                    message: "VERIFY cannot run inside a transaction block".to_owned(),
+                });
+            }
+            let report = runtime.engine.verify(VerifyOptions::default())?;
+            let cols = verify_result_columns();
+            let fmts = resolve_result_formats(&cols, result_formats);
+            let status = if report.is_ok() { "OK" } else { "FAILED" };
+            let findings_text = if report.findings.is_empty() {
+                String::new()
+            } else {
+                report
+                    .findings
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let rs = ResultSet::from_rows(
+                cols,
+                vec![vec![
+                    Value::Text(status.into()),
+                    Value::Int64(i64::try_from(report.manifest_n).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.files_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.wal_segments_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.tables_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.indexes_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.blobs_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.bytes_checked).unwrap_or(i64::MAX)),
+                    Value::Int64(i64::try_from(report.findings.len()).unwrap_or(i64::MAX)),
+                    Value::Text(findings_text.into()),
+                ]],
+            );
+            Ok(PortalResult::Rows {
+                rs,
+                formats: fmts,
+                cursor: 0,
+                tag: "VERIFY".to_owned(),
+                mem: None,
+            })
+        }
     }
+}
+
+fn verify_result_columns() -> Vec<(String, DataType)> {
+    vec![
+        ("status".to_owned(), DataType::Text),
+        ("manifest_n".to_owned(), DataType::Int64),
+        ("files_checked".to_owned(), DataType::Int64),
+        ("wal_segments_checked".to_owned(), DataType::Int64),
+        ("tables_checked".to_owned(), DataType::Int64),
+        ("indexes_checked".to_owned(), DataType::Int64),
+        ("blobs_checked".to_owned(), DataType::Int64),
+        ("bytes_checked".to_owned(), DataType::Int64),
+        ("findings_count".to_owned(), DataType::Int64),
+        ("findings".to_owned(), DataType::Text),
+    ]
 }
 
 fn execute_simple_statement(
@@ -3051,6 +3122,7 @@ fn describe_bound_statement(
             ("wal_segments".to_owned(), DataType::Int64),
             ("copied_bytes".to_owned(), DataType::Int64),
         ])),
+        BoundStatement::Control(ControlCommand::Verify) => Ok(Some(verify_result_columns())),
         BoundStatement::Control(_) => Ok(None),
         BoundStatement::Sql {
             prepared,
@@ -3129,6 +3201,9 @@ fn describe_statement_with_params(
                     ),
                     Vec::new(),
                 ));
+            }
+            StatementKind::Control(ControlCommand::Verify) => {
+                return Ok(((Vec::new(), Some(verify_result_columns())), Vec::new()));
             }
             StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
             StatementKind::Sql {

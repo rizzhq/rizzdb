@@ -1738,6 +1738,19 @@ impl JsonBitmapSegmentReader {
         }
     }
 
+    /// Streams and CRC-verifies every JSON bitmap block in this segment without populating
+    /// `SegmentCache`, returning the verified segment byte length.
+    ///
+    /// # Errors
+    ///
+    /// `Error::CheckpointCorrupted` or `Error::Io` on any block checksum or decode failure.
+    pub fn verify_all_blocks(&self) -> Result<u64> {
+        for entry in self.meta.add_blocks.iter().chain(&self.meta.del_blocks) {
+            let _ = self.read_block_uncached(entry)?;
+        }
+        Ok(self.file_ref.len)
+    }
+
     /// Contiguous slice of directory entries whose key range can contain `path`.
     #[inline]
     pub fn blocks_for_path(&self, polarity: Polarity, path: &str) -> &[JsonBlockDirEntry] {

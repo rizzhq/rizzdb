@@ -334,6 +334,7 @@ impl EngineInner {
                 checkpoint_woken: AtomicBool::new(false),
                 spares_seen: AtomicU64::new(0),
                 gc_task: rizzdb_sync::sync::Mutex::new(crate::retention::GcTaskState::default()),
+                scrub: crate::verify::ScrubState::default(),
                 errors: rizzdb_sync::sync::Mutex::new(crate::events::ErrorMap::default()),
                 settle: crate::settle::SettleState::default(),
             },

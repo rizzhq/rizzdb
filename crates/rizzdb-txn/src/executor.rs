@@ -49,6 +49,8 @@ pub enum TaskName {
     Build(IndexId),
     /// Version garbage collection (ADR-0042 decision 3).
     Gc,
+    /// Rate-limited background checksum scrubbing.
+    Scrub,
 }
 
 impl std::fmt::Display for TaskName {
@@ -60,6 +62,7 @@ impl std::fmt::Display for TaskName {
             TaskName::WalSpare => f.write_str("WAL spare"),
             TaskName::Build(i) => write!(f, "build of index {i}"),
             TaskName::Gc => f.write_str("GC"),
+            TaskName::Scrub => f.write_str("scrub"),
         }
     }
 }
