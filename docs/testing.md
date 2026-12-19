@@ -102,7 +102,7 @@ the skipped `diff`, `slow`, or `column_scan` binaries on push.
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| **`ci.yml`** | Push to `main` (code/config paths) | Fast gate: `frontend` (`npm run check`) + `fast` (fmt, clippy `--all-targets` & `--lib --bins`, uncached `xtask`, `rustdoc`, `experimental` check, `records.py check`, scoped `nextest --profile ci`, `rizzdb-bench` bin-target unit tests) + `cfg-checks` (`cargo check --cfg loom` / `--cfg shuttle` of the crates whose tests run under them) + `compat-smoke` (`scripts/compat-smoke.py --require`: `pg-regress` and `pgwire` against a live PostgreSQL 19, and the `sqlalchemy-upstream`, `sqlalchemy-orm` and `psycopg` ORM suites; about 15 s after the server build). |
+| **`ci.yml`** | Push to `main` (code/config paths) | Fast gate: `frontend` (`npm run check`) + `fast` (fmt, clippy `--all-targets` & `--lib --bins`, uncached `xtask`, `rustdoc --all-features`, `experimental` check, `records.py check`, scoped `nextest --profile ci`, `rizzdb-bench` bin-target unit tests) + `cfg-checks` (`cargo check --cfg loom` / `--cfg shuttle` of the crates whose tests run under them) + `compat-smoke` (`scripts/compat-smoke.py --require`: `pg-regress` and `pgwire` against a live PostgreSQL 19, and the `sqlalchemy-upstream`, `sqlalchemy-orm` and `psycopg` ORM suites; about 15 s after the server build). |
 | **`nightly.yml`** | Daily cron + `workflow_dispatch` | Full verification matrix. `build-artifacts` compiles the `release-checked` `cargo nextest archive` and `target/debug/rizzdb-server` **once**, then fans out to `full`, `lsm-tiny`, `storage-column`, `pg-drivers`, `blackbox`, `pg-compat`, and `orm-compat` without duplicate compilation, alongside parallel `differentials`, `fuzz-smoke`, `ltm-oracle` (`64 MiB` budget over `2,048 MiB` table/blob/bitmap/JSON/FTS data with spilling analytics and RSS bound), and `macos-smoke`. |
 | **`crash-campaign.yml`** | Weekly / `workflow_dispatch` | 300-run multi-seed `release-checked` crash recovery campaign (`scripts/crash-campaign.py`). |
 | **`scripts.yml`** | Push touching `scripts/` | Runs `scripts/check-scripts.py` (`ruff`, `py_compile`, `bash -n`, `shellcheck`, and all `scripts/tests/`). |
@@ -128,8 +128,8 @@ scripts/check-closeout.py --pre-push && git push origin HEAD:main   # a failing 
 
 # 3. Deeper local verification or full hosted matrix
 scripts/check-closeout.py --differentials            # release [profile.differentials] oracles
-scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on rdeps(rizzdb-txn), release-checked
-scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on rdeps(rizzdb-txn), release-checked
+scripts/check-closeout.py --lsm-tiny                 # RIZZDB_LSM_TINY=1 on rdeps(rizzdb-store), release-checked
+scripts/check-closeout.py --storage-column           # RIZZDB_STORAGE=column on rdeps(rizzdb-store), release-checked
 scripts/check-closeout.py                            # full local closeout matrix (incl. loom, shuttle, doctests, release)
 gh workflow run nightly.yml                          # hosted full matrix (recommended on 2-vCPU cloud devboxes)
 ```
@@ -142,6 +142,7 @@ For targeted non-Rust checks:
 - One `pg_regress` file against a local PostgreSQL: `scripts/verify-pg-compat.py --pg-regress-file <file> --pg-bin <dir> --expect-pg-major <n>` after `pip install "psycopg[binary]"`; `initdb` refuses root, so run it as an unprivileged user (`useradd`, `su`).
 - Live PostgreSQL suites in a root shell (cloud sessions): create a throwaway user once (`useradd -m pgcheck`), install the Python clients for it, and run the script through `runuser -u pgcheck --`; give it the PostgreSQL 19 binaries (`--pg-bin /usr/lib/postgresql/19/bin`, from the PGDG apt repository). Against an older local server, `--expect-pg-major` must name it, and the version-specific `pg_regress` checks (FK `RESTRICT` SQLSTATE, `LEFT`/`RIGHT` with `INT_MIN` on 16) fail on the parent commit too: compare with the parent before reading them as regressions.
 - Column-scan, row-cursor or SQL execution changes: run `scripts/check-closeout.py --differentials` before pushing. Pre-push runs only the `ci` profile, which excludes the release `mod diff` suites that pin the column scan's slice structure and fast paths.
+- Milestone closeout & storage/index/cache-accounting changes: before triggering hosted `nightly.yml`, run a local `--no-fail-fast` slow-tier pass (`cargo nextest run --workspace --cargo-profile release-checked --no-fail-fast -E 'binary_id(/::slow$/) | test(/(^|::)slow_/) | test(/::slow::/)'`) and a fast storage-mode sweep on `rizzdb-query::fast` (`RIZZDB_STORAGE=column` and `RIZZDB_LSM_TINY=1` with `--cargo-profile release-checked`, ~1.5 s each) so nightly-only slow and storage-mode regressions surface locally in one pass.
 - Per-statement memory measurements (the resource oracle, `rizzdb-memory`): set small block and row cache budgets and warm them first. The caches fill to their default budgets on first touch and otherwise dominate the heap a statement appears to add.
 - SQL plan text (`EXPLAIN`, `EXPLAIN ANALYZE`) is also covered by the `rizzdb` facade crate: include `-p rizzdb` in targeted runs of `rizzdb-query`/`rizzdb-sql` changes.
 
@@ -177,3 +178,4 @@ For targeted non-Rust checks:
 7. **Keep one cheap case in `ci`, heavy sweeps in `diff`:** for multi-storage oracles (`reference`/`lsm`/`column`), keep a small deterministic case in `ci` and put full sweeps in `tests/diff/`.
 8. **Prefer `shuttle` over OS threads** for engine-level concurrency tests; reserve `loom` for small lock-free/atomic components.
 9. **Keep `scripts/tests/` fast and in-process:** call `module.main(argv)` with mocks instead of spawning subprocesses per case (`scripts/check-scripts.py` flags slow modules).
+10. **Avoid hardcoding catalog IDs or data-only cache totals:** capture the `IndexId` returned by `create_index` (or look it up from the catalog) rather than assuming `IndexId::ZERO`/`IndexId::new(1)`, and do not assert exact data-only `BlockCache` byte counts when run metadata shares the same cache.

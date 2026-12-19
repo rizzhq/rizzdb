@@ -13,17 +13,12 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md)
-  (activation baseline `040bf83`): one memory manager (`ISS-gb38`), evictable run metadata
-  (`ISS-eb22`), out-of-row large values (`ISS-ysfa`), PK/ordered-index consolidation (`ISS-mbzj`),
-  and storage/spill/oracle follow-ups (`ISS-49xd`, `ISS-bxvb`, `ISS-25bb`).
+*(No active milestone; next up is `MS-0010` below.)*
 
 ## Next
 
-The engine is restructured towards the [target architecture](target-architecture.md)
-(ADR-0077) before new features; the milestones below run in this order.
-
-After the restructuring, in this order:
+Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) is complete. The next milestones
+run in this order:
 
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
@@ -215,6 +210,18 @@ After the restructuring, in this order:
   `ADR-0046`, `rizzdb-sync` rename via `ADR-0041`, 54 audit P0s fixed across 6 rounds with 0 P0s
   in all refactored cores, all 4 release benchmarks within `<= 10%` of `83ca031`, 10/10 green
   `nightly.yml` `49221206034`, and all 8 suggestion-box entries triaged into `MS-0031`).
+- [MS-0041 — Memory manager, evictable metadata, out-of-row values, operator spill](milestones/0041-memory-manager-evictable-metadata-out-of-row.md):
+  closed on 2026-12-19; all 4/4 exit criteria met (11/11 issues done: unified fixed-share
+  `MemoryManager` `ISS-gb38` / `ADR-0088`, evictable run metadata in `BlockCache` `ISS-eb22`,
+  out-of-row `.blb` large values `ISS-ysfa` / `ADR-0089`, operator spill for sort/aggregate/
+  distinct/Grace hash join `ISS-49xd` + wide-row & probe-headroom hardening `ISS-myfz`/`ISS-jxpv`,
+  PK-as-ordered-unique-index consolidation `ISS-mbzj` / `ADR-0090`, `rizzdb-store` extraction with
+  test-only reference store `ISS-bxvb` / `ADR-0091`, larger-than-memory nightly oracle `ISS-25bb`,
+  and closeout fixes `ISS-tfnm`/`ISS-3mvv`; hosted `ltm-oracle` `50459217041` verified `2,059.75 MiB`
+  = `32.18x` the `64 MiB` budget at `80.88 MiB` peak RSS = `1.26x` budget with all 4 spilling
+  operators and 0 reopen rebuilds; 0 regressions across all 4 benchmark suites vs `040bf83`; 12/12
+  green `nightly.yml` `50459217041`; all 8 suggestions triaged into `ISS-73sa`, `ISS-b2t6`, CI/tooling,
+  and `docs/testing.md`).
 - [MS-0040 — Derived indexes as manifest-registered segments](milestones/0040-derived-indexes-as-manifest-registered-segments.md):
   closed on 2026-12-18; all 6/6 exit criteria met (5/5 issues done: index-versus-scan crash oracle
   `ISS-11ja`, segmented bitmap `ISS-kjhz`, segmented JSON path bitmap `ISS-kbja`, segmented FTS

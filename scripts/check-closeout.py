@@ -12,7 +12,7 @@ Modes:
 - `--lsm-tiny`: `RIZZDB_LSM_TINY=1` scoped to storage-dependent crates.
 - `--storage-column`: `RIZZDB_STORAGE=column` scoped to storage-dependent crates.
 - default (no mode flag): full local closeout matrix (pre-push checks + `--no-default-features`,
-  doctests, per-crate checks, `rustdoc --all-features`, `loom`, `shuttle`, `check-bench-plain`,
+  doctests, per-crate checks, `rustdoc (default)`, `loom`, `shuttle`, `check-bench-plain`,
   `clippy --release`, full workspace nextest, release differentials, `lsm-tiny`, `storage-column`).
 
 On Linux `x86_64`, when neither `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` nor `RUSTFLAGS`
@@ -125,6 +125,7 @@ def storage_scoped_cmd(
             archive_file,
             "--workspace-remap",
             ".",
+            "--no-fail-fast",
             "-E",
             STORAGE_FILTER,
         ]
@@ -134,6 +135,7 @@ def storage_scoped_cmd(
         "nextest",
         "run",
         "--workspace",
+        "--no-fail-fast",
         "-E",
         STORAGE_FILTER,
         "--cargo-profile",
@@ -233,8 +235,8 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
             {},
         ),
         (
-            "rustdoc (default)",
-            ["cargo", "doc", "--workspace", "--no-deps"],
+            "rustdoc (all features)",
+            ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
             {"RUSTDOCFLAGS": "-D warnings"},
         ),
         (
@@ -317,8 +319,8 @@ def steps(
     plan.extend(
         [
             (
-                "rustdoc (all features)",
-                ["cargo", "doc", "--workspace", "--no-deps", "--all-features"],
+                "rustdoc (default)",
+                ["cargo", "doc", "--workspace", "--no-deps"],
                 {"RUSTDOCFLAGS": "-D warnings"},
             ),
             (
@@ -360,7 +362,11 @@ def steps(
                 ],
                 {},
             ),
-            ("nextest (workspace)", ["cargo", "nextest", "run", "--workspace"], {}),
+            (
+                "nextest (workspace)",
+                ["cargo", "nextest", "run", "--workspace", "--no-fail-fast"],
+                {},
+            ),
             ("nextest (release differentials)", differentials_cmd(), {}),
             (
                 "nextest (RIZZDB_LSM_TINY=1)",

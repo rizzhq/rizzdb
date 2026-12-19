@@ -55,7 +55,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "xtask count-lines",
                 "clippy (all targets)",
                 "clippy (lib/bins)",
-                "rustdoc (default)",
+                "rustdoc (all features)",
                 "cargo check (experimental)",
                 "cargo check (loom)",
                 "cargo test (shuttle)",
@@ -103,11 +103,13 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(lsm_plan[0][0], "nextest (RIZZDB_LSM_TINY=1)")
         self.assertEqual(lsm_plan[0][2], {"RIZZDB_LSM_TINY": "1"})
         self.assertIn("release-checked", lsm_plan[0][1])
+        self.assertIn("--no-fail-fast", lsm_plan[0][1])
 
         col_plan = mod.steps(storage_column_only=True, cargo_profile="release-checked")
         self.assertEqual(col_plan[0][0], "nextest (RIZZDB_STORAGE=column)")
         self.assertEqual(col_plan[0][2], {"RIZZDB_STORAGE": "column"})
         self.assertIn("release-checked", col_plan[0][1])
+        self.assertIn("--no-fail-fast", col_plan[0][1])
 
         full_labels = [label for label, _, _ in mod.steps()]
         for required in (
@@ -117,6 +119,7 @@ class CheckCloseoutTests(unittest.TestCase):
             "cargo check -p rizzdb --no-default-features",
             "doctests",
             "rustdoc (all features)",
+            "rustdoc (default)",
             "loom tests",
             "shuttle tests",
             "check-bench-plain",
@@ -227,6 +230,7 @@ class CheckCloseoutTests(unittest.TestCase):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("build-artifacts:", nightly)
         self.assertIn("cargo nextest archive --workspace --cargo-profile release-checked", nightly)
+        self.assertIn("--no-fail-fast", nightly)
         self.assertIn("scripts/check-closeout.py --differentials", nightly)
         self.assertIn(
             "scripts/check-closeout.py --lsm-tiny --archive-file target/release-checked-tests.tar.zst",
@@ -267,6 +271,7 @@ class CheckCloseoutTests(unittest.TestCase):
             ],
         )
         self.assertIn("--workspace-remap", cmd)
+        self.assertIn("--no-fail-fast", cmd)
         self.assertIn("-E", cmd)
         self.assertEqual(cmd[cmd.index("-E") + 1], "rdeps(rizzdb-store)")
 

@@ -81,6 +81,7 @@ jobs:
           cargo-nextest nextest run
           --archive-file target/release-checked-tests.tar.zst
           --workspace-remap .
+          --no-fail-fast
       - run: cargo test --doc --workspace
       - run: cargo clippy --workspace --all-targets --release -- -D warnings
       # `loom_` selects exactly the loom tests (`cargo xtask check-disallowed` keeps other names
