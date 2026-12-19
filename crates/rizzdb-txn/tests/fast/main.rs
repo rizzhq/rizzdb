@@ -33,6 +33,7 @@ mod persisted_recovery;
 mod persisted_writes;
 mod read_bounds;
 mod read_errors;
+mod real_fs_durability;
 mod recovery_v2;
 mod row_locks;
 mod stateful_sequence;
