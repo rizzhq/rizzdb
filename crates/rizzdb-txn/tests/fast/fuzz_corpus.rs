@@ -13,9 +13,10 @@ use rizzdb_log::manifest::{ManifestDecode, ManifestEdit, ManifestV2};
 use rizzdb_log::wal::SegmentHeader;
 use rizzdb_lsm::encoding::Encoding;
 use rizzdb_txn::testing::{
-    VALUE_CHUNK_SEED_MAGIC, decode_tagged_value_chunk_seed, fuzz_fts_bytes, fuzz_idx_bytes,
-    fuzz_jbm_bytes, fuzz_lsm_run_bytes, fuzz_manifest_bytes, fuzz_wal_bytes, seed_corpus_fts,
-    seed_corpus_idx, seed_corpus_jbm, seed_corpus_lsm_run, seed_corpus_manifest, seed_corpus_wal,
+    VALUE_CHUNK_SEED_MAGIC, decode_tagged_value_chunk_seed, fuzz_blob_bytes, fuzz_fts_bytes,
+    fuzz_idx_bytes, fuzz_jbm_bytes, fuzz_lsm_run_bytes, fuzz_manifest_bytes, fuzz_spill_bytes,
+    fuzz_wal_bytes, seed_corpus_blob, seed_corpus_fts, seed_corpus_idx, seed_corpus_jbm,
+    seed_corpus_lsm_run, seed_corpus_manifest, seed_corpus_spill, seed_corpus_wal,
 };
 
 struct SplitMix64(u64);
@@ -311,14 +312,21 @@ fn fuzz_corpus_manifest_decoder_replay_and_mutations() {
     let files = load_or_sync_corpus("manifest_decoder", &expected);
 
     let name = "MANIFEST-00000000000000000001";
-    assert!(matches!(
-        ManifestV2::decode_outcome(name, &files["manifest_v9_snapshot"]),
-        ManifestDecode::Valid(_)
-    ));
-    assert!(matches!(
-        ManifestV2::decode_outcome(name, &files["manifest_v9_with_edit"]),
-        ManifestDecode::Valid(_)
-    ));
+    let ManifestDecode::Valid(snap) =
+        ManifestV2::decode_outcome(name, &files["manifest_v9_snapshot"])
+    else {
+        panic!("baseline manifest snapshot failed decode");
+    };
+    assert_eq!(snap.index_segments.len(), 3);
+    assert_eq!(snap.blobs.len(), 2);
+
+    let ManifestDecode::Valid(with_edit) =
+        ManifestV2::decode_outcome(name, &files["manifest_v9_with_edit"])
+    else {
+        panic!("baseline manifest with_edit failed decode");
+    };
+    assert_eq!(with_edit.index_segments.len(), 3);
+    assert_eq!(with_edit.blobs.len(), 3);
     assert!(ManifestEdit::decode(&files["manifest_raw_edit_payload"]).is_ok());
 
     run_decoder_fuzz_suite(
@@ -327,5 +335,33 @@ fn fuzz_corpus_manifest_decoder_replay_and_mutations() {
         160,
         files,
         fuzz_manifest_bytes,
+    );
+}
+
+#[test]
+fn fuzz_corpus_blob_decoder_replay_and_mutations() {
+    let expected = seed_corpus_blob();
+    let files = load_or_sync_corpus("blob_decoder", &expected);
+
+    run_decoder_fuzz_suite(
+        "blob_decoder",
+        0x5249_5A5A_424C_4201,
+        160,
+        files,
+        fuzz_blob_bytes,
+    );
+}
+
+#[test]
+fn fuzz_corpus_spill_decoder_replay_and_mutations() {
+    let expected = seed_corpus_spill();
+    let files = load_or_sync_corpus("spill_decoder", &expected);
+
+    run_decoder_fuzz_suite(
+        "spill_decoder",
+        0x5249_5A5A_5350_4C01,
+        160,
+        files,
+        fuzz_spill_bytes,
     );
 }

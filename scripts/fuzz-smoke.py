@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 EXPECTED_TARGETS: tuple[str, ...] = (
     "sql_frontend",
+    "sql_structured",
     "pgwire_protocol",
     "http_request",
     "lsm_run",
@@ -30,11 +31,14 @@ EXPECTED_TARGETS: tuple[str, ...] = (
     "idx_decoder",
     "wal_decoder",
     "manifest_decoder",
+    "blob_decoder",
+    "spill_decoder",
 )
 
-# `(package, test_binary, test_filter)` driving the 9 targets under `--profile release-checked`.
+# `(package, test_binary, test_filter)` driving all 12 targets under `--profile release-checked`.
 TARGET_SUITES: tuple[tuple[str, str, str], ...] = (
     ("rizzdb-query", "fast", "sql_frontend_fuzz_corpus_replay_and_mutations"),
+    ("rizzdb", "suite", "fuzz_corpus_sql_structured_replay_and_mutations"),
     ("rizzdb-http", "fast", "fuzz_corpus_http_request_replay_and_mutations"),
     ("rizzdb-server", "suite", "fuzz_corpus_pgwire_protocol_replay_and_mutations"),
     ("rizzdb-txn", "fast", "fuzz_corpus_"),

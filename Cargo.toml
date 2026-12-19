@@ -44,6 +44,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 stats_alloc = "0.1"
 tempfile = "3"
 proc-macro2 = { version = "1", features = ["span-locations"] }
+arbitrary = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 # ADR-0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it

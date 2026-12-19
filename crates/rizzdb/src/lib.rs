@@ -21,6 +21,8 @@
 //! ```
 
 pub mod metrics;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
