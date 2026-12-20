@@ -5263,3 +5263,65 @@ fn pg_compat_keep_assignment_limit_negzero_and_array_subquery() {
         vec![vec![Value::text("{10,20}")]]
     );
 }
+
+/// Layer-1 JSON dot-path syntax (`j.a`, `j.nested.v`, `k.j.a`) works consistently in
+/// `UPDATE ... SET`, `ON CONFLICT DO UPDATE`, `RETURNING`, and `CHECK` as in `SELECT`/`WHERE`.
+#[test]
+fn json_dot_path_in_update_set_and_returning() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5b0c)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE jk (id BIGINT PRIMARY KEY, a BIGINT, note TEXT, j JSON)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO jk VALUES \
+         (1, 0, '', '{\"a\": 42, \"nested\": {\"v\": \"hi\"}}'), \
+         (2, 0, '', '{\"a\": 99, \"nested\": {\"v\": \"yo\"}}')",
+    )
+    .unwrap();
+
+    assert_eq!(
+        query_rows(
+            &engine,
+            "UPDATE jk SET a = j.a::bigint, note = j.nested.v WHERE j.a::bigint >= 42 \
+             RETURNING id, a, note, j.a"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(42),
+                Value::text("hi"),
+                Value::text("42"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(99),
+                Value::text("yo"),
+                Value::text("99"),
+            ],
+        ]
+    );
+
+    // Table-qualified and EXCLUDED-qualified JSON dot paths in ON CONFLICT DO UPDATE.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "INSERT INTO jk VALUES (1, 0, '', '{\"a\": 7, \"nested\": {\"v\": \"new\"}}') \
+             ON CONFLICT (id) DO UPDATE \
+               SET a = jk.a + excluded.j.a::bigint, note = excluded.j.nested.v \
+             RETURNING id, a, note"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(49), Value::text("new")]]
+    );
+
+    // Unknown qualifiers that are neither the table nor a JSON column remain rejected.
+    let err = execute_sql(&engine, "UPDATE jk SET a = other.a::bigint WHERE id = 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("does not match target table \"jk\""),
+        "unexpected error: {err}"
+    );
+}

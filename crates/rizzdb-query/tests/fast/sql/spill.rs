@@ -338,6 +338,7 @@ fn hash_join_spills_inner_and_left() {
     for sql in [
         "SELECT l.id, r.id, l.pad, r.pad FROM l INNER JOIN r ON l.k = r.k AND l.score <= r.score",
         "SELECT l.id, r.id, r.pad FROM l LEFT JOIN r ON l.k = r.k AND l.score = r.score",
+        "SELECT l.id, r.id, r.pad FROM l INNER JOIN r ON l.k = r.k + 1",
     ] {
         let mut expected = query_rows(&engine, sql);
         let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);

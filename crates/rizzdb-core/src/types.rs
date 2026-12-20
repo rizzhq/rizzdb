@@ -2188,6 +2188,63 @@ impl DataType {
         }
     }
 
+    /// Returns the scale if `self` is a `Decimal` type, or `None` otherwise (`ADR-0026`).
+    #[must_use]
+    pub const fn decimal_scale(self) -> Option<u8> {
+        match self {
+            DataType::Decimal { scale, .. } => Some(scale),
+            _ => None,
+        }
+    }
+
+    /// Result column [`DataType`] of `generate_series(start, stop [, step])` (`ADR-0026`).
+    ///
+    /// Integer-only arguments return `Int64` if any argument is `Int64`, else `Int32`. When any
+    /// argument is `Decimal` (with integer or decimal siblings), returns `Decimal(38, max_scale)`
+    /// so intermediate stepping preserves every argument's scale without premature precision loss.
+    #[must_use]
+    pub fn generate_series_type(args: &[Option<DataType>]) -> DataType {
+        let mut max_dec_scale: Option<u8> = None;
+        let mut all_int_or_dec = true;
+        let mut has_i64 = false;
+        let mut has_int = false;
+        let mut first = None;
+        for dt in args.iter().flatten().copied() {
+            if first.is_none() {
+                first = Some(dt);
+            }
+            match dt {
+                DataType::Decimal { scale, .. } => {
+                    max_dec_scale = Some(max_dec_scale.map_or(scale, |s| s.max(scale)));
+                }
+                DataType::Int64 => {
+                    has_i64 = true;
+                    has_int = true;
+                }
+                DataType::Int16 | DataType::Int32 => {
+                    has_int = true;
+                }
+                _ => {
+                    all_int_or_dec = false;
+                }
+            }
+        }
+        if all_int_or_dec && let Some(scale) = max_dec_scale {
+            return DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale,
+            };
+        }
+        if all_int_or_dec && has_int {
+            return if has_i64 {
+                DataType::Int64
+            } else {
+                DataType::Int32
+            };
+        }
+        first.unwrap_or(DataType::Int64)
+    }
+
     /// Output [`DataType`] of `self op other` (`ADR-0026`, `ADR-0058`). Integer arithmetic
     /// preserves the wider operand width (`int2 op int2 -> int2`, `int4 op int4 -> int4`,
     /// `int8 op int8 -> int8`); `float4 op float4 -> float4`, while mixed `int*`/`numeric` with
@@ -3555,6 +3612,24 @@ impl Value {
     /// `InvalidValue` above 38 digits or for a scale above 38.
     pub fn decimal(units: i128, scale: u8) -> Result<Value> {
         Decimal::new(units, scale).map(Value::Decimal)
+    }
+
+    /// Wraps an already-validated [`Decimal`] in a [`Value`] (`ADR-0026`).
+    #[must_use]
+    pub const fn from_decimal(d: Decimal) -> Value {
+        Value::Decimal(d)
+    }
+
+    /// Converts a `Decimal` or integer [`Value`] to an exact [`Decimal`] (`ADR-0026`).
+    #[must_use]
+    pub fn to_decimal(&self) -> Option<Decimal> {
+        match *self {
+            Value::Decimal(d) => Some(d),
+            Value::Int16(n) => Decimal::new(i128::from(n), 0).ok(),
+            Value::Int32(n) => Decimal::new(i128::from(n), 0).ok(),
+            Value::Int64(n) => Decimal::new(i128::from(n), 0).ok(),
+            _ => None,
+        }
     }
 
     /// Parses an untyped SQL fixed-point decimal literal into `Value::Decimal` (`ADR-0026`).

@@ -462,7 +462,9 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<Statement> {
     let col_type = columns.first().map_or(DataType::Int64, |c| c.1);
     let ok = match name.as_str() {
         "GENERATE_SERIES" => {
-            (2..=3).contains(&args.len()) && matches!(col_type, DataType::Int32 | DataType::Int64)
+            (2..=3).contains(&args.len())
+                && (matches!(col_type, DataType::Int32 | DataType::Int64)
+                    || col_type.decimal_scale().is_some())
         }
         "PG_PARTITION_ANCESTORS" => true,
         _ => false,
@@ -493,6 +495,83 @@ impl TableFunc {
         if self.name != "GENERATE_SERIES" {
             return Ok(Box::new(std::iter::empty()));
         }
+        let with_ordinality = self.with_ordinality;
+        let col_type = self.col_type;
+        if let Some(scale) = col_type.decimal_scale() {
+            let step_val = values.get(2).cloned().unwrap_or(Value::Int64(1));
+            let (Some(start), Some(stop), Some(step)) = (
+                values[0].to_decimal(),
+                values[1].to_decimal(),
+                step_val.to_decimal(),
+            ) else {
+                return Ok(Box::new(std::iter::empty()));
+            };
+            if step.units() == 0 {
+                return Err(Error::InvalidParameterValue {
+                    message: "step size cannot equal zero in generate_series".into(),
+                });
+            }
+            let step_pos = step.units() > 0;
+            let in_bounds = move |cur: rizzdb_core::Decimal| {
+                let ord = cur.cmp_mixed(stop);
+                if step_pos {
+                    ord != std::cmp::Ordering::Greater
+                } else {
+                    ord != std::cmp::Ordering::Less
+                }
+            };
+            let mut next = Some(start);
+            let mut rows = 0usize;
+            return Ok(Box::new(std::iter::from_fn(move || {
+                let mut cur = next?;
+                if !in_bounds(cur) {
+                    return None;
+                }
+                if let Err(e) = env.rc.check_cancel() {
+                    next = None;
+                    return Some(Err(e));
+                }
+                let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
+                let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
+                while col.len() < TABLE_FUNC_BATCH && in_bounds(cur) {
+                    if rows >= SERIES_MAX_ROWS {
+                        next = None;
+                        return Some(Err(Error::InvalidQuery {
+                            message: "generate_series exceeded row limit".into(),
+                        }));
+                    }
+                    rows += 1;
+                    let scaled = match cur.rescale(scale) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            next = None;
+                            return Some(Err(e));
+                        }
+                    };
+                    col.push(&Value::from_decimal(scaled));
+                    if with_ordinality {
+                        ord.push_i64(rows as i64);
+                    }
+                    match cur.checked_add_mixed(step) {
+                        Ok(n) => cur = n,
+                        Err(_) => {
+                            next = None;
+                            let mut cols = vec![col];
+                            if with_ordinality {
+                                cols.push(ord);
+                            }
+                            return Some(Ok(ResultBatch::new(cols)));
+                        }
+                    }
+                }
+                next = Some(cur);
+                let mut cols = vec![col];
+                if with_ordinality {
+                    cols.push(ord);
+                }
+                Some(Ok(ResultBatch::new(cols)))
+            })));
+        }
         let step_val = values.get(2).cloned().unwrap_or(Value::Int64(1));
         let (Some(start), Some(stop), Some(step)) =
             (values[0].as_i64(), values[1].as_i64(), step_val.as_i64())
@@ -500,12 +579,10 @@ impl TableFunc {
             return Ok(Box::new(std::iter::empty()));
         };
         if step == 0 {
-            return Err(Error::InvalidQuery {
+            return Err(Error::InvalidParameterValue {
                 message: "step size cannot equal zero in generate_series".into(),
             });
         }
-        let with_ordinality = self.with_ordinality;
-        let col_type = self.col_type;
         let mut next = Some(start);
         let mut rows = 0usize;
         Ok(Box::new(std::iter::from_fn(move || {

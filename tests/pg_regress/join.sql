@@ -104,6 +104,17 @@ SELECT a.i, COUNT(*) AS match_cnt, SUM(b.k) AS sum_k
   GROUP BY a.i
   ORDER BY a.i;
 
+-- Expression-key equi-joins (hash join over computed join keys)
+SELECT a.id, b.id
+  FROM pg_j1 a INNER JOIN pg_j2 b ON a.i = b.i + 1
+  ORDER BY a.id, b.id;
+SELECT a.id, b.id
+  FROM pg_j1 a LEFT JOIN pg_j2 b ON a.i * 2 = b.i + 2
+  ORDER BY a.id, b.id ASC NULLS LAST;
+SELECT a.id, b.id
+  FROM pg_j1 a INNER JOIN pg_j1 b ON LOWER(a.t) = LOWER(b.t) AND a.id <= b.id
+  ORDER BY a.id, b.id;
+
 DROP TABLE pg_j3;
 DROP TABLE pg_j2;
 DROP TABLE pg_j1;

@@ -83,5 +83,15 @@ SELECT SUM(n), AVG(n), MIN(n), MAX(n) FROM pg_num_bounds;
 SELECT id, val FROM pg_num_data ORDER BY val ASC NULLS LAST, id ASC;
 SELECT id, val FROM pg_num_data ORDER BY val DESC NULLS FIRST, id ASC;
 
+-- Decimal generate_series(start, stop [, step])
+SELECT g FROM generate_series(1.5, 3) g;
+SELECT g FROM generate_series(1, 3.5) g;
+SELECT g FROM generate_series(3.0, 1.0, -0.5) g;
+SELECT g FROM generate_series(1.5, 2.5, 0.25) g;
+SELECT g FROM generate_series(1.5, 3.0, -1) g;
+SELECT g FROM generate_series(1.5, NULL) g;
+-- @sqlstate
+SELECT g FROM generate_series(1.5, 3.0, 0) g;
+
 DROP TABLE pg_num_bounds;
 DROP TABLE pg_num_data;

@@ -1014,10 +1014,104 @@ fn generate_series_is_a_source() {
     let n: Vec<Value> = rows.iter().map(|r| r[1].clone()).collect();
     assert_eq!(n, vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]);
     let sql = "SELECT * FROM generate_series(1, 3, 0)";
-    assert!(run(&e, sql, &[]).is_err());
+    assert!(matches!(
+        run(&e, sql, &[]),
+        Err(Error::InvalidParameterValue { .. })
+    ));
     let sql = "SELECT a.k, (SELECT count(*) FROM generate_series(1, a.k)) FROM t a WHERE a.k = 3";
     let rows = run(&e, sql, &[]).unwrap();
     assert_eq!(rows, vec![vec![Value::Int64(3), Value::Int64(3)]]);
+
+    // Decimal generate_series (positive, negative, mixed int/decimal, fractional step, NULL, zero step).
+    let dec = |s: &str| Value::parse_decimal_untyped(s).unwrap();
+    assert_eq!(
+        run(&e, "SELECT g FROM generate_series(1.5, 3) g", &[]).unwrap(),
+        vec![vec![dec("1.5")], vec![dec("2.5")]]
+    );
+    assert_eq!(
+        run(&e, "SELECT g FROM generate_series(1, 3.5) g", &[]).unwrap(),
+        vec![vec![dec("1.0")], vec![dec("2.0")], vec![dec("3.0")]]
+    );
+    assert_eq!(
+        run(&e, "SELECT g FROM generate_series(3.0, 1.0, -0.5) g", &[]).unwrap(),
+        vec![
+            vec![dec("3.0")],
+            vec![dec("2.5")],
+            vec![dec("2.0")],
+            vec![dec("1.5")],
+            vec![dec("1.0")],
+        ]
+    );
+    assert_eq!(
+        run(
+            &e,
+            "SELECT g, ord FROM generate_series(1.5, 2.0, 0.25) WITH ORDINALITY AS t(g, ord)",
+            &[]
+        )
+        .unwrap(),
+        vec![
+            vec![dec("1.50"), Value::Int64(1)],
+            vec![dec("1.75"), Value::Int64(2)],
+            vec![dec("2.00"), Value::Int64(3)],
+        ]
+    );
+    assert!(
+        run(&e, "SELECT * FROM generate_series(1.5, 3.0, -1)", &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        run(&e, "SELECT * FROM generate_series(1.5, NULL)", &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        run(&e, "SELECT * FROM generate_series(1.5, 3.0, 0)", &[]),
+        Err(Error::InvalidParameterValue { .. })
+    ));
+}
+
+#[test]
+fn expression_equijoin_uses_hash_join() {
+    let e = engine();
+    // Expression equi-join on both INNER and LEFT JOINs.
+    let rows = run(
+        &e,
+        "SELECT a.k, b.k FROM t a JOIN t b ON a.k = b.k + 2 ORDER BY a.k",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        (2..10)
+            .map(|k| vec![Value::Int64(k), Value::Int64(k - 2)])
+            .collect::<Vec<_>>()
+    );
+    let rows = run(
+        &e,
+        "SELECT a.k, b.k FROM t a LEFT JOIN t b ON a.k + 1 = b.k * 2 WHERE a.k <= 4 ORDER BY a.k",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(0), Value::Null],
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Int64(2), Value::Null],
+            vec![Value::Int64(3), Value::Int64(2)],
+            vec![Value::Int64(4), Value::Null],
+        ]
+    );
+    // Verify expression equi-join scales linearly (1500 x 1500 rows would be 2.25M pairs under BNL).
+    let rows = run(
+        &e,
+        "SELECT COUNT(*) FROM generate_series(1, 1500) a(x) \
+         JOIN generate_series(1, 1500) b(x) ON a.x = b.x + 10",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec![Value::Int64(1490)]]);
 }
 
 #[test]
