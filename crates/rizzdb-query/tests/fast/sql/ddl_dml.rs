@@ -269,7 +269,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
 
     let sql_rs = execute_sql_query(
         &ro,
-        "SELECT grp, COUNT(*), SUM(v) FROM t WHERE v >= -5 OR grp IS NULL GROUP BY grp ORDER BY grp ASC",
+        "SELECT grp, COUNT(*) AS \"count(*)\", SUM(v) AS \"sum(v)\" FROM t WHERE v >= -5 OR grp IS NULL GROUP BY grp ORDER BY grp ASC",
     )
     .unwrap();
     let prog = Query::table("t")

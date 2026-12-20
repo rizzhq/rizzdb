@@ -1155,6 +1155,8 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidQuery { message } => {
             if message.contains("duplicate column") {
                 "42701"
+            } else if message.contains("ambiguous") {
+                "42702"
             } else if message.contains("for SELECT DISTINCT, ORDER BY")
                 || message.contains("GROUP BY position")
                 || message.contains("ORDER BY position")
@@ -1255,6 +1257,18 @@ mod tests {
                 message: "aggregate functions are not allowed in GROUP BY".to_owned(),
             }),
             "42803"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "ambiguous ORDER BY column \"id\"".to_owned(),
+            }),
+            "42702"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "ambiguous column \"id\"".to_owned(),
+            }),
+            "42702"
         );
         assert_eq!(
             sqlstate(&Error::InvalidParameterValue {

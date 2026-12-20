@@ -1902,6 +1902,22 @@ impl DataType {
         }
     }
 
+    /// PostgreSQL internal short type name (`int8`, `float8`, `bool`, `numeric`, ...), used for
+    /// `FigureColname` default names of `CAST` expressions (`ADR-0026`, `ADR-0058`).
+    pub const fn pg_short_name(self) -> &'static str {
+        match self {
+            DataType::Bool => "bool",
+            DataType::Int64 => "int8",
+            DataType::Float64 => "float8",
+            DataType::Text => "text",
+            DataType::Bytes => "bytea",
+            DataType::Json => "json",
+            DataType::Decimal { .. } => "numeric",
+            DataType::Date => "date",
+            DataType::Timestamp => "timestamp",
+        }
+    }
+
     /// The decimal type of `precision` digits, `scale` of them after the point.
     ///
     /// # Errors

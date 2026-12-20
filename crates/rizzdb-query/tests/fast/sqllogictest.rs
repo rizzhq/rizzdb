@@ -639,7 +639,7 @@ fn randomized_sql_matches_reference_model() {
             let (sql, prog) = if is_agg {
                 let lim_sql = lim.map_or_else(String::new, |n| format!(" LIMIT {n}"));
                 let sql = format!(
-                    "SELECT grp, COUNT(*), SUM(v), MIN(v), MAX(v) FROM t WHERE {pred_sql} GROUP BY grp ORDER BY grp ASC{lim_sql}"
+                    "SELECT grp, COUNT(*) AS \"count(*)\", SUM(v) AS \"sum(v)\", MIN(v) AS \"min(v)\", MAX(v) AS \"max(v)\" FROM t WHERE {pred_sql} GROUP BY grp ORDER BY grp ASC{lim_sql}"
                 );
                 let mut q = Query::table("t")
                     .filter(pred_expr)

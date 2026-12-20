@@ -248,7 +248,7 @@ pub(crate) fn bind_returning(
     let binder = RowBinder::new(RowScope::Table(def))?;
     let mut cols = Vec::new();
     let mut out = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
+    for item in items {
         let wildcard = matches!(
             item,
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
@@ -281,7 +281,12 @@ pub(crate) fn bind_returning(
             SelectItem::Expr { expr, alias } => {
                 let e = binder.bind_inferring(expr, clause, params)?;
                 let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
-                cols.push((alias.clone().unwrap_or_else(|| format!("expr_{i}")), dt));
+                cols.push((
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| crate::ir::figure_col_name(expr, Some(&e.expr))),
+                    dt,
+                ));
                 out.push(ReturningItem::Expr(e));
             }
         }

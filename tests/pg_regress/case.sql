@@ -81,5 +81,10 @@ UPDATE pg_case_tbl
   SET i = CASE WHEN i >= 3 THEN (-i) ELSE (2 * i) END;
 SELECT id, i, f FROM pg_case_tbl ORDER BY id;
 
+-- CASE output column naming (PostgreSQL FigureColname: strong name from ELSE, else "case")
+SELECT id, CASE WHEN id = 1 THEN 10 ELSE id END FROM pg_case_tbl ORDER BY id;
+SELECT id, CASE WHEN id = 1 THEN 10 ELSE id END FROM pg_case_tbl ORDER BY 1;
+SELECT CASE WHEN id = 1 THEN 100 ELSE id END FROM pg_case_tbl ORDER BY id DESC;
+
 DROP TABLE pg_case2_tbl;
 DROP TABLE pg_case_tbl;
