@@ -390,7 +390,11 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update -qq
           sudo apt-get install -y -qq fuse3 libfuse3-dev cmake g++ pkg-config git
-          git clone --depth 1 https://github.com/dsrhaslab/lazyfs.git "${RUNNER_TEMP}/lazyfs"
+          # Pin LazyFS to a verified commit so upstream CMake/config drift cannot break nightly.
+          LAZYFS_SHA="3edad01aa936b81fed9bd64e47e725fc5ef6c977"
+          git init -q "${RUNNER_TEMP}/lazyfs"
+          git -C "${RUNNER_TEMP}/lazyfs" fetch --depth 1 https://github.com/dsrhaslab/lazyfs.git "${LAZYFS_SHA}"
+          git -C "${RUNNER_TEMP}/lazyfs" checkout -q FETCH_HEAD
           (cd "${RUNNER_TEMP}/lazyfs/libs/libpcache" && cmake -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && cmake --build build -j)
           (cd "${RUNNER_TEMP}/lazyfs/lazyfs" && cmake -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLAZYFS_BUILD_TESTS=OFF && cmake --build build -j)
           LAZYFS_BIN=$(find "${RUNNER_TEMP}/lazyfs/lazyfs/build" -maxdepth 2 -type f -name lazyfs | head -n 1)

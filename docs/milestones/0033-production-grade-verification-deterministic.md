@@ -1,8 +1,9 @@
 ---
 id: MS-0033
 title: "Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing"
-status: in-review
+status: done
 created: 2026-12-14
+closed: 2026-12-20
 ---
 
 # MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing

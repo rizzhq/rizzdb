@@ -13,18 +13,13 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
-  whole-engine simulator over `SimExecutor` (`ISS-5twg`), `rizzdb-exec` spill-equivalence &
-  `MemoryManager` differential oracle (`ISS-zk20`), stateful & configuration-permutation
-  metamorphic tests (`ISS-fv1n`), continuous sharded fuzzing + `.blb`/spill/structure-aware SQL
-  targets (`ISS-m21t`), real-filesystem crash validation (`ISS-aysw`), hostile-environment faults
-  (`ISS-cc21`), online `verify`/scrub (`ISS-spb0`), mutation/coverage (`ISS-stkb`), and ASan/TSan
-  sanitizers (`ISS-pgq2`); precedes `MS-0025`.
+No active milestone — next up is
+[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md).
 
 ## Next
 
-Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) and `MS-0031` are complete. After
-`MS-0033`, the next milestones run in this order:
+Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077), `MS-0031`, and `MS-0033` are
+complete. The next milestones run in this order:
 
 - [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
   parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
@@ -272,4 +267,11 @@ Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077) and `MS-0031
   shared Loom-safe `LoomVfs` helper `ISS-vbp1`, and live PostgreSQL `SQLSTATE` doc-parity test
   `ISS-n68q`; 13/13 green `nightly.yml` `50500894817`; all 3 suggestions resolved in the closing
   commit).
-
+- [MS-0033 — Production-grade verification: deterministic simulation, stateful testing, and continuous fuzzing](milestones/0033-production-grade-verification-deterministic.md):
+  closed on 2026-12-20; all 7/7 criteria met (9/9 issues done: whole-engine `SimExecutor` simulator
+  `ISS-5twg`, `rizzdb-exec` spill-equivalence & `MemoryManager` differential oracle `ISS-zk20`,
+  stateful SQL + config-permutation metamorphic tests `ISS-fv1n`, continuous sharded fuzzing +
+  `.blb`/spill/SQL targets `ISS-m21t`, real-FS `SIGKILL` & LazyFS crash validation `ISS-aysw`,
+  hostile-environment fault tests `ISS-cc21`, online `verify`/scrub `ISS-spb0` / `ADR-0092`,
+  mutation/coverage tooling `ISS-stkb`, and ASan/TSan nightly jobs `ISS-pgq2`; 18/18 green
+  `nightly.yml` `50546916568`; all 6 suggestions resolved in the closing commit).

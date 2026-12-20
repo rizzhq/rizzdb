@@ -9,11 +9,11 @@ use std::rc::Rc;
 use super::deps_rules::is_workspace_crate;
 use super::query_rules::THREAD_LOCAL_CRATES;
 use super::{
-    CODEC_FNS, Lint, Res, Rule, Source, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
-    edge_violates, files, has_word, hidden_calls, index_gates, is_production_name, is_rust,
-    limit_uses, lock_reexports, loom_names, model_uses, raw_parts_uses, scope_rules, slot_reads,
-    std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features, unsafe_words,
-    whole_reads,
+    CODEC_FNS, Lint, Res, Rule, Source, bare_cargo_bin_exe, canonical_semantics, crate_srcs,
+    dispatch_uses, edge_lines, edge_violates, files, has_word, hidden_calls, index_gates,
+    is_production_name, is_rust, limit_uses, lock_reexports, loom_names, model_uses,
+    raw_parts_uses, scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates,
+    thread_locals, tree_features, unsafe_words, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -914,6 +914,30 @@ impl Lint<'_> {
         )?;
         println!(
             "check-disallowed: canonical semantics ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
+    /// Archived nextest runs (`--archive-file`) relocate compiled binaries and bake stale build
+    /// paths into `env!("CARGO_BIN_EXE_*")`; tests spawning workspace binaries must check
+    /// `NEXTEST_BIN_EXE_<bin>` first.
+    pub(super) fn bin_exe(&self) -> Res<()> {
+        let fixture = self.fixture("bin-exe", &["bin_exe/uses.rs"], &bare_cargo_bin_exe)?;
+        let fixtures = self.root.join("tests/fixtures");
+        let paths = self.non_empty(
+            "bin-exe",
+            files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
+                is_rust(p) && !p.starts_with(&fixtures)
+            })?,
+        )?;
+        self.scan(
+            &paths,
+            "bare env!(\"CARGO_BIN_EXE_<bin>\") without a NEXTEST_BIN_EXE_<bin> lookup (breaks --archive-file nextest runs)",
+            &bare_cargo_bin_exe,
+        )?;
+        println!(
+            "check-disallowed: bin exe lookups ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())

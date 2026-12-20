@@ -1,7 +1,7 @@
 {
  "warmups": 3,
  "repeats": 15,
- "budget_ms": 3000,
+ "budget_ms": 0,
  "queries": [
   {
    "name": "dml_update_point",

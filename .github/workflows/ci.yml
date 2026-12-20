@@ -81,6 +81,8 @@ jobs:
       - run: cargo xtask count-lines
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
       - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
+      # Release type-check catches `#[cfg(debug_assertions)]` drift before downstream `Deploy demo`.
+      - run: cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop
       - run: scripts/records.py check
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Explicit `--test` targets match

@@ -408,6 +408,11 @@ def pre_push_steps(base_env: Mapping[str, str], *, uncached_xtask: bool = False)
             ["cargo", "check", "--manifest-path", "experimental/Cargo.toml", "--all-targets"],
             {},
         ),
+        (
+            "cargo check (release demo-shop)",
+            ["cargo", "check", "--release", "-p", "rizzdb-demo-shop", "--bin", "rizzdb-demo-shop"],
+            {},
+        ),
         *cfg_check_steps(),
         ("nextest (ci)", ci_nextest_cmd(), sampling),
         (
@@ -482,6 +487,7 @@ def steps(
 
     # The full matrix runs loom and shuttle tests and the whole workspace instead.
     superseded = {
+        "cargo check (release demo-shop)",
         "cargo check (loom)",
         "cargo test (shuttle)",
         "nextest (ci)",
