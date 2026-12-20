@@ -62,6 +62,23 @@ SELECT four, COUNT(*) AS cnt, SUM(unique1) AS s FROM onek
   HAVING SUM(unique1) > 120
   ORDER BY four;
 
+-- GROUP BY output-column ordinals (plain column, computed expression, and error SQLSTATEs)
+SELECT b, COUNT(*) AS cnt FROM pg_hav_tbl
+  GROUP BY 1
+  ORDER BY 1 ASC NULLS LAST;
+
+SELECT LOWER(c) AS lc, COUNT(*) AS cnt FROM pg_hav_tbl
+  GROUP BY 1
+  ORDER BY 1;
+
+SELECT a % 3 AS bucket, COUNT(*) AS cnt FROM pg_hav_tbl
+  GROUP BY 1
+  ORDER BY 1;
+
+SELECT b, COUNT(*) FROM pg_hav_tbl GROUP BY 0;
+SELECT b, COUNT(*) FROM pg_hav_tbl GROUP BY 5;
+SELECT COUNT(*) FROM pg_hav_tbl GROUP BY 1;
+
 DROP TABLE pg_hav_tbl;
 
 -- @include _test_teardown.sql
