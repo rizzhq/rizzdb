@@ -1138,8 +1138,13 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidQuery { message } => {
             if message.contains("duplicate column") {
                 "42701"
-            } else if message.contains("for SELECT DISTINCT, ORDER BY") {
+            } else if message.contains("for SELECT DISTINCT, ORDER BY")
+                || message.contains("GROUP BY position")
+                || message.contains("ORDER BY position")
+            {
                 "42P10"
+            } else if message.contains("aggregate functions are not allowed in GROUP BY") {
+                "42803"
             } else {
                 "42601"
             }
@@ -1206,6 +1211,24 @@ mod tests {
             "2201B"
         );
         assert_eq!(sqlstate(&Error::NumericOverflow), "22003");
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "GROUP BY position 5 is not in select list".to_owned(),
+            }),
+            "42P10"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "ORDER BY position 9 is not in select list".to_owned(),
+            }),
+            "42P10"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "aggregate functions are not allowed in GROUP BY".to_owned(),
+            }),
+            "42803"
+        );
         assert_eq!(
             sqlstate(&Error::InvalidParameterValue {
                 message: "bad precision".to_owned()
