@@ -58,11 +58,14 @@ pub(crate) fn select_is_aggregate(select: &SelectStmt) -> bool {
 /// An ordinal outside the select list, an ordinal naming an aggregate, or an ordinal reached
 /// past a `*` (a grouped statement never selects `*`).
 pub(crate) fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Option<SqlExpr>> {
-    let SqlExpr::Literal(rizzdb_core::Value::Int64(n)) = key else {
+    let SqlExpr::Literal(v) = key else {
+        return Ok(None);
+    };
+    let Some(n) = v.as_i64() else {
         return Ok(None);
     };
     let out_of_range = || invalid(format!("GROUP BY position {n} is not in select list"));
-    let mut left = usize::try_from(*n)
+    let mut left = usize::try_from(n)
         .ok()
         .and_then(|n| n.checked_sub(1))
         .ok_or_else(out_of_range)?;

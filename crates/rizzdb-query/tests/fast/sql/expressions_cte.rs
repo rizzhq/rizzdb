@@ -15,10 +15,10 @@ fn phase44_in_like_distinct_and_offset() {
     execute_sql(
         &engine,
         "CREATE TABLE products (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             category TEXT,
             name TEXT,
-            tag INT
+            tag BIGINT
         )",
     )
     .unwrap();
@@ -202,8 +202,8 @@ fn phase46_case_between_arithmetic_and_functions() {
             "SELECT 1 + 2 * 3, -(4 + 1), UPPER('ahoj'), LENGTH('český'), SUBSTR('rizzdb', 1, 4)"
         ),
         vec![vec![
-            Value::Int64(7),
-            Value::Int64(-5),
+            Value::Int32(7),
+            Value::Int32(-5),
             Value::text("AHOJ"),
             Value::Int64(5),
             Value::text("rizz"),
@@ -213,11 +213,11 @@ fn phase46_case_between_arithmetic_and_functions() {
     execute_sql(
         &engine,
         "CREATE TABLE orders (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             region TEXT,
             item TEXT,
-            qty INT,
-            price INT,
+            qty BIGINT,
+            price BIGINT,
             note TEXT
         )",
     )
@@ -285,28 +285,28 @@ fn phase46_case_between_arithmetic_and_functions() {
         vec![
             vec![
                 Value::Int64(1),
-                Value::Int64(1),
+                Value::Int32(1),
                 Value::text("none"),
                 Value::text("book"),
                 Value::Int64(3)
             ],
             vec![
                 Value::Int64(2),
-                Value::Int64(1),
+                Value::Int32(1),
                 Value::text("vip"),
                 Value::text("vinyl"),
                 Value::Int64(10)
             ],
             vec![
                 Value::Int64(3),
-                Value::Int64(2),
+                Value::Int32(2),
                 Value::text("none"),
                 Value::text("poster"),
                 Value::Int64(1)
             ],
             vec![
                 Value::Int64(4),
-                Value::Int64(2),
+                Value::Int32(2),
                 Value::text("none"),
                 Value::text("cd"),
                 Value::Int64(2)
@@ -339,12 +339,12 @@ fn phase47_ctes_and_subqueries() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, status TEXT, amount INT)",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT, status TEXT, amount BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -511,7 +511,7 @@ fn phase47_ctes_and_subqueries() {
 #[test]
 fn very_long_chains_run_or_are_refused() {
     let engine = Engine::create(Arc::new(SimVfs::new(9102)), EngineConfig::default()).unwrap();
-    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
     execute_sql(
         &engine,
         "INSERT INTO t VALUES (1, 10), (2, 20), (30000, 30)",
@@ -564,7 +564,11 @@ fn very_long_chains_run_or_are_refused() {
 fn a_select_over_one_cte_or_derived_table_equals_the_rows_by_hand() {
     let vfs = Arc::new(SimVfs::new(4410));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
-    execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k INT, v INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE f (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)",
+    )
+    .unwrap();
     let rows: Vec<(i64, Option<i64>, i64)> = (0..600i64)
         .map(|i| ((i), (i % 29 != 0).then_some(i * 31 % 211), i * 17 % 13 - 4))
         .collect();
@@ -807,7 +811,7 @@ fn like_pushdown_matches_row_scan_with_overlay_and_nulls() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE docs (id INT PRIMARY KEY, grp INT, body TEXT, tag TEXT) \
+                "CREATE TABLE docs (id BIGINT PRIMARY KEY, grp BIGINT, body TEXT, tag TEXT) \
                  WITH (storage = '{storage}')"
             ),
         )
@@ -950,12 +954,12 @@ fn cte_and_derived_filter_pushdown_and_columnar_materialization() {
     let e = Engine::create(Arc::new(SimVfs::new(9721)), EngineConfig::default()).unwrap();
     execute_sql(
         &e,
-        "CREATE TABLE f (id INT PRIMARY KEY, k INT NOT NULL, amt INT NOT NULL, tag TEXT NOT NULL)",
+        "CREATE TABLE f (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, amt BIGINT NOT NULL, tag TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
         &e,
-        "CREATE TABLE d (k INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE TABLE d (k BIGINT PRIMARY KEY, label TEXT NOT NULL)",
     )
     .unwrap();
     let mut vals = Vec::new();
@@ -1103,13 +1107,13 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
     execute_sql(
         &e,
         "CREATE TABLE products (\
-            id INT PRIMARY KEY, \
-            cat_id INT NOT NULL, \
+            id BIGINT PRIMARY KEY, \
+            cat_id BIGINT NOT NULL, \
             sku TEXT NOT NULL, \
             name TEXT NOT NULL, \
             brand TEXT NOT NULL, \
-            price_cents INT NOT NULL, \
-            stock INT NOT NULL, \
+            price_cents BIGINT NOT NULL, \
+            stock BIGINT NOT NULL, \
             description TEXT NOT NULL, \
             tags TEXT NOT NULL\
         )",
@@ -1117,7 +1121,7 @@ fn expr_eval_pushes_down_pruning_order_limit_and_plain_conjuncts() {
     .unwrap();
     execute_sql(
         &e,
-        "CREATE TABLE cats (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE TABLE cats (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1347,12 +1351,12 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
     execute_sql(
         &engine,
         "CREATE TABLE ev ( \
-             id INT PRIMARY KEY, \
+             id BIGINT PRIMARY KEY, \
              sess TEXT, \
              ev_type TEXT, \
              status TEXT, \
-             ts INT NOT NULL, \
-             amt INT, \
+             ts BIGINT NOT NULL, \
+             amt BIGINT, \
              denom INT \
          ) WITH (storage = 'column')",
     )
@@ -1518,14 +1522,14 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
         query_rows(&engine, funnel_q),
         vec![
             vec![
-                Value::Int64(3),
+                Value::Int32(3),
                 Value::Int64(1),
                 Value::Int64(0),
                 Value::Int64(0),
                 Value::Int64(0)
             ],
             vec![
-                Value::Int64(4),
+                Value::Int32(4),
                 Value::Int64(1),
                 Value::Int64(1),
                 Value::Int64(1),
@@ -1554,7 +1558,7 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
     // 4. All-NULL dictionary column in `=`, `IN`, `LIKE`, and simple `CASE` must not panic.
     execute_sql(
         &engine,
-        "CREATE TABLE all_nulls (id INT PRIMARY KEY, tag TEXT) WITH (storage = 'column')",
+        "CREATE TABLE all_nulls (id BIGINT PRIMARY KEY, tag TEXT) WITH (storage = 'column')",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO all_nulls VALUES (1, NULL), (2, NULL)").unwrap();
@@ -1574,7 +1578,7 @@ fn vectorized_expr_case_dict_and_derived_flattening() {
             Value::Int64(0),
             Value::Int64(0),
             Value::Int64(0),
-            Value::Int64(-1),
+            Value::Int32(-1),
         ]]
     );
 
@@ -1596,7 +1600,7 @@ fn case_int_bands_matches_general_case_and_handles_nulls() {
     let engine = Engine::create(Arc::new(SimVfs::new(4499)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE samples (id INT PRIMARY KEY, v INT) WITH (storage = 'column')",
+        "CREATE TABLE samples (id BIGINT PRIMARY KEY, v BIGINT) WITH (storage = 'column')",
     )
     .unwrap();
     execute_sql(
@@ -1624,14 +1628,14 @@ fn case_int_bands_matches_general_case_and_handles_nulls() {
     assert_eq!(
         banded,
         vec![
-            vec![Value::Int64(1), Value::Int64(0)],
-            vec![Value::Int64(2), Value::Int64(1)],
-            vec![Value::Int64(3), Value::Int64(1)],
-            vec![Value::Int64(4), Value::Int64(2)],
-            vec![Value::Int64(5), Value::Int64(2)],
-            vec![Value::Int64(6), Value::Int64(3)],
-            vec![Value::Int64(7), Value::Int64(4)],
-            vec![Value::Int64(8), Value::Int64(4)], // NULL falls through to ELSE
+            vec![Value::Int64(1), Value::Int32(0)],
+            vec![Value::Int64(2), Value::Int32(1)],
+            vec![Value::Int64(3), Value::Int32(1)],
+            vec![Value::Int64(4), Value::Int32(2)],
+            vec![Value::Int64(5), Value::Int32(2)],
+            vec![Value::Int64(6), Value::Int32(3)],
+            vec![Value::Int64(7), Value::Int32(4)],
+            vec![Value::Int64(8), Value::Int32(4)], // NULL falls through to ELSE
         ]
     );
 
@@ -1646,8 +1650,8 @@ fn case_int_bands_matches_general_case_and_handles_nulls() {
     assert_eq!(
         no_else,
         vec![
-            vec![Value::Int64(10), Value::Int64(3)],
-            vec![Value::Int64(20), Value::Int64(2)],
+            vec![Value::Int32(10), Value::Int64(3)],
+            vec![Value::Int32(20), Value::Int64(2)],
             vec![Value::Null, Value::Int64(3)],
         ]
     );
@@ -1668,7 +1672,7 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE decs (id INT PRIMARY KEY, d1 DECIMAL(10, 1), d2 DECIMAL(10, 2))",
+        "CREATE TABLE decs (id BIGINT PRIMARY KEY, d1 DECIMAL(10, 1), d2 DECIMAL(10, 2))",
     )
     .unwrap();
     execute_sql(
@@ -1735,7 +1739,7 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
     //    rescaling overflow returns InvalidValue cleanly.
     execute_sql(
         &engine,
-        "CREATE TABLE big_decs (id INT PRIMARY KEY, a DECIMAL(18, 0), b DECIMAL(18, 2))",
+        "CREATE TABLE big_decs (id BIGINT PRIMARY KEY, a DECIMAL(18, 0), b DECIMAL(18, 2))",
     )
     .unwrap();
     execute_sql(
@@ -1759,7 +1763,7 @@ fn case_and_coalesce_mixed_decimal_scales_reconcile_safely() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE max_decs (id INT PRIMARY KEY, a DECIMAL(38, 0), b DECIMAL(38, 2))",
+        "CREATE TABLE max_decs (id BIGINT PRIMARY KEY, a DECIMAL(38, 0), b DECIMAL(38, 2))",
     )
     .unwrap();
     execute_sql(
@@ -1807,7 +1811,7 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
 
     execute_sql(
         &engine,
-        "CREATE TABLE mixed_t (id INT PRIMARY KEY, v INT NOT NULL)",
+        "CREATE TABLE mixed_t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO mixed_t VALUES (1, 10), (2, 20)").unwrap();
@@ -1823,7 +1827,7 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
     //    and empty IN subquery still validates the LHS column / expression!
     execute_sql(
         &engine,
-        "CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL)",
+        "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
     )
     .unwrap();
     let tid = engine.begin_read_only().table("big").unwrap();
@@ -1882,7 +1886,7 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
     let engine = Engine::create(Arc::new(SimVfs::new(6602)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE nums (id INT PRIMARY KEY, txt TEXT NOT NULL)",
+        "CREATE TABLE nums (id BIGINT PRIMARY KEY, txt TEXT NOT NULL)",
     )
     .unwrap();
     let tid = engine.begin_read_only().table("nums").unwrap();
@@ -2008,7 +2012,7 @@ fn sql_semantics_unification_and_edge_cases() {
     //    numeric literal coercion + column defaults on omitted INSERT columns.
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, price DECIMAL(10, 2) NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, price DECIMAL(10, 2) NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -2103,7 +2107,7 @@ fn sql_semantics_unification_and_edge_cases() {
     ));
     execute_sql(
         &engine,
-        "CREATE TABLE empty_t (id INT PRIMARY KEY, v TEXT NOT NULL)",
+        "CREATE TABLE empty_t (id BIGINT PRIMARY KEY, v TEXT NOT NULL)",
     )
     .unwrap();
     assert!(matches!(
@@ -2114,12 +2118,12 @@ fn sql_semantics_unification_and_edge_cases() {
     // 6. NATURAL JOIN (INNER & LEFT) matches on common column names and deduplicates SELECT *.
     execute_sql(
         &engine,
-        "CREATE TABLE ja (id INT PRIMARY KEY, aval TEXT NOT NULL)",
+        "CREATE TABLE ja (id BIGINT PRIMARY KEY, aval TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE jb (id INT PRIMARY KEY, bval TEXT NOT NULL)",
+        "CREATE TABLE jb (id BIGINT PRIMARY KEY, bval TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO ja VALUES (1, 'a1'), (2, 'a2')").unwrap();
@@ -2150,7 +2154,7 @@ fn sql_semantics_unification_and_edge_cases() {
     //    row expr_eval.
     execute_sql(
         &engine,
-        "CREATE TABLE div_t (id INT PRIMARY KEY, d INT NOT NULL)",
+        "CREATE TABLE div_t (id BIGINT PRIMARY KEY, d BIGINT NOT NULL)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO div_t VALUES (1, 0), (2, 5), (3, 20)").unwrap();
@@ -2186,7 +2190,7 @@ fn sql_semantics_unification_and_edge_cases() {
     // 8. Single-ref and multi-ref FTS CTEs produce identical results.
     execute_sql(
         &engine,
-        "CREATE TABLE fdocs (id INT PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE fdocs (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -2216,8 +2220,8 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     execute_sql(
         &engine,
         "CREATE TABLE ledger (
-            id INT PRIMARY KEY,
-            qty INT,
+            id BIGINT PRIMARY KEY,
+            qty BIGINT,
             rate FLOAT,
             price DECIMAL(10, 2),
             tax DECIMAL(10, 4),
@@ -2404,7 +2408,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
         ),
         vec![vec![
             Value::text("abc"),
-            Value::Int64(2),
+            Value::Int32(2),
             Value::decimal(250, 2).unwrap(),
         ]]
     );
@@ -2422,7 +2426,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
             Value::decimal(3, 0).unwrap(),
             Value::decimal(-3, 0).unwrap(),
             Value::decimal(12_346, 2).unwrap(),
-            Value::Int64(130),
+            Value::Int32(130),
             Value::decimal(123, 2).unwrap(),
             Value::float(1.23),
             Value::decimal(-2, 0).unwrap(),
@@ -2772,7 +2776,7 @@ fn pg_regex_validation_distinct_json_array_and_string_scalars() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE t (id INT PRIMARY KEY, v INT, s TEXT, doc JSON) WITH (storage = '{storage}')"
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, s TEXT, doc JSON) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -2962,7 +2966,7 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
         // 1. Division scale (PG select_div_scale) + Astra UPDATE sales SET total = (unit / 3) * 30000.
         execute_sql(
             &engine,
-            "CREATE TABLE sales (id INT PRIMARY KEY, unit NUMERIC(12, 2), total NUMERIC(14, 2))",
+            "CREATE TABLE sales (id BIGINT PRIMARY KEY, unit NUMERIC(12, 2), total NUMERIC(14, 2))",
         )
         .unwrap();
         execute_sql(
@@ -3013,7 +3017,7 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
         //    integer-digit overflow still returns NumericOverflow (SQLSTATE 22003).
         execute_sql(
             &engine,
-            "CREATE TABLE rounded (id INT PRIMARY KEY, amt NUMERIC(3, 2) DEFAULT 1.005)",
+            "CREATE TABLE rounded (id BIGINT PRIMARY KEY, amt NUMERIC(3, 2) DEFAULT 1.005)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO rounded (id) VALUES (1)").unwrap();
@@ -3064,7 +3068,7 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
         // 3. Exact AVG(numeric) above 2^53, across plain, grouped, expression, DISTINCT, and empty paths.
         execute_sql(
             &engine,
-            "CREATE TABLE big_avg (id INT PRIMARY KEY, grp INT, v NUMERIC(38, 2))",
+            "CREATE TABLE big_avg (id BIGINT PRIMARY KEY, grp BIGINT, v NUMERIC(38, 2))",
         )
         .unwrap();
         let empty_rs = rizzdb_query::execute_sql_query(
@@ -3194,8 +3198,8 @@ fn pg_regress_scalar_string_math_and_composite_pk_compat() {
         assert_eq!(funcs[0][10], Value::text("xxbb"));
         assert_eq!(funcs[0][11], Value::text("1tf"));
         assert_eq!(funcs[0][12], Value::text("1#t#f"));
-        assert_eq!(funcs[0][13], Value::Int64(5));
-        assert_eq!(funcs[0][14], Value::Int64(1));
+        assert_eq!(funcs[0][13], Value::Int32(5));
+        assert_eq!(funcs[0][14], Value::Int32(1));
         assert_eq!(funcs[0][15], Value::float(8.0));
         assert_eq!(funcs[0][16], Value::float(1024.0));
         assert_eq!(funcs[0][17], Value::float(1.0));
@@ -3632,7 +3636,7 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
         // 3. Untyped string literals for BYTEA, JSON (exact number precision), and FLOAT8 (NaN/±Infinity).
         execute_sql(
             &engine,
-            "CREATE TABLE jby (id INT PRIMARY KEY, b BYTEA, j JSON, f DOUBLE)",
+            "CREATE TABLE jby (id BIGINT PRIMARY KEY, b BYTEA, j JSON, f DOUBLE)",
         )
         .unwrap();
         execute_sql(&engine, r"INSERT INTO jby (id, b) VALUES (1, '\xdead00ff')").unwrap();
@@ -3732,7 +3736,11 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
             ),
             "storage={storage}"
         );
-        execute_sql(&engine, "CREATE TABLE bigs (id INT PRIMARY KEY, x BIGINT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE bigs (id BIGINT PRIMARY KEY, x BIGINT)",
+        )
+        .unwrap();
         execute_sql(
             &engine,
             "INSERT INTO bigs VALUES (1, 9223372036854775807), (2, 1)",
@@ -3766,14 +3774,14 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
         );
         assert_eq!(
             query_rows(&engine, "SELECT ' 42 '::int, '+7'::int, '0x10'::int"),
-            vec![vec![Value::Int64(42), Value::Int64(7), Value::Int64(16)]],
+            vec![vec![Value::Int32(42), Value::Int32(7), Value::Int32(16)]],
             "storage={storage}"
         );
 
         // 6. Query edge cases: DISTINCT ORDER BY 42P10, GROUP BY alias, t.*, short INSERT VALUES.
         execute_sql(
             &engine,
-            "CREATE TABLE qe (id INT PRIMARY KEY, a INT DEFAULT 99, b TEXT DEFAULT 'def')",
+            "CREATE TABLE qe (id BIGINT PRIMARY KEY, a BIGINT DEFAULT 99, b TEXT DEFAULT 'def')",
         )
         .unwrap();
         // Short INSERT pads omitted trailing columns with DEFAULTs / NULL.
@@ -3817,7 +3825,7 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
         // Qualified wildcard `t.*` on derived tables and joined tables.
         assert_eq!(
             query_rows(&engine, "SELECT t.* FROM (SELECT 1 AS a, 2 AS b) t"),
-            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            vec![vec![Value::Int32(1), Value::Int32(2)]],
             "storage={storage}"
         );
         assert_eq!(
@@ -3833,7 +3841,7 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
     use rizzdb_query::QueryMemoryPool;
 
     let engine = Engine::create(Arc::new(SimVfs::new(0x3D6)), EngineConfig::default()).unwrap();
-    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO t VALUES (1, 10)").unwrap();
 
     // 1. vec_expr::compile_expr_hint must compile 60-op chain with unsupported leaf in O(N),
@@ -3843,7 +3851,7 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
         chain.push_str(" + 1");
     }
     chain.push_str(" FROM t");
-    assert_eq!(query_rows(&engine, &chain), vec![vec![Value::Int64(61)]]);
+    assert_eq!(query_rows(&engine, &chain), vec![vec![Value::Int32(61)]]);
 
     // Nested CASE must also compile in O(N) without exponential re-traversal.
     let mut nested_case = String::from("x");
@@ -3924,7 +3932,7 @@ fn dos_bounds_vec_expr_regex_cte_ast_like_and_memory() {
         run_metered("SELECT * FROM generate_series(1, 500000)"),
         Err(Error::MemoryBudgetExceeded { .. })
     ));
-    execute_sql(&engine, "CREATE TABLE t2 (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t2 (id BIGINT PRIMARY KEY)").unwrap();
     for i in 1..=20 {
         execute_sql(&engine, &format!("INSERT INTO t2 VALUES ({i})")).unwrap();
     }
@@ -3953,7 +3961,7 @@ fn sql_semantics_hardening_regression() {
     // 1. Canonical LIMIT/OFFSET expression lowering across embedded query(), subqueries, and DML.
     execute_sql(
         &engine,
-        "CREATE TABLE nums (id INT PRIMARY KEY, v INT, d DECIMAL(10, 2), s TEXT)",
+        "CREATE TABLE nums (id BIGINT PRIMARY KEY, v BIGINT, d DECIMAL(10, 2), s TEXT)",
     )
     .unwrap();
     for i in 1..=5 {
@@ -3993,7 +4001,7 @@ fn sql_semantics_hardening_regression() {
         ),
         vec![vec![Value::Int64(5)]]
     );
-    execute_sql(&engine, "CREATE TABLE del_t (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE del_t (id BIGINT PRIMARY KEY)").unwrap();
     for i in 1..=4 {
         execute_sql(&engine, &format!("INSERT INTO del_t VALUES ({i})")).unwrap();
     }
@@ -4068,7 +4076,10 @@ fn sql_semantics_hardening_regression() {
     );
     assert_eq!(agg_distinct[0][0], Value::Int64(1));
     assert_eq!(agg_distinct[0][1].format_text().as_deref(), Some("1.00"));
-    assert_eq!(agg_distinct[0][2].format_text().as_deref(), Some("1.00"));
+    assert_eq!(
+        agg_distinct[0][2].format_text().as_deref(),
+        Some("1.0000000000000000")
+    );
 
     assert_eq!(
         query_rows(
@@ -4089,7 +4100,7 @@ fn sql_semantics_hardening_regression() {
     // 4. Real STRING_AGG and STRING_AGG(DISTINCT ...), plus clause rejection and budget check.
     execute_sql(
         &engine,
-        "CREATE TABLE tags (id INT PRIMARY KEY, grp INT, tag TEXT)",
+        "CREATE TABLE tags (id BIGINT PRIMARY KEY, grp BIGINT, tag TEXT)",
     )
     .unwrap();
     execute_sql(
@@ -4180,9 +4191,9 @@ fn sql_semantics_hardening_regression() {
             "SELECT val, ord FROM generate_series(10, 30, 10) WITH ORDINALITY AS g(val, ord) ORDER BY ord"
         ),
         vec![
-            vec![Value::Int64(10), Value::Int64(1)],
-            vec![Value::Int64(20), Value::Int64(2)],
-            vec![Value::Int64(30), Value::Int64(3)],
+            vec![Value::Int32(10), Value::Int64(1)],
+            vec![Value::Int32(20), Value::Int64(2)],
+            vec![Value::Int32(30), Value::Int64(3)],
         ]
     );
     assert_eq!(
@@ -4191,13 +4202,13 @@ fn sql_semantics_hardening_regression() {
             "SELECT g.val, g.ordinality FROM generate_series(5, 6) WITH ORDINALITY AS g(val) ORDER BY g.ordinality"
         ),
         vec![
-            vec![Value::Int64(5), Value::Int64(1)],
-            vec![Value::Int64(6), Value::Int64(2)],
+            vec![Value::Int32(5), Value::Int64(1)],
+            vec![Value::Int32(6), Value::Int64(2)],
         ]
     );
     assert_eq!(
         query_rows(&engine, "SELECT a, b FROM (SELECT 10, 20) AS d(a, b)"),
-        vec![vec![Value::Int64(10), Value::Int64(20)]]
+        vec![vec![Value::Int32(10), Value::Int32(20)]]
     );
     assert!(execute_sql(&engine, "SELECT * FROM generate_series(1, 2) AS g(a, b)").is_err());
 
@@ -4205,7 +4216,7 @@ fn sql_semantics_hardening_regression() {
     //    ORDER BY alias precedence, and full clause outer substitution.
     execute_sql(
         &engine,
-        "CREATE TABLE parents (id INT PRIMARY KEY, val INT, active BOOL)",
+        "CREATE TABLE parents (id BIGINT PRIMARY KEY, val BIGINT, active BOOL)",
     )
     .unwrap();
     execute_sql(
@@ -4215,7 +4226,7 @@ fn sql_semantics_hardening_regression() {
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE children (cid INT PRIMARY KEY, pid INT, x INT)",
+        "CREATE TABLE children (cid BIGINT PRIMARY KEY, pid BIGINT, x BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -4324,8 +4335,12 @@ fn sql_semantics_hardening_regression() {
     );
 
     // 8. Computed LEFT JOIN ON preserves unmatched left rows (both scan and aggregate paths).
-    execute_sql(&engine, "CREATE TABLE jl (id INT PRIMARY KEY)").unwrap();
-    execute_sql(&engine, "CREATE TABLE jr (id INT PRIMARY KEY, label TEXT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE jl (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE jr (id BIGINT PRIMARY KEY, label TEXT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO jl VALUES (1), (2), (3)").unwrap();
     execute_sql(&engine, "INSERT INTO jr VALUES (2, 'two'), (4, 'four')").unwrap();
     assert_eq!(
@@ -4382,29 +4397,33 @@ fn sql_round2_union_passthrough_corr_scope_agg_order_regex_colcap_and_i64_min() 
             &engine,
             "SELECT * FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) u WHERE a = 1"
         ),
-        vec![vec![Value::Int64(1)]]
+        vec![vec![Value::Int32(1)]]
     );
     assert_eq!(
         query_rows(
             &engine,
             "WITH u AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) SELECT * FROM u WHERE a = 1"
         ),
-        vec![vec![Value::Int64(1)]]
+        vec![vec![Value::Int32(1)]]
     );
     assert_eq!(
         query_rows(
             &engine,
             "SELECT * FROM (SELECT 1 AS a UNION SELECT 2 AS a) u WHERE a = 2"
         ),
-        vec![vec![Value::Int64(2)]]
+        vec![vec![Value::Int32(2)]]
     );
 
     // 2. Correlated nested subquery containing UNION must keep enclosing inner scope AND isolate
     //    sibling UNION branch aliases from each other.
-    execute_sql(&engine, "CREATE TABLE co (id INT PRIMARY KEY, v INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE cm (id INT PRIMARY KEY, oid INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE cu1 (k INT PRIMARY KEY)").unwrap();
-    execute_sql(&engine, "CREATE TABLE cu2 (k INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE co (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE cm (id BIGINT PRIMARY KEY, oid BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE cu1 (k BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cu2 (k BIGINT PRIMARY KEY)").unwrap();
     execute_sql(&engine, "INSERT INTO co VALUES (1, 100), (2, 200)").unwrap();
     execute_sql(&engine, "INSERT INTO cm VALUES (10, 1), (20, 2)").unwrap();
     execute_sql(&engine, "INSERT INTO cu1 VALUES (999)").unwrap();
@@ -4441,7 +4460,7 @@ fn sql_round2_union_passthrough_corr_scope_agg_order_regex_colcap_and_i64_min() 
     );
 
     // 3. Grouped ORDER BY with qualified table column vs colliding alias and unprojected GROUP BY.
-    execute_sql(&engine, "CREATE TABLE gr (a INT, b INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE gr (a BIGINT, b BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO gr VALUES (1, 10), (1, 20), (2, 30)").unwrap();
     assert_eq!(
         query_rows(
@@ -4472,7 +4491,7 @@ fn sql_round2_union_passthrough_corr_scope_agg_order_regex_colcap_and_i64_min() 
     // 4. MAX_COLUMNS enforced on SELECT list, wildcard amplification, and RETURNING wildcards.
     execute_sql(
         &engine,
-        "CREATE TABLE wide (c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT)",
+        "CREATE TABLE wide (c0 BIGINT, c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT, c5 BIGINT, c6 BIGINT, c7 BIGINT, c8 BIGINT, c9 BIGINT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO wide VALUES (0,1,2,3,4,5,6,7,8,9)").unwrap();
@@ -4599,7 +4618,7 @@ fn sql_char_cap_bare_numeric_any_aliases_and_json_field_keys() {
 
     // 4. Derived-table pass_through & flatten_derived_select preserve qualified/unqualified
     //    ORDER BY alias precedence and inner limit_expr/union semantics.
-    execute_sql(&engine, "CREATE TABLE dt (a INT PRIMARY KEY, b INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE dt (a BIGINT PRIMARY KEY, b BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO dt VALUES (1, 30), (2, 10), (3, 20)").unwrap();
     // pass_through: ORDER BY sub.a must sort by inner `a` (1, 2, 3), NOT outer alias `sub.b AS a`.
     assert_eq!(
@@ -4638,16 +4657,20 @@ fn sql_char_cap_bare_numeric_any_aliases_and_json_field_keys() {
             &engine,
             "SELECT a + 0 AS a FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) sub ORDER BY a"
         ),
-        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+        vec![vec![Value::Int32(1)], vec![Value::Int32(2)]]
     );
 
     // 5. Correlated subquery inner SELECT alias must NOT be hijacked by outer column in
     //    ORDER BY, GROUP BY, or HAVING.
-    execute_sql(&engine, "CREATE TABLE out_t (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE out_t (id BIGINT PRIMARY KEY, k BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO out_t VALUES (1, 999), (2, 1)").unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE in_t (id INT PRIMARY KEY, pid INT, v INT)",
+        "CREATE TABLE in_t (id BIGINT PRIMARY KEY, pid BIGINT, v BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -4795,8 +4818,8 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
 
     // 4. stream_join bounded chunking: 200 x 1000 = 200,000 joined pairs executes within a
     //    512 KiB QueryMemoryPool without OOMing.
-    execute_sql(&engine, "CREATE TABLE ja (id INT PRIMARY KEY, k INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE jb (id INT PRIMARY KEY, k INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ja (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE jb (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
     {
         let mut tx = engine.begin();
         let ta = tx.table("ja").unwrap();
@@ -4835,7 +4858,7 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
     // 5. ALTER TABLE RENAME COLUMN / DROP COLUMN with keyword columns and 3-part JSON dot-paths.
     execute_sql(
         &engine,
-        "CREATE TABLE ck_kw (id INT PRIMARY KEY, key INT CHECK (key > 0))",
+        "CREATE TABLE ck_kw (id BIGINT PRIMARY KEY, key BIGINT CHECK (key > 0))",
     )
     .unwrap();
     execute_sql(&engine, "ALTER TABLE ck_kw RENAME COLUMN key TO amount").unwrap();
@@ -4844,7 +4867,7 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
         execute_sql(&engine, "INSERT INTO ck_kw VALUES (2, -5)").is_err(),
         "rewritten CHECK (amount > 0) must reject negative amount"
     );
-    execute_sql(&engine, "ALTER TABLE ck_kw ADD COLUMN key INT DEFAULT 1").unwrap();
+    execute_sql(&engine, "ALTER TABLE ck_kw ADD COLUMN key BIGINT DEFAULT 1").unwrap();
     assert!(
         execute_sql(&engine, "INSERT INTO ck_kw (id, amount) VALUES (3, -999)").is_err(),
         "adding column `key` must not hijack rewritten CHECK (amount > 0)"
@@ -4852,7 +4875,7 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
 
     execute_sql(
         &engine,
-        "CREATE TABLE ck_j (id INT PRIMARY KEY, doc JSON, CHECK (ck_j.doc.status = 'ok'))",
+        "CREATE TABLE ck_j (id BIGINT PRIMARY KEY, doc JSON, CHECK (ck_j.doc.status = 'ok'))",
     )
     .unwrap();
     execute_sql(&engine, "ALTER TABLE ck_j RENAME COLUMN doc TO payload").unwrap();
@@ -4869,7 +4892,7 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
     // Table-named JSON column `t.t.a`: renaming column `a` must NOT corrupt JSON key `.a`.
     execute_sql(
         &engine,
-        "CREATE TABLE ck_tt (id INT PRIMARY KEY, ck_tt JSON, a INT, CHECK (ck_tt.ck_tt.a = 'ok'))",
+        "CREATE TABLE ck_tt (id BIGINT PRIMARY KEY, ck_tt JSON, a BIGINT, CHECK (ck_tt.ck_tt.a = 'ok'))",
     )
     .unwrap();
     execute_sql(&engine, "ALTER TABLE ck_tt RENAME COLUMN a TO b").unwrap();
@@ -4896,7 +4919,11 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
         execute_sql(&engine, "SELECT 'a' LIKE 'a' ESCAPE 'ab'").is_err(),
         "multi-character ESCAPE string must be rejected"
     );
-    execute_sql(&engine, "CREATE TABLE amb_agg (id INT PRIMARY KEY, a INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE amb_agg (id BIGINT PRIMARY KEY, a BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO amb_agg VALUES (1, 10), (2, 20)").unwrap();
     assert!(
         execute_sql(
@@ -4928,7 +4955,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         execute_sql(
             &engine,
             r#"CREATE TABLE ck_niladic (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 "current_date" DATE,
                 "current_user" TEXT,
                 "current_schema" TEXT,
@@ -4990,7 +5017,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         //     rewritten CHECK still compares the column, not the niladic CURRENT_SCHEMA function.
         execute_sql(
             &engine,
-            "CREATE TABLE ck_to_sch (id INT PRIMARY KEY, s TEXT, CHECK (s = 'public'))",
+            "CREATE TABLE ck_to_sch (id BIGINT PRIMARY KEY, s TEXT, CHECK (s = 'public'))",
         )
         .unwrap();
         execute_sql(
@@ -5007,7 +5034,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         // 1c. TRIM(LEADING/TRAILING/BOTH) keywords and 3-part schema.table.col in CHECK.
         execute_sql(
             &engine,
-            "CREATE TABLE ck_trim (id INT PRIMARY KEY, leading INT, s TEXT, CHECK (TRIM(LEADING ' ' FROM s) <> ''))",
+            "CREATE TABLE ck_trim (id BIGINT PRIMARY KEY, leading BIGINT, s TEXT, CHECK (TRIM(LEADING ' ' FROM s) <> ''))",
         )
         .unwrap();
         execute_sql(&engine, "ALTER TABLE ck_trim DROP COLUMN leading").unwrap();
@@ -5016,7 +5043,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
 
         execute_sql(
             &engine,
-            "CREATE TABLE ck_sch (id INT PRIMARY KEY, x INT, CHECK (public.ck_sch.x > 0))",
+            "CREATE TABLE ck_sch (id BIGINT PRIMARY KEY, x BIGINT, CHECK (public.ck_sch.x > 0))",
         )
         .unwrap();
         execute_sql(&engine, "ALTER TABLE ck_sch RENAME COLUMN x TO y").unwrap();
@@ -5028,7 +5055,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         //    hijack outer GROUP BY or HAVING aliases.
         execute_sql(
             &engine,
-            "CREATE TABLE flat_t (id INT PRIMARY KEY, x INT, b INT)",
+            "CREATE TABLE flat_t (id BIGINT PRIMARY KEY, x BIGINT, b BIGINT)",
         )
         .unwrap();
         execute_sql(
@@ -5041,7 +5068,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
                 &engine,
                 "SELECT 1 AS b, COUNT(*) FROM (SELECT x AS a FROM flat_t) s GROUP BY b"
             ),
-            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            vec![vec![Value::Int32(1), Value::Int64(2)]],
             "{storage:?}: GROUP BY outer alias b must not be hijacked by hidden flat_t.b"
         );
         assert_eq!(
@@ -5054,7 +5081,11 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
             "{storage:?}: CTE GROUP BY outer alias b must not be hijacked by hidden flat_t.b"
         );
 
-        execute_sql(&engine, "CREATE TABLE flat_h (id INT PRIMARY KEY, b INT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE flat_h (id BIGINT PRIMARY KEY, b BIGINT)",
+        )
+        .unwrap();
         execute_sql(&engine, "INSERT INTO flat_h VALUES (1, 100), (2, 100)").unwrap();
         assert_eq!(
             query_rows(
@@ -5077,7 +5108,7 @@ fn round5_check_niladic_and_flatten_derived_hardening() {
         // 3. pass_through must reject ambiguous duplicate output aliases in ORDER BY.
         execute_sql(
             &engine,
-            "CREATE TABLE pt_amb (id INT PRIMARY KEY, x INT, y INT)",
+            "CREATE TABLE pt_amb (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO pt_amb VALUES (1, 10, 20)").unwrap();
@@ -5121,7 +5152,11 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
             vec![vec![Value::text("1")]],
             "{storage:?}: literal '$' key with no sibling 'a' must still resolve"
         );
-        execute_sql(&engine, "CREATE TABLE jdoc (id INT PRIMARY KEY, doc JSON)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE jdoc (id BIGINT PRIMARY KEY, doc JSON)",
+        )
+        .unwrap();
         execute_sql(
             &engine,
             r#"INSERT INTO jdoc VALUES (1, '{"$":{"a":1},"a":2,"nested":{"b":7}}')"#,
@@ -5139,7 +5174,7 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         // 2. Streaming PK range fast path: 2,500 rows × 1 KiB payload (~2.5 MiB) under 512 KiB cap.
         execute_sql(
             &engine,
-            "CREATE TABLE big_pk (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+            "CREATE TABLE big_pk (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)",
         )
         .unwrap();
         let pad = "p".repeat(1024);
@@ -5313,10 +5348,10 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
             "{storage:?}: non-matching UPDATE scan must honor cancellation, got {err:?}"
         );
 
-        execute_sql(&engine, "CREATE TABLE fk_p (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "CREATE TABLE fk_p (id BIGINT PRIMARY KEY)").unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE fk_c (id INT PRIMARY KEY, pid INT REFERENCES fk_p(id) ON DELETE RESTRICT)",
+            "CREATE TABLE fk_c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES fk_p(id) ON DELETE RESTRICT)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO fk_p VALUES (1)").unwrap();
@@ -5387,7 +5422,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         .unwrap();
 
         // 1. CTE pass_through & flatten_derived_select must never hijack FROM table_func(...).
-        execute_sql(&engine, "CREATE TABLE t (x INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE t (x BIGINT)").unwrap();
         execute_sql(&engine, "INSERT INTO t VALUES (1)").unwrap();
         assert_eq!(
             query_rows(
@@ -5395,9 +5430,9 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 "WITH g AS (SELECT 999 AS x) SELECT * FROM generate_series(1, 3) AS g"
             ),
             vec![
-                vec![Value::Int64(1)],
-                vec![Value::Int64(2)],
-                vec![Value::Int64(3)],
+                vec![Value::Int32(1)],
+                vec![Value::Int32(2)],
+                vec![Value::Int32(3)],
             ],
             "{storage:?}: CTE g must not hijack generate_series(...) AS g via pass_through"
         );
@@ -5407,9 +5442,9 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 "WITH generate_series AS (SELECT 999 AS x) SELECT * FROM generate_series(1, 3)"
             ),
             vec![
-                vec![Value::Int64(1)],
-                vec![Value::Int64(2)],
-                vec![Value::Int64(3)],
+                vec![Value::Int32(1)],
+                vec![Value::Int32(2)],
+                vec![Value::Int32(3)],
             ],
             "{storage:?}: unaliased generate_series must not be hijacked by CTE generate_series"
         );
@@ -5419,9 +5454,9 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 "WITH g AS (SELECT x AS g FROM t) SELECT DISTINCT g FROM generate_series(1, 3) AS g ORDER BY g"
             ),
             vec![
-                vec![Value::Int64(1)],
-                vec![Value::Int64(2)],
-                vec![Value::Int64(3)],
+                vec![Value::Int32(1)],
+                vec![Value::Int32(2)],
+                vec![Value::Int32(3)],
             ],
             "{storage:?}: CTE g must not hijack generate_series(...) via flatten_derived_select"
         );
@@ -5433,7 +5468,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 "SELECT t.x, real_t.x FROM (SELECT 100 AS x) AS t CROSS JOIN t AS real_t"
             ),
-            vec![vec![Value::Int64(100), Value::Int64(1)]],
+            vec![vec![Value::Int32(100), Value::Int64(1)]],
             "{storage:?}: derived table alias t must not shadow sibling JOIN base table t"
         );
         assert_eq!(
@@ -5441,7 +5476,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 "SELECT real_t.x, t.x FROM t AS real_t CROSS JOIN (SELECT 100 AS x) AS t"
             ),
-            vec![vec![Value::Int64(1), Value::Int64(100)]],
+            vec![vec![Value::Int64(1), Value::Int32(100)]],
             "{storage:?}: JOIN derived table alias t must not shadow FROM base table t"
         );
         assert_eq!(
@@ -5449,7 +5484,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 "SELECT t.x, (SELECT x FROM t) AS base_x FROM (SELECT 100 AS x) AS t"
             ),
-            vec![vec![Value::Int64(100), Value::Int64(1)]],
+            vec![vec![Value::Int32(100), Value::Int64(1)]],
             "{storage:?}: derived table alias t must not shadow base table t in scalar subquery"
         );
         assert_eq!(
@@ -5457,7 +5492,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 "WITH t AS (SELECT 2 AS x) SELECT t.x, c.x FROM (SELECT 100 AS x) AS t CROSS JOIN t AS c"
             ),
-            vec![vec![Value::Int64(100), Value::Int64(2)]],
+            vec![vec![Value::Int32(100), Value::Int32(2)]],
             "{storage:?}: derived table alias t must not overwrite CTE t for sibling JOIN"
         );
         assert_eq!(
@@ -5465,12 +5500,12 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 "SELECT t.t, real_t.x FROM generate_series(10, 10) AS t CROSS JOIN t AS real_t"
             ),
-            vec![vec![Value::Int64(10), Value::Int64(1)]],
+            vec![vec![Value::Int32(10), Value::Int64(1)]],
             "{storage:?}: table function alias t must not shadow sibling base table t"
         );
 
         // 3. VirtualReader preserves ADR-0058 case sensitivity for quoted tables & CTEs.
-        execute_sql(&engine, r#"CREATE TABLE "T" (x INT)"#).unwrap();
+        execute_sql(&engine, r#"CREATE TABLE "T" (x BIGINT)"#).unwrap();
         execute_sql(&engine, r#"INSERT INTO "T" VALUES (7)"#).unwrap();
         assert_eq!(
             query_rows(&engine, r#"WITH t AS (SELECT 999 AS x) SELECT * FROM "T""#),
@@ -5482,7 +5517,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
                 &engine,
                 r#"WITH "A" AS (SELECT 1 AS x), "a" AS (SELECT 2 AS x) SELECT "A".x, "a".x FROM "A" CROSS JOIN "a""#
             ),
-            vec![vec![Value::Int64(1), Value::Int64(2)]],
+            vec![vec![Value::Int32(1), Value::Int32(2)]],
             "{storage:?}: quoted CTEs \"A\" and \"a\" must remain distinct"
         );
 
@@ -5490,7 +5525,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         //    stream cleanly, and honor cooperative cancellation.
         execute_sql(
             &engine,
-            "CREATE TABLE blobs (id INT PRIMARY KEY, payload TEXT NOT NULL)",
+            "CREATE TABLE blobs (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)",
         )
         .unwrap();
         let mut wtx = engine.begin();
@@ -5602,7 +5637,7 @@ fn round_eight_scoping_virtualreader_pk_fast_path_and_decimal_avg() {
         // 5. AVG over DECIMAL(38, 0) when |SUM| >= 2^128 must succeed without spurious overflow.
         execute_sql(
             &engine,
-            "CREATE TABLE big_dec (id INT PRIMARY KEY, v DECIMAL(38, 0))",
+            "CREATE TABLE big_dec (id BIGINT PRIMARY KEY, v DECIMAL(38, 0))",
         )
         .unwrap();
         execute_sql(
@@ -5785,7 +5820,7 @@ fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk(
         //    consistently across binder/pushdown, row eval, and CAST.
         execute_sql(
             &engine,
-            "CREATE TABLE dec_f64 (id INT PRIMARY KEY, x DOUBLE)",
+            "CREATE TABLE dec_f64 (id BIGINT PRIMARY KEY, x DOUBLE)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO dec_f64 VALUES (1, 0.1)").unwrap();
@@ -5818,7 +5853,11 @@ fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk(
         //    vectorized projection, and planner constant-folding.
         //    Text ends with 'b' so both 'a' and 'b' endpoints exist in the string, exercising the
         //    quadratic loop in `find_token_segment`.
-        execute_sql(&engine, "CREATE TABLE t_like (id INT PRIMARY KEY, s TEXT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE t_like (id BIGINT PRIMARY KEY, s TEXT)",
+        )
+        .unwrap();
         let long_s = format!("{}bc", "a".repeat(200_000));
         let pat = format!("%{}b_%", "aa_".repeat(5_000));
         let ins_prep = rizzdb_query::prepare_sql("INSERT INTO t_like VALUES (1, $1)").unwrap();
@@ -5877,7 +5916,7 @@ fn round_eleven_canonical_decimal_to_f64_cancellable_like_and_case_sensitive_pk(
         .unwrap();
         assert_eq!(
             query_rows(&engine, r#"SELECT "Id", "id" FROM pk_case"#),
-            vec![vec![Value::Null, Value::Int64(1)]]
+            vec![vec![Value::Null, Value::Int32(1)]]
         );
         assert!(
             execute_sql(
@@ -5909,9 +5948,9 @@ fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_
         .unwrap();
 
         // 1. Mixed Int64 / Decimal / Float64 CASE & COALESCE expressions near 2^53.
-        execute_sql(&engine, "CREATE TABLE ord_a (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ord_a (id BIGINT PRIMARY KEY)").unwrap();
         execute_sql(&engine, "INSERT INTO ord_a VALUES (1), (2), (3)").unwrap();
-        execute_sql(&engine, "CREATE TABLE ord_b (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ord_b (id BIGINT PRIMARY KEY)").unwrap();
         execute_sql(&engine, "INSERT INTO ord_b VALUES (3), (2), (1)").unwrap();
 
         let case_expr = "CASE WHEN id = 1 THEN 9007199254740993 \
@@ -5950,7 +5989,7 @@ fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_
         // COALESCE(int_col, float_col) in GROUP BY also unifies cleanly to 1 group.
         execute_sql(
             &engine,
-            "CREATE TABLE mix_col (id INT PRIMARY KEY, iv BIGINT, fv DOUBLE PRECISION)",
+            "CREATE TABLE mix_col (id BIGINT PRIMARY KEY, iv BIGINT, fv DOUBLE PRECISION)",
         )
         .unwrap();
         execute_sql(
@@ -5976,7 +6015,7 @@ fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_
         // 2. Correlated subqueries aggregating outer-only columns must fail with Error::Unsupported.
         execute_sql(
             &engine,
-            "CREATE TABLE a_outer (id INT PRIMARY KEY, v INT, name TEXT)",
+            "CREATE TABLE a_outer (id BIGINT PRIMARY KEY, v BIGINT, name TEXT)",
         )
         .unwrap();
         execute_sql(
@@ -5984,8 +6023,16 @@ fn numeric_set_transitivity_case_group_key_unification_and_correlated_outer_agg_
             "INSERT INTO a_outer VALUES (1, 10, 'alpha'), (2, 20, 'beta')",
         )
         .unwrap();
-        execute_sql(&engine, "CREATE TABLE a_empty (id INT PRIMARY KEY, v INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE b_inner (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE a_empty (id BIGINT PRIMARY KEY, v BIGINT)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE b_inner (id BIGINT PRIMARY KEY, x BIGINT)",
+        )
+        .unwrap();
         execute_sql(&engine, "INSERT INTO b_inner VALUES (1, 5), (2, 7)").unwrap();
 
         for bad_sql in [
@@ -6076,7 +6123,11 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
             ]],
             "{storage:?}: math functions on 'null'::json must return NULL"
         );
-        execute_sql(&engine, "CREATE TABLE jdocs (id INT PRIMARY KEY, doc JSON)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE jdocs (id BIGINT PRIMARY KEY, doc JSON)",
+        )
+        .unwrap();
         execute_sql(
             &engine,
             r#"INSERT INTO jdocs VALUES (1, '{"x": null}'), (2, '{"x": 9}'), (3, '{}')"#,
@@ -6117,12 +6168,12 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
         );
         assert_eq!(
             query_rows(&engine, "SELECT NULL UNION SELECT 1 ORDER BY 1"),
-            vec![vec![Value::Int64(1)], vec![Value::Null]],
+            vec![vec![Value::Int32(1)], vec![Value::Null]],
             "{storage:?}: untyped NULL UNION INT must adopt INT"
         );
         assert_eq!(
             query_rows(&engine, "SELECT 1 UNION SELECT NULL ORDER BY 1"),
-            vec![vec![Value::Int64(1)], vec![Value::Null]],
+            vec![vec![Value::Int32(1)], vec![Value::Null]],
             "{storage:?}: INT UNION untyped NULL must stay INT"
         );
         assert_eq!(
@@ -6147,7 +6198,7 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
         //    Float64, and supports Date vs Timestamp cross-kind comparisons across `=` and `IN`.
         execute_sql(
             &engine,
-            "CREATE TABLE mix_num (id INT PRIMARY KEY, dec_v DECIMAL(38, 0), f_v DOUBLE PRECISION)",
+            "CREATE TABLE mix_num (id BIGINT PRIMARY KEY, dec_v DECIMAL(38, 0), f_v DOUBLE PRECISION)",
         )
         .unwrap();
         execute_sql(
@@ -6195,7 +6246,7 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
 
         execute_sql(
             &engine,
-            "CREATE TABLE temporal_t (id INT PRIMARY KEY, d DATE, ts TIMESTAMP)",
+            "CREATE TABLE temporal_t (id BIGINT PRIMARY KEY, d DATE, ts TIMESTAMP)",
         )
         .unwrap();
         execute_sql(
@@ -6372,12 +6423,12 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
         // 3. P1-1: Correlated subqueries in SELECT and HAVING alongside GROUP BY.
         execute_sql(
             &engine,
-            "CREATE TABLE g1 (id INT PRIMARY KEY, grp INT, v INT)",
+            "CREATE TABLE g1 (id BIGINT PRIMARY KEY, grp BIGINT, v BIGINT)",
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE g2 (id INT PRIMARY KEY, grp INT, w INT)",
+            "CREATE TABLE g2 (id BIGINT PRIMARY KEY, grp BIGINT, w BIGINT)",
         )
         .unwrap();
         execute_sql(
@@ -6419,7 +6470,7 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
         //    `SUM(...)` appears only in HAVING / ORDER BY.
         execute_sql(
             &engine,
-            "CREATE TABLE big_sum (id INT PRIMARY KEY, grp INT, v BIGINT)",
+            "CREATE TABLE big_sum (id BIGINT PRIMARY KEY, grp BIGINT, v BIGINT)",
         )
         .unwrap();
         execute_sql(
@@ -6449,9 +6500,9 @@ fn sql_array_element_casts_nullif_typing_and_group_join_scoping() {
 
         // 6. P1-4: Left-to-right column qualification when lifting complex INNER JOIN ON past
         //    later joins that introduce a same-named column.
-        execute_sql(&engine, "CREATE TABLE ja (id INT PRIMARY KEY, x INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE jb (id INT PRIMARY KEY, y INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE jc (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ja (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE jb (id BIGINT PRIMARY KEY, y BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE jc (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
         execute_sql(&engine, "INSERT INTO ja VALUES (1, 10), (2, 20)").unwrap();
         execute_sql(&engine, "INSERT INTO jb VALUES (1, 11), (2, 99)").unwrap();
         execute_sql(&engine, "INSERT INTO jc VALUES (1, 500), (2, 600)").unwrap();
@@ -6500,12 +6551,12 @@ fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit
         //    group rather than splitting groups by adding `__corr_0` to GROUP BY.
         execute_sql(
             &engine,
-            "CREATE TABLE t (id INT PRIMARY KEY, k INT, u_id INT)",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT, u_id BIGINT)",
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE u (id INT PRIMARY KEY, name TEXT, val INT)",
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, name TEXT, val BIGINT)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO u VALUES (1, 'a', 10), (2, 'b', 20)").unwrap();
@@ -6613,9 +6664,9 @@ fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit
 
         // 7. P1-7: Grouped-join column resolution rejects non-existent qualified columns and
         //    ambiguous unqualified columns.
-        execute_sql(&engine, "CREATE TABLE ga (id INT PRIMARY KEY, x INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE gb (id INT PRIMARY KEY, y INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE gc (id INT PRIMARY KEY, x INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ga (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE gb (id BIGINT PRIMARY KEY, y BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE gc (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
         execute_sql(&engine, "INSERT INTO ga VALUES (1, 10)").unwrap();
         execute_sql(&engine, "INSERT INTO gb VALUES (1, 20)").unwrap();
         execute_sql(&engine, "INSERT INTO gc VALUES (1, 30)").unwrap();
@@ -6645,7 +6696,11 @@ fn sql_correlated_string_agg_distinct_trim_union_values_any_group_join_and_limit
         );
 
         // 8. P1-8: Correlated and subquery LIMIT/OFFSET expressions.
-        execute_sql(&engine, "CREATE TABLE lim_t (id INT PRIMARY KEY, n INT)").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE lim_t (id BIGINT PRIMARY KEY, n BIGINT)",
+        )
+        .unwrap();
         execute_sql(&engine, "INSERT INTO lim_t VALUES (1, 1), (2, 0)").unwrap();
         assert_eq!(
             query_rows(
@@ -6708,7 +6763,7 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
             "{storage:?}: deep chained ::int[] casts in ANY(ARRAY[...]) must fail cleanly"
         );
 
-        execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
         execute_sql(&engine, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
 
         // 2. Derived tables and CTEs with outer subquery LIMIT/OFFSET must preserve LIMIT/OFFSET.
@@ -6753,10 +6808,10 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
             ]],
             "{storage:?}: mixed Int64+Decimal branch division must equal 0.5 (not truncate to 0)"
         );
-        execute_sql(&engine, "CREATE TABLE ja (x INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ja (x BIGINT PRIMARY KEY)").unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE jb (id INT PRIMARY KEY, y DOUBLE PRECISION)",
+            "CREATE TABLE jb (id BIGINT PRIMARY KEY, y DOUBLE PRECISION)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO ja VALUES (1)").unwrap();
@@ -6783,12 +6838,12 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
         // 5. Direct vectorized aggregate projection must reject ambiguous GROUP BY columns.
         execute_sql(
             &engine,
-            "CREATE TABLE aa (id INT PRIMARY KEY, x INT, v INT)",
+            "CREATE TABLE aa (id BIGINT PRIMARY KEY, x BIGINT, v BIGINT)",
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE ab (id INT PRIMARY KEY, x INT, w INT)",
+            "CREATE TABLE ab (id BIGINT PRIMARY KEY, x BIGINT, w BIGINT)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO aa VALUES (1, 1, 10)").unwrap();
@@ -6811,8 +6866,8 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
         );
 
         // 6. Correlated subqueries inside SUM/AVG on empty outer rows or untaken CASE branches.
-        execute_sql(&engine, "CREATE TABLE ca (id INT PRIMARY KEY, k INT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE cb (k INT PRIMARY KEY, v INT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE ca (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE cb (k BIGINT PRIMARY KEY, v BIGINT)").unwrap();
         execute_sql(&engine, "INSERT INTO ca VALUES (1, 10)").unwrap();
         execute_sql(&engine, "INSERT INTO cb VALUES (10, 100)").unwrap();
         assert_eq!(
@@ -6849,7 +6904,7 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
         // 8. FTS pushdown supports GROUP BY and HAVING output aliases.
         execute_sql(
             &engine,
-            "CREATE TABLE docs (id INT PRIMARY KEY, category TEXT, body TEXT)",
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY, category TEXT, body TEXT)",
         )
         .unwrap();
         execute_sql(
@@ -6911,10 +6966,10 @@ fn flattening_nested_derived_tables_stays_within_the_tree_limits() {
         tall = format!("(SELECT x{} AS x FROM {tall} d)", " + 1".repeat(100));
     }
     let rows = query_rows(&engine, &format!("SELECT * FROM {tall} z"));
-    assert_eq!(rows, vec![vec![Value::Int64(401)]]);
+    assert_eq!(rows, vec![vec![Value::Int32(401)]]);
 
     // Thirty levels of `x + x`: flattened in full this is 2^30 nodes.
-    execute_sql(&engine, "CREATE TABLE k (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE k (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO k VALUES (1, 1)").unwrap();
     let mut doubling = String::from("(SELECT x FROM k WHERE id = 1)");
     for _ in 0..30 {
@@ -6930,10 +6985,10 @@ fn flattening_nested_derived_tables_stays_within_the_tree_limits() {
 #[test]
 fn string_literal_branches_take_the_type_of_their_siblings() {
     let engine = Engine::create(Arc::new(SimVfs::new(7710)), EngineConfig::default()).unwrap();
-    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, a INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO t VALUES (1, NULL), (2, 5)").unwrap();
     for (sql, want) in [
-        ("SELECT coalesce('2', 1)", Value::Int64(2)),
+        ("SELECT coalesce('2', 1)", Value::Int32(2)),
         (
             "SELECT coalesce(NULL, '2.5', 1.5)",
             Value::decimal(25, 1).unwrap(),
@@ -6941,7 +6996,7 @@ fn string_literal_branches_take_the_type_of_their_siblings() {
         ("SELECT coalesce('x', 'y')", Value::text("x")),
         (
             "SELECT CASE WHEN 1 = 1 THEN '7' ELSE 1 END",
-            Value::Int64(7),
+            Value::Int32(7),
         ),
         (
             "SELECT coalesce(a, '9') FROM t WHERE id = 1",
@@ -6974,7 +7029,7 @@ fn typed_expressions_return_values_of_their_described_type() {
     let engine = Engine::create(Arc::new(SimVfs::new(7720)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE d (id INT PRIMARY KEY, p NUMERIC(10, 2), q NUMERIC(12, 4), t TEXT)",
+        "CREATE TABLE d (id BIGINT PRIMARY KEY, p NUMERIC(10, 2), q NUMERIC(12, 4), t TEXT)",
     )
     .unwrap();
     execute_sql(

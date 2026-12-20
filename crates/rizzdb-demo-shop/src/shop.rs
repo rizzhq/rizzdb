@@ -2339,7 +2339,10 @@ fn value_to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => json!(b),
+        Value::Int16(n) => json!(n),
+        Value::Int32(n) => json!(n),
         Value::Int64(n) => json!(n),
+        Value::Float32(f) => json!(f.get()),
         Value::Float64(f) => json!(f.get()),
         Value::Text(s) => json!(s.as_ref()),
         Value::Json(j) => json!(j.as_str()),

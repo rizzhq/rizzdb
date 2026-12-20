@@ -13,10 +13,10 @@ fn eshop_three_way_joins_and_all_join_kinds_in_sql() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
 
     for ddl in [
-        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL)",
-        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, status TEXT NOT NULL)",
-        "CREATE TABLE products (id INT PRIMARY KEY, category TEXT NOT NULL)",
-        "CREATE TABLE order_lines (id INT PRIMARY KEY, order_id INT NOT NULL, product_id INT NOT NULL, amount INT NOT NULL)",
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, status TEXT NOT NULL)",
+        "CREATE TABLE products (id BIGINT PRIMARY KEY, category TEXT NOT NULL)",
+        "CREATE TABLE order_lines (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, product_id BIGINT NOT NULL, amount BIGINT NOT NULL)",
     ] {
         assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
     }
@@ -127,8 +127,8 @@ fn joins_by_an_integer_key_equal_the_pairs_by_hand() {
     for (variant, keys) in build_keys.iter().enumerate() {
         let vfs = Arc::new(SimVfs::new(4405 + variant as u64));
         let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
-        execute_sql(&engine, "CREATE TABLE d (id INT PRIMARY KEY, k BIGINT)").unwrap();
-        execute_sql(&engine, "CREATE TABLE f (id INT PRIMARY KEY, k BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE d (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
+        execute_sql(&engine, "CREATE TABLE f (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
         let d: Vec<(i64, Option<i64>)> = (0i64..).zip(keys.iter().copied()).collect();
         let scale = if variant == 1 { 1_000_003 } else { 1 };
         let f: Vec<(i64, Option<i64>)> = (0..400i64)
@@ -205,8 +205,8 @@ fn small_side_joins_on_a_primary_key_read_by_key() {
     let vfs = Arc::new(SimVfs::new(6001));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     for ddl in [
-        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)",
-        "CREATE TABLE sales (id INT PRIMARY KEY, item_id INT, qty INT NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE sales (id BIGINT PRIMARY KEY, item_id BIGINT, qty BIGINT NOT NULL)",
     ] {
         assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
     }
@@ -307,8 +307,8 @@ fn aggregates_over_streamed_joins_match_brute_force() {
     let vfs = Arc::new(SimVfs::new(6201));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     for ddl in [
-        "CREATE TABLE cats (id INT PRIMARY KEY, name TEXT NOT NULL, code TEXT)",
-        "CREATE TABLE lines (id INT PRIMARY KEY, cat_id INT, code TEXT, qty INT NOT NULL)",
+        "CREATE TABLE cats (id BIGINT PRIMARY KEY, name TEXT NOT NULL, code TEXT)",
+        "CREATE TABLE lines (id BIGINT PRIMARY KEY, cat_id BIGINT, code TEXT, qty BIGINT NOT NULL)",
     ] {
         assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
     }
@@ -403,9 +403,9 @@ fn limit_pk_lookup_join_handles_chained_joins_order_by_offset_and_tight_budget()
     let vfs = Arc::new(SimVfs::new(6042));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     for ddl in [
-        "CREATE TABLE products (id INT PRIMARY KEY, sku TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = 'column')",
-        "CREATE TABLE warehouses (id INT PRIMARY KEY, code TEXT NOT NULL)",
-        "CREATE TABLE movements (id INT PRIMARY KEY, product_id INT, warehouse_id INT, qty INT NOT NULL) WITH (storage = 'column')",
+        "CREATE TABLE products (id BIGINT PRIMARY KEY, sku TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = 'column')",
+        "CREATE TABLE warehouses (id BIGINT PRIMARY KEY, code TEXT NOT NULL)",
+        "CREATE TABLE movements (id BIGINT PRIMARY KEY, product_id BIGINT, warehouse_id BIGINT, qty BIGINT NOT NULL) WITH (storage = 'column')",
     ] {
         assert_eq!(execute_sql(&engine, ddl).unwrap(), SqlResult::Ddl);
     }
@@ -581,16 +581,16 @@ fn slow_limit_pk_lookup_join_and_key_lookup_evaluate_residual_filters() {
         let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
         for ddl in [
             format!(
-                "CREATE TABLE accounts (id INT PRIMARY KEY, handle TEXT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE accounts (id BIGINT PRIMARY KEY, handle TEXT NOT NULL) WITH (storage = '{storage}')"
             ),
             format!(
-                "CREATE TABLE profiles (user_id INT PRIMARY KEY, status TEXT NOT NULL, tier TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE profiles (user_id BIGINT PRIMARY KEY, status TEXT NOT NULL, tier TEXT NOT NULL, pad TEXT NOT NULL) WITH (storage = '{storage}')"
             ),
             format!(
-                "CREATE TABLE regions (id INT PRIMARY KEY, active BOOL NOT NULL, code TEXT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE regions (id BIGINT PRIMARY KEY, active BOOL NOT NULL, code TEXT NOT NULL) WITH (storage = '{storage}')"
             ),
             format!(
-                "CREATE TABLE events (id INT PRIMARY KEY, account_id INT NOT NULL, region_id INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE events (id BIGINT PRIMARY KEY, account_id BIGINT NOT NULL, region_id BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         ] {
             assert_eq!(execute_sql(&engine, &ddl).unwrap(), SqlResult::Ddl);
@@ -942,17 +942,17 @@ fn join_filter_pushdown_after_drop_column() {
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE a (id INT PRIMARY KEY, y INT NOT NULL, z INT NOT NULL)",
+            "CREATE TABLE a (id BIGINT PRIMARY KEY, y BIGINT NOT NULL, z BIGINT NOT NULL)",
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE b (id INT PRIMARY KEY, drop_me INT NOT NULL, tag TEXT NOT NULL)",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY, drop_me BIGINT NOT NULL, tag TEXT NOT NULL)",
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE c (id INT PRIMARY KEY, pad1 INT NOT NULL, pad2 INT NOT NULL, score INT NOT NULL)",
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, pad1 BIGINT NOT NULL, pad2 BIGINT NOT NULL, score BIGINT NOT NULL)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO a VALUES (1, 5, 99), (2, 10, 5)").unwrap();
@@ -1046,7 +1046,7 @@ fn oracle_join(
                 .iter()
                 .all(|&k| l[k] != Value::Null && r[k] != Value::Null && l[k] == r[k]);
             let theta_ok =
-                !theta || matches!((&l[3], &r[3]), (Value::Int64(a), Value::Int64(b)) if a < b);
+                !theta || matches!((l[3].as_i64(), r[3].as_i64()), (Some(a), Some(b)) if a < b);
             if !(keys_ok && theta_ok) {
                 continue;
             }
@@ -1079,7 +1079,7 @@ fn randomized_joins_match_nested_loop_oracle() {
         for t in ["l", "r"] {
             execute_sql(
                 &engine,
-                &format!("CREATE TABLE {t} (id INT PRIMARY KEY, k1 INT, k2 TEXT, v INT)"),
+                &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, k1 BIGINT, k2 TEXT, v BIGINT)"),
             )
             .unwrap();
             let n = rng.random_range(0..25_i64);
@@ -1147,7 +1147,7 @@ fn join_build_side_is_charged_to_the_query_memory_pool() {
     for t in ["a", "b"] {
         execute_sql(
             &engine,
-            &format!("CREATE TABLE {t} (id INT PRIMARY KEY, payload TEXT NOT NULL)"),
+            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)"),
         )
         .unwrap();
         let values: Vec<String> = (0..500).map(|i| format!("({i}, '{i}{big}')")).collect();
@@ -1179,8 +1179,8 @@ fn join_build_side_is_charged_to_the_query_memory_pool() {
 fn streamed_join_aggregates_match_materialized_results() {
     let engine = Engine::create(Arc::new(SimVfs::new(0x5a91)), EngineConfig::default()).unwrap();
     for sql in [
-        "CREATE TABLE j1 (id INT PRIMARY KEY, g INT)",
-        "CREATE TABLE j2 (id INT PRIMARY KEY, h INT)",
+        "CREATE TABLE j1 (id BIGINT PRIMARY KEY, g BIGINT)",
+        "CREATE TABLE j2 (id BIGINT PRIMARY KEY, h BIGINT)",
         "INSERT INTO j1 VALUES (1, 1), (2, 1), (3, 2)",
         "INSERT INTO j2 VALUES (1, 5), (2, 6)",
     ] {

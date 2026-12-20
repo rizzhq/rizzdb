@@ -138,15 +138,25 @@ fn statements(text: &str) -> impl Iterator<Item = &str> {
     text.split(';').map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// One field of a tab-separated file as a value of type `t` (`i`, `f`, `t`, `b`).
-fn field(t: char, s: &str) -> Res<Value> {
+/// One field of a tab-separated file as a value of type `t` (`i`, `f`, `t`, `b`), matching the
+/// target column's declared `DataType` width when known.
+fn field(t: char, dt: Option<rizzdb_core::DataType>, s: &str) -> Res<Value> {
     if s.is_empty() && t != 't' {
         return Ok(Value::Null);
     }
     let bad = |e: &dyn std::fmt::Display| format!("field {s:?} as {t}: {e}");
     Ok(match t {
-        'i' => Value::Int64(s.parse().map_err(|e| bad(&e))?),
-        'f' => Value::Float64(rizzdb_core::F64::new(s.parse().map_err(|e| bad(&e))?)),
+        'i' => match dt {
+            Some(rizzdb_core::DataType::Int16) => Value::Int16(s.parse().map_err(|e| bad(&e))?),
+            Some(rizzdb_core::DataType::Int32) => Value::Int32(s.parse().map_err(|e| bad(&e))?),
+            _ => Value::Int64(s.parse().map_err(|e| bad(&e))?),
+        },
+        'f' => match dt {
+            Some(rizzdb_core::DataType::Float32) => {
+                Value::Float32(rizzdb_core::F32::new(s.parse().map_err(|e| bad(&e))?))
+            }
+            _ => Value::Float64(rizzdb_core::F64::new(s.parse().map_err(|e| bad(&e))?)),
+        },
         't' => Value::Text(s.into()),
         'j' => Value::Json(rizzdb_core::Json::parse(s).map_err(|e| bad(&e))?),
         'b' => Value::Bool(match s {
@@ -174,6 +184,16 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
             return Err(format!("--table {spec}: NAME:TYPES:FILE"));
         };
         let types: Vec<char> = types.chars().collect();
+        let col_types: Vec<rizzdb_core::DataType> = {
+            let eng = db.engine_arc();
+            let tx = eng.begin_read_only();
+            let tid = tx.table(name).map_err(err)?;
+            tx.table_def(tid)
+                .map_err(err)?
+                .live_columns()
+                .map(|(_, c)| c.data_type)
+                .collect()
+        };
         let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
         let mut reader = BufReader::with_capacity(256 << 10, file);
         let mut line = String::new();
@@ -186,8 +206,8 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     let mut values = Vec::with_capacity(types.len());
-                    for (s, t) in trimmed.split('\t').zip(&types) {
-                        match field(*t, s) {
+                    for (idx, (s, t)) in trimmed.split('\t').zip(&types).enumerate() {
+                        match field(*t, col_types.get(idx).copied(), s) {
                             Ok(v) => values.push(v),
                             Err(e) => {
                                 parse_err = Some(e);
@@ -255,7 +275,10 @@ fn to_json(v: &Value) -> Json {
     match v {
         Value::Null => Json::Null,
         Value::Bool(b) => json!(b),
+        Value::Int16(i) => json!(i),
+        Value::Int32(i) => json!(i),
         Value::Int64(i) => json!(i),
+        Value::Float32(f) => json!(f.get()),
         Value::Float64(f) => json!(f.get()),
         Value::Text(s) => json!(&**s),
         Value::Decimal(d) => json!(d.to_string()),
@@ -628,12 +651,19 @@ mod tests {
 
     #[test]
     fn fields_and_options() {
-        assert_eq!(field('i', "").unwrap(), Value::Null);
-        assert_eq!(field('t', "").unwrap(), Value::Text("".into()));
-        assert!(field('i', "x").is_err());
-        assert!(field('b', "maybe").is_err());
-        assert!(matches!(field('j', r#"{"a": 1}"#).unwrap(), Value::Json(_)));
-        assert!(field('j', "{").is_err());
+        assert_eq!(field('i', None, "").unwrap(), Value::Null);
+        assert_eq!(
+            field('i', Some(rizzdb_core::DataType::Int32), "7").unwrap(),
+            Value::Int32(7)
+        );
+        assert_eq!(field('t', None, "").unwrap(), Value::Text("".into()));
+        assert!(field('i', None, "x").is_err());
+        assert!(field('b', None, "maybe").is_err());
+        assert!(matches!(
+            field('j', None, r#"{"a": 1}"#).unwrap(),
+            Value::Json(_)
+        ));
+        assert!(field('j', None, "{").is_err());
         let o = options(&["--a".into(), "1".into(), "--a".into(), "2".into()]).unwrap();
         assert_eq!(o["a"], vec!["1".to_owned(), "2".to_owned()]);
         assert!(options(&["a".into()]).is_err());

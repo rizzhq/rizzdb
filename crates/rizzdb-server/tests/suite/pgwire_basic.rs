@@ -263,9 +263,9 @@ fn pgwire_server_end_to_end_tcp_sessions_transactions_and_clean_shutdown() {
     assert_eq!(
         r.columns,
         vec![
-            ("id".to_owned(), 20),
+            ("id".to_owned(), 23),
             ("owner".to_owned(), 25),
-            ("balance".to_owned(), 20),
+            ("balance".to_owned(), 23),
         ]
     );
     assert_eq!(
@@ -1694,7 +1694,7 @@ fn pgwire_on_conflict_and_returning_simple_and_extended() {
     assert!(ins.errors.is_empty(), "{ins:?}");
     assert_eq!(
         ins.columns,
-        vec![("k".to_owned(), 25), ("v".to_owned(), 20)]
+        vec![("k".to_owned(), 25), ("v".to_owned(), 23)]
     );
     assert_eq!(
         ins.rows,
@@ -1732,14 +1732,14 @@ fn pgwire_on_conflict_and_returning_simple_and_extended() {
     c.stream.flush().unwrap();
     let ext = c.read_until_ready();
     assert!(ext.errors.is_empty(), "{ext:?}");
-    // Both Describe('S') and Describe('P') emit RowDescription [("k", 25), ("v", 20)].
+    // Both Describe('S') and Describe('P') emit RowDescription [("k", 25), ("v", 23)].
     assert_eq!(
         ext.columns,
         vec![
             ("k".to_owned(), 25),
-            ("v".to_owned(), 20),
+            ("v".to_owned(), 23),
             ("k".to_owned(), 25),
-            ("v".to_owned(), 20),
+            ("v".to_owned(), 23),
         ]
     );
     assert_eq!(
@@ -2802,14 +2802,14 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
 
     // 1. Unified CHECK and FOREIGN KEY enforcement on Database::insert_rows and bulk_load_with_mode.
-    db.execute("CREATE TABLE parents (id INT PRIMARY KEY)")
+    db.execute("CREATE TABLE parents (id BIGINT PRIMARY KEY)")
         .unwrap();
     db.execute("INSERT INTO parents VALUES (1)").unwrap();
     db.execute(
-        "CREATE TABLE kids (id INT PRIMARY KEY, pid INT REFERENCES parents(id), v INT CHECK (v > 0))",
+        "CREATE TABLE kids (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES parents(id), v BIGINT CHECK (v > 0))",
     )
     .unwrap();
-    db.execute("CREATE TABLE checked_only (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+    db.execute("CREATE TABLE checked_only (id BIGINT PRIMARY KEY, v BIGINT CHECK (v > 0))")
         .unwrap();
 
     // insert_rows rejects CHECK violation (0 rows committed).

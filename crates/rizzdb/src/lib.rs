@@ -1329,24 +1329,25 @@ impl<'a> NamedRow<'a> {
         self.values.get(index)
     }
 
-    /// Reads an `Int64` column by name (`Ok(None)` for SQL `NULL`).
+    /// Reads an integer column (`SMALLINT`, `INT`, `BIGINT`) by name (`Ok(None)` for SQL `NULL`).
     pub fn get_i64(&self, name: &str) -> Result<Option<i64>> {
         match self.get(name)? {
             Value::Null => Ok(None),
-            Value::Int64(n) => Ok(Some(*n)),
+            v if v.as_i64().is_some() => Ok(v.as_i64()),
             other => Err(Error::InvalidQuery {
-                message: format!("column {name:?} is not Int64: {other:?}"),
+                message: format!("column {name:?} is not an integer: {other:?}"),
             }),
         }
     }
 
-    /// Reads a `Float64` column by name (`Ok(None)` for SQL `NULL`).
+    /// Reads a floating-point column (`REAL`, `DOUBLE PRECISION`) by name (`Ok(None)` for SQL `NULL`).
     pub fn get_f64(&self, name: &str) -> Result<Option<f64>> {
         match self.get(name)? {
             Value::Null => Ok(None),
+            Value::Float32(f) => Ok(Some(f64::from(f.get()))),
             Value::Float64(f) => Ok(Some(f.get())),
             other => Err(Error::InvalidQuery {
-                message: format!("column {name:?} is not Float64: {other:?}"),
+                message: format!("column {name:?} is not a float: {other:?}"),
             }),
         }
     }

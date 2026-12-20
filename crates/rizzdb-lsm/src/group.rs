@@ -776,13 +776,14 @@ impl GroupBuilder {
         for (c, spec) in self.specs.iter().enumerate().take(self.slot_count()) {
             let q = self.nonnull[c];
             est += match spec.data_type.physical() {
-                PhysicalType::I64 => {
+                PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64 => {
                     let w = self.i64_range[c].map_or(0, |(lo, hi)| {
                         usize::from(crate::colblock::width_of(hi - lo))
                     });
                     (q * w).div_ceil(8) + 9
                 }
                 PhysicalType::I128 => 16 * q,
+                PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
                 PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
@@ -816,13 +817,14 @@ impl GroupBuilder {
         for (c, spec) in self.specs.iter().enumerate().take(self.slot_count()) {
             let q = self.nonnull[c] - self.last_nonnull[c];
             bytes += match spec.data_type.physical() {
-                PhysicalType::I64 => {
+                PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64 => {
                     let w = self.i64_range[c].map_or(0, |(lo, hi)| {
                         usize::from(crate::colblock::width_of(hi - lo))
                     });
                     (q * w).div_ceil(8)
                 }
                 PhysicalType::I128 => 16 * q,
+                PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
                 PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => {
@@ -905,8 +907,11 @@ impl GroupBuilder {
                 .map_or_else(|| v.physical(), |s| v.physical_for(s.data_type));
             bytes += match p {
                 Physical::Null => 1,
+                Physical::I16(x) => self.i64_widening_bytes(c, i64::from(x)),
+                Physical::I32(x) => self.i64_widening_bytes(c, i64::from(x)),
                 Physical::I64(x) => self.i64_widening_bytes(c, x),
                 Physical::I128(_) => 17,
+                Physical::F32(_) => 5,
                 Physical::F64(_) => 9,
                 Physical::Bool(_) => 2,
                 Physical::Text(s) => 9 + s.len(),
@@ -936,8 +941,11 @@ impl GroupBuilder {
                 continue;
             }
             bytes += match col.data() {
+                ColumnVec::Int16(v) => self.i64_widening_bytes(c, i64::from(v[j])),
+                ColumnVec::Int32(v) => self.i64_widening_bytes(c, i64::from(v[j])),
                 ColumnVec::Int64(v) => self.i64_widening_bytes(c, v[j]),
                 ColumnVec::Int128(_) => 17,
+                ColumnVec::Float32(_) => 5,
                 ColumnVec::Float64(_) => 9,
                 ColumnVec::Bool(_) => 2,
                 ColumnVec::Text(v) => 9 + v[j].len(),
@@ -1135,6 +1143,18 @@ impl GroupBuilder {
     /// place ([`GroupBuilder::note`] without a `Value`).
     fn note_from(&mut self, c: usize, col: &Column, j: usize) {
         match col.data() {
+            ColumnVec::Int16(v) => {
+                let b = (i64::from(v[j]) as u64) ^ (1 << 63);
+                let r = self.i64_range[c].get_or_insert((b, b));
+                r.0 = r.0.min(b);
+                r.1 = r.1.max(b);
+            }
+            ColumnVec::Int32(v) => {
+                let b = (i64::from(v[j]) as u64) ^ (1 << 63);
+                let r = self.i64_range[c].get_or_insert((b, b));
+                r.0 = r.0.min(b);
+                r.1 = r.1.max(b);
+            }
             ColumnVec::Int64(v) => {
                 let b = (v[j] as u64) ^ (1 << 63);
                 let r = self.i64_range[c].get_or_insert((b, b));
@@ -1145,7 +1165,10 @@ impl GroupBuilder {
             ColumnVec::Json(v) => self.text_bytes[c] += v[j].as_str().len(),
             ColumnVec::Bytes(v) => self.text_bytes[c] += v[j].len(),
             ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
-            ColumnVec::Int128(_) | ColumnVec::Float64(_) | ColumnVec::Bool(_) => {}
+            ColumnVec::Int128(_)
+            | ColumnVec::Float32(_)
+            | ColumnVec::Float64(_)
+            | ColumnVec::Bool(_) => {}
         }
         self.nonnull[c] += 1;
     }
@@ -1167,6 +1190,18 @@ impl GroupBuilder {
             .map_or_else(|| v.physical(), |s| v.physical_for(s.data_type));
         match p {
             Physical::Null => return,
+            Physical::I16(x) => {
+                let b = (i64::from(x) as u64) ^ (1 << 63);
+                let r = self.i64_range[c].get_or_insert((b, b));
+                r.0 = r.0.min(b);
+                r.1 = r.1.max(b);
+            }
+            Physical::I32(x) => {
+                let b = (i64::from(x) as u64) ^ (1 << 63);
+                let r = self.i64_range[c].get_or_insert((b, b));
+                r.0 = r.0.min(b);
+                r.1 = r.1.max(b);
+            }
             Physical::I64(x) => {
                 let b = (x as u64) ^ (1 << 63);
                 let r = self.i64_range[c].get_or_insert((b, b));
@@ -1176,7 +1211,7 @@ impl GroupBuilder {
             Physical::Text(s) => self.text_bytes[c] += s.len(),
             Physical::Json(j) => self.text_bytes[c] += j.as_str().len(),
             Physical::Bytes(b) => self.text_bytes[c] += b.len(),
-            Physical::I128(_) | Physical::F64(_) | Physical::Bool(_) => {}
+            Physical::I128(_) | Physical::F32(_) | Physical::F64(_) | Physical::Bool(_) => {}
         }
         self.nonnull[c] += 1;
     }
@@ -1705,8 +1740,11 @@ impl CheckedGroup {
         for col in &self.columns {
             heap += col.len();
             heap += match col.data() {
+                ColumnVec::Int16(v) => 2 * v.len(),
+                ColumnVec::Int32(v) => 4 * v.len(),
                 ColumnVec::Int64(v) => 8 * v.len(),
                 ColumnVec::Int128(v) => 16 * v.len(),
+                ColumnVec::Float32(v) => 4 * v.len(),
                 ColumnVec::Float64(v) => 8 * v.len(),
                 ColumnVec::Bool(v) => v.len(),
                 ColumnVec::Text(v) => v

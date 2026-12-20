@@ -527,11 +527,14 @@ impl DeltaWriter {
         match (t.physical(), v.physical_for(t)) {
             (_, Physical::Null) => None,
             // Two's complement: the reader casts back.
+            (PhysicalType::I16, Physical::I16(x)) => Some(i64::from(x) as u64),
+            (PhysicalType::I32, Physical::I32(x)) => Some(i64::from(x) as u64),
             (PhysicalType::I64, Physical::I64(x)) => Some(x as u64),
             (PhysicalType::I128, Physical::I128(x)) => {
                 self.value_bytes += 16;
                 Some(self.i128s.push(x) as u64)
             }
+            (PhysicalType::F32, Physical::F32(x)) => Some(u64::from(x.get().to_bits())),
             (PhysicalType::F64, Physical::F64(x)) => Some(x.get().to_bits()),
             (PhysicalType::Bool, Physical::Bool(x)) => Some(u64::from(x)),
             (PhysicalType::Text, Physical::Text(_)) => {

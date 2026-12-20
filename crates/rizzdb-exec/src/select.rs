@@ -1333,13 +1333,16 @@ impl SelectPlan {
             Count::Const(n) => Ok(Some(*n)),
             Count::Expr(e) => match eval_row(e, &[], &[], env)? {
                 Value::Null => Ok(None),
-                Value::Int64(n) => usize::try_from(n)
-                    .map(Some)
-                    .map_err(|_| Error::InvalidQuery {
-                        message: format!("{clause} must not be negative (got {n})"),
-                    }),
+                v if v.as_i64().is_some() => {
+                    let n = v.as_i64().expect("checked integer");
+                    usize::try_from(n)
+                        .map(Some)
+                        .map_err(|_| Error::InvalidQuery {
+                            message: format!("{clause} must not be negative (got {n})"),
+                        })
+                }
                 other => Err(Error::InvalidQuery {
-                    message: format!("{clause} expression must evaluate to Int64, got {other:?}"),
+                    message: format!("{clause} expression must evaluate to integer, got {other:?}"),
                 }),
             },
         }

@@ -707,7 +707,17 @@ fn assert_matches_sqlite(
             let ok = match (rv, sv, dt) {
                 (Value::Null, SqliteCell::Null, _) => true,
                 (Value::Bool(b), SqliteCell::Int(n), DataType::Bool) => i64::from(*b) == *n,
-                (Value::Int64(a), SqliteCell::Int(b), DataType::Int64) => a == b,
+                (v, SqliteCell::Int(b), dt) if dt.is_integer() && v.as_i64().is_some() => {
+                    v.as_i64() == Some(*b)
+                }
+                (Value::Float32(a), SqliteCell::Float(b), DataType::Float32) => {
+                    let av = f64::from(a.get());
+                    (av - *b).abs() <= 1e-5 * (1.0 + av.abs().max(b.abs()))
+                }
+                (Value::Float32(a), SqliteCell::Int(b), DataType::Float32) => {
+                    let av = f64::from(a.get());
+                    (av - (*b as f64)).abs() <= 1e-5 * (1.0 + (*b as f64).abs())
+                }
                 (Value::Float64(a), SqliteCell::Float(b), DataType::Float64) => {
                     (a.get() - *b).abs() <= 1e-6 * (1.0 + a.get().abs().max(b.abs()))
                 }

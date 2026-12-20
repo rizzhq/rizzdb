@@ -85,14 +85,14 @@ fn ints(rows: &[Vec<Value>]) -> Vec<i64> {
 #[test]
 fn a_row_of_constants_and_parameters() {
     let e = engine();
-    let rows = run(&e, "SELECT 1, 'a', NULL, $1 + 1", &[Value::Int64(7)]).unwrap();
+    let rows = run(&e, "SELECT 1, 'a', NULL, $1 + 1", &[Value::Int32(7)]).unwrap();
     assert_eq!(
         rows,
         vec![vec![
-            Value::Int64(1),
+            Value::Int32(1),
             Value::text("a"),
             Value::Null,
-            Value::Int64(8)
+            Value::Int32(8)
         ]]
     );
     assert!(run(&e, "SELECT 1 WHERE false", &[]).unwrap().is_empty());

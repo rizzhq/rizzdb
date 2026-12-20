@@ -39,10 +39,10 @@ fn check_bulk_load_reopen_wal_replay_and_indexes(storage: StorageKind) {
         let dir = tempdir().unwrap();
         {
             let db = open_db(dir.path(), storage, true);
-            db.execute("CREATE TABLE dims (id INT PRIMARY KEY, name TEXT NOT NULL)")
+            db.execute("CREATE TABLE dims (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
                 .unwrap();
             db.execute(
-                "CREATE TABLE facts (id INT PRIMARY KEY, dim_id INT NOT NULL, amount INT NOT NULL, note TEXT)",
+                "CREATE TABLE facts (id BIGINT PRIMARY KEY, dim_id BIGINT NOT NULL, amount BIGINT NOT NULL, note TEXT)",
             )
             .unwrap();
 
@@ -159,7 +159,7 @@ fn bulk_load_respects_snapshot_isolation() {
     for storage in [StorageKind::Row, StorageKind::Column] {
         let dir = tempdir().unwrap();
         let db = open_db(dir.path(), storage, true);
-        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")
             .unwrap();
 
         let mut reader = db.connect();
@@ -197,7 +197,7 @@ fn bulk_load_validation_and_duplicate_errors_are_atomic() {
         let dir = tempdir().unwrap();
         {
             let db = open_db(dir.path(), storage, true);
-            db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL)")
+            db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
                 .unwrap();
 
             // Duplicate primary key (non-adjacent).
@@ -283,7 +283,7 @@ fn check_bulk_load_fallbacks(storage: StorageKind) {
     let dir = tempdir().unwrap();
     {
         let db = open_db(dir.path(), storage, true);
-        db.execute("CREATE TABLE nonempty (id INT PRIMARY KEY, v INT NOT NULL)")
+        db.execute("CREATE TABLE nonempty (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")
             .unwrap();
         db.execute("INSERT INTO nonempty VALUES (1, 10)").unwrap();
         assert_eq!(
@@ -295,7 +295,7 @@ fn check_bulk_load_fallbacks(storage: StorageKind) {
             24
         );
 
-        db.execute("CREATE TABLE indexed (id INT PRIMARY KEY, grp INT NOT NULL)")
+        db.execute("CREATE TABLE indexed (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL)")
             .unwrap();
         db.execute("CREATE INDEX indexed_grp ON indexed (grp, id)")
             .unwrap();
@@ -316,7 +316,7 @@ fn check_bulk_load_fallbacks(storage: StorageKind) {
             .unwrap();
         assert_eq!(grp0.row(0).get_i64("n").unwrap(), Some(10));
 
-        db.execute("CREATE TABLE dropped (id INT PRIMARY KEY, dead TEXT, keep INT NOT NULL)")
+        db.execute("CREATE TABLE dropped (id BIGINT PRIMARY KEY, dead TEXT, keep BIGINT NOT NULL)")
             .unwrap();
         db.execute("ALTER TABLE dropped DROP COLUMN dead").unwrap();
         assert_eq!(
@@ -368,7 +368,7 @@ fn check_bulk_load_fallbacks(storage: StorageKind) {
 fn bulk_load_in_memory() {
     // Ephemeral in-memory database (SimVfs).
     let db = Database::in_memory().unwrap();
-    db.execute("CREATE TABLE mem (id INT PRIMARY KEY, v INT NOT NULL)")
+    db.execute("CREATE TABLE mem (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")
         .unwrap();
     assert_eq!(
         db.bulk_load(
@@ -405,7 +405,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
         )
         .unwrap();
         db.execute(&format!(
-            "CREATE TABLE spill_t (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+            "CREATE TABLE spill_t (k TEXT PRIMARY KEY, v BIGINT NOT NULL) WITH (storage = '{storage}')"
         ))
         .unwrap();
 
@@ -455,7 +455,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
         // Cross-spill duplicate PK (row #0 and row #159 share the same 8 KiB key across distant
         // spill runs) must fail atomically with DuplicateKey and commit zero rows.
         db.execute(&format!(
-            "CREATE TABLE spill_dup (k TEXT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{storage}')"
+            "CREATE TABLE spill_dup (k TEXT PRIMARY KEY, v BIGINT NOT NULL) WITH (storage = '{storage}')"
         ))
         .unwrap();
         let dup_tid = db

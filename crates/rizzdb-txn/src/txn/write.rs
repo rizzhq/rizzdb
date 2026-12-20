@@ -37,6 +37,8 @@ pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
         match v.physical() {
             Physical::Null => 1,
             Physical::Bool(_) => 2,
+            Physical::I16(_) => 3,
+            Physical::I32(_) | Physical::F32(_) => 5,
             Physical::I64(_) | Physical::F64(_) => 9,
             Physical::I128(_) => 18,
             Physical::Text(s) => 5 + s.len(),

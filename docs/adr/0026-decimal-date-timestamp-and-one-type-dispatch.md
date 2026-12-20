@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-15
 amended-by: [ADR-0029, ADR-0033, ADR-0035]
 note: "(Phase 22)"
-issues: [ISS-ts8q, ISS-0n52, ISS-4zqk, ISS-8jzr, ISS-jazp]
+issues: [ISS-ts8q, ISS-0n52, ISS-4zqk, ISS-8jzr, ISS-jazp, ISS-hn93]
 ---
 
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
@@ -216,3 +216,28 @@ expression has the scale of the expression's static type.
   10^22 at scale 16) now fails with `NumericOverflow` instead of dropping places.
 - `AVG` keeps the narrowing, which is tight for it: an average has no more integer digits than
   its input, so it never overflows.
+
+### 2026-12-20, ISS-hn93
+
+Native narrow numeric types (`DataType::Int16`, `DataType::Int32`, `DataType::Float32`) are added
+end-to-end across storage, physical vectors, codecs, keys, and SQL execution while keeping the
+single type-dispatch point in `rizzdb-core/src/types.rs` (decision 3):
+
+- **Physical types & vectors:** `PhysicalType` and `Physical` gain `I16`, `I32`, and `F32`;
+  `ColumnVec` gains `Int16(Vec<i16>)`, `Int32(Vec<i32>)`, and `Float32(Vec<f32>)`; `Value` gains
+  `Int16(i16)`, `Int32(i32)`, and `Float32(F32)`. `ColumnTypeBound::{SmallInt, Int}` is removed
+  because declared widths (`SMALLINT`/`INT2`/`SMALLSERIAL`, `INT`/`INTEGER`/`INT4`/`SERIAL`,
+  `BIGINT`/`INT8`/`BIGSERIAL`, `REAL`/`FLOAT4`) are now first-class `DataType` variants enforced
+  everywhere.
+- **Storage, WAL, keys, and column blocks:** The row codec adds value tags `14` (`Int16`, 2B LE),
+  `15` (`Int32`, 4B LE), and `16` (`Float32`, 4B LE IEEE-754) and data-type tags `9`, `10`, and
+  `11`. Primary-key and ordered-index key encoding writes big-endian sign-flipped 2-byte `i16`,
+  4-byte `i32`, and 4-byte total-order `f32` keys. LSM column blocks add `Encoding::Float32 = 14`,
+  `ZoneValue::{Int16, Int32, Float32}`, and admit `I16`/`I32` in `For`, `Dict`, `Rle`, and
+  `Delta2` encodings.
+- **Wire & catalog types:** `DataType::pg_oid` / `pg_type_name` emit PostgreSQL OIDs `21` (`int2`),
+  `23` (`int4`), `20` (`int8`), `700` (`float4`), and `701` (`float8`) with matching 2-, 4-, and
+  8-byte binary parameters and results in `pgwire`. Cross-width integer foreign keys
+  (`SMALLINT REFERENCES BIGINT`, etc.) are supported with checked widening/narrowing (`22003` on
+  `ON UPDATE CASCADE` overflow).
+

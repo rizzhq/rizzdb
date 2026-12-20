@@ -2458,9 +2458,9 @@ impl<'q> Aggregator<'q> {
                             AggFunc::Count => {
                                 int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
                             }
-                            // ADR-0026 decision 5: an `I64` input (`Int64`, `Decimal`) sums its
-                            // integers exactly in `i128`; the type finishes the result.
-                            AggFunc::Sum if agg.input == DataType::Int64 => {
+                            // ADR-0026 / ADR-0058: integer inputs (`Int16`, `Int32`, `Int64`)
+                            // sum exactly in `i128` and finish as `Int64` with checked overflow.
+                            AggFunc::Sum if agg.input.is_integer() => {
                                 let mut col = Column::with_capacity(out_type, n);
                                 for s in sums {
                                     if s.non_null == 0 {
@@ -2495,13 +2495,24 @@ impl<'q> Aggregator<'q> {
                                 }
                                 col
                             }
+                            AggFunc::Sum if agg.input == DataType::Float32 => Column::new(
+                                ColumnVec::Float32(
+                                    sums.iter()
+                                        .map(|s| rizzdb_core::F32::new(s.float32))
+                                        .collect(),
+                                ),
+                                some,
+                            ),
                             AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
                             // ADR-0026: exact 192-bit sum divided once via `select_div_scale`
-                            // for `Decimal` and single rounding to `f64` for `Int64`.
+                            // for `Decimal` and single rounding to `f64` for integer types.
                             AggFunc::Avg
                                 if matches!(
                                     agg.input.physical(),
-                                    PhysicalType::I64 | PhysicalType::I128
+                                    PhysicalType::I16
+                                        | PhysicalType::I32
+                                        | PhysicalType::I64
+                                        | PhysicalType::I128
                                 ) =>
                             {
                                 agg.input.avg_finish_column_i192(sums.iter().map(|s| {

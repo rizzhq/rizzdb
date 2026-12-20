@@ -11,6 +11,67 @@ use crate::types::{Date, Decimal, TimestampMicros, TypeKind};
 /// The canonical NaN produced by [`F64::new`].
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
+/// The canonical NaN produced by [`F32::new`].
+pub const CANONICAL_NAN32_BITS: u32 = 0x7fc0_0000;
+
+/// A canonicalized `f32` with a total order.
+///
+/// [`F32::new`] maps `-0.0` to `+0.0` and every NaN to one NaN with bits
+/// [`CANONICAL_NAN32_BITS`]. Equality, ordering and hashing then follow [`f32::total_cmp`]: NaN
+/// equals NaN and sorts after `+inf`.
+#[derive(Clone, Copy)]
+pub struct F32(f32);
+
+impl F32 {
+    /// Canonicalizes and wraps a 32-bit float.
+    pub fn new(v: f32) -> Self {
+        if v.is_nan() {
+            Self(f32::from_bits(CANONICAL_NAN32_BITS))
+        } else if v == 0.0 {
+            Self(0.0)
+        } else {
+            Self(v)
+        }
+    }
+
+    /// Returns the canonical float.
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl PartialEq for F32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for F32 {}
+
+impl PartialOrd for F32 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for F32 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Hash for F32 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl fmt::Debug for F32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 /// A canonicalized `f64` with a total order.
 ///
 /// [`F64::new`] maps `-0.0` to `+0.0` and every NaN to one NaN with bits
@@ -124,21 +185,27 @@ impl fmt::Debug for Json {
 ///
 /// `Eq`, `Ord` and `Hash` form a **total, internal** order used for keys, grouping and
 /// deterministic iteration: `Null` sorts first, values of different types order by variant
-/// (`Null < Bool < Int64 < Float64 < Text < Json < Decimal < Date < Timestamp`), and
-/// `Text`/`Json` compare by bytes. Within one type the order is numeric (decimals of one scale
-/// by their units, ADR-0026 decision 1). Queries never observe the cross-type order, because
-/// there are no implicit casts. SQL comparison semantics are [`Value::sql_eq`] and
-/// [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`] (ADR-0026
-/// decision 3).
+/// (`Null < Bool < Int16 < Int32 < Int64 < Float32 < Float64 < Text < Json < Decimal < Date <
+/// Timestamp < Bytes`), and `Text`/`Json` compare by bytes. Within one type the order is numeric
+/// (decimals of one scale by their units, ADR-0026 decision 1). Queries never observe the
+/// cross-type order, because there are no implicit casts. SQL comparison semantics are
+/// [`Value::sql_eq`] and [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`]
+/// (ADR-0026 decision 3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     /// SQL NULL.
     Null,
     /// Boolean.
     Bool(bool),
-    /// 64-bit signed integer.
+    /// 16-bit signed integer (`SMALLINT` / `INT2`).
+    Int16(i16),
+    /// 32-bit signed integer (`INT` / `INTEGER` / `INT4`).
+    Int32(i32),
+    /// 64-bit signed integer (`BIGINT` / `INT8`).
     Int64(i64),
-    /// Canonicalized 64-bit float.
+    /// Canonicalized 32-bit float (`REAL` / `FLOAT4`).
+    Float32(F32),
+    /// Canonicalized 64-bit float (`DOUBLE PRECISION` / `FLOAT8`).
     Float64(F64),
     /// UTF-8 text.
     Text(Arc<str>),
@@ -155,7 +222,12 @@ pub enum Value {
 }
 
 impl Value {
-    /// Creates a float value, canonicalizing it.
+    /// Creates a 32-bit float value, canonicalizing it.
+    pub fn float32(v: f32) -> Self {
+        Self::Float32(F32::new(v))
+    }
+
+    /// Creates a 64-bit float value, canonicalizing it.
     pub fn float(v: f64) -> Self {
         Self::Float64(F64::new(v))
     }
@@ -170,13 +242,37 @@ impl Value {
         Self::Bytes(b.into())
     }
 
+    /// Widens any integer value (`Int16`, `Int32`, `Int64`) to `i64`.
+    #[inline]
+    pub const fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Self::Int16(n) => Some(n as i64),
+            Self::Int32(n) => Some(n as i64),
+            Self::Int64(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Widens any float value (`Float32`, `Float64`) to `f64`.
+    #[inline]
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::Float32(f) => Some(f64::from(f.get())),
+            Self::Float64(f) => Some(f.get()),
+            _ => None,
+        }
+    }
+
     /// The kind of a non-NULL value (`None` for NULL). A value has no full
     /// [`crate::DataType`]: a decimal's precision belongs to its column (ADR-0026 decision 3).
     pub fn kind(&self) -> Option<TypeKind> {
         Some(match self {
             Self::Null => return None,
             Self::Bool(_) => TypeKind::Bool,
+            Self::Int16(_) => TypeKind::Int16,
+            Self::Int32(_) => TypeKind::Int32,
             Self::Int64(_) => TypeKind::Int64,
+            Self::Float32(_) => TypeKind::Float32,
             Self::Float64(_) => TypeKind::Float64,
             Self::Text(_) => TypeKind::Text,
             Self::Json(_) => TypeKind::Json,
@@ -218,6 +314,12 @@ impl Value {
         if let (Self::Decimal(a), Self::Decimal(b)) = (self, other) {
             return Some(a.cmp_mixed(*b));
         }
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return Some(a.cmp(&b));
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return Some(F64::new(a).cmp(&F64::new(b)));
+        }
         assert!(
             self.same_type(other),
             "SQL comparison of different types: {self:?}, {other:?}"
@@ -230,7 +332,10 @@ impl Value {
     pub fn format_text(&self) -> Option<String> {
         Some(match self {
             Self::Null | Self::Bytes(_) => return None,
+            Self::Int16(n) => n.to_string(),
+            Self::Int32(n) => n.to_string(),
             Self::Int64(n) => n.to_string(),
+            Self::Float32(f) => crate::types::format_pg_f32(f.get()),
             Self::Float64(f) => crate::types::format_pg_f64(f.get()),
             Self::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),
             Self::Text(s) => s.to_string(),

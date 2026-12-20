@@ -1358,12 +1358,6 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         let bound = def.constraints.type_bounds.get(&cid).copied();
                         let (data_type_str, char_max_len, (num_prec, num_scale), udt_name) =
                             match bound {
-                                Some(rizzdb_core::ColumnTypeBound::SmallInt) => {
-                                    ("smallint", Value::Null, (Some(16), Some(0)), "int2")
-                                }
-                                Some(rizzdb_core::ColumnTypeBound::Int) => {
-                                    ("integer", Value::Null, (Some(32), Some(0)), "int4")
-                                }
                                 Some(rizzdb_core::ColumnTypeBound::Varchar(n)) => (
                                     "character varying",
                                     Value::Int64(i64::from(n)),

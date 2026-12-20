@@ -14,7 +14,11 @@ use super::{query_rows, wait_ordered_indexes_ready};
 fn top_k_equals_the_head_of_the_sorted_rows() {
     let vfs = Arc::new(SimVfs::new(4409));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
-    execute_sql(&engine, "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT)",
+    )
+    .unwrap();
     // More rows than a batch: the later batches meet a full heap (its bound on the first
     // key), with rows that tie with the bound, rows beyond it and NULLs.
     let rows: Vec<(i64, Option<i64>, i64)> = (0..1500i64)
@@ -98,7 +102,7 @@ fn in_list_on_the_primary_key_reads_by_key() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, grp INT, name TEXT) WITH (storage = '{storage}')"
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, grp BIGINT, name TEXT) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -235,7 +239,7 @@ fn key_ranges_equal_the_rows_kept_by_hand() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, a INT, s TEXT) \
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, a BIGINT, s TEXT) \
                  WITH (storage = '{storage}')"
             ),
         )
@@ -345,7 +349,7 @@ fn slow_in_lists_equal_the_rows_kept_by_hand() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, a INT, s TEXT, f DOUBLE) \
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, a BIGINT, s TEXT, f DOUBLE) \
                  WITH (storage = '{storage}')"
             ),
         )
@@ -525,7 +529,7 @@ fn pk_in_list_fast_path_matches_full_planner() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE t (id INT PRIMARY KEY, name TEXT NOT NULL, val INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT NOT NULL, val BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -621,7 +625,7 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
     .unwrap();
     execute_sql(
         &e,
-        "CREATE TABLE kv (id INT PRIMARY KEY, v INT NOT NULL, note TEXT NOT NULL) WITH (storage = 'row')",
+        "CREATE TABLE kv (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, note TEXT NOT NULL) WITH (storage = 'row')",
     )
     .unwrap();
     for base in (0..1_000_i64).step_by(200) {
@@ -693,7 +697,7 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
     // 4. Composite primary key keeps residual filter for exact range evaluation.
     execute_sql(
         &e,
-        "CREATE TABLE cpk (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a, b)) WITH (storage = 'row')",
+        "CREATE TABLE cpk (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT, PRIMARY KEY (a, b)) WITH (storage = 'row')",
     )
     .unwrap();
     execute_sql(
@@ -725,7 +729,7 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, tag TEXT NOT NULL, val INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, tag TEXT NOT NULL, val BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -933,7 +937,7 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE cpk (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY (a, b)) WITH (storage = '{storage}')"
+                "CREATE TABLE cpk (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b)) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -991,10 +995,10 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
             &engine,
             &format!(
                 "CREATE TABLE widgets (
-                    id INT PRIMARY KEY,
-                    cat INT NOT NULL,
-                    stock INT NOT NULL,
-                    score INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    cat BIGINT NOT NULL,
+                    stock BIGINT NOT NULL,
+                    score BIGINT NOT NULL,
                     active BOOL NOT NULL,
                     tag TEXT NOT NULL
                 ) WITH (storage = '{storage}')"
@@ -1226,7 +1230,7 @@ fn row_point_and_row_points_report_rows_fetched() {
     let engine = Engine::create(Arc::new(SimVfs::new(1810)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL) WITH (storage = 'column')",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL) WITH (storage = 'column')",
     )
     .unwrap();
     for i in 1..=20 {
@@ -1284,11 +1288,11 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     execute_sql(
         &engine,
         "CREATE TABLE catalog (
-            id INT PRIMARY KEY,
-            cat INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            cat BIGINT NOT NULL,
             in_stock BOOL NOT NULL,
-            rating INT NOT NULL,
-            score INT NOT NULL,
+            rating BIGINT NOT NULL,
+            score BIGINT NOT NULL,
             big_pad TEXT NOT NULL
         ) WITH (storage = 'column')",
     )
@@ -1505,7 +1509,7 @@ fn range_scans_stream_within_the_query_pool() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE wide (id INT PRIMARY KEY, cat INT, pad TEXT)",
+        "CREATE TABLE wide (id BIGINT PRIMARY KEY, cat BIGINT, pad TEXT)",
     )
     .unwrap();
     execute_sql(&engine, "CREATE INDEX wide_cat ON wide (cat)").unwrap();
@@ -1564,7 +1568,7 @@ fn prepared_key_lookups_name_columns_as_the_binder_does() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE t (id INT PRIMARY KEY, v INT, w TEXT)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, w TEXT)",
     )
     .unwrap();
     let values: Vec<String> = (0..40)

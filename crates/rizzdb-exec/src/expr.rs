@@ -124,10 +124,19 @@ pub fn eval_row(
         }
         TypedExpr::Neg { expr, .. } => match eval_row(expr, row, outer_rows, env)? {
             Value::Null => Ok(Value::Null),
+            Value::Int16(x) => x
+                .checked_neg()
+                .map(Value::Int16)
+                .ok_or(Error::NumericOverflow),
+            Value::Int32(x) => x
+                .checked_neg()
+                .map(Value::Int32)
+                .ok_or(Error::NumericOverflow),
             Value::Int64(x) => x
                 .checked_neg()
                 .map(Value::Int64)
                 .ok_or(Error::NumericOverflow),
+            Value::Float32(f) => Ok(Value::float32(-f.get())),
             Value::Float64(f) => Ok(Value::float(-f.get())),
             other => {
                 if let Some(res) = other.try_neg_decimal() {

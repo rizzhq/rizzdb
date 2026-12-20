@@ -1845,6 +1845,16 @@ fn kept_of(
 fn passing(range: &ValueRange, bounds: Option<(i64, i64)>, col: &Column) -> Vec<bool> {
     let valid = col.validity();
     match (bounds, col.data()) {
+        (Some((lo, hi)), ColumnVec::Int16(v)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| *ok && lo <= i64::from(*x) && i64::from(*x) <= hi)
+            .collect(),
+        (Some((lo, hi)), ColumnVec::Int32(v)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| *ok && lo <= i64::from(*x) && i64::from(*x) <= hi)
+            .collect(),
         (Some((lo, hi)), ColumnVec::Int64(v)) => v
             .iter()
             .zip(valid)

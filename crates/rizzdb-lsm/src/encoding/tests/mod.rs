@@ -215,7 +215,11 @@ proptest! {
         let col = column(t, &values);
         let lengths = candidate_lengths(s, &col);
         let rank = |e: Encoding| match e {
-            Encoding::For | Encoding::Float | Encoding::Bool | Encoding::Int128 => 0,
+            Encoding::For
+            | Encoding::Float32
+            | Encoding::Float
+            | Encoding::Bool
+            | Encoding::Int128 => 0,
             Encoding::Rle | Encoding::JsonShredded => 1,
             Encoding::Delta2 | Encoding::FloatXor => 2,
             Encoding::Dict => 3,

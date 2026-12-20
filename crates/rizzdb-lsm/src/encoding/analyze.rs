@@ -31,8 +31,15 @@ fn candidates(
     let q = present.len();
     let mut out = Vec::new();
     match (values.data(), t) {
-        (ColumnVec::Int64(v), PhysicalType::I64) => {
-            let raw_i64: Vec<i64> = present.iter().map(|i| v[*i]).collect();
+        (ColumnVec::Int16(_), PhysicalType::I16)
+        | (ColumnVec::Int32(_), PhysicalType::I32)
+        | (ColumnVec::Int64(_), PhysicalType::I64) => {
+            let raw_i64: Vec<i64> = match values.data() {
+                ColumnVec::Int16(v) => present.iter().map(|i| i64::from(v[*i])).collect(),
+                ColumnVec::Int32(v) => present.iter().map(|i| i64::from(v[*i])).collect(),
+                ColumnVec::Int64(v) => present.iter().map(|i| v[*i]).collect(),
+                _ => unreachable!(),
+            };
             let biased: Vec<u64> = raw_i64.iter().map(|&x| bias(x)).collect();
             let mut data = Vec::new();
             put_for_u64(&biased, &mut data);
@@ -85,6 +92,13 @@ fn candidates(
                 data.extend_from_slice(&v[i].to_le_bytes());
             }
             out.push((Encoding::Int128, data));
+        }
+        (ColumnVec::Float32(v), PhysicalType::F32) => {
+            let mut data = Vec::with_capacity(4 * q);
+            for i in present {
+                data.extend_from_slice(&v[i].get().to_bits().to_le_bytes());
+            }
+            out.push((Encoding::Float32, data));
         }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
             let raw_f64: Vec<rizzdb_core::F64> = present.iter().map(|i| v[*i]).collect();
@@ -210,7 +224,9 @@ fn candidates(
 #[inline]
 const fn encoding_rank(e: Encoding) -> u8 {
     match e {
-        Encoding::For | Encoding::Float | Encoding::Bool | Encoding::Int128 => 0,
+        Encoding::For | Encoding::Float32 | Encoding::Float | Encoding::Bool | Encoding::Int128 => {
+            0
+        }
         Encoding::Rle | Encoding::JsonShredded => 1,
         Encoding::Delta2 | Encoding::FloatXor => 2,
         Encoding::Dict => 3,
@@ -241,14 +257,39 @@ fn choose_best_encoding(
 ) -> (Encoding, Vec<u8>) {
     let validity = values.validity();
     match (values.data(), t) {
-        (ColumnVec::Int64(v), PhysicalType::I64) => {
-            let mut raw_i64 = Vec::with_capacity(v.len());
-            let mut biased = Vec::with_capacity(v.len());
-            for (&x, &ok) in v.iter().zip(validity.iter()) {
-                if ok {
-                    raw_i64.push(x);
-                    biased.push(bias(x));
+        (ColumnVec::Int16(_), PhysicalType::I16)
+        | (ColumnVec::Int32(_), PhysicalType::I32)
+        | (ColumnVec::Int64(_), PhysicalType::I64) => {
+            let mut raw_i64 = Vec::with_capacity(values.len());
+            let mut biased = Vec::with_capacity(values.len());
+            match values.data() {
+                ColumnVec::Int16(v) => {
+                    for (&x, &ok) in v.iter().zip(validity.iter()) {
+                        if ok {
+                            let xi = i64::from(x);
+                            raw_i64.push(xi);
+                            biased.push(bias(xi));
+                        }
+                    }
                 }
+                ColumnVec::Int32(v) => {
+                    for (&x, &ok) in v.iter().zip(validity.iter()) {
+                        if ok {
+                            let xi = i64::from(x);
+                            raw_i64.push(xi);
+                            biased.push(bias(xi));
+                        }
+                    }
+                }
+                ColumnVec::Int64(v) => {
+                    for (&x, &ok) in v.iter().zip(validity.iter()) {
+                        if ok {
+                            raw_i64.push(x);
+                            biased.push(bias(x));
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
             let q = biased.len();
             if q == 0 {
@@ -353,6 +394,15 @@ fn choose_best_encoding(
                 }
             }
             (Encoding::Int128, data)
+        }
+        (ColumnVec::Float32(v), PhysicalType::F32) => {
+            let mut data = Vec::new();
+            for (&x, &ok) in v.iter().zip(validity.iter()) {
+                if ok {
+                    data.extend_from_slice(&x.get().to_bits().to_le_bytes());
+                }
+            }
+            (Encoding::Float32, data)
         }
         (ColumnVec::Float64(v), PhysicalType::F64) => {
             let mut raw_f64 = Vec::with_capacity(v.len());

@@ -738,10 +738,24 @@ pub fn coerce_shredded_scalar(val: &Value, target: crate::DataType) -> Value {
     }
     match (val, target) {
         (Value::Text(_), crate::DataType::Text)
+        | (Value::Int16(_), crate::DataType::Int16)
+        | (Value::Int32(_), crate::DataType::Int32)
         | (Value::Int64(_), crate::DataType::Int64)
+        | (Value::Float32(_), crate::DataType::Float32)
         | (Value::Float64(_), crate::DataType::Float64)
         | (Value::Bool(_), crate::DataType::Bool) => val.clone(),
+        (Value::Int16(n), crate::DataType::Int32) => Value::Int32(i32::from(*n)),
+        (Value::Int16(n), crate::DataType::Int64) => Value::Int64(i64::from(*n)),
+        (Value::Int32(n), crate::DataType::Int64) => Value::Int64(i64::from(*n)),
+        (Value::Int64(n), crate::DataType::Int32) => {
+            i32::try_from(*n).map_or(Value::Null, Value::Int32)
+        }
+        (Value::Int64(n), crate::DataType::Int16) => {
+            i16::try_from(*n).map_or(Value::Null, Value::Int16)
+        }
         (Value::Int64(n), crate::DataType::Float64) => Value::float(*n as f64),
+        (Value::Int64(n), crate::DataType::Float32) => Value::float32(*n as f32),
+        (Value::Float64(f), crate::DataType::Float32) => Value::float32(f.get() as f32),
         (Value::Int64(n), crate::DataType::Text) => Value::text(&n.to_string()),
         (Value::Float64(f), crate::DataType::Text) => serde_json::Number::from_f64(f.get())
             .map_or_else(
@@ -1176,7 +1190,14 @@ pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<Shred
 fn scalar_to_serde_json(val: &Value) -> Result<serde_json::Value> {
     match val {
         Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+        Value::Int16(n) => Ok(serde_json::Value::Number((*n).into())),
+        Value::Int32(n) => Ok(serde_json::Value::Number((*n).into())),
         Value::Int64(n) => Ok(serde_json::Value::Number((*n).into())),
+        Value::Float32(f) => serde_json::Number::from_f64(f64::from(f.get()))
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| Error::InvalidJson {
+                message: format!("non-finite float in shredded JSON: {}", f.get()),
+            }),
         Value::Float64(f) => serde_json::Number::from_f64(f.get())
             .map(serde_json::Value::Number)
             .ok_or_else(|| Error::InvalidJson {
@@ -1353,8 +1374,22 @@ fn try_reconstruct_flat_json_row(subcol_vals: &[(&str, Value)]) -> Result<Option
         out.push(':');
         match val {
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int16(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int32(n) => {
+                let _ = write!(out, "{n}");
+            }
             Value::Int64(n) => {
                 let _ = write!(out, "{n}");
+            }
+            Value::Float32(f) => {
+                let num = serde_json::Number::from_f64(f64::from(f.get())).ok_or_else(|| {
+                    Error::InvalidJson {
+                        message: format!("non-finite float in shredded JSON: {}", f.get()),
+                    }
+                })?;
+                let _ = write!(out, "{num}");
             }
             Value::Float64(f) => {
                 let num =

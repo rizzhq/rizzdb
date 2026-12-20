@@ -15,9 +15,9 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
             &e,
             &format!(
                 "CREATE TABLE products (
-                    id INT PRIMARY KEY,
+                    id BIGINT PRIMARY KEY,
                     category TEXT NOT NULL,
-                    price INT NOT NULL,
+                    price BIGINT NOT NULL,
                     specs JSON
                 ) WITH (storage = '{storage}')"
             ),
@@ -171,7 +171,7 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
             casted,
             vec![vec![
                 Value::Int64(4),
-                Value::Int64(8),
+                Value::Int32(8),
                 Value::float(6.1),
                 Value::Bool(true),
                 Value::text("999"),
@@ -316,7 +316,7 @@ fn json_path_operators_typed_extractors_cast_and_expr_group_by() {
 #[test]
 fn json_dot_paths_bind_in_every_clause() {
     let e = Engine::create(Arc::new(SimVfs::new(4613)), EngineConfig::default()).unwrap();
-    execute_sql(&e, "CREATE TABLE jd (id INT PRIMARY KEY, doc JSON)").unwrap();
+    execute_sql(&e, "CREATE TABLE jd (id BIGINT PRIMARY KEY, doc JSON)").unwrap();
     execute_sql(
         &e,
         r#"INSERT INTO jd VALUES (1, '{"k": "b", "n": {"m": "y"}}'), (2, '{"k": "a", "n": {"m": "z"}}')"#,
@@ -360,8 +360,8 @@ fn json_shredded_subcolumn_pushdown_zone_pruning_and_overlay() {
             &engine,
             &format!(
                 "CREATE TABLE gadgets (
-                    id INT PRIMARY KEY,
-                    price INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    price BIGINT NOT NULL,
                     specs JSON
                 ) WITH (storage = '{storage}')"
             ),
@@ -553,7 +553,7 @@ fn json_fulltext_index_searches_json_leaf_strings_across_mutations_and_reopen() 
         let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE catalog (id INT PRIMARY KEY, name TEXT NOT NULL, specs JSON NOT NULL)",
+            "CREATE TABLE catalog (id BIGINT PRIMARY KEY, name TEXT NOT NULL, specs JSON NOT NULL)",
         )
         .unwrap();
         execute_sql(
@@ -646,7 +646,7 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
         let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, specs JSON NOT NULL)",
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, specs JSON NOT NULL)",
         )
         .unwrap();
         execute_sql(
@@ -884,11 +884,11 @@ fn json_facets_differential_bitmap_vs_fetch_vs_scan_and_facet_rows() {
             &engine,
             &format!(
                 "CREATE TABLE products (
-                    id INT PRIMARY KEY,
-                    category_id INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    category_id BIGINT NOT NULL,
                     brand TEXT NOT NULL,
                     in_stock BOOL NOT NULL,
-                    price_cents INT NOT NULL,
+                    price_cents BIGINT NOT NULL,
                     name TEXT NOT NULL,
                     specs JSON NOT NULL
                  ) WITH (storage = '{storage}')"
@@ -1115,7 +1115,7 @@ fn sql_json_bitmap_scan_vs_table_columns_scan() {
     let engine = Engine::create(Arc::new(SimVfs::new(9702)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE gear (id INT PRIMARY KEY, price INT NOT NULL, specs JSON NOT NULL)
+        "CREATE TABLE gear (id BIGINT PRIMARY KEY, price BIGINT NOT NULL, specs JSON NOT NULL)
          WITH (storage = 'column')",
     )
     .unwrap();
@@ -1205,10 +1205,10 @@ fn json_and_scalar_bitmap_intersection_and_chunked_limit() {
             &engine,
             &format!(
                 "CREATE TABLE catalog_items (
-                    id INT PRIMARY KEY,
-                    cat INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    cat BIGINT NOT NULL,
                     brand TEXT NOT NULL,
-                    price INT NOT NULL,
+                    price BIGINT NOT NULL,
                     specs JSON NOT NULL
                 ) WITH (storage = '{storage}')"
             ),
@@ -1406,11 +1406,11 @@ fn facet_rows_bitmap_bucket_pruning_pk_walk_and_eq_prefixed_ordered_walk() {
             &engine,
             &format!(
                 "CREATE TABLE listings (
-                    id INT PRIMARY KEY,
-                    cat INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    cat BIGINT NOT NULL,
                     in_stock BOOL NOT NULL,
-                    rating INT NOT NULL,
-                    price INT NOT NULL
+                    rating BIGINT NOT NULL,
+                    price BIGINT NOT NULL
                 ) WITH (storage = '{storage}')"
             ),
         )
@@ -1711,7 +1711,7 @@ fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
     .unwrap();
     execute_sql(
         &row_engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, doc JSON)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, doc JSON)",
     )
     .unwrap();
     for (id, j) in inserts {
@@ -1778,7 +1778,7 @@ fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
     let col_engine = Engine::create(Arc::new(col_vfs.clone()), col_cfg.clone()).unwrap();
     execute_sql(
         &col_engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, doc JSON)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, doc JSON)",
     )
     .unwrap();
     // Flush rows 1..=2 first into a 100%-shredded (`residual == None`) chunk with nested `gpu.*`
@@ -1839,7 +1839,7 @@ fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
     // both before and after creating a JSON bitmap index.
     execute_sql(
         &reopened,
-        "CREATE TABLE pure_nested (id INT PRIMARY KEY, doc JSON)",
+        "CREATE TABLE pure_nested (id BIGINT PRIMARY KEY, doc JSON)",
     )
     .unwrap();
     execute_sql(
@@ -1887,10 +1887,10 @@ fn sql_ordered_index_plus_json_bitmap_top_n_parity() {
         execute_sql(
             &engine,
             "CREATE TABLE products (
-                id INT PRIMARY KEY,
-                category_id INT NOT NULL,
+                id BIGINT PRIMARY KEY,
+                category_id BIGINT NOT NULL,
                 name TEXT NOT NULL,
-                price_cents INT NOT NULL,
+                price_cents BIGINT NOT NULL,
                 specs JSON NOT NULL
             ) WITH (storage = 'column')",
         )
@@ -2048,13 +2048,13 @@ fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
     execute_sql(
         &engine,
         "CREATE TABLE products (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             sku TEXT NOT NULL UNIQUE,
-            category_id INT NOT NULL,
+            category_id BIGINT NOT NULL,
             brand TEXT NOT NULL,
             name TEXT NOT NULL,
-            price_cents INT NOT NULL,
-            stock INT NOT NULL,
+            price_cents BIGINT NOT NULL,
+            stock BIGINT NOT NULL,
             specs JSON NOT NULL
         ) WITH (storage = 'column')",
     )
@@ -2062,19 +2062,19 @@ fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
     execute_sql(
         &engine,
         "CREATE TABLE orders (
-            id INT PRIMARY KEY,
-            total_cents INT NOT NULL
+            id BIGINT PRIMARY KEY,
+            total_cents BIGINT NOT NULL
         ) WITH (storage = 'column')",
     )
     .unwrap();
     execute_sql(
         &engine,
         "CREATE TABLE order_items (
-            id INT PRIMARY KEY,
-            order_id INT NOT NULL REFERENCES orders(id),
-            product_id INT NOT NULL REFERENCES products(id),
+            id BIGINT PRIMARY KEY,
+            order_id BIGINT NOT NULL REFERENCES orders(id),
+            product_id BIGINT NOT NULL REFERENCES products(id),
             product_sku TEXT NOT NULL REFERENCES products(sku),
-            qty INT NOT NULL
+            qty BIGINT NOT NULL
         ) WITH (storage = 'column')",
     )
     .unwrap();

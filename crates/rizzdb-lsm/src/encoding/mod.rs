@@ -33,7 +33,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, Column, ColumnVec, DataType, F64, Json,
+    BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, Column, ColumnVec, DataType, F32, F64, Json,
     MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, MAX_VALUE_BYTES, Physical, PhysicalType, Value,
     reconstruct_json_row,
 };
@@ -78,6 +78,8 @@ pub enum Encoding {
     Int128 = 12,
     /// Mixed inline payloads and 24-byte out-of-row [`BlobRef`]s (`ADR-0089`).
     BlobMixed = 13,
+    /// Canonical `f32` bits (`q × u32`).
+    Float32 = 14,
 }
 
 /// Out-of-row `(put_index, BlobKind, BlobRef)` positions extracted from a `BlobMixed` chunk.
@@ -99,6 +101,7 @@ impl Encoding {
             11 => Encoding::FloatXor,
             12 => Encoding::Int128,
             13 => Encoding::BlobMixed,
+            14 => Encoding::Float32,
             _ => return None,
         })
     }
@@ -106,8 +109,9 @@ impl Encoding {
     /// The encoding a slot of `t` uses when it holds no value (`q = 0`; rule G6).
     pub fn base_of(t: PhysicalType) -> Self {
         match t {
-            PhysicalType::I64 => Encoding::For,
+            PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64 => Encoding::For,
             PhysicalType::I128 => Encoding::Int128,
+            PhysicalType::F32 => Encoding::Float32,
             PhysicalType::F64 => Encoding::Float,
             PhysicalType::Bool => Encoding::Bool,
             PhysicalType::Text | PhysicalType::Json | PhysicalType::Bytes => Encoding::Plain,
@@ -118,15 +122,23 @@ impl Encoding {
     pub fn admits(self, t: PhysicalType) -> bool {
         matches!(
             (self, t),
-            (Encoding::For | Encoding::Delta2, PhysicalType::I64)
-                | (Encoding::Int128, PhysicalType::I128)
+            (
+                Encoding::For | Encoding::Delta2,
+                PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64
+            ) | (Encoding::Int128, PhysicalType::I128)
+                | (Encoding::Float32, PhysicalType::F32)
                 | (Encoding::Float | Encoding::FloatXor, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
-                | (Encoding::Rle, PhysicalType::I64 | PhysicalType::Bool)
+                | (
+                    Encoding::Rle,
+                    PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64 | PhysicalType::Bool
+                )
                 | (Encoding::JsonShredded, PhysicalType::Json)
                 | (
                     Encoding::Dict,
-                    PhysicalType::I64
+                    PhysicalType::I16
+                        | PhysicalType::I32
+                        | PhysicalType::I64
                         | PhysicalType::Text
                         | PhysicalType::Json
                         | PhysicalType::Bytes
@@ -220,6 +232,8 @@ enum Data {
     For(ForHdr),
     /// Byte offset of `q` little-endian `i128`s.
     Int128(usize),
+    /// Byte offset of `q` canonical `u32`s (`f32`).
+    Float32(usize),
     /// Byte offset of `q` canonical `u64`s.
     Float(usize),
     /// Byte offset of `bitmap(q)`.
@@ -405,6 +419,11 @@ impl ValueChunk {
                     .ok_or_else(|| "G7: INT128 length overflow".to_owned())?;
                 Data::Int128(start)
             }
+            Encoding::Float32 => {
+                let start = at;
+                at += 4 * q;
+                Data::Float32(start)
+            }
             Encoding::Float => {
                 let start = at;
                 at += 8 * q;
@@ -424,15 +443,16 @@ impl ValueChunk {
                 if k == 0 || k > q {
                     return Err(format!("G8: k = {k} with {q} values"));
                 }
-                let entries = if t == PhysicalType::I64 {
-                    (ForHdr::parse(body, &mut at, k, "DICT entries")?, None)
-                } else {
-                    let offsets = ForHdr::parse(body, &mut at, k + 1, "DICT offsets")?;
-                    let len = plain_ends(body, &offsets, "DICT offsets")?;
-                    let bytes = at..at + len;
-                    at += len;
-                    (offsets, Some(bytes))
-                };
+                let entries =
+                    if matches!(t, PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64) {
+                        (ForHdr::parse(body, &mut at, k, "DICT entries")?, None)
+                    } else {
+                        let offsets = ForHdr::parse(body, &mut at, k + 1, "DICT offsets")?;
+                        let len = plain_ends(body, &offsets, "DICT offsets")?;
+                        let bytes = at..at + len;
+                        at += len;
+                        (offsets, Some(bytes))
+                    };
                 let width = *body
                     .get(at)
                     .ok_or_else(|| "G8: code width truncated".to_owned())?;
@@ -481,7 +501,7 @@ impl ValueChunk {
                 if last_end != q as u64 {
                     return Err(format!("G7: RLE last end {last_end} != {q}"));
                 }
-                if t == PhysicalType::I64 {
+                if matches!(t, PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64) {
                     let values = ForHdr::parse(body, &mut at, runs, "RLE values")?;
                     Data::RleI64 { runs, ends, values }
                 } else {
@@ -888,6 +908,49 @@ impl ValueChunk {
                     }
                     fused.i128_min = Some(imin);
                     fused.i128_max = Some(imax);
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::Float32(at) => {
+                if self.q > 0 {
+                    let nan_bits = F32::new(f32::NAN).get().to_bits();
+                    let neg_zero_bits = (-0.0f32).to_bits();
+                    let mut fmin = f64::INFINITY;
+                    let mut fmax = f64::NEG_INFINITY;
+                    let mut any_non_nan = false;
+                    let mut any_nan = false;
+                    for word in b[*at..*at + 4 * self.q].as_chunks::<4>().0 {
+                        let bits = u32::from_le_bytes(*word);
+                        let v = f32::from_bits(bits);
+                        if v.is_nan() {
+                            if bits != nan_bits {
+                                return Err("G12: float32 not canonical".to_owned());
+                            }
+                            any_nan = true;
+                        } else {
+                            if bits == neg_zero_bits {
+                                return Err("G12: float32 not canonical".to_owned());
+                            }
+                            any_non_nan = true;
+                            let vf = f64::from(v);
+                            if vf < fmin {
+                                fmin = vf;
+                            }
+                            if vf > fmax {
+                                fmax = vf;
+                            }
+                        }
+                    }
+                    fused.fmin = Some(if any_non_nan {
+                        F64::new(fmin)
+                    } else {
+                        F64::new(f64::NAN)
+                    });
+                    fused.fmax = Some(if any_nan {
+                        F64::new(f64::NAN)
+                    } else {
+                        F64::new(fmax)
+                    });
                 }
                 fused.finish(self, fold_zone)?;
             }
@@ -1901,16 +1964,21 @@ impl ValueChunk {
                         .checked_add(h.delta(b, j))
                         .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?,
                 );
-                if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
-                }
-                Ok(Value::from_physical(t, Physical::I64(x)))
+                i64_value(t, x)
             }
             Data::Int128(at) => {
                 let x =
                     i128::from_le_bytes(b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"));
                 Value::try_from_physical(t, Physical::I128(x))
                     .ok_or_else(|| format!("G12: {x} is not a value of {t:?}"))
+            }
+            Data::Float32(at) => {
+                let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));
+                let x = F32::new(f32::from_bits(bits));
+                if x.get().to_bits() != bits {
+                    return Err("G12: float32 not canonical".to_owned());
+                }
+                Ok(Value::Float32(x))
             }
             Data::Float(at) => {
                 let bits = u64::from_le_bytes(b[at + 8 * j..at + 8 * j + 8].try_into().expect("8"));
@@ -1929,10 +1997,7 @@ impl ValueChunk {
             } => {
                 let code = self.code(b, *codes, *width, j, *k)?;
                 let x = unbias(entries.get(b, code, "DICT entries")?);
-                if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
-                }
-                Ok(Value::from_physical(t, Physical::I64(x)))
+                i64_value(t, x)
             }
             Data::DictText {
                 k,
@@ -1959,10 +2024,7 @@ impl ValueChunk {
             Data::RleI64 { runs, ends, values } => {
                 let run = rle_run_of(b, ends, *runs, j)?;
                 let x = unbias(values.get(b, run, "RLE values")?);
-                if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
-                }
-                Ok(Value::from_physical(t, Physical::I64(x)))
+                i64_value(t, x)
             }
             Data::RleBool { runs, ends, first } => {
                 let run = rle_run_of(b, ends, *runs, j)?;
@@ -1989,10 +2051,7 @@ impl ValueChunk {
                 let mut blk_buf = [0i64; DELTA2_BLOCK];
                 decode_delta2_block(slice, blk_len, &mut blk_buf)?;
                 let x = blk_buf[j - blk_start];
-                if !i64_ok(t, x) {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
-                }
-                Ok(Value::from_physical(t, Physical::I64(x)))
+                i64_value(t, x)
             }
             Data::FloatXor { offsets, bytes } => {
                 let blk = j / FLOAT_XOR_BLOCK;
@@ -2081,7 +2140,7 @@ impl ValueChunk {
         let b = self.body();
         let t = self.spec.data_type;
         match (&self.data, &mut *data) {
-            (Data::For(h), ColumnVec::Int64(v)) => {
+            (Data::For(h), ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_)) => {
                 let d = h.delta(b, j);
                 let raw = h
                     .base
@@ -2094,7 +2153,7 @@ impl ValueChunk {
                 if let Some(f) = fused {
                     f.fold_raw(d);
                 }
-                v.push(x);
+                push_checked_int(data, x);
             }
             (Data::Int128(at), ColumnVec::Int128(v)) => {
                 let x =
@@ -2108,6 +2167,19 @@ impl ValueChunk {
                 if let Some(f) = fused {
                     f.i128_min = Some(f.i128_min.map_or(x, |m| m.min(x)));
                     f.i128_max = Some(f.i128_max.map_or(x, |m| m.max(x)));
+                }
+                v.push(x);
+            }
+            (Data::Float32(at), ColumnVec::Float32(v)) => {
+                let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));
+                let x = F32::new(f32::from_bits(bits));
+                if x.get().to_bits() != bits {
+                    return Err("G12: float32 not canonical".to_owned());
+                }
+                if let Some(f) = fused {
+                    let xf = F64::new(f64::from(x.get()));
+                    f.fmin = Some(f.fmin.map_or(xf, |m| m.min(xf)));
+                    f.fmax = Some(f.fmax.map_or(xf, |m| m.max(xf)));
                 }
                 v.push(x);
             }
@@ -2138,7 +2210,7 @@ impl ValueChunk {
                     width,
                     codes,
                 },
-                ColumnVec::Int64(v),
+                ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_),
             ) => {
                 let code = self.code(b, *codes, *width, j, *k)?;
                 let x = unbias(entries.get(b, code, "DICT entries")?);
@@ -2148,7 +2220,7 @@ impl ValueChunk {
                 if let Some(f) = fused {
                     f.fold_code(code);
                 }
-                v.push(x);
+                push_checked_int(data, x);
             }
             (
                 Data::DictText {
@@ -2187,13 +2259,16 @@ impl ValueChunk {
                 validity.push(data.push_value(&value));
                 return Ok(());
             }
-            (Data::RleI64 { runs, ends, values }, ColumnVec::Int64(v)) => {
+            (
+                Data::RleI64 { runs, ends, values },
+                ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_),
+            ) => {
                 let run = rle_run_of(b, ends, *runs, j)?;
                 let x = unbias(values.get(b, run, "RLE values")?);
                 if !i64_ok(t, x) {
                     return Err(format!("G12: {x} is not a value of {t:?}"));
                 }
-                v.push(x);
+                push_checked_int(data, x);
             }
             (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
                 let run = rle_run_of(b, ends, *runs, j)?;
@@ -2220,7 +2295,10 @@ impl ValueChunk {
                 validity.push(data.push_value(&Value::Json(json)));
                 return Ok(());
             }
-            (Data::Delta2 { offsets, bytes }, ColumnVec::Int64(v)) => {
+            (
+                Data::Delta2 { offsets, bytes },
+                ColumnVec::Int16(_) | ColumnVec::Int32(_) | ColumnVec::Int64(_),
+            ) => {
                 let blk = j / DELTA2_BLOCK;
                 let blk_start = blk * DELTA2_BLOCK;
                 let blk_len = DELTA2_BLOCK.min(self.q - blk_start);
@@ -2234,7 +2312,7 @@ impl ValueChunk {
                 if let Some(f) = fused {
                     f.fold_raw(bias(x));
                 }
-                v.push(x);
+                push_checked_int(data, x);
             }
             (Data::FloatXor { offsets, bytes }, ColumnVec::Float64(v)) => {
                 let blk = j / FLOAT_XOR_BLOCK;
@@ -2291,7 +2369,20 @@ impl ValueChunk {
         validity.push(true);
         Ok(())
     }
+}
 
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_checked_int(data: &mut ColumnVec, x: i64) {
+    match data {
+        ColumnVec::Int16(v) => v.push(x as i16),
+        ColumnVec::Int32(v) => v.push(x as i32),
+        ColumnVec::Int64(v) => v.push(x),
+        _ => unreachable!("checked integer column"),
+    }
+}
+
+impl ValueChunk {
     fn code(&self, b: &[u8], codes: usize, width: u8, j: usize, k: usize) -> Result<usize, String> {
         let code = unpack_one(&b[codes..codes + packed_len(self.q, width)], width, j) as usize;
         if code >= k {

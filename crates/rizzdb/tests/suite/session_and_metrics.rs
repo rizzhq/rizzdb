@@ -8,7 +8,7 @@ fn session_and_connection_read_at_time_travel() -> rizzdb::Result<()> {
         workers: 0,
         ..DatabaseConfig::default()
     })?;
-    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL)")?;
+    db.execute("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL)")?;
     db.execute("CREATE INDEX idx_accounts_balance ON accounts USING BITMAP (balance BANDS (150))")?;
 
     let mut conn = db.connect();
@@ -65,7 +65,7 @@ fn session_and_connection_read_at_time_travel() -> rizzdb::Result<()> {
 fn session_and_connection_sync_advances_durable_ts() -> rizzdb::Result<()> {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded())?;
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL)")?;
+    db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT NOT NULL)")?;
     db.execute("INSERT INTO items VALUES (1, 'alpha')")?;
 
     let conn = db.connect();
@@ -98,7 +98,7 @@ fn unified_metrics_snapshot_prometheus_and_json() -> rizzdb::Result<()> {
             ..DatabaseConfig::embedded()
         },
     )?;
-    db.execute("CREATE TABLE metrics_t (id INT PRIMARY KEY, v INT NOT NULL)")?;
+    db.execute("CREATE TABLE metrics_t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")?;
     db.execute("INSERT INTO metrics_t VALUES (1, 10), (2, 20), (3, 30)")?;
     db.checkpoint()?;
 
@@ -179,7 +179,7 @@ fn embedded_connection_sql_transactions_and_savepoints() -> rizzdb::Result<()> {
         workers: 0,
         ..Default::default()
     })?;
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL CHECK (v >= 0))")?;
+    db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT NOT NULL CHECK (v >= 0))")?;
 
     let mut conn = db.connect();
 
@@ -266,7 +266,7 @@ fn embedded_quoted_savepoint_case_identity_row_and_column() -> rizzdb::Result<()
         for layout in ["row", "column"] {
             let t = format!("emb_sp_{layout}");
             db.execute(&format!(
-                "CREATE TABLE {t} (id INT PRIMARY KEY) WITH (storage = '{layout}')"
+                "CREATE TABLE {t} (id BIGINT PRIMARY KEY) WITH (storage = '{layout}')"
             ))?;
 
             // Distinct quoted names "A" and "a", plus escaped quote.
@@ -340,7 +340,7 @@ fn embedded_insert_returning_error_rolls_back_in_open_transaction() -> rizzdb::R
     for layout in ["row", "column"] {
         let t = format!("ins_ret_atom_{layout}");
         db.execute(&format!(
-            "CREATE TABLE {t} (id INT PRIMARY KEY, v INT NOT NULL) WITH (storage = '{layout}')"
+            "CREATE TABLE {t} (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) WITH (storage = '{layout}')"
         ))?;
 
         conn.begin()?;
@@ -411,7 +411,7 @@ fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizz
         for (layout, with_clause) in [("row", ""), ("column", " WITH (storage = 'column')")] {
             let t = format!("emb_t_{layout}");
             conn.execute(&format!(
-                "CREATE TABLE {t} (id INT PRIMARY KEY, v INT){with_clause}"
+                "CREATE TABLE {t} (id BIGINT PRIMARY KEY, v BIGINT){with_clause}"
             ))?;
             conn.execute(&format!("INSERT INTO {t} VALUES (1, 10)"))?;
 
@@ -430,14 +430,16 @@ fn embedded_connection_transactional_ddl_rollback_savepoint_and_commit() -> rizz
             let t3 = format!("emb_t3_{layout}");
             conn.execute("BEGIN")?;
             conn.execute(&format!(
-                "CREATE TABLE {t2} (id INT PRIMARY KEY, v INT){with_clause}"
+                "CREATE TABLE {t2} (id BIGINT PRIMARY KEY, v BIGINT){with_clause}"
             ))?;
             conn.execute(&format!("INSERT INTO {t2} VALUES (10, 100)"))?;
             conn.execute("SAVEPOINT s1")?;
             conn.execute(&format!(
-                "CREATE TABLE {t3} (id INT PRIMARY KEY){with_clause}"
+                "CREATE TABLE {t3} (id BIGINT PRIMARY KEY){with_clause}"
             ))?;
-            conn.execute(&format!("ALTER TABLE {t2} ADD COLUMN extra INT DEFAULT 5"))?;
+            conn.execute(&format!(
+                "ALTER TABLE {t2} ADD COLUMN extra BIGINT DEFAULT 5"
+            ))?;
             conn.execute(&format!("DROP TABLE {t}"))?;
             conn.execute("ROLLBACK TO SAVEPOINT s1")?;
             conn.execute("COMMIT")?;
