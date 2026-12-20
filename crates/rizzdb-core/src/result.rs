@@ -285,6 +285,15 @@ impl RowView<'_> {
         self.batch.column(c).get(self.index)
     }
 
+    /// The data type of output column `c`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `c` is out of bounds.
+    pub fn column_type(&self, c: usize) -> DataType {
+        self.batch.column(c).data_type()
+    }
+
     /// The row's values (one `Vec`).
     pub fn to_vec(&self) -> Vec<Value> {
         (0..self.len()).map(|c| self.get(c)).collect()

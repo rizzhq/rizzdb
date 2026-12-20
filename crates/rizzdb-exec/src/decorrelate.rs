@@ -55,7 +55,7 @@ fn nested(e: &mut TypedExpr, next: &mut usize) {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => rewrite(subquery, next),
+        | TypedExpr::ArraySubquery { subquery, .. } => rewrite(subquery, next),
         _ => {}
     }
     e.for_each_child_mut(|c| nested(c, next));
@@ -268,7 +268,7 @@ fn escapes(e: &TypedExpr, n: u16) -> bool {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => out |= select_escapes(subquery, n + 1),
+        | TypedExpr::ArraySubquery { subquery, .. } => out |= select_escapes(subquery, n + 1),
         _ => {}
     });
     out

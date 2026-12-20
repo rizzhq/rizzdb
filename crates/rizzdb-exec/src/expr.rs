@@ -266,7 +266,7 @@ pub fn eval_row(
                 None => Ok(Value::Null),
             }
         }
-        TypedExpr::Func { name, args, .. } => {
+        TypedExpr::Func { name, args, ty } => {
             if name == "COALESCE" {
                 if args.is_empty() {
                     return Err(invalid("COALESCE requires at least 1 argument"));
@@ -282,6 +282,57 @@ pub fn eval_row(
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(eval_row(a, row, outer_rows, env)?);
+            }
+            if name == "PG_ARRAY"
+                && args
+                    .iter()
+                    .any(|a| a.describe_data_type().is_some_and(DataType::is_array))
+            {
+                let mut out = String::from("{");
+                for (idx, v) in vals.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    match v {
+                        Value::Text(s) => out.push_str(s),
+                        Value::Null => {
+                            return Err(invalid(
+                                "multidimensional arrays must have array expressions with matching dimensions",
+                            ));
+                        }
+                        other => {
+                            return Err(invalid(format!(
+                                "cannot mix array and scalar {:?} in ARRAY constructor",
+                                value_data_type(other)
+                            )));
+                        }
+                    }
+                }
+                out.push('}');
+                let parsed = rizzdb_core::array::parse_pg_array(&out).map_err(|_| {
+                    invalid(
+                        "multidimensional arrays must have array expressions with matching dimensions",
+                    )
+                })?;
+                return Ok(Value::text(&parsed.format_pg_text()));
+            }
+            if name == "PG_ARRAY_INDEX" {
+                if vals.len() != 2 {
+                    return Err(invalid("array subscript requires 2 operands"));
+                }
+                let (Value::Text(raw), Some(i)) = (&vals[0], vals[1].as_i64()) else {
+                    return Ok(Value::Null);
+                };
+                let Ok(idx) = i32::try_from(i) else {
+                    return Ok(Value::Null);
+                };
+                let elem_dt = args
+                    .first()
+                    .and_then(TypedExpr::describe_data_type)
+                    .and_then(DataType::array_elem)
+                    .or_else(|| ty.as_data_type())
+                    .unwrap_or(DataType::Text);
+                return rizzdb_core::array::array_subscript_1d(raw, elem_dt, idx);
             }
             if let Some(hook) = env.catalog_funcs
                 && let Some(out) = hook(name, &vals)

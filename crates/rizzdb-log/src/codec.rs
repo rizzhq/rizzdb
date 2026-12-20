@@ -970,7 +970,7 @@ fn push_walked_value(
             return Ok(0);
         }
         Some(4) if rest >= 5 => {
-            if expected_type != DataType::Text {
+            if !matches!(expected_type, DataType::Text | DataType::Array(_)) {
                 return Err(format!(
                     "row slot Text does not match column type {expected_type:?}"
                 ));
@@ -1176,7 +1176,7 @@ pub fn eval_walked_row_filters_with_blobs(
             Some(4) if rest >= 5 => {
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
-                    if expected != DataType::Text {
+                    if !matches!(expected, DataType::Text | DataType::Array(_)) {
                         return Err(format!(
                             "row slot Text does not match column type {expected:?}"
                         ));
@@ -1338,6 +1338,10 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
         DataType::Int16 => w.u8(9),
         DataType::Int32 => w.u8(10),
         DataType::Float32 => w.u8(11),
+        DataType::Array(elem) => {
+            w.u8(12);
+            put_data_type(w, elem.to_data_type());
+        }
     }
 }
 
@@ -1363,6 +1367,11 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         9 => DataType::Int16,
         10 => DataType::Int32,
         11 => DataType::Float32,
+        12 => {
+            let elem = get_data_type(r)?;
+            DataType::array_of(elem)
+                .ok_or_else(|| format!("nested or unsupported array element type {elem:?}"))?
+        }
         t => return Err(format!("invalid data type tag {t}")),
     })
 }

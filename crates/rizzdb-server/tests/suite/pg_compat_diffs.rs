@@ -243,9 +243,9 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(cell(&r, 0, 0), r#"{"a":3,"b":1}"#);
     assert_eq!(cell(&r, 0, 1), "t");
 
-    // DIFF-08 (tracked for native SQL ARRAY): ARRAY(SELECT int_col) currently sends text OID 25.
+    // DIFF-08 (closed): ARRAY(SELECT int_col) sends native int4[] OID 1007.
     let r = c.exec_ok("SELECT ARRAY(SELECT i FROM d_num ORDER BY id)");
-    assert_eq!(r.cols[0].1, 25);
+    assert_eq!(r.cols[0].1, 1007);
     assert_eq!(cell(&r, 0, 0), "{100,200}");
 
     // DIFF-10 (closed): PG 16+ radix integer literals, `_` separators, and `E'...'` strings.
@@ -355,4 +355,184 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(cell(&r, 0, 1), "r");
 
     handle.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_native_array_binary_roundtrip_and_wal_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        ..ServerConfig::default()
+    };
+
+    // 1. Create a table with 1D and 2D array columns and insert via text & binary extended protocol.
+    {
+        let db = Database::create(dir.path()).unwrap();
+        let handle = Server::start(db, cfg.clone()).unwrap();
+        let mut c = PgClient::connect(handle.local_addr());
+        c.exec_ok("CREATE TABLE arr_persist (id INT PRIMARY KEY, nums INT[], grid TEXT[][])");
+
+        // Binary-encode 1D int4[] {10, NULL, 30} and 2D text[][] {{"a,b","c"},{"d",NULL}}.
+        let mut bin_nums = Vec::new();
+        rizzdb_core::array::encode_pg_binary_array(
+            "{10,NULL,30}",
+            rizzdb_core::DataType::Int32,
+            &mut bin_nums,
+        )
+        .unwrap();
+        let mut bin_grid = Vec::new();
+        rizzdb_core::array::encode_pg_binary_array(
+            r#"{{"a,b","c"},{"d",NULL}}"#,
+            rizzdb_core::DataType::Text,
+            &mut bin_grid,
+        )
+        .unwrap();
+
+        // Parse + Bind (binary params) + Execute + Sync.
+        let mut parse = Vec::new();
+        parse.push(0); // unnamed stmt
+        parse.extend_from_slice(b"INSERT INTO arr_persist VALUES (1, $1, $2)\0");
+        parse.extend_from_slice(&2i16.to_be_bytes());
+        parse.extend_from_slice(&1007i32.to_be_bytes()); // _int4
+        parse.extend_from_slice(&1009i32.to_be_bytes()); // _text
+        let mut msg = vec![b'P'];
+        msg.extend_from_slice(&((parse.len() + 4) as u32).to_be_bytes());
+        msg.extend_from_slice(&parse);
+        c.stream.write_all(&msg).unwrap();
+
+        let mut bind = Vec::new();
+        bind.push(0); // portal
+        bind.push(0); // stmt
+        bind.extend_from_slice(&2i16.to_be_bytes()); // 2 param format codes
+        bind.extend_from_slice(&1i16.to_be_bytes()); // binary
+        bind.extend_from_slice(&1i16.to_be_bytes()); // binary
+        bind.extend_from_slice(&2i16.to_be_bytes()); // 2 param values
+        bind.extend_from_slice(&(bin_nums.len() as i32).to_be_bytes());
+        bind.extend_from_slice(&bin_nums);
+        bind.extend_from_slice(&(bin_grid.len() as i32).to_be_bytes());
+        bind.extend_from_slice(&bin_grid);
+        bind.extend_from_slice(&0i16.to_be_bytes()); // default text result formats
+        let mut bmsg = vec![b'B'];
+        bmsg.extend_from_slice(&((bind.len() + 4) as u32).to_be_bytes());
+        bmsg.extend_from_slice(&bind);
+        c.stream.write_all(&bmsg).unwrap();
+
+        let mut emsg = vec![b'E'];
+        emsg.extend_from_slice(&9u32.to_be_bytes());
+        emsg.push(0);
+        emsg.extend_from_slice(&0i32.to_be_bytes());
+        c.stream.write_all(&emsg).unwrap();
+        c.stream.write_all(&[b'S', 0, 0, 0, 4]).unwrap();
+        c.stream.flush().unwrap();
+
+        // Drain until ReadyForQuery.
+        loop {
+            let mut hdr = [0u8; 5];
+            c.stream.read_exact(&mut hdr).unwrap();
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; len];
+            c.stream.read_exact(&mut body).unwrap();
+            assert_ne!(
+                hdr[0],
+                b'E',
+                "unexpected wire error: {:?}",
+                String::from_utf8_lossy(&body)
+            );
+            if hdr[0] == b'Z' {
+                break;
+            }
+        }
+
+        // Request binary result format for SELECT nums, grid.
+        let mut parse2 = Vec::new();
+        parse2.push(0);
+        parse2.extend_from_slice(b"SELECT nums, grid FROM arr_persist WHERE id = 1\0");
+        parse2.extend_from_slice(&0i16.to_be_bytes());
+        let mut p2 = vec![b'P'];
+        p2.extend_from_slice(&((parse2.len() + 4) as u32).to_be_bytes());
+        p2.extend_from_slice(&parse2);
+        c.stream.write_all(&p2).unwrap();
+
+        let mut bind2 = Vec::new();
+        bind2.push(0);
+        bind2.push(0);
+        bind2.extend_from_slice(&0i16.to_be_bytes()); // 0 param formats
+        bind2.extend_from_slice(&0i16.to_be_bytes()); // 0 params
+        bind2.extend_from_slice(&2i16.to_be_bytes()); // 2 result format codes
+        bind2.extend_from_slice(&1i16.to_be_bytes()); // binary
+        bind2.extend_from_slice(&1i16.to_be_bytes()); // binary
+        let mut b2 = vec![b'B'];
+        b2.extend_from_slice(&((bind2.len() + 4) as u32).to_be_bytes());
+        b2.extend_from_slice(&bind2);
+        c.stream.write_all(&b2).unwrap();
+        c.stream.write_all(&emsg).unwrap();
+        c.stream.write_all(&[b'S', 0, 0, 0, 4]).unwrap();
+        c.stream.flush().unwrap();
+
+        let mut raw_cells: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            c.stream.read_exact(&mut hdr).unwrap();
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+            let mut body = vec![0u8; len];
+            c.stream.read_exact(&mut body).unwrap();
+            assert_ne!(
+                hdr[0],
+                b'E',
+                "unexpected wire error: {:?}",
+                String::from_utf8_lossy(&body)
+            );
+            if hdr[0] == b'D' {
+                let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2usize;
+                for _ in 0..ncols {
+                    let flen = i32::from_be_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    raw_cells.push(body[pos..pos + flen].to_vec());
+                    pos += flen;
+                }
+            } else if hdr[0] == b'Z' {
+                break;
+            }
+        }
+        assert_eq!(raw_cells.len(), 2);
+        assert_eq!(
+            rizzdb_core::array::decode_pg_binary_array(
+                &raw_cells[0],
+                Some(rizzdb_core::DataType::Int32)
+            )
+            .unwrap(),
+            "{10,NULL,30}"
+        );
+        assert_eq!(
+            rizzdb_core::array::decode_pg_binary_array(
+                &raw_cells[1],
+                Some(rizzdb_core::DataType::Text)
+            )
+            .unwrap(),
+            r#"{{"a,b",c},{d,NULL}}"#
+        );
+
+        handle.shutdown().unwrap();
+    }
+
+    // 2. Reopen database from WAL and verify array column types (OIDs 1007 & 1009) and data survive.
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let handle = Server::start(db, cfg).unwrap();
+        let mut c = PgClient::connect(handle.local_addr());
+        let r = c.exec_ok("SELECT nums, grid, pg_typeof(nums), pg_typeof(grid) FROM arr_persist");
+        assert_eq!(r.cols[0].1, 1007);
+        assert_eq!(r.cols[1].1, 1009);
+        assert_eq!(cell(&r, 0, 0), "{10,NULL,30}");
+        assert_eq!(cell(&r, 0, 1), r#"{{"a,b",c},{d,NULL}}"#);
+        assert_eq!(cell(&r, 0, 2), "integer[]");
+        assert_eq!(cell(&r, 0, 3), "text[]");
+        handle.shutdown().unwrap();
+    }
 }

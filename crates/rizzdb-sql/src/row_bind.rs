@@ -411,7 +411,7 @@ fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
         TypedExpr::Column(b) if b.depth == target_depth => out.push(b.slot.0),
         TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::Exists { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => {
+        | TypedExpr::ArraySubquery { subquery, .. } => {
             collect_select_slots(subquery, target_depth + 1, out);
         }
         TypedExpr::InSubquery { expr, subquery, .. } => {
@@ -488,7 +488,7 @@ fn remap_slots_at(e: &mut TypedExpr, target_depth: u16, used: &[usize]) {
         }
         TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::Exists { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => {
+        | TypedExpr::ArraySubquery { subquery, .. } => {
             remap_select_slots(subquery, target_depth + 1, used);
         }
         TypedExpr::InSubquery { expr, subquery, .. } => {

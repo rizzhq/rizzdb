@@ -83,6 +83,85 @@ pub enum DataType {
     Timestamp,
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes,
+    /// PostgreSQL-compatible array (1D or multi-dimensional; dimensions stored in value/wire
+    /// representation, matching PostgreSQL's single array type OID per element type).
+    Array(ArrayElemType),
+}
+
+/// Scalar element type of a [`DataType::Array`] column or expression (`Copy`, keeping [`DataType`]
+/// `Copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArrayElemType {
+    /// `int2[]`
+    Int16,
+    /// `int4[]`
+    Int32,
+    /// `int8[]`
+    Int64,
+    /// `float4[]`
+    Float32,
+    /// `float8[]`
+    Float64,
+    /// `bool[]`
+    Bool,
+    /// `text[]` / `varchar[]`
+    Text,
+    /// `json[]`
+    Json,
+    /// `numeric(p, s)[]`
+    Decimal {
+        /// Total number of decimal digits.
+        precision: u8,
+        /// Digits after the decimal point.
+        scale: u8,
+    },
+    /// `date[]`
+    Date,
+    /// `timestamp[]`
+    Timestamp,
+    /// `bytea[]`
+    Bytes,
+}
+
+impl ArrayElemType {
+    /// Converts a scalar [`DataType`] to an [`ArrayElemType`], or `None` if already an array.
+    #[inline]
+    pub const fn from_data_type(dt: DataType) -> Option<Self> {
+        match dt {
+            DataType::Int16 => Some(Self::Int16),
+            DataType::Int32 => Some(Self::Int32),
+            DataType::Int64 => Some(Self::Int64),
+            DataType::Float32 => Some(Self::Float32),
+            DataType::Float64 => Some(Self::Float64),
+            DataType::Bool => Some(Self::Bool),
+            DataType::Text => Some(Self::Text),
+            DataType::Json => Some(Self::Json),
+            DataType::Decimal { precision, scale } => Some(Self::Decimal { precision, scale }),
+            DataType::Date => Some(Self::Date),
+            DataType::Timestamp => Some(Self::Timestamp),
+            DataType::Bytes => Some(Self::Bytes),
+            DataType::Array(_) => None,
+        }
+    }
+
+    /// Converts this element type back to its scalar [`DataType`].
+    #[inline]
+    pub const fn to_data_type(self) -> DataType {
+        match self {
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Bool => DataType::Bool,
+            Self::Text => DataType::Text,
+            Self::Json => DataType::Json,
+            Self::Decimal { precision, scale } => DataType::Decimal { precision, scale },
+            Self::Date => DataType::Date,
+            Self::Timestamp => DataType::Timestamp,
+            Self::Bytes => DataType::Bytes,
+        }
+    }
 }
 
 /// The physical type of a data type (ADR-0026 decision 2): what storage, kernels and the key
@@ -1873,6 +1952,34 @@ const fn widened_decimal_precision(p: u8) -> u8 {
 }
 
 impl DataType {
+    /// Constructs `DataType::Array` for scalar element type `elem` (idempotent if already an array,
+    /// matching PostgreSQL's single array type per scalar element type).
+    #[inline]
+    pub const fn array_of(elem: DataType) -> Option<DataType> {
+        match elem {
+            DataType::Array(e) => Some(DataType::Array(e)),
+            other => match ArrayElemType::from_data_type(other) {
+                Some(e) => Some(DataType::Array(e)),
+                None => None,
+            },
+        }
+    }
+
+    /// Scalar element [`DataType`] if this is a [`DataType::Array`].
+    #[inline]
+    pub const fn array_elem(self) -> Option<DataType> {
+        match self {
+            DataType::Array(e) => Some(e.to_data_type()),
+            _ => None,
+        }
+    }
+
+    /// Whether this type is a [`DataType::Array`].
+    #[inline]
+    pub const fn is_array(self) -> bool {
+        matches!(self, DataType::Array(_))
+    }
+
     /// Whether this type is a calendar/clock temporal type (`Date` or `Timestamp`).
     #[inline]
     pub const fn is_temporal(self) -> bool {
@@ -1895,7 +2002,7 @@ impl DataType {
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
-            DataType::Text => PhysicalType::Text,
+            DataType::Text | DataType::Array(_) => PhysicalType::Text,
             DataType::Json => PhysicalType::Json,
             DataType::Bytes => PhysicalType::Bytes,
         }
@@ -1947,7 +2054,7 @@ impl DataType {
             DataType::Float32 => TypeKind::Float32,
             DataType::Float64 => TypeKind::Float64,
             DataType::Bool => TypeKind::Bool,
-            DataType::Text => TypeKind::Text,
+            DataType::Text | DataType::Array(_) => TypeKind::Text,
             DataType::Json => TypeKind::Json,
             DataType::Decimal { .. } => TypeKind::Decimal,
             DataType::Date => TypeKind::Date,
@@ -1973,6 +2080,20 @@ impl DataType {
             DataType::Decimal { .. } => "numeric",
             DataType::Date => "date",
             DataType::Timestamp => "timestamp",
+            DataType::Array(elem) => match elem {
+                ArrayElemType::Bool => "_bool",
+                ArrayElemType::Int16 => "_int2",
+                ArrayElemType::Int32 => "_int4",
+                ArrayElemType::Int64 => "_int8",
+                ArrayElemType::Float32 => "_float4",
+                ArrayElemType::Float64 => "_float8",
+                ArrayElemType::Text => "_text",
+                ArrayElemType::Bytes => "_bytea",
+                ArrayElemType::Json => "_json",
+                ArrayElemType::Decimal { .. } => "_numeric",
+                ArrayElemType::Date => "_date",
+                ArrayElemType::Timestamp => "_timestamp",
+            },
         }
     }
 
@@ -1998,6 +2119,9 @@ impl DataType {
     pub fn is_valid(self) -> bool {
         match self {
             DataType::Decimal { precision, scale } => DataType::decimal(precision, scale).is_ok(),
+            DataType::Array(ArrayElemType::Decimal { precision, scale }) => {
+                DataType::decimal(precision, scale).is_ok()
+            }
             _ => true,
         }
     }
@@ -2015,7 +2139,7 @@ impl DataType {
             | (DataType::Float32, Value::Float32(_))
             | (DataType::Float64, Value::Float64(_))
             | (DataType::Bool, Value::Bool(_))
-            | (DataType::Text, Value::Text(_))
+            | (DataType::Text | DataType::Array(_), Value::Text(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Date, Value::Date(_))
             | (DataType::Timestamp, Value::Timestamp(_))
@@ -2034,7 +2158,11 @@ impl DataType {
     pub fn is_key_type(self) -> bool {
         !matches!(
             self,
-            DataType::Float32 | DataType::Float64 | DataType::Json | DataType::Bytes
+            DataType::Float32
+                | DataType::Float64
+                | DataType::Json
+                | DataType::Bytes
+                | DataType::Array(_)
         )
     }
 
@@ -2132,6 +2260,10 @@ impl DataType {
             return Some(self);
         }
         match (self, other) {
+            (DataType::Array(a), DataType::Array(b)) => {
+                let common = a.to_data_type().common_type(b.to_data_type())?;
+                DataType::array_of(common)
+            }
             (DataType::Int16, DataType::Int32) | (DataType::Int32, DataType::Int16) => {
                 Some(DataType::Int32)
             }
@@ -2596,6 +2728,10 @@ impl DataType {
                 }
                 Value::bytes(out)
             }
+            DataType::Array(elem) => {
+                let canonical = crate::array::canonicalize_pg_array(text, elem.to_data_type())?;
+                Value::text(&canonical)
+            }
         })
     }
 
@@ -2900,6 +3036,20 @@ impl DataType {
             Self::Date => 1082,           // DATEOID
             Self::Timestamp => 1114,      // TIMESTAMPOID
             Self::Decimal { .. } => 1700, // NUMERICOID
+            Self::Array(elem) => match elem {
+                ArrayElemType::Bool => 1000,           // _bool
+                ArrayElemType::Bytes => 1001,          // _bytea
+                ArrayElemType::Int16 => 1005,          // _int2
+                ArrayElemType::Int32 => 1007,          // _int4
+                ArrayElemType::Text => 1009,           // _text
+                ArrayElemType::Int64 => 1016,          // _int8
+                ArrayElemType::Float32 => 1021,        // _float4
+                ArrayElemType::Float64 => 1022,        // _float8
+                ArrayElemType::Timestamp => 1115,      // _timestamp
+                ArrayElemType::Date => 1182,           // _date
+                ArrayElemType::Decimal { .. } => 1231, // _numeric
+                ArrayElemType::Json => 199,            // _json
+            },
         }
     }
 
@@ -2910,13 +3060,30 @@ impl DataType {
             17 => Some(Self::Bytes),
             20 | 26 => Some(Self::Int64),
             21 => Some(Self::Int16),
+            22 => Some(Self::Array(ArrayElemType::Int16)), // int2vector
             23 => Some(Self::Int32),
             19 | 25 | 1042 | 1043 | 2205 | 2206 | 2950 => Some(Self::Text),
+            30 => Some(Self::Array(ArrayElemType::Int64)), // oidvector
             114 | 3802 => Some(Self::Json),
+            199 | 3807 => Some(Self::Array(ArrayElemType::Json)),
             700 => Some(Self::Float32),
             701 => Some(Self::Float64),
+            1000 => Some(Self::Array(ArrayElemType::Bool)),
+            1001 => Some(Self::Array(ArrayElemType::Bytes)),
+            1005 => Some(Self::Array(ArrayElemType::Int16)),
+            1007 => Some(Self::Array(ArrayElemType::Int32)),
+            1009 | 1014 | 1015 | 1003 | 2951 => Some(Self::Array(ArrayElemType::Text)),
+            1016 | 1028 => Some(Self::Array(ArrayElemType::Int64)),
+            1021 => Some(Self::Array(ArrayElemType::Float32)),
+            1022 => Some(Self::Array(ArrayElemType::Float64)),
             1082 => Some(Self::Date),
             1114 | 1184 => Some(Self::Timestamp),
+            1115 | 1185 => Some(Self::Array(ArrayElemType::Timestamp)),
+            1182 => Some(Self::Array(ArrayElemType::Date)),
+            1231 => Some(Self::Array(ArrayElemType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: 6,
+            })),
             1700 => Some(Self::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: 6,
@@ -2940,6 +3107,7 @@ impl DataType {
             Self::Date => "date",
             Self::Timestamp => "timestamp",
             Self::Decimal { .. } => "numeric",
+            Self::Array(_) => self.pg_short_name(),
         }
     }
 
@@ -2958,6 +3126,7 @@ impl DataType {
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
             Self::Decimal { .. } => "numeric",
+            Self::Array(_) => "ARRAY",
         }
     }
 
@@ -3014,7 +3183,7 @@ impl DataType {
             | Self::Date
             | Self::Timestamp => "p",
             Self::Decimal { .. } => "m",
-            Self::Text | Self::Json | Self::Bytes => "x",
+            Self::Text | Self::Json | Self::Bytes | Self::Array(_) => "x",
         }
     }
 
@@ -3029,6 +3198,7 @@ impl DataType {
             | Self::Text
             | Self::Json
             | Self::Bytes
+            | Self::Array(_)
             | Self::Decimal { .. } => "i",
             Self::Int64 | Self::Float64 | Self::Timestamp => "d",
         }
@@ -3042,12 +3212,26 @@ impl DataType {
             19 => "name".to_owned(),
             20 => "bigint".to_owned(),
             21 => "smallint".to_owned(),
+            22 => "int2vector".to_owned(),
             23 => "integer".to_owned(),
             25 => "text".to_owned(),
             26 => "oid".to_owned(),
+            30 => "oidvector".to_owned(),
             114 => "json".to_owned(),
+            199 => "json[]".to_owned(),
             700 => "real".to_owned(),
             701 => "double precision".to_owned(),
+            1000 => "boolean[]".to_owned(),
+            1001 => "bytea[]".to_owned(),
+            1005 => "smallint[]".to_owned(),
+            1007 => "integer[]".to_owned(),
+            1009 => "text[]".to_owned(),
+            1014 => "character[]".to_owned(),
+            1015 => "character varying[]".to_owned(),
+            1016 => "bigint[]".to_owned(),
+            1021 => "real[]".to_owned(),
+            1022 => "double precision[]".to_owned(),
+            1028 => "oid[]".to_owned(),
             1042 => {
                 if typmod >= 4 {
                     format!("character({})", typmod - 4)
@@ -3064,7 +3248,11 @@ impl DataType {
             }
             1082 => "date".to_owned(),
             1114 => "timestamp without time zone".to_owned(),
+            1115 => "timestamp without time zone[]".to_owned(),
+            1182 => "date[]".to_owned(),
             1184 => "timestamp with time zone".to_owned(),
+            1185 => "timestamp with time zone[]".to_owned(),
+            1231 => "numeric[]".to_owned(),
             1700 => {
                 if typmod >= 4 {
                     let raw = typmod - 4;
@@ -3116,7 +3304,7 @@ impl DataType {
             Self::Int16 => 2,
             Self::Int32 | Self::Float32 | Self::Date => 4,
             Self::Int64 | Self::Float64 | Self::Timestamp => 8,
-            Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } => -1,
+            Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } | Self::Array(_) => -1,
         }
     }
 
@@ -3125,11 +3313,34 @@ impl DataType {
         true
     }
 
+    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning `false`
+    /// for `Value::Null`.
+    pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
+        if *val == Value::Null {
+            return false;
+        }
+        if let (Self::Array(elem), Value::Text(raw)) = (self, val) {
+            let start = out.len();
+            if crate::array::encode_pg_binary_array(raw, elem.to_data_type(), out).is_ok() {
+                return true;
+            }
+            out.truncate(start);
+        }
+        val.write_pg_binary(out)
+    }
+
     /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly.
     /// Returns `None` if `oid` is `0` (unspecified) or unrecognized.
     pub fn decode_pg_binary_oid(oid: i32, bytes: &[u8]) -> Option<Result<Value>> {
         const PG_EPOCH_DAYS_OFFSET: i32 = 10_957;
         const PG_EPOCH_MICROS_OFFSET: i64 = 946_684_800_000_000;
+
+        if let Some(Self::Array(elem)) = Self::from_pg_oid(oid) {
+            return Some(
+                crate::array::decode_pg_binary_array(bytes, Some(elem.to_data_type()))
+                    .map(|s| Value::text(&s)),
+            );
+        }
 
         Some(match oid {
             16 => {
@@ -3255,6 +3466,10 @@ impl DataType {
                 let s = std::str::from_utf8(bytes)
                     .map_err(|e| invalid_value(format!("invalid UTF-8 binary text: {e}")))?;
                 Ok(Value::text(s))
+            }
+            Self::Array(elem) => {
+                let s = crate::array::decode_pg_binary_array(bytes, Some(elem.to_data_type()))?;
+                Ok(Value::text(&s))
             }
             other => Err(invalid_value(format!(
                 "unsupported binary parameter length {} for {other:?}",
@@ -3583,7 +3798,7 @@ impl Value {
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
-            (DataType::Text, Physical::Text(s)) => Value::text(s),
+            (DataType::Text | DataType::Array(_), Physical::Text(s)) => Value::text(s),
             (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
             (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
             (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
@@ -3620,7 +3835,7 @@ impl Value {
             | (DataType::Float32, Physical::F32(_))
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
-            | (DataType::Text, Physical::Text(_))
+            | (DataType::Text | DataType::Array(_), Physical::Text(_))
             | (DataType::Json, Physical::Json(_))
             | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
             _ => return None,

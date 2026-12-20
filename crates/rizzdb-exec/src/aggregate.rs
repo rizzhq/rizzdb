@@ -25,6 +25,16 @@ use crate::storage::Storage;
 /// Bytes counted per group besides its key and states.
 const GROUP_BYTES: usize = 96;
 
+/// The input positions of one aggregate's argument, `STRING_AGG` delimiter, `FILTER` predicate,
+/// and intra-aggregate `ORDER BY` expressions.
+#[derive(Clone, Debug)]
+struct AggArgs {
+    arg: Option<usize>,
+    delim: Option<usize>,
+    filter: Option<usize>,
+    order: Vec<usize>,
+}
+
 /// The aggregation a plan's rows come from.
 #[derive(Clone, Debug)]
 pub(crate) struct Aggregate {
@@ -32,8 +42,8 @@ pub(crate) struct Aggregate {
     input: SelectPlan,
     groups: usize,
     aggs: Vec<PlanAgg>,
-    /// The input position of each aggregate's argument, `STRING_AGG` delimiter, and `FILTER` predicate.
-    args: Vec<(Option<usize>, Option<usize>, Option<usize>)>,
+    /// The input positions for each aggregate.
+    args: Vec<AggArgs>,
     /// Types of the aggregate row.
     types: Vec<DataType>,
     /// The column kernels' form of the aggregation, when every aggregate is one they fold.
@@ -70,20 +80,44 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
     let mut args = Vec::with_capacity(ap.aggs.len());
     let push = |e: &TypedExpr, inputs: &mut Vec<TypedExpr>| {
         inputs.push(e.clone());
-        Some(inputs.len() - 1)
+        inputs.len() - 1
     };
     for a in &ap.aggs {
         args.push(match a {
-            PlanAgg::Std(_, None, flt) => {
-                (None, None, flt.as_ref().and_then(|f| push(f, &mut inputs)))
+            PlanAgg::Std(_, arg, flt, order_by) => {
+                let arg_pos = arg.as_ref().map(|e| push(e, &mut inputs));
+                let flt_pos = flt.as_ref().map(|f| push(f, &mut inputs));
+                let order: Vec<usize> = order_by
+                    .iter()
+                    .map(|o| push(&o.expr, &mut inputs))
+                    .collect();
+                AggArgs {
+                    arg: arg_pos,
+                    delim: None,
+                    filter: flt_pos,
+                    order,
+                }
             }
-            PlanAgg::Std(_, Some(e), flt) => (
-                push(e, &mut inputs),
-                None,
-                flt.as_ref().and_then(|f| push(f, &mut inputs)),
-            ),
-            PlanAgg::StringAgg { expr, delim, .. } => {
-                (push(expr, &mut inputs), push(delim, &mut inputs), None)
+            PlanAgg::StringAgg {
+                expr,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
+                let arg_pos = Some(push(expr, &mut inputs));
+                let delim_pos = Some(push(delim, &mut inputs));
+                let flt_pos = filter.as_ref().map(|f| push(f, &mut inputs));
+                let order: Vec<usize> = order_by
+                    .iter()
+                    .map(|o| push(&o.expr, &mut inputs))
+                    .collect();
+                AggArgs {
+                    arg: arg_pos,
+                    delim: delim_pos,
+                    filter: flt_pos,
+                    order,
+                }
             }
         });
     }
@@ -146,41 +180,57 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
 }
 
 /// The aggregation as the column kernels take it: keys and arguments at their input
-/// positions, `None` for a `STRING_AGG`, a filtered aggregate, a `Json` key, or a result type
-/// the kernels name differently.
+/// positions, `None` for `STRING_AGG`/`ARRAY_AGG`/`BOOL_AND`/`BOOL_OR`, a filtered or ordered
+/// aggregate, a `Json` key, or a result type the kernels name differently.
 fn kernel_query(
     inputs: &[(String, DataType)],
     groups: usize,
     aggs: &[PlanAgg],
-    args: &[(Option<usize>, Option<usize>, Option<usize>)],
+    args: &[AggArgs],
     types: &[DataType],
 ) -> Option<BoundQuery> {
+    use rizzdb_core::ast::AggFunc;
     let col = |i: usize| u16::try_from(i).ok().map(ColumnId::new);
     if inputs[..groups].iter().any(|(_, t)| *t == DataType::Json) {
         return None;
     }
     let mut bound = Vec::with_capacity(aggs.len());
-    for ((a, (arg, _, flt)), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
-        if flt.is_some() {
+    for ((a, arg_pos), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
+        if arg_pos.filter.is_some() || !arg_pos.order.is_empty() {
             return None;
         }
-        let PlanAgg::Std(func, _, None) = a else {
+        let PlanAgg::Std(func, _, None, order_by) = a else {
             return None;
         };
-        let agg = match arg {
+        if !order_by.is_empty()
+            || !matches!(
+                func,
+                AggFunc::Count
+                    | AggFunc::CountDistinct
+                    | AggFunc::Sum
+                    | AggFunc::SumDistinct
+                    | AggFunc::Avg
+                    | AggFunc::AvgDistinct
+                    | AggFunc::Min
+                    | AggFunc::Max
+            )
+        {
+            return None;
+        }
+        let agg = match arg_pos.arg {
             None => BoundAgg {
                 func: *func,
                 column: None,
                 input: DataType::Int64,
             },
             Some(i) => {
-                let input = inputs[*i].1;
+                let input = inputs[i].1;
                 if func.output_type(input) != Some(*ty) {
                     return None;
                 }
                 BoundAgg {
                     func: *func,
-                    column: Some(col(*i)?),
+                    column: Some(col(i)?),
                     input,
                 }
             }
@@ -229,18 +279,33 @@ impl Aggregate {
             .aggs
             .iter()
             .zip(&self.args)
-            .map(|(a, (arg, _, _))| {
-                let arg = arg.map_or_else(|| "*".to_owned(), |i| input[i].clone());
+            .map(|(a, ap)| {
+                let arg = ap.arg.map_or_else(|| "*".to_owned(), |i| input[i].clone());
                 match a {
-                    PlanAgg::Std(f, _, flt) => {
-                        let base = format!("{}({arg})", format!("{f:?}").to_uppercase());
+                    PlanAgg::Std(f, _, flt, obs) => {
+                        let ord = if obs.is_empty() { "" } else { " ORDER BY ..." };
+                        let base = format!("{}({arg}{ord})", format!("{f:?}").to_uppercase());
                         if flt.is_some() {
                             format!("{base} FILTER")
                         } else {
                             base
                         }
                     }
-                    PlanAgg::StringAgg { .. } => format!("STRING_AGG({arg})"),
+                    PlanAgg::StringAgg {
+                        filter, order_by, ..
+                    } => {
+                        let ord = if order_by.is_empty() {
+                            ""
+                        } else {
+                            " ORDER BY ..."
+                        };
+                        let base = format!("STRING_AGG({arg}{ord})");
+                        if filter.is_some() {
+                            format!("{base} FILTER")
+                        } else {
+                            base
+                        }
+                    }
                 }
             })
             .collect();
@@ -251,12 +316,12 @@ impl Aggregate {
                 .iter()
                 .zip(&self.aggs)
                 .zip(&self.args)
-                .map(|((e, a), (arg, _, _))| {
+                .map(|((e, a), ap)| {
                     let f = match a {
-                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Max, _, _) => "max",
+                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Max, _, _, _) => "max",
                         _ => "min",
                     };
-                    let col = arg.map_or_else(String::new, |i| input[i].clone());
+                    let col = ap.arg.map_or_else(String::new, |i| input[i].clone());
                     format!("{f}({col}) <- {}", e.source(&def, &indexes))
                 })
                 .collect();
@@ -350,19 +415,19 @@ impl Aggregate {
             return Ok(None);
         }
         let mut wanted = Vec::with_capacity(self.aggs.len());
-        for (a, (arg, _, flt)) in self.aggs.iter().zip(&self.args) {
-            if flt.is_some() {
+        for (a, ap) in self.aggs.iter().zip(&self.args) {
+            if ap.filter.is_some() || !ap.order.is_empty() {
                 return Ok(None);
             }
             let max = match a {
-                PlanAgg::Std(AggFunc::Min, Some(_), None) => false,
-                PlanAgg::Std(AggFunc::Max, Some(_), None) => true,
+                PlanAgg::Std(AggFunc::Min, Some(_), None, obs) if obs.is_empty() => false,
+                PlanAgg::Std(AggFunc::Max, Some(_), None, obs) if obs.is_empty() => true,
                 _ => return Ok(None),
             };
-            let Some(pos) = arg else {
+            let Some(pos) = ap.arg else {
                 return Ok(None);
             };
-            wanted.push((*pos, max));
+            wanted.push((pos, max));
         }
         self.input.extremes(&wanted, env, storage)
     }
@@ -395,7 +460,7 @@ impl Aggregate {
         let star = |a: &PlanAgg| {
             matches!(
                 a,
-                PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None, None)
+                PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None, None, obs) if obs.is_empty()
             )
         };
         self.groups == 0 && !self.aggs.is_empty() && self.aggs.iter().all(star)
@@ -532,21 +597,25 @@ impl Aggregate {
                         held: &mut held,
                         hit: false,
                     };
-                    for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.args) {
-                        if let Some(fp) = flt
-                            && cols[*fp].get(i) != Value::Bool(true)
+                    for (state, ap) in groups[gid].1.iter_mut().zip(&self.args) {
+                        if let Some(fp) = ap.filter
+                            && cols[fp].get(i) != Value::Bool(true)
                         {
                             continue;
                         }
-                        let res = match (a, d) {
+                        let keys: Vec<Value> = ap.order.iter().map(|&op| cols[op].get(i)).collect();
+                        let res = match (ap.arg, ap.delim) {
                             (None, _) => {
                                 state.push_star();
                                 Ok(())
                             }
-                            (Some(a), None) => state.push(cols[*a].get(i), &mut soft),
-                            (Some(a), Some(d)) => {
-                                state.push_string_agg(cols[*a].get(i), cols[*d].get(i), &mut soft)
-                            }
+                            (Some(a), None) => state.push_ordered(cols[a].get(i), keys, &mut soft),
+                            (Some(a), Some(d)) => state.push_string_agg_ordered(
+                                cols[a].get(i),
+                                cols[d].get(i),
+                                keys,
+                                &mut soft,
+                            ),
                         };
                         if let Err(e) = res {
                             if soft.hit {
@@ -556,19 +625,23 @@ impl Aggregate {
                         }
                     }
                 } else {
-                    for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.args) {
-                        if let Some(fp) = flt
-                            && cols[*fp].get(i) != Value::Bool(true)
+                    for (state, ap) in groups[gid].1.iter_mut().zip(&self.args) {
+                        if let Some(fp) = ap.filter
+                            && cols[fp].get(i) != Value::Bool(true)
                         {
                             continue;
                         }
-                        match (a, d) {
+                        let keys: Vec<Value> = ap.order.iter().map(|&op| cols[op].get(i)).collect();
+                        match (ap.arg, ap.delim) {
                             (None, _) => state.push_star(),
-                            (Some(a), None) => state.push(cols[*a].get(i), &mut held)?,
+                            (Some(a), None) => {
+                                state.push_ordered(cols[a].get(i), keys, &mut held)?
+                            }
                             (Some(a), Some(d)) => {
-                                state.push_string_agg(
-                                    cols[*a].get(i),
-                                    cols[*d].get(i),
+                                state.push_string_agg_ordered(
+                                    cols[a].get(i),
+                                    cols[d].get(i),
+                                    keys,
                                     &mut held,
                                 )?;
                             }
@@ -885,21 +958,25 @@ impl<'a> SpilledAggregateIter<'a> {
                 held: &mut held,
                 hit: false,
             };
-            for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.agg.args) {
-                if let Some(fp) = flt
-                    && row[*fp] != Value::Bool(true)
+            for (state, ap) in groups[gid].1.iter_mut().zip(&self.agg.args) {
+                if let Some(fp) = ap.filter
+                    && row[fp] != Value::Bool(true)
                 {
                     continue;
                 }
-                let res = match (a, d) {
+                let keys: Vec<Value> = ap.order.iter().map(|&op| row[op].clone()).collect();
+                let res = match (ap.arg, ap.delim) {
                     (None, _) => {
                         state.push_star();
                         Ok(())
                     }
-                    (Some(a), None) => state.push(row[*a].clone(), &mut soft),
-                    (Some(a), Some(d)) => {
-                        state.push_string_agg(row[*a].clone(), row[*d].clone(), &mut soft)
-                    }
+                    (Some(a), None) => state.push_ordered(row[a].clone(), keys, &mut soft),
+                    (Some(a), Some(d)) => state.push_string_agg_ordered(
+                        row[a].clone(),
+                        row[d].clone(),
+                        keys,
+                        &mut soft,
+                    ),
                 };
                 if let Err(e) = res {
                     if soft.hit {
@@ -950,7 +1027,7 @@ struct SortedAggIter<'a> {
     agg: &'a Aggregate,
     /// Sorted raw rows stream (for group discovery and all non-distinct aggregates).
     base: std::iter::Peekable<crate::spill::SortedRowIter<'a>>,
-    /// One sorted `(group_key..., arg_val[, delim_val])` stream per `DISTINCT` aggregate index.
+    /// One sorted `(group_key..., arg_val[, delim_val][, order_keys...])` stream per `DISTINCT` aggregate index.
     distinct_streams: Vec<(usize, std::iter::Peekable<crate::spill::SortedRowIter<'a>>)>,
     rc: &'a dyn rizzdb_core::ctx::Resources,
 }
@@ -962,7 +1039,7 @@ impl<'a> SortedAggIter<'a> {
         rc: &'a dyn rizzdb_core::ctx::Resources,
         storage: &'a dyn Storage,
     ) -> Result<Self> {
-        use rizzdb_core::ast::Order;
+        use rizzdb_core::ast::{AggFunc, Order};
         let key_sort: Vec<(usize, Order)> = (0..agg.groups).map(|i| (i, Order::Asc)).collect();
 
         // 1. Sort base raw rows by `group_key` alone, flushing to disk so subsequent DISTINCT
@@ -981,18 +1058,17 @@ impl<'a> SortedAggIter<'a> {
         }
         let base = base_sorter.finish_on_disk()?.peekable();
 
-        // 2. For each DISTINCT aggregate, sort `(group_key..., arg_val[, delim_val])` one at a
-        //    time so each sorter has the full budget and holds zero reservation bytes after finish.
+        // 2. For each DISTINCT aggregate, sort `(group_key..., arg_val[, delim_val][, order_keys...])`
+        //    one at a time so each sorter has the full budget and holds zero reservation bytes after finish.
         let mut distinct_streams = Vec::new();
-        for (agg_idx, (plan_agg, (arg_pos, delim_pos, flt_pos))) in
-            agg.aggs.iter().zip(&agg.args).enumerate()
-        {
+        for (agg_idx, (plan_agg, ap)) in agg.aggs.iter().zip(&agg.args).enumerate() {
             if !AggState::is_distinct_plan(plan_agg) {
                 continue;
             }
-            let Some(arg_col) = *arg_pos else {
+            let Some(arg_col) = ap.arg else {
                 continue;
             };
+            let keep_null = matches!(plan_agg, PlanAgg::Std(AggFunc::ArrayAggDistinct, ..));
             let mut dsort = key_sort.clone();
             dsort.push((agg.groups, Order::Asc));
             let mut dsorter = crate::spill::RunSorter::new(dsort, rc, storage);
@@ -1004,20 +1080,25 @@ impl<'a> SortedAggIter<'a> {
                         rc.check_cancel()?;
                     }
                     seen += 1;
-                    if let Some(fp) = flt_pos
-                        && row[*fp] != Value::Bool(true)
+                    if let Some(fp) = ap.filter
+                        && row[fp] != Value::Bool(true)
                     {
                         continue;
                     }
                     let val = &row[arg_col];
-                    if *val == Value::Null {
+                    if *val == Value::Null && !keep_null {
                         continue;
                     }
-                    let mut drow = Vec::with_capacity(agg.groups + 2);
+                    let mut drow = Vec::with_capacity(
+                        agg.groups + 1 + usize::from(ap.delim.is_some()) + ap.order.len(),
+                    );
                     drow.extend_from_slice(&row[..agg.groups]);
                     drow.push(val.clone());
-                    if let Some(dp) = delim_pos {
-                        drow.push(row[*dp].clone());
+                    if let Some(dp) = ap.delim {
+                        drow.push(row[dp].clone());
+                    }
+                    for &op in &ap.order {
+                        drow.push(row[op].clone());
                     }
                     dsorter.push(drow)?;
                 }
@@ -1051,7 +1132,7 @@ impl<'a> SortedAggIter<'a> {
 
         // Helper closure to fold non-distinct aggregates from one raw row.
         let mut fold_non_distinct = |row: &[Value], states: &mut [AggState]| -> Result<()> {
-            for ((plan_agg, state), (a, d, flt)) in self
+            for ((plan_agg, state), ap) in self
                 .agg
                 .aggs
                 .iter()
@@ -1061,16 +1142,22 @@ impl<'a> SortedAggIter<'a> {
                 if AggState::is_distinct_plan(plan_agg) {
                     continue;
                 }
-                if let Some(fp) = flt
-                    && row[*fp] != Value::Bool(true)
+                if let Some(fp) = ap.filter
+                    && row[fp] != Value::Bool(true)
                 {
                     continue;
                 }
-                match (a, d) {
+                let keys: Vec<Value> = ap.order.iter().map(|&op| row[op].clone()).collect();
+                match (ap.arg, ap.delim) {
                     (None, _) => state.push_star(),
-                    (Some(a), None) => state.push(row[*a].clone(), &mut held)?,
+                    (Some(a), None) => state.push_ordered(row[a].clone(), keys, &mut held)?,
                     (Some(a), Some(d)) => {
-                        state.push_string_agg(row[*a].clone(), row[*d].clone(), &mut held)?;
+                        state.push_string_agg_ordered(
+                            row[a].clone(),
+                            row[d].clone(),
+                            keys,
+                            &mut held,
+                        )?;
                     }
                 }
             }
@@ -1123,14 +1210,17 @@ impl<'a> SortedAggIter<'a> {
                             }
                             last_str = Some(s);
                             let delim = row.get(g + 1).cloned().unwrap_or(Value::Null);
-                            states[*agg_idx].push_string_agg(val, delim, &mut held)?;
+                            let keys: Vec<Value> = row.get(g + 2..).unwrap_or(&[]).to_vec();
+                            states[*agg_idx]
+                                .push_string_agg_ordered(val, delim, keys, &mut held)?;
                         } else {
                             let vk = SqlSetKey(val.clone());
                             if last_val.as_ref() == Some(&vk) {
                                 continue;
                             }
                             last_val = Some(vk);
-                            states[*agg_idx].push(val, &mut held)?;
+                            let keys: Vec<Value> = row.get(g + 1..).unwrap_or(&[]).to_vec();
+                            states[*agg_idx].push_ordered(val, keys, &mut held)?;
                         }
                     }
                     Ok(_) => break,

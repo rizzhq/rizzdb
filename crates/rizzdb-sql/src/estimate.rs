@@ -25,10 +25,22 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
             .saturating_add(estimate_str_bytes(&c.column)),
         SqlExpr::Literal(v) => rizzdb_core::query_memory::value_bytes(v),
         SqlExpr::Param(_) => 0,
-        SqlExpr::Agg { arg, filter, .. } => arg
+        SqlExpr::Agg {
+            arg,
+            delim,
+            filter,
+            order_by,
+            ..
+        } => arg
             .as_deref()
             .map_or(0, estimate_expr_bytes)
-            .saturating_add(filter.as_deref().map_or(0, estimate_expr_bytes)),
+            .saturating_add(delim.as_deref().map_or(0, estimate_expr_bytes))
+            .saturating_add(filter.as_deref().map_or(0, estimate_expr_bytes))
+            .saturating_add(order_by.as_deref().map_or(0, |obs| {
+                obs.iter()
+                    .map(|(e, _)| estimate_expr_bytes(e))
+                    .fold(0usize, usize::saturating_add)
+            })),
         SqlExpr::Window(w) => {
             let mut b = std::mem::size_of::<crate::parser::SqlWindowCall>()
                 .saturating_add(estimate_str_bytes(&w.func_name))

@@ -28,6 +28,7 @@ mod join;
 pub mod kernels;
 mod keyset;
 pub mod meter;
+mod project_set;
 mod regex;
 mod rules;
 mod select;

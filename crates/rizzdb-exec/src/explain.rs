@@ -144,13 +144,35 @@ pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
             format!("{f}({})", args.join(", "))
         }
         TypedExpr::Agg {
-            func, arg, filter, ..
+            func,
+            arg,
+            delim,
+            order_by,
+            filter,
+            ..
         } => {
             let f = format!("{func:?}").to_uppercase();
-            let base = match arg {
-                Some(a) => format!("{f}({})", x(a)),
-                None => format!("{f}(*)"),
+            let mut inner = match (arg, delim) {
+                (Some(a), Some(d)) => format!("{}, {}", x(a), x(d)),
+                (Some(a), None) => x(a),
+                (None, _) => "*".to_owned(),
             };
+            if let Some(obs) = order_by
+                && !obs.is_empty()
+            {
+                let o: Vec<String> = obs
+                    .iter()
+                    .map(|ob| {
+                        if ob.order.is_desc() {
+                            format!("{} DESC", x(&ob.expr))
+                        } else {
+                            x(&ob.expr)
+                        }
+                    })
+                    .collect();
+                inner.push_str(&format!(" ORDER BY {}", o.join(", ")));
+            }
+            let base = format!("{f}({inner})");
             match filter {
                 Some(flt) => format!("{base} FILTER (WHERE {})", x(flt)),
                 None => base,

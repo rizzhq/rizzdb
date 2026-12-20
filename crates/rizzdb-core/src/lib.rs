@@ -1,5 +1,6 @@
 //! Shared identifiers, schema, values, query AST and errors for RizzDB.
 
+pub mod array;
 pub mod ast;
 pub mod bands;
 pub mod batch;
@@ -64,6 +65,7 @@ pub use semantics::{
     parse_pg_array_elements, select_common_type, select_common_type_opt,
 };
 pub use types::{
-    AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
+    ArrayElemType, AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType,
+    TimestampMicros, TypeKind,
 };
 pub use value::{F32, F64, Json, Value};

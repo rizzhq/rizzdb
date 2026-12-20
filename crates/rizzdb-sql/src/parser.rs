@@ -426,8 +426,13 @@ pub(crate) enum SqlExpr {
         func: AggFunc,
         /// Input scalar expression (`None` for `COUNT(*)`).
         arg: Option<Box<SqlExpr>>,
+        /// Optional second argument (`STRING_AGG` delimiter).
+        delim: Option<Box<SqlExpr>>,
         /// Optional `FILTER (WHERE ...)` predicate.
         filter: Option<Box<SqlExpr>>,
+        /// Optional intra-aggregate `ORDER BY` items (`array_agg(x ORDER BY ...)`).
+        #[allow(clippy::box_collection)]
+        order_by: Option<Box<Vec<(SqlExpr, Order)>>>,
     },
     /// Window function call (`ROW_NUMBER() OVER (...)`, `SUM(x) FILTER (...) OVER (...)`).
     Window(Box<SqlWindowCall>),
@@ -557,7 +562,9 @@ impl SqlExpr {
                 | SqlExpr::Param(_)
                 | SqlExpr::Agg {
                     arg: None,
+                    delim: None,
                     filter: None,
+                    order_by: None,
                     ..
                 }
                 | SqlExpr::Exists { .. }
@@ -580,9 +587,21 @@ impl SqlExpr {
             | SqlExpr::Exists { .. }
             | SqlExpr::ScalarSubquery(_)
             | SqlExpr::ArraySubquery(_) => {}
-            SqlExpr::Agg { arg, filter, .. } => {
+            SqlExpr::Agg {
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
                 arg.iter_mut().for_each(|a| f(a));
+                delim.iter_mut().for_each(|d| f(d));
                 filter.iter_mut().for_each(|flt| f(flt));
+                if let Some(obs) = order_by {
+                    for (e, _) in obs.iter_mut() {
+                        f(e);
+                    }
+                }
             }
             SqlExpr::Window(w) => {
                 w.args.iter_mut().for_each(&mut f);
@@ -645,9 +664,21 @@ impl SqlExpr {
             | SqlExpr::Exists { .. }
             | SqlExpr::ScalarSubquery(_)
             | SqlExpr::ArraySubquery(_) => {}
-            SqlExpr::Agg { arg, filter, .. } => {
+            SqlExpr::Agg {
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
                 arg.iter().for_each(|a| f(a));
+                delim.iter().for_each(|d| f(d));
                 filter.iter().for_each(|flt| f(flt));
+                if let Some(obs) = order_by {
+                    for (e, _) in obs.iter() {
+                        f(e);
+                    }
+                }
             }
             SqlExpr::Window(w) => {
                 w.args.iter().for_each(&mut f);
@@ -1328,7 +1359,9 @@ impl<'a> Parser<'a> {
                     SqlExpr::Agg {
                         func,
                         arg: None,
+                        delim: None,
                         filter: None,
+                        order_by: None,
                     } => OrderTarget::Agg {
                         func: *func,
                         col: None,
@@ -1336,7 +1369,9 @@ impl<'a> Parser<'a> {
                     SqlExpr::Agg {
                         func,
                         arg: Some(inner),
+                        delim: None,
                         filter: None,
+                        order_by: None,
                     } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
                         let SqlExpr::Column(col) = inner.as_ref() else {
                             unreachable!();
@@ -1734,7 +1769,9 @@ impl<'a> Parser<'a> {
             SqlExpr::Agg {
                 func,
                 arg: None,
+                delim: None,
                 filter: None,
+                order_by: None,
             } => Ok(SelectItem::Agg {
                 func: *func,
                 col: None,
@@ -1743,7 +1780,9 @@ impl<'a> Parser<'a> {
             SqlExpr::Agg {
                 func,
                 arg: Some(inner),
+                delim: None,
                 filter: None,
+                order_by: None,
             } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
                 let SqlExpr::Column(col) = inner.as_ref() else {
                     unreachable!();
@@ -1771,6 +1810,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
+        let _lateral = self.eat_kw("LATERAL");
         if self.consume_if(&Token::LParen) {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
@@ -2206,7 +2246,7 @@ impl<'a> Parser<'a> {
                     if !seen_cols.insert(col_name.clone()) {
                         return Err(self.err(format!("duplicate column name {col_name:?}")));
                     }
-                    let (data_type, bound) = self.parse_data_type_with_bound()?;
+                    let (data_type, bound) = self.parse_column_data_type_with_bound()?;
                     if let Some(b) = bound {
                         type_bounds.push((col_name.clone(), b));
                     }
@@ -2572,7 +2612,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("ADD") {
             let _ = self.eat_kw("COLUMN");
             let name = self.parse_ident()?;
-            let (data_type, type_bound) = self.parse_data_type_with_bound()?;
+            let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
             let mut nullable = true;
             let mut default = Value::Null;
             loop {
@@ -2644,7 +2684,44 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
-        self.parse_data_type_with_bound().map(|(dt, _)| dt)
+        self.parse_column_data_type_with_bound().map(|(dt, _)| dt)
+    }
+
+    fn parse_column_data_type_with_bound(&mut self) -> Result<(DataType, Option<ColumnTypeBound>)> {
+        let (dt, bound) = self.parse_data_type_with_bound()?;
+        let mut array_dims = 0usize;
+        loop {
+            if self.consume_if(&Token::LBracket) {
+                // Accept optional dimension length like `INT[3]` (PostgreSQL ignores declared bounds).
+                if matches!(self.peek(), Some(Token::Int(_))) {
+                    self.pos += 1;
+                }
+                self.expect(&Token::RBracket)?;
+                array_dims += 1;
+            } else if self.eat_kw("ARRAY") {
+                if self.consume_if(&Token::LBracket) {
+                    if matches!(self.peek(), Some(Token::Int(_))) {
+                        self.pos += 1;
+                    }
+                    self.expect(&Token::RBracket)?;
+                }
+                array_dims += 1;
+            } else {
+                break;
+            }
+            if array_dims > rizzdb_core::array::MAX_ARRAY_DIMS {
+                return Err(Error::InvalidQuery {
+                    message: "array dimensions exceed maximum (6)".to_owned(),
+                });
+            }
+        }
+        if array_dims > 0 {
+            let arr_dt = DataType::array_of(dt)
+                .ok_or_else(|| self.err(format!("cannot create array of type {dt:?}")))?;
+            Ok((arr_dt, None))
+        } else {
+            Ok((dt, bound))
+        }
     }
 
     fn parse_data_type_with_bound(&mut self) -> Result<(DataType, Option<ColumnTypeBound>)> {
@@ -3965,21 +4042,68 @@ impl<'a> Parser<'a> {
             } else {
                 base_func
             };
-            let (arg, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
-                (None, 1)
+            let (arg, delim, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+                (None, None, 1)
+            } else if matches!(base_func, AggFunc::StringAgg) {
+                let val_expr = self.parse_expr()?;
+                let mut mh = self.last_height;
+                self.expect(&Token::Comma)?;
+                let delim_expr = self.parse_expr()?;
+                mh = mh.max(self.last_height);
+                (Some(Box::new(val_expr)), Some(Box::new(delim_expr)), mh + 1)
             } else {
                 let e = self.parse_expr()?;
-                (Some(Box::new(e)), self.last_height + 1)
+                (Some(Box::new(e)), None, self.last_height + 1)
+            };
+            let order_by = if self.eat_kw("ORDER") {
+                self.expect_kw("BY")?;
+                let mut obs = Vec::new();
+                loop {
+                    let oe = self.parse_expr()?;
+                    h = h.max(self.last_height + 1);
+                    let is_desc = if self.eat_kw("DESC") {
+                        true
+                    } else {
+                        let _ = self.eat_kw("ASC");
+                        false
+                    };
+                    let nulls_first = if self.eat_kw("NULLS") {
+                        if self.eat_kw("FIRST") {
+                            true
+                        } else if self.eat_kw("LAST") {
+                            false
+                        } else {
+                            return Err(self.err("expected FIRST or LAST after NULLS"));
+                        }
+                    } else {
+                        is_desc
+                    };
+                    obs.push((oe, Order::new(is_desc, nulls_first)));
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                Some(Box::new(obs))
+            } else {
+                None
             };
             self.expect(&Token::RParen)?;
             let filter = self.parse_optional_filter(&mut h)?;
             if self.eat_kw("OVER") {
+                if order_by.is_some() {
+                    return Err(
+                        self.err("aggregate ORDER BY is not supported with OVER window clause")
+                    );
+                }
                 let over = self.parse_window_over(&mut h)?;
                 self.check_height(h)?;
-                let args = match arg {
-                    Some(a) => vec![*a],
-                    None => Vec::new(),
-                };
+                let mut args = Vec::new();
+                if let Some(a) = arg {
+                    args.push(*a);
+                }
+                if let Some(d) = delim {
+                    args.push(*d);
+                }
                 return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
                     func_name: name.to_ascii_uppercase(),
                     distinct,
@@ -3989,11 +4113,16 @@ impl<'a> Parser<'a> {
                 })));
             }
             self.check_height(h)?;
-            return Ok(SqlExpr::Agg { func, arg, filter });
+            return Ok(SqlExpr::Agg {
+                func,
+                arg,
+                delim,
+                filter,
+                order_by,
+            });
         }
         self.pos += 2; // consume func name and '('
         let upper = name.to_ascii_uppercase();
-        let is_distinct_string_agg = upper == "STRING_AGG" && self.eat_kw("DISTINCT");
         let mut args = Vec::new();
         let mut max_h = 0usize;
         if self.peek() != Some(&Token::RParen) {
@@ -4013,36 +4142,19 @@ impl<'a> Parser<'a> {
             self.check_height(h)?;
             return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
                 func_name: upper,
-                distinct: is_distinct_string_agg,
+                distinct: false,
                 args,
                 filter,
                 over,
             })));
         }
-        if let Some(flt) = filter {
-            if upper == "STRING_AGG" && args.len() == 2 {
-                let val_expr = std::mem::replace(&mut args[0], SqlExpr::Literal(Value::Null));
-                args[0] = SqlExpr::Case {
-                    operand: None,
-                    branches: vec![(*flt, val_expr)],
-                    else_expr: None,
-                };
-                h += 1;
-            } else {
-                return Err(self.err(format!(
-                    "FILTER is only supported on aggregate functions, not {upper}"
-                )));
-            }
+        if filter.is_some() {
+            return Err(self.err(format!(
+                "FILTER is only supported on aggregate functions, not {upper}"
+            )));
         }
         self.check_height(h)?;
-        Ok(SqlExpr::Func {
-            name: if is_distinct_string_agg {
-                "STRING_AGG_DISTINCT".to_owned()
-            } else {
-                upper
-            },
-            args,
-        })
+        Ok(SqlExpr::Func { name: upper, args })
     }
 
     fn parse_optional_filter(&mut self, max_h: &mut usize) -> Result<Option<Box<SqlExpr>>> {
@@ -4608,6 +4720,14 @@ fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
         Some(AggFunc::Min)
     } else if name.eq_ignore_ascii_case("MAX") {
         Some(AggFunc::Max)
+    } else if name.eq_ignore_ascii_case("BOOL_AND") || name.eq_ignore_ascii_case("EVERY") {
+        Some(AggFunc::BoolAnd)
+    } else if name.eq_ignore_ascii_case("BOOL_OR") {
+        Some(AggFunc::BoolOr)
+    } else if name.eq_ignore_ascii_case("ARRAY_AGG") {
+        Some(AggFunc::ArrayAgg)
+    } else if name.eq_ignore_ascii_case("STRING_AGG") {
+        Some(AggFunc::StringAgg)
     } else {
         None
     }

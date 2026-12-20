@@ -1,0 +1,611 @@
+//! Native PostgreSQL array parsing, canonical formatting, subscripting, and v3 binary wire codecs.
+
+use crate::error::{Error, Result};
+use crate::semantics::format_pg_array_element;
+use crate::types::DataType;
+use crate::value::Value;
+
+/// Maximum number of dimensions supported by PostgreSQL arrays (`MAXDIM`).
+pub const MAX_ARRAY_DIMS: usize = 6;
+
+/// Parsed PostgreSQL array (empty, 1D, or multi-dimensional rectangular) in row-major order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgArray {
+    /// Length of each dimension (empty for `{}`).
+    pub dims: Vec<usize>,
+    /// Lower bound of each dimension (same length as `dims`; defaults to `1` per dimension).
+    pub lower_bounds: Vec<i32>,
+    /// Flat row-major element strings (`None` represents SQL `NULL`).
+    pub elems: Vec<Option<String>>,
+}
+
+impl PgArray {
+    /// Total number of leaf elements (`cardinality`).
+    #[must_use]
+    pub fn cardinality(&self) -> usize {
+        self.elems.len()
+    }
+
+    /// Number of dimensions (`0` for empty array `{}`).
+    #[must_use]
+    pub fn ndims(&self) -> usize {
+        self.dims.len()
+    }
+
+    /// Length of 1-based dimension `dim`, or `None` if empty or out of bounds.
+    #[must_use]
+    pub fn dim_len(&self, dim: i32) -> Option<usize> {
+        let idx = usize::try_from(dim.checked_sub(1)?).ok()?;
+        self.dims.get(idx).copied()
+    }
+
+    /// Lower bound of 1-based dimension `dim`, or `None` if empty or out of bounds.
+    #[must_use]
+    pub fn dim_lower(&self, dim: i32) -> Option<i32> {
+        let idx = usize::try_from(dim.checked_sub(1)?).ok()?;
+        self.lower_bounds.get(idx).copied()
+    }
+
+    /// Upper bound of 1-based dimension `dim`, or `None` if empty or out of bounds.
+    #[must_use]
+    pub fn dim_upper(&self, dim: i32) -> Option<i32> {
+        let len = self.dim_len(dim)?;
+        let lb = self.dim_lower(dim)?;
+        let span = i32::try_from(len).ok()?;
+        lb.checked_add(span)?.checked_sub(1)
+    }
+
+    /// Formats this array as a canonical PostgreSQL array literal (`{...}` or `[lb:ub]={...}`).
+    #[must_use]
+    pub fn format_pg_text(&self) -> String {
+        if self.dims.is_empty() {
+            return "{}".to_owned();
+        }
+        let mut out = String::new();
+        if self.lower_bounds.iter().any(|&lb| lb != 1) {
+            for (&d, &lb) in self.dims.iter().zip(&self.lower_bounds) {
+                let ub = i64::from(lb) + (d as i64) - 1;
+                out.push_str(&format!("[{lb}:{ub}]"));
+            }
+            out.push('=');
+        }
+        let mut cursor = 0usize;
+        format_dim_rec(&self.dims, 0, &self.elems, &mut cursor, &mut out);
+        out
+    }
+}
+
+fn format_dim_rec(
+    dims: &[usize],
+    depth: usize,
+    elems: &[Option<String>],
+    cursor: &mut usize,
+    out: &mut String,
+) {
+    out.push('{');
+    let len = dims[depth];
+    for i in 0..len {
+        if i > 0 {
+            out.push(',');
+        }
+        if depth + 1 == dims.len() {
+            match elems.get(*cursor).and_then(|e| e.as_deref()) {
+                None => out.push_str("NULL"),
+                Some(s) => out.push_str(&format_pg_array_element(Some(s))),
+            }
+            *cursor += 1;
+        } else {
+            format_dim_rec(dims, depth + 1, elems, cursor, out);
+        }
+    }
+    out.push('}');
+}
+
+fn malformed(raw: &str, detail: &str) -> Error {
+    let preview: String = raw.chars().take(64).collect();
+    Error::InvalidValue {
+        message: format!("malformed array literal {preview:?}: {detail}"),
+    }
+}
+
+/// Parses a PostgreSQL array literal (`{...}`, `[lb:ub]={...}`, or whitespace-separated
+/// `int2vector`/`oidvector` text) into a structured [`PgArray`].
+pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(malformed(raw, "empty input"));
+    }
+
+    // Optional explicit dimension header: `[lb:ub][lb2:ub2]={...}`.
+    let mut header_bounds: Vec<(i32, usize)> = Vec::new();
+    let mut rest = s;
+    if rest.starts_with('[') {
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                return Err(malformed(raw, "unterminated dimension header"));
+            };
+            let spec = &rest[1..close];
+            let Some((lb_s, ub_s)) = spec.split_once(':') else {
+                return Err(malformed(raw, "dimension header missing ':'"));
+            };
+            let lb: i32 = lb_s
+                .trim()
+                .parse()
+                .map_err(|_| malformed(raw, "invalid lower bound"))?;
+            let ub: i32 = ub_s
+                .trim()
+                .parse()
+                .map_err(|_| malformed(raw, "invalid upper bound"))?;
+            if ub < lb {
+                return Err(malformed(raw, "upper bound less than lower bound"));
+            }
+            let len = usize::try_from(i64::from(ub) - i64::from(lb) + 1)
+                .map_err(|_| malformed(raw, "dimension length overflow"))?;
+            header_bounds.push((lb, len));
+            if header_bounds.len() > MAX_ARRAY_DIMS {
+                return Err(malformed(raw, "exceeds maximum array dimensions"));
+            }
+            rest = rest[close + 1..].trim_start();
+        }
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            return Err(malformed(raw, "expected '=' after dimension header"));
+        };
+        rest = after_eq.trim_start();
+    }
+
+    if !rest.starts_with('{') {
+        if !header_bounds.is_empty() {
+            return Err(malformed(raw, "expected '{' after dimension header"));
+        }
+        // Space-separated vector fallback (`int2vector` / `oidvector`).
+        let elems: Vec<Option<String>> = rest
+            .split_whitespace()
+            .map(|tok| Some(tok.to_owned()))
+            .collect();
+        if elems.is_empty() {
+            return Ok(PgArray {
+                dims: Vec::new(),
+                lower_bounds: Vec::new(),
+                elems,
+            });
+        }
+        return Ok(PgArray {
+            dims: vec![elems.len()],
+            lower_bounds: vec![0],
+            elems,
+        });
+    }
+
+    let chars: Vec<char> = rest.chars().collect();
+    let mut pos = 0usize;
+    let node = parse_brace_node(&chars, &mut pos, 0, raw)?;
+    while pos < chars.len() && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    if pos != chars.len() {
+        return Err(malformed(raw, "trailing characters after array literal"));
+    }
+
+    let (dims, elems) = flatten_node(node, raw)?;
+    if dims.is_empty() {
+        if !header_bounds.is_empty() {
+            return Err(malformed(
+                raw,
+                "dimension header not allowed on empty array",
+            ));
+        }
+        return Ok(PgArray {
+            dims,
+            lower_bounds: Vec::new(),
+            elems,
+        });
+    }
+
+    let lower_bounds = if header_bounds.is_empty() {
+        vec![1; dims.len()]
+    } else {
+        if header_bounds.len() != dims.len() {
+            return Err(malformed(raw, "dimension header rank mismatch"));
+        }
+        for ((_, hlen), &dlen) in header_bounds.iter().zip(&dims) {
+            if *hlen != dlen {
+                return Err(malformed(raw, "dimension header length mismatch"));
+            }
+        }
+        header_bounds.into_iter().map(|(lb, _)| lb).collect()
+    };
+
+    Ok(PgArray {
+        dims,
+        lower_bounds,
+        elems,
+    })
+}
+
+enum ArrayNode {
+    Leaf(Option<String>),
+    List(Vec<ArrayNode>),
+}
+
+fn parse_brace_node(chars: &[char], pos: &mut usize, depth: usize, raw: &str) -> Result<ArrayNode> {
+    if depth >= MAX_ARRAY_DIMS {
+        return Err(malformed(raw, "exceeds maximum array dimensions"));
+    }
+    if chars.get(*pos) != Some(&'{') {
+        return Err(malformed(raw, "expected '{'"));
+    }
+    *pos += 1;
+    skip_ws(chars, pos);
+    if chars.get(*pos) == Some(&'}') {
+        *pos += 1;
+        return Ok(ArrayNode::List(Vec::new()));
+    }
+
+    let mut items = Vec::new();
+    loop {
+        skip_ws(chars, pos);
+        match chars.get(*pos) {
+            Some(&'{') => {
+                items.push(parse_brace_node(chars, pos, depth + 1, raw)?);
+            }
+            Some(&'"') => {
+                *pos += 1;
+                let mut val = String::new();
+                let mut closed = false;
+                while let Some(&c) = chars.get(*pos) {
+                    *pos += 1;
+                    if c == '\\' {
+                        let Some(&esc) = chars.get(*pos) else {
+                            return Err(malformed(raw, "unterminated escape in quoted element"));
+                        };
+                        *pos += 1;
+                        val.push(esc);
+                    } else if c == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        val.push(c);
+                    }
+                }
+                if !closed {
+                    return Err(malformed(raw, "unterminated quoted element"));
+                }
+                items.push(ArrayNode::Leaf(Some(val)));
+            }
+            Some(&'}') | Some(&',') | None => {
+                return Err(malformed(raw, "unexpected empty element"));
+            }
+            Some(_) => {
+                let mut val = String::new();
+                while let Some(&c) = chars.get(*pos) {
+                    if c == ',' || c == '}' {
+                        break;
+                    }
+                    if c == '{' || c == '"' {
+                        return Err(malformed(
+                            raw,
+                            "unexpected quote or brace in unquoted element",
+                        ));
+                    }
+                    *pos += 1;
+                    if c == '\\' {
+                        let Some(&esc) = chars.get(*pos) else {
+                            return Err(malformed(raw, "trailing backslash in element"));
+                        };
+                        *pos += 1;
+                        val.push(esc);
+                    } else {
+                        val.push(c);
+                    }
+                }
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("NULL") {
+                    items.push(ArrayNode::Leaf(None));
+                } else {
+                    items.push(ArrayNode::Leaf(Some(trimmed.to_owned())));
+                }
+            }
+        }
+        skip_ws(chars, pos);
+        match chars.get(*pos) {
+            Some(&',') => {
+                *pos += 1;
+            }
+            Some(&'}') => {
+                *pos += 1;
+                break;
+            }
+            _ => return Err(malformed(raw, "expected ',' or '}'")),
+        }
+    }
+    Ok(ArrayNode::List(items))
+}
+
+fn skip_ws(chars: &[char], pos: &mut usize) {
+    while matches!(chars.get(*pos), Some(c) if c.is_whitespace()) {
+        *pos += 1;
+    }
+}
+
+fn flatten_node(node: ArrayNode, raw: &str) -> Result<(Vec<usize>, Vec<Option<String>>)> {
+    let ArrayNode::List(items) = node else {
+        return Err(malformed(raw, "expected top-level array list"));
+    };
+    if items.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut dims = Vec::new();
+    let mut elems = Vec::new();
+    let sub_dims = collect_dims(&items, &mut elems, raw)?;
+    dims.push(items.len());
+    dims.extend(sub_dims);
+    Ok((dims, elems))
+}
+
+fn collect_dims(
+    items: &[ArrayNode],
+    elems: &mut Vec<Option<String>>,
+    raw: &str,
+) -> Result<Vec<usize>> {
+    let first_is_list = matches!(items.first(), Some(ArrayNode::List(_)));
+    if !first_is_list {
+        for it in items {
+            match it {
+                ArrayNode::Leaf(v) => elems.push(v.clone()),
+                ArrayNode::List(_) => {
+                    return Err(malformed(raw, "mixed scalar and nested array elements"));
+                }
+            }
+        }
+        return Ok(Vec::new());
+    }
+    let mut expected_sub: Option<Vec<usize>> = None;
+    for it in items {
+        let ArrayNode::List(sub) = it else {
+            return Err(malformed(raw, "mixed nested array and scalar elements"));
+        };
+        if sub.is_empty() {
+            return Err(malformed(raw, "nested empty sub-arrays are not allowed"));
+        }
+        let inner = collect_dims(sub, elems, raw)?;
+        let mut this_dims = Vec::with_capacity(1 + inner.len());
+        this_dims.push(sub.len());
+        this_dims.extend(inner);
+        match &expected_sub {
+            None => expected_sub = Some(this_dims),
+            Some(prev) if *prev != this_dims => {
+                return Err(malformed(
+                    raw,
+                    "multidimensional arrays must have sub-arrays with matching dimensions",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(expected_sub.unwrap_or_default())
+}
+
+/// Validates and canonicalizes a PostgreSQL array literal against element type `elem_dt`.
+pub fn canonicalize_pg_array(raw: &str, elem_dt: DataType) -> Result<String> {
+    let mut arr = parse_pg_array(raw)?;
+    for elem in &mut arr.elems {
+        if let Some(s) = elem.take() {
+            let v = elem_dt.parse_assignment_value(&s)?;
+            *elem = v.pg_text();
+        }
+    }
+    Ok(arr.format_pg_text())
+}
+
+/// Parses a PostgreSQL array literal and converts all leaf elements into typed [`Value`]s in
+/// row-major order (for `unnest(array)`).
+pub fn parse_pg_array_values(raw: &str, elem_dt: DataType) -> Result<Vec<Value>> {
+    let arr = parse_pg_array(raw)?;
+    let mut out = Vec::with_capacity(arr.elems.len());
+    for elem in arr.elems {
+        match elem {
+            None => out.push(Value::Null),
+            Some(s) => out.push(elem_dt.parse_assignment_value(&s)?),
+        }
+    }
+    Ok(out)
+}
+
+/// Formats a 1D slice of typed [`Value`]s as a canonical PostgreSQL array literal (`{...}`).
+#[must_use]
+pub fn format_pg_array_1d(values: &[Value]) -> String {
+    if values.is_empty() {
+        return "{}".to_owned();
+    }
+    let mut out = String::with_capacity(values.len() * 6 + 2);
+    out.push('{');
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match v.pg_text() {
+            None => out.push_str("NULL"),
+            Some(s) => out.push_str(&format_pg_array_element(Some(&s))),
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// Encodes a canonical PG array literal `raw` with element type `elem_dt` into PostgreSQL v3
+/// binary array wire format.
+pub fn encode_pg_binary_array(raw: &str, elem_dt: DataType, out: &mut Vec<u8>) -> Result<()> {
+    let arr = parse_pg_array(raw)?;
+    let ndim = i32::try_from(arr.dims.len()).map_err(|_| Error::InvalidValue {
+        message: "array dimension count exceeds i32".to_owned(),
+    })?;
+    let has_null: i32 = i32::from(arr.elems.iter().any(Option::is_none));
+    let elem_oid = elem_dt.pg_oid();
+
+    out.extend_from_slice(&ndim.to_be_bytes());
+    out.extend_from_slice(&has_null.to_be_bytes());
+    out.extend_from_slice(&elem_oid.to_be_bytes());
+    for (&d, &lb) in arr.dims.iter().zip(&arr.lower_bounds) {
+        let d_i32 = i32::try_from(d).map_err(|_| Error::InvalidValue {
+            message: "array dimension length exceeds i32".to_owned(),
+        })?;
+        out.extend_from_slice(&d_i32.to_be_bytes());
+        out.extend_from_slice(&lb.to_be_bytes());
+    }
+    let mut cell_buf = Vec::new();
+    for elem in &arr.elems {
+        match elem {
+            None => out.extend_from_slice(&(-1_i32).to_be_bytes()),
+            Some(s) => {
+                let val = elem_dt.parse_assignment_value(s)?;
+                cell_buf.clear();
+                if val.write_pg_binary(&mut cell_buf) {
+                    let len = i32::try_from(cell_buf.len()).map_err(|_| Error::InvalidValue {
+                        message: "binary array element exceeds i32".to_owned(),
+                    })?;
+                    out.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(&cell_buf);
+                } else {
+                    out.extend_from_slice(&(-1_i32).to_be_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a PostgreSQL v3 binary array cell into a canonical PG array text string.
+pub fn decode_pg_binary_array(bytes: &[u8], expected_elem: Option<DataType>) -> Result<String> {
+    if bytes.len() < 12 {
+        return Err(Error::InvalidValue {
+            message: format!("binary array header too short ({} bytes)", bytes.len()),
+        });
+    }
+    let ndim = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let _flags = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let wire_elem_oid = i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+
+    if ndim < 0 || (ndim as usize) > MAX_ARRAY_DIMS {
+        return Err(Error::InvalidValue {
+            message: format!("invalid binary array ndim {ndim}"),
+        });
+    }
+    let ndim_usize = ndim as usize;
+    let header_end = 12 + ndim_usize * 8;
+    if bytes.len() < header_end {
+        return Err(Error::InvalidValue {
+            message: "truncated binary array dimension header".to_owned(),
+        });
+    }
+    if ndim_usize == 0 {
+        return Ok("{}".to_owned());
+    }
+
+    let mut dims = Vec::with_capacity(ndim_usize);
+    let mut lower_bounds = Vec::with_capacity(ndim_usize);
+    let mut total: usize = 1;
+    let mut pos = 12usize;
+    for _ in 0..ndim_usize {
+        let d = i32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let lb = i32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        pos += 8;
+        if d < 0 {
+            return Err(Error::InvalidValue {
+                message: format!("negative binary array dimension {d}"),
+            });
+        }
+        let du = d as usize;
+        total = total.checked_mul(du).ok_or_else(|| Error::InvalidValue {
+            message: "binary array element count overflow".to_owned(),
+        })?;
+        dims.push(du);
+        lower_bounds.push(lb);
+    }
+
+    let wire_elem_dt = DataType::from_pg_oid(wire_elem_oid);
+    let elem_dt = expected_elem
+        .or(wire_elem_dt)
+        .ok_or_else(|| Error::InvalidValue {
+            message: format!("unsupported binary array element OID {wire_elem_oid}"),
+        })?;
+
+    let mut elems = Vec::with_capacity(total);
+    for _ in 0..total {
+        if pos + 4 > bytes.len() {
+            return Err(Error::InvalidValue {
+                message: "truncated binary array element length".to_owned(),
+            });
+        }
+        let cell_len =
+            i32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        pos += 4;
+        if cell_len == -1 {
+            elems.push(None);
+        } else if cell_len < -1 {
+            return Err(Error::InvalidValue {
+                message: format!("invalid binary array element length {cell_len}"),
+            });
+        } else {
+            let cu = cell_len as usize;
+            if pos + cu > bytes.len() {
+                return Err(Error::InvalidValue {
+                    message: "truncated binary array element payload".to_owned(),
+                });
+            }
+            let slice = &bytes[pos..pos + cu];
+            pos += cu;
+            let val = if let Some(res) = DataType::decode_pg_binary_oid(wire_elem_oid, slice) {
+                res?
+            } else {
+                elem_dt.decode_pg_binary(slice)?
+            };
+            elems.push(val.pg_text());
+        }
+    }
+
+    let arr = PgArray {
+        dims,
+        lower_bounds,
+        elems,
+    };
+    Ok(arr.format_pg_text())
+}
+
+/// Returns subscripts for 1-based dimension `dim` (empty if out of bounds or empty array).
+pub fn array_subscripts(raw: &str, dim: i32, reverse: bool) -> Result<Vec<i32>> {
+    let arr = parse_pg_array(raw)?;
+    let Some(lb) = arr.dim_lower(dim) else {
+        return Ok(Vec::new());
+    };
+    let Some(ub) = arr.dim_upper(dim) else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<i32> = (lb..=ub).collect();
+    if reverse {
+        out.reverse();
+    }
+    Ok(out)
+}
+
+/// Evaluates 1-dimensional subscript `arr[idx]` on a 1D array, returning `Ok(Value::Null)` if out
+/// of bounds (matching PostgreSQL) or the typed element value.
+pub fn array_subscript_1d(raw: &str, elem_dt: DataType, idx: i32) -> Result<Value> {
+    let arr = parse_pg_array(raw)?;
+    if arr.dims.len() != 1 {
+        return Ok(Value::Null);
+    }
+    let lb = arr.lower_bounds[0];
+    let rel = i64::from(idx) - i64::from(lb);
+    if rel < 0 || (rel as usize) >= arr.elems.len() {
+        return Ok(Value::Null);
+    }
+    match &arr.elems[rel as usize] {
+        None => Ok(Value::Null),
+        Some(s) => elem_dt.parse_assignment_value(s),
+    }
+}

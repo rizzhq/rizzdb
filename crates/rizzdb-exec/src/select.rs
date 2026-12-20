@@ -65,6 +65,8 @@ pub(crate) enum Source {
     Aggregate(Box<Aggregate>),
     /// The rows of a window operator.
     Window(Box<crate::window::Window>),
+    /// The rows of a target-list set-returning function (`ProjectSet`) operator.
+    ProjectSet(Box<crate::project_set::ProjectSet>),
     /// The rows of joined tables, `WHERE` applied.
     Join(Box<JoinPlan>),
     /// The output rows of a derived table.
@@ -154,6 +156,9 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
     }
     if crate::window::has_windows(s) {
         return crate::window::plan(s, columns);
+    }
+    if crate::project_set::has_srfs(s) {
+        return crate::project_set::plan(s, columns);
     }
     if aggregate::aggregates(s) {
         return plan_aggregate(s, columns);
@@ -641,6 +646,7 @@ impl SelectPlan {
             || match &self.source {
                 Source::Aggregate(a) => a.calls(names),
                 Source::Window(w) => w.calls(names),
+                Source::ProjectSet(p) => p.calls(names),
                 Source::Join(j) => j.calls(names),
                 Source::Derived(d) => d.calls(names),
                 Source::Union(u) => u.arms.iter().any(|p| p.calls(names)),
@@ -662,6 +668,7 @@ impl SelectPlan {
             Source::OneRow => {}
             Source::Aggregate(a) => a.number_scans(next),
             Source::Window(w) => w.number_scans(next),
+            Source::ProjectSet(p) => p.number_scans(next),
             Source::Join(j) => j.number_scans(next),
             Source::Derived(d) => d.number_scans(next),
             Source::Union(u) => u.arms.iter_mut().for_each(|p| p.number_scans(next)),
@@ -678,6 +685,7 @@ impl SelectPlan {
             Source::OneRow => Box::new(std::iter::empty()),
             Source::Aggregate(a) => Box::new(a.tables()),
             Source::Window(w) => Box::new(w.tables()),
+            Source::ProjectSet(p) => Box::new(p.tables()),
             Source::Join(j) => Box::new(j.tables()),
             Source::Derived(d) => d.tables(),
             Source::Union(u) => {
@@ -1274,6 +1282,10 @@ impl SelectPlan {
                 filter(out);
                 return out.nest(|out| w.explain(env, storage, out));
             }
+            Source::ProjectSet(p) => {
+                filter(out);
+                return out.nest(|out| p.explain(env, storage, out));
+            }
             Source::Join(j) => {
                 filter(out);
                 return out.nest(|out| j.explain(env, storage, out));
@@ -1531,6 +1543,9 @@ impl SelectPlan {
             }
             Source::Window(w) => {
                 return Ok((Input::Derived(w.run(*env, storage)?), false));
+            }
+            Source::ProjectSet(p) => {
+                return Ok((Input::Derived(p.run(*env, storage)?), false));
             }
         };
         let columns: &'a [ColumnId] = &t.columns;

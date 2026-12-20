@@ -184,7 +184,9 @@ pub(crate) fn resolve_having_aliases(
                     SelectItem::Agg { func, col, .. } => SqlExpr::Agg {
                         func: *func,
                         arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                        delim: None,
                         filter: None,
+                        order_by: None,
                     },
                     SelectItem::Expr { expr, .. } => expr.clone(),
                     SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return,
@@ -202,10 +204,17 @@ pub(crate) fn resolve_having_aliases(
 /// One aggregate call an [`AggregatePlan`] folds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanAgg {
-    /// `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (and their `DISTINCT` forms); `None` is `COUNT(*)`.
-    /// Third element is an optional `FILTER (WHERE ...)` boolean predicate.
-    Std(AggFunc, Option<TypedExpr>, Option<TypedExpr>),
-    /// `STRING_AGG(expr, delimiter)`, optionally `DISTINCT`.
+    /// `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `ARRAY_AGG` (and their
+    /// `DISTINCT` forms); `None` is `COUNT(*)`.
+    /// Third element is an optional `FILTER (WHERE ...)` boolean predicate; fourth is optional
+    /// intra-aggregate `ORDER BY` items.
+    Std(
+        AggFunc,
+        Option<TypedExpr>,
+        Option<TypedExpr>,
+        Vec<crate::ir::BoundWindowOrder>,
+    ),
+    /// `STRING_AGG(expr, delimiter [ORDER BY ...]) [FILTER (WHERE ...)]`, optionally `DISTINCT`.
     StringAgg {
         /// Value expression.
         expr: TypedExpr,
@@ -213,6 +222,10 @@ pub enum PlanAgg {
         delim: TypedExpr,
         /// `STRING_AGG(DISTINCT ...)`.
         distinct: bool,
+        /// Optional `FILTER (WHERE ...)` boolean predicate.
+        filter: Option<TypedExpr>,
+        /// Optional intra-aggregate `ORDER BY` items.
+        order_by: Vec<crate::ir::BoundWindowOrder>,
     },
 }
 
@@ -221,7 +234,7 @@ impl PlanAgg {
     #[must_use]
     pub fn data_type(&self) -> DataType {
         match self {
-            Self::Std(func, arg, _) => crate::ir::agg_output_type(
+            Self::Std(func, arg, _, _) => crate::ir::agg_output_type(
                 *func,
                 arg.as_ref().and_then(TypedExpr::describe_data_type),
             ),
@@ -344,9 +357,32 @@ impl PlanBuilder<'_> {
         }
         match e {
             TypedExpr::Agg {
-                func, arg, filter, ..
+                func,
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
             } => {
-                let agg = PlanAgg::Std(*func, arg.as_deref().cloned(), filter.as_deref().cloned());
+                let agg = if matches!(func, AggFunc::StringAgg | AggFunc::StringAggDistinct) {
+                    let (Some(expr), Some(delim)) = (arg.as_deref(), delim.as_deref()) else {
+                        return Err(invalid("STRING_AGG takes 2 arguments"));
+                    };
+                    PlanAgg::StringAgg {
+                        expr: expr.clone(),
+                        delim: delim.clone(),
+                        distinct: matches!(func, AggFunc::StringAggDistinct),
+                        filter: filter.as_deref().cloned(),
+                        order_by: order_by.as_deref().cloned().unwrap_or_default(),
+                    }
+                } else {
+                    PlanAgg::Std(
+                        *func,
+                        arg.as_deref().cloned(),
+                        filter.as_deref().cloned(),
+                        order_by.as_deref().cloned().unwrap_or_default(),
+                    )
+                };
                 *e = self.agg_slot(agg);
             }
             TypedExpr::Func { name, args, .. } if is_agg_func(name) => {
@@ -357,6 +393,8 @@ impl PlanBuilder<'_> {
                     expr: expr.clone(),
                     delim: delim.clone(),
                     distinct: name == "STRING_AGG_DISTINCT",
+                    filter: None,
+                    order_by: Vec::new(),
                 };
                 *e = self.agg_slot(agg);
             }
@@ -379,7 +417,7 @@ impl PlanBuilder<'_> {
             TypedExpr::Exists { subquery, .. }
             | TypedExpr::InSubquery { subquery, .. }
             | TypedExpr::ScalarSubquery { subquery, .. }
-            | TypedExpr::ArraySubquery { subquery } => {
+            | TypedExpr::ArraySubquery { subquery, .. } => {
                 // A subquery reads one row of its group: only grouped columns of it.
                 for b in subquery.outer_refs.iter().filter(|b| b.depth == 1) {
                     if !self

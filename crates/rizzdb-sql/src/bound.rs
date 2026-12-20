@@ -1087,8 +1087,16 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
                 *ty = expr.expr_type();
             }
         }
-        TypedExpr::Exists { subquery, .. } | TypedExpr::ArraySubquery { subquery } => {
+        TypedExpr::Exists { subquery, .. } => {
             finalize_select(subquery);
+        }
+        TypedExpr::ArraySubquery { subquery, ty } => {
+            finalize_select(subquery);
+            if let Some((_, col_dt)) = subquery.output_schema.first()
+                && let Some(arr_dt) = DataType::array_of(*col_dt)
+            {
+                *ty = arr_dt;
+            }
         }
         TypedExpr::InSubquery { expr, subquery, .. } => {
             finalize_select(subquery);
@@ -1159,7 +1167,7 @@ fn check_expr(e: &TypedExpr) -> Result<()> {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => check_final_types(subquery)?,
+        | TypedExpr::ArraySubquery { subquery, .. } => check_final_types(subquery)?,
         _ => {}
     }
     if e.data_type().is_none() {
