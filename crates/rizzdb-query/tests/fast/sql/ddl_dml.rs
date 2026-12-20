@@ -216,6 +216,33 @@ fn plain_explain_handles_scalar_where_json_bitmap_and_expr_group_by() {
 }
 
 #[test]
+fn explain_aggregate_over_join_labels_columns_from_joined_inputs() {
+    let vfs = Arc::new(SimVfs::new(34021));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, cat INT, qty INT, price INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO items VALUES (1, 10, 2, 100), (2, 20, 1, 250)",
+    )
+    .unwrap();
+    let SqlResult::Explain(plan) = execute_sql(
+        &engine,
+        "EXPLAIN SELECT a.cat, sum(b.price) FROM items a JOIN items b ON b.id = a.qty GROUP BY a.cat",
+    )
+    .unwrap() else {
+        panic!("expected Explain");
+    };
+    assert!(
+        plan.contains("HashAggregate group=[cat] aggs=[SUM(price)]"),
+        "expected group=[cat] aggs=[SUM(price)] in EXPLAIN:\n{plan}"
+    );
+}
+
+#[test]
 fn sql_matches_reference_model_and_enforces_safety_guards() {
     let vfs = Arc::new(SimVfs::new(3403));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();

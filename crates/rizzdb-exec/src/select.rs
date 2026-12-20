@@ -1323,7 +1323,7 @@ impl SelectPlan {
                     (None, None) => format!("${i}"),
                 },
             },
-            Source::Join(j) => j.slot_name(i),
+            Source::Join(j) => j.output_slot_name(i),
             _ => format!("${i}"),
         }
     }

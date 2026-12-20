@@ -1232,6 +1232,13 @@ impl JoinPlan {
             .unwrap_or_else(|| format!("${s}"))
     }
 
+    /// The name `EXPLAIN` gives output column `i` of the join (mapped through `self.read`).
+    pub(crate) fn output_slot_name(&self, i: usize) -> String {
+        self.read
+            .get(i)
+            .map_or_else(|| format!("${i}"), |&raw| self.slot_name(raw))
+    }
+
     /// Pushes the `EXPLAIN` lines of the join, in the statement's order of its inputs, to
     /// `out` (ADR-0086).
     pub(crate) fn explain(
