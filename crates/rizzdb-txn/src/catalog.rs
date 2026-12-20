@@ -70,14 +70,27 @@ pub(crate) struct LifecycleEntry {
 
 pub use rizzdb_store::stats::{GcStats, PruneStep};
 
+/// One `CREATE [OR REPLACE] VIEW` (`Some`) or `DROP VIEW` (`None`) step.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    /// ASCII-lowercased view name key.
+    pub key: Arc<str>,
+    /// `Some(def)` on create/replace; `None` on drop.
+    pub def: Option<Arc<rizzdb_core::ViewDef>>,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
-    /// Table DDL, ascending catalog version (versions are shared with `indexes` and
+    /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`, and
     /// `lifecycle`).
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
+    /// View DDL, ascending catalog version.
+    pub views: Vec<ViewEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
@@ -103,6 +116,11 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
+        let views = self
+            .views
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
         let lifecycle = self
             .lifecycle
             .iter()
@@ -110,6 +128,7 @@ impl Catalog {
             .map(|e| e.version);
         tables
             .chain(indexes)
+            .chain(views)
             .chain(lifecycle)
             .max()
             .unwrap_or(CatalogVersion::ZERO)
@@ -118,8 +137,45 @@ impl Catalog {
     pub fn latest_catalog_version(&self) -> CatalogVersion {
         let t = self.tables.last().map(|e| e.version);
         let i = self.indexes.last().map(|e| e.version);
+        let v = self.views.last().map(|e| e.version);
         let l = self.lifecycle.last().map(|e| e.version);
-        t.max(i).max(l).unwrap_or(CatalogVersion::ZERO)
+        t.max(i).max(v).max(l).unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Records a view creation, replacement, or drop.
+    pub fn add_view(&mut self, entry: ViewEntry) {
+        self.views.push(entry);
+    }
+
+    /// Returns the live view named `name` (ASCII case-insensitive) at `version`, if any.
+    pub fn view_by_name(
+        &self,
+        version: CatalogVersion,
+        name: &str,
+    ) -> Option<&Arc<rizzdb_core::ViewDef>> {
+        let key = name.to_ascii_lowercase();
+        self.views
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.key.as_ref() == key.as_str())
+            .last()
+            .and_then(|e| e.def.as_ref())
+    }
+
+    /// Returns all live views at `version`, ordered by lowercased view name.
+    pub fn live_views(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::ViewDef>> {
+        let mut live: BTreeMap<&str, &Arc<rizzdb_core::ViewDef>> = BTreeMap::new();
+        for e in self.views.iter().take_while(|e| e.version <= version) {
+            match &e.def {
+                Some(def) => {
+                    live.insert(e.key.as_ref(), def);
+                }
+                None => {
+                    live.remove(e.key.as_ref());
+                }
+            }
+        }
+        live.into_values().cloned().collect()
     }
 
     /// Records a readiness, failure or drop.

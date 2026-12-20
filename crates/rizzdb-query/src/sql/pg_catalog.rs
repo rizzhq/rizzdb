@@ -32,6 +32,10 @@ pub(super) fn table_oid(id: TableId) -> i64 {
     100_000 + i64::from(id.get())
 }
 
+fn view_oid(idx: usize) -> i64 {
+    200_000 + (idx as i64) + 1
+}
+
 pub(super) fn sec_index_oid(id: IndexId) -> i64 {
     300_000 + i64::from(id.get())
 }
@@ -855,6 +859,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
 
     fn materialize_rows(&self, view: CatalogView) -> Vec<Vec<Value>> {
         let tables = self.inner.live_tables();
+        let views = self.inner.live_views();
         match view {
             CatalogView::PgNamespace => vec![
                 vec![
@@ -983,6 +988,40 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         ));
                     }
                 }
+                for (i, vdef) in views.iter().enumerate() {
+                    let oid = view_oid(i);
+                    rows.push(vec![
+                        Value::Int64(oid),
+                        Value::text(&vdef.name),
+                        Value::Int64(OID_NS_PUBLIC),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::float(0.0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::text("p"),
+                        Value::text("v"),
+                        Value::Int64(vdef.columns.len() as i64),
+                        Value::Int64(0),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(true),
+                        Value::text("n"),
+                        Value::Bool(false),
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                }
                 rows
             }
             CatalogView::PgAttribute => {
@@ -1016,6 +1055,39 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Int64(if dt == DataType::Text {
+                                OID_COLLATION_DEFAULT
+                            } else {
+                                0
+                            }),
+                        ]);
+                    }
+                }
+                for (i, vdef) in views.iter().enumerate() {
+                    let relid = view_oid(i);
+                    for (pos, (col_name, dt)) in vdef.columns.iter().enumerate() {
+                        let attnum = (pos as i64) + 1;
+                        rows.push(vec![
+                            Value::Int64(relid),
+                            Value::text(col_name),
+                            Value::Int64(i64::from(dt.pg_oid())),
+                            Value::Int64(-1),
+                            Value::Int64(i64::from(dt.pg_type_size())),
+                            Value::Int64(attnum),
+                            Value::Int64(0),
+                            Value::Int64(-1),
+                            Value::Int64(i64::from(dt.pg_typmod())),
+                            Value::Bool(dt.pg_byval()),
+                            Value::text(dt.pg_storage_code()),
+                            Value::text(dt.pg_align_code()),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::text(""),
+                            Value::text(""),
+                            Value::Bool(false),
+                            Value::Bool(true),
+                            Value::Int64(0),
+                            Value::Int64(if *dt == DataType::Text {
                                 OID_COLLATION_DEFAULT
                             } else {
                                 0
@@ -1332,17 +1404,28 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     Value::text("rizzdb"),
                 ],
             ],
-            CatalogView::InfoTables => tables
-                .iter()
-                .map(|def| {
-                    vec![
+            CatalogView::InfoTables => {
+                let mut rows: Vec<Vec<Value>> = tables
+                    .iter()
+                    .map(|def| {
+                        vec![
+                            Value::text("rizzdb"),
+                            Value::text("public"),
+                            Value::text(&def.name),
+                            Value::text("BASE TABLE"),
+                        ]
+                    })
+                    .collect();
+                for vdef in &views {
+                    rows.push(vec![
                         Value::text("rizzdb"),
                         Value::text("public"),
-                        Value::text(&def.name),
-                        Value::text("BASE TABLE"),
-                    ]
-                })
-                .collect(),
+                        Value::text(&vdef.name),
+                        Value::text("VIEW"),
+                    ]);
+                }
+                rows
+            }
             CatalogView::InfoColumns => {
                 let mut rows = Vec::new();
                 for def in &tables {
@@ -1392,6 +1475,29 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::text("rizzdb"),
                             Value::text("pg_catalog"),
                             Value::text(udt_name),
+                            Value::text("NO"),
+                            Value::text("NEVER"),
+                        ]);
+                    }
+                }
+                for vdef in &views {
+                    for (pos, (col_name, dt)) in vdef.columns.iter().enumerate() {
+                        let (num_prec, num_scale) = dt.pg_numeric_precision_scale();
+                        rows.push(vec![
+                            Value::text("rizzdb"),
+                            Value::text("public"),
+                            Value::text(&vdef.name),
+                            Value::text(col_name),
+                            Value::Int64((pos as i64) + 1),
+                            Value::Null,
+                            Value::text("YES"),
+                            Value::text(dt.pg_info_schema_type()),
+                            Value::Null,
+                            num_prec.map_or(Value::Null, Value::Int64),
+                            num_scale.map_or(Value::Null, Value::Int64),
+                            Value::text("rizzdb"),
+                            Value::text("pg_catalog"),
+                            Value::text(dt.pg_type_name()),
                             Value::text("NO"),
                             Value::text("NEVER"),
                         ]);
@@ -1591,12 +1697,33 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 }
                 rows
             }
+            CatalogView::PgViews => views
+                .iter()
+                .map(|vdef| {
+                    vec![
+                        Value::text("public"),
+                        Value::text(&vdef.name),
+                        Value::text("rizzdb"),
+                        Value::text(&vdef.sql),
+                    ]
+                })
+                .collect(),
+            CatalogView::InfoViews => views
+                .iter()
+                .map(|vdef| {
+                    vec![
+                        Value::text("rizzdb"),
+                        Value::text("public"),
+                        Value::text(&vdef.name),
+                        Value::text(&vdef.sql),
+                    ]
+                })
+                .collect(),
             CatalogView::PgDescription
             | CatalogView::PgInherits
             | CatalogView::PgRules
             | CatalogView::PgTrigger
             | CatalogView::PgEnum
-            | CatalogView::PgViews
             | CatalogView::PgMatviews
             | CatalogView::PgSequences
             | CatalogView::PgPolicy
@@ -1605,8 +1732,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             | CatalogView::PgPublicationRel
             | CatalogView::PgPublicationNamespace
             | CatalogView::PgOpclass
-            | CatalogView::PgSequence
-            | CatalogView::InfoViews => Vec::new(),
+            | CatalogView::PgSequence => Vec::new(),
         }
     }
 
@@ -1788,6 +1914,14 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn live_tables(&self) -> Vec<TableDef> {
         self.inner.live_tables()
+    }
+
+    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        self.inner.view_def(name)
+    }
+
+    fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
+        self.inner.live_views()
     }
 
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {

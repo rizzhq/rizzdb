@@ -75,6 +75,8 @@ pub struct DurableState {
     pub next_txn_id: TxnId,
     /// Index definitions with their creation timestamps (bitmaps are never persisted).
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
+    /// Live SQL view definitions keyed by ASCII-lowercased view name.
+    pub views: BTreeMap<String, rizzdb_core::ViewDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -152,6 +154,7 @@ impl DurableState {
                 })
                 .collect(),
             indexes: self.indexes.clone(),
+            views: self.views.clone(),
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -200,6 +203,7 @@ impl DurableState {
             tables,
             next_txn_id: header.next_txn_id,
             indexes: header.indexes.clone(),
+            views: header.views.clone(),
             lifecycle: header.lifecycle.clone(),
         })
     }
@@ -265,6 +269,13 @@ impl DurableState {
                         CatalogChange::AlterTable { table, change } => {
                             let t = self.tables.get_mut(table).expect("validated table");
                             t.def = crate::meta::altered(&t.def, change, ts, c.catalog_version);
+                        }
+                        CatalogChange::CreateView(def) => {
+                            self.views
+                                .insert(def.name.to_ascii_lowercase(), def.clone());
+                        }
+                        CatalogChange::DropView { name } => {
+                            self.views.remove(&name.to_ascii_lowercase());
                         }
                         CatalogChange::Batch(_) => {
                             unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -431,6 +442,7 @@ impl DurableState {
             tables,
             next_txn_id,
             indexes: BTreeMap::new(),
+            views: BTreeMap::new(),
             lifecycle: CatalogLifecycle::default(),
         };
         let n = r.count(15)?;

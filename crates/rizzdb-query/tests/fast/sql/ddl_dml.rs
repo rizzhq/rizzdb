@@ -5325,3 +5325,89 @@ fn json_dot_path_in_update_set_and_returning() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn persisted_views_survive_wal_replay_and_checkpoint_reopen() {
+    let vfs = Arc::new(SimVfs::new(0x51e7));
+    {
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE vbase (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, amt BIGINT NOT NULL)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO vbase VALUES (1, 'a', 10), (2, 'b', 25), (3, 'a', 30)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE VIEW v_a AS SELECT id, amt FROM vbase WHERE grp = 'a'",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE VIEW v_sum(g, total) AS SELECT grp, SUM(amt) FROM vbase GROUP BY grp",
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE VIEW v_drop_me AS SELECT id FROM vbase").unwrap();
+        execute_sql(&engine, "DROP VIEW v_drop_me").unwrap();
+
+        // Savepoint rollback inside explicit transaction unwinds view DDL cleanly.
+        let mut txn = engine.begin();
+        execute_sql_in_txn(
+            &mut txn,
+            "CREATE OR REPLACE VIEW v_a AS SELECT id, amt, amt * 2 AS dbl FROM vbase WHERE grp = 'a'",
+        )
+        .unwrap();
+        let sp = txn.savepoint();
+        execute_sql_in_txn(&mut txn, "CREATE VIEW v_rolled_back AS SELECT 1 AS x").unwrap();
+        assert!(txn.view("v_rolled_back").is_some());
+        txn.rollback_to(sp);
+        assert!(txn.view("v_rolled_back").is_none());
+        let _ = txn.commit().unwrap();
+    }
+
+    // Reopen from WAL only (no checkpoint yet): views and OR REPLACE must survive.
+    {
+        let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT id, amt, dbl FROM v_a ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(10), Value::Int64(20)],
+                vec![Value::Int64(3), Value::Int64(30), Value::Int64(60)],
+            ]
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT g, total FROM v_sum ORDER BY g"),
+            vec![
+                vec![Value::text("a"), Value::Int64(40)],
+                vec![Value::text("b"), Value::Int64(25)],
+            ]
+        );
+        assert!(execute_sql(&engine, "SELECT * FROM v_drop_me").is_err());
+        assert!(execute_sql(&engine, "SELECT * FROM v_rolled_back").is_err());
+
+        // Checkpoint and verify catalog survives checkpoint + reopen.
+        execute_sql(&engine, "CHECKPOINT").unwrap();
+    }
+
+    {
+        let engine = Engine::open(vfs, EngineConfig::default()).unwrap();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT viewname FROM pg_catalog.pg_views ORDER BY viewname"
+            ),
+            vec![vec![Value::text("v_a")], vec![Value::text("v_sum")]]
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT id, dbl FROM v_a ORDER BY id"),
+            vec![
+                vec![Value::Int64(1), Value::Int64(20)],
+                vec![Value::Int64(3), Value::Int64(60)],
+            ]
+        );
+    }
+}

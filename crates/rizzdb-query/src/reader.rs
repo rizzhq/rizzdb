@@ -33,6 +33,15 @@ pub trait Reader {
     fn live_tables(&self) -> Vec<TableDef> {
         Vec::new()
     }
+    /// Returns the persisted view named `name` (case-insensitive), if one exists.
+    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        let _ = name;
+        None
+    }
+    /// All live (not dropped) user views in the snapshot, ordered by lowercased name.
+    fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
+        Vec::new()
+    }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).
@@ -854,6 +863,12 @@ impl Reader for Txn<'_> {
     fn live_tables(&self) -> Vec<TableDef> {
         Txn::live_tables(self)
     }
+    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        Txn::view(self, name)
+    }
+    fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
+        Txn::live_views(self)
+    }
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let rows = profile::timed(Phase::Scan, || Txn::scan(self, t))?;
         profile::count(Counter::ScanRows, rows.len() as u64);
@@ -1345,6 +1360,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
 
     fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
         self.0.table_def(table)
+    }
+
+    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        self.0.view_def(name)
     }
 }
 

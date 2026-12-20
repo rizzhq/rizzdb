@@ -74,8 +74,10 @@ enum Source {
 
 #[derive(Clone, Debug)]
 struct Union {
-    arms: Vec<SelectPlan>,
-    /// How many arms from the first are made distinct together.
+    arms: Vec<crate::subquery::Statement>,
+    /// Set operator and `ALL` flag for each arm after the first (`ops.len() + 1 == arms.len()`).
+    ops: Vec<(rizzdb_sql::SetOp, bool)>,
+    /// When every op is `Union`, how many arms from the first are made distinct together.
     distinct_arms: usize,
 }
 
@@ -166,11 +168,17 @@ fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectP
         first.limit_expr,
         first.offset_expr,
     ) = (None, None, None, None);
-    let mut arms = vec![plan(&first, columns)?];
+    let mut arms = vec![crate::subquery::plan(&first, columns)?];
+    let mut ops = Vec::with_capacity(s.unions.len());
     for u in &s.unions {
-        arms.push(plan(&u.select, columns)?);
+        arms.push(crate::subquery::plan(&u.select, columns)?);
+        ops.push((u.op, u.all));
     }
-    let distinct_arms = s.unions.iter().rposition(|u| !u.all).map_or(0, |i| i + 2);
+    let distinct_arms = if ops.iter().all(|(op, _)| *op == rizzdb_sql::SetOp::Union) {
+        s.unions.iter().rposition(|u| !u.all).map_or(0, |i| i + 2)
+    } else {
+        0
+    };
     let mut sort = Vec::new();
     for o in &s.order_by {
         match &o.target {
@@ -199,6 +207,7 @@ fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<SelectP
     finish(
         Source::Union(Box::new(Union {
             arms,
+            ops,
             distinct_arms,
         })),
         &shape,
@@ -373,6 +382,11 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
         }) => Source::Derived(Box::new(crate::subquery::plan(query, cols)?)),
         Some(f @ BoundFrom::TableFunc { .. }) => {
             Source::Derived(Box::new(crate::subquery::table_func(f)?))
+        }
+        Some(BoundFrom::CteRef { cte_name, .. }) => {
+            Source::Derived(Box::new(crate::subquery::Statement::CteScan {
+                name: cte_name.clone(),
+            }))
         }
         Some(_) => return None,
     };
@@ -657,7 +671,9 @@ impl SelectPlan {
             Source::Aggregate(a) => Box::new(a.tables()),
             Source::Join(j) => Box::new(j.tables()),
             Source::Derived(d) => d.tables(),
-            Source::Union(u) => Box::new(u.arms.iter().flat_map(SelectPlan::tables)),
+            Source::Union(u) => {
+                Box::new(u.arms.iter().flat_map(crate::subquery::Statement::tables))
+            }
         }
     }
 
@@ -1255,8 +1271,12 @@ impl SelectPlan {
             }
             Source::Union(u) => {
                 filter(out);
-                let all = if u.distinct_arms == 0 { " all" } else { "" };
-                out.push(format!("Union{all} arms={}", u.arms.len()));
+                if u.ops.iter().all(|(op, _)| *op == rizzdb_sql::SetOp::Union) {
+                    let all = if u.distinct_arms == 0 { " all" } else { "" };
+                    out.push(format!("Union{all} arms={}", u.arms.len()));
+                } else {
+                    out.push(format!("SetOp arms={}", u.arms.len()));
+                }
                 return out.nest(|out| {
                     u.arms
                         .iter()
@@ -1475,19 +1495,23 @@ impl SelectPlan {
             Source::Join(j) => return Ok((Input::Join(Box::new(j.open(*env, storage)?)), false)),
             Source::Derived(d) => return Ok((Input::Derived(d.run(*env, storage)?), false)),
             Source::Union(u) => {
-                let rows = UnionRows {
-                    arms: &u.arms,
-                    distinct_arms: u.distinct_arms,
-                    next: 0,
-                    current: None,
-                    env: *env,
-                    storage,
-                    seen: HashSet::new(),
-                    held: Reservation::new(env.rc),
-                    max_batch_bytes: 0,
-                    spilled: None,
-                };
-                return Ok((Input::Derived(Box::new(rows)), false));
+                if u.ops.iter().all(|(op, _)| *op == rizzdb_sql::SetOp::Union) {
+                    let rows = UnionRows {
+                        arms: &u.arms,
+                        distinct_arms: u.distinct_arms,
+                        next: 0,
+                        current: None,
+                        env: *env,
+                        storage,
+                        seen: HashSet::new(),
+                        held: Reservation::new(env.rc),
+                        max_batch_bytes: 0,
+                        spilled: None,
+                    };
+                    return Ok((Input::Derived(Box::new(rows)), false));
+                }
+                let rows = open_set_op_rows(&u.arms, &u.ops, *env, storage)?;
+                return Ok((Input::Derived(rows), false));
             }
             Source::Aggregate(a) => {
                 return Ok((Input::Derived(a.fold(*env, storage)?), false));
@@ -1838,7 +1862,7 @@ impl Iterator for Input<'_> {
 
 /// The rows of a union's arms, one arm after the other.
 struct UnionRows<'a> {
-    arms: &'a [SelectPlan],
+    arms: &'a [crate::subquery::Statement],
     distinct_arms: usize,
     next: usize,
     current: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
@@ -1848,6 +1872,162 @@ struct UnionRows<'a> {
     held: Reservation<'a>,
     max_batch_bytes: usize,
     spilled: Option<crate::spill::SpilledDistinctIter<'a>>,
+}
+
+/// Evaluates a left-to-right chain of `UNION | INTERSECT | EXCEPT [ALL]` arms with exact SQL
+/// multiset semantics (`SqlSetKey` equality: `NULL == NULL`, mixed-scale `Decimal` equal) and
+/// `MemoryManager` + `check_cancel()` enforcement.
+fn open_set_op_rows<'a>(
+    arms: &'a [crate::subquery::Statement],
+    ops: &'a [(rizzdb_sql::SetOp, bool)],
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+    let set_key_row_bytes = |key: &[SqlSetKey]| -> usize {
+        key.iter()
+            .map(|k| rizzdb_core::query_memory::value_bytes(&k.0))
+            .sum::<usize>()
+            .saturating_add(64)
+    };
+    let mut acc: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = arms[0].run(env, storage)?;
+    for ((op, all), arm) in ops.iter().zip(&arms[1..]) {
+        let op = *op;
+        let all = *all;
+        match op {
+            rizzdb_sql::SetOp::Union if all => {
+                let right = arm.run(env, storage)?;
+                acc = Box::new(acc.chain(right));
+            }
+            rizzdb_sql::SetOp::Union => {
+                let right = arm.run(env, storage)?;
+                let mut combined = acc.chain(right);
+                let mut seen: HashSet<Vec<SqlSetKey>> = HashSet::new();
+                let mut held = Reservation::new(env.rc);
+                acc = Box::new(std::iter::from_fn(move || {
+                    loop {
+                        if let Err(e) = env.rc.check_cancel() {
+                            return Some(Err(e));
+                        }
+                        let batch = match combined.next()? {
+                            Ok(b) => b,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        let mut keep = Vec::new();
+                        for r in 0..batch.len() {
+                            let key: Vec<SqlSetKey> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| SqlSetKey(c.get(r)))
+                                .collect();
+                            if !seen.contains(&key) {
+                                let bytes = set_key_row_bytes(&key);
+                                if let Err(e) = held.grow(bytes) {
+                                    return Some(Err(e));
+                                }
+                                seen.insert(key);
+                                keep.push(r);
+                            }
+                        }
+                        if !keep.is_empty() {
+                            let cols: Vec<Column> =
+                                batch.columns().iter().map(|c| c.gather(&keep)).collect();
+                            return Some(Ok(ResultBatch::new(cols)));
+                        }
+                    }
+                }));
+            }
+            rizzdb_sql::SetOp::Intersect | rizzdb_sql::SetOp::Except => {
+                let mut right_counts: std::collections::HashMap<Vec<SqlSetKey>, usize> =
+                    std::collections::HashMap::new();
+                let mut held = Reservation::new(env.rc);
+                for b in arm.run(env, storage)? {
+                    env.rc.check_cancel()?;
+                    let b = b?;
+                    for r in 0..b.len() {
+                        let key: Vec<SqlSetKey> =
+                            b.columns().iter().map(|c| SqlSetKey(c.get(r))).collect();
+                        if let Some(cnt) = right_counts.get_mut(&key) {
+                            *cnt += 1;
+                        } else {
+                            let bytes = set_key_row_bytes(&key)
+                                .saturating_add(std::mem::size_of::<usize>());
+                            held.grow(bytes)?;
+                            right_counts.insert(key, 1);
+                        }
+                    }
+                }
+                let mut left = acc;
+                acc = Box::new(std::iter::from_fn(move || {
+                    loop {
+                        if let Err(e) = env.rc.check_cancel() {
+                            return Some(Err(e));
+                        }
+                        let batch = match left.next()? {
+                            Ok(b) => b,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        let mut keep = Vec::new();
+                        for r in 0..batch.len() {
+                            let key: Vec<SqlSetKey> = batch
+                                .columns()
+                                .iter()
+                                .map(|c| SqlSetKey(c.get(r)))
+                                .collect();
+                            let emit = match (op, all) {
+                                (rizzdb_sql::SetOp::Intersect, false) => {
+                                    right_counts.remove(&key).is_some()
+                                }
+                                (rizzdb_sql::SetOp::Intersect, true) => {
+                                    if let Some(cnt) = right_counts.get_mut(&key)
+                                        && *cnt > 0
+                                    {
+                                        *cnt -= 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                (rizzdb_sql::SetOp::Except, false) => {
+                                    match right_counts.entry(key) {
+                                        std::collections::hash_map::Entry::Occupied(_) => false,
+                                        std::collections::hash_map::Entry::Vacant(slot) => {
+                                            let bytes = set_key_row_bytes(slot.key())
+                                                .saturating_add(std::mem::size_of::<usize>());
+                                            if let Err(e) = held.grow(bytes) {
+                                                return Some(Err(e));
+                                            }
+                                            slot.insert(1);
+                                            true
+                                        }
+                                    }
+                                }
+                                (rizzdb_sql::SetOp::Except, true) => {
+                                    if let Some(cnt) = right_counts.get_mut(&key)
+                                        && *cnt > 0
+                                    {
+                                        *cnt -= 1;
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                }
+                                (rizzdb_sql::SetOp::Union, _) => unreachable!(),
+                            };
+                            if emit {
+                                keep.push(r);
+                            }
+                        }
+                        if !keep.is_empty() {
+                            let cols: Vec<Column> =
+                                batch.columns().iter().map(|c| c.gather(&keep)).collect();
+                            return Some(Ok(ResultBatch::new(cols)));
+                        }
+                    }
+                }));
+            }
+        }
+    }
+    Ok(acc)
 }
 
 impl Iterator for UnionRows<'_> {

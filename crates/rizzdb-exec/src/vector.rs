@@ -2297,6 +2297,7 @@ mod tests {
             rc: &ctx,
             catalog_funcs: None,
             scans: &[],
+            cte_tables: None,
         };
         // >16 literals exercise the sorted binary-search branch; duplicates and out-of-range
         // i64 values are handled cleanly without narrowing overflow.
@@ -2364,6 +2365,7 @@ mod tests {
             rc: &ctx,
             catalog_funcs: None,
             scans: &[],
+            cte_tables: None,
         };
         let col_expr = |slot: usize, dt: DataType| {
             TypedExpr::Column(ColumnBinding {

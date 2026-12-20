@@ -175,7 +175,7 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
     if let Some(oe) = &select.offset_expr {
         b = b.saturating_add(estimate_expr_bytes(oe));
     }
-    for (_, branch) in &select.unions {
+    for (_, _, branch) in &select.unions {
         b = b.saturating_add(estimate_select_bytes(branch));
     }
     b
@@ -368,6 +368,17 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         | Statement::Savepoint { name }
         | Statement::ReleaseSavepoint { name }
         | Statement::RollbackToSavepoint { name } => estimate_str_bytes(name),
+        Statement::Utility(Utility::CreateView(cv)) => estimate_str_bytes(&cv.name)
+            .saturating_add(estimate_str_bytes(&cv.query_sql))
+            .saturating_add(
+                cv.columns
+                    .as_ref()
+                    .map_or(0, |cols| cols.iter().map(|c| estimate_str_bytes(c)).sum()),
+            ),
+        Statement::Utility(Utility::DropView { names, .. }) => names
+            .iter()
+            .map(|n| estimate_str_bytes(n))
+            .fold(0usize, usize::saturating_add),
         Statement::Utility(
             Utility::AlterTable { table, .. }
             | Utility::Truncate { table }

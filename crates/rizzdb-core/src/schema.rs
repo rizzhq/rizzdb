@@ -928,6 +928,17 @@ pub struct IndexDef {
     pub kind: IndexKind,
 }
 
+/// Definition of a persisted SQL view (`CREATE [OR REPLACE] VIEW`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewDef {
+    /// View name (case-preserved; matched ASCII case-insensitively).
+    pub name: String,
+    /// Defining `SELECT` query SQL text.
+    pub sql: String,
+    /// Output column names and types validated at creation/replacement time.
+    pub columns: Vec<(String, DataType)>,
+}
+
 impl IndexDef {
     /// A bitmap index on `column`.
     pub fn bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {

@@ -437,6 +437,7 @@ fn target_select(
 ) -> crate::parser::SelectStmt {
     crate::parser::SelectStmt {
         ctes: Vec::new(),
+        recursive: false,
         distinct: false,
         items: vec![crate::parser::SelectItem::Wildcard],
         from: Some(crate::parser::TableRef {
@@ -963,8 +964,11 @@ fn finite_float(text: &str) -> Result<Value> {
 /// Gives each untyped `NULL` the type its context expects (`Text` where nothing does), as
 /// PostgreSQL resolves an `unknown` constant, and the node above it the type that follows.
 fn finalize_select(bs: &mut BoundSelect) {
-    for (_, cte) in &mut bs.ctes {
-        finalize_select(cte);
+    for cte in &mut bs.ctes {
+        finalize_select(&mut cte.query);
+        if let Some(rec) = &mut cte.recursive_term {
+            finalize_select(rec);
+        }
     }
     if let Some(from) = &mut bs.from {
         finalize_from(from);
@@ -1104,8 +1108,11 @@ fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
 /// Checks that every expression of `bs` has a concrete type and every output column the type
 /// of the expression that produces it.
 pub fn check_final_types(bs: &BoundSelect) -> Result<()> {
-    for (_, cte) in &bs.ctes {
-        check_final_types(cte)?;
+    for cte in &bs.ctes {
+        check_final_types(&cte.query)?;
+        if let Some(rec) = &cte.recursive_term {
+            check_final_types(rec)?;
+        }
     }
     for from in bs.from.iter().chain(bs.joins.iter().map(|j| &j.right)) {
         match from {

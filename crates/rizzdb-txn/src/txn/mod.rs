@@ -1162,6 +1162,22 @@ impl<'e> Txn<'e> {
             .collect()
     }
 
+    /// Resolves a live persisted SQL view by name (ASCII case-insensitive) in the transaction's
+    /// effective catalog.
+    pub fn view(&self, name: &str) -> Option<Arc<rizzdb_core::ViewDef>> {
+        self.catalog_view()
+            .catalog
+            .view_by_name(self.effective_catalog_version(), name)
+            .cloned()
+    }
+
+    /// All live (not dropped) persisted SQL views in the transaction's effective catalog.
+    pub fn live_views(&self) -> Vec<Arc<rizzdb_core::ViewDef>> {
+        self.catalog_view()
+            .catalog
+            .live_views(self.effective_catalog_version())
+    }
+
     /// Whether any live table in the transaction's effective catalog passes `f`, without
     /// copying the definitions.
     pub fn any_live_table(&self, f: impl FnMut(&rizzdb_core::TableDef) -> bool) -> bool {

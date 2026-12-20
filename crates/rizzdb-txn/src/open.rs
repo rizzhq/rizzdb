@@ -234,6 +234,22 @@ impl EngineInner {
                         });
                         store.tables.remove(table);
                     }
+                    CatalogChange::CreateView(def) => {
+                        store.catalog.add_view(crate::catalog::ViewEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            def: Some(std::sync::Arc::new(def.clone())),
+                        });
+                    }
+                    CatalogChange::DropView { name } => {
+                        store.catalog.add_view(crate::catalog::ViewEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            def: None,
+                        });
+                    }
                     // The format of a history with a projection's change (payload 5) is refused at
                     // its manifest (v6), and payload 6 has no such change.
                     other => {

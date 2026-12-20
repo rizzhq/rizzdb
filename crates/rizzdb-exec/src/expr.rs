@@ -27,6 +27,10 @@ pub struct Env<'a> {
     /// The table scans' filters with their parameter ranges, by scan number, each made from
     /// `params` at the scan's first read; empty where `params` are not the statement's.
     pub scans: &'a [std::cell::OnceCell<crate::storage::ScanFilters>],
+    /// Materialized recursive CTE working/final tables keyed by CTE name.
+    pub cte_tables: Option<
+        &'a std::collections::HashMap<String, std::sync::Arc<Vec<rizzdb_core::ResultBatch>>>,
+    >,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

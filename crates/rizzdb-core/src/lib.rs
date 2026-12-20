@@ -56,7 +56,7 @@ pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
     ForeignKeyConstraint, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_INDEX_COLUMNS,
     MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, TableConstraints, TableDef, TableDefInput,
-    TableStorage,
+    TableStorage, ViewDef,
 };
 pub use semantics::{
     BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,

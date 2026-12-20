@@ -1,6 +1,8 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
-use rizzdb_sql::utility::{AlterTableOp, CreateIndex, CreateTable, ParsedForeignKey, Utility};
+use rizzdb_sql::utility::{
+    AlterTableOp, CreateIndex, CreateTable, CreateView, ParsedForeignKey, Utility,
+};
 
 use super::dml::{build_table_constraints, validate_table_checks};
 use super::*;
@@ -98,6 +100,12 @@ pub(super) fn exec_stmt_in_txn(
             foreign_keys,
             type_bounds,
         }) => with_stmt_savepoint(txn, |txn| {
+            if txn.view(name).is_some() {
+                if *if_not_exists {
+                    return Ok(SqlResult::Ddl);
+                }
+                return Err(Error::TableExists { name: name.clone() });
+            }
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
                 txn,
                 name,
@@ -256,6 +264,18 @@ pub(super) fn exec_stmt_in_txn(
                     txn.rename_column(table_id, cid, new_name)?;
                 }
             }
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::CreateView(cv) => with_stmt_savepoint(txn, |txn| {
+            exec_create_view_in_txn(txn, cv)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::DropView {
+            names,
+            if_exists,
+            cascade,
+        } => with_stmt_savepoint(txn, |txn| {
+            exec_drop_views_in_txn(txn, names, *if_exists, *cascade)?;
             Ok(SqlResult::Ddl)
         }),
         Utility::Checkpoint | Utility::CompactTable { .. } => Err(Error::InvalidQuery {
@@ -426,6 +446,12 @@ pub(super) fn exec_stmt_on_engine(
             type_bounds,
         }) => {
             let ro = engine.begin_read_only();
+            if ro.view(name).is_some() {
+                if *if_not_exists {
+                    return Ok(SqlResult::Ddl);
+                }
+                return Err(Error::TableExists { name: name.clone() });
+            }
             let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
                 &ro,
                 name,
@@ -638,6 +664,22 @@ pub(super) fn exec_stmt_on_engine(
                 usize::try_from(removed).unwrap_or(usize::MAX),
             ))
         }
+        Utility::CreateView(cv) => {
+            let mut txn = engine.begin();
+            exec_create_view_in_txn(&mut txn, cv)?;
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::DropView {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            let mut txn = engine.begin();
+            exec_drop_views_in_txn(&mut txn, names, *if_exists, *cascade)?;
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
         Utility::Checkpoint => {
             engine.checkpoint_flushing()?;
             Ok(SqlResult::Ddl)
@@ -657,6 +699,150 @@ pub(super) fn exec_stmt_on_engine(
             }
         }
     }
+}
+
+/// Stages `CREATE [OR REPLACE] VIEW` in `txn` and verifies that the resulting view graph is
+/// acyclic (catching self-referential or mutually recursive `OR REPLACE` definitions).
+fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
+    let def = prepare_create_view_ddl(txn, cv)?;
+    let check_sql = format!("SELECT * FROM \"{}\"", def.name.replace('"', "\"\""));
+    txn.create_view(def, cv.or_replace)?;
+    if cv.or_replace {
+        let parsed = rizzdb_sql::parse(&check_sql)?;
+        let cat = pg_catalog::CatalogReader::new(&*txn);
+        let _ = rizzdb_sql::bind(&parsed, &crate::reader::ReaderCatalog(&cat), &[])?;
+    }
+    Ok(())
+}
+
+/// Validates `CREATE [OR REPLACE] VIEW` by binding its defining query against the active
+/// snapshot and checking PostgreSQL `OR REPLACE` column-compatibility rules.
+fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core::ViewDef> {
+    if txn.table(&cv.name).is_ok() {
+        return Err(Error::TableExists {
+            name: cv.name.clone(),
+        });
+    }
+    let existing = txn.view(&cv.name);
+    if !cv.or_replace && existing.is_some() {
+        return Err(Error::TableExists {
+            name: cv.name.clone(),
+        });
+    }
+    let parsed = rizzdb_sql::parse(&cv.query_sql)?;
+    let cat = pg_catalog::CatalogReader::new(txn);
+    let bound = rizzdb_sql::bind(&parsed, &crate::reader::ReaderCatalog(&cat), &[])?;
+    let rizzdb_sql::BoundStatement::Query(q) = bound else {
+        return Err(Error::InvalidQuery {
+            message: "CREATE VIEW definition must be a SELECT query".to_owned(),
+        });
+    };
+    let mut cols: Vec<(String, rizzdb_core::DataType)> = q.select.output_schema;
+    if let Some(explicit_cols) = &cv.columns {
+        if explicit_cols.len() > cols.len() {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "CREATE VIEW specifies more column names ({}) than columns ({})",
+                    explicit_cols.len(),
+                    cols.len()
+                ),
+            });
+        }
+        for (dst, name) in cols.iter_mut().zip(explicit_cols) {
+            dst.0.clone_from(name);
+        }
+    }
+    let mut seen = std::collections::HashSet::with_capacity(cols.len());
+    for (cname, _) in &cols {
+        if !seen.insert(cname.to_ascii_lowercase()) {
+            return Err(Error::InvalidQuery {
+                message: format!("column {cname:?} specified more than once"),
+            });
+        }
+    }
+    if let Some(old) = existing {
+        if cols.len() < old.columns.len() {
+            return Err(Error::InvalidQuery {
+                message: "cannot drop columns from view".to_owned(),
+            });
+        }
+        for (i, (old_name, old_ty)) in old.columns.iter().enumerate() {
+            let (new_name, new_ty) = &cols[i];
+            if !old_name.eq_ignore_ascii_case(new_name) {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "cannot change name of view column {old_name:?} to {new_name:?}"
+                    ),
+                });
+            }
+            if old_ty != new_ty {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "cannot change data type of view column {old_name:?} from {old_ty:?} to {new_ty:?}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(rizzdb_core::ViewDef {
+        name: cv.name.clone(),
+        sql: cv.query_sql.clone(),
+        columns: cols,
+    })
+}
+
+/// Drops one or more views inside `txn`, enforcing view-on-view dependency checks (`RESTRICT` vs
+/// `CASCADE`).
+fn exec_drop_views_in_txn(
+    txn: &mut Txn<'_>,
+    names: &[String],
+    if_exists: bool,
+    cascade: bool,
+) -> Result<()> {
+    let mut dropped_any = false;
+    for name in names {
+        if txn.drop_view(name, if_exists)? {
+            dropped_any = true;
+        }
+    }
+    if !dropped_any {
+        return Ok(());
+    }
+    loop {
+        let remaining = txn.live_views();
+        let mut broken: Vec<String> = Vec::new();
+        {
+            let cat = pg_catalog::CatalogReader::new(&*txn);
+            let lookup = crate::reader::ReaderCatalog(&cat);
+            for view in &remaining {
+                let parsed = match rizzdb_sql::parse(&view.sql) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if matches!(
+                    rizzdb_sql::bind(&parsed, &lookup, &[]),
+                    Err(Error::UnknownTableName { .. })
+                ) {
+                    broken.push(view.name.clone());
+                }
+            }
+        }
+        if broken.is_empty() {
+            break;
+        }
+        if !cascade {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "cannot drop view because view {:?} depends on it (use CASCADE to drop dependent views)",
+                    broken[0]
+                ),
+            });
+        }
+        for dep in broken {
+            let _ = txn.drop_view(&dep, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's

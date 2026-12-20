@@ -280,6 +280,9 @@ impl Leaf {
             }
             | BoundFrom::TableFunc {
                 columns, qualifier, ..
+            }
+            | BoundFrom::CteRef {
+                columns, qualifier, ..
             } => {
                 let (names, types) = columns.iter().cloned().unzip();
                 (None, Vec::new(), names, types, qualifier)

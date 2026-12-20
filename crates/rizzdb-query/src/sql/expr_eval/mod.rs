@@ -28,6 +28,7 @@ pub(super) fn eval_typed_expr(
         rc: res,
         catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
         scans: &[],
+        cte_tables: None,
     };
     rizzdb_exec::expr::eval_row(expr, row, outer_rows, &env)
 }

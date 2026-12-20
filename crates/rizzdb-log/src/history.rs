@@ -213,12 +213,27 @@ impl CatalogHistory {
         }
         let mut indexes = self.current.indexes.clone();
         indexes.retain(|_, (_, created)| *created <= ts);
+        let mut views = BTreeMap::new();
+        for rec in self.records_through(ts) {
+            for op in rec.change.ops() {
+                match op {
+                    CatalogChange::CreateView(def) => {
+                        views.insert(def.name.to_ascii_lowercase(), def.clone());
+                    }
+                    CatalogChange::DropView { name } => {
+                        views.remove(&name.to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
         DurableMeta {
             visible_ts: ts,
             catalog_version: self.version_at(ts),
             next_txn_id: Default::default(),
             tables,
             indexes,
+            views,
             lifecycle: self.current.lifecycle.at(ts),
         }
     }

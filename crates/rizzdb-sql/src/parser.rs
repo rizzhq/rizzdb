@@ -6,11 +6,11 @@ use rizzdb_core::{
     Value,
 };
 
-use crate::ir::JoinKind;
+use crate::ir::{JoinKind, SetOp};
 use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
 pub(crate) use crate::utility::{
-    AlterTableOp, CreateIndex, CreateTable, ParsedForeignKey, Utility,
+    AlterTableOp, CreateIndex, CreateTable, CreateView, ParsedForeignKey, Utility,
 };
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
@@ -208,6 +208,8 @@ pub(crate) struct LockClause {
 pub(crate) struct SelectStmt {
     /// Zero or more `WITH` Common Table Expressions.
     pub ctes: Vec<CteDef>,
+    /// `WITH RECURSIVE`.
+    pub recursive: bool,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
     /// Projection / aggregate items.
@@ -232,8 +234,8 @@ pub(crate) struct SelectStmt {
     pub limit_expr: Option<Box<SqlExpr>>,
     /// Optional parameterized/expression `OFFSET` (resolved before execution).
     pub offset_expr: Option<Box<SqlExpr>>,
-    /// Zero or more chained `UNION [ALL]` branches (`(all, branch)`).
-    pub unions: Vec<(bool, SelectStmt)>,
+    /// Zero or more chained `UNION | INTERSECT | EXCEPT [ALL]` branches (`(op, all, branch)`).
+    pub unions: Vec<(SetOp, bool, SelectStmt)>,
     /// Zero or more `FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE` clauses.
     pub locking: Vec<LockClause>,
 }
@@ -822,6 +824,17 @@ pub(crate) fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
     Ok(expr)
 }
 
+/// Parses a persisted view definition's `SELECT` query.
+pub(crate) fn parse_select_only(sql: &str) -> Result<SelectStmt> {
+    let (stmt, _) = parse_sql_counting_params(sql, Limit::Tokens.max())?;
+    match stmt {
+        Statement::Select(s) => Ok(s),
+        _ => Err(Error::InvalidQuery {
+            message: "view definition must be a SELECT query".to_owned(),
+        }),
+    }
+}
+
 struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
@@ -969,7 +982,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
-        if self.is_kw("SELECT") || self.is_kw("WITH") {
+        if self.is_kw("SELECT")
+            || self.is_kw("WITH")
+            || self.is_kw("VALUES")
+            || self.peek() == Some(&Token::LParen)
+        {
             Ok(Statement::Select(self.parse_select()?))
         } else if self.eat_kw("EXPLAIN") {
             let analyze = self.eat_kw("ANALYZE");
@@ -1088,7 +1105,9 @@ impl<'a> Parser<'a> {
 
     fn parse_select_inner(&mut self) -> Result<SelectStmt> {
         let mut ctes = Vec::new();
+        let mut recursive = false;
         if self.eat_kw("WITH") {
+            recursive = self.eat_kw("RECURSIVE");
             loop {
                 self.total_ctes += 1;
                 Limit::Ctes.check(self.total_ctes, || "query".into())?;
@@ -1107,6 +1126,12 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.expect_kw("AS")?;
+                // Optional PostgreSQL CTE materialization hint (`[NOT] MATERIALIZED`).
+                if self.eat_kw("NOT") {
+                    self.expect_kw("MATERIALIZED")?;
+                } else {
+                    let _ = self.eat_kw("MATERIALIZED");
+                }
                 self.expect(&Token::LParen)?;
                 let query = self.parse_select()?;
                 self.expect(&Token::RParen)?;
@@ -1120,15 +1145,64 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let mut first = self.parse_select_branch()?;
-        first.ctes = ctes;
-
-        while self.eat_kw("UNION") {
+        let mut first = if self.consume_if(&Token::LParen) {
+            let inner = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            inner
+        } else {
+            self.parse_select_branch()?
+        };
+        let mut chain: Vec<(SetOp, bool, SelectStmt)> = Vec::new();
+        loop {
+            let op = if self.eat_kw("UNION") {
+                SetOp::Union
+            } else if self.eat_kw("INTERSECT") {
+                SetOp::Intersect
+            } else if self.eat_kw("EXCEPT") {
+                SetOp::Except
+            } else {
+                break;
+            };
             let all = self.eat_kw("ALL");
             if !all {
                 let _ = self.eat_kw("DISTINCT");
             }
-            first.unions.push((all, self.parse_select_branch()?));
+            let rhs = if self.consume_if(&Token::LParen) {
+                let inner = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                inner
+            } else {
+                self.parse_select_branch()?
+            };
+            chain.push((op, all, rhs));
+        }
+        if !chain.is_empty() {
+            // Fold INTERSECT tighter than UNION/EXCEPT iteratively (no extra recursion depth).
+            let mut out: Vec<(SetOp, bool, SelectStmt)> = Vec::with_capacity(chain.len());
+            for (op, all, rhs) in chain {
+                if op == SetOp::Intersect
+                    && let Some((_, _, last_rhs)) = out.last_mut()
+                {
+                    if has_branch_modifiers(last_rhs) {
+                        let prev = std::mem::replace(last_rhs, wrap_as_derived_placeholder());
+                        *last_rhs = wrap_as_derived(prev);
+                    }
+                    last_rhs.unions.push((SetOp::Intersect, all, rhs));
+                    continue;
+                }
+                if out.is_empty() && has_branch_modifiers(&first) {
+                    first = wrap_as_derived(first);
+                }
+                out.push((op, all, rhs));
+            }
+            first.unions.extend(out);
+        }
+        if !ctes.is_empty() {
+            if !first.ctes.is_empty() {
+                first = wrap_as_derived(first);
+            }
+            first.ctes = ctes;
+            first.recursive = recursive;
         }
 
         let mut order_by = Vec::new();
@@ -1292,12 +1366,43 @@ impl<'a> Parser<'a> {
             });
         }
 
-        first.order_by = order_by;
-        first.limit = limit;
-        first.offset = offset;
-        first.limit_expr = limit_expr;
-        first.offset_expr = offset_expr;
-        first.locking = locking;
+        let has_outer_mods = !order_by.is_empty()
+            || limit.is_some()
+            || offset.is_some()
+            || limit_expr.is_some()
+            || offset_expr.is_some()
+            || !locking.is_empty();
+        if has_outer_mods
+            && (!first.order_by.is_empty()
+                || first.limit.is_some()
+                || first.offset.is_some()
+                || first.limit_expr.is_some()
+                || first.offset_expr.is_some())
+        {
+            let outer_ctes = std::mem::take(&mut first.ctes);
+            let outer_rec = std::mem::replace(&mut first.recursive, false);
+            first = wrap_as_derived(first);
+            first.ctes = outer_ctes;
+            first.recursive = outer_rec;
+        }
+        if !order_by.is_empty() {
+            first.order_by = order_by;
+        }
+        if limit.is_some() {
+            first.limit = limit;
+        }
+        if offset.is_some() {
+            first.offset = offset;
+        }
+        if limit_expr.is_some() {
+            first.limit_expr = limit_expr;
+        }
+        if offset_expr.is_some() {
+            first.offset_expr = offset_expr;
+        }
+        if !locking.is_empty() {
+            first.locking = locking;
+        }
         Ok(first)
     }
 
@@ -1322,6 +1427,7 @@ impl<'a> Parser<'a> {
             }
             let make_row_stmt = |row: Vec<SqlExpr>| SelectStmt {
                 ctes: Vec::new(),
+                recursive: false,
                 distinct: false,
                 items: row
                     .into_iter()
@@ -1347,7 +1453,7 @@ impl<'a> Parser<'a> {
             let mut iter = tuples.into_iter();
             let mut first = make_row_stmt(iter.next().expect("at least one VALUES tuple"));
             for row in iter {
-                first.unions.push((true, make_row_stmt(row)));
+                first.unions.push((SetOp::Union, true, make_row_stmt(row)));
             }
             return Ok(first);
         }
@@ -1471,6 +1577,7 @@ impl<'a> Parser<'a> {
 
         Ok(SelectStmt {
             ctes: Vec::new(),
+            recursive: false,
             distinct,
             items,
             from,
@@ -1835,6 +1942,49 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
+        let or_replace = if self.eat_kw("OR") {
+            self.expect_kw("REPLACE")?;
+            true
+        } else {
+            false
+        };
+        if self.eat_kw("VIEW") {
+            let name = self.parse_table_name()?;
+            let columns = if self.consume_if(&Token::LParen) {
+                let mut cols = Vec::new();
+                loop {
+                    Limit::Columns.check(cols.len() + 1, || "CREATE VIEW".into())?;
+                    cols.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                Some(cols)
+            } else {
+                None
+            };
+            self.expect_kw("AS")?;
+            let query_start = self.pos;
+            let _query = self.parse_select()?;
+            let query_end = self.pos;
+            if self.tokens[query_start..query_end]
+                .iter()
+                .any(|t| matches!(t, Token::Param(_)))
+            {
+                return Err(self.err("CREATE VIEW cannot contain query parameters"));
+            }
+            let query_sql = self.slice_tokens(query_start, query_end);
+            return Ok(Statement::Utility(Utility::CreateView(CreateView {
+                name,
+                or_replace,
+                columns,
+                query_sql,
+            })));
+        }
+        if or_replace {
+            return Err(self.err("OR REPLACE is only supported for VIEW"));
+        }
         if self.eat_kw("TABLE") {
             let if_not_exists = if self.eat_kw("IF") {
                 self.expect_kw("NOT")?;
@@ -2262,6 +2412,32 @@ impl<'a> Parser<'a> {
             };
             let name = self.parse_table_name()?;
             return Ok(Statement::Utility(Utility::DropTable { name, if_exists }));
+        }
+        if self.eat_kw("VIEW") {
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut names = Vec::new();
+            loop {
+                names.push(self.parse_table_name()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
+            return Ok(Statement::Utility(Utility::DropView {
+                names,
+                if_exists,
+                cascade,
+            }));
         }
         Err(Error::Unsupported {
             message: format!("DROP {:?} is not supported yet", self.peek()),
@@ -4124,6 +4300,65 @@ fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> SqlExpr {
     SqlExpr::Func {
         name: field_func.to_owned(),
         args: vec![lhs, key],
+    }
+}
+
+fn has_branch_modifiers(s: &SelectStmt) -> bool {
+    !s.order_by.is_empty()
+        || s.limit.is_some()
+        || s.offset.is_some()
+        || s.limit_expr.is_some()
+        || s.offset_expr.is_some()
+        || !s.ctes.is_empty()
+        || !s.locking.is_empty()
+}
+
+fn wrap_as_derived_placeholder() -> SelectStmt {
+    SelectStmt {
+        ctes: Vec::new(),
+        recursive: false,
+        distinct: false,
+        items: Vec::new(),
+        from: None,
+        joins: Vec::new(),
+        filter: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_expr: None,
+        offset_expr: None,
+        unions: Vec::new(),
+        locking: Vec::new(),
+    }
+}
+
+fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
+    SelectStmt {
+        ctes: Vec::new(),
+        recursive: false,
+        distinct: false,
+        items: vec![SelectItem::Wildcard],
+        from: Some(TableRef {
+            name: "__set_branch".to_owned(),
+            alias: Some("__set_branch".to_owned()),
+            subquery: Some(Box::new(stmt)),
+            table_func: None,
+            with_ordinality: false,
+            column_aliases: Vec::new(),
+        }),
+        joins: Vec::new(),
+        filter: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_expr: None,
+        offset_expr: None,
+        unions: Vec::new(),
+        locking: Vec::new(),
     }
 }
 
