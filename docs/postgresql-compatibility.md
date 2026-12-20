@@ -109,3 +109,112 @@ PostgreSQL ORMs on the same database:
   manifest (**107** structured annotations across 32 `pg_regress` files and 7 `pg_isolation`
   specs: `76` `non-goal:*`, `31` `planned:ISS-XXXX`, 0 untagged).
 
+---
+
+## 7. Behavioural Difference Catalogue (Supported Features vs. PostgreSQL 19)
+
+Every known behavioural difference in **supported** features, verified live against pinned
+PostgreSQL 19.0 (`scripts/verify-pg-compat.py --expect-pg-major 19` + targeted differential
+probes). Decisions are finalized and pinned with tests in `MS-0034` (`ISS-208r`).
+
+### 7.1 Types & Literals
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-01` | `SELECT s, i, b FROM t` (`SMALLINT`/`INT`/`BIGINT`); `SELECT i + 2147483647` | OIDs `21`/`23`/`20`; `i + 2147483647` fails `22003` (`integer out of range`) | All integer columns/literals described as OID `20` (`int8`); `i + 2147483647` succeeds as `i64` | Typed drivers (Rust `sqlx`, Go `pgx`) expect `i16`/`i32` for `SMALLINT`/`INT` columns and `i32` for small literals | Pending (`ISS-hn93`) |
+| `DIFF-02` | `SELECT id FROM t WHERE id = '1'`; `DATE '2026-01-01' = '2026-01-01'`; `TRUE = 'true'` | Succeeds (untyped string literal takes the other operand's type; bad text fails `22P02`) | Fails `42601`: `comparison of <T> with Text` (except `pg_catalog` OID rewrite) | Queries comparing typed columns to quoted literals fail unless cast explicitly | Pending (`ISS-g946`) |
+| `DIFF-03` | `SELECT 1.00 / 3, 100000.00 / 3`; `SELECT AVG(d) FROM t` (`NUMERIC(10, 2)`) | Per-value `select_div_scale`: `0.33333333333333333333` (20 digits), `33333.333333333333` (12 digits) | Static scale `max(s1, s2, 16)`: both return 16 fractional digits (`AVG` narrows to `38 - (p - s)`) | Trailing fractional digit count differs on `NUMERIC` division and `AVG(NUMERIC)` | `keep` ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)) |
+| `DIFF-04` | `SELECT '1.5'::numeric, '1.50'::numeric` | Natural scale preserved: `1.5`, `1.50`; arbitrary precision + `NaN`/`Infinity` | Fixed scale 16: `1.5000000000000000`; max 38 digits, no `NaN`/`Infinity` (`22003`) | Text formatting of bare `::numeric` casts carries 16 fractional digits; >38-digit decimals error | `keep` ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)) |
+| `DIFF-05` | `SELECT -0.0::float8, (-0.0::float8)::text` | `-0.0`, `'-0'` | `0.0`, `'0'` (negative zero normalized) | Signed zero lost on float8 output and `::text` | `close` (`ISS-vper`) |
+| `DIFF-06` | `SELECT 'a'::char(4) = 'a'::char(2), length('xy'::char(4))` | `true`, `2` (`bpchar` OID `1042` ignores trailing spaces in equality and `length`) | `false`, `4` (`char(n)` padded on write, stored/compared as `text` OID `25`) | `CHAR(n)` comparisons and `length()` treat padding spaces as significant | Pending (`ISS-208r`) |
+| `DIFF-07` | `SELECT j::text, j = j FROM t` (`j JSON` with `'{"b":1, "a":2, "a":3}'`) | `json` preserves raw whitespace/duplicate keys (`{"b":1, "a":2, "a":3}`); `j = j` fails `42883` | `json` and `jsonb` both canonicalize keys (sorted, last-key-wins: `{"a":3,"b":1}`) and support `=` | `json` loses original key order/duplicates/whitespace, while `json = json` works without casting to `jsonb` | Pending (`ISS-208r`) |
+| `DIFF-08` | `SELECT ARRAY(SELECT id FROM t ORDER BY id)` | Typed `int4[]` (OID `1007`), decoded as `[1, 2]` | `text` (OID `25`), decoded as `'{1,2}'` | Drivers receive a raw string instead of a typed array | `close` (`ISS-vper` / `ISS-bkqg`) |
+| `DIFF-09` | `SELECT * FROM generate_series(1.5, 3)` | Returns `NUMERIC` rows `1.5`, `2.5` | Fails `42601`: `this statement shape is not supported` | Decimal `generate_series` fails | `close` (`ISS-y4y6`) |
+| `DIFF-10` | `SELECT 0x10`; `SELECT E'a\nb'` | `16` (PG 16+ radix literals); `'a\nb'` (escape string) | `0x10` parses as `0 AS x10` (returns `0`); `E'...'` fails `42601` | `0x10` silently returns `0` with alias `x10` instead of `16` or error; `E'...'` rejected | Pending (`ISS-208r`) |
+
+### 7.2 Expression & Aggregate Result Types, Naming & Planning (`EXPLAIN`)
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-11` | `SELECT SUM(b) FROM t` (`b BIGINT`, total > `i64::MAX`) | Returns `NUMERIC` (OID `1700`), succeeds past `i64::MAX` | Returns `int8` (OID `20`), fails `22003` past `i64::MAX` | `SUM(BIGINT)` returns `int8` instead of `numeric` and overflows past `i64::MAX` | Pending (`ISS-hn93`, [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md)) |
+| `DIFF-12` | `SELECT AVG(i) FROM t` (`i INT` or `BIGINT`) | Returns `NUMERIC` (OID `1700`, `150.0000000000000000`) | Returns `float8` (OID `701`, `150.0`) | `AVG` of integer columns returns IEEE-754 `float8` instead of exact `numeric` | Pending (`ISS-hn93`, [ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)) |
+| `DIFF-13` | `SELECT id, CASE WHEN id = 1 THEN 10 ELSE id END FROM t ORDER BY id` | `CASE` column named `id`; `ORDER BY id` fails `42702` (ambiguous) | `CASE` column named `expr_1`; `ORDER BY id` succeeds | Clients accessing `CASE` by column name or relying on ambiguity check see different output | `close` (`ISS-cajm`) |
+| `DIFF-14` | `SELECT 1, SUM(i), COUNT(*), COALESCE(1, 2), CURRENT_DATABASE()` | Column names `?column?`, `sum`, `count`, `coalesce`, `current_database` | Column names `expr_0`, `sum(i)`, `count(*)`, `expr_3`, `expr_4` | Clients/ORMs looking up unaliased expression/aggregate columns by PG default name fail | Pending (`ISS-208r`) |
+| `DIFF-15` | `SELECT * FROM a, a`; `SELECT * FROM a NATURAL JOIN b`; `JOIN b ON b.id = (SELECT MAX(c.id) FROM c WHERE c.z = a.x)` | Duplicate `FROM` fails `42712`; duplicate right `NATURAL` fails `42702`; `NATURAL *` lists common cols first; correlated `JOIN ON` subquery succeeds | Duplicates accepted; `NATURAL *` keeps left order; correlated `JOIN ON` fails `42601`; `JOIN ... USING` rejected | Wrong column order or missing error on duplicate aliases/`NATURAL JOIN`; correlated `JOIN ON` rejected | `close` (`ISS-tvpm`) |
+| `DIFF-16` | `SELECT id FROM t ORDER BY id LIMIT 1.5` | Succeeds (rounds `1.5` to `2`) | Fails `42601`: `LIMIT expression must evaluate to Int64` | Fractional `LIMIT` expressions rejected | `close` (`ISS-vper`) |
+| `DIFF-17` | `SELECT a, COUNT(*) FROM t GROUP BY 5` / `GROUP BY 0` | Fails `42P10` (`GROUP BY position ... is not in select list`) | Fails `42601` (valid `GROUP BY 1` works, but out-of-range uses `42601` instead of `42P10`) | Error SQLSTATE differs (`42601` vs `42P10`) | `close` (`ISS-07x4`) |
+| `DIFF-18` | `INSERT INTO t VALUES (1, (SELECT MAX(x) FROM a))`; `UPDATE t SET z = (SELECT ...)`; `... RETURNING (SELECT ...)` | Succeeds | Fails `42601` (subqueries rejected in `VALUES`, `UPDATE SET`, `RETURNING`) | Scalar subqueries in DML clauses fail | `close` (`ISS-vper`) |
+| `DIFF-19` | `EXPLAIN SELECT a.name, SUM(b.y) FROM a JOIN b ON b.id = a.id GROUP BY a.name` | PG plan format with `Group Key: a.name` and `SUM(b.y)` | RizzDB plan format (intentional) but prints wrong labels `group=[id] aggs=[SUM(x)]` | `EXPLAIN` output over join+aggregate mislabels columns (`EXPLAIN` on scalar `WHERE`/expr `GROUP BY` `ISS-33jz` now succeeds) | `close` (`ISS-8dq7`, verify `ISS-33jz`) |
+| `DIFF-20` | `SELECT a.id, b.id FROM a JOIN b ON a.x = b.x + 10` | Hash join | Nested loop join (same rows, quadratic scaling) | Performance cliff on expression-key equi-joins | `close` (`ISS-y4y6`) |
+
+### 7.3 NULL & Comparison Semantics
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-21` | `SELECT 9007199254740993 = 9007199254740992.0::float8` | `true` (promotes `int8` to `float8`, losing precision above $2^{53}$) | `false` (exact `Int64`/`Float64` comparison via `sql_cmp_mixed`) | RizzDB is strictly more exact above $2^{53}$; differs if a client expects PG's lossy float promotion | Pending (`ISS-208r`, amend [ADR-0062](adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md) note) |
+| `DIFF-22` | `SELECT 'a' < 'B', 'A' < 'a'` (non-`C` locale DB) | Locale-dependent collation ordering | Always UTF-8 byte order (matches PG `C` locale) | Non-`C` OS collations are unsupported | `keep` ([ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md)) |
+| `DIFF-23` | `SELECT id = 'abc'::text FROM t` | Fails `42883` (`operator does not exist: integer = text`) | Fails `42601` (`invalid query: comparison of Int64 with Text`) | Type/operator/column-ref errors often report `42601` (`syntax_error`) instead of `42883`/`42804`/`42P10` | Pending (`ISS-208r`) |
+
+### 7.4 Casts & Assignment Casts
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-24` | `INSERT INTO t_int VALUES (1, 1.5)`; `INSERT INTO t_txt VALUES (1, 123)` | Succeeds (assignment cast rounds `1.5 -> 2`, formats `123 -> '123'`) | Fails `42804` (`type mismatch`) | `INSERT`/`UPDATE` with numeric-to-int, float-to-int, or int-to-text requires explicit `CAST` | `close` (`ISS-vper`) |
+| `DIFF-25` | `SELECT '_t_a'::regclass`; Describe `SELECT $1::regclass` | OID `2205` (`regclass`), text `'_t_a'`; param OID `2205` | OID `20` (`int8`), numeric OID `100001`; param OID `25` (`text`) | Clients expecting `regclass` OID/name formatting receive raw numeric OID | `close` (`ISS-yryk`) |
+| `DIFF-26` | `SELECT 'abcdef'::varchar(3)` | Value `'abc'`, OID `1043` (`varchar`) | Value `'abc'`, OID `25` (`text`) | Wire OID is `text` (`25`) instead of `varchar` (`1043`); truncation & write length checks match | Pending (`ISS-208r`) |
+
+### 7.5 DDL & Constraints
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-27` | `UPDATE t SET id = 99 WHERE id = 1` (`id` is `PRIMARY KEY`) | Succeeds (deletes + reinserts row) | Fails `0A000` (primary keys are immutable) | Applications cannot mutate PK columns in place | `keep` ([ADR-0005](adr/0005-p0-storage-engine-architecture.md)) |
+| `DIFF-28` | `ALTER TABLE empty_t ADD COLUMN nn INT NOT NULL`; same on non-empty table | Succeeds on empty table; fails `23502` on non-empty table | Fails `42P16` unconditionally (even when table is empty) | Migrations adding `NOT NULL` columns without `DEFAULT` to empty tables fail; non-empty SQLSTATE differs | Pending (`ISS-208r`) |
+| `DIFF-29` | `UPDATE k SET a = j.a::int WHERE id = 1` (`j JSON`) | `42P01` (PG has no JSON dot path) | `42601` (`table qualifier "j" does not match target table`), even though `SELECT j.a` / `WHERE` accept it | Inconsistent support for RizzDB's Layer-1 JSON dot-path syntax in `UPDATE SET` | `close` (`ISS-y4y6`) |
+| `DIFF-30` | `SELECT pg_typeof(i) FROM t` | Returns `regtype` (`'integer'`) | Fails `42601` (`could not determine the type of function PG_TYPEOF`) | Diagnostic/test queries using `pg_typeof` fail | Pending (`ISS-208r`) |
+
+### 7.6 Transactions, Isolation & Session GUCs
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-31` | `SHOW transaction_isolation`; `BEGIN ISOLATION LEVEL READ COMMITTED` / `SERIALIZABLE`; `BEGIN READ ONLY` | Defaults to `read committed`; supports `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, `READ ONLY` | Defaults to `repeatable read` (Snapshot Isolation); rejects other isolation levels & `READ ONLY` with `0A000` (startup/`SET` enforcement tracked in `ISS-dgmp`, `MS-0024`) | Clients explicitly requesting `READ COMMITTED`, `SERIALIZABLE`, or `READ ONLY` get `0A000`; `G2-item`/`G2` write skew is the documented SI boundary | `keep` ([ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md), `ISS-dgmp`) |
+| `DIFF-32` | `SET work_mem = '64MB'`; `SET totally_nonexistent_guc = '1'` | Accepts valid PG GUCs; fails unknown GUCs with `42704` | Pooler allowlist accepted as no-ops; all other GUCs (valid or bogus) fail with `0A000` | Valid PG session tuning GUCs outside the allowlist fail; bogus GUCs return `0A000` instead of `42704` | Pending (`ISS-208r`) |
+| `DIFF-33` | Two concurrent autocommit `UPDATE`s on the same row | PG `READ COMMITTED` serializes via tuple lock + EvalPlanQual retry | RizzDB Snapshot Isolation raises `40001` (first-committer-wins) on concurrent write conflict unless `SELECT ... FOR UPDATE` is used | Apps migrating from PG `READ COMMITTED` must retry `40001` or lock with `FOR UPDATE` | `keep` ([ADR-0005](adr/0005-p0-storage-engine-architecture.md), [ADR-0082](adr/0082-row-locks-in-a-lock-table-of-the-transaction.md)) |
+
+### 7.7 Catalog Introspection (`pg_catalog` / `information_schema`)
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-34` | `SELECT attname, atttypid FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0` (`SMALLINT`/`INT`/`BIGINT`) | `atttypid` = `21`, `23`, `20` | `atttypid` = `20`, `20`, `20` (inconsistent with `information_schema.columns`, which reports `smallint`/`integer`/`bigint`) | `pg_catalog`-based ORMs (SQLAlchemy/Drizzle/sqlx) see every integer column as `bigint` in `pg_attribute` | Pending (`ISS-hn93` / `ISS-208r`) |
+| `DIFF-35` | `SELECT relname, relkind FROM pg_class`; `SELECT oid, typname FROM pg_type` | Catalog column OIDs: `name` (`19`), `"char"` (`18`), `oid` (`26`), `int4` (`23`), `varchar` (`1043`) | Core wire OIDs: `text` (`25`), `int8` (`20`) | Values match; drivers reading binary catalog metadata see `text`/`int8` OIDs instead of `name`/`oid`/`int4` | Pending (`ISS-208r`, [ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)) |
+
+### 7.8 Wire Protocol (`Parse` / `Bind` / `Describe` / `Execute` / `COPY` / Timeouts)
+
+| ID | Minimal Repro | PostgreSQL 19 | RizzDB | Client-Visible Effect | Decision / Ref |
+| --- | --- | --- | --- | --- | --- |
+| `DIFF-36` | Extended query: `Parse` + `Bind` + `Execute(0)` + `Execute(0)` + `Sync` | Second `Execute` returns `CommandComplete` (`SELECT 0`) | Second `Execute` fails `42601` (`portal "" does not exist`) and aborts open txn | Clients re-executing a completed portal get an error and aborted transaction | `close` (`ISS-neax`) |
+| `DIFF-37` | Extended query: `Parse("s1", "SELECT 1")` then `Parse("s1", "SELECT 2")` | Fails `42P05` (`prepared statement "s1" already exists`) | Silently overwrites `"s1"` | Statement-name collisions go undetected | `close` (`ISS-neax`) |
+| `DIFF-38` | Extended query: `Bind` with extra parameters (1 supplied for 0-param query) or invalid result format code on `Execute` | Fails `08P01` (`bind message supplies 1 parameters, but prepared statement "" requires 0`) | Accepts extra parameters silently | Protocol errors in drivers go undetected | `close` (`ISS-neax`) |
+| `DIFF-39` | Extended query: `Parse`/`Bind`/`Execute` of `COPY t FROM STDIN` followed by `Sync` before `CopyData`/`CopyDone` | Ignores `Sync` until `CopyDone`/`CopyFail`; completes `COPY` cleanly | Fails `COPY` with `ErrorResponse` (or closes connection in some pipelines) | Pipelined extended-protocol `COPY FROM STDIN` fails | `close` (`ISS-neax`, `ISS-y4y6`) |
+| `DIFF-40` | Extended `Parse` + `Describe`: `SELECT 1 UNION ALL SELECT $1` | Infers `$1` as `int4` (`23`) | Fails `42601` (`UNION types Int64 and Text cannot be matched`) | Parameterized `UNION` queries fail at `Parse`/`Describe` (`COALESCE`/`GREATEST`/`NULLIF` now infer correctly) | `close` (`ISS-yryk`) |
+| `DIFF-41` | `statement_timeout` or `CancelRequest` firing while streaming `DataRow`s (`SELECT * FROM h a, h b`) | Sends `ErrorResponse` (`57014`) at frame boundary and keeps connection usable | Drops TCP connection (`server closed the connection unexpectedly`) | Poolers and clients lose the session on streaming query timeout/cancel | `close` (`ISS-9qex`) |
+
+### 7.9 Stale Test Skip Annotations Identified for Cleanup (`ISS-208r`)
+
+Auditing all 32 `tests/pg_regress/*.sql`, 8 `tests/pg_isolation/*.spec`, and
+`scripts/verify-orm-compat.py` against current capabilities surfaced five stale annotations:
+
+1. `tests/pg_regress/transactions.sql:7` (`non-goal:transactional-ddl`) — transactional DDL is now
+   supported ([ADR-0060](adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)).
+2. `tests/pg_isolation/delete-abort-savept.spec:4` (`non-goal:read-committed-row-locks` mentioning
+   `SELECT ... FOR KEY SHARE / FOR UPDATE`) — row locks are now supported
+   ([ADR-0082](adr/0082-row-locks-in-a-lock-table-of-the-transaction.md)); only PG `READ COMMITTED`
+   EvalPlanQual semantics remain a non-goal.
+3. `tests/pg_regress/join.sql:6` (`non-goal:natural-using-join`) — `NATURAL JOIN` is supported
+   (`ISS-tvpm`); only `JOIN ... USING` is unimplemented.
+4. `tests/pg_regress/json.sql:5` (lists `json_build_object` as skipped non-goal) —
+   `json_build_object` is supported.
+5. `scripts/verify-orm-compat.py:190-191` (comment states `bare CAST AS NUMERIC uses default scale
+   6`) — amended to scale 16 in [ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)
+   (`ISS-jazp`).
+
+
