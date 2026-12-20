@@ -12,8 +12,8 @@ use rizzdb_sql::{
 };
 
 use crate::expr::Env;
-use crate::storage::Writer;
-use crate::subquery::{self, Statement};
+use crate::storage::{Storage, Writer};
+use crate::subquery::{self, RowExprMemos, RowExprPlan, Statement};
 
 /// A planned write.
 #[derive(Clone, Debug)]
@@ -101,26 +101,24 @@ enum Assign {
 /// reads column `inputs[i].1` of the `EXCLUDED` row when `inputs[i].0`.
 #[derive(Clone, Debug)]
 struct RowSlots {
-    expr: TypedExpr,
+    plan: RowExprPlan,
     inputs: Vec<(bool, ColumnId)>,
 }
 
 impl RowSlots {
     fn of(e: &BoundRowExpr) -> Option<Self> {
-        crate::select::covered(&e.expr).then(|| Self {
-            expr: e.expr.clone(),
+        RowExprPlan::of(&e.expr, e.inputs.len()).map(|plan| Self {
+            plan,
             inputs: e.inputs.clone(),
         })
     }
 
-    /// The value over `values` (and the `EXCLUDED` row `excluded`), indexed by column id.
-    fn eval(&self, values: &[Value], env: &Env<'_>) -> Result<Value> {
-        self.eval_with(values, &[], env)
+    fn has_subqueries(&self) -> bool {
+        self.plan.has_subqueries()
     }
 
-    fn eval_with(&self, values: &[Value], excluded: &[Value], env: &Env<'_>) -> Result<Value> {
-        let input: Vec<Value> = self
-            .inputs
+    fn build_input(&self, values: &[Value], excluded: &[Value]) -> Vec<Value> {
+        self.inputs
             .iter()
             .map(|&(ex, id)| {
                 if ex {
@@ -130,8 +128,25 @@ impl RowSlots {
                 }
                 .clone()
             })
-            .collect();
-        crate::expr::eval_row(&self.expr, &input, &[], env)
+            .collect()
+    }
+
+    /// Evaluates a subquery-free row expression (e.g. `CHECK` or fast-path `UPDATE`).
+    fn eval_pure(&self, values: &[Value], env: &Env<'_>) -> Result<Value> {
+        let input = self.build_input(values, &[]);
+        self.plan.eval_pure(&input, env)
+    }
+
+    /// Evaluates over `values` (and `excluded`), with storage access for any nested subqueries.
+    fn eval_with(
+        &self,
+        values: &[Value],
+        excluded: &[Value],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Value> {
+        let input = self.build_input(values, excluded);
+        self.plan.eval(&input, env, storage)
     }
 }
 
@@ -160,7 +175,10 @@ enum Item {
     /// Every live column.
     Wildcard,
     /// An expression; its slot `i` reads the live column at `inputs[i]`.
-    Expr { expr: TypedExpr, inputs: Vec<usize> },
+    Expr {
+        plan: RowExprPlan,
+        inputs: Vec<usize>,
+    },
 }
 
 /// What a write did: the rows it affected, and its `RETURNING` rows.
@@ -441,9 +459,7 @@ impl Returning {
             items.push(match item {
                 ReturningItem::Wildcard => Item::Wildcard,
                 ReturningItem::Expr(e) => {
-                    if !crate::select::covered(&e.expr) {
-                        return None;
-                    }
+                    let plan = RowExprPlan::of(&e.expr, e.inputs.len())?;
                     let inputs = e
                         .inputs
                         .iter()
@@ -451,10 +467,7 @@ impl Returning {
                             (!excluded).then(|| live.iter().position(|c| *c == id))?
                         })
                         .collect::<Option<Vec<_>>>()?;
-                    Item::Expr {
-                        expr: e.expr.clone(),
-                        inputs,
-                    }
+                    Item::Expr { plan, inputs }
                 }
             });
         }
@@ -465,18 +478,34 @@ impl Returning {
     }
 
     /// The `RETURNING` rows of `rows` (each the table's live columns).
-    fn project(&self, rows: &[Vec<Value>], env: &Env<'_>) -> Result<ResultSet> {
+    fn project(
+        &self,
+        rows: &[Vec<Value>],
+        env: &Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<ResultSet> {
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let expr_plans: Vec<&RowExprPlan> = self
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Wildcard => None,
+                Item::Expr { plan, .. } => Some(plan),
+            })
+            .collect();
+        let mut memos = RowExprMemos::new(expr_plans);
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             env.rc.check_cancel()?;
             let mut vals = Vec::with_capacity(self.columns.len());
+            let mut expr_idx = 0usize;
             for item in &self.items {
                 match item {
                     Item::Wildcard => vals.extend(row.iter().cloned()),
-                    Item::Expr { expr, inputs } => {
+                    Item::Expr { plan, inputs } => {
                         let input: Vec<Value> = inputs.iter().map(|&i| row[i].clone()).collect();
-                        vals.push(crate::expr::eval_row(expr, &input, &[], env)?);
+                        vals.push(memos.eval(expr_idx, plan, &input, env, storage, &mut held)?);
+                        expr_idx += 1;
                     }
                 }
             }
@@ -497,8 +526,44 @@ impl Returning {
     fn calls(&self, names: &[&str]) -> bool {
         self.items.iter().any(|i| match i {
             Item::Wildcard => false,
-            Item::Expr { expr, .. } => crate::select::calls_expr(expr, names),
+            Item::Expr { plan, .. } => plan.calls(names),
         })
+    }
+
+    fn number_scans(&mut self, next: &mut usize) {
+        for i in &mut self.items {
+            if let Item::Expr { plan, .. } = i {
+                plan.number_scans(next);
+            }
+        }
+    }
+
+    fn tables(&self) -> Vec<TableId> {
+        self.items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Wildcard => Vec::new(),
+                Item::Expr { plan, .. } => plan.tables(),
+            })
+            .collect()
+    }
+}
+
+fn assign_tables(assigns: &[Assign]) -> Vec<TableId> {
+    assigns
+        .iter()
+        .flat_map(|a| match a {
+            Assign::Expr(e) => e.plan.tables(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn assign_number_scans(assigns: &mut [Assign], next: &mut usize) {
+    for a in assigns {
+        if let Assign::Expr(e) = a {
+            e.plan.number_scans(next);
+        }
     }
 }
 
@@ -525,7 +590,7 @@ impl Write {
                             .as_ref()
                             .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                         Assign::Literal(_) => false,
-                        Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
+                        Assign::Expr(e) => e.plan.calls(names),
                     })
             }
             Self::Insert(i) => {
@@ -535,15 +600,13 @@ impl Write {
                         .as_ref()
                         .and_then(|c| c.update.as_ref())
                         .is_some_and(|u| {
-                            u.filter
-                                .as_ref()
-                                .is_some_and(|f| crate::select::calls_expr(&f.expr, names))
+                            u.filter.as_ref().is_some_and(|f| f.plan.calls(names))
                                 || u.assigns.iter().any(|a| match a {
                                     Assign::Default(d) => d
                                         .as_ref()
                                         .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                                     Assign::Literal(_) => false,
-                                    Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
+                                    Assign::Expr(e) => e.plan.calls(names),
                                 })
                         })
                     || i.defaults
@@ -552,7 +615,7 @@ impl Write {
                     || match &i.source {
                         InsertSource::Select(s) => s.calls(names),
                         InsertSource::Values(rows) => rows.iter().flatten().any(|a| match a {
-                            Assign::Expr(e) => crate::select::calls_expr(&e.expr, names),
+                            Assign::Expr(e) => e.plan.calls(names),
                             _ => false,
                         }),
                     }
@@ -571,24 +634,80 @@ impl Write {
     /// Numbers the table scans with parameter ranges from `next` on (`Env::scans`).
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         match self {
-            Self::Delete(d) => d.target.number_scans(next),
-            Self::Update(u) => u.target.number_scans(next),
+            Self::Delete(d) => {
+                d.target.number_scans(next);
+                if let Some(r) = &mut d.returning {
+                    r.number_scans(next);
+                }
+            }
+            Self::Update(u) => {
+                u.target.number_scans(next);
+                assign_number_scans(&mut u.assigns, next);
+                if let Some(r) = &mut u.returning {
+                    r.number_scans(next);
+                }
+            }
             Self::Insert(i) => {
-                if let InsertSource::Select(s) = &mut i.source {
-                    s.number_scans(next);
+                match &mut i.source {
+                    InsertSource::Select(s) => s.number_scans(next),
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            assign_number_scans(row, next);
+                        }
+                    }
+                }
+                if let Some(c) = &mut i.conflict
+                    && let Some(u) = &mut c.update
+                {
+                    assign_number_scans(&mut u.assigns, next);
+                    if let Some(f) = &mut u.filter {
+                        f.plan.number_scans(next);
+                    }
+                }
+                if let Some(r) = &mut i.returning {
+                    r.number_scans(next);
                 }
             }
         }
     }
 
     pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
+        let mut extra = self.returning().map(Returning::tables).unwrap_or_default();
         match self {
-            Self::Delete(d) => Box::new(std::iter::once(d.table).chain(d.target.tables())),
-            Self::Update(u) => Box::new(std::iter::once(u.table).chain(u.target.tables())),
-            Self::Insert(i) => match &i.source {
-                InsertSource::Select(s) => Box::new(std::iter::once(i.table).chain(s.tables())),
-                InsertSource::Values(_) => Box::new(std::iter::once(i.table)),
-            },
+            Self::Delete(d) => Box::new(
+                std::iter::once(d.table)
+                    .chain(d.target.tables())
+                    .chain(extra),
+            ),
+            Self::Update(u) => {
+                extra.extend(assign_tables(&u.assigns));
+                Box::new(
+                    std::iter::once(u.table)
+                        .chain(u.target.tables())
+                        .chain(extra),
+                )
+            }
+            Self::Insert(i) => {
+                if let Some(c) = &i.conflict
+                    && let Some(u) = &c.update
+                {
+                    extra.extend(assign_tables(&u.assigns));
+                    if let Some(f) = &u.filter {
+                        extra.extend(f.plan.tables());
+                    }
+                }
+                match &i.source {
+                    InsertSource::Select(s) => {
+                        Box::new(std::iter::once(i.table).chain(s.tables()).chain(extra))
+                    }
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            extra.extend(assign_tables(row));
+                        }
+                        Box::new(std::iter::once(i.table).chain(extra))
+                    }
+                }
+            }
         }
     }
 
@@ -645,7 +764,7 @@ impl Delete {
         let returning = self
             .returning
             .as_ref()
-            .map(|r| r.project(&rows, &env))
+            .map(|r| r.project(&rows, &env, &*writer))
             .transpose()?;
         Ok(WriteResult {
             affected,
@@ -658,11 +777,129 @@ impl Delete {
 impl Update {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
         let def = &*self.def;
+        let assigns_have_sub = self.assigns.iter().any(|a| match a {
+            Assign::Expr(e) => e.has_subqueries(),
+            _ => false,
+        });
         let row_level = self.child_keys
             || self.parent_keys
             || self.changed.iter().any(|id| def.is_key_column(*id));
         let mut returned = Vec::new();
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+
+        if assigns_have_sub {
+            // Materialize all updated rows against the pre-statement snapshot before mutating
+            // any row, preserving PostgreSQL snapshot semantics for `UPDATE t SET c = (SELECT ...)`.
+            let ids = {
+                let (rows, ids, _held) =
+                    targets(&self.target, &self.key, &self.def, env, &*writer)?;
+                for row in &rows {
+                    cap.key(|| {
+                        (!self.key.is_empty())
+                            .then(|| self.key.iter().map(|&i| row[i].clone()).collect())
+                    });
+                }
+                ids
+            };
+            let expr_plans: Vec<&RowExprPlan> = self
+                .assigns
+                .iter()
+                .filter_map(|a| match a {
+                    Assign::Expr(e) => Some(&e.plan),
+                    _ => None,
+                })
+                .collect();
+            let mut memos = RowExprMemos::new(expr_plans);
+            let mut pending: Vec<(RowId, Row, Row)> = Vec::with_capacity(ids.len());
+            for id in &ids {
+                env.rc.check_cancel()?;
+                let Some(old) = writer.row(self.table, *id)? else {
+                    continue;
+                };
+                let mut values: Vec<Value> = (0..def.columns.len())
+                    .map(|i| {
+                        old.slot(def, ColumnId::new(u16::try_from(i).expect("fits")))
+                            .clone()
+                    })
+                    .collect();
+                let mut out = vec![Value::Null; self.changed.len()];
+                let mut expr_idx = 0usize;
+                for (pos, (cid, assign)) in self.changed.iter().zip(&self.assigns).enumerate() {
+                    let dt = def.columns[cid.index()].data_type;
+                    let v = match assign {
+                        Assign::Default(d) => default_value(def, *cid, d.as_ref(), &env)?,
+                        Assign::Literal(v) => v.clone(),
+                        Assign::Expr(e) => {
+                            let input = e.build_input(&values, &[]);
+                            let val =
+                                memos.eval(expr_idx, &e.plan, &input, &env, &*writer, &mut held)?;
+                            expr_idx += 1;
+                            val
+                        }
+                    };
+                    let v = v.coerce_numeric_literal(dt)?;
+                    out[pos] = match def.constraints.type_bounds.get(cid) {
+                        Some(&bound) => bound.enforce_assignment(v)?,
+                        None => v,
+                    };
+                }
+                for (cid, v) in self.changed.iter().zip(&out) {
+                    values[cid.index()] = v.clone();
+                }
+                check_row(def, &self.checks, &values, &env)?;
+                if self.returning.is_some() {
+                    let live: Vec<Value> = def
+                        .live_columns()
+                        .map(|(cid, _)| values[cid.index()].clone())
+                        .collect();
+                    held.grow(
+                        live.iter()
+                            .map(rizzdb_core::query_memory::value_bytes)
+                            .sum(),
+                    )?;
+                    returned.push(live);
+                }
+                let new = Row::new(values);
+                held.grow(
+                    new.values()
+                        .iter()
+                        .map(rizzdb_core::query_memory::value_bytes)
+                        .sum(),
+                )?;
+                pending.push((*id, old, new));
+            }
+            let mut changed_rows = Vec::new();
+            let mut affected = 0usize;
+            for (rid, old, new) in pending {
+                writer.update_row(self.table, rid, new.clone())?;
+                if self.parent_keys {
+                    changed_rows.push((old, new));
+                }
+                affected += 1;
+            }
+            if self.parent_keys {
+                writer.parent_updated(def, &changed_rows, env.rc)?;
+            }
+            if self.child_keys {
+                for id in &ids {
+                    env.rc.check_cancel()?;
+                    if let Some(row) = writer.row(self.table, *id)? {
+                        writer.check_foreign_keys(def, &row)?;
+                    }
+                }
+            }
+            let returning = self
+                .returning
+                .as_ref()
+                .map(|r| r.project(&returned, &env, &*writer))
+                .transpose()?;
+            return Ok(WriteResult {
+                affected,
+                returning,
+                written_keys: None,
+            });
+        }
+
         let mut compute = |row: &Row, out: &mut [Value]| -> Result<()> {
             env.rc.check_cancel()?;
             let mut values: Vec<Value> = (0..def.columns.len())
@@ -676,7 +913,7 @@ impl Update {
                 let v = match assign {
                     Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
                     Assign::Literal(v) => v.clone(),
-                    Assign::Expr(e) => e.eval(&values, &env)?,
+                    Assign::Expr(e) => e.eval_pure(&values, &env)?,
                 };
                 let v = v.coerce_numeric_literal(dt)?;
                 out[pos] = match def.constraints.type_bounds.get(id) {
@@ -728,7 +965,7 @@ impl Update {
                 let returning = self
                     .returning
                     .as_ref()
-                    .map(|r| r.project(&returned, &env))
+                    .map(|r| r.project(&returned, &env, &*writer))
                     .transpose()?;
                 return Ok(WriteResult {
                     affected,
@@ -792,7 +1029,7 @@ impl Update {
         let returning = self
             .returning
             .as_ref()
-            .map(|r| r.project(&returned, &env))
+            .map(|r| r.project(&returned, &env, &*writer))
             .transpose()?;
         Ok(WriteResult {
             affected,
@@ -871,7 +1108,7 @@ impl Insert {
                     .collect();
                 if let Some(f) = &u.filter
                     && !crate::expr::expect_bool_condition(
-                        f.eval_with(&old, row.values(), &env)?,
+                        f.eval_with(&old, row.values(), &env, &*writer)?,
                         "ON CONFLICT WHERE",
                     )?
                 {
@@ -882,7 +1119,7 @@ impl Insert {
                     let v = match assign {
                         Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
                         Assign::Literal(v) => v.clone(),
-                        Assign::Expr(e) => e.eval_with(&old, row.values(), &env)?,
+                        Assign::Expr(e) => e.eval_with(&old, row.values(), &env, &*writer)?,
                     };
                     values[id.index()] =
                         v.coerce_numeric_literal(def.columns[id.index()].data_type)?;
@@ -913,20 +1150,60 @@ impl Insert {
         };
         match &self.source {
             InsertSource::Values(rows) => {
-                for row in rows {
-                    env.rc.check_cancel()?;
-                    let mut values = self.defaults_row(&self.slots[..row.len()], &env)?;
-                    for (id, assign) in self.slots.iter().zip(row) {
-                        let dt = def.columns[id.index()].data_type;
-                        values[id.index()] = match assign {
-                            Assign::Default(_) => {
-                                default_value(def, *id, self.defaults.get(id), &env)?
-                            }
-                            Assign::Literal(v) => v.clone(),
-                            Assign::Expr(e) => e.eval(&[], &env)?.coerce_numeric_literal(dt)?,
-                        };
+                let values_have_sub = rows.iter().flatten().any(|a| match a {
+                    Assign::Expr(e) => e.has_subqueries(),
+                    _ => false,
+                });
+                if values_have_sub {
+                    // Materialize all VALUES rows before writing so self-referencing subqueries
+                    // in multi-row VALUES observe the pre-statement snapshot (PostgreSQL).
+                    let mut prep_held = rizzdb_core::ctx::Reservation::new(env.rc);
+                    let mut prepared_rows = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        env.rc.check_cancel()?;
+                        let mut values = self.defaults_row(&self.slots[..row.len()], &env)?;
+                        for (id, assign) in self.slots.iter().zip(row) {
+                            let dt = def.columns[id.index()].data_type;
+                            values[id.index()] = match assign {
+                                Assign::Default(_) => {
+                                    default_value(def, *id, self.defaults.get(id), &env)?
+                                }
+                                Assign::Literal(v) => v.clone(),
+                                Assign::Expr(e) => e
+                                    .eval_with(&[], &[], &env, &*writer)?
+                                    .coerce_numeric_literal(dt)?,
+                            };
+                        }
+                        prep_held.grow(
+                            values
+                                .iter()
+                                .map(rizzdb_core::query_memory::value_bytes)
+                                .sum(),
+                        )?;
+                        prepared_rows.push(values);
                     }
-                    write(values, writer)?;
+                    for values in prepared_rows {
+                        write(values, writer)?;
+                    }
+                    drop(prep_held);
+                } else {
+                    for row in rows {
+                        env.rc.check_cancel()?;
+                        let mut values = self.defaults_row(&self.slots[..row.len()], &env)?;
+                        for (id, assign) in self.slots.iter().zip(row) {
+                            let dt = def.columns[id.index()].data_type;
+                            values[id.index()] = match assign {
+                                Assign::Default(_) => {
+                                    default_value(def, *id, self.defaults.get(id), &env)?
+                                }
+                                Assign::Literal(v) => v.clone(),
+                                Assign::Expr(e) => {
+                                    e.eval_pure(&[], &env)?.coerce_numeric_literal(dt)?
+                                }
+                            };
+                        }
+                        write(values, writer)?;
+                    }
                 }
             }
             InsertSource::Select(plan) => {
@@ -977,7 +1254,7 @@ impl Insert {
         let returning = self
             .returning
             .as_ref()
-            .map(|r| r.project(&returned, &env))
+            .map(|r| r.project(&returned, &env, &*writer))
             .transpose()?;
         Ok(WriteResult {
             affected,
@@ -1046,9 +1323,7 @@ impl Insert {
 }
 
 fn checks_call(checks: &[(Option<String>, RowSlots)], names: &[&str]) -> bool {
-    checks
-        .iter()
-        .any(|(_, c)| crate::select::calls_expr(&c.expr, names))
+    checks.iter().any(|(_, c)| c.plan.calls(names))
 }
 
 /// Checks the table's `CHECK` constraints over `values` (indexed by column id): `TRUE` and
@@ -1060,7 +1335,7 @@ fn check_row(
     env: &Env<'_>,
 ) -> Result<()> {
     for (name, check) in checks {
-        match check.eval(values, env)? {
+        match check.eval_pure(values, env)? {
             Value::Bool(true) | Value::Null => {}
             Value::Bool(false) => {
                 return Err(Error::CheckViolation {

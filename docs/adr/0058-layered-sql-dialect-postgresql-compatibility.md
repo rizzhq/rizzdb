@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p, ISS-hn93]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p, ISS-hn93, ISS-vper]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -159,4 +159,26 @@ through SQL expression typing, operators, aggregates, and `pgwire` `RowDescripti
   integer or floating-point width returns `float8` (`AVG(numeric)` remains exact `Decimal`).
 - **Introspection:** Added `pg_typeof(expr)` returning PostgreSQL `format_type` names while
   strictly evaluating its argument (e.g. `pg_typeof(1/0)` raises `22012`), matching PostgreSQL.
+
+### 2026-12-20, ISS-vper
+
+Clarified DML subquery support and three intentional Layer 1 dialect differences (`keep`) within the
+single coherent SQL dialect:
+
+- **Subqueries in DML clauses (`DIFF-18`, `close`):** `INSERT ... VALUES`, `UPDATE ... SET`,
+  `ON CONFLICT DO UPDATE` (`SET` and `WHERE`), and `INSERT`/`UPDATE`/`DELETE ... RETURNING` now bind
+  and execute both uncorrelated and correlated subqueries against the pre-statement snapshot
+  (matching PostgreSQL's statement-level snapshot visibility and cardinality error `21000`), while
+  `CHECK` constraints and `DEFAULT` expressions continue to reject subqueries.
+- **Canonical float zero (`DIFF-05`, `keep`):** `-0.0::float4`/`-0.0::float8` canonicalizes to `0`
+  so equality, hashing, B-tree/index keys, and `::text` output agree without signed-zero edge cases.
+- **Integer-only `LIMIT` (`DIFF-16`, `keep`):** `LIMIT` requires an integer expression and rejects
+  fractional values such as `LIMIT 1.5` instead of silently rounding them.
+- **Strict assignment casts (`DIFF-24`, `keep`):** `INSERT`/`UPDATE` rejects implicit lossy
+  float/decimal-to-integer (`1.5 -> int`) and cross-domain integer-to-text (`123 -> text`)
+  assignments; callers must write explicit casts (`::int`, `::text`). Untyped string literals and
+  lossless integer/float widening remain accepted.
+- **`ARRAY(SELECT ...)` (`DIFF-08`, tracked in `ISS-bkqg`):** continues to serialize as PostgreSQL
+  `{...}` text (`OID 25`) until native typed SQL `ARRAY` columns and wire OIDs (`_int4`, `_text`,
+  etc.) land in `ISS-bkqg`.
 

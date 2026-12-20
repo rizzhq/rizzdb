@@ -4817,8 +4817,12 @@ fn dml_clauses_name_columns_as_the_binder_does() {
     assert!(err.contains("CHECK constraint depends on it"), "{err}");
     for (sql, needle) in [
         (
-            "UPDATE rb SET v = (SELECT 1)",
-            "subqueries are not allowed in UPDATE SET expression",
+            "CREATE TABLE rb2 (a BIGINT CHECK ((SELECT 1) > 0))",
+            "subqueries are not allowed in CHECK constraint",
+        ),
+        (
+            "CREATE TABLE rb2 (a BIGINT DEFAULT (SELECT 1))",
+            "subqueries are not allowed in DEFAULT expression",
         ),
         (
             "INSERT INTO rb VALUES (2, 1) RETURNING other.id",
@@ -5092,5 +5096,170 @@ fn writes_that_differ_only_in_literals_read_each_literal_as_its_own_statement_wo
     assert_eq!(
         query_rows(&engine, "SELECT v FROM lit_t WHERE id = 1"),
         vec![vec![Value::text("ok")]]
+    );
+}
+
+/// Subqueries work in `INSERT ... VALUES`, `UPDATE ... SET`, `ON CONFLICT DO UPDATE`,
+/// and `RETURNING`, reading the pre-statement snapshot for multi-row writes.
+#[test]
+fn dml_subqueries_in_values_set_conflict_and_returning() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5b0a)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE dml_ref (k BIGINT PRIMARY KEY, bonus BIGINT, tag TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE dml_t (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO dml_ref VALUES (1, 100, 'alpha'), (2, 200, 'beta')",
+    )
+    .unwrap();
+
+    // Uncorrelated scalar subqueries in INSERT ... VALUES, empty -> NULL, and multi-row snapshot.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "INSERT INTO dml_t VALUES \
+             (1, (SELECT MAX(bonus) FROM dml_ref), (SELECT tag FROM dml_ref WHERE k = 1)), \
+             (2, (SELECT bonus FROM dml_ref WHERE k = 99), (SELECT COALESCE(MAX(note), 'init') FROM dml_t)) \
+             RETURNING id, val, note, (SELECT tag FROM dml_ref WHERE k = dml_t.id) AS ref_tag"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(200),
+                Value::text("alpha"),
+                Value::text("alpha"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Null,
+                Value::text("init"),
+                Value::text("beta"),
+            ],
+        ]
+    );
+
+    // Correlated and self-referencing subqueries in UPDATE SET and RETURNING.
+    // Self-referencing MAX(val) must observe the pre-statement snapshot (200) for every row.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "UPDATE dml_t SET \
+               val = COALESCE(val, 0) + (SELECT bonus FROM dml_ref WHERE k = dml_t.id), \
+               note = (SELECT MAX(val)::text FROM dml_t) \
+             RETURNING id, val, note, (SELECT tag FROM dml_ref WHERE k = dml_t.id) AS ref_tag"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(300),
+                Value::text("200"),
+                Value::text("alpha"),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Int64(200),
+                Value::text("200"),
+                Value::text("beta"),
+            ],
+        ]
+    );
+
+    // Correlated subquery in ON CONFLICT DO UPDATE SET and WHERE.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "INSERT INTO dml_t VALUES (1, 5, 'up'), (2, 5, 'up') \
+             ON CONFLICT (id) DO UPDATE \
+               SET val = dml_t.val + excluded.val + (SELECT bonus FROM dml_ref WHERE k = dml_t.id) \
+               WHERE EXISTS (SELECT 1 FROM dml_ref WHERE k = dml_t.id AND bonus >= 200) \
+             RETURNING id, val"
+        ),
+        vec![vec![Value::Int64(2), Value::Int64(405)]]
+    );
+
+    // Correlated subquery in DELETE ... RETURNING.
+    assert_eq!(
+        query_rows(
+            &engine,
+            "DELETE FROM dml_t WHERE id = 1 \
+             RETURNING id, (SELECT tag FROM dml_ref WHERE k = dml_t.id)"
+        ),
+        vec![vec![Value::Int64(1), Value::text("alpha")]]
+    );
+
+    // Scalar subquery returning >1 row fails atomically with cardinality error (21000).
+    let err = execute_sql(
+        &engine,
+        "UPDATE dml_t SET val = (SELECT bonus FROM dml_ref)",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.to_lowercase().contains("more than one row"),
+        "expected cardinality error, got: {err}"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT id, val FROM dml_t ORDER BY id"),
+        vec![vec![Value::Int64(2), Value::Int64(405)]]
+    );
+
+    // Extended-protocol Describe handles parameter inference and output typing inside DML subqueries.
+    let desc = prepare_sql(
+        "UPDATE dml_t SET val = (SELECT bonus FROM dml_ref WHERE k = $1) \
+         RETURNING id, (SELECT tag FROM dml_ref WHERE k = dml_t.id)",
+    )
+    .unwrap()
+    .describe(&engine.begin_read_only())
+    .unwrap();
+    assert_eq!(desc.param_types, vec![Some(rizzdb_core::DataType::Int64)]);
+    let cols: Vec<_> = desc.columns.unwrap().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(
+        cols,
+        vec![rizzdb_core::DataType::Int64, rizzdb_core::DataType::Text]
+    );
+}
+
+/// Pin intentional dialect differences documented in ADR-0058 (`DIFF-05`, `DIFF-16`, `DIFF-24`)
+/// and the current `ARRAY(SELECT ...)` text representation (`DIFF-08`, tracked for native arrays).
+#[test]
+fn pg_compat_keep_assignment_limit_negzero_and_array_subquery() {
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5b0b)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE k_t (id INT PRIMARY KEY, n INT, s TEXT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO k_t VALUES (1, 10, 'a'), (2, 20, 'b')").unwrap();
+
+    // DIFF-05 (keep): -0.0::float8 canonicalizes to 0.
+    let rows = query_rows(&engine, "SELECT (-0.0::float8)::text");
+    assert_eq!(rows, vec![vec![Value::text("0")]]);
+
+    // DIFF-16 (keep): fractional LIMIT is rejected instead of rounded.
+    assert!(execute_sql(&engine, "SELECT id FROM k_t LIMIT 1.5").is_err());
+
+    // DIFF-24 (keep): lossy float/decimal-to-int and int-to-text assignment casts are rejected.
+    assert!(execute_sql(&engine, "INSERT INTO k_t VALUES (3, 1.5, 'c')").is_err());
+    assert!(execute_sql(&engine, "INSERT INTO k_t VALUES (3, 30, 123)").is_err());
+    assert!(execute_sql(&engine, "UPDATE k_t SET n = 1.5 WHERE id = 1").is_err());
+    assert!(execute_sql(&engine, "UPDATE k_t SET s = 123 WHERE id = 1").is_err());
+
+    // DIFF-08 (tracked for native SQL arrays): ARRAY(SELECT int_col) currently returns text `{10,20}`.
+    let desc = prepare_sql("SELECT ARRAY(SELECT n FROM k_t ORDER BY id)")
+        .unwrap()
+        .describe(&engine.begin_read_only())
+        .unwrap();
+    let cols: Vec<_> = desc.columns.unwrap().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(cols, vec![rizzdb_core::DataType::Text]);
+    assert_eq!(
+        query_rows(&engine, "SELECT ARRAY(SELECT n FROM k_t ORDER BY id)"),
+        vec![vec![Value::text("{10,20}")]]
     );
 }

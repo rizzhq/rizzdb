@@ -100,11 +100,12 @@ fn live_col_ci(def: &rizzdb_core::TableDef, name: &str) -> Option<rizzdb_core::C
 /// Describes the output column names and types for a DML `RETURNING <items>` clause against `def`,
 /// also inferring any positional parameter types referenced in `RETURNING` expressions.
 pub(crate) fn describe_returning_items(
+    reader: &impl CatalogLookup,
     def: &rizzdb_core::TableDef,
     items: &[SelectItem],
     params: &mut [Option<DataType>],
 ) -> Result<Vec<(String, DataType)>> {
-    Ok(crate::row_bind::bind_returning(def, items, params)?.columns)
+    Ok(crate::row_bind::bind_returning(reader, def, items, params)?.columns)
 }
 
 /// Describes the parameter types and output columns of `parsed`, seeding unknown parameter
@@ -241,7 +242,7 @@ fn describe_typed(
             }
             let out_cols = returning
                 .as_deref()
-                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
                 .transpose()?;
             Ok(PreparedDescription {
                 param_types,
@@ -269,7 +270,7 @@ fn describe_typed(
             }
             let out_cols = returning
                 .as_deref()
-                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
                 .transpose()?;
             Ok(PreparedDescription {
                 param_types,
@@ -289,7 +290,7 @@ fn describe_typed(
             }
             let out_cols = returning
                 .as_deref()
-                .map(|items| describe_returning_items(&def, items, &mut param_types))
+                .map(|items| describe_returning_items(reader, &def, items, &mut param_types))
                 .transpose()?;
             Ok(PreparedDescription {
                 param_types,

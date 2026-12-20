@@ -532,7 +532,11 @@ fn bind_delete(
         filter,
         |def, params| {
             returning
-                .map(|items| crate::row_bind::bind_returning(def, items, params))
+                .map(|items| {
+                    let mut ret = crate::row_bind::bind_returning(catalog, def, items, params)?;
+                    finalize_returning(&mut ret);
+                    Ok::<_, Error>(ret)
+                })
                 .transpose()
         },
     )?;
@@ -571,7 +575,7 @@ fn bind_update(
         param_hints,
         table,
         filter,
-        |def, params| update_clauses(def, assignments, returning, params),
+        |def, params| update_clauses(catalog, def, assignments, returning, params),
     )?;
     let Some((target, table, def, (assignments, checks, returning), params)) = bound else {
         return Ok(BoundStatement::Other(parsed.kind()));
@@ -588,6 +592,7 @@ fn bind_update(
 }
 
 fn update_clauses(
+    catalog: &impl CatalogLookup,
     def: &rizzdb_core::TableDef,
     assignments: &[(String, crate::parser::SqlUpdateExpr)],
     returning: Option<&[crate::parser::SelectItem]>,
@@ -599,6 +604,7 @@ fn update_clauses(
     let set = RowClause {
         place: "in UPDATE SET expression",
         params: true,
+        subqueries: true,
     };
     let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
@@ -630,16 +636,30 @@ fn update_clauses(
             SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
             SqlUpdateExpr::Expr(e) => {
                 hint_param(e, ty, params);
-                BoundAssign::Expr(binder.bind_inferring(e, set, params)?)
+                let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
+                finalize_expr(&mut bound.expr, Some(ty));
+                BoundAssign::Expr(bound)
             }
         };
         out.push((id, assign));
     }
     let checks = crate::row_bind::bind_checks(def)?;
     let returning = returning
-        .map(|items| crate::row_bind::bind_returning(def, items, params))
+        .map(|items| {
+            let mut ret = crate::row_bind::bind_returning(catalog, def, items, params)?;
+            finalize_returning(&mut ret);
+            Ok::<_, Error>(ret)
+        })
         .transpose()?;
     Ok((out, checks, returning))
+}
+
+fn finalize_returning(ret: &mut crate::row_bind::BoundReturning) {
+    for item in &mut ret.items {
+        if let crate::row_bind::ReturningItem::Expr(e) = item {
+            finalize_expr(&mut e.expr, None);
+        }
+    }
 }
 
 /// A bare parameter assigned to a column of type `ty` takes that type when nothing else
@@ -660,6 +680,7 @@ fn bind_default(sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
         crate::row_bind::RowClause {
             place: "in DEFAULT expression",
             params: false,
+            subqueries: false,
         },
     )
 }
@@ -701,6 +722,7 @@ fn bind_insert(
     let values_clause = crate::row_bind::RowClause {
         place: "in VALUES expression",
         params: true,
+        subqueries: true,
     };
     let constant = crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Constant)?;
     let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
@@ -741,11 +763,14 @@ fn bind_insert(
                             }
                             InsertValue::Expr(e) => {
                                 hint_param(e, ty, params);
-                                BoundAssign::Expr(constant.bind_inferring(
+                                let mut bound = constant.bind_inferring_with_catalog(
+                                    catalog,
                                     e,
                                     values_clause,
                                     params,
-                                )?)
+                                )?;
+                                finalize_expr(&mut bound.expr, Some(ty));
+                                BoundAssign::Expr(bound)
                             }
                         });
                     }
@@ -760,10 +785,14 @@ fn bind_insert(
             }
         };
         let conflict = on_conflict
-            .map(|oc| bind_on_conflict(&def, oc, params))
+            .map(|oc| bind_on_conflict(catalog, &def, oc, params))
             .transpose()?;
         let returning = returning
-            .map(|items| crate::row_bind::bind_returning(&def, items, params))
+            .map(|items| {
+                let mut ret = crate::row_bind::bind_returning(catalog, &def, items, params)?;
+                finalize_returning(&mut ret);
+                Ok::<_, Error>(ret)
+            })
             .transpose()?;
         Ok(Some((source, conflict, returning)))
     };
@@ -807,6 +836,7 @@ fn bind_insert(
 }
 
 fn bind_on_conflict(
+    catalog: &impl CatalogLookup,
     def: &rizzdb_core::TableDef,
     oc: &crate::parser::OnConflictClause,
     params: &mut [Option<DataType>],
@@ -853,6 +883,7 @@ fn bind_on_conflict(
     let set = RowClause {
         place: "in ON CONFLICT DO UPDATE SET",
         params: true,
+        subqueries: true,
     };
     let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
     for (name, expr) in assignments {
@@ -886,7 +917,9 @@ fn bind_on_conflict(
             SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => BoundAssign::Literal(v.clone()),
             SqlUpdateExpr::Expr(e) => {
                 hint_param(e, ty, params);
-                BoundAssign::Expr(binder.bind_inferring(e, set, params)?)
+                let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
+                finalize_expr(&mut bound.expr, Some(ty));
+                BoundAssign::Expr(bound)
             }
         };
         out.push((id, assign));
@@ -894,14 +927,18 @@ fn bind_on_conflict(
     let filter = filter
         .as_ref()
         .map(|f| {
-            binder.bind_inferring(
+            let mut bound = binder.bind_inferring_with_catalog(
+                catalog,
                 f,
                 RowClause {
                     place: "in ON CONFLICT WHERE",
                     params: true,
+                    subqueries: true,
                 },
                 params,
-            )
+            )?;
+            finalize_expr(&mut bound.expr, Some(DataType::Bool));
+            Ok::<_, Error>(bound)
         })
         .transpose()?;
     Ok(BoundOnConflict {
