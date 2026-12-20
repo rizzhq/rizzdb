@@ -927,6 +927,55 @@ fn inner_left_and_chained_joins() {
 }
 
 #[test]
+fn right_full_outer_and_grouped_correlated_queries() {
+    let e = engine();
+    let i = Value::Int64;
+    // RIGHT OUTER JOIN preserves unmatched right rows (including NULL-key rows) with NULL lefts.
+    let sql = "SELECT a.k, b.k FROM (SELECT k, n FROM t WHERE k < 3) a \
+               RIGHT JOIN (SELECT k FROM t WHERE k < 5) b ON a.n = b.k \
+               ORDER BY b.k, a.k ASC NULLS LAST";
+    assert_eq!(
+        run(&e, sql, &[]).unwrap(),
+        vec![
+            vec![Value::Null, i(0)],
+            vec![i(1), i(1)],
+            vec![Value::Null, i(2)],
+            vec![Value::Null, i(3)],
+            vec![Value::Null, i(4)],
+        ]
+    );
+    // Pure non-equi FULL OUTER JOIN preserves unmatched rows on both sides.
+    let sql = "SELECT a.k, b.k FROM (SELECT k FROM t WHERE k < 3) a \
+               FULL OUTER JOIN (SELECT k FROM t WHERE k < 3) b ON a.k + 2 = b.k AND a.k < b.k \
+               ORDER BY a.k ASC NULLS LAST, b.k ASC NULLS LAST";
+    assert_eq!(
+        run(&e, sql, &[]).unwrap(),
+        vec![
+            vec![i(0), i(2)],
+            vec![i(1), Value::Null],
+            vec![i(2), Value::Null],
+            vec![Value::Null, i(0)],
+            vec![Value::Null, i(1)],
+        ]
+    );
+    // Combined correlated WHERE + GROUP BY + correlated HAVING & SELECT expression.
+    let sql = "SELECT a.v, COUNT(*) + COALESCE((SELECT MIN(b.k) FROM t b WHERE b.v = a.v), 0) \
+               FROM t a \
+               WHERE EXISTS (SELECT 1 FROM t b WHERE b.v = a.v AND b.k < a.k) \
+               GROUP BY a.v \
+               HAVING COUNT(*) >= (SELECT COUNT(*) / 2 FROM t b WHERE b.v = a.v) \
+               ORDER BY a.v";
+    assert_eq!(
+        run(&e, sql, &[]).unwrap(),
+        vec![
+            vec![Value::text("v0"), i(3)],
+            vec![Value::text("v1"), i(3)],
+            vec![Value::text("v2"), i(4)],
+        ]
+    );
+}
+
+#[test]
 fn semi_anti_and_derived_joins() {
     let e = engine();
     let sql = "SELECT a.k FROM t a LEFT SEMI JOIN t b ON a.n = b.k ORDER BY a.k";

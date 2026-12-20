@@ -1,8 +1,7 @@
 -- Adapted Tiny TPC-H analytical differential suite (SF=0.01-style miniature 8-table schema)
--- Verifies multi-way joins, GROUP BY, HAVING, ORDER BY, CASE, and DECIMAL(12,2) precision
--- across both row and column storage against live PostgreSQL 16.
+-- Verifies multi-way joins, correlated subqueries, GROUP BY, HAVING, ORDER BY, CASE, and
+-- DECIMAL(12,2) precision across both row and column storage against live PostgreSQL.
 
--- @skip[planned:ISS-xwph]: TPC-H queries requiring correlated EXISTS/IN subqueries (Q2, Q4, Q11, Q17, Q20, Q21, Q22)
 -- @skip[planned:ISS-hxbe]: TPC-H queries requiring CREATE VIEW (Q15)
 -- @skip[planned:ISS-bkqg]: TPC-H date INTERVAL arithmetic (DATE '1998-12-01' - INTERVAL '90' DAY rewritten to exact literal date bounds)
 
@@ -138,6 +137,32 @@ WHERE l_shipdate <= DATE '1998-09-02'
 GROUP BY l_returnflag, l_linestatus
 ORDER BY l_returnflag, l_linestatus;
 
+-- TPC-H Q2: Minimum Cost Supplier (correlated scalar MIN subquery over multi-way join)
+SELECT
+    s.s_acctbal,
+    s.s_name,
+    n.n_name,
+    p.p_partkey,
+    p.p_type
+FROM tpch_part p
+INNER JOIN tpch_partsupp ps ON p.p_partkey = ps.ps_partkey
+INNER JOIN tpch_supplier s ON s.s_suppkey = ps.ps_suppkey
+INNER JOIN tpch_nation n ON s.s_nationkey = n.n_nationkey
+INNER JOIN tpch_region r ON n.n_regionkey = r.r_regionkey
+WHERE p.p_size = 15
+  AND p.p_type LIKE '%BRASS'
+  AND r.r_name = 'EUROPE'
+  AND ps.ps_supplycost = (
+      SELECT MIN(ps2.ps_supplycost)
+      FROM tpch_partsupp ps2
+      INNER JOIN tpch_supplier s2 ON s2.s_suppkey = ps2.ps_suppkey
+      INNER JOIN tpch_nation n2 ON s2.s_nationkey = n2.n_nationkey
+      INNER JOIN tpch_region r2 ON n2.n_regionkey = r2.r_regionkey
+      WHERE p.p_partkey = ps2.ps_partkey
+        AND r2.r_name = 'EUROPE'
+  )
+ORDER BY s.s_acctbal DESC, n.n_name, s.s_name, p.p_partkey;
+
 -- TPC-H Q3: Shipping Priority (3-way join + GROUP BY + ORDER BY revenue DESC)
 SELECT
     l.l_orderkey,
@@ -152,6 +177,22 @@ WHERE c.c_mktsegment = 'BUILDING'
   AND l.l_shipdate > DATE '1995-03-15'
 GROUP BY l.l_orderkey, o.o_orderdate, o.o_shippriority
 ORDER BY revenue DESC, o.o_orderdate ASC;
+
+-- TPC-H Q4: Order Priority Checking (correlated EXISTS in WHERE + GROUP BY)
+SELECT
+    o.o_orderpriority,
+    COUNT(*) AS order_count
+FROM tpch_orders o
+WHERE o.o_orderdate >= DATE '1994-01-01'
+  AND o.o_orderdate < DATE '1996-01-01'
+  AND EXISTS (
+      SELECT 1
+      FROM tpch_lineitem l
+      WHERE l.l_orderkey = o.o_orderkey
+        AND l.l_commitdate < l.l_receiptdate
+  )
+GROUP BY o.o_orderpriority
+ORDER BY o.o_orderpriority;
 
 -- TPC-H Q5: Local Supplier Volume (6-way join + GROUP BY + ORDER BY)
 SELECT
@@ -195,6 +236,24 @@ GROUP BY c.c_custkey, c.c_name, c.c_acctbal, n.n_name
 ORDER BY revenue DESC, c.c_custkey ASC
 LIMIT 10;
 
+-- TPC-H Q11: Important Stock Identification (scalar subquery in HAVING)
+SELECT
+    ps.ps_partkey,
+    SUM(ps.ps_supplycost * ps.ps_availqty) AS val
+FROM tpch_partsupp ps
+INNER JOIN tpch_supplier s ON ps.ps_suppkey = s.s_suppkey
+INNER JOIN tpch_nation n ON s.s_nationkey = n.n_nationkey
+WHERE n.n_name = 'GERMANY'
+GROUP BY ps.ps_partkey
+HAVING SUM(ps.ps_supplycost * ps.ps_availqty) > (
+    SELECT SUM(ps2.ps_supplycost * ps2.ps_availqty) * 0.1
+    FROM tpch_partsupp ps2
+    INNER JOIN tpch_supplier s2 ON ps2.ps_suppkey = s2.s_suppkey
+    INNER JOIN tpch_nation n2 ON s2.s_nationkey = n2.n_nationkey
+    WHERE n2.n_name = 'GERMANY'
+)
+ORDER BY val DESC, ps.ps_partkey;
+
 -- TPC-H Q12: Shipping Modes and Order Priority (CASE inside SUM)
 SELECT
     l.l_shipmode,
@@ -219,6 +278,19 @@ INNER JOIN tpch_part p ON l.l_partkey = p.p_partkey
 WHERE l.l_shipdate >= DATE '1995-03-01'
   AND l.l_shipdate < DATE '1995-04-01';
 
+-- TPC-H Q17: Small-Quantity-Order Revenue (correlated scalar AVG subquery in WHERE)
+SELECT
+    SUM(l.l_extendedprice) / 7.0 AS avg_yearly
+FROM tpch_lineitem l
+INNER JOIN tpch_part p ON p.p_partkey = l.l_partkey
+WHERE p.p_brand = 'Brand#12'
+  AND p.p_container = 'SM CASE'
+  AND l.l_quantity < (
+      SELECT 1.5 * AVG(l2.l_quantity)
+      FROM tpch_lineitem l2
+      WHERE l2.l_partkey = p.p_partkey
+  );
+
 -- TPC-H Q19: Discounted Revenue (disjunctive compound join filter)
 SELECT SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
 FROM tpch_lineitem l
@@ -238,6 +310,83 @@ WHERE (
     AND l.l_shipmode IN ('AIR', 'SHIP')
     AND l.l_shipinstruct = 'DELIVER IN PERSON'
 );
+
+-- TPC-H Q20: Potential Part Promotion (nested IN + correlated scalar SUM subquery)
+SELECT
+    s.s_name,
+    n.n_name
+FROM tpch_supplier s
+INNER JOIN tpch_nation n ON s.s_nationkey = n.n_nationkey
+WHERE s.s_suppkey IN (
+    SELECT ps.ps_suppkey
+    FROM tpch_partsupp ps
+    WHERE ps.ps_partkey IN (
+        SELECT p.p_partkey
+        FROM tpch_part p
+        WHERE p.p_name LIKE 'green%'
+    )
+    AND ps.ps_availqty > (
+        SELECT 0.5 * SUM(l.l_quantity)
+        FROM tpch_lineitem l
+        WHERE l.l_partkey = ps.ps_partkey
+          AND l.l_suppkey = ps.ps_suppkey
+          AND l.l_shipdate >= DATE '1994-01-01'
+          AND l.l_shipdate < DATE '1996-01-01'
+    )
+)
+ORDER BY s.s_name;
+
+-- TPC-H Q21: Suppliers Who Kept Orders Waiting (correlated EXISTS + NOT EXISTS + GROUP BY)
+SELECT
+    s.s_name,
+    COUNT(*) AS numwait
+FROM tpch_supplier s
+INNER JOIN tpch_lineitem l1 ON s.s_suppkey = l1.l_suppkey
+INNER JOIN tpch_orders o ON o.o_orderkey = l1.l_orderkey
+INNER JOIN tpch_nation n ON s.s_nationkey = n.n_nationkey
+WHERE o.o_orderstatus = 'F'
+  AND l1.l_receiptdate > l1.l_commitdate
+  AND EXISTS (
+      SELECT 1
+      FROM tpch_lineitem l2
+      WHERE l2.l_orderkey = l1.l_orderkey
+        AND l2.l_suppkey <> l1.l_suppkey
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM tpch_lineitem l3
+      WHERE l3.l_orderkey = l1.l_orderkey
+        AND l3.l_suppkey <> l1.l_suppkey
+        AND l3.l_receiptdate > l3.l_commitdate
+        AND l3.l_quantity > 15
+  )
+GROUP BY s.s_name
+ORDER BY numwait DESC, s.s_name;
+
+-- TPC-H Q22: Global Sales Opportunity (scalar AVG + correlated NOT EXISTS inside derived table)
+SELECT
+    custsale.seg,
+    COUNT(*) AS numcust,
+    SUM(custsale.c_acctbal) AS totacctbal
+FROM (
+    SELECT
+        SUBSTRING(c.c_mktsegment FROM 1 FOR 4) AS seg,
+        c.c_acctbal
+    FROM tpch_customer c
+    WHERE c.c_acctbal > (
+        SELECT AVG(c2.c_acctbal)
+        FROM tpch_customer c2
+        WHERE c2.c_acctbal > 0.00
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM tpch_orders o
+        WHERE o.o_custkey = c.c_custkey
+          AND o.o_orderstatus = 'F'
+    )
+) AS custsale
+GROUP BY custsale.seg
+ORDER BY custsale.seg;
 
 DROP TABLE tpch_lineitem;
 DROP TABLE tpch_orders;

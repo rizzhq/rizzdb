@@ -1,8 +1,9 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/join.sql
--- Covers INNER JOIN, LEFT [OUTER] JOIN, CROSS JOIN, comma joins, self-joins, multi-way joins,
--- ON vs WHERE filter placement for LEFT JOIN, NULL key non-matching, and join + GROUP BY/ORDER BY.
+-- Covers INNER JOIN, LEFT/RIGHT/FULL [OUTER] JOIN, NATURAL joins, CROSS JOIN, comma joins,
+-- self-joins, multi-way outer join chains, ON vs WHERE filter placement, NULL key non-matching,
+-- and join + GROUP BY/ORDER BY.
 
--- @skip[planned:ISS-xwph]: RIGHT JOIN, FULL OUTER JOIN, LATERAL joins
+-- @skip[planned:ISS-bkqg]: LATERAL joins
 -- @skip[non-goal:natural-using-join]: JOIN ... USING (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) join-order and pushdown plan checks
 
@@ -78,12 +79,118 @@ SELECT a.id, a.i, b.id, b.k
   WHERE b.k > 0
   ORDER BY a.id, b.id;
 
--- Multi-way INNER + LEFT JOIN chain
+-- RIGHT [OUTER] JOIN: unmatched right rows (including NULL keys) produce NULL left columns
+SELECT a.id, a.i, a.t, b.id, b.k
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i = b.i
+  ORDER BY b.id, a.id ASC NULLS LAST;
+
+SELECT a.id, a.i, a.t, b.id, b.k
+  FROM pg_j1 a RIGHT OUTER JOIN pg_j2 b ON a.i = b.i AND a.j > 0
+  ORDER BY b.id, a.id ASC NULLS LAST;
+
+-- RIGHT JOIN with single-table ON predicate on right table (must NOT filter out unmatched right rows!)
+SELECT a.id, a.i, b.id, b.k
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i = b.i AND b.k > 0
+  ORDER BY b.id, a.id ASC NULLS LAST;
+
+-- RIGHT JOIN with WHERE filtering left-side NULLs vs right-side column
+SELECT a.id, b.id, b.k
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i = b.i
+  WHERE a.id IS NULL
+  ORDER BY b.id;
+
+SELECT a.id, b.id, b.k
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i = b.i
+  WHERE a.j > 0 OR a.j IS NULL
+  ORDER BY b.id, a.id ASC NULLS LAST;
+
+-- FULL [OUTER] JOIN: preserves unmatched rows from BOTH sides (including NULL keys)
+SELECT a.id, a.i, a.t, b.id, b.k
+  FROM pg_j1 a FULL JOIN pg_j2 b ON a.i = b.i
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
+
+SELECT a.id, a.i, b.id, b.k
+  FROM pg_j1 a FULL OUTER JOIN pg_j2 b ON a.i = b.i AND a.j > 0 AND b.k > 0
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
+
+-- FULL JOIN with WHERE on NULL-supplied columns and constant FALSE/TRUE predicates
+SELECT a.id, b.id
+  FROM pg_j1 a FULL JOIN pg_j2 b ON a.i = b.i
+  WHERE a.id IS NULL OR b.id IS NULL
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
+
+SELECT a.id, b.id
+  FROM pg_j1 a FULL JOIN pg_j2 b ON a.i = b.i
+  WHERE a.i = 2 OR b.k = 4
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
+
+-- RIGHT / FULL JOIN with empty left or empty right side
+SELECT a.id, b.id
+  FROM (SELECT * FROM pg_j1 WHERE id < 0) a
+  RIGHT JOIN pg_j2 b ON a.i = b.i
+  ORDER BY b.id;
+
+SELECT a.id, b.id
+  FROM pg_j1 a
+  RIGHT JOIN (SELECT * FROM pg_j2 WHERE id < 0) b ON a.i = b.i
+  ORDER BY a.id;
+
+SELECT a.id, b.id
+  FROM (SELECT * FROM pg_j1 WHERE id < 0) a
+  FULL JOIN pg_j2 b ON a.i = b.i
+  ORDER BY b.id;
+
+SELECT a.id, b.id
+  FROM pg_j1 a
+  FULL JOIN (SELECT * FROM pg_j2 WHERE id < 0) b ON a.i = b.i
+  ORDER BY a.id;
+
+-- Non-equijoin RIGHT JOIN and equi + inequality residual FULL OUTER JOIN
+SELECT a.id, b.id
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i < b.k AND a.id <= 3
+  WHERE b.id <= 4
+  ORDER BY b.id, a.id ASC NULLS LAST;
+
+SELECT a.id, b.id
+  FROM (SELECT id, i, j FROM pg_j1 WHERE id <= 5) a
+  FULL JOIN (SELECT id, i, k FROM pg_j2 WHERE id <= 6) b ON a.i = b.i AND a.j < b.k
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
+
+-- Multi-way INNER + LEFT + RIGHT + FULL JOIN chains
 SELECT a.id, a.t, b.k, c.label
   FROM pg_j1 a
   INNER JOIN pg_j2 b ON a.i = b.i
   LEFT JOIN pg_j3 c ON b.k = c.k
   ORDER BY a.id, b.id, c.id ASC NULLS LAST;
+
+SELECT a.id, b.id, c.id, c.label
+  FROM pg_j1 a
+  RIGHT JOIN pg_j2 b ON a.i = b.i
+  RIGHT JOIN pg_j3 c ON b.k = c.k
+  ORDER BY c.id, b.id ASC NULLS LAST, a.id ASC NULLS LAST;
+
+SELECT a.id, b.id, c.id, c.label
+  FROM (SELECT id, i FROM pg_j1 WHERE id <= 4) a
+  LEFT JOIN (SELECT id, i, k FROM pg_j2 WHERE id <= 4) b ON a.i = b.i
+  FULL JOIN pg_j3 c ON b.k = c.k
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST, c.id ASC NULLS LAST;
+
+SELECT a.id, b.id, c.id
+  FROM (SELECT id, i FROM pg_j1 WHERE id <= 4) a
+  FULL JOIN (SELECT id, i, k FROM pg_j2 WHERE id <= 4) b ON a.i = b.i
+  INNER JOIN pg_j3 c ON b.k = c.k
+  ORDER BY a.id ASC NULLS LAST, b.id, c.id;
+
+-- NATURAL RIGHT JOIN and NATURAL FULL JOIN (coalesced common columns)
+SELECT id, i, j, k
+  FROM (SELECT id, i, j FROM pg_j1 WHERE id <= 4) a
+  NATURAL RIGHT JOIN (SELECT id, i, k FROM pg_j2 WHERE id <= 5) b
+  ORDER BY id;
+
+SELECT id, i, j, k
+  FROM (SELECT id, i, j FROM pg_j1 WHERE id <= 4) a
+  NATURAL FULL JOIN (SELECT id, i, k FROM pg_j2 WHERE id IN (2, 4, 5)) b
+  ORDER BY id, i ASC NULLS LAST, j ASC NULLS LAST, k ASC NULLS LAST;
 
 -- CROSS JOIN
 SELECT a.id, b.id, a.f1 + b.f1 AS s
@@ -104,6 +211,11 @@ SELECT a.i, COUNT(*) AS match_cnt, SUM(b.k) AS sum_k
   GROUP BY a.i
   ORDER BY a.i;
 
+SELECT COALESCE(a.i, b.i) AS grp, COUNT(a.id) AS lcnt, COUNT(b.id) AS rcnt
+  FROM pg_j1 a FULL JOIN pg_j2 b ON a.i = b.i
+  GROUP BY COALESCE(a.i, b.i)
+  ORDER BY grp ASC NULLS LAST;
+
 -- Expression-key equi-joins (hash join over computed join keys)
 SELECT a.id, b.id
   FROM pg_j1 a INNER JOIN pg_j2 b ON a.i = b.i + 1
@@ -111,6 +223,12 @@ SELECT a.id, b.id
 SELECT a.id, b.id
   FROM pg_j1 a LEFT JOIN pg_j2 b ON a.i * 2 = b.i + 2
   ORDER BY a.id, b.id ASC NULLS LAST;
+SELECT a.id, b.id
+  FROM pg_j1 a RIGHT JOIN pg_j2 b ON a.i * 2 = b.i + 2
+  ORDER BY b.id, a.id ASC NULLS LAST;
+SELECT a.id, b.id
+  FROM pg_j1 a FULL JOIN pg_j2 b ON a.i * 2 = b.i + 2
+  ORDER BY a.id ASC NULLS LAST, b.id ASC NULLS LAST;
 SELECT a.id, b.id
   FROM pg_j1 a INNER JOIN pg_j1 b ON LOWER(a.t) = LOWER(b.t) AND a.id <= b.id
   ORDER BY a.id, b.id;
