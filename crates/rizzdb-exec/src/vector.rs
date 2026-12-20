@@ -289,6 +289,7 @@ fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
         TypedExpr::UnresolvedColumn(_)
         | TypedExpr::Param { .. }
         | TypedExpr::Agg { .. }
+        | TypedExpr::Window { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
@@ -581,6 +582,7 @@ fn compile_typed_expr_hint(
         | TypedExpr::Func { .. }
         | TypedExpr::Cast { .. }
         | TypedExpr::Agg { .. }
+        | TypedExpr::Window { .. }
         | TypedExpr::Param { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::InSet { .. }

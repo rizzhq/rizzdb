@@ -1873,6 +1873,12 @@ const fn widened_decimal_precision(p: u8) -> u8 {
 }
 
 impl DataType {
+    /// Whether this type is a calendar/clock temporal type (`Date` or `Timestamp`).
+    #[inline]
+    pub const fn is_temporal(self) -> bool {
+        matches!(self, DataType::Date | DataType::Timestamp)
+    }
+
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
     /// decimals (`19 ≤ p ≤ 38`) use `I128`, narrow integers use `I16`/`I32`, `Float32` uses `F32`.
     #[inline]
@@ -3279,6 +3285,44 @@ fn bytes_to_pg_hex(bytes: &[u8]) -> String {
 }
 
 impl Value {
+    /// Whether `self` is a negative numeric value or floating-point `NaN`.
+    #[inline]
+    pub fn is_negative_or_nan_numeric(&self) -> bool {
+        match self {
+            Value::Int16(n) => *n < 0,
+            Value::Int32(n) => *n < 0,
+            Value::Int64(n) => *n < 0,
+            Value::Float32(f) => f.get().is_nan() || f.get() < 0.0,
+            Value::Float64(f) => f.get().is_nan() || f.get() < 0.0,
+            Value::Decimal(d) => d.units() < 0,
+            _ => false,
+        }
+    }
+
+    /// Microseconds since Unix epoch (`i128`) for temporal values (`Date` or `Timestamp`).
+    #[inline]
+    pub fn temporal_micros_i128(&self) -> Option<i128> {
+        match self {
+            Value::Date(d) => Some(i128::from(d.days()).saturating_mul(i128::from(MICROS_PER_DAY))),
+            Value::Timestamp(t) => Some(i128::from(t.micros())),
+            _ => None,
+        }
+    }
+
+    /// Converts a numeric value (`Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Decimal`) to `f64`.
+    #[inline]
+    pub fn numeric_to_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int16(n) => Some(f64::from(*n)),
+            Value::Int32(n) => Some(f64::from(*n)),
+            Value::Int64(n) => Some(*n as f64),
+            Value::Float32(f) => Some(f64::from(f.get())),
+            Value::Float64(f) => Some(f.get()),
+            Value::Decimal(d) => Some(d.to_f64()),
+            _ => None,
+        }
+    }
+
     /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
     pub fn pg_text(&self) -> Option<String> {
         match self {

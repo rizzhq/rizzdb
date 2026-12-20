@@ -1908,7 +1908,7 @@ fn rebind_group_expr<F>(
         return;
     }
     match e {
-        TypedExpr::Agg { .. } => {
+        TypedExpr::Agg { .. } | TypedExpr::Window { .. } => {
             *ok = false;
             return;
         }

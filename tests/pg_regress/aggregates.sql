@@ -2,9 +2,8 @@
 -- Covers COUNT(*)/COUNT(col)/COUNT(DISTINCT col), SUM/AVG/MIN/MAX (including DISTINCT & NUMERIC),
 -- empty-set aggregates, NULL handling, GROUP BY multi-column/expressions, and CASE inside aggregates.
 
--- @skip[non-goal:custom-aggregates]: CREATE AGGREGATE, FILTER (WHERE ...), ordered-set aggregates (PERCENTILE_CONT/WITHIN GROUP)
+-- @skip[non-goal:custom-aggregates]: CREATE AGGREGATE, ordered-set aggregates (PERCENTILE_CONT/WITHIN GROUP)
 -- @skip[planned:ISS-bkqg]: array_agg(... ORDER BY ...), string_agg(... ORDER BY ...), bit_and/bit_or/bool_and/bool_or
--- @skip[planned:ISS-tqcm]: window function aggregates OVER (...)
 
 -- @include _test_setup.sql
 
@@ -69,6 +68,27 @@ SELECT
     SUM(COALESCE(v, 0) * 2) AS sum_2v,
     SUM(CASE WHEN v >= 10 THEN v ELSE 0 END) AS sum_ge10,
     COUNT(CASE WHEN amt IS NOT NULL THEN 1 END) AS non_null_amt
+  FROM pg_agg_tbl
+  GROUP BY grp
+  ORDER BY grp ASC NULLS LAST;
+
+-- Aggregate FILTER (WHERE ...) clauses (global, grouped, DISTINCT, empty match, NULL predicate)
+SELECT
+    COUNT(*) FILTER (WHERE v >= 10) AS cnt_ge10,
+    COUNT(v) FILTER (WHERE grp = 'a') AS cnt_a,
+    COUNT(DISTINCT v) FILTER (WHERE v IS NOT NULL) AS cnt_dist_nn,
+    SUM(v) FILTER (WHERE v > 100) AS sum_empty,
+    AVG(amt) FILTER (WHERE grp IN ('a', 'b')) AS avg_ab,
+    MIN(v) FILTER (WHERE v > 5) AS min_gt5,
+    MAX(v) FILTER (WHERE v < 15) AS max_lt15
+  FROM pg_agg_tbl;
+
+SELECT
+    grp,
+    COUNT(*) FILTER (WHERE v >= 10) AS cnt_ge10,
+    COUNT(DISTINCT v) FILTER (WHERE v >= 10) AS cnt_d_ge10,
+    SUM(v) FILTER (WHERE v >= 10) AS sum_ge10,
+    SUM(amt) FILTER (WHERE v IS NOT NULL) AS sum_amt_nn
   FROM pg_agg_tbl
   GROUP BY grp
   ORDER BY grp ASC NULLS LAST;

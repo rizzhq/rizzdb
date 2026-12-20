@@ -42,6 +42,7 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// The state of one aggregate call: rows are pushed in, [`AggState::finish`] gives its value.
+#[derive(Clone)]
 pub struct AggState(Kind);
 
 impl AggState {
@@ -64,6 +65,7 @@ impl AggState {
             agg,
             rizzdb_sql::PlanAgg::Std(
                 AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct,
+                _,
                 _
             ) | rizzdb_sql::PlanAgg::StringAgg { distinct: true, .. }
         )
@@ -74,11 +76,11 @@ impl AggState {
     #[must_use]
     pub(crate) fn for_plan_non_distinct(agg: &rizzdb_sql::PlanAgg) -> Self {
         match agg {
-            rizzdb_sql::PlanAgg::Std(AggFunc::CountDistinct, _) => Self::new(AggFunc::Count),
-            rizzdb_sql::PlanAgg::Std(AggFunc::SumDistinct, arg) => {
+            rizzdb_sql::PlanAgg::Std(AggFunc::CountDistinct, _, _) => Self::new(AggFunc::Count),
+            rizzdb_sql::PlanAgg::Std(AggFunc::SumDistinct, arg, _) => {
                 Self::new(AggFunc::Sum).with_input(arg.as_ref().and_then(|a| a.data_type()))
             }
-            rizzdb_sql::PlanAgg::Std(AggFunc::AvgDistinct, arg) => {
+            rizzdb_sql::PlanAgg::Std(AggFunc::AvgDistinct, arg, _) => {
                 Self::new(AggFunc::Avg).with_input(arg.as_ref().and_then(|a| a.data_type()))
             }
             rizzdb_sql::PlanAgg::StringAgg { .. } => Self(Kind::StringAgg {
@@ -133,6 +135,7 @@ impl AggState {
     }
 }
 
+#[derive(Clone)]
 enum Kind {
     Count(i64),
     CountDistinct(HashSet<SqlSetKey>),
@@ -198,7 +201,7 @@ impl Kind {
 
     fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
         match agg {
-            rizzdb_sql::PlanAgg::Std(func, arg) => {
+            rizzdb_sql::PlanAgg::Std(func, arg, _) => {
                 Self::new(*func).with_input(arg.as_ref().and_then(|a| a.data_type()))
             }
             rizzdb_sql::PlanAgg::StringAgg { distinct, .. } => Self::StringAgg {

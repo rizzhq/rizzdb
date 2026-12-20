@@ -32,8 +32,8 @@ pub(crate) struct Aggregate {
     input: SelectPlan,
     groups: usize,
     aggs: Vec<PlanAgg>,
-    /// The input position of each aggregate's argument and `STRING_AGG` delimiter.
-    args: Vec<(Option<usize>, Option<usize>)>,
+    /// The input position of each aggregate's argument, `STRING_AGG` delimiter, and `FILTER` predicate.
+    args: Vec<(Option<usize>, Option<usize>, Option<usize>)>,
     /// Types of the aggregate row.
     types: Vec<DataType>,
     /// The column kernels' form of the aggregation, when every aggregate is one they fold.
@@ -74,10 +74,16 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
     };
     for a in &ap.aggs {
         args.push(match a {
-            PlanAgg::Std(_, None) => (None, None),
-            PlanAgg::Std(_, Some(e)) => (push(e, &mut inputs), None),
+            PlanAgg::Std(_, None, flt) => {
+                (None, None, flt.as_ref().and_then(|f| push(f, &mut inputs)))
+            }
+            PlanAgg::Std(_, Some(e), flt) => (
+                push(e, &mut inputs),
+                None,
+                flt.as_ref().and_then(|f| push(f, &mut inputs)),
+            ),
             PlanAgg::StringAgg { expr, delim, .. } => {
-                (push(expr, &mut inputs), push(delim, &mut inputs))
+                (push(expr, &mut inputs), push(delim, &mut inputs), None)
             }
         });
     }
@@ -140,13 +146,13 @@ pub(crate) fn plan(s: &BoundSelect) -> Option<(Aggregate, Vec<TypedExpr>, Option
 }
 
 /// The aggregation as the column kernels take it: keys and arguments at their input
-/// positions, `None` for a `STRING_AGG`, a `Json` key, or a result type the kernels name
-/// differently.
+/// positions, `None` for a `STRING_AGG`, a filtered aggregate, a `Json` key, or a result type
+/// the kernels name differently.
 fn kernel_query(
     inputs: &[(String, DataType)],
     groups: usize,
     aggs: &[PlanAgg],
-    args: &[(Option<usize>, Option<usize>)],
+    args: &[(Option<usize>, Option<usize>, Option<usize>)],
     types: &[DataType],
 ) -> Option<BoundQuery> {
     let col = |i: usize| u16::try_from(i).ok().map(ColumnId::new);
@@ -154,8 +160,11 @@ fn kernel_query(
         return None;
     }
     let mut bound = Vec::with_capacity(aggs.len());
-    for ((a, (arg, _)), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
-        let PlanAgg::Std(func, _) = a else {
+    for ((a, (arg, _, flt)), ty) in aggs.iter().zip(args).zip(&types[groups..]) {
+        if flt.is_some() {
+            return None;
+        }
+        let PlanAgg::Std(func, _, None) = a else {
             return None;
         };
         let agg = match arg {
@@ -200,6 +209,11 @@ fn kernel_query(
 }
 
 impl Aggregate {
+    /// Column types of the aggregate output row `[groups..., aggs...]`.
+    pub(crate) fn types(&self) -> &[DataType] {
+        &self.types
+    }
+
     /// Pushes the `EXPLAIN` lines of the aggregation to `out` (ADR-0086).
     pub(crate) fn explain(
         &self,
@@ -215,10 +229,17 @@ impl Aggregate {
             .aggs
             .iter()
             .zip(&self.args)
-            .map(|(a, (arg, _))| {
+            .map(|(a, (arg, _, _))| {
                 let arg = arg.map_or_else(|| "*".to_owned(), |i| input[i].clone());
                 match a {
-                    PlanAgg::Std(f, _) => format!("{}({arg})", format!("{f:?}").to_uppercase()),
+                    PlanAgg::Std(f, _, flt) => {
+                        let base = format!("{}({arg})", format!("{f:?}").to_uppercase());
+                        if flt.is_some() {
+                            format!("{base} FILTER")
+                        } else {
+                            base
+                        }
+                    }
                     PlanAgg::StringAgg { .. } => format!("STRING_AGG({arg})"),
                 }
             })
@@ -230,9 +251,9 @@ impl Aggregate {
                 .iter()
                 .zip(&self.aggs)
                 .zip(&self.args)
-                .map(|((e, a), (arg, _))| {
+                .map(|((e, a), (arg, _, _))| {
                     let f = match a {
-                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Max, _) => "max",
+                        PlanAgg::Std(rizzdb_core::ast::AggFunc::Max, _, _) => "max",
                         _ => "min",
                     };
                     let col = arg.map_or_else(String::new, |i| input[i].clone());
@@ -329,10 +350,13 @@ impl Aggregate {
             return Ok(None);
         }
         let mut wanted = Vec::with_capacity(self.aggs.len());
-        for (a, (arg, _)) in self.aggs.iter().zip(&self.args) {
+        for (a, (arg, _, flt)) in self.aggs.iter().zip(&self.args) {
+            if flt.is_some() {
+                return Ok(None);
+            }
             let max = match a {
-                PlanAgg::Std(AggFunc::Min, Some(_)) => false,
-                PlanAgg::Std(AggFunc::Max, Some(_)) => true,
+                PlanAgg::Std(AggFunc::Min, Some(_), None) => false,
+                PlanAgg::Std(AggFunc::Max, Some(_), None) => true,
                 _ => return Ok(None),
             };
             let Some(pos) = arg else {
@@ -368,7 +392,12 @@ impl Aggregate {
     /// counts it.
     /// Whether every aggregate is `COUNT(*)` over the whole input (no groups).
     fn counts_rows(&self) -> bool {
-        let star = |a: &PlanAgg| matches!(a, PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None));
+        let star = |a: &PlanAgg| {
+            matches!(
+                a,
+                PlanAgg::Std(rizzdb_core::ast::AggFunc::Count, None, None)
+            )
+        };
         self.groups == 0 && !self.aggs.is_empty() && self.aggs.iter().all(star)
     }
 
@@ -503,7 +532,12 @@ impl Aggregate {
                         held: &mut held,
                         hit: false,
                     };
-                    for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.args) {
+                    for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.args) {
+                        if let Some(fp) = flt
+                            && cols[*fp].get(i) != Value::Bool(true)
+                        {
+                            continue;
+                        }
                         let res = match (a, d) {
                             (None, _) => {
                                 state.push_star();
@@ -522,7 +556,12 @@ impl Aggregate {
                         }
                     }
                 } else {
-                    for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.args) {
+                    for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.args) {
+                        if let Some(fp) = flt
+                            && cols[*fp].get(i) != Value::Bool(true)
+                        {
+                            continue;
+                        }
                         match (a, d) {
                             (None, _) => state.push_star(),
                             (Some(a), None) => state.push(cols[*a].get(i), &mut held)?,
@@ -846,7 +885,12 @@ impl<'a> SpilledAggregateIter<'a> {
                 held: &mut held,
                 hit: false,
             };
-            for (state, (a, d)) in groups[gid].1.iter_mut().zip(&self.agg.args) {
+            for (state, (a, d, flt)) in groups[gid].1.iter_mut().zip(&self.agg.args) {
+                if let Some(fp) = flt
+                    && row[*fp] != Value::Bool(true)
+                {
+                    continue;
+                }
                 let res = match (a, d) {
                     (None, _) => {
                         state.push_star();
@@ -940,7 +984,7 @@ impl<'a> SortedAggIter<'a> {
         // 2. For each DISTINCT aggregate, sort `(group_key..., arg_val[, delim_val])` one at a
         //    time so each sorter has the full budget and holds zero reservation bytes after finish.
         let mut distinct_streams = Vec::new();
-        for (agg_idx, (plan_agg, (arg_pos, delim_pos))) in
+        for (agg_idx, (plan_agg, (arg_pos, delim_pos, flt_pos))) in
             agg.aggs.iter().zip(&agg.args).enumerate()
         {
             if !AggState::is_distinct_plan(plan_agg) {
@@ -960,6 +1004,11 @@ impl<'a> SortedAggIter<'a> {
                         rc.check_cancel()?;
                     }
                     seen += 1;
+                    if let Some(fp) = flt_pos
+                        && row[*fp] != Value::Bool(true)
+                    {
+                        continue;
+                    }
                     let val = &row[arg_col];
                     if *val == Value::Null {
                         continue;
@@ -1002,7 +1051,7 @@ impl<'a> SortedAggIter<'a> {
 
         // Helper closure to fold non-distinct aggregates from one raw row.
         let mut fold_non_distinct = |row: &[Value], states: &mut [AggState]| -> Result<()> {
-            for ((plan_agg, state), (a, d)) in self
+            for ((plan_agg, state), (a, d, flt)) in self
                 .agg
                 .aggs
                 .iter()
@@ -1010,6 +1059,11 @@ impl<'a> SortedAggIter<'a> {
                 .zip(&self.agg.args)
             {
                 if AggState::is_distinct_plan(plan_agg) {
+                    continue;
+                }
+                if let Some(fp) = flt
+                    && row[*fp] != Value::Bool(true)
+                {
                     continue;
                 }
                 match (a, d) {

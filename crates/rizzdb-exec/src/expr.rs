@@ -293,6 +293,9 @@ pub fn eval_row(
         TypedExpr::Agg { .. } => Err(invalid(
             "unexpected unlowered aggregate in typed expression",
         )),
+        TypedExpr::Window { .. } => Err(invalid(
+            "unexpected unlowered window function in typed expression",
+        )),
         TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }

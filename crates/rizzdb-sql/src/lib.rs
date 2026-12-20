@@ -34,9 +34,10 @@ pub use describe::{PreparedDescription, agg_output_type};
 pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
     BindMode, BindScope, BoundCte, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget,
-    BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, ColumnBinding, ExprType,
-    JoinKind, JoinedItem, ScopeEntry, ScopeId, SetOp, SlotId, SqlBinder, TypedExpr, resolve_flat,
-    resolve_named,
+    BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, BoundWindowOrder,
+    BoundWindowSpec, ColumnBinding, ExprType, JoinKind, JoinedItem, ScopeEntry, ScopeId, SetOp,
+    SlotId, SqlBinder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc,
+    contains_window, resolve_flat, resolve_named,
 };
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].

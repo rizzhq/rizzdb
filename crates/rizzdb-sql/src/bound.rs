@@ -452,6 +452,7 @@ fn target_select(
         filter: filter.cloned(),
         group_by: Vec::new(),
         having: None,
+        windows: Vec::new(),
         order_by: Vec::new(),
         limit: None,
         offset: None,

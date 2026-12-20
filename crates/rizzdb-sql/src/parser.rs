@@ -224,6 +224,8 @@ pub(crate) struct SelectStmt {
     pub group_by: Vec<SqlExpr>,
     /// Optional `HAVING` expression.
     pub having: Option<SqlExpr>,
+    /// Named `WINDOW w AS (...)` definitions in declaration order.
+    pub windows: Vec<(String, SqlWindowSpec)>,
     /// `ORDER BY` items.
     pub order_by: Vec<OrderItem>,
     /// Optional `LIMIT`.
@@ -418,13 +420,17 @@ pub(crate) enum SqlUpdateExpr {
 pub(crate) enum SqlExpr {
     /// Column reference.
     Column(ColRef),
-    /// Aggregate call (`SUM(expr)`, `COUNT(*)`, `COUNT(DISTINCT expr)`, ...).
+    /// Aggregate call (`SUM(expr)`, `COUNT(*)`, `COUNT(DISTINCT expr)`, ...), optionally filtered.
     Agg {
         /// Aggregate function.
         func: AggFunc,
         /// Input scalar expression (`None` for `COUNT(*)`).
         arg: Option<Box<SqlExpr>>,
+        /// Optional `FILTER (WHERE ...)` predicate.
+        filter: Option<Box<SqlExpr>>,
     },
+    /// Window function call (`ROW_NUMBER() OVER (...)`, `SUM(x) FILTER (...) OVER (...)`).
+    Window(Box<SqlWindowCall>),
     /// Constant literal.
     Literal(Value),
     /// Positional parameter (`$1`, `$2`, ...; 1-based).
@@ -497,6 +503,50 @@ pub(crate) enum SqlExpr {
     ArraySubquery(Box<SelectStmt>),
 }
 
+/// Boxed payload of [`SqlExpr::Window`] (keeps `size_of::<SqlExpr>()` small on debug stacks).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SqlWindowCall {
+    pub func_name: String,
+    pub distinct: bool,
+    pub args: Vec<SqlExpr>,
+    pub filter: Option<Box<SqlExpr>>,
+    pub over: SqlWindowOver,
+}
+
+/// Parsed `OVER` target: either a named window (`OVER w`) or an inline spec (`OVER (...)`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SqlWindowOver {
+    Named(String),
+    Inline(Box<SqlWindowSpec>),
+}
+
+/// Parsed window specification (`[base_window] [PARTITION BY ...] [ORDER BY ...] [frame]`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SqlWindowSpec {
+    pub base_window: Option<String>,
+    pub partition_by: Vec<SqlExpr>,
+    pub order_by: Vec<(SqlExpr, Order)>,
+    pub frame: Option<SqlWindowFrame>,
+}
+
+/// Parsed window frame clause.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SqlWindowFrame {
+    pub units: crate::ir::WindowFrameUnits,
+    pub start: SqlWindowFrameBound,
+    pub end: SqlWindowFrameBound,
+}
+
+/// Parsed window frame bound.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SqlWindowFrameBound {
+    UnboundedPreceding,
+    Preceding(Box<SqlExpr>),
+    CurrentRow,
+    Following(Box<SqlExpr>),
+    UnboundedFollowing,
+}
+
 impl SqlExpr {
     /// Whether the node owns no expression subtree (subqueries aside).
     fn is_leaf(&self) -> bool {
@@ -505,7 +555,11 @@ impl SqlExpr {
             SqlExpr::Column(_)
                 | SqlExpr::Literal(_)
                 | SqlExpr::Param(_)
-                | SqlExpr::Agg { arg: None, .. }
+                | SqlExpr::Agg {
+                    arg: None,
+                    filter: None,
+                    ..
+                }
                 | SqlExpr::Exists { .. }
                 | SqlExpr::ScalarSubquery(_)
                 | SqlExpr::ArraySubquery(_)
@@ -526,7 +580,29 @@ impl SqlExpr {
             | SqlExpr::Exists { .. }
             | SqlExpr::ScalarSubquery(_)
             | SqlExpr::ArraySubquery(_) => {}
-            SqlExpr::Agg { arg, .. } => arg.iter_mut().for_each(|a| f(a)),
+            SqlExpr::Agg { arg, filter, .. } => {
+                arg.iter_mut().for_each(|a| f(a));
+                filter.iter_mut().for_each(|flt| f(flt));
+            }
+            SqlExpr::Window(w) => {
+                w.args.iter_mut().for_each(&mut f);
+                w.filter.iter_mut().for_each(|flt| f(flt));
+                if let SqlWindowOver::Inline(spec) = &mut w.over {
+                    spec.partition_by.iter_mut().for_each(&mut f);
+                    for (e, _) in &mut spec.order_by {
+                        f(e);
+                    }
+                    if let Some(frame) = &mut spec.frame {
+                        for b in [&mut frame.start, &mut frame.end] {
+                            match b {
+                                SqlWindowFrameBound::Preceding(e)
+                                | SqlWindowFrameBound::Following(e) => f(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             SqlExpr::Cmp(_, a, b)
             | SqlExpr::And(a, b)
             | SqlExpr::Or(a, b)
@@ -569,7 +645,29 @@ impl SqlExpr {
             | SqlExpr::Exists { .. }
             | SqlExpr::ScalarSubquery(_)
             | SqlExpr::ArraySubquery(_) => {}
-            SqlExpr::Agg { arg, .. } => arg.iter().for_each(|a| f(a)),
+            SqlExpr::Agg { arg, filter, .. } => {
+                arg.iter().for_each(|a| f(a));
+                filter.iter().for_each(|flt| f(flt));
+            }
+            SqlExpr::Window(w) => {
+                w.args.iter().for_each(&mut f);
+                w.filter.iter().for_each(|flt| f(flt));
+                if let SqlWindowOver::Inline(spec) = &w.over {
+                    spec.partition_by.iter().for_each(&mut f);
+                    for (e, _) in &spec.order_by {
+                        f(e);
+                    }
+                    if let Some(frame) = &spec.frame {
+                        for b in [&frame.start, &frame.end] {
+                            match b {
+                                SqlWindowFrameBound::Preceding(e)
+                                | SqlWindowFrameBound::Following(e) => f(e),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             SqlExpr::Cmp(_, a, b)
             | SqlExpr::And(a, b)
             | SqlExpr::Or(a, b)
@@ -1090,6 +1188,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt> {
+        Ok(*self.parse_select_boxed()?)
+    }
+
+    fn parse_select_boxed(&mut self) -> Result<Box<SelectStmt>> {
         self.enter_depth()?;
         let prev_max = self.select_max_height;
         self.select_max_height = 1;
@@ -1103,7 +1205,7 @@ impl<'a> Parser<'a> {
         res
     }
 
-    fn parse_select_inner(&mut self) -> Result<SelectStmt> {
+    fn parse_select_inner(&mut self) -> Result<Box<SelectStmt>> {
         let mut ctes = Vec::new();
         let mut recursive = false;
         if self.eat_kw("WITH") {
@@ -1145,8 +1247,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let mut first = if self.consume_if(&Token::LParen) {
-            let inner = self.parse_select()?;
+        let mut first: Box<SelectStmt> = if self.consume_if(&Token::LParen) {
+            let inner = self.parse_select_boxed()?;
             self.expect(&Token::RParen)?;
             inner
         } else {
@@ -1168,11 +1270,11 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_kw("DISTINCT");
             }
             let rhs = if self.consume_if(&Token::LParen) {
-                let inner = self.parse_select()?;
+                let inner = self.parse_select_boxed()?;
                 self.expect(&Token::RParen)?;
-                inner
+                *inner
             } else {
-                self.parse_select_branch()?
+                *self.parse_select_branch()?
             };
             chain.push((op, all, rhs));
         }
@@ -1191,7 +1293,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 if out.is_empty() && has_branch_modifiers(&first) {
-                    first = wrap_as_derived(first);
+                    *first = wrap_as_derived(*first);
                 }
                 out.push((op, all, rhs));
             }
@@ -1199,7 +1301,7 @@ impl<'a> Parser<'a> {
         }
         if !ctes.is_empty() {
             if !first.ctes.is_empty() {
-                first = wrap_as_derived(first);
+                *first = wrap_as_derived(*first);
             }
             first.ctes = ctes;
             first.recursive = recursive;
@@ -1223,13 +1325,18 @@ impl<'a> Parser<'a> {
                             .map_err(|_| self.err("ORDER BY position out of range"))?;
                         OrderTarget::Ordinal(pos)
                     }
-                    SqlExpr::Agg { func, arg: None } => OrderTarget::Agg {
+                    SqlExpr::Agg {
+                        func,
+                        arg: None,
+                        filter: None,
+                    } => OrderTarget::Agg {
                         func: *func,
                         col: None,
                     },
                     SqlExpr::Agg {
                         func,
                         arg: Some(inner),
+                        filter: None,
                     } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
                         let SqlExpr::Column(col) = inner.as_ref() else {
                             unreachable!();
@@ -1381,7 +1488,7 @@ impl<'a> Parser<'a> {
         {
             let outer_ctes = std::mem::take(&mut first.ctes);
             let outer_rec = std::mem::replace(&mut first.recursive, false);
-            first = wrap_as_derived(first);
+            *first = wrap_as_derived(*first);
             first.ctes = outer_ctes;
             first.recursive = outer_rec;
         }
@@ -1406,7 +1513,7 @@ impl<'a> Parser<'a> {
         Ok(first)
     }
 
-    fn parse_select_branch(&mut self) -> Result<SelectStmt> {
+    fn parse_select_branch(&mut self) -> Result<Box<SelectStmt>> {
         if self.eat_kw("VALUES") {
             let mut tuples: Vec<Vec<SqlExpr>> = Vec::new();
             loop {
@@ -1442,6 +1549,7 @@ impl<'a> Parser<'a> {
                 filter: None,
                 group_by: Vec::new(),
                 having: None,
+                windows: Vec::new(),
                 order_by: Vec::new(),
                 limit: None,
                 offset: None,
@@ -1451,7 +1559,9 @@ impl<'a> Parser<'a> {
                 locking: Vec::new(),
             };
             let mut iter = tuples.into_iter();
-            let mut first = make_row_stmt(iter.next().expect("at least one VALUES tuple"));
+            let mut first = Box::new(make_row_stmt(
+                iter.next().expect("at least one VALUES tuple"),
+            ));
             for row in iter {
                 first.unions.push((SetOp::Union, true, make_row_stmt(row)));
             }
@@ -1575,7 +1685,13 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(SelectStmt {
+        let windows = if self.eat_kw("WINDOW") {
+            self.parse_window_clause()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Box::new(SelectStmt {
             ctes: Vec::new(),
             recursive: false,
             distinct,
@@ -1585,6 +1701,7 @@ impl<'a> Parser<'a> {
             filter,
             group_by,
             having,
+            windows,
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -1592,7 +1709,7 @@ impl<'a> Parser<'a> {
             offset_expr: None,
             unions: Vec::new(),
             locking: Vec::new(),
-        })
+        }))
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem> {
@@ -1614,7 +1731,11 @@ impl<'a> Parser<'a> {
                 col: col.clone(),
                 alias,
             }),
-            SqlExpr::Agg { func, arg: None } => Ok(SelectItem::Agg {
+            SqlExpr::Agg {
+                func,
+                arg: None,
+                filter: None,
+            } => Ok(SelectItem::Agg {
                 func: *func,
                 col: None,
                 alias,
@@ -1622,6 +1743,7 @@ impl<'a> Parser<'a> {
             SqlExpr::Agg {
                 func,
                 arg: Some(inner),
+                filter: None,
             } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
                 let SqlExpr::Column(col) = inner.as_ref() else {
                     unreachable!();
@@ -3655,20 +3777,20 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_paren_subquery(&mut self) -> Result<SqlExpr> {
-        let sub = self.parse_select()?;
+        let sub = self.parse_select_boxed()?;
         self.expect(&Token::RParen)?;
         self.check_height(self.last_height.saturating_add(1))?;
-        Ok(SqlExpr::ScalarSubquery(Box::new(sub)))
+        Ok(SqlExpr::ScalarSubquery(sub))
     }
 
     #[inline(never)]
     fn parse_exists_expr(&mut self) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
-        let sub = self.parse_select()?;
+        let sub = self.parse_select_boxed()?;
         self.expect(&Token::RParen)?;
         self.check_height(self.last_height.saturating_add(1))?;
         Ok(SqlExpr::Exists {
-            subquery: Box::new(sub),
+            subquery: sub,
             negated: false,
         })
     }
@@ -3835,22 +3957,39 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_call_expr(&mut self, name: String) -> Result<SqlExpr> {
-        if let Some(func) = parse_agg_func_name(&name) {
+        if let Some(base_func) = parse_agg_func_name(&name) {
             self.pos += 2; // consume func name and '('
-            let func = if self.eat_kw("DISTINCT") {
-                func.distinct()
+            let distinct = self.eat_kw("DISTINCT");
+            let func = if distinct {
+                base_func.distinct()
             } else {
-                func
+                base_func
             };
-            let (arg, h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+            let (arg, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
                 (None, 1)
             } else {
                 let e = self.parse_expr()?;
                 (Some(Box::new(e)), self.last_height + 1)
             };
             self.expect(&Token::RParen)?;
+            let filter = self.parse_optional_filter(&mut h)?;
+            if self.eat_kw("OVER") {
+                let over = self.parse_window_over(&mut h)?;
+                self.check_height(h)?;
+                let args = match arg {
+                    Some(a) => vec![*a],
+                    None => Vec::new(),
+                };
+                return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
+                    func_name: name.to_ascii_uppercase(),
+                    distinct,
+                    args,
+                    filter,
+                    over,
+                })));
+            }
             self.check_height(h)?;
-            return Ok(SqlExpr::Agg { func, arg });
+            return Ok(SqlExpr::Agg { func, arg, filter });
         }
         self.pos += 2; // consume func name and '('
         let upper = name.to_ascii_uppercase();
@@ -3867,7 +4006,35 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Token::RParen)?;
-        self.check_height(max_h + 1)?;
+        let mut h = max_h + 1;
+        let filter = self.parse_optional_filter(&mut h)?;
+        if self.eat_kw("OVER") {
+            let over = self.parse_window_over(&mut h)?;
+            self.check_height(h)?;
+            return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
+                func_name: upper,
+                distinct: is_distinct_string_agg,
+                args,
+                filter,
+                over,
+            })));
+        }
+        if let Some(flt) = filter {
+            if upper == "STRING_AGG" && args.len() == 2 {
+                let val_expr = std::mem::replace(&mut args[0], SqlExpr::Literal(Value::Null));
+                args[0] = SqlExpr::Case {
+                    operand: None,
+                    branches: vec![(*flt, val_expr)],
+                    else_expr: None,
+                };
+                h += 1;
+            } else {
+                return Err(self.err(format!(
+                    "FILTER is only supported on aggregate functions, not {upper}"
+                )));
+            }
+        }
+        self.check_height(h)?;
         Ok(SqlExpr::Func {
             name: if is_distinct_string_agg {
                 "STRING_AGG_DISTINCT".to_owned()
@@ -3876,6 +4043,187 @@ impl<'a> Parser<'a> {
             },
             args,
         })
+    }
+
+    fn parse_optional_filter(&mut self, max_h: &mut usize) -> Result<Option<Box<SqlExpr>>> {
+        if !self.eat_kw("FILTER") {
+            return Ok(None);
+        }
+        self.expect(&Token::LParen)?;
+        self.expect_kw("WHERE")?;
+        let pred = self.parse_expr()?;
+        *max_h = (*max_h).max(self.last_height + 1);
+        self.expect(&Token::RParen)?;
+        Ok(Some(Box::new(pred)))
+    }
+
+    fn parse_window_over(&mut self, max_h: &mut usize) -> Result<SqlWindowOver> {
+        if self.consume_if(&Token::LParen) {
+            let spec = self.parse_window_spec_height(max_h)?;
+            self.expect(&Token::RParen)?;
+            Ok(SqlWindowOver::Inline(Box::new(spec)))
+        } else {
+            let wname = self.parse_ident()?;
+            Ok(SqlWindowOver::Named(wname))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_window_clause(&mut self) -> Result<Vec<(String, SqlWindowSpec)>> {
+        let mut windows = Vec::new();
+        loop {
+            let wname = self.parse_ident()?;
+            self.expect_kw("AS")?;
+            self.expect(&Token::LParen)?;
+            let spec = self.parse_window_spec()?;
+            self.expect(&Token::RParen)?;
+            windows.push((wname, spec));
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(windows)
+    }
+
+    #[inline(never)]
+    fn parse_window_spec(&mut self) -> Result<SqlWindowSpec> {
+        let mut h = 1usize;
+        let spec = self.parse_window_spec_height(&mut h)?;
+        self.check_height(h)?;
+        Ok(spec)
+    }
+
+    fn parse_window_spec_height(&mut self, max_h: &mut usize) -> Result<SqlWindowSpec> {
+        let base_window = if matches!(self.peek(), Some(Token::Ident(_) | Token::QuotedIdent(_)))
+            && !self.is_kw("PARTITION")
+            && !self.is_kw("ORDER")
+            && !self.is_kw("ROWS")
+            && !self.is_kw("RANGE")
+            && !self.is_kw("GROUPS")
+        {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let mut partition_by = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                let e = self.parse_expr()?;
+                *max_h = (*max_h).max(self.last_height + 1);
+                partition_by.push(e);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let mut order_by = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let e = self.parse_expr()?;
+                *max_h = (*max_h).max(self.last_height + 1);
+                let is_desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    false
+                };
+                let nulls_first = if self.eat_kw("NULLS") {
+                    if self.eat_kw("FIRST") {
+                        true
+                    } else if self.eat_kw("LAST") {
+                        false
+                    } else {
+                        return Err(self.err("expected FIRST or LAST after NULLS"));
+                    }
+                } else {
+                    is_desc
+                };
+                order_by.push((e, Order::new(is_desc, nulls_first)));
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let frame = if self.eat_kw("ROWS") {
+            Some(self.parse_window_frame(crate::ir::WindowFrameUnits::Rows, max_h)?)
+        } else if self.eat_kw("RANGE") {
+            Some(self.parse_window_frame(crate::ir::WindowFrameUnits::Range, max_h)?)
+        } else if self.eat_kw("GROUPS") {
+            Some(self.parse_window_frame(crate::ir::WindowFrameUnits::Groups, max_h)?)
+        } else {
+            None
+        };
+        Ok(SqlWindowSpec {
+            base_window,
+            partition_by,
+            order_by,
+            frame,
+        })
+    }
+
+    fn parse_window_frame(
+        &mut self,
+        units: crate::ir::WindowFrameUnits,
+        max_h: &mut usize,
+    ) -> Result<SqlWindowFrame> {
+        let (start, end) = if self.eat_kw("BETWEEN") {
+            let start = self.parse_window_frame_bound(max_h)?;
+            self.expect_kw("AND")?;
+            let end = self.parse_window_frame_bound(max_h)?;
+            (start, end)
+        } else {
+            let start = self.parse_window_frame_bound(max_h)?;
+            (start, SqlWindowFrameBound::CurrentRow)
+        };
+        Ok(SqlWindowFrame { units, start, end })
+    }
+
+    fn parse_window_frame_bound(&mut self, max_h: &mut usize) -> Result<SqlWindowFrameBound> {
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(SqlWindowFrameBound::UnboundedPreceding);
+            }
+            if self.eat_kw("FOLLOWING") {
+                return Ok(SqlWindowFrameBound::UnboundedFollowing);
+            }
+            return Err(self.err("expected PRECEDING or FOLLOWING after UNBOUNDED"));
+        }
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(SqlWindowFrameBound::CurrentRow);
+        }
+        let offset = if self.eat_kw("INTERVAL") {
+            let Some(Token::Str(s)) = self.bump() else {
+                return Err(self.err("expected string literal after INTERVAL"));
+            };
+            let mut text = s;
+            if let Some(Token::Ident(unit)) = self.peek()
+                && matches!(
+                    unit.to_ascii_uppercase().as_str(),
+                    "DAY" | "DAYS" | "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS"
+                )
+            {
+                let Some(Token::Ident(u)) = self.bump() else {
+                    unreachable!()
+                };
+                text.push(' ');
+                text.push_str(&u);
+            }
+            self.last_height = 1;
+            SqlExpr::Literal(Value::text(&text))
+        } else {
+            self.parse_concat()?
+        };
+        *max_h = (*max_h).max(self.last_height + 1);
+        if self.eat_kw("PRECEDING") {
+            Ok(SqlWindowFrameBound::Preceding(Box::new(offset)))
+        } else if self.eat_kw("FOLLOWING") {
+            Ok(SqlWindowFrameBound::Following(Box::new(offset)))
+        } else {
+            Err(self.err("expected PRECEDING or FOLLOWING after window frame offset"))
+        }
     }
 
     #[inline(never)]
@@ -4324,6 +4672,7 @@ fn wrap_as_derived_placeholder() -> SelectStmt {
         filter: None,
         group_by: Vec::new(),
         having: None,
+        windows: Vec::new(),
         order_by: Vec::new(),
         limit: None,
         offset: None,
@@ -4352,6 +4701,7 @@ fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
         filter: None,
         group_by: Vec::new(),
         having: None,
+        windows: Vec::new(),
         order_by: Vec::new(),
         limit: None,
         offset: None,
@@ -4368,6 +4718,7 @@ fn is_clause_keyword(s: &str) -> bool {
         "WHERE",
         "GROUP",
         "HAVING",
+        "WINDOW",
         "ORDER",
         "LIMIT",
         "OFFSET",

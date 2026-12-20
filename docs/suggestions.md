@@ -29,3 +29,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-20 (ISS-tqcm): nextest ci profile slow-timeout hit 4 rizzdb-server pgwire_basic tests (5.6-14.2s) under full-workspace parallel CPU load even though all 4 finish in 0.09-0.27s individually; consider raising per-test slow-timeout or capping rizzdb-server::suite test concurrency in .config/nextest.toml
