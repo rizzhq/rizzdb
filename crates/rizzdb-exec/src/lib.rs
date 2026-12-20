@@ -35,6 +35,7 @@ mod spill;
 pub mod storage;
 mod subquery;
 pub mod vector;
+mod window;
 
 use rizzdb_core::result::ResultSet;
 use rizzdb_core::semantics::CastRegistry;

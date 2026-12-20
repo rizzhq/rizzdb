@@ -839,6 +839,32 @@ fn decode_binary_param(
     declared_oid: i32,
     inferred_ty: Option<DataType>,
 ) -> Result<Value> {
+    if declared_oid == 1186 {
+        if bytes.len() != 16 {
+            return Err(Error::InvalidValue {
+                message: format!("invalid binary interval length {}", bytes.len()),
+            });
+        }
+        let micros = i64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let days = i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let months = i32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if months != 0 {
+            return Err(Error::InvalidValue {
+                message: "month-based interval parameters are not supported".to_owned(),
+            });
+        }
+        let secs = micros / 1_000_000;
+        let rem_us = (micros % 1_000_000).unsigned_abs();
+        let text = if rem_us == 0 {
+            format!("{days} days {secs} seconds")
+        } else {
+            let sign = if micros < 0 && secs == 0 { "-" } else { "" };
+            format!("{days} days {sign}{secs}.{rem_us:06} seconds")
+        };
+        return Ok(Value::text(&text));
+    }
     if let Some(res) = DataType::decode_pg_binary_oid(declared_oid, bytes) {
         return res;
     }

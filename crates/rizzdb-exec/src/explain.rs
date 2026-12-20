@@ -143,12 +143,57 @@ pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
             let args: Vec<String> = args.iter().map(x).collect();
             format!("{f}({})", args.join(", "))
         }
-        TypedExpr::Agg { func, arg, .. } => {
+        TypedExpr::Agg {
+            func, arg, filter, ..
+        } => {
             let f = format!("{func:?}").to_uppercase();
-            match arg {
+            let base = match arg {
                 Some(a) => format!("{f}({})", x(a)),
                 None => format!("{f}(*)"),
+            };
+            match filter {
+                Some(flt) => format!("{base} FILTER (WHERE {})", x(flt)),
+                None => base,
             }
+        }
+        TypedExpr::Window {
+            func,
+            args,
+            filter,
+            over,
+            ..
+        } => {
+            let f = func.display_name().to_uppercase();
+            let mut s = if args.is_empty() && matches!(func, rizzdb_sql::WindowFunc::Agg(_)) {
+                format!("{f}(*)")
+            } else {
+                let a: Vec<String> = args.iter().map(x).collect();
+                format!("{f}({})", a.join(", "))
+            };
+            if let Some(flt) = filter {
+                s.push_str(&format!(" FILTER (WHERE {})", x(flt)));
+            }
+            let mut clauses = Vec::new();
+            if !over.partition_by.is_empty() {
+                let p: Vec<String> = over.partition_by.iter().map(x).collect();
+                clauses.push(format!("PARTITION BY {}", p.join(", ")));
+            }
+            if !over.order_by.is_empty() {
+                let o: Vec<String> = over
+                    .order_by
+                    .iter()
+                    .map(|ob| {
+                        if ob.order.is_desc() {
+                            format!("{} DESC", x(&ob.expr))
+                        } else {
+                            x(&ob.expr)
+                        }
+                    })
+                    .collect();
+                clauses.push(format!("ORDER BY {}", o.join(", ")));
+            }
+            s.push_str(&format!(" OVER ({})", clauses.join(" ")));
+            s
         }
         TypedExpr::Exists { negated, .. } => if *negated {
             "NOT EXISTS (subquery)"

@@ -184,6 +184,7 @@ pub(crate) fn resolve_having_aliases(
                     SelectItem::Agg { func, col, .. } => SqlExpr::Agg {
                         func: *func,
                         arg: col.clone().map(|c| Box::new(SqlExpr::Column(c))),
+                        filter: None,
                     },
                     SelectItem::Expr { expr, .. } => expr.clone(),
                     SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => return,
@@ -202,7 +203,8 @@ pub(crate) fn resolve_having_aliases(
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanAgg {
     /// `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (and their `DISTINCT` forms); `None` is `COUNT(*)`.
-    Std(AggFunc, Option<TypedExpr>),
+    /// Third element is an optional `FILTER (WHERE ...)` boolean predicate.
+    Std(AggFunc, Option<TypedExpr>, Option<TypedExpr>),
     /// `STRING_AGG(expr, delimiter)`, optionally `DISTINCT`.
     StringAgg {
         /// Value expression.
@@ -219,7 +221,7 @@ impl PlanAgg {
     #[must_use]
     pub fn data_type(&self) -> DataType {
         match self {
-            Self::Std(func, arg) => crate::ir::agg_output_type(
+            Self::Std(func, arg, _) => crate::ir::agg_output_type(
                 *func,
                 arg.as_ref().and_then(TypedExpr::describe_data_type),
             ),
@@ -341,8 +343,10 @@ impl PlanBuilder<'_> {
             return Ok(());
         }
         match e {
-            TypedExpr::Agg { func, arg, .. } => {
-                let agg = PlanAgg::Std(*func, arg.as_deref().cloned());
+            TypedExpr::Agg {
+                func, arg, filter, ..
+            } => {
+                let agg = PlanAgg::Std(*func, arg.as_deref().cloned(), filter.as_deref().cloned());
                 *e = self.agg_slot(agg);
             }
             TypedExpr::Func { name, args, .. } if is_agg_func(name) => {

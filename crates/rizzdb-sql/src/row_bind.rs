@@ -372,6 +372,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
         },
         SqlExpr::Param(_) if !clause.params => Err(not_allowed("parameters are", clause)),
         SqlExpr::Agg { .. } => Err(not_allowed("aggregate functions are", clause)),
+        SqlExpr::Window(_) => Err(not_allowed("window functions are", clause)),
         SqlExpr::InSubquery { expr, .. } => {
             if !clause.subqueries {
                 return Err(not_allowed("subqueries are", clause));

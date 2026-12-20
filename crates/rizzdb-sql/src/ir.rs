@@ -16,7 +16,7 @@ use rizzdb_core::{
 use crate::CatalogLookup;
 use crate::parser::{
     ColRef, InValueSet, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlExpr,
-    TableRef,
+    SqlWindowFrame, SqlWindowFrameBound, SqlWindowOver, SqlWindowSpec, TableRef,
 };
 
 /// Join semantics.
@@ -687,13 +687,29 @@ pub enum TypedExpr {
         ty: ExprType,
     },
     /// Aggregate call (`SUM`, `COUNT`, `AVG`, `MIN`, `MAX`).
+    /// Aggregate call (`COUNT(*)`, `SUM(expr)`, ...), optionally filtered by `FILTER (WHERE ...)`.
     Agg {
         /// Aggregate function.
         func: AggFunc,
         /// Bound input expression (`None` for `COUNT(*)`).
         arg: Option<Box<TypedExpr>>,
+        /// Optional `FILTER (WHERE ...)` boolean predicate.
+        filter: Option<Box<TypedExpr>>,
         /// Concrete output [`DataType`].
         ty: DataType,
+    },
+    /// Window function call (`ROW_NUMBER() OVER (...)`, `SUM(x) OVER (...)`, ...).
+    Window {
+        /// Window function kind.
+        func: WindowFunc,
+        /// Bound function arguments (`[]` for `ROW_NUMBER()` / `COUNT(*)`).
+        args: Vec<TypedExpr>,
+        /// Optional `FILTER (WHERE ...)` boolean predicate (valid for windowed aggregates).
+        filter: Option<Box<TypedExpr>>,
+        /// Resolved window specification (`PARTITION BY`, `ORDER BY`, frame).
+        over: Box<BoundWindowSpec>,
+        /// Inferred result expression type.
+        ty: ExprType,
     },
     /// `[NOT] EXISTS (SELECT ...)`.
     Exists {
@@ -723,6 +739,124 @@ pub enum TypedExpr {
         /// Bound subquery.
         subquery: Box<BoundSelect>,
     },
+}
+
+/// Window function kind in [`TypedExpr::Window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFunc {
+    /// `ROW_NUMBER()`.
+    RowNumber,
+    /// `RANK()`.
+    Rank,
+    /// `DENSE_RANK()`.
+    DenseRank,
+    /// `PERCENT_RANK()`.
+    PercentRank,
+    /// `CUME_DIST()`.
+    CumeDist,
+    /// `NTILE(n)`.
+    Ntile,
+    /// `LAG(expr [, offset [, default]])`.
+    Lag,
+    /// `LEAD(expr [, offset [, default]])`.
+    Lead,
+    /// `FIRST_VALUE(expr)`.
+    FirstValue,
+    /// `LAST_VALUE(expr)`.
+    LastValue,
+    /// `NTH_VALUE(expr, n)`.
+    NthValue,
+    /// Windowed aggregate (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and their `DISTINCT` forms).
+    Agg(AggFunc),
+}
+
+impl WindowFunc {
+    /// Canonical lowercase SQL display name (matching PostgreSQL's default output column name).
+    #[must_use]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::RowNumber => "row_number",
+            Self::Rank => "rank",
+            Self::DenseRank => "dense_rank",
+            Self::PercentRank => "percent_rank",
+            Self::CumeDist => "cume_dist",
+            Self::Ntile => "ntile",
+            Self::Lag => "lag",
+            Self::Lead => "lead",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
+            Self::NthValue => "nth_value",
+            Self::Agg(a) => a.name(),
+        }
+    }
+}
+
+/// Frame units (`ROWS`, `RANGE`, or `GROUPS`) of a [`WindowFrame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    /// Row-offset frame (`ROWS`).
+    Rows,
+    /// Value/peer-offset frame (`RANGE`).
+    Range,
+    /// Peer-group-offset frame (`GROUPS`).
+    Groups,
+}
+
+/// One bound of a [`WindowFrame`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowFrameBound {
+    /// `UNBOUNDED PRECEDING`.
+    UnboundedPreceding,
+    /// `<expr> PRECEDING`.
+    Preceding(Box<TypedExpr>),
+    /// `CURRENT ROW`.
+    CurrentRow,
+    /// `<expr> FOLLOWING`.
+    Following(Box<TypedExpr>),
+    /// `UNBOUNDED FOLLOWING`.
+    UnboundedFollowing,
+}
+
+/// Window frame clause (`ROWS | RANGE | GROUPS BETWEEN start AND end`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowFrame {
+    /// Frame units.
+    pub units: WindowFrameUnits,
+    /// Lower frame bound.
+    pub start: WindowFrameBound,
+    /// Upper frame bound.
+    pub end: WindowFrameBound,
+}
+
+/// One `ORDER BY` key inside a window specification (`OVER (... ORDER BY ...)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundWindowOrder {
+    /// Ordering expression.
+    pub expr: TypedExpr,
+    /// Direction and null ordering.
+    pub order: rizzdb_core::ast::Order,
+}
+
+/// Resolved window specification attached to [`TypedExpr::Window`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundWindowSpec {
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<TypedExpr>,
+    /// `ORDER BY` expressions and directions.
+    pub order_by: Vec<BoundWindowOrder>,
+    /// Explicit frame clause, if written (`None` uses the SQL/PG default frame).
+    pub frame: Option<WindowFrame>,
+}
+
+/// Whether `e` contains any [`TypedExpr::Window`] outside nested subqueries.
+#[must_use]
+pub fn contains_window(e: &TypedExpr) -> bool {
+    if matches!(e, TypedExpr::Window { .. }) {
+        return true;
+    }
+    let mut hit = false;
+    e.for_each_child(|c| hit |= contains_window(c));
+    hit
 }
 
 impl TypedExpr {
@@ -791,7 +925,28 @@ impl TypedExpr {
                 else_expr.iter_mut().for_each(|a| f(a));
             }
             Self::Func { args, .. } => args.iter_mut().for_each(f),
-            Self::Agg { arg, .. } => arg.iter_mut().for_each(|a| f(a)),
+            Self::Agg { arg, filter, .. } => {
+                arg.iter_mut().for_each(|a| f(a));
+                filter.iter_mut().for_each(|flt| f(flt));
+            }
+            Self::Window {
+                args, filter, over, ..
+            } => {
+                args.iter_mut().for_each(&mut f);
+                filter.iter_mut().for_each(|flt| f(flt));
+                over.partition_by.iter_mut().for_each(&mut f);
+                for o in &mut over.order_by {
+                    f(&mut o.expr);
+                }
+                if let Some(frame) = &mut over.frame {
+                    for b in [&mut frame.start, &mut frame.end] {
+                        match b {
+                            WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) => f(e),
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -839,7 +994,28 @@ impl TypedExpr {
                 else_expr.iter().for_each(|a| f(a));
             }
             Self::Func { args, .. } => args.iter().for_each(f),
-            Self::Agg { arg, .. } => arg.iter().for_each(|a| f(a)),
+            Self::Agg { arg, filter, .. } => {
+                arg.iter().for_each(|a| f(a));
+                filter.iter().for_each(|flt| f(flt));
+            }
+            Self::Window {
+                args, filter, over, ..
+            } => {
+                args.iter().for_each(&mut f);
+                filter.iter().for_each(|flt| f(flt));
+                over.partition_by.iter().for_each(&mut f);
+                for o in &over.order_by {
+                    f(&o.expr);
+                }
+                if let Some(frame) = &over.frame {
+                    for b in [&frame.start, &frame.end] {
+                        match b {
+                            WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) => f(e),
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -855,6 +1031,7 @@ impl TypedExpr {
             | Self::BinOp { ty, .. }
             | Self::Case { ty, .. }
             | Self::Func { ty, .. }
+            | Self::Window { ty, .. }
             | Self::ScalarSubquery { ty, .. } => *ty,
             Self::Cast { target, .. } => ExprType::Known(target.output_data_type()),
             Self::Agg { ty, .. } => ExprType::Known(*ty),
@@ -1281,6 +1458,8 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
     view_stack: Vec<String>,
+    window_defs: HashMap<String, SqlWindowSpec>,
+    in_window: bool,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -1295,6 +1474,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             cte_schemas: HashMap::new(),
             outer_ref_stack: Vec::new(),
             view_stack: Vec::new(),
+            window_defs: HashMap::new(),
+            in_window: false,
         }
     }
 
@@ -1466,9 +1647,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         select: &SelectStmt,
         params: &mut [Option<DataType>],
     ) -> Result<BoundSelect> {
+        self.bind_select_boxed(select, params).map(|b| *b)
+    }
+
+    #[inline(never)]
+    fn bind_select_boxed(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<Box<BoundSelect>> {
         let saved_ctes = self.cte_schemas.clone();
         let scope_id = self.alloc_scope_id();
-        let mut scope = BindScope::new(scope_id);
 
         // Push this query's scope (initially empty so CTEs, FROM table functions, and derived
         // tables cannot see peer FROM tables yet while outer refs resolve at `depth >= 1`) and
@@ -1476,648 +1665,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         self.scope_stack.push(BindScope::new(scope_id));
         self.outer_ref_stack.push(Vec::new());
 
-        let result = (|| -> Result<BoundSelect> {
-            let mut bound_ctes = Vec::with_capacity(select.ctes.len());
-            for cte in &select.ctes {
-                if select.recursive && select_references_table(&cte.query, &cte.name) {
-                    let Some(rec_idx) = cte
-                        .query
-                        .unions
-                        .iter()
-                        .position(|(_, _, b)| select_references_table(b, &cte.name))
-                    else {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
-                                cte.name
-                            ),
-                        });
-                    };
-                    let (rec_op, union_all, _) = &cte.query.unions[rec_idx];
-                    if *rec_op != SetOp::Union {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
-                                cte.name
-                            ),
-                        });
-                    }
-                    let mut anchor = cte.query.clone();
-                    let mut tail = anchor.unions.split_off(rec_idx);
-                    anchor.order_by.clear();
-                    anchor.limit = None;
-                    anchor.offset = None;
-                    anchor.limit_expr = None;
-                    anchor.offset_expr = None;
-                    if select_references_table(&anchor, &cte.name) {
-                        return Err(Error::InvalidQuery {
-                            message: format!(
-                                "recursive reference to query \"{}\" must not appear within its non-recursive term",
-                                cte.name
-                            ),
-                        });
-                    }
-                    let (_, _, mut rec_step) = tail.remove(0);
-                    if !tail.is_empty() {
-                        if tail.iter().any(|(op, _, _)| *op != SetOp::Union) {
-                            return Err(Error::InvalidQuery {
-                                message: format!(
-                                    "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
-                                    cte.name
-                                ),
-                            });
-                        }
-                        rec_step.unions.extend(tail);
-                    }
-                    let mut bound_anchor = self.bind_select(&anchor, params)?;
-                    let mut cols = bound_anchor.output_schema.clone();
-                    if let Some(rename) = &cte.columns {
-                        check_alias_count(&cte.name, cols.len(), rename.len())?;
-                        for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
-                            dst.0 = new_name.clone();
-                        }
-                    }
-                    self.cte_schemas
-                        .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                    let mut bound_step = self.bind_select(&rec_step, params)?;
-                    if bound_step.output_schema.len() != cols.len() {
-                        return Err(Error::InvalidQuery {
-                            message: "each UNION query must have the same number of columns".into(),
-                        });
-                    }
-                    let mut widened = false;
-                    for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
-                        let a_dt = bound_select_typed_col_type(&bound_anchor, col_idx);
-                        let r_dt = bound_select_typed_col_type(&bound_step, col_idx);
-                        let common = match (a_dt, r_dt) {
-                            (Some(a), Some(r)) => {
-                                Some(a.common_type(r).ok_or_else(|| Error::InvalidQuery {
-                                    message: format!(
-                                        "recursive query \"{}\" column {} types {a:?} and {r:?} cannot be matched",
-                                        cte.name,
-                                        col_idx + 1
-                                    ),
-                                })?)
-                            }
-                            (Some(a), None) => Some(a),
-                            (None, Some(r)) => Some(r),
-                            (None, None) => None,
-                        };
-                        if let Some(common) = common {
-                            if *col_dt != common {
-                                *col_dt = common;
-                                widened = true;
-                            }
-                            propagate_union_col_type(&mut bound_anchor, col_idx, common, params)?;
-                            propagate_union_col_type(&mut bound_step, col_idx, common, params)?;
-                        }
-                    }
-                    if widened {
-                        self.cte_schemas
-                            .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
-                        bound_step = self.bind_select(&rec_step, params)?;
-                        for (col_idx, (_, col_dt)) in cols.iter().enumerate() {
-                            propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
-                        }
-                    }
-                    bound_anchor.output_schema = cols.clone();
-                    bound_step.output_schema = cols;
-                    bound_ctes.push(BoundCte {
-                        name: cte.name.clone(),
-                        recursive: true,
-                        union_all: *union_all,
-                        query: bound_anchor,
-                        recursive_term: Some(bound_step),
-                    });
-                } else {
-                    let bound_cte = self.bind_select(&cte.query, params)?;
-                    let mut cols = bound_cte.output_schema.clone();
-                    if let Some(rename) = &cte.columns {
-                        check_alias_count(&cte.name, cols.len(), rename.len())?;
-                        for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
-                            dst.0 = new_name.clone();
-                        }
-                    }
-                    self.cte_schemas
-                        .insert(cte.name.clone(), std::sync::Arc::from(cols));
-                    bound_ctes.push(BoundCte {
-                        name: cte.name.clone(),
-                        recursive: false,
-                        union_all: false,
-                        query: bound_cte,
-                        recursive_term: None,
-                    });
-                }
-            }
-
-            let check_col_limit = |count: usize| -> Result<()> {
-                crate::Limit::Columns.check(count, || "query".into())?;
-                Ok(())
-            };
-
-            // Bind FROM relation (with empty inner scope on top of stack).
-            let mut seen_quals: Vec<String> = Vec::new();
-            let bound_from = match &select.from {
-                Some(tr) => {
-                    let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                    seen_quals.push(qual.clone());
-                    let _ = scope.push_item(Some(qual), cols)?;
-                    Some(bf)
-                }
-                None => None,
-            };
-
-            // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so
-            // far, while right-hand derived tables/table functions still see an empty inner scope.
-            let mut bound_joins = Vec::with_capacity(select.joins.len());
-            for join in &select.joins {
-                if let Some(top) = self.scope_stack.last_mut() {
-                    *top = BindScope::new(scope_id);
-                }
-                let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
-                if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
-                    if self.mode == BindMode::Strict && seen_quals.contains(&qual) {
-                        return Err(invalid(format!(
-                            "table name {qual:?} specified more than once"
-                        )));
-                    }
-                    seen_quals.push(qual.clone());
-                }
-                let joined = scope.push_join(Some(qual), cols, join.natural)?;
-                let bound_on = match &join.on {
-                    Some(on_expr) => {
-                        if let Some(top) = self.scope_stack.last_mut() {
-                            *top = scope.clone();
-                        }
-                        Some(self.bind_condition(on_expr, "JOIN ON", params)?)
-                    }
-                    None => None,
-                };
-                scope.close_join(join.kind, &joined);
-                bound_joins.push(BoundJoin {
-                    kind: join.kind,
-                    natural: join.natural,
-                    right,
-                    on: bound_on,
-                });
-            }
-
-            // The scope moves onto the stack while the clauses bind and is taken back after.
-            if let Some(top) = self.scope_stack.last_mut() {
-                *top = std::mem::replace(&mut scope, BindScope::new(scope_id));
-            }
-            let filter = select
-                .filter
-                .as_ref()
-                .map(|f| self.bind_condition(f, "WHERE", params))
-                .transpose()?;
-            let group_by_sql = match self.scope_stack.last() {
-                Some(top) => crate::grouping::expand_group_by_aliases(select, top)?,
-                None => select.group_by.clone(),
-            };
-            let group_by: Vec<TypedExpr> = group_by_sql
-                .iter()
-                .map(|g| self.bind_expr_inner(g, params))
-                .collect::<Result<_>>()?;
-            let having = select
-                .having
-                .as_ref()
-                .map(|h| {
-                    let h = crate::grouping::resolve_having_aliases(
-                        h,
-                        select,
-                        &group_by_sql,
-                        self.scope_stack.last(),
-                    );
-                    self.bind_condition(&h, "HAVING", params)
-                })
-                .transpose()?;
-
-            if select.from.is_none()
-                && self.mode == BindMode::Strict
-                && crate::grouping::select_is_aggregate(select)
-            {
-                return Err(invalid("aggregates and GROUP BY require a FROM clause"));
-            }
-            // Bind SELECT projections (expanding `*` and `table.*`).
-            let mut projections = Vec::new();
-            for item in &select.items {
-                match item {
-                    SelectItem::Wildcard => {
-                        if select.from.is_none() && self.mode == BindMode::Strict {
-                            return Err(invalid("SELECT * with no tables specified is not valid"));
-                        }
-                        let Some(scope) = self.scope_stack.last() else {
-                            continue;
-                        };
-                        for entry in scope.star() {
-                            check_col_limit(projections.len().saturating_add(1))?;
-                            projections.push(BoundProjection {
-                                name: entry.name.clone(),
-                                expr: entry.to_expr(0),
-                                data_type: entry.binding.data_type,
-                            });
-                        }
-                    }
-                    SelectItem::QualifiedWildcard(qual) => {
-                        let mut matched = false;
-                        let Some(scope) = self.scope_stack.last() else {
-                            continue;
-                        };
-                        for entry in scope.qualified_star(qual) {
-                            matched = true;
-                            check_col_limit(projections.len().saturating_add(1))?;
-                            projections.push(BoundProjection {
-                                name: entry.name.clone(),
-                                expr: TypedExpr::Column(entry.binding),
-                                data_type: entry.binding.data_type,
-                            });
-                        }
-                        if !matched && self.mode == BindMode::Strict {
-                            return Err(Error::UnknownTableName { name: qual.clone() });
-                        }
-                    }
-                    SelectItem::Column { col, alias } => {
-                        check_col_limit(projections.len().saturating_add(1))?;
-                        let expr = self.bind_expr_inner(&SqlExpr::Column(col.clone()), params)?;
-                        let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
-                        let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                        projections.push(BoundProjection {
-                            name,
-                            expr,
-                            data_type: dt,
-                        });
-                    }
-                    SelectItem::Agg { func, col, alias } => {
-                        check_col_limit(projections.len().saturating_add(1))?;
-                        let arg_expr = col
-                            .as_ref()
-                            .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
-                            .transpose()?;
-                        let out_ty = agg_output_type(
-                            *func,
-                            arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
-                        );
-                        let name = alias.clone().unwrap_or_else(|| func.name().to_owned());
-                        projections.push(BoundProjection {
-                            name,
-                            expr: TypedExpr::Agg {
-                                func: *func,
-                                arg: arg_expr.map(Box::new),
-                                ty: out_ty,
-                            },
-                            data_type: out_ty,
-                        });
-                    }
-                    SelectItem::Expr { expr, alias } => {
-                        check_col_limit(projections.len().saturating_add(1))?;
-                        let bound_expr = self.bind_expr_inner(expr, params)?;
-                        let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
-                        let name = alias
-                            .clone()
-                            .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));
-                        projections.push(BoundProjection {
-                            name,
-                            expr: bound_expr,
-                            data_type: dt,
-                        });
-                    }
-                }
-            }
-
-            // Bind ORDER BY items (checking output aliases/ordinals cleanly).
-            let mut order_by = Vec::with_capacity(select.order_by.len());
-            for OrderItem { target, order } in &select.order_by {
-                let bound_target = match target {
-                    OrderTarget::Ordinal(ord) => {
-                        if *ord == 0 || *ord > projections.len() {
-                            if self.mode == BindMode::Strict {
-                                return Err(invalid(format!(
-                                    "ORDER BY position {ord} is out of range (1..={})",
-                                    projections.len()
-                                )));
-                            }
-                            BoundOrderTarget::OutputSlot(SlotId(0))
-                        } else {
-                            BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
-                        }
-                    }
-                    OrderTarget::Col(col) => {
-                        // PostgreSQL rule: an unqualified ORDER BY name resolves to an
-                        // unambiguous SELECT output column/alias before falling back to FROM.
-                        {
-                            let alias_hits =
-                                order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
-                            if let [pos, rest @ ..] = alias_hits.as_slice() {
-                                // Several outputs of that name are one column only when they
-                                // compute the same thing.
-                                if self.mode == BindMode::Strict
-                                    && rest
-                                        .iter()
-                                        .any(|&i| projections[i].expr != projections[*pos].expr)
-                                {
-                                    return Err(invalid(format!(
-                                        "ambiguous ORDER BY column {:?}",
-                                        col.column
-                                    )));
-                                }
-                                order_by.push(BoundOrderItem {
-                                    target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
-                                    order: *order,
-                                });
-                                continue;
-                            }
-                        }
-                        match self.resolve_col(col) {
-                            Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
-                            Ok(None) | Err(Error::UnknownColumnName { .. })
-                                if let Some(call) = self.json_dot_path(col)? =>
-                            {
-                                BoundOrderTarget::Expr(self.bind_expr_inner(&call, params)?)
-                            }
-                            Ok(None) | Err(Error::UnknownColumnName { .. }) => {
-                                if self.mode == BindMode::Permissive {
-                                    BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
-                                } else {
-                                    return Err(Error::UnknownColumnName {
-                                        name: col.column.clone(),
-                                    });
-                                }
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    OrderTarget::Agg { func, col } => {
-                        let arg_expr = col
-                            .as_ref()
-                            .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
-                            .transpose()?;
-                        let out_ty = agg_output_type(
-                            *func,
-                            arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
-                        );
-                        BoundOrderTarget::Expr(TypedExpr::Agg {
-                            func: *func,
-                            arg: arg_expr.map(Box::new),
-                            ty: out_ty,
-                        })
-                    }
-                    OrderTarget::Expr(e) => {
-                        BoundOrderTarget::Expr(self.bind_expr_inner(e, params)?)
-                    }
-                };
-                order_by.push(BoundOrderItem {
-                    target: bound_target,
-                    order: *order,
-                });
-            }
-
-            if self.mode == BindMode::Strict {
-                for item in &order_by {
-                    let dt = match &item.target {
-                        BoundOrderTarget::OutputSlot(s) => {
-                            projections.get(s.0).map(|p| p.data_type)
-                        }
-                        BoundOrderTarget::Expr(e) => e.describe_data_type(),
-                    };
-                    if dt.is_some_and(|dt| !dt.is_orderable()) {
-                        return Err(invalid("ORDER BY on Json"));
-                    }
-                }
-            }
-            // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
-            if select.distinct && self.mode == BindMode::Strict {
-                for item in &order_by {
-                    if let BoundOrderTarget::Expr(e) = &item.target
-                        && !matches!(e, TypedExpr::Literal(..))
-                        && !projections.iter().any(|p| p.expr == *e)
-                    {
-                        return Err(invalid(
-                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                        ));
-                    }
-                }
-            }
-
-            let mut bind_count = |e: &Option<Box<SqlExpr>>| -> Result<Option<TypedExpr>> {
-                e.as_ref()
-                    .map(|e| {
-                        let mut bound = self.bind_expr_inner(e, params)?;
-                        param_as(&mut bound, DataType::Int64, params);
-                        check_count_expr(&bound)?;
-                        Ok(bound)
-                    })
-                    .transpose()
-            };
-            let limit_expr = bind_count(&select.limit_expr)?;
-            let offset_expr = bind_count(&select.offset_expr)?;
-
-            // Bind UNION / INTERSECT / EXCEPT [ALL] branches outside the left arm's FROM scope
-            // (but with same CTEs).
-            let mut unions = Vec::with_capacity(select.unions.len());
-            if !select.unions.is_empty() {
-                let saved_scope = self.scope_stack.pop();
-                let saved_outer = self.outer_ref_stack.pop();
-                let mut branch_res: Result<()> = Ok(());
-                for (op, all, branch) in &select.unions {
-                    match self.bind_select(branch, params) {
-                        Ok(bound_branch) => {
-                            unions.push(BoundUnionBranch {
-                                op: *op,
-                                all: *all,
-                                select: bound_branch,
-                            });
-                        }
-                        Err(e) => {
-                            branch_res = Err(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(s) = saved_scope {
-                    self.scope_stack.push(s);
-                }
-                if let Some(mut o) = saved_outer {
-                    for ub in &unions {
-                        for b in &ub.select.outer_refs {
-                            if !o.contains(b) {
-                                o.push(*b);
-                            }
-                        }
-                    }
-                    self.outer_ref_stack.push(o);
-                }
-                branch_res?;
-            }
-
-            // Compute unified output schema (folding UNION branch column types so untyped NULLs,
-            // `$n` parameters, and untyped string literals adopt their sibling branches' type).
-            let mut output_schema: Vec<(String, DataType)> = projections
-                .iter()
-                .map(|p| (p.name.clone(), p.data_type))
-                .collect();
-            if !unions.is_empty() {
-                for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
-                    let first_dt = projections
-                        .get(col_idx)
-                        .filter(|p| !is_untyped_text_literal(&p.expr))
-                        .and_then(|p| p.expr.expr_type().as_data_type());
-                    let branch_dts = std::iter::once(first_dt).chain(
-                        unions
-                            .iter()
-                            .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
-                    );
-                    // Untyped `NULL`, `$n`, and string literals take their peers' type; typed arms
-                    // must share one.
-                    let mut common: Option<DataType> = None;
-                    for dt in branch_dts.flatten() {
-                        common = Some(match common {
-                            None => dt,
-                            Some(prev) => {
-                                prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
-                                    message: format!(
-                                        "UNION types {prev:?} and {dt:?} cannot be matched"
-                                    ),
-                                })?
-                            }
-                        });
-                    }
-                    let common = common.or_else(|| {
-                        let any_text_lit = projections
-                            .get(col_idx)
-                            .is_some_and(|p| is_untyped_text_literal(&p.expr))
-                            || unions
-                                .iter()
-                                .any(|ub| bound_select_has_text_lit(&ub.select, col_idx));
-                        any_text_lit.then_some(DataType::Text)
-                    });
-                    if let Some(common) = common {
-                        *col_dt = common;
-                        if let Some(proj) = projections.get_mut(col_idx) {
-                            param_as(&mut proj.expr, common, params);
-                            coerce_untyped_literal_to(&mut proj.expr, common)?;
-                            proj.data_type = common;
-                        }
-                        for ub in &mut unions {
-                            propagate_union_col_type(&mut ub.select, col_idx, common, params)?;
-                        }
-                    }
-                }
-            }
-
-            let mut locking: Vec<BoundRowLock> = Vec::new();
-            if !select.locking.is_empty() {
-                if select.distinct {
-                    return Err(Error::InvalidQuery {
-                        message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
-                    });
-                }
-                if !group_by.is_empty() {
-                    return Err(Error::InvalidQuery {
-                        message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
-                    });
-                }
-                if having.is_some() {
-                    return Err(Error::InvalidQuery {
-                        message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
-                    });
-                }
-                if !unions.is_empty() {
-                    return Err(Error::InvalidQuery {
-                        message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
-                    });
-                }
-                if crate::grouping::select_is_aggregate(select) {
-                    return Err(Error::InvalidQuery {
-                        message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
-                    });
-                }
-
-                // Collect base tables in FROM/JOIN order: `(relation_index, table_id, qualifier)`.
-                let mut base_tables: Vec<(usize, TableId, String)> = Vec::new();
-                if let Some(BoundFrom::Table { def, qualifier, .. }) = &bound_from {
-                    base_tables.push((0, def.id, qualifier.clone()));
-                }
-                for (i, j) in bound_joins.iter().enumerate() {
-                    if let BoundFrom::Table { def, qualifier, .. } = &j.right {
-                        base_tables.push((i + 1, def.id, qualifier.clone()));
-                    }
-                }
-
-                let mut push_lock = |entry: BoundRowLock| {
-                    if let Some(existing) = locking
-                        .iter_mut()
-                        .find(|l| l.relation_index == entry.relation_index)
-                    {
-                        existing.mode = existing.mode.max_mode(entry.mode);
-                        existing.wait = entry.wait;
-                    } else {
-                        locking.push(entry);
-                    }
-                };
-
-                for clause in &select.locking {
-                    if clause.of_tables.is_empty() {
-                        for &(relation_index, table, _) in &base_tables {
-                            push_lock(BoundRowLock {
-                                table,
-                                relation_index,
-                                mode: clause.mode,
-                                wait: clause.wait,
-                            });
-                        }
-                    } else {
-                        for target_name in &clause.of_tables {
-                            let found = base_tables
-                                .iter()
-                                .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
-                            let Some(&(relation_index, table, _)) = found else {
-                                return Err(Error::InvalidQuery {
-                                    message: format!(
-                                        "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
-                                    ),
-                                });
-                            };
-                            push_lock(BoundRowLock {
-                                table,
-                                relation_index,
-                                mode: clause.mode,
-                                wait: clause.wait,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
-            if let Some(top) = self.scope_stack.last_mut() {
-                scope = std::mem::replace(top, BindScope::new(scope_id));
-            }
-
-            Ok(BoundSelect {
-                input_scope: scope,
-                ctes: bound_ctes,
-                distinct: select.distinct,
-                from: bound_from,
-                joins: bound_joins,
-                filter,
-                group_by,
-                having,
-                projections,
-                order_by,
-                limit: select.limit,
-                offset: select.offset,
-                limit_expr,
-                offset_expr,
-                unions,
-                locking,
-                output_schema,
-                outer_refs,
-                wildcard: select.items.iter().any(|it| {
-                    matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
-                }),
-            })
-        })();
+        let result = self.bind_select_body(select, params, scope_id);
 
         let my_outer_refs = self.outer_ref_stack.pop().unwrap_or_default();
         self.scope_stack.pop();
@@ -2141,6 +1689,808 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         result
     }
 
+    #[inline(never)]
+    fn bind_select_body(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+        scope_id: ScopeId,
+    ) -> Result<Box<BoundSelect>> {
+        let bound_ctes = if select.ctes.is_empty() {
+            Vec::new()
+        } else {
+            self.bind_select_ctes(select, params)?
+        };
+        let mut scope = BindScope::new(scope_id);
+
+        // Bind FROM relation (with empty inner scope on top of stack).
+        let mut seen_quals: Vec<String> = Vec::new();
+        let bound_from = match &select.from {
+            Some(tr) => {
+                let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
+                seen_quals.push(qual.clone());
+                let _ = scope.push_item(Some(qual), cols)?;
+                Some(bf)
+            }
+            None => None,
+        };
+
+        // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so
+        // far, while right-hand derived tables/table functions still see an empty inner scope.
+        let mut bound_joins = Vec::with_capacity(select.joins.len());
+        for join in &select.joins {
+            if let Some(top) = self.scope_stack.last_mut() {
+                *top = BindScope::new(scope_id);
+            }
+            let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+            if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
+                if self.mode == BindMode::Strict && seen_quals.contains(&qual) {
+                    return Err(invalid(format!(
+                        "table name {qual:?} specified more than once"
+                    )));
+                }
+                seen_quals.push(qual.clone());
+            }
+            let joined = scope.push_join(Some(qual), cols, join.natural)?;
+            let bound_on = match &join.on {
+                Some(on_expr) => {
+                    if let Some(top) = self.scope_stack.last_mut() {
+                        *top = scope.clone();
+                    }
+                    let b = self.bind_condition(on_expr, "JOIN ON", params)?;
+                    if self.mode == BindMode::Strict && contains_window(&b) {
+                        return Err(invalid("window functions are not allowed in JOIN ON"));
+                    }
+                    Some(b)
+                }
+                None => None,
+            };
+            scope.close_join(join.kind, &joined);
+            bound_joins.push(BoundJoin {
+                kind: join.kind,
+                natural: join.natural,
+                right,
+                on: bound_on,
+            });
+        }
+
+        // The scope moves onto the stack while the clauses bind and is taken back after.
+        if let Some(top) = self.scope_stack.last_mut() {
+            *top = scope;
+        }
+        self.bind_select_after_from(
+            select,
+            params,
+            scope_id,
+            bound_ctes,
+            bound_from,
+            bound_joins,
+        )
+    }
+
+    #[inline(never)]
+    fn bind_select_ctes(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<Vec<BoundCte>> {
+        let mut bound_ctes = Vec::with_capacity(select.ctes.len());
+        for cte in &select.ctes {
+            if select.recursive && select_references_table(&cte.query, &cte.name) {
+                let Some(rec_idx) = cte
+                    .query
+                    .unions
+                    .iter()
+                    .position(|(_, _, b)| select_references_table(b, &cte.name))
+                else {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                            cte.name
+                        ),
+                    });
+                };
+                let (rec_op, union_all, _) = &cte.query.unions[rec_idx];
+                if *rec_op != SetOp::Union {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                            cte.name
+                        ),
+                    });
+                }
+                let mut anchor = cte.query.clone();
+                let mut tail = anchor.unions.split_off(rec_idx);
+                anchor.order_by.clear();
+                anchor.limit = None;
+                anchor.offset = None;
+                anchor.limit_expr = None;
+                anchor.offset_expr = None;
+                if select_references_table(&anchor, &cte.name) {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "recursive reference to query \"{}\" must not appear within its non-recursive term",
+                            cte.name
+                        ),
+                    });
+                }
+                let (_, _, mut rec_step) = tail.remove(0);
+                if !tail.is_empty() {
+                    if tail.iter().any(|(op, _, _)| *op != SetOp::Union) {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                                cte.name
+                            ),
+                        });
+                    }
+                    rec_step.unions.extend(tail);
+                }
+                let mut bound_anchor = self.bind_select(&anchor, params)?;
+                let mut cols = bound_anchor.output_schema.clone();
+                if let Some(rename) = &cte.columns {
+                    check_alias_count(&cte.name, cols.len(), rename.len())?;
+                    for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                        dst.0 = new_name.clone();
+                    }
+                }
+                self.cte_schemas
+                    .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                let mut bound_step = self.bind_select(&rec_step, params)?;
+                if bound_step.output_schema.len() != cols.len() {
+                    return Err(Error::InvalidQuery {
+                        message: "each UNION query must have the same number of columns".into(),
+                    });
+                }
+                let mut widened = false;
+                for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
+                    let a_dt = bound_select_typed_col_type(&bound_anchor, col_idx);
+                    let r_dt = bound_select_typed_col_type(&bound_step, col_idx);
+                    let common = match (a_dt, r_dt) {
+                        (Some(a), Some(r)) => {
+                            Some(a.common_type(r).ok_or_else(|| Error::InvalidQuery {
+                                message: format!(
+                                    "recursive query \"{}\" column {} types {a:?} and {r:?} cannot be matched",
+                                    cte.name,
+                                    col_idx + 1
+                                ),
+                            })?)
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(r)) => Some(r),
+                        (None, None) => None,
+                    };
+                    if let Some(common) = common {
+                        if *col_dt != common {
+                            *col_dt = common;
+                            widened = true;
+                        }
+                        propagate_union_col_type(&mut bound_anchor, col_idx, common, params)?;
+                        propagate_union_col_type(&mut bound_step, col_idx, common, params)?;
+                    }
+                }
+                if widened {
+                    self.cte_schemas
+                        .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                    bound_step = self.bind_select(&rec_step, params)?;
+                    for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
+                        propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
+                    }
+                }
+                bound_anchor.output_schema = cols.clone();
+                bound_step.output_schema = cols;
+                bound_ctes.push(BoundCte {
+                    name: cte.name.clone(),
+                    recursive: true,
+                    union_all: *union_all,
+                    query: bound_anchor,
+                    recursive_term: Some(bound_step),
+                });
+            } else {
+                let bound_cte = self.bind_select(&cte.query, params)?;
+                let mut cols = bound_cte.output_schema.clone();
+                if let Some(rename) = &cte.columns {
+                    check_alias_count(&cte.name, cols.len(), rename.len())?;
+                    for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                        dst.0 = new_name.clone();
+                    }
+                }
+                self.cte_schemas
+                    .insert(cte.name.clone(), std::sync::Arc::from(cols));
+                bound_ctes.push(BoundCte {
+                    name: cte.name.clone(),
+                    recursive: false,
+                    union_all: false,
+                    query: bound_cte,
+                    recursive_term: None,
+                });
+            }
+        }
+        Ok(bound_ctes)
+    }
+
+    #[inline(never)]
+    fn bind_select_after_from(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+        scope_id: ScopeId,
+        bound_ctes: Vec<BoundCte>,
+        bound_from: Option<BoundFrom>,
+        bound_joins: Vec<BoundJoin>,
+    ) -> Result<Box<BoundSelect>> {
+        let check_col_limit = |count: usize| -> Result<()> {
+            crate::Limit::Columns.check(count, || "query".into())?;
+            Ok(())
+        };
+        let filter = select
+            .filter
+            .as_ref()
+            .map(|f| self.bind_condition(f, "WHERE", params))
+            .transpose()?;
+        if self.mode == BindMode::Strict && filter.as_ref().is_some_and(contains_window) {
+            return Err(invalid("window functions are not allowed in WHERE"));
+        }
+        let group_by_sql = match self.scope_stack.last() {
+            Some(top) => crate::grouping::expand_group_by_aliases(select, top)?,
+            None => select.group_by.clone(),
+        };
+        let group_by: Vec<TypedExpr> = group_by_sql
+            .iter()
+            .map(|g| self.bind_expr_inner(g, params))
+            .collect::<Result<_>>()?;
+        if self.mode == BindMode::Strict && group_by.iter().any(contains_window) {
+            return Err(invalid("window functions are not allowed in GROUP BY"));
+        }
+        let having = select
+            .having
+            .as_ref()
+            .map(|h| {
+                let h = crate::grouping::resolve_having_aliases(
+                    h,
+                    select,
+                    &group_by_sql,
+                    self.scope_stack.last(),
+                );
+                self.bind_condition(&h, "HAVING", params)
+            })
+            .transpose()?;
+        if self.mode == BindMode::Strict && having.as_ref().is_some_and(contains_window) {
+            return Err(invalid("window functions are not allowed in HAVING"));
+        }
+
+        if select.from.is_none()
+            && self.mode == BindMode::Strict
+            && crate::grouping::select_is_aggregate(select)
+        {
+            return Err(invalid("aggregates and GROUP BY require a FROM clause"));
+        }
+
+        // Register named WINDOW clauses for this SELECT (restored unconditionally below).
+        let saved_windows = if select.windows.is_empty() && self.window_defs.is_empty() {
+            None
+        } else {
+            let prev = std::mem::take(&mut self.window_defs);
+            for (wname, wspec) in &select.windows {
+                if self.window_defs.contains_key(wname) {
+                    self.window_defs = prev;
+                    return Err(invalid(format!("window {wname:?} is already defined")));
+                }
+                self.window_defs.insert(wname.clone(), wspec.clone());
+            }
+            Some(prev)
+        };
+        // Bind SELECT projections (expanding `*` and `table.*`).
+        let mut projections = Vec::new();
+        for item in &select.items {
+            match item {
+                SelectItem::Wildcard => {
+                    if select.from.is_none() && self.mode == BindMode::Strict {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(invalid("SELECT * with no tables specified is not valid"));
+                    }
+                    let Some(scope) = self.scope_stack.last() else {
+                        continue;
+                    };
+                    for entry in scope.star() {
+                        if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                        projections.push(BoundProjection {
+                            name: entry.name.clone(),
+                            expr: entry.to_expr(0),
+                            data_type: entry.binding.data_type,
+                        });
+                    }
+                }
+                SelectItem::QualifiedWildcard(qual) => {
+                    let mut matched = false;
+                    let Some(scope) = self.scope_stack.last() else {
+                        continue;
+                    };
+                    for entry in scope.qualified_star(qual) {
+                        matched = true;
+                        if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                        projections.push(BoundProjection {
+                            name: entry.name.clone(),
+                            expr: TypedExpr::Column(entry.binding),
+                            data_type: entry.binding.data_type,
+                        });
+                    }
+                    if !matched && self.mode == BindMode::Strict {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(Error::UnknownTableName { name: qual.clone() });
+                    }
+                }
+                SelectItem::Column { col, alias } => {
+                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(e);
+                    }
+                    let expr = match self.bind_expr_inner(&SqlExpr::Column(col.clone()), params) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
+                    let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                    projections.push(BoundProjection {
+                        name,
+                        expr,
+                        data_type: dt,
+                    });
+                }
+                SelectItem::Agg { func, col, alias } => {
+                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(e);
+                    }
+                    let arg_expr = match col
+                        .as_ref()
+                        .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                        .transpose()
+                    {
+                        Ok(e) => e,
+                        Err(e) => {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let out_ty = agg_output_type(
+                        *func,
+                        arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                    );
+                    let name = alias.clone().unwrap_or_else(|| func.name().to_owned());
+                    projections.push(BoundProjection {
+                        name,
+                        expr: TypedExpr::Agg {
+                            func: *func,
+                            arg: arg_expr.map(Box::new),
+                            filter: None,
+                            ty: out_ty,
+                        },
+                        data_type: out_ty,
+                    });
+                }
+                SelectItem::Expr { expr, alias } => {
+                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(e);
+                    }
+                    let bound_expr = match self.bind_expr_inner(expr, params) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
+                    let name = alias
+                        .clone()
+                        .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));
+                    projections.push(BoundProjection {
+                        name,
+                        expr: bound_expr,
+                        data_type: dt,
+                    });
+                }
+            }
+        }
+
+        // Bind ORDER BY items (checking output aliases/ordinals cleanly).
+        let mut order_by = Vec::with_capacity(select.order_by.len());
+        for OrderItem { target, order } in &select.order_by {
+            let bound_target = match target {
+                OrderTarget::Ordinal(ord) => {
+                    if *ord == 0 || *ord > projections.len() {
+                        if self.mode == BindMode::Strict {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(invalid(format!(
+                                "ORDER BY position {ord} is out of range (1..={})",
+                                projections.len()
+                            )));
+                        }
+                        BoundOrderTarget::OutputSlot(SlotId(0))
+                    } else {
+                        BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
+                    }
+                }
+                OrderTarget::Col(col) => {
+                    {
+                        let alias_hits =
+                            order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
+                        if let [pos, rest @ ..] = alias_hits.as_slice() {
+                            if self.mode == BindMode::Strict
+                                && rest
+                                    .iter()
+                                    .any(|&i| projections[i].expr != projections[*pos].expr)
+                            {
+                                if let Some(prev) = saved_windows {
+                                    self.window_defs = prev;
+                                }
+                                return Err(invalid(format!(
+                                    "ambiguous ORDER BY column {:?}",
+                                    col.column
+                                )));
+                            }
+                            order_by.push(BoundOrderItem {
+                                target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
+                                order: *order,
+                            });
+                            continue;
+                        }
+                    }
+                    match self.resolve_col(col) {
+                        Ok(Some(b)) => BoundOrderTarget::Expr(TypedExpr::Column(b)),
+                        Ok(None) | Err(Error::UnknownColumnName { .. })
+                            if let Some(call) = self.json_dot_path(col)? =>
+                        {
+                            match self.bind_expr_inner(&call, params) {
+                                Ok(e) => BoundOrderTarget::Expr(e),
+                                Err(e) => {
+                                    if let Some(prev) = saved_windows {
+                                        self.window_defs = prev;
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Ok(None) | Err(Error::UnknownColumnName { .. }) => {
+                            if self.mode == BindMode::Permissive {
+                                BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
+                            } else {
+                                if let Some(prev) = saved_windows {
+                                    self.window_defs = prev;
+                                }
+                                return Err(Error::UnknownColumnName {
+                                    name: col.column.clone(),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                OrderTarget::Agg { func, col } => {
+                    let arg_expr = match col
+                        .as_ref()
+                        .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                        .transpose()
+                    {
+                        Ok(e) => e,
+                        Err(e) => {
+                            if let Some(prev) = saved_windows {
+                                self.window_defs = prev;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let out_ty = agg_output_type(
+                        *func,
+                        arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                    );
+                    BoundOrderTarget::Expr(TypedExpr::Agg {
+                        func: *func,
+                        arg: arg_expr.map(Box::new),
+                        filter: None,
+                        ty: out_ty,
+                    })
+                }
+                OrderTarget::Expr(e) => match self.bind_expr_inner(e, params) {
+                    Ok(be) => BoundOrderTarget::Expr(be),
+                    Err(err) => {
+                        if let Some(prev) = saved_windows {
+                            self.window_defs = prev;
+                        }
+                        return Err(err);
+                    }
+                },
+            };
+            order_by.push(BoundOrderItem {
+                target: bound_target,
+                order: *order,
+            });
+        }
+        if let Some(prev) = saved_windows {
+            self.window_defs = prev;
+        }
+
+        if self.mode == BindMode::Strict {
+            for item in &order_by {
+                let dt = match &item.target {
+                    BoundOrderTarget::OutputSlot(s) => projections.get(s.0).map(|p| p.data_type),
+                    BoundOrderTarget::Expr(e) => e.describe_data_type(),
+                };
+                if dt.is_some_and(|dt| !dt.is_orderable()) {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+            }
+        }
+        // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
+        if select.distinct && self.mode == BindMode::Strict {
+            for item in &order_by {
+                if let BoundOrderTarget::Expr(e) = &item.target
+                    && !matches!(e, TypedExpr::Literal(..))
+                    && !projections.iter().any(|p| p.expr == *e)
+                {
+                    return Err(invalid(
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                    ));
+                }
+            }
+        }
+
+        let mut bind_count = |e: &Option<Box<SqlExpr>>| -> Result<Option<TypedExpr>> {
+            e.as_ref()
+                .map(|e| {
+                    let mut bound = self.bind_expr_inner(e, params)?;
+                    param_as(&mut bound, DataType::Int64, params);
+                    check_count_expr(&bound)?;
+                    Ok(bound)
+                })
+                .transpose()
+        };
+        let limit_expr = bind_count(&select.limit_expr)?;
+        let offset_expr = bind_count(&select.offset_expr)?;
+
+        // Bind UNION / INTERSECT / EXCEPT [ALL] branches outside the left arm's FROM scope
+        // (but with same CTEs).
+        let mut unions = Vec::with_capacity(select.unions.len());
+        if !select.unions.is_empty() {
+            let saved_scope = self.scope_stack.pop();
+            let saved_outer = self.outer_ref_stack.pop();
+            let mut branch_res: Result<()> = Ok(());
+            for (op, all, branch) in &select.unions {
+                match self.bind_select(branch, params) {
+                    Ok(bound_branch) => {
+                        unions.push(BoundUnionBranch {
+                            op: *op,
+                            all: *all,
+                            select: bound_branch,
+                        });
+                    }
+                    Err(e) => {
+                        branch_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(s) = saved_scope {
+                self.scope_stack.push(s);
+            }
+            if let Some(mut o) = saved_outer {
+                for ub in &unions {
+                    for b in &ub.select.outer_refs {
+                        if !o.contains(b) {
+                            o.push(*b);
+                        }
+                    }
+                }
+                self.outer_ref_stack.push(o);
+            }
+            branch_res?;
+        }
+
+        // Compute unified output schema (folding UNION branch column types so untyped NULLs,
+        // `$n` parameters, and untyped string literals adopt their sibling branches' type).
+        let mut output_schema: Vec<(String, DataType)> = projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect();
+        if !unions.is_empty() {
+            for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
+                let first_dt = projections
+                    .get(col_idx)
+                    .filter(|p| !is_untyped_text_literal(&p.expr))
+                    .and_then(|p| p.expr.expr_type().as_data_type());
+                let branch_dts = std::iter::once(first_dt).chain(
+                    unions
+                        .iter()
+                        .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
+                );
+                // Untyped `NULL`, `$n`, and string literals take their peers' type; typed arms
+                // must share one.
+                let mut common: Option<DataType> = None;
+                for dt in branch_dts.flatten() {
+                    common = Some(match common {
+                        None => dt,
+                        Some(prev) => prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
+                            message: format!("UNION types {prev:?} and {dt:?} cannot be matched"),
+                        })?,
+                    });
+                }
+                let common = common.or_else(|| {
+                    let any_text_lit = projections
+                        .get(col_idx)
+                        .is_some_and(|p| is_untyped_text_literal(&p.expr))
+                        || unions
+                            .iter()
+                            .any(|ub| bound_select_has_text_lit(&ub.select, col_idx));
+                    any_text_lit.then_some(DataType::Text)
+                });
+                if let Some(common) = common {
+                    *col_dt = common;
+                    if let Some(proj) = projections.get_mut(col_idx) {
+                        param_as(&mut proj.expr, common, params);
+                        coerce_untyped_literal_to(&mut proj.expr, common)?;
+                        proj.data_type = common;
+                    }
+                    for ub in &mut unions {
+                        propagate_union_col_type(&mut ub.select, col_idx, common, params)?;
+                    }
+                }
+            }
+        }
+
+        let mut locking: Vec<BoundRowLock> = Vec::new();
+        if !select.locking.is_empty() {
+            if select.distinct {
+                return Err(Error::InvalidQuery {
+                    message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
+                });
+            }
+            if !group_by.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
+                });
+            }
+            if having.is_some() {
+                return Err(Error::InvalidQuery {
+                    message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
+                });
+            }
+            if !unions.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
+                });
+            }
+            if crate::grouping::select_is_aggregate(select) {
+                return Err(Error::InvalidQuery {
+                    message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
+                });
+            }
+
+            // Collect base tables in FROM/JOIN order: `(relation_index, table_id, qualifier)`.
+            let mut base_tables: Vec<(usize, TableId, String)> = Vec::new();
+            if let Some(BoundFrom::Table { def, qualifier, .. }) = &bound_from {
+                base_tables.push((0, def.id, qualifier.clone()));
+            }
+            for (i, j) in bound_joins.iter().enumerate() {
+                if let BoundFrom::Table { def, qualifier, .. } = &j.right {
+                    base_tables.push((i + 1, def.id, qualifier.clone()));
+                }
+            }
+
+            let mut push_lock = |entry: BoundRowLock| {
+                if let Some(existing) = locking
+                    .iter_mut()
+                    .find(|l| l.relation_index == entry.relation_index)
+                {
+                    existing.mode = existing.mode.max_mode(entry.mode);
+                    existing.wait = entry.wait;
+                } else {
+                    locking.push(entry);
+                }
+            };
+
+            for clause in &select.locking {
+                if clause.of_tables.is_empty() {
+                    for &(relation_index, table, _) in &base_tables {
+                        push_lock(BoundRowLock {
+                            table,
+                            relation_index,
+                            mode: clause.mode,
+                            wait: clause.wait,
+                        });
+                    }
+                } else {
+                    for target_name in &clause.of_tables {
+                        let found = base_tables
+                            .iter()
+                            .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
+                        let Some(&(relation_index, table, _)) = found else {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
+                                ),
+                            });
+                        };
+                        push_lock(BoundRowLock {
+                            table,
+                            relation_index,
+                            mode: clause.mode,
+                            wait: clause.wait,
+                        });
+                    }
+                }
+            }
+        }
+
+        let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
+        let scope = if let Some(top) = self.scope_stack.last_mut() {
+            std::mem::replace(top, BindScope::new(scope_id))
+        } else {
+            BindScope::new(scope_id)
+        };
+
+        Ok(Box::new(BoundSelect {
+            input_scope: scope,
+            ctes: bound_ctes,
+            distinct: select.distinct,
+            from: bound_from,
+            joins: bound_joins,
+            filter,
+            group_by,
+            having,
+            projections,
+            order_by,
+            limit: select.limit,
+            offset: select.offset,
+            limit_expr,
+            offset_expr,
+            unions,
+            locking,
+            output_schema,
+            outer_refs,
+            wildcard: select
+                .items
+                .iter()
+                .any(|it| matches!(it, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))),
+        }))
+    }
+
     fn bind_table_ref(
         &mut self,
         tr: &TableRef,
@@ -2148,12 +2498,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<BoundTableRef> {
         let qualifier = tr.qualifier();
         if let Some(sub) = &tr.subquery {
-            let bound = self.bind_select(sub, params)?;
+            let bound = self.bind_select_boxed(sub, params)?;
             let mut cols = bound.output_schema.clone();
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
                 BoundFrom::Subquery {
-                    query: Box::new(bound),
+                    query: bound,
                     qualifier: qualifier.clone(),
                     columns: cols.clone(),
                 },
@@ -2376,7 +2726,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
             SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
-            SqlExpr::Agg { func, arg } => self.bind_agg_expr(*func, arg.as_deref(), params)?,
+            SqlExpr::Agg { func, arg, filter } => {
+                self.bind_agg_expr(*func, arg.as_deref(), filter.as_deref(), params)?
+            }
+            SqlExpr::Window(w) => self.bind_window_expr(
+                &w.func_name,
+                w.distinct,
+                &w.args,
+                w.filter.as_deref(),
+                &w.over,
+                params,
+            )?,
             SqlExpr::Exists { subquery, negated } => {
                 self.bind_exists_expr(subquery, *negated, params)?
             }
@@ -2533,9 +2893,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &mut self,
         func: AggFunc,
         arg: Option<&SqlExpr>,
+        filter: Option<&SqlExpr>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        let bound_filter = filter
+            .map(|f| self.bind_condition(f, "FILTER", params))
+            .transpose()?;
         let ty = agg_output_type(
             func,
             bound_arg.as_ref().and_then(TypedExpr::describe_data_type),
@@ -2543,7 +2907,365 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Ok(TypedExpr::Agg {
             func,
             arg: bound_arg.map(Box::new),
+            filter: bound_filter.map(Box::new),
             ty,
+        })
+    }
+
+    #[inline(never)]
+    fn bind_window_expr(
+        &mut self,
+        func_name: &str,
+        distinct: bool,
+        args: &[SqlExpr],
+        filter: Option<&SqlExpr>,
+        over: &SqlWindowOver,
+        params: &mut [Option<DataType>],
+    ) -> Result<TypedExpr> {
+        if self.in_window && self.mode == BindMode::Strict {
+            return Err(invalid("window function calls cannot be nested"));
+        }
+        let win_func = match func_name {
+            "ROW_NUMBER" => WindowFunc::RowNumber,
+            "RANK" => WindowFunc::Rank,
+            "DENSE_RANK" => WindowFunc::DenseRank,
+            "PERCENT_RANK" => WindowFunc::PercentRank,
+            "CUME_DIST" => WindowFunc::CumeDist,
+            "NTILE" => WindowFunc::Ntile,
+            "LAG" => WindowFunc::Lag,
+            "LEAD" => WindowFunc::Lead,
+            "FIRST_VALUE" => WindowFunc::FirstValue,
+            "LAST_VALUE" => WindowFunc::LastValue,
+            "NTH_VALUE" => WindowFunc::NthValue,
+            "COUNT" => WindowFunc::Agg(if distinct {
+                AggFunc::CountDistinct
+            } else {
+                AggFunc::Count
+            }),
+            "SUM" => WindowFunc::Agg(if distinct {
+                AggFunc::SumDistinct
+            } else {
+                AggFunc::Sum
+            }),
+            "AVG" => WindowFunc::Agg(if distinct {
+                AggFunc::AvgDistinct
+            } else {
+                AggFunc::Avg
+            }),
+            "MIN" => WindowFunc::Agg(if distinct {
+                AggFunc::Min.distinct()
+            } else {
+                AggFunc::Min
+            }),
+            "MAX" => WindowFunc::Agg(if distinct {
+                AggFunc::Max.distinct()
+            } else {
+                AggFunc::Max
+            }),
+            other => {
+                return Err(invalid(format!(
+                    "function {other} cannot be used as a window function"
+                )));
+            }
+        };
+        if !matches!(win_func, WindowFunc::Agg(_)) {
+            if distinct {
+                return Err(invalid(format!(
+                    "DISTINCT is not supported on window function {func_name}"
+                )));
+            }
+            if filter.is_some() {
+                return Err(invalid(format!(
+                    "FILTER is not implemented for non-aggregate window function {func_name}"
+                )));
+            }
+        }
+        match win_func {
+            WindowFunc::RowNumber
+            | WindowFunc::Rank
+            | WindowFunc::DenseRank
+            | WindowFunc::PercentRank
+            | WindowFunc::CumeDist => {
+                if !args.is_empty() {
+                    return Err(invalid(format!("{func_name}() takes 0 arguments")));
+                }
+            }
+            WindowFunc::Ntile | WindowFunc::FirstValue | WindowFunc::LastValue => {
+                if args.len() != 1 {
+                    return Err(invalid(format!("{func_name}() takes 1 argument")));
+                }
+            }
+            WindowFunc::NthValue => {
+                if args.len() != 2 {
+                    return Err(invalid("NTH_VALUE() takes 2 arguments"));
+                }
+            }
+            WindowFunc::Lag | WindowFunc::Lead => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err(invalid(format!("{func_name}() takes 1 to 3 arguments")));
+                }
+            }
+            WindowFunc::Agg(AggFunc::Count) => {
+                if args.len() > 1 {
+                    return Err(invalid("COUNT() takes 0 or 1 arguments"));
+                }
+            }
+            WindowFunc::Agg(_) => {
+                if args.len() != 1 {
+                    return Err(invalid(format!("{func_name}() takes 1 argument")));
+                }
+            }
+        }
+
+        let prev_in_window = self.in_window;
+        self.in_window = true;
+        let bound_res = (|| -> Result<TypedExpr> {
+            let mut bound_args = Vec::with_capacity(args.len());
+            for a in args {
+                bound_args.push(self.bind_expr_inner(a, params)?);
+            }
+            if matches!(win_func, WindowFunc::Ntile)
+                && let Some(a0) = bound_args.first_mut()
+            {
+                param_as(a0, DataType::Int64, params);
+            }
+            if matches!(win_func, WindowFunc::NthValue)
+                && let Some(a1) = bound_args.get_mut(1)
+            {
+                param_as(a1, DataType::Int64, params);
+            }
+            if matches!(win_func, WindowFunc::Lag | WindowFunc::Lead) {
+                if let Some(a1) = bound_args.get_mut(1) {
+                    param_as(a1, DataType::Int64, params);
+                }
+                if bound_args.len() == 3 {
+                    let (left, right) = bound_args.split_at_mut(2);
+                    propagate_binary_param_types(&mut left[0], &mut right[0], params);
+                }
+            }
+            let bound_filter = filter
+                .map(|f| self.bind_condition(f, "FILTER", params))
+                .transpose()?;
+            let resolved = self.resolve_window_over(over)?;
+            let mut partition_by = Vec::with_capacity(resolved.partition_by.len());
+            for p in &resolved.partition_by {
+                partition_by.push(self.bind_expr_inner(p, params)?);
+            }
+            let mut order_by = Vec::with_capacity(resolved.order_by.len());
+            for (oe, ord) in &resolved.order_by {
+                let be = self.bind_expr_inner(oe, params)?;
+                if self.mode == BindMode::Strict
+                    && be.describe_data_type().is_some_and(|dt| !dt.is_orderable())
+                {
+                    return Err(invalid("ORDER BY on Json"));
+                }
+                order_by.push(BoundWindowOrder {
+                    expr: be,
+                    order: *ord,
+                });
+            }
+            let frame = resolved
+                .frame
+                .as_ref()
+                .map(|f| self.bind_window_frame(f, &order_by, params))
+                .transpose()?;
+            let ty = match win_func {
+                WindowFunc::RowNumber
+                | WindowFunc::Rank
+                | WindowFunc::DenseRank
+                | WindowFunc::Ntile => ExprType::Known(DataType::Int64),
+                WindowFunc::PercentRank | WindowFunc::CumeDist => {
+                    ExprType::Known(DataType::Float64)
+                }
+                WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+                    bound_args[0].expr_type()
+                }
+                WindowFunc::Lag | WindowFunc::Lead => {
+                    if let Some(def) = bound_args.get(2) {
+                        rizzdb_core::select_common_type_opt([
+                            bound_args[0].describe_data_type(),
+                            def.describe_data_type(),
+                        ])
+                        .map_or(bound_args[0].expr_type(), ExprType::Known)
+                    } else {
+                        bound_args[0].expr_type()
+                    }
+                }
+                WindowFunc::Agg(f) => ExprType::Known(agg_output_type(
+                    f,
+                    bound_args.first().and_then(TypedExpr::describe_data_type),
+                )),
+            };
+            Ok(TypedExpr::Window {
+                func: win_func,
+                args: bound_args,
+                filter: bound_filter.map(Box::new),
+                over: Box::new(BoundWindowSpec {
+                    partition_by,
+                    order_by,
+                    frame,
+                }),
+                ty,
+            })
+        })();
+        self.in_window = prev_in_window;
+        bound_res
+    }
+
+    fn resolve_window_over(&self, over: &SqlWindowOver) -> Result<SqlWindowSpec> {
+        match over {
+            SqlWindowOver::Named(name) => self.resolve_named_window(name, &mut Vec::new()),
+            SqlWindowOver::Inline(spec) => self.merge_window_spec(spec, &mut Vec::new()),
+        }
+    }
+
+    fn resolve_named_window(
+        &self,
+        name: &str,
+        visiting: &mut Vec<String>,
+    ) -> Result<SqlWindowSpec> {
+        if visiting.iter().any(|v| v == name) {
+            return Err(invalid(format!(
+                "circular reference in WINDOW definition {name:?}"
+            )));
+        }
+        let Some(spec) = self.window_defs.get(name) else {
+            return Err(invalid(format!("window {name:?} does not exist")));
+        };
+        visiting.push(name.to_owned());
+        let res = self.merge_window_spec(spec, visiting);
+        visiting.pop();
+        res
+    }
+
+    fn merge_window_spec(
+        &self,
+        spec: &SqlWindowSpec,
+        visiting: &mut Vec<String>,
+    ) -> Result<SqlWindowSpec> {
+        let Some(base_name) = &spec.base_window else {
+            return Ok(spec.clone());
+        };
+        let base = self.resolve_named_window(base_name, visiting)?;
+        if base.frame.is_some() {
+            return Err(invalid(format!(
+                "cannot copy window {base_name:?} because it has a frame clause"
+            )));
+        }
+        if !spec.partition_by.is_empty() {
+            return Err(invalid(format!(
+                "cannot override PARTITION BY clause of window {base_name:?}"
+            )));
+        }
+        if !base.order_by.is_empty() && !spec.order_by.is_empty() {
+            return Err(invalid(format!(
+                "cannot override ORDER BY clause of window {base_name:?}"
+            )));
+        }
+        Ok(SqlWindowSpec {
+            base_window: None,
+            partition_by: base.partition_by,
+            order_by: if spec.order_by.is_empty() {
+                base.order_by
+            } else {
+                spec.order_by.clone()
+            },
+            frame: spec.frame.clone(),
+        })
+    }
+
+    fn bind_window_frame(
+        &mut self,
+        frame: &SqlWindowFrame,
+        order_by: &[BoundWindowOrder],
+        params: &mut [Option<DataType>],
+    ) -> Result<WindowFrame> {
+        let mut bind_bound = |b: &SqlWindowFrameBound| -> Result<WindowFrameBound> {
+            Ok(match b {
+                SqlWindowFrameBound::UnboundedPreceding => WindowFrameBound::UnboundedPreceding,
+                SqlWindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
+                SqlWindowFrameBound::UnboundedFollowing => WindowFrameBound::UnboundedFollowing,
+                SqlWindowFrameBound::Preceding(e) => {
+                    let mut be = self.bind_expr_inner(e, params)?;
+                    if matches!(
+                        frame.units,
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups
+                    ) {
+                        param_as(&mut be, DataType::Int64, params);
+                    } else if order_by
+                        .first()
+                        .and_then(|o| o.expr.describe_data_type())
+                        .is_some_and(DataType::is_temporal)
+                    {
+                        param_as(&mut be, DataType::Text, params);
+                    } else if let Some(ord_dt) =
+                        order_by.first().and_then(|o| o.expr.describe_data_type())
+                    {
+                        param_as(&mut be, ord_dt, params);
+                    }
+                    WindowFrameBound::Preceding(Box::new(be))
+                }
+                SqlWindowFrameBound::Following(e) => {
+                    let mut be = self.bind_expr_inner(e, params)?;
+                    if matches!(
+                        frame.units,
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups
+                    ) {
+                        param_as(&mut be, DataType::Int64, params);
+                    } else if order_by
+                        .first()
+                        .and_then(|o| o.expr.describe_data_type())
+                        .is_some_and(DataType::is_temporal)
+                    {
+                        param_as(&mut be, DataType::Text, params);
+                    } else if let Some(ord_dt) =
+                        order_by.first().and_then(|o| o.expr.describe_data_type())
+                    {
+                        param_as(&mut be, ord_dt, params);
+                    }
+                    WindowFrameBound::Following(Box::new(be))
+                }
+            })
+        };
+        let start = bind_bound(&frame.start)?;
+        let end = bind_bound(&frame.end)?;
+        if matches!(start, WindowFrameBound::UnboundedFollowing) {
+            return Err(invalid("frame start cannot be UNBOUNDED FOLLOWING"));
+        }
+        if matches!(end, WindowFrameBound::UnboundedPreceding) {
+            return Err(invalid("frame end cannot be UNBOUNDED PRECEDING"));
+        }
+        if matches!(
+            (&start, &end),
+            (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_))
+                | (
+                    WindowFrameBound::Following(_),
+                    WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+                )
+        ) {
+            return Err(invalid(
+                "frame starting from FOLLOWING or CURRENT ROW cannot end before start",
+            ));
+        }
+        let has_offset = matches!(
+            start,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ) || matches!(
+            end,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        );
+        if has_offset && frame.units == WindowFrameUnits::Range && order_by.len() != 1 {
+            return Err(invalid(
+                "RANGE with offset PRECEDING/FOLLOWING requires precisely one ORDER BY column",
+            ));
+        }
+        if frame.units == WindowFrameUnits::Groups && order_by.is_empty() {
+            return Err(invalid("GROUPS mode requires an ORDER BY clause"));
+        }
+        Ok(WindowFrame {
+            units: frame.units,
+            start,
+            end,
         })
     }
 
@@ -3090,6 +3812,7 @@ fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -> ColName {
     match expr {
         SqlExpr::Column(c) => ColName::Strong(c.column.clone()),
         SqlExpr::Agg { func, .. } => ColName::Strong(func.name().to_owned()),
+        SqlExpr::Window(w) => ColName::Strong(w.func_name.to_ascii_lowercase()),
         SqlExpr::Exists { negated: false, .. } => ColName::Strong("exists".to_owned()),
         SqlExpr::ArraySubquery(_) => ColName::Strong("array".to_owned()),
         SqlExpr::ScalarSubquery(sub) => {

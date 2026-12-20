@@ -25,7 +25,33 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
             .saturating_add(estimate_str_bytes(&c.column)),
         SqlExpr::Literal(v) => rizzdb_core::query_memory::value_bytes(v),
         SqlExpr::Param(_) => 0,
-        SqlExpr::Agg { arg, .. } => arg.as_deref().map_or(0, estimate_expr_bytes),
+        SqlExpr::Agg { arg, filter, .. } => arg
+            .as_deref()
+            .map_or(0, estimate_expr_bytes)
+            .saturating_add(filter.as_deref().map_or(0, estimate_expr_bytes)),
+        SqlExpr::Window(w) => {
+            let mut b = std::mem::size_of::<crate::parser::SqlWindowCall>()
+                .saturating_add(estimate_str_bytes(&w.func_name))
+                .saturating_add(
+                    w.args
+                        .iter()
+                        .map(estimate_expr_bytes)
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(w.filter.as_deref().map_or(0, estimate_expr_bytes));
+            if let crate::parser::SqlWindowOver::Inline(spec) = &w.over {
+                b = b.saturating_add(
+                    spec.partition_by
+                        .iter()
+                        .map(estimate_expr_bytes)
+                        .fold(0usize, usize::saturating_add),
+                );
+                for (e, _) in &spec.order_by {
+                    b = b.saturating_add(estimate_expr_bytes(e));
+                }
+            }
+            b
+        }
         SqlExpr::Cmp(_, a, b)
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)

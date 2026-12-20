@@ -57,12 +57,14 @@ enum Count {
 }
 
 #[derive(Clone, Debug)]
-enum Source {
+pub(crate) enum Source {
     /// One empty row (`SELECT` without `FROM`).
     OneRow,
     Table(Box<TableSource>),
     /// The rows of an aggregation.
     Aggregate(Box<Aggregate>),
+    /// The rows of a window operator.
+    Window(Box<crate::window::Window>),
     /// The rows of joined tables, `WHERE` applied.
     Join(Box<JoinPlan>),
     /// The output rows of a derived table.
@@ -73,7 +75,7 @@ enum Source {
 }
 
 #[derive(Clone, Debug)]
-struct Union {
+pub(crate) struct Union {
     arms: Vec<crate::subquery::Statement>,
     /// Set operator and `ALL` flag for each arm after the first (`ops.len() + 1 == arms.len()`).
     ops: Vec<(rizzdb_sql::SetOp, bool)>,
@@ -82,7 +84,7 @@ struct Union {
 }
 
 #[derive(Clone, Debug)]
-struct TableSource {
+pub(crate) struct TableSource {
     table: TableId,
     def: Arc<TableDef>,
     /// The table's live columns, slot `i` reading `slots[i]`.
@@ -149,6 +151,9 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Se
     }
     if !s.ctes.is_empty() || !s.unions.is_empty() || !s.outer_refs.is_empty() {
         return None;
+    }
+    if crate::window::has_windows(s) {
+        return crate::window::plan(s, columns);
     }
     if aggregate::aggregates(s) {
         return plan_aggregate(s, columns);
@@ -455,7 +460,7 @@ fn plan_join(
 
 /// The plan of `source`'s rows through `filter`, `outputs`, `s`'s `DISTINCT`, `sort`,
 /// offset and limit.
-fn finish(
+pub(crate) fn finish(
     source: Source,
     s: &BoundSelect,
     columns: &[(String, DataType)],
@@ -572,6 +577,7 @@ pub(crate) fn covered(e: &TypedExpr) -> bool {
     let mut ok = true;
     walk(e, |n| match n {
         TypedExpr::Agg { .. }
+        | TypedExpr::Window { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
@@ -634,6 +640,7 @@ impl SelectPlan {
             .any(|e| calls_expr(e, names))
             || match &self.source {
                 Source::Aggregate(a) => a.calls(names),
+                Source::Window(w) => w.calls(names),
                 Source::Join(j) => j.calls(names),
                 Source::Derived(d) => d.calls(names),
                 Source::Union(u) => u.arms.iter().any(|p| p.calls(names)),
@@ -654,6 +661,7 @@ impl SelectPlan {
             }
             Source::OneRow => {}
             Source::Aggregate(a) => a.number_scans(next),
+            Source::Window(w) => w.number_scans(next),
             Source::Join(j) => j.number_scans(next),
             Source::Derived(d) => d.number_scans(next),
             Source::Union(u) => u.arms.iter_mut().for_each(|p| p.number_scans(next)),
@@ -669,6 +677,7 @@ impl SelectPlan {
             Source::Table(t) => Box::new(std::iter::once(t.table)),
             Source::OneRow => Box::new(std::iter::empty()),
             Source::Aggregate(a) => Box::new(a.tables()),
+            Source::Window(w) => Box::new(w.tables()),
             Source::Join(j) => Box::new(j.tables()),
             Source::Derived(d) => d.tables(),
             Source::Union(u) => {
@@ -1261,6 +1270,10 @@ impl SelectPlan {
                 filter(out);
                 return out.nest(|out| a.explain(env, storage, out));
             }
+            Source::Window(w) => {
+                filter(out);
+                return out.nest(|out| w.explain(env, storage, out));
+            }
             Source::Join(j) => {
                 filter(out);
                 return out.nest(|out| j.explain(env, storage, out));
@@ -1516,6 +1529,9 @@ impl SelectPlan {
             Source::Aggregate(a) => {
                 return Ok((Input::Derived(a.fold(*env, storage)?), false));
             }
+            Source::Window(w) => {
+                return Ok((Input::Derived(w.run(*env, storage)?), false));
+            }
         };
         let columns: &'a [ColumnId] = &t.columns;
         let mut target = Target {
@@ -1614,7 +1630,7 @@ impl SelectPlan {
 /// A read of primary-key points that is the whole statement: the filter only pins the
 /// single-column key, and the outputs are read columns.
 #[derive(Clone, Debug)]
-struct PointGet {
+pub(crate) struct PointGet {
     points: Points,
     /// The key's type.
     dt: DataType,

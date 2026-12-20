@@ -261,11 +261,105 @@ impl TypeCoercer {
                 ..
             } => Self::coerce_case(operand, branches, else_expr),
             TypedExpr::Func { name, args, .. } => Self::coerce_func(name, args),
-            TypedExpr::Agg { func, arg, .. } => {
+            TypedExpr::Agg {
+                func, arg, filter, ..
+            } => {
                 let arg = arg.map(|a| Box::new(Self::coerce_expr(*a)));
+                let filter = filter.map(|f| Box::new(Self::coerce_expr(*f)));
                 let ty =
                     agg_output_type(func, arg.as_deref().and_then(TypedExpr::describe_data_type));
-                TypedExpr::Agg { func, arg, ty }
+                TypedExpr::Agg {
+                    func,
+                    arg,
+                    filter,
+                    ty,
+                }
+            }
+            TypedExpr::Window {
+                func,
+                args,
+                filter,
+                mut over,
+                ..
+            } => {
+                let mut args: Vec<TypedExpr> = args.into_iter().map(Self::coerce_expr).collect();
+                let filter = filter.map(|f| Box::new(Self::coerce_expr(*f)));
+                over.partition_by = over
+                    .partition_by
+                    .into_iter()
+                    .map(Self::coerce_expr)
+                    .collect();
+                for o in &mut over.order_by {
+                    let e = std::mem::replace(
+                        &mut o.expr,
+                        TypedExpr::Literal(Value::Null, ExprType::Null),
+                    );
+                    o.expr = Self::coerce_expr(e);
+                }
+                if let Some(frame) = &mut over.frame {
+                    for b in [&mut frame.start, &mut frame.end] {
+                        match b {
+                            crate::ir::WindowFrameBound::Preceding(e)
+                            | crate::ir::WindowFrameBound::Following(e) => {
+                                let inner = std::mem::replace(
+                                    e.as_mut(),
+                                    TypedExpr::Literal(Value::Null, ExprType::Null),
+                                );
+                                **e = Self::coerce_expr(inner);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Unify value & default argument types for LAG/LEAD.
+                if matches!(
+                    func,
+                    crate::ir::WindowFunc::Lag | crate::ir::WindowFunc::Lead
+                ) && args.len() == 3
+                {
+                    let common = branches_common_type([&args[0], &args[2]].into_iter());
+                    if let ExprType::Known(common_dt) = common {
+                        for idx in [0usize, 2usize] {
+                            if branch_needs_cast(&args[idx], common_dt) {
+                                let inner = std::mem::replace(
+                                    &mut args[idx],
+                                    TypedExpr::Literal(Value::Null, ExprType::Null),
+                                );
+                                args[idx] = wrap_with_cast(inner, common_dt);
+                            }
+                        }
+                    }
+                }
+                let ty = match func {
+                    crate::ir::WindowFunc::RowNumber
+                    | crate::ir::WindowFunc::Rank
+                    | crate::ir::WindowFunc::DenseRank
+                    | crate::ir::WindowFunc::Ntile => ExprType::Known(DataType::Int64),
+                    crate::ir::WindowFunc::PercentRank | crate::ir::WindowFunc::CumeDist => {
+                        ExprType::Known(DataType::Float64)
+                    }
+                    crate::ir::WindowFunc::FirstValue
+                    | crate::ir::WindowFunc::LastValue
+                    | crate::ir::WindowFunc::NthValue => args[0].expr_type(),
+                    crate::ir::WindowFunc::Lag | crate::ir::WindowFunc::Lead => {
+                        if let Some(def) = args.get(2) {
+                            branches_common_type([&args[0], def].into_iter())
+                        } else {
+                            args[0].expr_type()
+                        }
+                    }
+                    crate::ir::WindowFunc::Agg(f) => ExprType::Known(agg_output_type(
+                        f,
+                        args.first().and_then(TypedExpr::describe_data_type),
+                    )),
+                };
+                TypedExpr::Window {
+                    func,
+                    args,
+                    filter,
+                    over,
+                    ty,
+                }
             }
             TypedExpr::Exists { subquery, negated } => Self::coerce_exists(subquery, negated),
             TypedExpr::InSubquery {

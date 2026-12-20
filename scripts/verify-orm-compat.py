@@ -123,13 +123,39 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
 
     with LiveServer(server_bin) as srv, tempfile.TemporaryDirectory(prefix="sqla-up-") as tmp:
         test_root = Path(tmp)
+        (test_root / "rizzdb_reqs.py").write_text(
+            "from sqlalchemy.testing import exclusions\n"
+            "from sqlalchemy.testing.requirements import SuiteRequirements\n"
+            "\n"
+            "\n"
+            "class Requirements(SuiteRequirements):\n"
+            "    @property\n"
+            "    def window_functions(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def window_range(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def window_range_numeric(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def window_range_non_numeric(self):\n"
+            "        return exclusions.open()\n",
+            encoding="utf-8",
+        )
         (test_root / "setup.cfg").write_text(
             "[sqla_testing]\n"
-            "requirement_cls = sqlalchemy.testing.requirements:SuiteRequirements\n"
+            "requirement_cls = rizzdb_reqs:Requirements\n"
             "profile_file = /dev/null\n",
             encoding="utf-8",
         )
         (test_root / "conftest.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
             "from sqlalchemy.dialects.postgresql import provision as pg_prov\n"
             "from sqlalchemy.testing.plugin.pytestplugin import *  # noqa: F401, F403\n"
             'pg_prov.post_configure_engine.for_db("postgresql")(\n'
@@ -144,7 +170,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         # - HasIndexTest, ComponentReflectionTest, CompositeKeyReflectionTest: `array_agg(... ORDER BY ...)` + `unnest` (`planned:ISS-bkqg`)
         # - InsertBehaviorTest, ReturningTest, Identity*, Sequence*, LastrowidTest: `SERIAL`/sequences/auto-increment (`planned:ISS-bkqg`)
         # - TableDDLTest, *Schema*: multi-schema `CREATE SCHEMA` (`non-goal:multi-schema`)
-        # - IntervalTest, EnumTest, ArrayTest, Time*Test, UuidTest, WindowFunctionTest: types/windows (`planned:ISS-bkqg`)
+        # - IntervalTest, EnumTest, ArrayTest, Time*Test, UuidTest: types (`planned:ISS-bkqg` / `planned:ISS-6bgk`)
         (test_root / "test_upstream.py").write_text(
             "from sqlalchemy.testing.suite import (  # noqa: F401\n"
             "    BinaryTest,\n"
@@ -179,6 +205,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "    UnicodeTextTest,\n"
             "    UnicodeVarcharTest,\n"
             "    ValuesExpressionTest,\n"
+            "    WindowFunctionTest,\n"
             ")\n",
             encoding="utf-8",
         )
@@ -226,7 +253,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             res.notes.append(f"pytest failed:\n{tail}")
         else:
             res.notes.append(
-                f"unmodified upstream sqlalchemy.testing.suite (32 classes; {len(deselect_reasons)} explicitly categorized deselects)"
+                f"unmodified upstream sqlalchemy.testing.suite (33 classes; {len(deselect_reasons)} explicitly categorized deselects)"
             )
     res.duration_s = time.monotonic() - t0
     return res

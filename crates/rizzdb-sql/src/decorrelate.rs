@@ -117,9 +117,18 @@ fn expr_min_outer_depth(expr: &TypedExpr, min_depth: u16) -> bool {
                     .is_some_and(|e| expr_min_outer_depth(e, min_depth))
         }
         TypedExpr::Func { args, .. } => args.iter().any(|a| expr_min_outer_depth(a, min_depth)),
-        TypedExpr::Agg { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|a| expr_min_outer_depth(a, min_depth)),
+        TypedExpr::Agg { arg, filter, .. } => {
+            arg.as_deref()
+                .is_some_and(|a| expr_min_outer_depth(a, min_depth))
+                || filter
+                    .as_deref()
+                    .is_some_and(|f| expr_min_outer_depth(f, min_depth))
+        }
+        TypedExpr::Window { .. } => {
+            let mut hit = false;
+            expr.for_each_child(|c| hit |= expr_min_outer_depth(c, min_depth));
+            hit
+        }
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery } => {
@@ -151,6 +160,7 @@ fn is_pure_outer_depth_1(expr: &TypedExpr) -> bool {
             TypedExpr::UnresolvedColumn(_)
             | TypedExpr::Param { .. }
             | TypedExpr::Agg { .. }
+            | TypedExpr::Window { .. }
             | TypedExpr::Exists { .. }
             | TypedExpr::InSubquery { .. }
             | TypedExpr::ScalarSubquery { .. }
@@ -194,6 +204,7 @@ fn is_pure_local_scalar(expr: &TypedExpr) -> bool {
         TypedExpr::UnresolvedColumn(_)
         | TypedExpr::Param { .. }
         | TypedExpr::Agg { .. }
+        | TypedExpr::Window { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
@@ -346,7 +357,7 @@ fn from_has_outer_refs(from: &BoundFrom) -> bool {
 
 fn expr_contains_agg(expr: &TypedExpr) -> bool {
     match expr {
-        TypedExpr::Agg { .. } => true,
+        TypedExpr::Agg { .. } | TypedExpr::Window { .. } => true,
         TypedExpr::Column(_)
         | TypedExpr::UnresolvedColumn(_)
         | TypedExpr::Literal(..)
@@ -532,7 +543,13 @@ pub fn try_decorrelate_scalar_agg(expr: &TypedExpr) -> Option<DecorrelatedScalar
     if subquery.projections.len() != 1 {
         return None;
     }
-    let TypedExpr::Agg { func, arg, ty } = &subquery.projections[0].expr else {
+    let TypedExpr::Agg {
+        func,
+        arg,
+        filter: None,
+        ty,
+    } = &subquery.projections[0].expr
+    else {
         return None;
     };
     if let Some(a) = arg.as_deref()

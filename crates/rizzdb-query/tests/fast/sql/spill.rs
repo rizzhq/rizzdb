@@ -638,3 +638,61 @@ fn recursive_cte_respects_memory_budget_and_cancellation() {
         "expected QueryCancelled, got {err:?}"
     );
 }
+
+#[test]
+fn window_operator_respects_memory_budget_and_cancellation() {
+    let vfs = Arc::new(SimVfs::new(0x71ad));
+    let engine = Engine::create(vfs, EngineConfig::default()).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE win_mem (id INT PRIMARY KEY, grp INT, payload TEXT NOT NULL)",
+    )
+    .expect("create win_mem");
+    let pad = "w".repeat(120);
+    let vals: Vec<String> = (0..3000_i64)
+        .map(|i| format!("({i}, {}, 'row-{i:04}-{pad}')", i % 10))
+        .collect();
+    insert_chunked(&engine, "win_mem", &vals);
+
+    let prep = prepare_sql(
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id), SUM(id) OVER (PARTITION BY grp) FROM win_mem",
+    )
+    .unwrap();
+
+    // Tight pool rejects excessive window buffering without leaking reservations.
+    let tight_pool = Arc::new(QueryMemoryPool::new(64 * 1024));
+    let st = Arc::new(Statement::new().metered(Some(&tight_pool)));
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("window operator over 3000 wide rows should hit 64 KiB budget");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert_eq!(tight_pool.used(), 0, "window operator leaked memory");
+
+    // Pre-cancelled statement aborts cooperatively.
+    let cancel = Arc::new(AtomicBool::new(true));
+    let st_cancel = Arc::new(Statement::new().with_cancel_flag(cancel));
+    let ro = engine.begin_read_only();
+    let err = st_cancel
+        .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("cancelled window query should abort");
+    drop(ro);
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+
+    // Sufficient budget succeeds cleanly and releases all reservations.
+    let ok_pool = Arc::new(QueryMemoryPool::new(16 * 1024 * 1024));
+    let (rows, _, _) = stream_under_pool(
+        &engine,
+        &ok_pool,
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) FROM win_mem ORDER BY id LIMIT 5",
+    );
+    assert_eq!(rows.len(), 5);
+    assert_eq!(ok_pool.used(), 0);
+}
