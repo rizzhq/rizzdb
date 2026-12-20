@@ -78,10 +78,13 @@ LIMIT 20;
 - **Per-table authoritative storage:** Choose `row` or `column` LSM storage per table at
   `CREATE TABLE`. Column-primary tables use typed per-chunk compression, zone maps, and parallel
   direct-run bulk loading; a table is stored once and never duplicated.
-- **PostgreSQL SQL & wire compatibility:** Exact 128-bit `DECIMAL`, constraints (`DEFAULT`, `CHECK`,
-  `UNIQUE`, `FOREIGN KEY`), `INSERT ... ON CONFLICT`, `RETURNING`, CTEs, correlated subqueries,
-  `COPY FROM STDIN`, pooler session commands, and transactional `pg_catalog` / `information_schema`
-  introspection ([docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)).
+- **PostgreSQL SQL & wire compatibility:** Exact 128-bit `DECIMAL`, native `ARRAY`s, `UUID`,
+  `TIMESTAMPTZ`, `SEQUENCE` / `SERIAL` / `IDENTITY`, constraints (`DEFAULT`, `CHECK`, `UNIQUE`,
+  `FOREIGN KEY`), `INSERT ... ON CONFLICT`, `RETURNING`, persisted `VIEW`s, user `SCHEMA`s +
+  `search_path`, `UNION`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE` CTEs, correlated subqueries,
+  window functions (`OVER`, `FILTER`), `COPY FROM STDIN` / `COPY TO STDOUT`, pooler session
+  commands, and transactional `pg_catalog` / `information_schema` introspection
+  ([docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)).
 - **Built-in search, facets, and JSON:**
   - **Ordered indexes** (`ASC`/`DESC`, `UNIQUE`, online background builds, `ORDER BY ... LIMIT`
     pushdown).

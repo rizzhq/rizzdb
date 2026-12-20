@@ -122,6 +122,14 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         return res
 
     with LiveServer(server_bin) as srv, tempfile.TemporaryDirectory(prefix="sqla-up-") as tmp:
+        import psycopg
+
+        with psycopg.connect(
+            f"postgresql://rizzdb@127.0.0.1:{srv.port}/rizzdb", autocommit=True
+        ) as setup_conn:
+            setup_conn.execute("CREATE SCHEMA test_schema")
+            setup_conn.execute("CREATE SCHEMA test_schema_2")
+
         test_root = Path(tmp)
         (test_root / "rizzdb_reqs.py").write_text(
             "from sqlalchemy.testing import exclusions\n"
@@ -151,7 +159,35 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "\n"
             "    @property\n"
             "    def schemas(self):\n"
-            "        return exclusions.closed()\n",
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def sequences(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def sequences_optional(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def reflects_pk_names(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def identity_columns(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def identity_columns_standard(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def uuid_data_type(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def datetime_timezone(self):\n"
+            "        return exclusions.open()\n",
             encoding="utf-8",
         )
         (test_root / "setup.cfg").write_text(
@@ -172,52 +208,67 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             encoding="utf-8",
         )
         # Unmodified upstream `sqlalchemy.testing.suite` classes verified against RizzDB
-        # (including keyless tables per ADR-0059 and exact NUMERIC per ADR-0026).
+        # (including keyless tables per ADR-0059, exact NUMERIC per ADR-0026, native UUID/TIMESTAMPTZ,
+        # persistent schemas/search_path, and persistent sequences/SERIAL/IDENTITY).
         # Excluded upstream classes have documented causes:
         # - HasTableTest, QuotedNameArgumentTest: temporary tables / quoted reflection
-        # - ComponentReflectionTest: expression indexes, comments, schemas, views
-        # - InsertBehaviorTest, ReturningTest, Identity*, Sequence*, LastrowidTest: `SERIAL`/sequences (`planned:ISS-6bgk`)
-        # - TableDDLTest, *Schema*: multi-schema `CREATE SCHEMA` (`planned:ISS-6bgk`)
-        # - IntervalTest, EnumTest, Time*Test, UuidTest, DateTimeTZTest: types (`planned:ISS-6bgk`)
+        # - ComponentReflectionTest: expression indexes, comments, view reflection details
+        # - IntervalTest, EnumTest, Time*Test: unimplemented PostgreSQL types
+        upstream_classes = [
+            "ArrayTest",
+            "BinaryTest",
+            "BooleanTest",
+            "CTETest",
+            "CompositeKeyReflectionTest",
+            "CompoundSelectTest",
+            "DateTest",
+            "DateTimeMicrosecondsTest",
+            "DateTimeTZTest",
+            "DateTimeTest",
+            "DifficultParametersTest",
+            "EscapingTest",
+            "ExceptionTest",
+            "ExistsTest",
+            "ExpandingBoundInTest",
+            "FetchLimitOffsetTest",
+            "HasIndexTest",
+            "HasSequenceTest",
+            "IdentityAutoincrementTest",
+            "IdentityColumnTest",
+            "IdentityReflectionTest",
+            "InsertBehaviorTest",
+            "IntegerTest",
+            "IsOrIsNotDistinctFromTest",
+            "JSONTest",
+            "JoinTest",
+            "LastrowidTest",
+            "LikeFunctionsTest",
+            "NativeUUIDTest",
+            "NormalizedNameTest",
+            "NumericTest",
+            "OrderByLabelTest",
+            "PingTest",
+            "PostCompileParamsTest",
+            "ReturningTest",
+            "RowCountTest",
+            "RowFetchTest",
+            "SameNamedSchemaTableTest",
+            "SequenceCompilerTest",
+            "SequenceTest",
+            "SimpleUpdateDeleteTest",
+            "StringTest",
+            "TableDDLTest",
+            "TextTest",
+            "TrueDivTest",
+            "UnicodeTextTest",
+            "UnicodeVarcharTest",
+            "UuidTest",
+            "ValuesExpressionTest",
+            "WindowFunctionTest",
+        ]
+        imports_body = "".join(f"    {cls},\n" for cls in upstream_classes)
         (test_root / "test_upstream.py").write_text(
-            "from sqlalchemy.testing.suite import (  # noqa: F401\n"
-            "    ArrayTest,\n"
-            "    BinaryTest,\n"
-            "    BooleanTest,\n"
-            "    CTETest,\n"
-            "    CompositeKeyReflectionTest,\n"
-            "    CompoundSelectTest,\n"
-            "    DateTest,\n"
-            "    DateTimeMicrosecondsTest,\n"
-            "    DateTimeTest,\n"
-            "    DifficultParametersTest,\n"
-            "    EscapingTest,\n"
-            "    ExceptionTest,\n"
-            "    ExistsTest,\n"
-            "    ExpandingBoundInTest,\n"
-            "    FetchLimitOffsetTest,\n"
-            "    HasIndexTest,\n"
-            "    IntegerTest,\n"
-            "    IsOrIsNotDistinctFromTest,\n"
-            "    JSONTest,\n"
-            "    JoinTest,\n"
-            "    LikeFunctionsTest,\n"
-            "    NormalizedNameTest,\n"
-            "    NumericTest,\n"
-            "    OrderByLabelTest,\n"
-            "    PingTest,\n"
-            "    PostCompileParamsTest,\n"
-            "    RowCountTest,\n"
-            "    RowFetchTest,\n"
-            "    SimpleUpdateDeleteTest,\n"
-            "    StringTest,\n"
-            "    TextTest,\n"
-            "    TrueDivTest,\n"
-            "    UnicodeTextTest,\n"
-            "    UnicodeVarcharTest,\n"
-            "    ValuesExpressionTest,\n"
-            "    WindowFunctionTest,\n"
-            ")\n",
+            f"from sqlalchemy.testing.suite import (  # noqa: F401\n{imports_body})\n",
             encoding="utf-8",
         )
         # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:ISS-XXXX`).
@@ -243,7 +294,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             cwd=str(test_root),
             text=True,
             capture_output=True,
-            timeout=120,
+            timeout=180,
             check=False,
         )
         out = proc.stdout + "\n" + proc.stderr
@@ -264,7 +315,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             res.notes.append(f"pytest failed:\n{tail}")
         else:
             res.notes.append(
-                f"unmodified upstream sqlalchemy.testing.suite (33 classes; {len(deselect_reasons)} explicitly categorized deselects)"
+                f"unmodified upstream sqlalchemy.testing.suite ({len(upstream_classes)} classes; {len(deselect_reasons)} explicitly categorized deselects)"
             )
     res.duration_s = time.monotonic() - t0
     return res

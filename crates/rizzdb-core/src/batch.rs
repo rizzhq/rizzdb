@@ -1246,7 +1246,7 @@ impl ValueRange {
     pub fn matches_physical(&self, t: DataType, p: Physical<'_>) -> bool {
         match (t, p) {
             (_, Physical::Null) => false,
-            (DataType::Text | DataType::Array(_), Physical::Text(s)) => {
+            (DataType::Text | DataType::Uuid | DataType::Array(_), Physical::Text(s)) => {
                 let above = match &self.lower {
                     Bound::Unbounded => true,
                     Bound::Included(Value::Text(l)) => s >= l.as_ref(),

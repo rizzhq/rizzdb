@@ -1178,6 +1178,157 @@ impl<'e> Txn<'e> {
             .live_views(self.effective_catalog_version())
     }
 
+    /// Whether schema `name` (ASCII case-insensitive; `"public"` is always present) exists in
+    /// the transaction's effective catalog.
+    pub fn schema_exists(&self, name: &str) -> bool {
+        self.catalog_view()
+            .catalog
+            .schema_exists(self.effective_catalog_version(), name)
+    }
+
+    /// All live user-created schema names (excluding implicit `"public"`) in the transaction's
+    /// effective catalog.
+    pub fn live_schemas(&self) -> Vec<String> {
+        self.catalog_view()
+            .catalog
+            .live_schemas(self.effective_catalog_version())
+    }
+
+    /// Resolves a live persisted SQL sequence by canonical key (ASCII case-insensitive) in the
+    /// transaction's effective catalog, reflecting any uncommitted advances in this transaction.
+    pub fn sequence_def(&self, name: &str) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(s) = self.staged_ddl.as_deref()
+            && let Ok(guard) = s.staged_seq_overrides.lock()
+            && let Some(def) = guard.get(&key)
+        {
+            return Some(Arc::new(def.clone()));
+        }
+        self.catalog_view()
+            .catalog
+            .sequence_by_name(self.effective_catalog_version(), name)
+            .cloned()
+    }
+
+    /// All live (not dropped) persisted SQL sequences in the transaction's effective catalog.
+    pub fn live_sequences(&self) -> Vec<Arc<rizzdb_core::SequenceDef>> {
+        let mut seqs = self
+            .catalog_view()
+            .catalog
+            .live_sequences(self.effective_catalog_version());
+        if let Some(s) = self.staged_ddl.as_deref()
+            && let Ok(guard) = s.staged_seq_overrides.lock()
+            && !guard.is_empty()
+        {
+            for seq in &mut seqs {
+                if let Some(updated) = guard.get(&seq.name.to_ascii_lowercase()) {
+                    *seq = Arc::new(updated.clone());
+                }
+            }
+        }
+        seqs
+    }
+
+    /// Advances sequence `name` (`nextval`). For uncommitted sequences staged in this transaction,
+    /// advances in the transaction's overlay; for committed sequences, commits durably outside
+    /// this transaction so rolled-back transactions keep the sequence advanced (PostgreSQL
+    /// non-transactional `nextval` semantics).
+    pub fn advance_sequence(&self, name: &str) -> Result<i64> {
+        self.enter()?;
+        self.mutate_sequence(name, rizzdb_core::SequenceDef::advance)
+    }
+
+    /// Sets sequence `name` to `(value, is_called)` (`setval`). Uses the same transactional /
+    /// non-transactional split as [`Self::advance_sequence`].
+    pub fn set_sequence_value(&self, name: &str, value: i64, is_called: bool) -> Result<i64> {
+        self.enter()?;
+        self.mutate_sequence(name, |def| def.set_value(value, is_called))
+    }
+
+    fn mutate_sequence(
+        &self,
+        name: &str,
+        mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
+    ) -> Result<i64> {
+        let key = name.to_ascii_lowercase();
+        if let Some(s) = self.staged_ddl.as_deref() {
+            let staged_touched = s.ops.iter().any(|op| match op {
+                rizzdb_log::CatalogChange::CreateSequence(d)
+                | rizzdb_log::CatalogChange::AlterSequence(d) => d.name.eq_ignore_ascii_case(&key),
+                rizzdb_log::CatalogChange::DropSequence { name: n } => n.eq_ignore_ascii_case(&key),
+                _ => false,
+            });
+            if staged_touched {
+                let mut guard = s
+                    .staged_seq_overrides
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut def = if let Some(d) = guard.get(&key) {
+                    d.clone()
+                } else {
+                    let cur = s
+                        .overlay
+                        .catalog
+                        .sequence_by_name(s.version, name)
+                        .ok_or_else(|| Error::UnknownTableName {
+                            name: name.to_owned(),
+                        })?;
+                    (**cur).clone()
+                };
+                let val = mutate(&mut def)?;
+                guard.insert(key, def);
+                return Ok(val);
+            }
+        }
+        // Validate visibility in current snapshot before advancing live sequence.
+        if self.sequence_def(name).is_none() {
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        self.engine.mutate_sequence_durable(name, mutate)
+    }
+
+    /// Returns a `'static + Send + Sync` handle capable of executing `nextval` and `setval`
+    /// against this transaction's effective catalog (handling both committed sequences
+    /// non-transactionally and uncommitted sequences staged in this transaction).
+    pub fn sequence_accessor(&self) -> SequenceAccessor {
+        let staged = self.staged_ddl.as_deref().map(|s| {
+            let mut staged_defs = std::collections::BTreeMap::new();
+            let mut staged_drops = std::collections::BTreeSet::new();
+            for op in &s.ops {
+                match op {
+                    rizzdb_log::CatalogChange::CreateSequence(d)
+                    | rizzdb_log::CatalogChange::AlterSequence(d) => {
+                        let k = d.name.to_ascii_lowercase();
+                        staged_drops.remove(&k);
+                        staged_defs.insert(k, d.clone());
+                    }
+                    rizzdb_log::CatalogChange::DropSequence { name } => {
+                        let k = name.to_ascii_lowercase();
+                        staged_defs.remove(&k);
+                        staged_drops.insert(k);
+                    }
+                    _ => {}
+                }
+            }
+            StagedSeqAccessor {
+                staged_defs,
+                staged_drops,
+                overrides: std::sync::Arc::clone(&s.staged_seq_overrides),
+            }
+        });
+        SequenceAccessor {
+            engine: self.engine.tasks.weak.clone(),
+            visible_sequences: self
+                .live_sequences()
+                .into_iter()
+                .map(|s| s.name.to_ascii_lowercase())
+                .collect(),
+            staged,
+        }
+    }
+
     /// Whether any live table in the transaction's effective catalog passes `f`, without
     /// copying the definitions.
     pub fn any_live_table(&self, f: impl FnMut(&rizzdb_core::TableDef) -> bool) -> bool {
@@ -1519,5 +1670,71 @@ impl Conformer {
             return rows;
         }
         rows.into_iter().map(|(id, r)| (id, self.row(r))).collect()
+    }
+}
+
+#[derive(Clone)]
+struct StagedSeqAccessor {
+    staged_defs: std::collections::BTreeMap<String, rizzdb_core::SequenceDef>,
+    staged_drops: std::collections::BTreeSet<String>,
+    overrides: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, rizzdb_core::SequenceDef>>,
+    >,
+}
+
+/// `'static + Send + Sync` handle for evaluating `nextval` / `setval` from query execution or
+/// `DEFAULT` evaluation against a transaction's effective catalog.
+#[derive(Clone)]
+pub struct SequenceAccessor {
+    engine: std::sync::Weak<EngineInner>,
+    visible_sequences: std::collections::BTreeSet<String>,
+    staged: Option<StagedSeqAccessor>,
+}
+
+impl SequenceAccessor {
+    /// Returns whether canonical sequence key `name` (ASCII case-insensitive) exists in the
+    /// transaction's effective catalog.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.visible_sequences.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Advances sequence `name` (`nextval`).
+    pub fn advance(&self, name: &str) -> Result<i64> {
+        self.mutate(name, rizzdb_core::SequenceDef::advance)
+    }
+
+    /// Sets sequence `name` to `(value, is_called)` (`setval`).
+    pub fn set_value(&self, name: &str, value: i64, is_called: bool) -> Result<i64> {
+        self.mutate(name, |def| def.set_value(value, is_called))
+    }
+
+    fn mutate(
+        &self,
+        name: &str,
+        mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
+    ) -> Result<i64> {
+        let key = name.to_ascii_lowercase();
+        if let Some(st) = &self.staged {
+            if st.staged_drops.contains(&key) {
+                return Err(Error::UnknownTableName {
+                    name: name.to_owned(),
+                });
+            }
+            if let Some(base_def) = st.staged_defs.get(&key) {
+                let mut guard = st.overrides.lock().unwrap_or_else(|e| e.into_inner());
+                let mut def = guard.get(&key).cloned().unwrap_or_else(|| base_def.clone());
+                let val = mutate(&mut def)?;
+                guard.insert(key, def);
+                return Ok(val);
+            }
+        }
+        if !self.visible_sequences.contains(&key) {
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        let engine = self.engine.upgrade().ok_or(Error::Closed)?;
+        engine.mutate_sequence_durable(name, mutate)
     }
 }

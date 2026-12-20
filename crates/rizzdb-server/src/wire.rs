@@ -1033,6 +1033,30 @@ pub(crate) fn write_copy_in_response(stream: &mut impl Write, num_cols: usize) -
     write_msg(stream, b'G', &buf)
 }
 
+pub(crate) fn write_copy_out_response(stream: &mut impl Write, num_cols: usize) -> io::Result<()> {
+    let count = i16::try_from(num_cols).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("COPY column count {num_cols} exceeds wire limit"),
+        )
+    })?;
+    let mut buf = Vec::with_capacity(3 + 2 * num_cols);
+    buf.push(0u8); // overall format: 0 = text
+    buf.extend_from_slice(&count.to_be_bytes());
+    for _ in 0..num_cols {
+        buf.extend_from_slice(&0_i16.to_be_bytes()); // text format per column
+    }
+    write_msg(stream, b'H', &buf)
+}
+
+pub(crate) fn write_copy_data(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    write_msg(stream, b'd', data)
+}
+
+pub(crate) fn write_copy_done(stream: &mut impl Write) -> io::Result<()> {
+    write_msg(stream, b'c', &[])
+}
+
 pub(crate) fn write_command_complete(stream: &mut impl Write, tag: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(tag.len() + 1);
     buf.extend_from_slice(tag.as_bytes());
@@ -1147,7 +1171,7 @@ pub(crate) fn write_row_view(
         let len_at = scratch.len();
         scratch.extend_from_slice(&0_i32.to_be_bytes());
         let present = if fmt == 0 {
-            val.write_pg_text(scratch)
+            row.column_type(idx).write_pg_text_value(&val, scratch)
         } else {
             row.column_type(idx).write_pg_binary_value(&val, scratch)
         };
@@ -1214,8 +1238,27 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
                 "42P03"
             } else if message.starts_with("bind message ") {
                 "08P01"
-            } else if message.ends_with(" cannot be run") {
+            } else if message.ends_with(" cannot be run")
+                || message.contains("currval of sequence")
+                || message.contains("lastval is not yet defined")
+            {
                 "55000"
+            } else if message.starts_with("schema ") && message.ends_with(" already exists") {
+                "42P06"
+            } else if message.starts_with("schema ") && message.ends_with(" does not exist")
+                || message == "no schema has been selected to create in"
+            {
+                "3F000"
+            } else if message.starts_with("cannot drop schema ")
+                || message.starts_with("cannot drop view ")
+            {
+                "2BP01"
+            } else if message.ends_with(" is not a sequence") {
+                "42809"
+            } else if message.starts_with("cannot insert a non-DEFAULT value into column")
+                || message.ends_with(" can only be updated to DEFAULT")
+            {
+                "428C9"
             } else {
                 "42601"
             }

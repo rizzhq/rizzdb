@@ -10,7 +10,8 @@ use crate::ir::{JoinKind, SetOp};
 use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
 pub(crate) use crate::utility::{
-    AlterTableOp, CreateIndex, CreateTable, CreateView, ParsedForeignKey, Utility,
+    AlterSequence, AlterTableOp, AutoSequenceCol, CreateIndex, CreateSequence, CreateTable,
+    CreateView, ParsedForeignKey, SequenceOptions, Utility,
 };
 
 /// The operands of an associative operator (`AND`, `OR`, the equalities of an `IN` list), in
@@ -88,6 +89,15 @@ fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
     }
 }
 
+/// `INSERT ... OVERRIDING {SYSTEM | USER} VALUE` modifier for identity columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverridingKind {
+    /// `OVERRIDING SYSTEM VALUE` (allow explicit values for `GENERATED ALWAYS` identity columns).
+    System,
+    /// `OVERRIDING USER VALUE` (ignore explicit values and generate identity values).
+    User,
+}
+
 /// A parsed SQL statement.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Statement {
@@ -102,12 +112,14 @@ pub(crate) enum Statement {
         /// The explained query.
         query: SelectStmt,
     },
-    /// `INSERT INTO table [(cols)] (VALUES ... | SELECT ...) [ON CONFLICT ...] [RETURNING ...]`
+    /// `INSERT INTO table [(cols)] [OVERRIDING {SYSTEM|USER} VALUE] (VALUES ... | SELECT ...) [ON CONFLICT ...] [RETURNING ...]`
     Insert {
         /// Target table name.
         table: String,
         /// Optional explicit column list.
         columns: Option<Vec<String>>,
+        /// Optional `OVERRIDING SYSTEM VALUE` / `OVERRIDING USER VALUE` modifier.
+        overriding: Option<OverridingKind>,
         /// Row source (`VALUES` or `SELECT`).
         source: InsertSource,
         /// Optional `ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...` clause.
@@ -1097,10 +1109,10 @@ impl<'a> Parser<'a> {
     fn parse_col_ref(&mut self) -> Result<ColRef> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
-            let col = self.parse_ident()?;
+            let second = self.parse_ident()?;
             Ok(ColRef {
                 table: Some(first),
-                column: col,
+                column: second,
             })
         } else {
             Ok(ColRef {
@@ -1905,7 +1917,28 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let source = if self.eat_kw("VALUES") {
+        let overriding = if self.eat_kw("OVERRIDING") {
+            let kind = if self.eat_kw("SYSTEM") {
+                OverridingKind::System
+            } else if self.eat_kw("USER") {
+                OverridingKind::User
+            } else {
+                return Err(self.err("expected SYSTEM or USER after OVERRIDING"));
+            };
+            self.expect_kw("VALUE")?;
+            Some(kind)
+        } else {
+            None
+        };
+        let mut columns = columns;
+        let source = if self.eat_kw("DEFAULT") {
+            self.expect_kw("VALUES")?;
+            if columns.is_some() {
+                return Err(self.err("INSERT ... DEFAULT VALUES cannot specify a column list"));
+            }
+            columns = Some(Vec::new());
+            InsertSource::Values(vec![Vec::new()])
+        } else if self.eat_kw("VALUES") {
             let mut rows = Vec::new();
             loop {
                 self.bump_nodes(1)?;
@@ -1928,7 +1961,7 @@ impl<'a> Parser<'a> {
             InsertSource::Select(Box::new(self.parse_select()?))
         } else {
             return Err(self.err(format!(
-                "expected VALUES or SELECT in INSERT, found {:?}",
+                "expected VALUES, DEFAULT VALUES, or SELECT in INSERT, found {:?}",
                 self.peek()
             )));
         };
@@ -1945,6 +1978,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::Insert {
             table,
             columns,
+            overriding,
             source,
             on_conflict,
             returning,
@@ -2147,6 +2181,26 @@ impl<'a> Parser<'a> {
         if or_replace {
             return Err(self.err("OR REPLACE is only supported for VIEW"));
         }
+        if self.eat_kw("SCHEMA") {
+            let if_not_exists = if self.eat_kw("IF") {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_ident()?;
+            if self.eat_kw("AUTHORIZATION") {
+                let _ = self.parse_ident()?;
+            }
+            return Ok(Statement::Utility(Utility::CreateSchema {
+                name,
+                if_not_exists,
+            }));
+        }
+        if self.eat_kw("SEQUENCE") {
+            return self.parse_create_sequence();
+        }
         if self.eat_kw("TABLE") {
             let if_not_exists = if self.eat_kw("IF") {
                 self.expect_kw("NOT")?;
@@ -2165,6 +2219,7 @@ impl<'a> Parser<'a> {
             let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
             let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
             let mut type_bounds: Vec<(String, ColumnTypeBound)> = Vec::new();
+            let mut auto_sequences: Vec<AutoSequenceCol> = Vec::new();
             let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut constraint_count = 0usize;
             loop {
@@ -2246,12 +2301,28 @@ impl<'a> Parser<'a> {
                     if !seen_cols.insert(col_name.clone()) {
                         return Err(self.err(format!("duplicate column name {col_name:?}")));
                     }
+                    let is_serial = matches!(
+                        self.peek(),
+                        Some(Token::Ident(s))
+                            if s.eq_ignore_ascii_case("SERIAL")
+                                || s.eq_ignore_ascii_case("BIGSERIAL")
+                                || s.eq_ignore_ascii_case("SMALLSERIAL")
+                    );
                     let (data_type, bound) = self.parse_column_data_type_with_bound()?;
                     if let Some(b) = bound {
                         type_bounds.push((col_name.clone(), b));
                     }
-                    let mut nullable = true;
+                    let mut nullable = !is_serial;
                     let mut has_default = false;
+                    let mut has_identity = false;
+                    if is_serial {
+                        auto_sequences.push(AutoSequenceCol {
+                            column: col_name.clone(),
+                            data_type,
+                            identity: None,
+                            options: SequenceOptions::default(),
+                        });
+                    }
                     loop {
                         self.bump_nodes(1)?;
                         let col_constraint_name = if self.eat_kw("CONSTRAINT") {
@@ -2287,10 +2358,41 @@ impl<'a> Parser<'a> {
                                 col_constraint_name,
                                 vec![col_name.clone()],
                             )?);
-                        } else if self.eat_kw("DEFAULT") {
-                            if has_default {
+                        } else if self.eat_kw("GENERATED") {
+                            if has_default || has_identity || is_serial {
                                 return Err(self.err(format!(
-                                    "column {col_name:?} has multiple DEFAULT clauses"
+                                    "column {col_name:?} cannot combine DEFAULT/SERIAL with GENERATED AS IDENTITY"
+                                )));
+                            }
+                            let kind = if self.eat_kw("ALWAYS") {
+                                rizzdb_core::IdentityKind::Always
+                            } else if self.eat_kw("BY") {
+                                self.expect_kw("DEFAULT")?;
+                                rizzdb_core::IdentityKind::ByDefault
+                            } else {
+                                return Err(
+                                    self.err("expected ALWAYS or BY DEFAULT after GENERATED")
+                                );
+                            };
+                            self.expect_kw("AS")?;
+                            self.expect_kw("IDENTITY")?;
+                            let mut seq_opts = SequenceOptions::default();
+                            if self.consume_if(&Token::LParen) {
+                                seq_opts = self.parse_sequence_options(false)?;
+                                self.expect(&Token::RParen)?;
+                            }
+                            nullable = false;
+                            has_identity = true;
+                            auto_sequences.push(AutoSequenceCol {
+                                column: col_name.clone(),
+                                data_type,
+                                identity: Some(kind),
+                                options: seq_opts,
+                            });
+                        } else if self.eat_kw("DEFAULT") {
+                            if has_default || has_identity {
+                                return Err(self.err(format!(
+                                    "column {col_name:?} has multiple DEFAULT/IDENTITY clauses"
                                 )));
                             }
                             let start = self.pos;
@@ -2382,6 +2484,7 @@ impl<'a> Parser<'a> {
                 unique_constraints,
                 foreign_keys,
                 type_bounds,
+                auto_sequences,
             })));
         }
         let unique = self.eat_kw("UNIQUE");
@@ -2573,6 +2676,7 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_table_name()?;
+            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
             return Ok(Statement::Utility(Utility::DropTable { name, if_exists }));
         }
         if self.eat_kw("VIEW") {
@@ -2601,12 +2705,199 @@ impl<'a> Parser<'a> {
                 cascade,
             }));
         }
+        if self.eat_kw("SCHEMA") {
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut names = Vec::new();
+            loop {
+                names.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
+            return Ok(Statement::Utility(Utility::DropSchema {
+                names,
+                if_exists,
+                cascade,
+            }));
+        }
+        if self.eat_kw("SEQUENCE") {
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut names = Vec::new();
+            loop {
+                names.push(self.parse_table_name()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
+            return Ok(Statement::Utility(Utility::DropSequence {
+                names,
+                if_exists,
+                cascade,
+            }));
+        }
         Err(Error::Unsupported {
             message: format!("DROP {:?} is not supported yet", self.peek()),
         })
     }
 
+    #[inline(never)]
+    fn parse_create_sequence(&mut self) -> Result<Statement> {
+        let if_not_exists = if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_table_name()?;
+        let options = self.parse_sequence_options(false)?;
+        Ok(Statement::Utility(Utility::CreateSequence(
+            CreateSequence {
+                name,
+                if_not_exists,
+                options,
+            },
+        )))
+    }
+
+    #[inline(never)]
+    fn parse_signed_i64(&mut self, label: &str) -> Result<i64> {
+        let neg = self.consume_if(&Token::Minus);
+        if !neg {
+            let _ = self.consume_if(&Token::Plus);
+        }
+        match self.bump() {
+            Some(Token::Int(v)) => {
+                if neg {
+                    if v == i64::MIN.unsigned_abs() {
+                        Ok(i64::MIN)
+                    } else {
+                        i64::try_from(v)
+                            .map(|n| -n)
+                            .map_err(|_| self.err(format!("{label} out of BIGINT range")))
+                    }
+                } else {
+                    i64::try_from(v).map_err(|_| self.err(format!("{label} out of BIGINT range")))
+                }
+            }
+            other => Err(self.err(format!("expected integer for {label}, found {other:?}"))),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_sequence_options(&mut self, allow_restart: bool) -> Result<SequenceOptions> {
+        let mut opts = SequenceOptions::default();
+        loop {
+            if self.eat_kw("AS") {
+                let dt = self.parse_data_type()?;
+                let _ = rizzdb_core::SequenceDef::type_limits(dt)?;
+                opts.data_type = Some(dt);
+            } else if self.eat_kw("INCREMENT") {
+                let _ = self.eat_kw("BY");
+                opts.increment = Some(self.parse_signed_i64("INCREMENT")?);
+            } else if self.eat_kw("MINVALUE") {
+                opts.min_value = Some(Some(self.parse_signed_i64("MINVALUE")?));
+            } else if self.eat_kw("NOMINVALUE") {
+                opts.min_value = Some(None);
+            } else if self.eat_kw("MAXVALUE") {
+                opts.max_value = Some(Some(self.parse_signed_i64("MAXVALUE")?));
+            } else if self.eat_kw("NOMAXVALUE") {
+                opts.max_value = Some(None);
+            } else if self.eat_kw("START") {
+                let _ = self.eat_kw("WITH");
+                opts.start_value = Some(self.parse_signed_i64("START")?);
+            } else if allow_restart && self.eat_kw("RESTART") {
+                let has_with = self.eat_kw("WITH");
+                if has_with
+                    || matches!(
+                        self.peek(),
+                        Some(Token::Int(_) | Token::Minus | Token::Plus)
+                    )
+                {
+                    opts.restart = Some(Some(self.parse_signed_i64("RESTART")?));
+                } else {
+                    opts.restart = Some(None);
+                }
+            } else if self.eat_kw("CACHE") {
+                opts.cache = Some(self.parse_signed_i64("CACHE")?);
+            } else if self.eat_kw("CYCLE") {
+                opts.cycle = Some(true);
+            } else if self.eat_kw("NOCYCLE") {
+                opts.cycle = Some(false);
+            } else if self.eat_kw("NO") {
+                if self.eat_kw("MINVALUE") {
+                    opts.min_value = Some(None);
+                } else if self.eat_kw("MAXVALUE") {
+                    opts.max_value = Some(None);
+                } else if self.eat_kw("CYCLE") {
+                    opts.cycle = Some(false);
+                } else {
+                    return Err(self.err(format!(
+                        "expected MINVALUE, MAXVALUE, or CYCLE after NO, found {:?}",
+                        self.peek()
+                    )));
+                }
+            } else if self.eat_kw("OWNED") {
+                self.expect_kw("BY")?;
+                if self.eat_kw("NONE") {
+                    opts.owned_by = Some(None);
+                } else {
+                    let first = self.parse_ident()?;
+                    self.expect(&Token::Dot)?;
+                    let second = self.parse_ident()?;
+                    if self.consume_if(&Token::Dot) {
+                        let col = self.parse_ident()?;
+                        let tbl = rizzdb_core::make_schema_key(&first, &second);
+                        opts.owned_by = Some(Some((tbl, col)));
+                    } else {
+                        opts.owned_by = Some(Some((first, second)));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(opts)
+    }
+
     fn parse_alter(&mut self) -> Result<Statement> {
+        if self.eat_kw("SEQUENCE") {
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_table_name()?;
+            let options = self.parse_sequence_options(true)?;
+            return Ok(Statement::Utility(Utility::AlterSequence(AlterSequence {
+                name,
+                if_exists,
+                options,
+            })));
+        }
         self.expect_kw("TABLE")?;
         let table = self.parse_table_name()?;
         if self.eat_kw("ADD") {
@@ -2674,7 +2965,18 @@ impl<'a> Parser<'a> {
     fn parse_truncate(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
         let table = self.parse_table_name()?;
-        Ok(Statement::Utility(Utility::Truncate { table }))
+        let mut restart_identity = false;
+        if self.eat_kw("RESTART") {
+            self.expect_kw("IDENTITY")?;
+            restart_identity = true;
+        } else if self.eat_kw("CONTINUE") {
+            self.expect_kw("IDENTITY")?;
+        }
+        let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+        Ok(Statement::Utility(Utility::Truncate {
+            table,
+            restart_identity,
+        }))
     }
 
     fn parse_compact(&mut self) -> Result<Statement> {
@@ -2766,13 +3068,29 @@ impl<'a> Parser<'a> {
         }
         if name.eq_ignore_ascii_case("TIMESTAMP") {
             let _ = self.parse_optional_type_len("timestamp")?;
-            if self.eat_kw("WITHOUT") || self.eat_kw("WITH") {
+            let with_tz = if self.eat_kw("WITH") {
                 self.expect_kw("TIME")?;
                 self.expect_kw("ZONE")?;
-            }
-            return DataType::from_sql_name("TIMESTAMP")
-                .map(|dt| (dt, None))
-                .ok_or_else(|| self.err("TIMESTAMP type unavailable"));
+                true
+            } else if self.eat_kw("WITHOUT") {
+                self.expect_kw("TIME")?;
+                self.expect_kw("ZONE")?;
+                false
+            } else {
+                false
+            };
+            return Ok((
+                if with_tz {
+                    DataType::Timestamptz
+                } else {
+                    DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP is a core type")
+                },
+                None,
+            ));
+        }
+        if name.eq_ignore_ascii_case("TIMESTAMPTZ") {
+            let _ = self.parse_optional_type_len("timestamp")?;
+            return Ok((DataType::Timestamptz, None));
         }
         if let Some(dt) = DataType::from_sql_name(&name) {
             return Ok((dt, None));
@@ -4527,16 +4845,17 @@ impl<'a> Parser<'a> {
             self.last_height = 1;
             return Ok(SqlExpr::Param(idx));
         }
-        if self.is_kw("TEXT") && matches!(self.peek_next(), Some(Token::Str(_))) {
-            self.pos += 1;
-            let Some(Token::Str(s)) = self.bump() else {
-                unreachable!()
-            };
-            self.last_height = 2;
-            return Ok(SqlExpr::Cast {
-                expr: Box::new(SqlExpr::Literal(Value::text(&s))),
-                target: rizzdb_core::CastTarget::scalar(DataType::Text),
-            });
+        if ((self.is_kw("TEXT") || self.is_kw("UUID") || self.is_kw("TIMESTAMPTZ"))
+            && matches!(self.peek_next(), Some(Token::Str(_))))
+            || (self.is_kw("TIMESTAMP")
+                && matches!(
+                    self.tokens.get(self.pos + 1),
+                    Some(Token::Ident(w))
+                        if w.eq_ignore_ascii_case("WITH") || w.eq_ignore_ascii_case("WITHOUT")
+                )
+                && matches!(self.tokens.get(self.pos + 4), Some(Token::Str(_))))
+        {
+            return self.parse_typed_string_literal();
         }
         if self.is_literal_start() {
             let val = self.parse_literal()?;
@@ -4558,6 +4877,37 @@ impl<'a> Parser<'a> {
             return self.parse_call_expr(name);
         }
         self.parse_column_primary()
+    }
+
+    #[inline(never)]
+    fn parse_typed_string_literal(&mut self) -> Result<SqlExpr> {
+        let dt = if self.is_kw("TIMESTAMP") {
+            self.pos += 1;
+            let with_tz = self.eat_kw("WITH");
+            if !with_tz {
+                self.expect_kw("WITHOUT")?;
+            }
+            self.expect_kw("TIME")?;
+            self.expect_kw("ZONE")?;
+            if with_tz {
+                DataType::Timestamptz
+            } else {
+                DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP is a core type")
+            }
+        } else {
+            let Some(Token::Ident(kw)) = self.bump() else {
+                unreachable!()
+            };
+            DataType::from_sql_name(&kw).expect("TEXT, UUID, or TIMESTAMPTZ")
+        };
+        let Some(Token::Str(s)) = self.bump() else {
+            return Err(self.err("expected string literal after type name"));
+        };
+        self.last_height = 2;
+        Ok(SqlExpr::Cast {
+            expr: Box::new(SqlExpr::Literal(Value::text(&s))),
+            target: rizzdb_core::CastTarget::scalar(dt),
+        })
     }
 
     fn try_take_decimal_text(&mut self) -> Option<String> {

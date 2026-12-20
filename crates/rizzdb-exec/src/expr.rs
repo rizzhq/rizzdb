@@ -124,6 +124,18 @@ pub fn eval_row(
             .ok_or_else(|| invalid(format!("no value for parameter ${index}"))),
         TypedExpr::Cast { expr, target } => {
             let v = eval_row(expr, row, outer_rows, env)?;
+            if expr.describe_data_type() == Some(DataType::Timestamptz)
+                && matches!(
+                    target,
+                    CastTarget::Scalar {
+                        data_type: DataType::Text,
+                        ..
+                    }
+                )
+                && let Some(tz) = v.format_pg_tz_str()
+            {
+                return cast(Value::text(&tz), target, env.rc);
+            }
             cast(v, target, env.rc)
         }
         TypedExpr::Neg { expr, .. } => match eval_row(expr, row, outer_rows, env)? {
@@ -315,6 +327,16 @@ pub fn eval_row(
                     )
                 })?;
                 return Ok(Value::text(&parsed.format_pg_text()));
+            }
+            if name == "PG_ARRAY"
+                && ty.as_data_type()
+                    == Some(DataType::Array(rizzdb_core::ArrayElemType::Timestamptz))
+            {
+                for v in &mut vals {
+                    if let Some(tz) = v.format_pg_tz_str() {
+                        *v = Value::text(&tz);
+                    }
+                }
             }
             if name == "PG_ARRAY_INDEX" {
                 if vals.len() != 2 {

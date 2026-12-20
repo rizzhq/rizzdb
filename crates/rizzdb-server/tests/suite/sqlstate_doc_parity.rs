@@ -296,6 +296,24 @@ fn documented_postgresql_sqlstates_match_live_server() {
         c.query_sqlstate("SELECT '123456789012345678901234567890123456789'::numeric"),
     );
 
+    // Row: SEQUENCE / SERIAL / IDENTITY -> `55000` (currval before nextval), `428C9` (GENERATED ALWAYS).
+    c.exec_ok("CREATE SEQUENCE parity_seq");
+    c.exec_ok(
+        "CREATE TABLE parity_ident (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)",
+    );
+    check_row(
+        "`SEQUENCE` (`CREATE`/`ALTER`/`DROP SEQUENCE`)",
+        "55000",
+        "currval before nextval in session",
+        c.query_sqlstate("SELECT currval('parity_seq')"),
+    );
+    check_row(
+        "`SEQUENCE` (`CREATE`/`ALTER`/`DROP SEQUENCE`)",
+        "428C9",
+        "INSERT explicit value into GENERATED ALWAYS AS IDENTITY",
+        c.query_sqlstate("INSERT INTO parity_ident (id, v) VALUES (1, 'x')"),
+    );
+
     // Row: Expressions, regex & math functions -> `2201B`, `2201E`, `2201F`.
     check_row(
         "`::` casts, `CAST(...)`",

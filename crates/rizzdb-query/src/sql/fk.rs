@@ -71,7 +71,15 @@ pub(super) fn resolve_create_table_fks(
             child_cols.push(cid);
         }
 
-        let is_self_ref = pfk.parent_table == table_name;
+        let (tbl_sch, _) = rizzdb_core::split_schema_name(table_name);
+        let parent_canonical_if_same_schema = if pfk.parent_table.contains('.') {
+            let (ps, pb) = rizzdb_core::split_schema_name(&pfk.parent_table);
+            rizzdb_core::make_schema_key(ps, pb)
+        } else {
+            rizzdb_core::make_schema_key(tbl_sch, &pfk.parent_table)
+        };
+        let is_self_ref = pfk.parent_table.eq_ignore_ascii_case(table_name)
+            || parent_canonical_if_same_schema.eq_ignore_ascii_case(table_name);
         let (parent_table, parent_cols, parent_types) = if is_self_ref {
             let pcols = match &pfk.parent_columns {
                 None => {
@@ -136,7 +144,7 @@ pub(super) fn resolve_create_table_fks(
                 .collect::<Vec<_>>();
             (ForeignKeyConstraint::SELF_TABLE_SENTINEL, pcols, ptypes)
         } else {
-            let parent_tid = ro.table(&pfk.parent_table)?;
+            let parent_tid = super::ddl::resolve_table(ro, &pfk.parent_table)?;
             let parent_def = ro.table_def(parent_tid)?;
             let pcols = match &pfk.parent_columns {
                 None => {

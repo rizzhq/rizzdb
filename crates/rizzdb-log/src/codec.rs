@@ -65,6 +65,11 @@ pub const CATALOG_KIND_VERSION_8: u8 = 8;
 /// 15 (`CatalogChange::DropView`) to persist SQL views in the WAL and catalog history. Written
 /// only when a record carries view DDL, keeping v1–v8 records byte-identical.
 pub const CATALOG_KIND_VERSION_9: u8 = 9;
+/// Version 10 of the catalog record kind: adds change tags 16–20 (`CreateSchema`, `DropSchema`,
+/// `CreateSequence`, `AlterSequence`, `DropSequence`) to persist SQL schemas and sequences in
+/// the WAL and catalog history. Written only when a record carries schema or sequence DDL,
+/// keeping v1–v9 records byte-identical.
+pub const CATALOG_KIND_VERSION_10: u8 = 10;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -97,6 +102,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_7
                     | CATALOG_KIND_VERSION_8
                     | CATALOG_KIND_VERSION_9
+                    | CATALOG_KIND_VERSION_10
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }
@@ -970,7 +976,10 @@ fn push_walked_value(
             return Ok(0);
         }
         Some(4) if rest >= 5 => {
-            if !matches!(expected_type, DataType::Text | DataType::Array(_)) {
+            if !matches!(
+                expected_type,
+                DataType::Text | DataType::Uuid | DataType::Array(_)
+            ) {
                 return Err(format!(
                     "row slot Text does not match column type {expected_type:?}"
                 ));
@@ -1176,7 +1185,10 @@ pub fn eval_walked_row_filters_with_blobs(
             Some(4) if rest >= 5 => {
                 for item in &filters[f..end] {
                     let expected = item.1.expected_type();
-                    if !matches!(expected, DataType::Text | DataType::Array(_)) {
+                    if !matches!(
+                        expected,
+                        DataType::Text | DataType::Uuid | DataType::Array(_)
+                    ) {
                         return Err(format!(
                             "row slot Text does not match column type {expected:?}"
                         ));
@@ -1342,6 +1354,8 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
             w.u8(12);
             put_data_type(w, elem.to_data_type());
         }
+        DataType::Uuid => w.u8(13),
+        DataType::Timestamptz => w.u8(14),
     }
 }
 
@@ -1372,6 +1386,8 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
             DataType::array_of(elem)
                 .ok_or_else(|| format!("nested or unsupported array element type {elem:?}"))?
         }
+        13 => DataType::Uuid,
+        14 => DataType::Timestamptz,
         t => return Err(format!("invalid data type tag {t}")),
     })
 }
@@ -1684,7 +1700,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            let kind_version = if has_views {
+            let has_schemas_or_seqs = catalog_change_has_schemas_or_sequences(&c.change);
+            let kind_version = if has_schemas_or_seqs {
+                CATALOG_KIND_VERSION_10
+            } else if has_views {
                 CATALOG_KIND_VERSION_9
             } else if has_type_bounds {
                 CATALOG_KIND_VERSION_8
@@ -1719,6 +1738,18 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
     }
     w.into_bytes()
+}
+
+fn catalog_change_has_schemas_or_sequences(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateSchema { .. }
+        | CatalogChange::DropSchema { .. }
+        | CatalogChange::CreateSequence(_)
+        | CatalogChange::AlterSequence(_)
+        | CatalogChange::DropSequence { .. } => true,
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_schemas_or_sequences),
+        _ => false,
+    }
 }
 
 fn catalog_change_has_views(change: &CatalogChange) -> bool {
@@ -1873,10 +1904,99 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
             w.u8(15);
             w.str(name);
         }
+        CatalogChange::CreateSchema { name } => {
+            w.u8(16);
+            w.str(name);
+        }
+        CatalogChange::DropSchema { name } => {
+            w.u8(17);
+            w.str(name);
+        }
+        CatalogChange::CreateSequence(def) => {
+            w.u8(18);
+            put_sequence_def(w, def);
+        }
+        CatalogChange::AlterSequence(def) => {
+            w.u8(19);
+            put_sequence_def(w, def);
+        }
+        CatalogChange::DropSequence { name } => {
+            w.u8(20);
+            w.str(name);
+        }
         CatalogChange::Batch(_) => {
             unreachable!("nested CatalogChange::Batch is not encodable")
         }
     }
+}
+
+fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef) {
+    w.str(&def.name);
+    put_data_type(w, def.data_type);
+    w.i64(def.increment);
+    w.i64(def.min_value);
+    w.i64(def.max_value);
+    w.i64(def.start_value);
+    w.i64(def.cache);
+    w.u8(u8::from(def.cycle));
+    w.i64(def.last_value);
+    w.u8(u8::from(def.is_called));
+    match &def.owned_by {
+        Some((tbl, col)) => {
+            w.u8(1);
+            w.str(tbl);
+            w.str(col);
+        }
+        None => w.u8(0),
+    }
+    w.u8(def.identity.map_or(0, rizzdb_core::IdentityKind::to_u8));
+}
+
+fn get_sequence_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::SequenceDef> {
+    let name = r.str()?;
+    let data_type = get_data_type(r)?;
+    let increment = r.i64()?;
+    let min_value = r.i64()?;
+    let max_value = r.i64()?;
+    let start_value = r.i64()?;
+    let cache = r.i64()?;
+    let cycle = match r.u8()? {
+        0 => false,
+        1 => true,
+        other => return Err(format!("invalid sequence cycle flag {other}")),
+    };
+    let last_value = r.i64()?;
+    let is_called = match r.u8()? {
+        0 => false,
+        1 => true,
+        other => return Err(format!("invalid sequence is_called flag {other}")),
+    };
+    let owned_by = match r.u8()? {
+        0 => None,
+        1 => Some((r.str()?, r.str()?)),
+        other => return Err(format!("invalid sequence owned_by flag {other}")),
+    };
+    let identity = match r.u8()? {
+        0 => None,
+        tag => Some(
+            rizzdb_core::IdentityKind::from_u8(tag)
+                .ok_or_else(|| format!("invalid sequence identity tag {tag}"))?,
+        ),
+    };
+    Ok(rizzdb_core::SequenceDef {
+        name,
+        data_type,
+        increment,
+        min_value,
+        max_value,
+        start_value,
+        cache,
+        cycle,
+        last_value,
+        is_called,
+        owned_by,
+        identity,
+    })
 }
 
 fn get_single_catalog_change(
@@ -2056,6 +2176,49 @@ fn get_single_catalog_change(
             }
             let name = r.str()?;
             Ok(CatalogChange::DropView { name })
+        }
+        16 => {
+            if kind_version < CATALOG_KIND_VERSION_10 {
+                return Err(format!(
+                    "CreateSchema requires catalog record version {CATALOG_KIND_VERSION_10}"
+                ));
+            }
+            let name = r.str()?;
+            Ok(CatalogChange::CreateSchema { name })
+        }
+        17 => {
+            if kind_version < CATALOG_KIND_VERSION_10 {
+                return Err(format!(
+                    "DropSchema requires catalog record version {CATALOG_KIND_VERSION_10}"
+                ));
+            }
+            let name = r.str()?;
+            Ok(CatalogChange::DropSchema { name })
+        }
+        18 => {
+            if kind_version < CATALOG_KIND_VERSION_10 {
+                return Err(format!(
+                    "CreateSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
+                ));
+            }
+            Ok(CatalogChange::CreateSequence(get_sequence_def(r)?))
+        }
+        19 => {
+            if kind_version < CATALOG_KIND_VERSION_10 {
+                return Err(format!(
+                    "AlterSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
+                ));
+            }
+            Ok(CatalogChange::AlterSequence(get_sequence_def(r)?))
+        }
+        20 => {
+            if kind_version < CATALOG_KIND_VERSION_10 {
+                return Err(format!(
+                    "DropSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
+                ));
+            }
+            let name = r.str()?;
+            Ok(CatalogChange::DropSequence { name })
         }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
@@ -3371,12 +3534,12 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
         assert_eq!(encode_record(&idx_failed), expected);
         assert_eq!(decode_record(&expected), Ok(idx_failed));
-        let mut unknown = head(16);
+        let mut unknown = head(21);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 16")
+                .contains("invalid catalog change tag 21")
         );
     }
 
@@ -4351,6 +4514,59 @@ mod tests {
         let batch_bytes = encode_record(&batch_rec);
         assert_eq!(batch_bytes[2], CATALOG_KIND_VERSION_9);
         assert_eq!(decode_record(&batch_bytes), Ok(batch_rec));
+    }
+
+    #[test]
+    fn catalog_v10_schema_and_sequence_roundtrip_and_version_gate() {
+        let seq = rizzdb_core::SequenceDef {
+            name: "app.orders_id_seq".to_owned(),
+            data_type: DataType::Int64,
+            increment: 2,
+            min_value: 1,
+            max_value: 1_000_000,
+            start_value: 10,
+            cache: 1,
+            cycle: true,
+            last_value: 14,
+            is_called: true,
+            owned_by: Some(("app.orders".to_owned(), "id".to_owned())),
+            identity: Some(rizzdb_core::IdentityKind::Always),
+        };
+        let cases = vec![
+            CatalogChange::CreateSchema {
+                name: "app".to_owned(),
+            },
+            CatalogChange::DropSchema {
+                name: "app".to_owned(),
+            },
+            CatalogChange::CreateSequence(seq.clone()),
+            CatalogChange::AlterSequence(seq.clone()),
+            CatalogChange::DropSequence {
+                name: "app.orders_id_seq".to_owned(),
+            },
+            CatalogChange::Batch(vec![
+                CatalogChange::CreateSchema {
+                    name: "app".to_owned(),
+                },
+                CatalogChange::CreateSequence(seq),
+            ]),
+        ];
+        for (i, change) in cases.into_iter().enumerate() {
+            let rec = Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(30 + i as u64),
+                catalog_version: CatalogVersion::new(10 + i as u64),
+                change,
+            });
+            let bytes = encode_record(&rec);
+            assert_eq!(bytes[2], CATALOG_KIND_VERSION_10);
+            assert_eq!(decode_record(&bytes), Ok(rec));
+            let mut downgraded = bytes.clone();
+            downgraded[2] = CATALOG_KIND_VERSION_9;
+            assert!(
+                decode_record(&downgraded).is_err(),
+                "downgraded v10 record must fail under v9"
+            );
+        }
     }
 
     #[test]

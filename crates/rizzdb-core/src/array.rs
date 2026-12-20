@@ -459,7 +459,7 @@ pub fn encode_pg_binary_array(raw: &str, elem_dt: DataType, out: &mut Vec<u8>) -
             Some(s) => {
                 let val = elem_dt.parse_assignment_value(s)?;
                 cell_buf.clear();
-                if val.write_pg_binary(&mut cell_buf) {
+                if elem_dt.write_pg_binary_value(&val, &mut cell_buf) {
                     let len = i32::try_from(cell_buf.len()).map_err(|_| Error::InvalidValue {
                         message: "binary array element exceeds i32".to_owned(),
                     })?;

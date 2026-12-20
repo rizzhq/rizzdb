@@ -43,7 +43,7 @@ pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].
 pub use parser::SqlArithOp;
 /// A column name as written, and the value set of an `IN` list, as the typed IR holds them.
-pub use parser::{ColRef, InValueSet};
+pub use parser::{ColRef, InValueSet, OverridingKind};
 
 /// Minimal catalog metadata seam consumed by the SQL binder, describer, and logical planner.
 ///

@@ -30,7 +30,7 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 107] = [
+pub const SCALAR_FUNCTIONS: [&str; 108] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -64,6 +64,7 @@ pub const SCALAR_FUNCTIONS: [&str; 107] = [
     "EXTRACT",
     "FLOOR",
     "FORMAT_TYPE",
+    "GEN_RANDOM_UUID",
     "GREATEST",
     "IS_DISTINCT_FROM",
     "IS_NOT_DISTINCT_FROM",
@@ -149,13 +150,21 @@ pub fn is_scalar(name: &str) -> bool {
 /// The functions that read the system catalog: the old engine evaluates them itself, and the
 /// new engine leaves a statement calling one uncovered until system tables are its scan
 /// sources.
-pub const CATALOG_FUNCTIONS: [&str; 6] = [
+pub const CATALOG_FUNCTIONS: [&str; 14] = [
     "PG_GET_CONSTRAINTDEF",
     "PG_GET_INDEXDEF",
     "PG_REGCLASS",
     "TO_REGCLASS",
     "TO_REGNAMESPACE",
     "PG_PARTITION_ANCESTORS",
+    "CURRENT_SCHEMA",
+    "CURRENT_SCHEMAS",
+    "PG_TABLE_IS_VISIBLE",
+    "PG_GET_SERIAL_SEQUENCE",
+    "NEXTVAL",
+    "CURRVAL",
+    "SETVAL",
+    "LASTVAL",
 ];
 
 /// Evaluates the scalar function `name` on argument values: one implementation per function
@@ -1015,6 +1024,19 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 return Err(invalid("NOW takes no arguments"));
             }
             Value::from_utc_micros(rc.statement_micros())
+        }
+        "GEN_RANDOM_UUID" => {
+            if !args.is_empty() {
+                return Err(invalid("GEN_RANDOM_UUID takes no arguments"));
+            }
+            let hi = rc.random_u64().to_be_bytes();
+            let lo = rc.random_u64().to_be_bytes();
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&hi);
+            bytes[8..].copy_from_slice(&lo);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+            bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122/9562 variant
+            Ok(Value::text(&rizzdb_core::types::format_uuid_bytes(&bytes)))
         }
         "CURRENT_DATE" => {
             if !args.is_empty() {

@@ -92,10 +92,21 @@ pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
     })
 }
 
-/// The catalog version plans of `txn` are kept under; `None` while it holds uncommitted DDL,
-/// when a plan is made for the one run.
+/// The catalog version plans of `txn` are kept under; `None` while it holds uncommitted DDL
+/// or when a non-default `search_path` / multi-schema environment is active, when a plan is
+/// made for the one run.
 fn version_of(txn: &rizzdb_txn::Txn<'_>) -> Option<CatalogVersion> {
-    rizzdb_exec::storage::Storage::plan_catalog_version(txn)
+    let ver = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
+    let shared = txn.statement();
+    if let Some(stmt) = crate::Statement::of(&shared) {
+        let sp = stmt.search_path();
+        let is_default_sp = matches!(sp, [s] if s == "public")
+            || matches!(sp, [u, p] if u == "$user" && p == "public");
+        if !is_default_sp || txn.live_schemas().len() > 1 {
+            return None;
+        }
+    }
+    Some(ver)
 }
 
 /// Runs the `SELECT` `stmt` (of text `text`) with `params`. `memo` keeps the plan of a
@@ -359,8 +370,103 @@ fn plan_write(
     }
     let cat = pg_catalog::CatalogReader::new(txn);
     let parsed = stmt.with_param_count(params.len());
-    let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
+    let mut bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
+    enforce_identity_rules(txn, &mut bound)?;
     Ok(rizzdb_exec::prepare_write(bound, txn)?
         .filter(admitted)
         .map(Arc::new))
+}
+
+pub(super) fn enforce_identity_rules(
+    txn: &rizzdb_txn::Txn<'_>,
+    bound: &mut rizzdb_sql::BoundStatement,
+) -> Result<()> {
+    match bound {
+        rizzdb_sql::BoundStatement::Insert(ins) => {
+            let seqs = txn.live_sequences();
+            let mut always_cols = Vec::new();
+            let mut any_identity_cols = Vec::new();
+            for seq in &seqs {
+                if let (Some(kind), Some((tbl, cname))) = (seq.identity, &seq.owned_by)
+                    && tbl.eq_ignore_ascii_case(&ins.def.name)
+                    && let Some((cid, _)) = ins
+                        .def
+                        .live_columns()
+                        .find(|(_, c)| c.name.eq_ignore_ascii_case(cname))
+                {
+                    any_identity_cols.push((cid, cname.clone()));
+                    if kind == rizzdb_core::IdentityKind::Always {
+                        always_cols.push((cid, cname.clone()));
+                    }
+                }
+            }
+            if any_identity_cols.is_empty() {
+                return Ok(());
+            }
+            if ins.overriding == Some(rizzdb_sql::OverridingKind::User) {
+                if let rizzdb_sql::BoundInsertSource::Values(rows) = &mut ins.source {
+                    for (pos, &slot) in ins.slots.iter().enumerate() {
+                        if any_identity_cols.iter().any(|(cid, _)| *cid == slot) {
+                            for row in rows.iter_mut() {
+                                if let Some(cell) = row.get_mut(pos) {
+                                    *cell = rizzdb_sql::BoundAssign::Default(None);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if ins.overriding != Some(rizzdb_sql::OverridingKind::System) && !always_cols.is_empty()
+            {
+                for (pos, &slot) in ins.slots.iter().enumerate() {
+                    if let Some((_, col_name)) = always_cols.iter().find(|(cid, _)| *cid == slot) {
+                        let violates = match &ins.source {
+                            rizzdb_sql::BoundInsertSource::Values(rows) => rows.iter().any(|r| {
+                                r.get(pos).is_some_and(|a| {
+                                    !matches!(a, rizzdb_sql::BoundAssign::Default(_))
+                                })
+                            }),
+                            rizzdb_sql::BoundInsertSource::Select(_) => true,
+                        };
+                        if violates {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "cannot insert a non-DEFAULT value into column \"{col_name}\""
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        rizzdb_sql::BoundStatement::Update(upd) => {
+            let seqs = txn.live_sequences();
+            for seq in &seqs {
+                if let (Some(rizzdb_core::IdentityKind::Always), Some((tbl, cname))) =
+                    (seq.identity, &seq.owned_by)
+                    && tbl.eq_ignore_ascii_case(&upd.def.name)
+                    && let Some((cid, _)) = upd
+                        .def
+                        .live_columns()
+                        .find(|(_, c)| c.name.eq_ignore_ascii_case(cname))
+                {
+                    for (target_cid, assign) in &upd.assignments {
+                        if *target_cid == cid
+                            && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
+                        {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "column \"{cname}\" can only be updated to DEFAULT"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }

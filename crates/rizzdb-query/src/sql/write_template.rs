@@ -96,7 +96,8 @@ fn planned(
     literals: &[DataType],
 ) -> Result<Option<PreparedWrite>> {
     let cat = pg_catalog::CatalogReader::new(txn);
-    let bound = rizzdb_sql::bind(shape, &ReaderCatalog(&cat), hints)?;
+    let mut bound = rizzdb_sql::bind(shape, &ReaderCatalog(&cat), hints)?;
+    super::routed::enforce_identity_rules(txn, &mut bound)?;
     let types = match &bound {
         rizzdb_sql::BoundStatement::Update(u) => &u.params,
         rizzdb_sql::BoundStatement::Delete(d) => &d.params,

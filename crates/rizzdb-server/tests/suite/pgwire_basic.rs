@@ -26,6 +26,7 @@ struct PgResponse {
     notices: Vec<(String, String)>,
     errors: Vec<(String, String)>,
     param_statuses: Vec<(String, String)>,
+    copy_data: Vec<u8>,
     ready_status: u8,
 }
 
@@ -122,6 +123,7 @@ impl PgClient {
             notices: Vec::new(),
             errors: Vec::new(),
             param_statuses: Vec::new(),
+            copy_data: Vec::new(),
             ready_status: 0,
         };
         loop {
@@ -231,7 +233,8 @@ impl PgClient {
                         self.backend_key = Some((pid, key));
                     }
                 }
-                b'R' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' => {}
+                b'd' => resp.copy_data.extend_from_slice(&body),
+                b'R' | b'I' | b'1' | b'2' | b'3' | b't' | b'n' | b's' | b'H' | b'c' => {}
                 other => panic!("unexpected PG backend tag '{}'", other as char),
             }
         }
@@ -1511,12 +1514,32 @@ fn pgwire_copy_from_stdin_text_csv_atomicity_and_errors() {
         vec![vec![Some("1".to_owned())]]
     );
 
-    // 6. Unsupported COPY variants return clean 0A000 before entering COPY mode.
+    // 6. COPY TO STDOUT (text, CSV with HEADER & FORCE_QUOTE, column subset, and parenthesized query).
+    let r =
+        c.query("COPY copy_t (id, name) TO STDOUT WITH (FORMAT csv, HEADER, FORCE_QUOTE (name))");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.commands, vec!["COPY 6"]);
+    let csv_out = String::from_utf8(r.copy_data).unwrap();
+    assert_eq!(
+        csv_out,
+        "id,name\n1,\"alpha\tbeta\nline2\\end\"\n2,\n3,\"hello; \"\"world\"\"\nline2\"\n4,\"\"\n5,\n301,\"committed\"\n"
+    );
+
+    let r =
+        c.query("COPY (SELECT id, name FROM copy_t WHERE id IN (1, 2, 301) ORDER BY id) TO STDOUT");
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.commands, vec!["COPY 3"]);
+    assert_eq!(
+        String::from_utf8(r.copy_data).unwrap(),
+        "1\talpha\\tbeta\\nline2\\\\end\n2\t\\N\n301\tcommitted\n"
+    );
+
+    // 7. Unsupported COPY variants return clean 0A000 before entering COPY mode.
     for sql in [
-        "COPY copy_t TO STDOUT",
         "COPY copy_t FROM '/tmp/nope.csv'",
+        "COPY copy_t TO '/tmp/nope.csv'",
+        "COPY copy_t TO PROGRAM 'cat'",
         "COPY copy_t FROM STDIN WITH (FORMAT binary)",
-        "COPY (SELECT 1) TO STDOUT",
     ] {
         let r = c.query(sql);
         assert_eq!(r.errors.len(), 1, "{sql}: {r:?}");
@@ -4375,4 +4398,190 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
         bad_stdout.contains("\"ok\":false"),
         "expected ok:false JSON, got {bad_stdout}"
     );
+}
+
+#[test]
+fn pgwire_sequences_schemas_uuid_timestamptz_copy_and_reopen_durability() {
+    let dir = tempdir().unwrap();
+
+    // Stage 1: create schemas, sequences, SERIAL/IDENTITY/UUID/TIMESTAMPTZ tables, COPY with
+    // SERIAL defaults, verify session currval/lastval isolation, rollback survival, and checkpoint.
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let cfg = ServerConfig {
+            allow_maintenance: true,
+            ..ServerConfig::default()
+        };
+        let handle = Server::start(db, cfg).unwrap();
+        let addr = handle.local_addr();
+
+        let mut c1 = PgClient::connect(addr, false);
+        let mut c2 = PgClient::connect(addr, false);
+
+        // Native UUID & TIMESTAMPTZ wire OIDs (2950, 2951, 1184, 1185).
+        assert!(
+            c1.query(
+                "CREATE TABLE events (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), \
+                 at TIMESTAMPTZ NOT NULL, ids UUID[], ats TIMESTAMPTZ[])"
+            )
+            .errors
+            .is_empty()
+        );
+        assert!(
+            c1.query(
+                "INSERT INTO events (at, ids, ats) VALUES \
+                 ('2025-06-15 12:00:00+02', ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid], \
+                  ARRAY['2025-06-15 10:00:00+00'::timestamptz])"
+            )
+            .errors
+            .is_empty()
+        );
+        let r = c1.query("SELECT id, at, ids, ats FROM events");
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(r.columns[0].1, 2950);
+        assert_eq!(r.columns[1].1, 1184);
+        assert_eq!(r.columns[2].1, 2951);
+        assert_eq!(r.columns[3].1, 1185);
+        assert_eq!(r.rows[0][1].as_deref(), Some("2025-06-15 10:00:00+00"));
+
+        // Schemas + search_path isolation across two connections.
+        assert!(c1.query("CREATE SCHEMA app").errors.is_empty());
+        assert!(
+            c1.query("CREATE TABLE public.cfg (v TEXT PRIMARY KEY)")
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c1.query("CREATE TABLE app.cfg (v TEXT PRIMARY KEY)")
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c1.query("INSERT INTO public.cfg VALUES ('pub')")
+                .errors
+                .is_empty()
+        );
+        assert!(
+            c1.query("INSERT INTO app.cfg VALUES ('app')")
+                .errors
+                .is_empty()
+        );
+        assert!(c1.query("SET search_path TO app, public").errors.is_empty());
+        assert_eq!(
+            c1.query("SELECT v FROM cfg").rows,
+            vec![vec![Some("app".to_owned())]]
+        );
+        assert_eq!(
+            c2.query("SELECT v FROM cfg").rows,
+            vec![vec![Some("pub".to_owned())]]
+        );
+
+        // COPY TO STDOUT honors session search_path.
+        let cout = c1.query("COPY cfg TO STDOUT WITH (FORMAT csv)");
+        assert!(cout.errors.is_empty(), "{cout:?}");
+        assert_eq!(String::from_utf8_lossy(&cout.copy_data), "app\n");
+
+        // Sequences: per-session currval/lastval isolation + non-transactional ROLLBACK survival.
+        assert!(
+            c1.query("CREATE SEQUENCE app.order_seq START WITH 10 INCREMENT BY 5")
+                .errors
+                .is_empty()
+        );
+        assert_eq!(
+            c1.query("SELECT nextval('order_seq')").rows,
+            vec![vec![Some("10".to_owned())]]
+        );
+        assert_eq!(
+            c1.query("SELECT currval('order_seq'), lastval()").rows,
+            vec![vec![Some("10".to_owned()), Some("10".to_owned())]]
+        );
+        // Session c2 has never called nextval -> SQLSTATE 55000.
+        let err_c2 = c2.query("SELECT currval('app.order_seq')");
+        assert_eq!(err_c2.errors.len(), 1);
+        assert_eq!(err_c2.errors[0].0, "55000");
+
+        // DISCARD SEQUENCES clears c1's session currval/lastval state.
+        assert!(c1.query("DISCARD SEQUENCES").errors.is_empty());
+        let err_after_discard = c1.query("SELECT lastval()");
+        assert_eq!(err_after_discard.errors.len(), 1);
+        assert_eq!(err_after_discard.errors[0].0, "55000");
+
+        // nextval inside a rolled-back transaction still persists.
+        assert!(c1.query("BEGIN").errors.is_empty());
+        assert_eq!(
+            c1.query("SELECT nextval('order_seq')").rows,
+            vec![vec![Some("15".to_owned())]]
+        );
+        assert!(c1.query("ROLLBACK").errors.is_empty());
+        assert_eq!(
+            c1.query("SELECT nextval('order_seq')").rows,
+            vec![vec![Some("20".to_owned())]]
+        );
+
+        // COPY FROM STDIN into a SERIAL table advances the owned sequence per row.
+        assert!(
+            c1.query("CREATE TABLE app.items (id SERIAL PRIMARY KEY, label TEXT NOT NULL)")
+                .errors
+                .is_empty()
+        );
+        let mut copy_sql = b"COPY items (label) FROM STDIN WITH (FORMAT csv)\0".to_vec();
+        c1.send_msg(b'Q', &copy_sql);
+        c1.stream.flush().unwrap();
+        let (tag, _) = c1.read_msg();
+        assert_eq!(tag, b'G', "expected CopyInResponse");
+        c1.send_msg(b'd', b"first\nsecond\nthird\n");
+        c1.send_msg(b'c', &[]);
+        c1.stream.flush().unwrap();
+        let copy_done = c1.read_until_ready();
+        assert!(copy_done.errors.is_empty(), "{copy_done:?}");
+        assert_eq!(copy_done.commands, vec!["COPY 3".to_owned()]);
+        copy_sql.clear();
+
+        assert_eq!(
+            c1.query("SELECT id, label FROM app.items ORDER BY id").rows,
+            vec![
+                vec![Some("1".to_owned()), Some("first".to_owned())],
+                vec![Some("2".to_owned()), Some("second".to_owned())],
+                vec![Some("3".to_owned()), Some("third".to_owned())],
+            ]
+        );
+
+        assert!(c1.query("CHECKPOINT").errors.is_empty());
+        c1.terminate();
+        c2.terminate();
+        handle.shutdown().unwrap();
+    }
+
+    // Stage 2: reopen from disk (checkpoint + WAL) and verify schemas, sequences, UUID, TIMESTAMPTZ,
+    // and sequence last_value all survived restart cleanly.
+    {
+        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let handle = Server::start(db, ServerConfig::default()).unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+
+        assert_eq!(
+            c.query("SELECT nextval('app.order_seq')").rows,
+            vec![vec![Some("25".to_owned())]]
+        );
+        assert!(
+            c.query("INSERT INTO app.items (label) VALUES ('after-reopen')")
+                .errors
+                .is_empty()
+        );
+        assert_eq!(
+            c.query("SELECT id, label FROM app.items ORDER BY id").rows,
+            vec![
+                vec![Some("1".to_owned()), Some("first".to_owned())],
+                vec![Some("2".to_owned()), Some("second".to_owned())],
+                vec![Some("3".to_owned()), Some("third".to_owned())],
+                vec![Some("4".to_owned()), Some("after-reopen".to_owned())],
+            ]
+        );
+        let ev = c.query("SELECT at FROM events");
+        assert!(ev.errors.is_empty(), "{ev:?}");
+        assert_eq!(ev.rows[0][0].as_deref(), Some("2025-06-15 10:00:00+00"));
+
+        c.terminate();
+        handle.shutdown().unwrap();
+    }
 }

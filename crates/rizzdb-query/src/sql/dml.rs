@@ -25,6 +25,22 @@ pub struct CompiledTableConstraints {
     checks: Vec<(Option<String>, RowExpr)>,
 }
 
+/// Snapshot-bound catalog-function context for evaluating `DEFAULT nextval(...)` per row
+/// during `COPY FROM STDIN` without holding a borrow on the transaction.
+pub struct CatalogDefaultContext {
+    funcs: std::sync::Arc<rizzdb_exec::ctx::CatalogFuncs>,
+}
+
+impl CatalogDefaultContext {
+    /// Captures a sequence-capable catalog snapshot from `txn`.
+    pub fn from_txn(txn: &Txn<'_>) -> Self {
+        let snap = pg_catalog::CatalogFnSnapshot::of(txn);
+        Self {
+            funcs: super::catalog_funcs::snapshot_funcs(snap),
+        }
+    }
+}
+
 impl CompiledTableConstraints {
     /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def`.
     pub fn compile(def: &TableDef) -> Result<Self> {
@@ -54,12 +70,42 @@ impl CompiledTableConstraints {
         !self.checks.is_empty()
     }
 
+    /// Whether column `cid`'s `DEFAULT` expression is volatile or calls a catalog/sequence
+    /// function (such as `nextval(...)` or `gen_random_uuid()`), requiring per-row evaluation.
+    pub fn is_volatile_default(&self, cid: ColumnId) -> bool {
+        self.defaults
+            .get(&cid)
+            .is_some_and(|(_, expr)| expr_is_volatile_default(&expr.expr))
+    }
+
     /// Evaluates the default value for column `cid` (or `Value::Null` for dropped columns).
     pub fn eval_default(
         &self,
         def: &TableDef,
         cid: ColumnId,
         res: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Value> {
+        self.eval_default_with(def, cid, res, None)
+    }
+
+    /// Evaluates the default value for column `cid` using `ctx` so sequence defaults
+    /// (`nextval(...)`) advance cleanly per row during `COPY FROM STDIN`.
+    pub fn eval_default_with_context(
+        &self,
+        def: &TableDef,
+        cid: ColumnId,
+        res: &dyn rizzdb_core::ctx::Resources,
+        ctx: Option<&CatalogDefaultContext>,
+    ) -> Result<Value> {
+        self.eval_default_with(def, cid, res, ctx.map(|c| c.funcs.as_ref()))
+    }
+
+    fn eval_default_with(
+        &self,
+        def: &TableDef,
+        cid: ColumnId,
+        res: &dyn rizzdb_core::ctx::Resources,
+        catalog_funcs: Option<&rizzdb_exec::ctx::CatalogFuncs>,
     ) -> Result<Value> {
         if def.is_dropped(cid) {
             return Ok(Value::Null);
@@ -69,7 +115,11 @@ impl CompiledTableConstraints {
             let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
                 v
             } else {
-                let val = check_finite_float(expr.eval_constant(res)?)?;
+                let raw = match catalog_funcs {
+                    Some(cf) => expr.eval_constant_with_catalog(res, cf)?,
+                    None => expr.eval_constant(res)?,
+                };
+                let val = check_finite_float(raw)?;
                 if let Value::Text(s) = &val
                     && dt != rizzdb_core::DataType::Text
                 {
@@ -292,32 +342,52 @@ pub(super) fn build_table_constraints(
         })?);
         let col = &columns[pos];
         let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
-        let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
-            v
-        } else {
-            let v = check_finite_float(bound.eval_constant(&statement)?)?;
-            if let Value::Text(s) = &v
-                && col.data_type != rizzdb_core::DataType::Text
-            {
-                match col.data_type.parse_assignment_value(s) {
-                    Ok(parsed_val) => parsed_val,
-                    Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
-                    Err(_) => v.coerce_numeric_literal(col.data_type)?,
+        let calls_catalog =
+            rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS);
+        if calls_catalog {
+            // Catalog functions (e.g. `nextval(...)`) are evaluated per row at INSERT/COPY time,
+            // never during `CREATE TABLE`, so check type compatibility against a representative
+            // value of the expression's inferred return type without advancing sequences.
+            if let Some(inferred) = bound.expr.data_type() {
+                let sample = sample_value_for_type(inferred);
+                let coerced = sample.coerce_numeric_literal(col.data_type)?;
+                if coerced != Value::Null && !col.data_type.admits(&coerced) {
+                    return Err(Error::InvalidValue {
+                        message: format!(
+                            "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                            col.name, col.data_type
+                        ),
+                    });
                 }
-            } else {
-                v.coerce_numeric_literal(col.data_type)?
             }
-        };
-        if sample != Value::Null && !col.data_type.admits(&sample) {
-            return Err(Error::InvalidValue {
-                message: format!(
-                    "DEFAULT expression for column {:?} produced value incompatible with {:?}",
-                    col.name, col.data_type
-                ),
-            });
-        }
-        if let Some(&bound) = bounds_map.get(&cid) {
-            let _ = bound.enforce_assignment(sample)?;
+        } else {
+            let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
+                v
+            } else {
+                let v = check_finite_float(bound.eval_constant(&statement)?)?;
+                if let Value::Text(s) = &v
+                    && col.data_type != rizzdb_core::DataType::Text
+                {
+                    match col.data_type.parse_assignment_value(s) {
+                        Ok(parsed_val) => parsed_val,
+                        Err(Error::NumericOverflow) => return Err(Error::NumericOverflow),
+                        Err(_) => v.coerce_numeric_literal(col.data_type)?,
+                    }
+                } else {
+                    v.coerce_numeric_literal(col.data_type)?
+                }
+            };
+            if sample != Value::Null && !col.data_type.admits(&sample) {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                        col.name, col.data_type
+                    ),
+                });
+            }
+            if let Some(&bound) = bounds_map.get(&cid) {
+                let _ = bound.enforce_assignment(sample)?;
+            }
         }
         map.insert(cid, expr_sql.clone());
     }
@@ -339,6 +409,32 @@ pub(super) fn build_table_constraints(
         foreign_keys,
         type_bounds: bounds_map,
     })
+}
+
+fn expr_is_volatile_default(expr: &rizzdb_sql::TypedExpr) -> bool {
+    const VOLATILE_DEFAULTS: [&str; 6] = [
+        "NEXTVAL",
+        "CURRVAL",
+        "SETVAL",
+        "LASTVAL",
+        "GEN_RANDOM_UUID",
+        "RANDOM",
+    ];
+    rizzdb_exec::expr_calls_any(expr, &VOLATILE_DEFAULTS)
+        || rizzdb_exec::expr_calls_any(expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS)
+}
+
+fn sample_value_for_type(dt: DataType) -> Value {
+    match dt {
+        DataType::Bool => Value::Bool(false),
+        DataType::Int16 => Value::Int16(1),
+        DataType::Int32 => Value::Int32(1),
+        DataType::Int64 => Value::Int64(1),
+        DataType::Float64 => Value::float(1.0),
+        DataType::Text => Value::text("a"),
+        DataType::Bytes => Value::bytes(vec![]),
+        _ => Value::Null,
+    }
 }
 
 pub(super) fn validate_table_checks(def: &TableDef) -> Result<()> {

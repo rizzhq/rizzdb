@@ -1,7 +1,6 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/delete.sql
 -- Covers filtered DELETE, large text payload deletion, 0-row DELETE, and full-table DELETE.
 
--- @skip[planned:ISS-bkqg]: SERIAL auto-increment primary key column
 -- @skip[non-goal:delete-alias-using]: DELETE FROM tbl [AS] alias and DELETE ... USING join
 
 DROP TABLE IF EXISTS pg_delete_test;

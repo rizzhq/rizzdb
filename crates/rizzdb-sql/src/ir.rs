@@ -1143,7 +1143,11 @@ impl TypedExpr {
             | "PG_PARTITION_ROOT"
             | "TO_REGTYPE"
             | "TO_REGCLASS"
-            | "TO_REGNAMESPACE" => ExprType::Known(DataType::Int64),
+            | "TO_REGNAMESPACE"
+            | "NEXTVAL"
+            | "CURRVAL"
+            | "SETVAL"
+            | "LASTVAL" => ExprType::Known(DataType::Int64),
             "JSON_FLOAT" | "BM25" | "EXTRACT" | "DATE_PART" | "SQRT" | "POWER" | "POW" | "EXP"
             | "LN" => ExprType::Known(DataType::Float64),
             "JSON_BOOL"
@@ -1203,7 +1207,6 @@ impl TypedExpr {
             | "VERSION"
             | "CURRENT_DATABASE"
             | "CURRENT_SCHEMA"
-            | "CURRENT_SCHEMAS"
             | "CURRENT_USER"
             | "SESSION_USER"
             | "PG_GET_USERBYID"
@@ -1223,6 +1226,7 @@ impl TypedExpr {
             | "PG_TYPEOF"
             | "STRING_AGG"
             | "STRING_AGG_DISTINCT" => ExprType::Known(DataType::Text),
+            "CURRENT_SCHEMAS" => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
             "PG_ARRAY" => {
                 if args.is_empty() {
                     ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text))
@@ -1267,9 +1271,16 @@ impl TypedExpr {
                 Some(dt) if dt.is_array() => ExprType::Known(dt),
                 _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
             },
-            "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => {
+            "GEN_RANDOM_UUID" => ExprType::Known(DataType::Uuid),
+            "CURRENT_TIMESTAMP" | "NOW" => {
                 DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
             }
+            "DATE_TRUNC" => match args.get(1).and_then(Self::describe_data_type) {
+                Some(DataType::Timestamptz) => ExprType::Known(DataType::Timestamptz),
+                _ => {
+                    DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
+                }
+            },
             "CURRENT_DATE" => {
                 DataType::from_sql_name("DATE").map_or(ExprType::Unknown, ExprType::Known)
             }
@@ -1621,14 +1632,25 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
     }
 
-    /// `json_col.key1.key2...`, which the parser reads as `JSON_TEXT(alias.json_col, 'key2...')`:
-    /// when no item is named `json_col`, the text at path `key1.key2...` of the column.
+    /// `json_col.key1.key2...` or `schema.table.col`, which the parser reads as
+    /// `JSON_TEXT(first.second, 'rest')`.
     fn json_dot_path_call(&mut self, name: &str, args: &[SqlExpr]) -> Result<Option<SqlExpr>> {
         let [SqlExpr::Column(c), SqlExpr::Literal(Value::Text(rest))] = args else {
             return Ok(None);
         };
         if name != "JSON_TEXT" || c.table.is_none() || matches!(self.resolve_col(c), Ok(Some(_))) {
             return Ok(None);
+        }
+        // Check `schema.table.col` against in-scope relations (whose default qualifier is the
+        // bare table name) before falling back to JSON dot-path extraction.
+        if !rest.contains('.') {
+            let schema_qualified = ColRef {
+                table: Some(c.column.clone()),
+                column: rest.to_string(),
+            };
+            if matches!(self.resolve_col(&schema_qualified), Ok(Some(_))) {
+                return Ok(Some(SqlExpr::Column(schema_qualified)));
+            }
         }
         Ok(self.json_dot_path(c)?.map(|_| SqlExpr::Func {
             name: name.to_owned(),
@@ -3727,9 +3749,21 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
                 param_as(a, ts, params);
             }
         }
-        "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" => {
+        "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" | "NEXTVAL"
+        | "CURRVAL" => {
             if let Some(a) = args.first_mut() {
                 param_as(a, DataType::Text, params);
+            }
+        }
+        "SETVAL" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Text, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Int64, params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, DataType::Bool, params);
             }
         }
         // A `$n` among the values takes their common type, as in PostgreSQL.

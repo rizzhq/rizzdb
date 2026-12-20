@@ -237,6 +237,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Insert {
             table,
             columns,
+            overriding: _,
             source,
             on_conflict,
             returning,
@@ -413,13 +414,22 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                     .as_ref()
                     .map_or(0, |cols| cols.iter().map(|c| estimate_str_bytes(c)).sum()),
             ),
-        Statement::Utility(Utility::DropView { names, .. }) => names
+        Statement::Utility(Utility::DropView { names, .. })
+        | Statement::Utility(Utility::DropSchema { names, .. })
+        | Statement::Utility(Utility::DropSequence { names, .. }) => names
             .iter()
             .map(|n| estimate_str_bytes(n))
             .fold(0usize, usize::saturating_add),
+        Statement::Utility(Utility::CreateSchema { name, .. }) => estimate_str_bytes(name),
+        Statement::Utility(Utility::CreateSequence(cs)) => {
+            estimate_str_bytes(&cs.name).saturating_add(128)
+        }
+        Statement::Utility(Utility::AlterSequence(al)) => {
+            estimate_str_bytes(&al.name).saturating_add(128)
+        }
         Statement::Utility(
             Utility::AlterTable { table, .. }
-            | Utility::Truncate { table }
+            | Utility::Truncate { table, .. }
             | Utility::CompactTable { table },
         ) => estimate_str_bytes(table).saturating_add(128),
         Statement::Utility(Utility::Checkpoint)

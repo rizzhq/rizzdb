@@ -77,6 +77,10 @@ pub struct DurableState {
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
     /// Live SQL view definitions keyed by ASCII-lowercased view name.
     pub views: BTreeMap<String, rizzdb_core::ViewDef>,
+    /// Live user-created SQL schema names (ASCII-lowercased).
+    pub schemas: std::collections::BTreeSet<String>,
+    /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
+    pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -155,6 +159,8 @@ impl DurableState {
                 .collect(),
             indexes: self.indexes.clone(),
             views: self.views.clone(),
+            schemas: self.schemas.clone(),
+            sequences: self.sequences.clone(),
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -204,6 +210,8 @@ impl DurableState {
             next_txn_id: header.next_txn_id,
             indexes: header.indexes.clone(),
             views: header.views.clone(),
+            schemas: header.schemas.clone(),
+            sequences: header.sequences.clone(),
             lifecycle: header.lifecycle.clone(),
         })
     }
@@ -276,6 +284,19 @@ impl DurableState {
                         }
                         CatalogChange::DropView { name } => {
                             self.views.remove(&name.to_ascii_lowercase());
+                        }
+                        CatalogChange::CreateSchema { name } => {
+                            self.schemas.insert(name.to_ascii_lowercase());
+                        }
+                        CatalogChange::DropSchema { name } => {
+                            self.schemas.remove(&name.to_ascii_lowercase());
+                        }
+                        CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                            self.sequences
+                                .insert(def.name.to_ascii_lowercase(), def.clone());
+                        }
+                        CatalogChange::DropSequence { name } => {
+                            self.sequences.remove(&name.to_ascii_lowercase());
                         }
                         CatalogChange::Batch(_) => {
                             unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -443,6 +464,8 @@ impl DurableState {
             next_txn_id,
             indexes: BTreeMap::new(),
             views: BTreeMap::new(),
+            schemas: std::collections::BTreeSet::new(),
+            sequences: BTreeMap::new(),
             lifecycle: CatalogLifecycle::default(),
         };
         let n = r.count(15)?;

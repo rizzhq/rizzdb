@@ -167,6 +167,8 @@ pub struct Database {
     query_pool: Option<Arc<QueryMemoryPool>>,
     /// Cooperative per-statement deadline (`DatabaseConfig::statement_timeout`).
     statement_timeout: Option<Duration>,
+    /// Shared sequence session state for top-level `Database::execute`/`Database::query` calls.
+    seq_state: Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>,
 }
 
 impl Database {
@@ -258,12 +260,19 @@ impl Database {
                 .query_memory_limit
                 .map(|limit| QueryMemoryPool::with_manager(limit, memory)),
             statement_timeout: config.statement_timeout,
+            seq_state: Arc::new(std::sync::Mutex::new(
+                rizzdb_query::SessionSeqState::default(),
+            )),
         }
     }
 
     /// A statement under the query memory pool and the statement timeout, if configured.
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
-        new_statement(self.query_pool.as_ref(), self.statement_timeout)
+        new_statement_with_seq(
+            self.query_pool.as_ref(),
+            self.statement_timeout,
+            Some(Arc::clone(&self.seq_state)),
+        )
     }
 
     /// The configured statement timeout, if any.
@@ -387,6 +396,9 @@ impl Database {
             statement_timeout: self.statement_timeout,
             txn: None,
             savepoints: Vec::new(),
+            seq_state: Arc::new(std::sync::Mutex::new(
+                rizzdb_query::SessionSeqState::default(),
+            )),
         }
     }
 
@@ -946,6 +958,7 @@ pub struct Connection {
     statement_timeout: Option<Duration>,
     txn: Option<OwnedTxn>,
     savepoints: Vec<(String, TxnSavepoint)>,
+    seq_state: Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>,
 }
 
 impl Connection {
@@ -958,7 +971,11 @@ impl Connection {
     }
 
     fn statement(&self) -> Arc<rizzdb_query::Statement> {
-        new_statement(self.query_pool.as_ref(), self.statement_timeout)
+        new_statement_with_seq(
+            self.query_pool.as_ref(),
+            self.statement_timeout,
+            Some(Arc::clone(&self.seq_state)),
+        )
     }
 
     /// Whether an explicit transaction is currently open on this connection.
@@ -1438,10 +1455,21 @@ fn new_statement(
     pool: Option<&Arc<QueryMemoryPool>>,
     timeout: Option<Duration>,
 ) -> Arc<rizzdb_query::Statement> {
+    new_statement_with_seq(pool, timeout, None)
+}
+
+#[allow(clippy::disallowed_methods)] // wall-clock deadline sits at public facade boundary
+fn new_statement_with_seq(
+    pool: Option<&Arc<QueryMemoryPool>>,
+    timeout: Option<Duration>,
+    seq_state: Option<Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>>,
+) -> Arc<rizzdb_query::Statement> {
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
-    Arc::new(
-        rizzdb_query::Statement::new()
-            .metered(pool)
-            .with_deadline(deadline),
-    )
+    let mut stmt = rizzdb_query::Statement::new()
+        .metered(pool)
+        .with_deadline(deadline);
+    if let Some(seq) = seq_state {
+        stmt = stmt.with_seq_state(seq);
+    }
+    Arc::new(stmt)
 }

@@ -3,7 +3,7 @@
 -- expression values, type coercion, and error atomicity.
 
 -- @skip[planned:ISS-0020]: partitioned table routing (CREATE TABLE ... PARTITION BY)
--- @skip[planned:ISS-bkqg]: array column subscript assignments and generated/identity sequences
+-- @skip[planned:ISS-bkqg]: array column subscript assignments
 -- @skip[non-goal:trigger]: BEFORE/AFTER INSERT triggers
 
 DROP TABLE IF EXISTS pg_insert_src;

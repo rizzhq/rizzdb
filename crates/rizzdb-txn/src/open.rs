@@ -250,6 +250,40 @@ impl EngineInner {
                             def: None,
                         });
                     }
+                    CatalogChange::CreateSchema { name } => {
+                        store.catalog.add_schema(crate::catalog::SchemaEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            live: true,
+                        });
+                    }
+                    CatalogChange::DropSchema { name } => {
+                        store.catalog.add_schema(crate::catalog::SchemaEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            live: false,
+                        });
+                    }
+                    CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                        store.catalog.add_sequence(crate::catalog::SequenceEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            def: Some(std::sync::Arc::new(def.clone())),
+                            value_only: false,
+                        });
+                    }
+                    CatalogChange::DropSequence { name } => {
+                        store.catalog.add_sequence(crate::catalog::SequenceEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            def: None,
+                            value_only: false,
+                        });
+                    }
                     // The format of a history with a projection's change (payload 5) is refused at
                     // its manifest (v6), and payload 6 has no such change.
                     other => {

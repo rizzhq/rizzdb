@@ -107,11 +107,19 @@ impl<'a> RowBinder<'a> {
         let (bind_scope, ids) = match scope {
             RowScope::Constant => (BindScope::new(ScopeId(0)), Vec::new()),
             RowScope::Table(def) => (
-                BindScope::from_table_def(ScopeId(0), def.name.clone(), def),
+                BindScope::from_table_def(
+                    ScopeId(0),
+                    rizzdb_core::split_schema_name(&def.name).1.to_owned(),
+                    def,
+                ),
                 def.live_columns().map(|(id, _)| id).collect(),
             ),
             RowScope::Conflict(def) => {
-                let mut s = BindScope::from_table_def(ScopeId(0), def.name.clone(), def);
+                let mut s = BindScope::from_table_def(
+                    ScopeId(0),
+                    rizzdb_core::split_schema_name(&def.name).1.to_owned(),
+                    def,
+                );
                 // As a `NATURAL` right side, every `EXCLUDED` column shares its name with a
                 // target column and is reachable only qualified.
                 s.push_join(
@@ -126,7 +134,7 @@ impl<'a> RowBinder<'a> {
             RowScope::Columns { table, columns } => {
                 let mut s = BindScope::new(ScopeId(0));
                 s.push_item(
-                    Some(table.to_owned()),
+                    Some(rizzdb_core::split_schema_name(table).1.to_owned()),
                     columns
                         .iter()
                         .map(|c| (c.name.clone(), c.data_type))
@@ -278,7 +286,7 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 if let SelectItem::QualifiedWildcard(qual) = item
-                    && qual != &def.name
+                    && !table_qual_matches(qual, &def.name)
                 {
                     return Err(qualifier_mismatch(qual, &def.name, "", clause));
                 }
@@ -303,12 +311,21 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
             SelectItem::Expr { expr, alias } => {
                 let e = binder.bind_inferring_with_catalog(catalog, expr, clause, params)?;
                 let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
-                cols.push((
-                    alias
-                        .clone()
-                        .unwrap_or_else(|| crate::ir::figure_col_name(expr, Some(&e.expr))),
-                    dt,
-                ));
+                let out_name = alias.clone().unwrap_or_else(|| {
+                    if let SqlExpr::Func { name, args } = expr
+                        && name == "JSON_TEXT"
+                        && let [
+                            SqlExpr::Column(_),
+                            SqlExpr::Literal(rizzdb_core::Value::Text(col)),
+                        ] = args.as_slice()
+                        && matches!(e.expr, TypedExpr::Column(_))
+                    {
+                        col.to_string()
+                    } else {
+                        crate::ir::figure_col_name(expr, Some(&e.expr))
+                    }
+                });
+                cols.push((out_name, dt));
                 out.push(ReturningItem::Expr(e));
             }
         }
@@ -317,6 +334,16 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
         columns: cols,
         items: out,
     })
+}
+
+fn table_qual_matches(qual: &str, canonical_table: &str) -> bool {
+    let (_, bare) = rizzdb_core::split_schema_name(canonical_table);
+    qual == canonical_table || qual == bare
+}
+
+fn schema_table_matches(schema: &str, tbl: &str, canonical_table: &str) -> bool {
+    let (def_sch, def_bare) = rizzdb_core::split_schema_name(canonical_table);
+    schema.eq_ignore_ascii_case(def_sch) && tbl == def_bare
 }
 
 fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
@@ -328,6 +355,33 @@ fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
 /// The clause restrictions: what the binder alone would accept but the clause does not.
 fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
     match expr {
+        SqlExpr::Func { name, args }
+            if name == "JSON_TEXT"
+                && matches!(
+                    args.as_slice(),
+                    [SqlExpr::Column(c), SqlExpr::Literal(rizzdb_core::Value::Text(rest))]
+                        if c.table.is_some() && !rest.contains('.')
+                ) =>
+        {
+            let [SqlExpr::Column(c), _] = args.as_slice() else {
+                unreachable!()
+            };
+            let sch = c.table.as_deref().expect("checked");
+            let is_schema_qual = match scope {
+                RowScope::Constant => false,
+                RowScope::Table(def) | RowScope::Conflict(def) => {
+                    schema_table_matches(sch, &c.column, &def.name)
+                }
+                RowScope::Columns { table, .. } => schema_table_matches(sch, &c.column, table),
+            };
+            if is_schema_qual {
+                return Ok(());
+            }
+            for a in args {
+                check_restrictions(a, scope, clause)?;
+            }
+            Ok(())
+        }
         SqlExpr::Column(c) => match scope {
             RowScope::Constant => Err(Error::InvalidQuery {
                 message: format!(
@@ -337,7 +391,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
             }),
             RowScope::Table(def) => {
                 if let Some(t) = &c.table
-                    && t != &def.name
+                    && !table_qual_matches(t, &def.name)
                     && !def
                         .live_columns()
                         .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
@@ -348,7 +402,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
             }
             RowScope::Columns { table, columns } => {
                 if let Some(t) = &c.table
-                    && t != table
+                    && !table_qual_matches(t, table)
                     && !columns
                         .iter()
                         .any(|col| col.name == *t && col.data_type == DataType::Json)
@@ -359,7 +413,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
             }
             RowScope::Conflict(def) => {
                 if let Some(t) = &c.table
-                    && t != &def.name
+                    && !table_qual_matches(t, &def.name)
                     && t != "excluded"
                     && !def
                         .live_columns()

@@ -56,6 +56,11 @@ impl Record {
                     }
                     CatalogChange::CreateView(v) => format!("create view {:?}", v.name),
                     CatalogChange::DropView { name } => format!("drop view {name:?}"),
+                    CatalogChange::CreateSchema { name } => format!("create schema {name:?}"),
+                    CatalogChange::DropSchema { name } => format!("drop schema {name:?}"),
+                    CatalogChange::CreateSequence(s) => format!("create sequence {:?}", s.name),
+                    CatalogChange::AlterSequence(s) => format!("alter sequence {:?}", s.name),
+                    CatalogChange::DropSequence { name } => format!("drop sequence {name:?}"),
                     CatalogChange::Batch(ops) => {
                         format!("catalog batch ({} op(s))", ops.len())
                     }
@@ -226,6 +231,26 @@ pub enum CatalogChange {
     /// Drop a persisted SQL view by name (change tag 15, catalog record version 9).
     DropView {
         /// The view name (matched ASCII case-insensitively).
+        name: String,
+    },
+    /// Create a persisted SQL schema (change tag 16, catalog record version 10).
+    CreateSchema {
+        /// The schema name (stored ASCII-lowercased).
+        name: String,
+    },
+    /// Drop a persisted SQL schema (change tag 17, catalog record version 10).
+    DropSchema {
+        /// The schema name (matched ASCII case-insensitively).
+        name: String,
+    },
+    /// Create a persisted SQL sequence (change tag 18, catalog record version 10).
+    CreateSequence(rizzdb_core::SequenceDef),
+    /// Replace/advance a persisted SQL sequence definition and state (change tag 19, catalog
+    /// record version 10).
+    AlterSequence(rizzdb_core::SequenceDef),
+    /// Drop a persisted SQL sequence by canonical key (change tag 20, catalog record version 10).
+    DropSequence {
+        /// The canonical sequence key (matched ASCII case-insensitively).
         name: String,
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL
