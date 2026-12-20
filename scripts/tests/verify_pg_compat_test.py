@@ -59,6 +59,23 @@ class VerifyPgCompatTest(unittest.TestCase):
             self.assertEqual(mod.main(["--type-oracle"]), 2)
             build.assert_called_once()
 
+    def test_auto_build_default_and_no_build_flag(self) -> None:
+        mod = _MOD
+        args = mod.parse_args([])
+        self.assertIsNone(args.server_bin)
+        self.assertFalse(args.no_build)
+        self.assertTrue(mod.parse_args(["--no-build"]).no_build)
+        with mock.patch.object(mod, "build_debug_server", return_value=None) as build:
+            self.assertEqual(mod.main([]), 2)
+            build.assert_called_once()
+        with (
+            mock.patch.object(mod, "build_debug_server") as build,
+            mock.patch.object(mod, "default_server_bin", return_value=Path("/nonexistent/bin")),
+            mock.patch("sys.stderr"),
+        ):
+            self.assertEqual(mod.main(["--no-build"]), 2)
+            build.assert_not_called()
+
     def test_norm_val_and_norm_rows(self) -> None:
         mod = _MOD
         self.assertEqual(mod.norm_val(None), ("NULL",))

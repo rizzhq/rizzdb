@@ -1657,13 +1657,29 @@ def build_type_oracle_server() -> Path | None:
     return TYPE_ORACLE_TARGET / "release" / "rizzdb-server"
 
 
+def build_debug_server() -> Path | None:
+    """Build the debug `rizzdb-server` binary so local runs never use a stale build."""
+    cmd = ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"]
+    print(f"verify-pg-compat: building rizzdb-server: {' '.join(cmd)}", file=sys.stderr)
+    res = subprocess.run(cmd, cwd=ROOT, check=False)
+    if res.returncode != 0:
+        print("verify-pg-compat: rizzdb-server build failed", file=sys.stderr)
+        return None
+    return ROOT / "target" / "debug" / "rizzdb-server"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--server-bin",
         type=Path,
-        default=default_server_bin(),
-        help="Path to rizzdb-server binary (default: target/debug or target/release)",
+        default=None,
+        help="Path to an existing rizzdb-server binary (skips cargo build)",
+    )
+    ap.add_argument(
+        "--no-build",
+        action="store_true",
+        help="Reuse default_server_bin() without running cargo build when --server-bin is omitted",
     )
     ap.add_argument(
         "--pg-bin",
@@ -1739,6 +1755,14 @@ def main(argv: list[str] | None = None) -> int:
         if built is None:
             return 2
         args.server_bin = built
+    elif args.server_bin is None:
+        if args.no_build:
+            args.server_bin = default_server_bin()
+        else:
+            built = build_debug_server()
+            if built is None:
+                return 2
+            args.server_bin = built
 
     if not args.server_bin.is_file():
         print(
