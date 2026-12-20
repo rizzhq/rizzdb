@@ -1104,6 +1104,12 @@ impl<'q> Aggregator<'q> {
                     let (rows, group_of) = self.distinct[a].first_rows_whole(src, self.mem);
                     accumulate(src, &rows, &group_of, &mut self.sums[a]);
                 }
+                AggFunc::BoolAnd
+                | AggFunc::BoolOr
+                | AggFunc::ArrayAgg
+                | AggFunc::ArrayAggDistinct
+                | AggFunc::StringAgg
+                | AggFunc::StringAggDistinct => {}
             }
         }
     }
@@ -1150,6 +1156,12 @@ impl<'q> Aggregator<'q> {
                     let (r, g) = self.distinct[a].first_rows(src, rows, &group_of, self.mem);
                     accumulate(src, &r, &g, &mut self.sums[a]);
                 }
+                AggFunc::BoolAnd
+                | AggFunc::BoolOr
+                | AggFunc::ArrayAgg
+                | AggFunc::ArrayAggDistinct
+                | AggFunc::StringAgg
+                | AggFunc::StringAggDistinct => {}
             }
         }
         self.group_buf = group_of;
@@ -1901,6 +1913,12 @@ impl<'q> Aggregator<'q> {
                 AggFunc::Count | AggFunc::Sum | AggFunc::Avg => {
                     accumulate(src, rows, &group_of, &mut self.sums[a]);
                 }
+                AggFunc::BoolAnd
+                | AggFunc::BoolOr
+                | AggFunc::ArrayAgg
+                | AggFunc::ArrayAggDistinct
+                | AggFunc::StringAgg
+                | AggFunc::StringAggDistinct => {}
             }
         }
     }

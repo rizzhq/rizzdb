@@ -20,7 +20,7 @@ fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => Some(subquery),
+        | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
     }
 }
@@ -128,6 +128,13 @@ pub(crate) fn uncovered_error(b: &BoundSelect) -> Result<()> {
 /// The error evaluating `e` row by row raises when it is an aggregate call.
 fn aggregate_call(e: &TypedExpr) -> Option<Error> {
     match e {
+        TypedExpr::Agg {
+            func:
+                rizzdb_core::ast::AggFunc::StringAgg | rizzdb_core::ast::AggFunc::StringAggDistinct,
+            ..
+        } => Some(invalid(
+            "aggregate function STRING_AGG is not allowed in this clause",
+        )),
         TypedExpr::Agg { .. } => Some(invalid(
             "unexpected unlowered aggregate in typed expression",
         )),

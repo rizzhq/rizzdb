@@ -262,16 +262,34 @@ impl TypeCoercer {
             } => Self::coerce_case(operand, branches, else_expr),
             TypedExpr::Func { name, args, .. } => Self::coerce_func(name, args),
             TypedExpr::Agg {
-                func, arg, filter, ..
+                func,
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
             } => {
                 let arg = arg.map(|a| Box::new(Self::coerce_expr(*a)));
+                let delim = delim.map(|d| Box::new(Self::coerce_expr(*d)));
                 let filter = filter.map(|f| Box::new(Self::coerce_expr(*f)));
+                let order_by = order_by.map(|mut obs| {
+                    for o in obs.iter_mut() {
+                        let e = std::mem::replace(
+                            &mut o.expr,
+                            TypedExpr::Literal(Value::Null, ExprType::Null),
+                        );
+                        o.expr = Self::coerce_expr(e);
+                    }
+                    obs
+                });
                 let ty =
                     agg_output_type(func, arg.as_deref().and_then(TypedExpr::describe_data_type));
                 TypedExpr::Agg {
                     func,
                     arg,
+                    delim,
                     filter,
+                    order_by,
                     ty,
                 }
             }
@@ -368,7 +386,7 @@ impl TypeCoercer {
                 negated,
             } => Self::coerce_in_subquery(expr, subquery, negated),
             TypedExpr::ScalarSubquery { subquery, .. } => Self::coerce_scalar_subquery(subquery),
-            TypedExpr::ArraySubquery { subquery } => Self::coerce_array_subquery(subquery),
+            TypedExpr::ArraySubquery { subquery, .. } => Self::coerce_array_subquery(subquery),
         }
     }
 
@@ -498,9 +516,13 @@ impl TypeCoercer {
 
     #[inline(never)]
     fn coerce_array_subquery(subquery: Box<BoundSelect>) -> TypedExpr {
-        TypedExpr::ArraySubquery {
-            subquery: Box::new(Self::coerce_select(*subquery)),
-        }
+        let sub = Box::new(Self::coerce_select(*subquery));
+        let ty = sub
+            .output_schema
+            .first()
+            .and_then(|(_, dt)| DataType::array_of(*dt))
+            .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text));
+        TypedExpr::ArraySubquery { subquery: sub, ty }
     }
 }
 
@@ -511,6 +533,9 @@ fn pg_typeof_name(expr: &TypedExpr) -> String {
         TypedExpr::Literal(Value::Text(_), _) => "unknown".to_owned(),
         TypedExpr::Cast { target, .. } => pg_typeof_cast_target(target),
         _ => match expr.expr_type() {
+            ExprType::Known(dt) if dt.is_array() => {
+                DataType::format_pg_type_oid(i64::from(dt.pg_oid()), -1)
+            }
             ExprType::Known(dt) => dt.pg_info_schema_type().to_owned(),
             ExprType::Null | ExprType::Unknown => "unknown".to_owned(),
         },

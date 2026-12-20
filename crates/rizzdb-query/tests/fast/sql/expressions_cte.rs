@@ -4196,7 +4196,7 @@ fn sql_semantics_hardening_regression() {
             "SELECT ARRAY_UPPER('{}', 1), ARRAY_UPPER('{1,2,3}', 1), \
                     ARRAY_UPPER('{1,2,3}', 2), ARRAY_UPPER('{1,2,3}', 0)"
         ),
-        vec![vec![Value::Null, Value::Int64(3), Value::Null, Value::Null]]
+        vec![vec![Value::Null, Value::Int32(3), Value::Null, Value::Null]]
     );
 
     // 6. WITH ORDINALITY and column aliases on table functions and derived tables.

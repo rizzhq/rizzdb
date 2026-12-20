@@ -117,12 +117,24 @@ fn expr_min_outer_depth(expr: &TypedExpr, min_depth: u16) -> bool {
                     .is_some_and(|e| expr_min_outer_depth(e, min_depth))
         }
         TypedExpr::Func { args, .. } => args.iter().any(|a| expr_min_outer_depth(a, min_depth)),
-        TypedExpr::Agg { arg, filter, .. } => {
+        TypedExpr::Agg {
+            arg,
+            delim,
+            filter,
+            order_by,
+            ..
+        } => {
             arg.as_deref()
                 .is_some_and(|a| expr_min_outer_depth(a, min_depth))
+                || delim
+                    .as_deref()
+                    .is_some_and(|d| expr_min_outer_depth(d, min_depth))
                 || filter
                     .as_deref()
                     .is_some_and(|f| expr_min_outer_depth(f, min_depth))
+                || order_by
+                    .as_deref()
+                    .is_some_and(|obs| obs.iter().any(|o| expr_min_outer_depth(&o.expr, min_depth)))
         }
         TypedExpr::Window { .. } => {
             let mut hit = false;
@@ -131,7 +143,7 @@ fn expr_min_outer_depth(expr: &TypedExpr, min_depth: u16) -> bool {
         }
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => {
+        | TypedExpr::ArraySubquery { subquery, .. } => {
             subquery.outer_refs.iter().any(|b| b.depth >= min_depth)
         }
         TypedExpr::InSubquery { expr, subquery, .. } => {
@@ -546,12 +558,25 @@ pub fn try_decorrelate_scalar_agg(expr: &TypedExpr) -> Option<DecorrelatedScalar
     let TypedExpr::Agg {
         func,
         arg,
+        delim: None,
         filter: None,
+        order_by: None,
         ty,
     } = &subquery.projections[0].expr
     else {
         return None;
     };
+    if matches!(
+        func,
+        AggFunc::BoolAnd
+            | AggFunc::BoolOr
+            | AggFunc::ArrayAgg
+            | AggFunc::ArrayAggDistinct
+            | AggFunc::StringAgg
+            | AggFunc::StringAggDistinct
+    ) {
+        return None;
+    }
     if let Some(a) = arg.as_deref()
         && !is_pure_local_scalar(a)
     {

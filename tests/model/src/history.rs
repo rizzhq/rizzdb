@@ -2014,6 +2014,12 @@ fn agg_name(agg: &Agg) -> &'static str {
         AggFunc::CountDistinct => "count(distinct",
         AggFunc::SumDistinct => "sum(distinct",
         AggFunc::AvgDistinct => "avg(distinct",
+        AggFunc::BoolAnd => "bool_and",
+        AggFunc::BoolOr => "bool_or",
+        AggFunc::ArrayAgg => "array_agg",
+        AggFunc::ArrayAggDistinct => "array_agg(distinct",
+        AggFunc::StringAgg => "string_agg",
+        AggFunc::StringAggDistinct => "string_agg(distinct",
     }
 }
 

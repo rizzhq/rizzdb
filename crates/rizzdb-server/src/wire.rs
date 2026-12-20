@@ -1149,7 +1149,7 @@ pub(crate) fn write_row_view(
         let present = if fmt == 0 {
             val.write_pg_text(scratch)
         } else {
-            val.write_pg_binary(scratch)
+            row.column_type(idx).write_pg_binary_value(&val, scratch)
         };
         if present {
             let cell_len = i32::try_from(scratch.len() - (len_at + 4)).map_err(|_| {

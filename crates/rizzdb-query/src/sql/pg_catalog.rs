@@ -313,7 +313,10 @@ impl CatalogView {
                 ("relispopulated", Bool),
                 ("relreplident", Text),
                 ("relispartition", Bool),
-                ("reloptions", Text),
+                (
+                    "reloptions",
+                    DataType::Array(rizzdb_core::ArrayElemType::Text),
+                ),
                 ("relpartbound", Text),
             ],
             Self::PgAttribute => &[
@@ -376,9 +379,15 @@ impl CatalogView {
                 ("indisready", Bool),
                 ("indislive", Bool),
                 ("indisreplident", Bool),
-                ("indkey", Text),
-                ("indcollation", Text),
-                ("indclass", Text),
+                ("indkey", DataType::Array(rizzdb_core::ArrayElemType::Int16)),
+                (
+                    "indcollation",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int64),
+                ),
+                (
+                    "indclass",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int64),
+                ),
                 ("indoption", Text),
                 ("indexprs", Text),
                 ("indpred", Text),
@@ -404,8 +413,11 @@ impl CatalogView {
                 ("connoinherit", Bool),
                 ("conenforced", Bool),
                 ("conperiod", Bool),
-                ("conkey", Text),
-                ("confkey", Text),
+                ("conkey", DataType::Array(rizzdb_core::ArrayElemType::Int16)),
+                (
+                    "confkey",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int16),
+                ),
                 ("conbin", Text),
             ],
             Self::PgAttrdef => &[
@@ -686,10 +698,15 @@ fn format_int2_array(nums: &[i64]) -> String {
 }
 
 fn format_int2_vector(nums: &[i64]) -> String {
-    nums.iter()
+    if nums.is_empty() {
+        return "{}".to_owned();
+    }
+    let inner = nums
+        .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(",");
+    format!("[0:{}]={{{inner}}}", nums.len() - 1)
 }
 
 fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
@@ -764,6 +781,7 @@ fn format_fk_constraintdef(
 pub(super) struct CatalogFnSnapshot {
     constraint_defs: HashMap<i64, String>,
     index_defs: HashMap<i64, String>,
+    index_cols: HashMap<i64, Vec<String>>,
     table_names: HashMap<i64, String>,
 }
 
@@ -780,8 +798,15 @@ impl CatalogFnSnapshot {
                     .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
             }
             for ix in reader.indexes_of(def.id) {
-                snap.index_defs
-                    .insert(sec_index_oid(ix.id), format_sec_indexdef(def, &ix));
+                let oid = sec_index_oid(ix.id);
+                snap.index_defs.insert(oid, format_sec_indexdef(def, &ix));
+                snap.index_cols.insert(
+                    oid,
+                    ix.columns()
+                        .iter()
+                        .map(|cid| def.columns[cid.index()].name.clone())
+                        .collect(),
+                );
                 if ix.is_unique() && !ix.is_primary_key_of(def) {
                     snap.constraint_defs
                         .insert(uniq_con_oid(ix.id), format_unique_constraintdef(def, &ix));
@@ -808,6 +833,13 @@ impl CatalogFnSnapshot {
 
     pub(super) fn indexdef(&self, oid: i64) -> Option<String> {
         self.index_defs.get(&oid).cloned()
+    }
+
+    pub(super) fn indexdef_col(&self, oid: i64, col_no: usize) -> Option<String> {
+        self.index_cols
+            .get(&oid)?
+            .get(col_no.checked_sub(1)?)
+            .cloned()
     }
 
     pub(super) fn regclass(&self, oid: i64) -> Option<String> {
@@ -1040,7 +1072,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Int64(-1),
                             Value::Int64(i64::from(dt.pg_type_size())),
                             Value::Int64(attnum),
-                            Value::Int64(0),
+                            Value::Int64(i64::from(dt.is_array())),
                             Value::Int64(-1),
                             Value::Int64(i64::from(dt.pg_typmod())),
                             Value::Bool(dt.pg_byval()),
@@ -1073,7 +1105,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Int64(-1),
                             Value::Int64(i64::from(dt.pg_type_size())),
                             Value::Int64(attnum),
-                            Value::Int64(0),
+                            Value::Int64(i64::from(dt.is_array())),
                             Value::Int64(-1),
                             Value::Int64(i64::from(dt.pg_typmod())),
                             Value::Bool(dt.pg_byval()),
@@ -1818,40 +1850,65 @@ fn pg_index_row(
         Value::text(&format_int2_vector(attnums)),
         Value::text(&format_int2_vector(&zeros)),
         Value::text(&format_int2_vector(&zeros)),
-        Value::text(&format_int2_vector(&zeros)),
+        Value::text(
+            &zeros
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
         Value::Null,
         Value::Null,
     ]
 }
 
 fn pg_type_rows() -> Vec<Vec<Value>> {
-    // (oid, typname, typlen, typbyval, typcategory)
-    let types: &[(i64, &str, i64, bool, &str)] = &[
-        (16, "bool", 1, true, "B"),
-        (17, "bytea", -1, false, "U"),
-        (19, "name", 64, false, "S"),
-        (20, "int8", 8, true, "N"),
-        (21, "int2", 2, true, "N"),
-        (23, "int4", 4, true, "N"),
-        (25, "text", -1, false, "S"),
-        (26, "oid", 4, true, "N"),
-        (114, "json", -1, false, "U"),
-        (700, "float4", 4, true, "N"),
-        (701, "float8", 8, true, "N"),
-        (1042, "bpchar", -1, false, "S"),
-        (1043, "varchar", -1, false, "S"),
-        (1082, "date", 4, true, "D"),
-        (1114, "timestamp", 8, true, "D"),
-        (1184, "timestamptz", 8, true, "D"),
-        (1700, "numeric", -1, false, "N"),
-        (2205, "regclass", 4, true, "N"),
-        (2206, "regtype", 4, true, "N"),
-        (2950, "uuid", 16, false, "U"),
-        (3802, "jsonb", -1, false, "U"),
+    // (oid, typname, typlen, typbyval, typcategory, typelem, typarray)
+    let types: &[(i64, &str, i64, bool, &str, i64, i64)] = &[
+        (16, "bool", 1, true, "B", 0, 1000),
+        (17, "bytea", -1, false, "U", 0, 1001),
+        (19, "name", 64, false, "S", 0, 1003),
+        (20, "int8", 8, true, "N", 0, 1016),
+        (21, "int2", 2, true, "N", 0, 1005),
+        (23, "int4", 4, true, "N", 0, 1007),
+        (25, "text", -1, false, "S", 0, 1009),
+        (26, "oid", 4, true, "N", 0, 1028),
+        (114, "json", -1, false, "U", 0, 199),
+        (700, "float4", 4, true, "N", 0, 1021),
+        (701, "float8", 8, true, "N", 0, 1022),
+        (1042, "bpchar", -1, false, "S", 0, 1014),
+        (1043, "varchar", -1, false, "S", 0, 1015),
+        (1082, "date", 4, true, "D", 0, 1182),
+        (1114, "timestamp", 8, true, "D", 0, 1115),
+        (1184, "timestamptz", 8, true, "D", 0, 1185),
+        (1700, "numeric", -1, false, "N", 0, 1231),
+        (2205, "regclass", 4, true, "N", 0, 2210),
+        (2206, "regtype", 4, true, "N", 0, 2211),
+        (2950, "uuid", 16, false, "U", 0, 2951),
+        (3802, "jsonb", -1, false, "U", 0, 3807),
+        // Standard array types (`typcategory = 'A'`, `typelem` pointing to base OID).
+        (199, "_json", -1, false, "A", 114, 0),
+        (1000, "_bool", -1, false, "A", 16, 0),
+        (1001, "_bytea", -1, false, "A", 17, 0),
+        (1005, "_int2", -1, false, "A", 21, 0),
+        (1007, "_int4", -1, false, "A", 23, 0),
+        (1009, "_text", -1, false, "A", 25, 0),
+        (1014, "_bpchar", -1, false, "A", 1042, 0),
+        (1015, "_varchar", -1, false, "A", 1043, 0),
+        (1016, "_int8", -1, false, "A", 20, 0),
+        (1021, "_float4", -1, false, "A", 700, 0),
+        (1022, "_float8", -1, false, "A", 701, 0),
+        (1028, "_oid", -1, false, "A", 26, 0),
+        (1115, "_timestamp", -1, false, "A", 1114, 0),
+        (1182, "_date", -1, false, "A", 1082, 0),
+        (1185, "_timestamptz", -1, false, "A", 1184, 0),
+        (1231, "_numeric", -1, false, "A", 1700, 0),
+        (2951, "_uuid", -1, false, "A", 2950, 0),
+        (3807, "_jsonb", -1, false, "A", 3802, 0),
     ];
     types
         .iter()
-        .map(|&(oid, name, typlen, byval, cat)| {
+        .map(|&(oid, name, typlen, byval, cat, typelem, typarray)| {
             vec![
                 Value::Int64(oid),
                 Value::text(name),
@@ -1865,16 +1922,18 @@ fn pg_type_rows() -> Vec<Vec<Value>> {
                 Value::Bool(true),
                 Value::text(","),
                 Value::Int64(0),
-                Value::Int64(0),
-                Value::Int64(0),
+                Value::Int64(typelem),
+                Value::Int64(typarray),
                 Value::Int64(0),
                 Value::Int64(-1),
                 Value::Bool(false),
-                Value::Int64(if matches!(oid, 19 | 25 | 1042 | 1043) {
-                    OID_COLLATION_DEFAULT
-                } else {
-                    0
-                }),
+                Value::Int64(
+                    if matches!(oid, 19 | 25 | 1042 | 1043 | 1009 | 1014 | 1015) {
+                        OID_COLLATION_DEFAULT
+                    } else {
+                        0
+                    },
+                ),
                 Value::Null,
             ]
         })

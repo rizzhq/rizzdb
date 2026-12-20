@@ -30,11 +30,19 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 98] = [
+pub const SCALAR_FUNCTIONS: [&str; 107] = [
     "ABS",
+    "ARRAY_APPEND",
+    "ARRAY_CAT",
+    "ARRAY_LENGTH",
+    "ARRAY_LOWER",
+    "ARRAY_NDIMS",
+    "ARRAY_POSITION",
+    "ARRAY_PREPEND",
     "ARRAY_TO_STRING",
     "ARRAY_UPPER",
     "BTRIM",
+    "CARDINALITY",
     "CEIL",
     "CEILING",
     "CHARACTER_LENGTH",
@@ -122,6 +130,7 @@ pub const SCALAR_FUNCTIONS: [&str; 98] = [
     "RTRIM",
     "SESSION_USER",
     "SQRT",
+    "STRING_TO_ARRAY",
     "STRPOS",
     "SUBSTR",
     "SUBSTRING",
@@ -1345,9 +1354,9 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     return Ok(Value::text(&other.format_text().unwrap_or_default()));
                 }
             };
-            let (parsed, _parse_guard) = parse_pg_array(rc, raw)?;
-            let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.len());
-            for (idx, elem) in parsed.iter().enumerate() {
+            let (parsed, _parse_guard) = parse_pg_array_metered(rc, raw)?;
+            let mut out_elems: Vec<&str> = Vec::with_capacity(parsed.elems.len());
+            for (idx, elem) in parsed.elems.iter().enumerate() {
                 if (idx & 0x3ff) == 0 {
                     rc.check_cancel()?;
                 }
@@ -1593,24 +1602,295 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let _ = eval(&args[0])?;
             Ok(Value::Null)
         }
-        "ARRAY_UPPER" => {
+        "ARRAY_UPPER" | "ARRAY_LOWER" | "ARRAY_LENGTH" => {
             if args.len() != 2 {
-                return Err(invalid("ARRAY_UPPER requires 2 arguments"));
+                return Err(invalid(format!("{name} requires 2 arguments")));
             }
             let arr = eval(&args[0])?;
             let dim = eval(&args[1])?;
             let (Value::Text(raw), Some(d)) = (arr, dim.as_i64()) else {
                 return Ok(Value::Null);
             };
-            if d != 1 {
+            let Ok(d) = i32::try_from(d) else {
                 return Ok(Value::Null);
+            };
+            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+            let out = match name {
+                "ARRAY_UPPER" => parsed.dim_upper(d),
+                "ARRAY_LOWER" => parsed.dim_lower(d),
+                "ARRAY_LENGTH" => parsed.dim_len(d).and_then(|n| i32::try_from(n).ok()),
+                _ => None,
+            };
+            Ok(out.map_or(Value::Null, Value::Int32))
+        }
+        "ARRAY_NDIMS" => {
+            if args.len() != 1 {
+                return Err(invalid("ARRAY_NDIMS requires 1 argument"));
             }
-            let (elems, _parse_guard) = parse_pg_array(rc, &raw)?;
-            if elems.is_empty() {
+            let Value::Text(raw) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+            let nd = parsed.ndims();
+            if nd == 0 {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Int64(elems.len() as i64))
+                Ok(Value::Int32(nd as i32))
             }
+        }
+        "CARDINALITY" => {
+            if args.len() != 1 {
+                return Err(invalid("CARDINALITY requires 1 argument"));
+            }
+            let Value::Text(raw) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+            let len = i32::try_from(parsed.cardinality()).map_err(|_| Error::NumericOverflow)?;
+            Ok(Value::Int32(len))
+        }
+        "STRING_TO_ARRAY" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(invalid("STRING_TO_ARRAY requires 2 or 3 arguments"));
+            }
+            let input = eval(&args[0])?;
+            let delim = eval(&args[1])?;
+            let null_str = match args.get(2) {
+                Some(a) => match eval(a)? {
+                    Value::Null => None,
+                    Value::Text(s) => Some(s.to_string()),
+                    other => {
+                        return Err(invalid(format!(
+                            "STRING_TO_ARRAY null_string must be Text, found {:?}",
+                            value_data_type(&other)
+                        )));
+                    }
+                },
+                None => None,
+            };
+            let Value::Text(s) = input else {
+                return Ok(Value::Null);
+            };
+            if s.is_empty() {
+                return Ok(Value::text("{}"));
+            }
+            let elems: Vec<Option<String>> = match delim {
+                Value::Null => s
+                    .chars()
+                    .map(|c| {
+                        let cs = c.to_string();
+                        if null_str.as_deref() == Some(cs.as_str()) {
+                            None
+                        } else {
+                            Some(cs)
+                        }
+                    })
+                    .collect(),
+                Value::Text(d) if d.is_empty() => {
+                    let v = if null_str.as_deref() == Some(s.as_ref()) {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                    vec![v]
+                }
+                Value::Text(d) => s
+                    .split(d.as_ref())
+                    .map(|part| {
+                        if null_str.as_deref() == Some(part) {
+                            None
+                        } else {
+                            Some(part.to_owned())
+                        }
+                    })
+                    .collect(),
+                other => {
+                    return Err(invalid(format!(
+                        "STRING_TO_ARRAY delimiter must be Text, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            let arr = rizzdb_core::array::PgArray {
+                dims: if elems.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![elems.len()]
+                },
+                lower_bounds: if elems.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![1]
+                },
+                elems,
+            };
+            let formatted = arr.format_pg_text();
+            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
+            Ok(Value::text(&formatted))
+        }
+        "ARRAY_APPEND" => {
+            if args.len() != 2 {
+                return Err(invalid("ARRAY_APPEND requires 2 arguments"));
+            }
+            let arr_val = eval(&args[0])?;
+            let elem_val = eval(&args[1])?;
+            let elem_opt = match &elem_val {
+                Value::Null => None,
+                Value::Text(s) => Some(s.to_string()),
+                other => other.pg_text(),
+            };
+            let (mut parsed, _parse_guard) = match arr_val {
+                Value::Null => (
+                    rizzdb_core::array::PgArray {
+                        dims: Vec::new(),
+                        lower_bounds: Vec::new(),
+                        elems: Vec::new(),
+                    },
+                    Reservation::new(rc),
+                ),
+                Value::Text(raw) => parse_pg_array_metered(rc, &raw)?,
+                other => {
+                    return Err(invalid(format!(
+                        "ARRAY_APPEND expects an array, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            if parsed.dims.len() > 1 {
+                return Err(invalid(
+                    "ARRAY_APPEND is only supported on 1-dimensional arrays",
+                ));
+            }
+            if parsed.dims.is_empty() {
+                parsed.dims.push(1);
+                parsed.lower_bounds.push(1);
+            } else {
+                parsed.dims[0] += 1;
+            }
+            parsed.elems.push(elem_opt);
+            let formatted = parsed.format_pg_text();
+            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
+            Ok(Value::text(&formatted))
+        }
+        "ARRAY_PREPEND" => {
+            if args.len() != 2 {
+                return Err(invalid("ARRAY_PREPEND requires 2 arguments"));
+            }
+            let elem_val = eval(&args[0])?;
+            let arr_val = eval(&args[1])?;
+            let elem_opt = match &elem_val {
+                Value::Null => None,
+                Value::Text(s) => Some(s.to_string()),
+                other => other.pg_text(),
+            };
+            let (mut parsed, _parse_guard) = match arr_val {
+                Value::Null => (
+                    rizzdb_core::array::PgArray {
+                        dims: Vec::new(),
+                        lower_bounds: Vec::new(),
+                        elems: Vec::new(),
+                    },
+                    Reservation::new(rc),
+                ),
+                Value::Text(raw) => parse_pg_array_metered(rc, &raw)?,
+                other => {
+                    return Err(invalid(format!(
+                        "ARRAY_PREPEND expects an array, found {:?}",
+                        value_data_type(&other)
+                    )));
+                }
+            };
+            if parsed.dims.len() > 1 {
+                return Err(invalid(
+                    "ARRAY_PREPEND is only supported on 1-dimensional arrays",
+                ));
+            }
+            if parsed.dims.is_empty() {
+                parsed.dims.push(1);
+                parsed.lower_bounds.push(1);
+            } else {
+                parsed.dims[0] += 1;
+            }
+            parsed.elems.insert(0, elem_opt);
+            let formatted = parsed.format_pg_text();
+            let _guard = reserve_scalar_bytes(rc, formatted.len())?;
+            Ok(Value::text(&formatted))
+        }
+        "ARRAY_CAT" => {
+            if args.len() != 2 {
+                return Err(invalid("ARRAY_CAT requires 2 arguments"));
+            }
+            let left = eval(&args[0])?;
+            let right = eval(&args[1])?;
+            match (left, right) {
+                (Value::Null, Value::Null) => Ok(Value::Null),
+                (Value::Null, v) | (v, Value::Null) => Ok(v),
+                (Value::Text(lraw), Value::Text(rraw)) => {
+                    let (mut la, _lg) = parse_pg_array_metered(rc, &lraw)?;
+                    let (ra, _rg) = parse_pg_array_metered(rc, &rraw)?;
+                    if la.dims.is_empty() {
+                        return Ok(Value::text(&ra.format_pg_text()));
+                    }
+                    if ra.dims.is_empty() {
+                        return Ok(Value::text(&la.format_pg_text()));
+                    }
+                    if la.dims.len() != ra.dims.len() || la.dims[1..] != ra.dims[1..] {
+                        return Err(invalid("cannot concatenate incompatible arrays"));
+                    }
+                    la.dims[0] += ra.dims[0];
+                    la.elems.extend(ra.elems);
+                    let formatted = la.format_pg_text();
+                    let _guard = reserve_scalar_bytes(rc, formatted.len())?;
+                    Ok(Value::text(&formatted))
+                }
+                _ => Err(invalid("ARRAY_CAT expects array arguments")),
+            }
+        }
+        "ARRAY_POSITION" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(invalid("ARRAY_POSITION requires 2 or 3 arguments"));
+            }
+            let arr = eval(&args[0])?;
+            let target = eval(&args[1])?;
+            let start = match args.get(2) {
+                Some(a) => match eval(a)?.as_i64() {
+                    Some(v) => Some(v),
+                    None => return Ok(Value::Null),
+                },
+                None => None,
+            };
+            let Value::Text(raw) = arr else {
+                return Ok(Value::Null);
+            };
+            let (parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+            if parsed.dims.is_empty() {
+                return Ok(Value::Null);
+            }
+            if parsed.dims.len() != 1 {
+                return Err(invalid(
+                    "searching for elements in multidimensional arrays is not supported",
+                ));
+            }
+            let lb = i64::from(parsed.lower_bounds[0]);
+            let start_idx = match start {
+                Some(s) if s > lb => (s - lb) as usize,
+                _ => 0,
+            };
+            let target_opt = match &target {
+                Value::Null => None,
+                Value::Text(s) => Some(s.to_string()),
+                other => other.pg_text(),
+            };
+            for (i, elem) in parsed.elems.iter().enumerate().skip(start_idx) {
+                if (i & 0x3ff) == 0 {
+                    rc.check_cancel()?;
+                }
+                if elem == &target_opt {
+                    let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
+                    return Ok(Value::Int32(pos));
+                }
+            }
+            Ok(Value::Null)
         }
         "PG_ARRAY_INDEX" => {
             if args.len() != 2 {
@@ -1621,14 +1901,11 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let (Value::Text(raw), Some(i)) = (arr, idx.as_i64()) else {
                 return Ok(Value::Null);
             };
-            if i < 1 {
+            let Ok(idx) = i32::try_from(i) else {
                 return Ok(Value::Null);
-            }
-            let (elems, _parse_guard) = parse_pg_array(rc, &raw)?;
-            Ok(match elems.get((i - 1) as usize) {
-                Some(Some(s)) => Value::text(s),
-                _ => Value::Null,
-            })
+            };
+            let (_parsed, _guard) = parse_pg_array_metered(rc, &raw)?;
+            rizzdb_core::array::array_subscript_1d(&raw, DataType::Text, idx)
         }
         "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
             "aggregate function STRING_AGG is not allowed in this clause",
@@ -1902,6 +2179,31 @@ fn parse_pg_array<'a>(
         rizzdb_core::CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
     let elems = rizzdb_core::parse_pg_array_elements(raw, false, &mut ctx)?;
     Ok((elems, guard))
+}
+
+/// Parses a (possibly multi-dimensional) PostgreSQL array literal via
+/// [`rizzdb_core::array::parse_pg_array`], metering amplification against the active query budget
+/// and checking cancellation before allocating.
+fn parse_pg_array_metered<'a>(
+    rc: &'a dyn Resources,
+    raw: &str,
+) -> Result<(rizzdb_core::array::PgArray, Reservation<'a>)> {
+    rc.check_cancel()?;
+    let mut guard = Reservation::new(rc);
+    if rc.metered() {
+        let est_elems = raw
+            .bytes()
+            .filter(|&b| b == b',' || b.is_ascii_whitespace())
+            .count()
+            .saturating_add(1);
+        let est_bytes = raw
+            .len()
+            .saturating_add(est_elems.saturating_mul(std::mem::size_of::<Option<String>>()));
+        guard.grow(est_bytes)?;
+    }
+    let parsed = rizzdb_core::array::parse_pg_array(raw)?;
+    rc.check_cancel()?;
+    Ok((parsed, guard))
 }
 
 fn eval_pg_array_cmp(

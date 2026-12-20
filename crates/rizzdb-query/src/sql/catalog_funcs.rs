@@ -57,12 +57,25 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 Value::Text(s) => s.parse::<i64>().unwrap_or(0),
                 _ => return Ok(Value::Null),
             };
-            for a in &args[1..] {
-                let _ = eval(a)?;
+            let col_no = match args.get(1) {
+                Some(a) => match eval(a)? {
+                    Value::Null => return Ok(Value::Null),
+                    v => v.as_i64().unwrap_or(0),
+                },
+                None => 0,
+            };
+            if let Some(a2) = args.get(2) {
+                let _ = eval(a2)?;
             }
-            Ok(snap
-                .and_then(|s| s.indexdef(oid))
-                .map_or(Value::Null, |s| Value::text(&s)))
+            if col_no > 0 {
+                Ok(snap
+                    .and_then(|s| s.indexdef_col(oid, col_no as usize))
+                    .map_or(Value::Null, |s| Value::text(&s)))
+            } else {
+                Ok(snap
+                    .and_then(|s| s.indexdef(oid))
+                    .map_or(Value::Null, |s| Value::text(&s)))
+            }
         }
         "PG_REGCLASS" => {
             if args.len() != 1 {

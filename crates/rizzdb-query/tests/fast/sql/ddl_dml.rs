@@ -5251,13 +5251,18 @@ fn pg_compat_keep_assignment_limit_negzero_and_array_subquery() {
     assert!(execute_sql(&engine, "UPDATE k_t SET n = 1.5 WHERE id = 1").is_err());
     assert!(execute_sql(&engine, "UPDATE k_t SET s = 123 WHERE id = 1").is_err());
 
-    // DIFF-08 (tracked for native SQL arrays): ARRAY(SELECT int_col) currently returns text `{10,20}`.
+    // DIFF-08 (closed): ARRAY(SELECT int_col) returns typed DataType::Array(Int32).
     let desc = prepare_sql("SELECT ARRAY(SELECT n FROM k_t ORDER BY id)")
         .unwrap()
         .describe(&engine.begin_read_only())
         .unwrap();
     let cols: Vec<_> = desc.columns.unwrap().into_iter().map(|(_, t)| t).collect();
-    assert_eq!(cols, vec![rizzdb_core::DataType::Text]);
+    assert_eq!(
+        cols,
+        vec![rizzdb_core::DataType::Array(
+            rizzdb_core::ArrayElemType::Int32
+        )]
+    );
     assert_eq!(
         query_rows(&engine, "SELECT ARRAY(SELECT n FROM k_t ORDER BY id)"),
         vec![vec![Value::text("{10,20}")]]

@@ -168,6 +168,18 @@ pub enum AggFunc {
     SumDistinct,
     /// `AVG(DISTINCT column)`
     AvgDistinct,
+    /// `BOOL_AND(column)` / `EVERY(column)`
+    BoolAnd,
+    /// `BOOL_OR(column)`
+    BoolOr,
+    /// `ARRAY_AGG(column [ORDER BY ...])`
+    ArrayAgg,
+    /// `ARRAY_AGG(DISTINCT column [ORDER BY ...])`
+    ArrayAggDistinct,
+    /// `STRING_AGG(column, delim [ORDER BY ...])`
+    StringAgg,
+    /// `STRING_AGG(DISTINCT column, delim [ORDER BY ...])`
+    StringAggDistinct,
 }
 
 impl AggFunc {
@@ -179,17 +191,24 @@ impl AggFunc {
             Self::Min => "min",
             Self::Max => "max",
             Self::Avg | Self::AvgDistinct => "avg",
+            Self::BoolAnd => "bool_and",
+            Self::BoolOr => "bool_or",
+            Self::ArrayAgg | Self::ArrayAggDistinct => "array_agg",
+            Self::StringAgg | Self::StringAggDistinct => "string_agg",
         }
     }
 
-    /// The function over the distinct values of its input (`MIN` and `MAX` are their own).
+    /// The function over the distinct values of its input (`MIN`, `MAX`, `BOOL_AND`, `BOOL_OR` are
+    /// their own).
     #[must_use]
     pub fn distinct(self) -> Self {
         match self {
             Self::Count | Self::CountDistinct => Self::CountDistinct,
             Self::Sum | Self::SumDistinct => Self::SumDistinct,
             Self::Avg | Self::AvgDistinct => Self::AvgDistinct,
-            Self::Min | Self::Max => self,
+            Self::ArrayAgg | Self::ArrayAggDistinct => Self::ArrayAggDistinct,
+            Self::StringAgg | Self::StringAggDistinct => Self::StringAggDistinct,
+            Self::Min | Self::Max | Self::BoolAnd | Self::BoolOr => self,
         }
     }
 
@@ -200,6 +219,8 @@ impl AggFunc {
             Self::CountDistinct => (Self::Count, true),
             Self::SumDistinct => (Self::Sum, true),
             Self::AvgDistinct => (Self::Avg, true),
+            Self::ArrayAggDistinct => (Self::ArrayAgg, true),
+            Self::StringAggDistinct => (Self::StringAgg, true),
             f => (f, false),
         }
     }
@@ -217,6 +238,9 @@ impl AggFunc {
             Self::Sum => input.sum_type(),
             Self::Avg => input.avg_type(),
             Self::Min | Self::Max => input.is_orderable().then_some(input),
+            Self::BoolAnd | Self::BoolOr => (input == DataType::Bool).then_some(DataType::Bool),
+            Self::ArrayAgg => DataType::array_of(input),
+            Self::StringAgg => Some(DataType::Text),
             _ => Some(DataType::Int64),
         }
     }

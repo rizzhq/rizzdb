@@ -37,7 +37,7 @@ pub use ir::{
     BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, BoundWindowOrder,
     BoundWindowSpec, ColumnBinding, ExprType, JoinKind, JoinedItem, ScopeEntry, ScopeId, SetOp,
     SlotId, SqlBinder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc,
-    contains_window, resolve_flat, resolve_named,
+    contains_srf, contains_window, is_srf_func, resolve_flat, resolve_named,
 };
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].

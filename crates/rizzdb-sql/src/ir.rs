@@ -172,6 +172,11 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
             .and_then(DataType::sum_type)
             .unwrap_or(DataType::Int64),
         AggFunc::Min | AggFunc::Max => input.unwrap_or(DataType::Int64),
+        AggFunc::BoolAnd | AggFunc::BoolOr => DataType::Bool,
+        AggFunc::ArrayAgg | AggFunc::ArrayAggDistinct => input
+            .and_then(DataType::array_of)
+            .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+        AggFunc::StringAgg | AggFunc::StringAggDistinct => DataType::Text,
     }
 }
 
@@ -693,8 +698,13 @@ pub enum TypedExpr {
         func: AggFunc,
         /// Bound input expression (`None` for `COUNT(*)`).
         arg: Option<Box<TypedExpr>>,
+        /// Optional second argument (`STRING_AGG` delimiter).
+        delim: Option<Box<TypedExpr>>,
         /// Optional `FILTER (WHERE ...)` boolean predicate.
         filter: Option<Box<TypedExpr>>,
+        /// Optional intra-aggregate `ORDER BY` clauses.
+        #[allow(clippy::box_collection)]
+        order_by: Option<Box<Vec<BoundWindowOrder>>>,
         /// Concrete output [`DataType`].
         ty: DataType,
     },
@@ -738,6 +748,8 @@ pub enum TypedExpr {
     ArraySubquery {
         /// Bound subquery.
         subquery: Box<BoundSelect>,
+        /// Typed array output type (`DataType::Array(elem)`).
+        ty: DataType,
     },
 }
 
@@ -925,9 +937,21 @@ impl TypedExpr {
                 else_expr.iter_mut().for_each(|a| f(a));
             }
             Self::Func { args, .. } => args.iter_mut().for_each(f),
-            Self::Agg { arg, filter, .. } => {
+            Self::Agg {
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
                 arg.iter_mut().for_each(|a| f(a));
+                delim.iter_mut().for_each(|d| f(d));
                 filter.iter_mut().for_each(|flt| f(flt));
+                if let Some(obs) = order_by {
+                    for o in obs.iter_mut() {
+                        f(&mut o.expr);
+                    }
+                }
             }
             Self::Window {
                 args, filter, over, ..
@@ -994,9 +1018,21 @@ impl TypedExpr {
                 else_expr.iter().for_each(|a| f(a));
             }
             Self::Func { args, .. } => args.iter().for_each(f),
-            Self::Agg { arg, filter, .. } => {
+            Self::Agg {
+                arg,
+                delim,
+                filter,
+                order_by,
+                ..
+            } => {
                 arg.iter().for_each(|a| f(a));
+                delim.iter().for_each(|d| f(d));
                 filter.iter().for_each(|flt| f(flt));
+                if let Some(obs) = order_by {
+                    for o in obs.iter() {
+                        f(&o.expr);
+                    }
+                }
             }
             Self::Window {
                 args, filter, over, ..
@@ -1034,7 +1070,7 @@ impl TypedExpr {
             | Self::Window { ty, .. }
             | Self::ScalarSubquery { ty, .. } => *ty,
             Self::Cast { target, .. } => ExprType::Known(target.output_data_type()),
-            Self::Agg { ty, .. } => ExprType::Known(*ty),
+            Self::Agg { ty, .. } | Self::ArraySubquery { ty, .. } => ExprType::Known(*ty),
             Self::Cmp { .. }
             | Self::And(..)
             | Self::Or(..)
@@ -1044,7 +1080,6 @@ impl TypedExpr {
             | Self::InSet { .. }
             | Self::Exists { .. }
             | Self::InSubquery { .. } => ExprType::Known(DataType::Bool),
-            Self::ArraySubquery { .. } => ExprType::Known(DataType::Text),
         }
     }
 
@@ -1104,7 +1139,6 @@ impl TypedExpr {
             | "STRPOS"
             | "JSON_INT"
             | "PG_BACKEND_PID"
-            | "ARRAY_UPPER"
             | "PG_PARTITION_ANCESTORS"
             | "PG_PARTITION_ROOT"
             | "TO_REGTYPE"
@@ -1184,14 +1218,55 @@ impl TypedExpr {
             | "PG_ENCODING_TO_CHAR"
             | "CURRENT_SETTING"
             | "QUOTE_IDENT"
-            | "PG_ARRAY"
-            | "PG_ARRAY_SUBQUERY"
             | "ARRAY_TO_STRING"
-            | "PG_ARRAY_INDEX"
             | "PG_GET_STATISTICSOBJDEF_COLUMNS"
             | "PG_TYPEOF"
             | "STRING_AGG"
             | "STRING_AGG_DISTINCT" => ExprType::Known(DataType::Text),
+            "PG_ARRAY" => {
+                if args.is_empty() {
+                    ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text))
+                } else {
+                    match ExprType::fold_known_only(args.iter().map(Self::expr_type)) {
+                        Some(dt) => DataType::array_of(dt).map_or(
+                            ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                            ExprType::Known,
+                        ),
+                        None => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                    }
+                }
+            }
+            "PG_ARRAY_SUBQUERY" => match args.first().and_then(Self::describe_data_type) {
+                Some(dt) => DataType::array_of(dt).map_or(
+                    ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+                    ExprType::Known,
+                ),
+                None => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+            },
+            "PG_ARRAY_INDEX" | "UNNEST" => match args
+                .first()
+                .and_then(Self::describe_data_type)
+                .and_then(DataType::array_elem)
+            {
+                Some(elem) => ExprType::Known(elem),
+                None => ExprType::Known(DataType::Text),
+            },
+            "GENERATE_SUBSCRIPTS"
+            | "ARRAY_LENGTH"
+            | "ARRAY_LOWER"
+            | "ARRAY_UPPER"
+            | "ARRAY_NDIMS"
+            | "CARDINALITY"
+            | "ARRAY_POSITION" => ExprType::Known(DataType::Int32),
+            "STRING_TO_ARRAY" => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+            "ARRAY_APPEND" | "ARRAY_CAT" => match args.first().and_then(Self::describe_data_type) {
+                Some(dt) if dt.is_array() => ExprType::Known(dt),
+                _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+            },
+            "ARRAY_PREPEND" => match args.get(1).and_then(Self::describe_data_type) {
+                Some(dt) if dt.is_array() => ExprType::Known(dt),
+                _ => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+            },
             "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => {
                 DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
             }
@@ -2088,7 +2163,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         expr: TypedExpr::Agg {
                             func: *func,
                             arg: arg_expr.map(Box::new),
+                            delim: None,
                             filter: None,
+                            order_by: None,
                             ty: out_ty,
                         },
                         data_type: out_ty,
@@ -2224,7 +2301,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     BoundOrderTarget::Expr(TypedExpr::Agg {
                         func: *func,
                         arg: arg_expr.map(Box::new),
+                        delim: None,
                         filter: None,
+                        order_by: None,
                         ty: out_ty,
                     })
                 }
@@ -2726,9 +2805,20 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
             SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
-            SqlExpr::Agg { func, arg, filter } => {
-                self.bind_agg_expr(*func, arg.as_deref(), filter.as_deref(), params)?
-            }
+            SqlExpr::Agg {
+                func,
+                arg,
+                delim,
+                filter,
+                order_by,
+            } => self.bind_agg_expr(
+                *func,
+                arg.as_deref(),
+                delim.as_deref(),
+                filter.as_deref(),
+                order_by.as_deref().map(Vec::as_slice),
+                params,
+            )?,
             SqlExpr::Window(w) => self.bind_window_expr(
                 &w.func_name,
                 w.distinct,
@@ -2893,13 +2983,50 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &mut self,
         func: AggFunc,
         arg: Option<&SqlExpr>,
+        delim: Option<&SqlExpr>,
         filter: Option<&SqlExpr>,
+        order_by: Option<&[(SqlExpr, Order)]>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        let mut bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        if matches!(func, AggFunc::BoolAnd | AggFunc::BoolOr)
+            && let Some(ref mut a) = bound_arg
+        {
+            param_as(a, DataType::Bool, params);
+            if self.mode == BindMode::Strict
+                && let ExprType::Known(dt) = a.expr_type()
+                && dt != DataType::Bool
+            {
+                return Err(invalid(format!(
+                    "{} requires boolean argument, found {dt:?}",
+                    func.name()
+                )));
+            }
+        }
+        let bound_delim = delim
+            .map(|d| {
+                let mut bd = self.bind_expr_inner(d, params)?;
+                param_as(&mut bd, DataType::Text, params);
+                Ok::<_, Error>(bd)
+            })
+            .transpose()?;
         let bound_filter = filter
             .map(|f| self.bind_condition(f, "FILTER", params))
             .transpose()?;
+        let bound_order = match order_by {
+            Some(obs) if !obs.is_empty() => {
+                let mut out = Vec::with_capacity(obs.len());
+                for (oe, ord) in obs {
+                    let be = self.bind_expr_inner(oe, params)?;
+                    out.push(BoundWindowOrder {
+                        expr: be,
+                        order: *ord,
+                    });
+                }
+                Some(Box::new(out))
+            }
+            _ => None,
+        };
         let ty = agg_output_type(
             func,
             bound_arg.as_ref().and_then(TypedExpr::describe_data_type),
@@ -2907,7 +3034,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         Ok(TypedExpr::Agg {
             func,
             arg: bound_arg.map(Box::new),
+            delim: bound_delim.map(Box::new),
             filter: bound_filter.map(Box::new),
+            order_by: bound_order,
             ty,
         })
     }
@@ -3334,8 +3463,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
+        let ty = bound_sub
+            .output_schema
+            .first()
+            .and_then(|(_, dt)| DataType::array_of(*dt))
+            .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text));
         Ok(TypedExpr::ArraySubquery {
             subquery: bound_sub,
+            ty,
         })
     }
 }
@@ -3437,6 +3572,26 @@ fn check_count_expr(e: &TypedExpr) -> Result<()> {
     res
 }
 
+/// Whether `name` (uppercase) is a target-list set-returning function (`UNNEST`,
+/// `GENERATE_SUBSCRIPTS`, `GENERATE_SERIES`).
+#[must_use]
+pub fn is_srf_func(name: &str) -> bool {
+    matches!(name, "UNNEST" | "GENERATE_SUBSCRIPTS" | "GENERATE_SERIES")
+}
+
+/// Whether `e` contains any target-list set-returning function outside nested subqueries.
+#[must_use]
+pub fn contains_srf(e: &TypedExpr) -> bool {
+    if let TypedExpr::Func { name, .. } = e
+        && is_srf_func(name)
+    {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(|c| found |= contains_srf(c));
+    found
+}
+
 fn table_func_columns(
     name: &str,
     args: &[TypedExpr],
@@ -3450,8 +3605,15 @@ fn table_func_columns(
                 DataType::generate_series_type(&arg_types),
             )]
         }
-        "UNNEST" => vec![("unnest".to_owned(), DataType::Text)],
-        "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int64)],
+        "UNNEST" => {
+            let elem_ty = args
+                .first()
+                .and_then(TypedExpr::describe_data_type)
+                .and_then(DataType::array_elem)
+                .unwrap_or(DataType::Text);
+            vec![("unnest".to_owned(), elem_ty)]
+        }
+        "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int32)],
         _ => vec![(name.to_ascii_lowercase(), DataType::Text)],
     };
     if with_ordinality {
@@ -3515,6 +3677,30 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
                 for a in &mut args[1..] {
                     param_as(a, dt, params);
                 }
+            }
+        }
+        "GENERATE_SUBSCRIPTS" | "ARRAY_LENGTH" | "ARRAY_LOWER" | "ARRAY_UPPER" => {
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Int32, params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, DataType::Bool, params);
+            }
+        }
+        "PG_ARRAY_INDEX" => {
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Int32, params);
+            }
+        }
+        "PG_GET_INDEXDEF" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Int64, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Int32, params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, DataType::Bool, params);
             }
         }
         "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"

@@ -143,7 +143,15 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "\n"
             "    @property\n"
             "    def window_range_non_numeric(self):\n"
-            "        return exclusions.open()\n",
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def array_type(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def schemas(self):\n"
+            "        return exclusions.closed()\n",
             encoding="utf-8",
         )
         (test_root / "setup.cfg").write_text(
@@ -166,16 +174,18 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         # Unmodified upstream `sqlalchemy.testing.suite` classes verified against RizzDB
         # (including keyless tables per ADR-0059 and exact NUMERIC per ADR-0026).
         # Excluded upstream classes have documented causes:
-        # - HasTableTest, QuotedNameArgumentTest: temporary tables / SQL views / quoted reflection (`planned:ISS-bkqg`)
-        # - HasIndexTest, ComponentReflectionTest, CompositeKeyReflectionTest: `array_agg(... ORDER BY ...)` + `unnest` (`planned:ISS-bkqg`)
-        # - InsertBehaviorTest, ReturningTest, Identity*, Sequence*, LastrowidTest: `SERIAL`/sequences/auto-increment (`planned:ISS-bkqg`)
-        # - TableDDLTest, *Schema*: multi-schema `CREATE SCHEMA` (`non-goal:multi-schema`)
-        # - IntervalTest, EnumTest, ArrayTest, Time*Test, UuidTest: types (`planned:ISS-bkqg` / `planned:ISS-6bgk`)
+        # - HasTableTest, QuotedNameArgumentTest: temporary tables / quoted reflection
+        # - ComponentReflectionTest: expression indexes, comments, schemas, views
+        # - InsertBehaviorTest, ReturningTest, Identity*, Sequence*, LastrowidTest: `SERIAL`/sequences (`planned:ISS-6bgk`)
+        # - TableDDLTest, *Schema*: multi-schema `CREATE SCHEMA` (`planned:ISS-6bgk`)
+        # - IntervalTest, EnumTest, Time*Test, UuidTest, DateTimeTZTest: types (`planned:ISS-6bgk`)
         (test_root / "test_upstream.py").write_text(
             "from sqlalchemy.testing.suite import (  # noqa: F401\n"
+            "    ArrayTest,\n"
             "    BinaryTest,\n"
             "    BooleanTest,\n"
             "    CTETest,\n"
+            "    CompositeKeyReflectionTest,\n"
             "    CompoundSelectTest,\n"
             "    DateTest,\n"
             "    DateTimeMicrosecondsTest,\n"
@@ -186,6 +196,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "    ExistsTest,\n"
             "    ExpandingBoundInTest,\n"
             "    FetchLimitOffsetTest,\n"
+            "    HasIndexTest,\n"
             "    IntegerTest,\n"
             "    IsOrIsNotDistinctFromTest,\n"
             "    JSONTest,\n"
@@ -492,21 +503,51 @@ def run_sqlalchemy_orm(server_bin: Path) -> SuiteResult:
                     out = list(pool.map(worker, range(12)))
                 assert len(out) == 12
 
+            def t_reflect_pk() -> None:
+                insp = inspect(engine)
+                pk = insp.get_pk_constraint("users")
+                assert pk["constrained_columns"] == ["id"], f"unexpected pk: {pk}"
+                assert pk["name"] == "users_pkey", f"unexpected pk name: {pk}"
+
+            def t_reflect_unique_constraints() -> None:
+                insp = inspect(engine)
+                uniques = insp.get_unique_constraints("users")
+                assert any(u["column_names"] == ["email"] for u in uniques), (
+                    f"expected unique constraint on email, got: {uniques}"
+                )
+
+            def t_reflect_indexes() -> None:
+                with engine.begin() as conn:
+                    conn.execute(sa.text("CREATE INDEX ix_orders_user_id ON orders (user_id)"))
+                insp = inspect(engine)
+                idxs = insp.get_indexes("orders")
+                assert any(
+                    idx["name"] == "ix_orders_user_id"
+                    and idx["column_names"] == ["user_id"]
+                    and not idx["unique"]
+                    for idx in idxs
+                ), f"expected ix_orders_user_id in {idxs}"
+                # Unique constraint index on users.email is reflected with duplicates_constraint.
+                user_idxs = insp.get_indexes("users")
+                assert any(
+                    idx["column_names"] == ["email"]
+                    and idx["unique"]
+                    and idx.get("duplicates_constraint")
+                    for idx in user_idxs
+                ), f"expected unique constraint index on users.email in {user_idxs}"
+
             check("create_all", t_create_all)
             check("reflect_schemas_and_tables", t_reflect_schemas_and_tables)
             check("reflect_columns", t_reflect_columns)
             check("reflect_checks_and_fks", t_reflect_checks_and_fks)
+            check("reflect_pk_constraint", t_reflect_pk)
+            check("reflect_unique_constraints", t_reflect_unique_constraints)
+            check("reflect_indexes", t_reflect_indexes)
             check("orm_crud_and_relationships", t_orm_crud_and_relationships)
             check("upsert_returning", t_upsert_returning)
             check("nested_savepoint", t_nested_savepoint)
             check("fk_and_check_violations", t_fk_and_check_violations)
             check("cascade_delete_and_pool", t_cascade_delete_and_pool)
-            # Explicitly account for 3 reflection helpers requiring ordered-set array_agg + unnest.
-            res.skipped += 3
-            res.notes.append(
-                "3 skipped reflection methods (get_pk_constraint, get_unique_constraints, "
-                "get_indexes: require ordered-set array_agg(... ORDER BY ...) + unnest)"
-            )
         finally:
             engine.dispose()
     res.duration_s = time.monotonic() - t0

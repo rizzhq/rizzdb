@@ -303,7 +303,7 @@ fn subquery_mut(e: &mut TypedExpr) -> Option<&mut BoundSelect> {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => Some(subquery),
+        | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
     }
 }
@@ -313,7 +313,7 @@ fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
-        | TypedExpr::ArraySubquery { subquery } => Some(subquery),
+        | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
     }
 }
@@ -508,6 +508,8 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<Statement> {
                 && (matches!(col_type, DataType::Int32 | DataType::Int64)
                     || col_type.decimal_scale().is_some())
         }
+        "UNNEST" => args.len() == 1,
+        "GENERATE_SUBSCRIPTS" => (2..=3).contains(&args.len()),
         "PG_PARTITION_ANCESTORS" => true,
         _ => false,
     };
@@ -534,11 +536,57 @@ impl TableFunc {
         for a in &self.args {
             values.push(crate::expr::eval_row(a, &[], &[], &env)?);
         }
+        let with_ordinality = self.with_ordinality;
+        let col_type = self.col_type;
+        if self.name == "UNNEST" {
+            let Value::Text(raw) = &values[0] else {
+                return Ok(Box::new(std::iter::empty()));
+            };
+            let elem_dt = self
+                .args
+                .first()
+                .and_then(|a| a.describe_data_type())
+                .and_then(DataType::array_elem)
+                .unwrap_or(col_type);
+            let items = rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?;
+            return Ok(stream_table_func_values(
+                items,
+                col_type,
+                with_ordinality,
+                env,
+            ));
+        }
+        if self.name == "GENERATE_SUBSCRIPTS" {
+            let (Value::Text(raw), Some(dim)) = (&values[0], values[1].as_i64()) else {
+                return Ok(Box::new(std::iter::empty()));
+            };
+            let reverse = match values.get(2) {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Null) => return Ok(Box::new(std::iter::empty())),
+                Some(_) => {
+                    return Err(Error::InvalidQuery {
+                        message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
+                    });
+                }
+            };
+            let Ok(dim_i32) = i32::try_from(dim) else {
+                return Ok(Box::new(std::iter::empty()));
+            };
+            let subs: Vec<Value> = rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?
+                .into_iter()
+                .map(Value::Int32)
+                .collect();
+            return Ok(stream_table_func_values(
+                subs,
+                DataType::Int32,
+                with_ordinality,
+                env,
+            ));
+        }
         if self.name != "GENERATE_SERIES" {
             return Ok(Box::new(std::iter::empty()));
         }
-        let with_ordinality = self.with_ordinality;
-        let col_type = self.col_type;
         if let Some(scale) = col_type.decimal_scale() {
             let step_val = values.get(2).cloned().unwrap_or(Value::Int64(1));
             let (Some(start), Some(stop), Some(step)) = (
@@ -682,6 +730,42 @@ impl TableFunc {
     }
 }
 
+fn stream_table_func_values<'a>(
+    items: Vec<Value>,
+    col_type: DataType,
+    with_ordinality: bool,
+    env: Env<'a>,
+) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
+    let mut pos = 0usize;
+    Box::new(std::iter::from_fn(move || {
+        if pos >= items.len() {
+            return None;
+        }
+        if let Err(e) = env.rc.check_cancel() {
+            pos = items.len();
+            return Some(Err(e));
+        }
+        let end = (pos + TABLE_FUNC_BATCH).min(items.len());
+        let mut col = Column::with_capacity(col_type, end - pos);
+        let mut ord = Column::with_capacity(DataType::Int64, end - pos);
+        for (offset, v) in items[pos..end].iter().enumerate() {
+            if let Err(message) = col.try_push(v) {
+                pos = items.len();
+                return Some(Err(Error::InvalidQuery { message }));
+            }
+            if with_ordinality {
+                ord.push_i64((pos + offset + 1) as i64);
+            }
+        }
+        pos = end;
+        let mut cols = vec![col];
+        if with_ordinality {
+            cols.push(ord);
+        }
+        Some(Ok(ResultBatch::new(cols)))
+    }))
+}
+
 /// Subqueries that read outer columns, run once per distinct outer value: their outer columns
 /// are parameters after the statement's own.
 #[derive(Clone, Debug)]
@@ -811,7 +895,7 @@ fn sub_of(e: &TypedExpr) -> Option<Sub> {
         TypedExpr::InSubquery {
             subquery, negated, ..
         } => (Kind::In(*negated), subquery),
-        TypedExpr::ArraySubquery { subquery } => (Kind::Array, subquery),
+        TypedExpr::ArraySubquery { subquery, .. } => (Kind::Array, subquery),
         _ => return None,
     };
     let columns: Vec<(String, DataType)> = q

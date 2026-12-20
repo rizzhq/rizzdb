@@ -268,7 +268,14 @@ impl CastTarget {
             Self::UnboundedNumeric => {
                 DataType::decimal(38, 0).expect("Decimal(38, 0) is always valid")
             }
-            Self::Array(_) => DataType::Text,
+            Self::Array(inner) => {
+                let mut cur = inner.as_ref();
+                while let Self::Array(next) = cur {
+                    cur = next.as_ref();
+                }
+                let leaf = cur.output_data_type();
+                DataType::array_of(leaf).unwrap_or(DataType::Text)
+            }
         }
     }
 
@@ -353,6 +360,10 @@ impl CastRegistry {
             return Ok(Value::Null);
         }
         match target {
+            CastTarget::Scalar {
+                data_type: DataType::Array(elem),
+                ..
+            } => Self::cast_array(value, &CastTarget::scalar(elem.to_data_type()), ctx),
             CastTarget::Scalar { data_type, bound } => {
                 let casted = Self::cast_scalar(value, *data_type)?;
                 if let Some(b) = bound {
@@ -548,6 +559,11 @@ impl CastRegistry {
                 Value::Text(s) => DataType::parse_pg_bytea(&s),
                 other => Err(invalid_cast(&other, "BLOB")),
             },
+            DataType::Array(elem) => {
+                let target = CastTarget::scalar(elem.to_data_type());
+                let mut ctx = CastContext::unbounded();
+                Self::cast_array(v, &target, &mut ctx)
+            }
             other_ty => match v {
                 Value::Text(s) => other_ty.parse_assignment_value(s.trim()),
                 other if other_ty.admits(&other) => Ok(other),
@@ -570,49 +586,46 @@ impl CastRegistry {
                 });
             }
         };
-        let is_nested = matches!(elem_target, CastTarget::Array(_));
-        let elems = parse_pg_array_elements(&raw, is_nested, ctx)?;
-        let mut out = String::from("{");
-        for (idx, elem) in elems.into_iter().enumerate() {
-            ctx.check_cancel()?;
-            let piece = match elem {
-                None => "NULL".to_owned(),
-                Some(s) => {
-                    let casted = Self::cast(Value::text(&s), elem_target, ctx)?;
-                    if is_nested {
-                        match casted {
-                            Value::Null => "NULL".to_owned(),
-                            Value::Text(ts) => ts.to_string(),
-                            other => other.format_text().unwrap_or_default(),
-                        }
-                    } else {
-                        match casted {
-                            Value::Null => "NULL".to_owned(),
-                            Value::Text(ts) => format_pg_array_element(Some(&ts)),
-                            other => format_pg_array_element(Some(
-                                &other.format_text().unwrap_or_default(),
-                            )),
-                        }
-                    }
-                }
-            };
-            let added = piece.len().saturating_add(usize::from(idx > 0));
-            let projected = out.len().saturating_add(added).saturating_add(1);
-            if projected > ctx.max_string_bytes {
-                return Err(Error::InvalidQuery {
-                    message: format!(
-                        "ARRAY result exceeds maximum allowed string size ({} bytes)",
-                        ctx.max_string_bytes
-                    ),
-                });
-            }
-            ctx.reserve(added)?;
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str(&piece);
+        let mut leaf_target = elem_target;
+        while let CastTarget::Array(inner) = leaf_target {
+            leaf_target = inner.as_ref();
         }
-        out.push('}');
+        ctx.check_cancel()?;
+        let mut arr = crate::array::parse_pg_array(&raw)?;
+        let mut total_bytes = 2usize;
+        for (idx, elem) in arr.elems.iter_mut().enumerate() {
+            if (idx & 0xff) == 0 {
+                ctx.check_cancel()?;
+            }
+            if let Some(s) = elem.take() {
+                let casted = Self::cast(Value::text(&s), leaf_target, ctx)?;
+                let formatted = match casted {
+                    Value::Null => None,
+                    other => other.pg_text(),
+                };
+                let added = formatted.as_ref().map_or(4, String::len) + 4;
+                total_bytes = total_bytes.saturating_add(added);
+                if total_bytes > ctx.max_string_bytes {
+                    return Err(Error::InvalidQuery {
+                        message: format!(
+                            "ARRAY result exceeds maximum allowed string size ({} bytes)",
+                            ctx.max_string_bytes
+                        ),
+                    });
+                }
+                ctx.reserve(added)?;
+                *elem = formatted;
+            }
+        }
+        let out = arr.format_pg_text();
+        if out.len() > ctx.max_string_bytes {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "ARRAY result exceeds maximum allowed string size ({} bytes)",
+                    ctx.max_string_bytes
+                ),
+            });
+        }
         Ok(Value::text(&out))
     }
 }
