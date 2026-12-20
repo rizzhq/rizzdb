@@ -1157,6 +1157,8 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
                 "42701"
             } else if message.contains("ambiguous") {
                 "42702"
+            } else if message.contains("specified more than once") {
+                "42712"
             } else if message.contains("for SELECT DISTINCT, ORDER BY")
                 || message.contains("GROUP BY position")
                 || message.contains("ORDER BY position")
@@ -1269,6 +1271,12 @@ mod tests {
                 message: "ambiguous column \"id\"".to_owned(),
             }),
             "42702"
+        );
+        assert_eq!(
+            sqlstate(&Error::InvalidQuery {
+                message: "table name \"a1\" specified more than once".to_owned(),
+            }),
+            "42712"
         );
         assert_eq!(
             sqlstate(&Error::InvalidParameterValue {

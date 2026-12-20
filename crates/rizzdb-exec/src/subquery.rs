@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
-    BoundFrom, BoundOrderTarget, BoundProjection, BoundSelect, ColumnBinding, ExprType, ScopeId,
-    SlotId, TypedExpr,
+    BoundFrom, BoundOrderTarget, BoundProjection, BoundSelect, ColumnBinding, ExprType, JoinKind,
+    ScopeId, SlotId, TypedExpr,
 };
 
 use crate::expr::Env;
@@ -426,6 +426,8 @@ pub(crate) enum Statement {
     /// The rows of `input` with, after its columns, the value of each correlated subquery
     /// for the row.
     Apply(Box<Apply>),
+    /// A `LEFT JOIN` whose `ON` clause contains one or more correlated subqueries.
+    CorrelatedLeftJoin(Box<CorrelatedLeftJoin>),
     /// The rows of a table function.
     TableFunc(Box<TableFunc>),
 }
@@ -615,6 +617,9 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
         if apply_shaped(s) {
             return apply_of(s).map(|a| Statement::Apply(Box::new(a)));
         }
+        if left_join_apply_shaped(s) {
+            return left_join_apply_of(s).map(|j| Statement::CorrelatedLeftJoin(Box::new(j)));
+        }
         let (s1, columns1) = split_correlated(s, columns)?;
         return plan(&s1, &columns1);
     }
@@ -794,6 +799,17 @@ impl Statement {
             Self::Apply(a) => {
                 a.input.calls(names) || a.subs.iter().any(|c| c.sub.plan.calls(names))
             }
+            Self::CorrelatedLeftJoin(j) => {
+                j.left.calls(names)
+                    || j.right.calls(names)
+                    || j.plain_on
+                        .iter()
+                        .any(|e| crate::select::calls_expr(e, names))
+                    || j.corr_on
+                        .iter()
+                        .any(|e| crate::select::calls_expr(e, names))
+                    || j.subs.iter().any(|c| c.sub.plan.calls(names))
+            }
             Self::TableFunc(f) => f.args.iter().any(|e| crate::select::calls_expr(e, names)),
         }
     }
@@ -812,6 +828,13 @@ impl Statement {
                     .iter_mut()
                     .for_each(|c| c.sub.plan.number_scans(next));
             }
+            Self::CorrelatedLeftJoin(j) => {
+                j.left.number_scans(next);
+                j.right.number_scans(next);
+                j.subs
+                    .iter_mut()
+                    .for_each(|c| c.sub.plan.number_scans(next));
+            }
             Self::TableFunc(_) => {}
         }
     }
@@ -821,6 +844,9 @@ impl Statement {
             Self::Plan(p) => p.limit_without_order(),
             Self::WithSubqueries { probe, .. } => probe.limit_without_order(),
             Self::Apply(a) => a.input.limit_without_order(),
+            Self::CorrelatedLeftJoin(j) => {
+                j.left.limit_without_order() || j.right.limit_without_order()
+            }
             Self::TableFunc(_) => false,
         }
     }
@@ -837,6 +863,12 @@ impl Statement {
                 a.input
                     .tables()
                     .chain(a.subs.iter().flat_map(|c| c.sub.plan.tables())),
+            ),
+            Self::CorrelatedLeftJoin(j) => Box::new(
+                j.left
+                    .tables()
+                    .chain(j.right.tables())
+                    .chain(j.subs.iter().flat_map(|c| c.sub.plan.tables())),
             ),
             Self::TableFunc(_) => Box::new(std::iter::empty()),
         }
@@ -858,7 +890,10 @@ impl Statement {
                 }
                 Ok(())
             }
-            Self::WithSubqueries { .. } | Self::Apply(_) | Self::TableFunc(_) => {
+            Self::WithSubqueries { .. }
+            | Self::Apply(_)
+            | Self::CorrelatedLeftJoin(_)
+            | Self::TableFunc(_) => {
                 for b in self.run(env, storage)? {
                     if !f(b?)? {
                         break;
@@ -893,6 +928,18 @@ impl Statement {
                     out.nest(|out| c.sub.plan.explain(env, storage, None, out))?;
                 }
                 Ok(())
+            }
+            Self::CorrelatedLeftJoin(j) => {
+                out.push("NestedLoop Left Join");
+                out.nest(|out| {
+                    j.left.explain(env, storage, None, out)?;
+                    j.right.explain(env, storage, None, out)?;
+                    for c in &j.subs {
+                        out.push("SubPlan (per row)");
+                        out.nest(|out| c.sub.plan.explain(env, storage, None, out))?;
+                    }
+                    Ok(())
+                })
             }
             Self::WithSubqueries {
                 select,
@@ -930,6 +977,7 @@ impl Statement {
         let (select, columns, subs) = match self {
             Self::Plan(p) => return p.run(env, storage),
             Self::Apply(a) => return a.run(env, storage),
+            Self::CorrelatedLeftJoin(j) => return j.run(env, storage),
             Self::TableFunc(f) => return f.run(env),
             Self::WithSubqueries {
                 select,
@@ -1014,21 +1062,105 @@ fn split_correlated(
             .iter()
             .chain(s.offset_expr.iter())
             .any(has_correlated)
-        || s.joins
-            .iter()
-            .any(|j| j.on.as_ref().is_some_and(has_correlated))
+        || s.joins.iter().any(|j| {
+            matches!(j.kind, JoinKind::Semi | JoinKind::Anti)
+                && j.on.as_ref().is_some_and(has_correlated)
+        })
     {
         return None;
+    }
+    // If a `LEFT JOIN` carries a correlated subquery in its `ON` clause, isolate the prefix up to
+    // that join as a derived table (`CorrelatedLeftJoin`). If an earlier `INNER JOIN` also has a
+    // correlated `ON`, isolate the prefix before the `LEFT JOIN` first so it turns into `Apply`.
+    if let Some(left_idx) = s
+        .joins
+        .iter()
+        .position(|j| j.kind == JoinKind::Left && j.on.as_ref().is_some_and(has_correlated))
+    {
+        // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
+        if s.joins[left_idx + 1..].iter().any(|j| j.natural) {
+            return None;
+        }
+        let split_len = if s.joins[..left_idx]
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(has_correlated))
+        {
+            left_idx
+        } else {
+            left_idx + 1
+        };
+        let mut s0 = s.clone();
+        s0.joins.truncate(split_len);
+        s0.filter = None;
+        s0.group_by.clear();
+        s0.having = None;
+        s0.order_by.clear();
+        s0.limit = None;
+        s0.offset = None;
+        s0.limit_expr = None;
+        s0.offset_expr = None;
+        s0.distinct = false;
+        s0.wildcard = false;
+        let prefix_types = crate::decorrelate::slot_types(&s0)?;
+        let projections: Vec<BoundProjection> = prefix_types
+            .iter()
+            .enumerate()
+            .map(|(i, &data_type)| BoundProjection {
+                name: format!("c{i}"),
+                expr: TypedExpr::Column(ColumnBinding {
+                    scope: ScopeId(0),
+                    slot: SlotId(i),
+                    depth: 0,
+                    data_type,
+                }),
+                data_type,
+            })
+            .collect();
+        let derived_columns: Vec<(String, DataType)> = projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect();
+        s0.projections = projections;
+        s0.output_schema = derived_columns.clone();
+        let mut s1 = s.clone();
+        s1.from = Some(BoundFrom::Subquery {
+            query: Box::new(s0),
+            qualifier: "\u{0}ljoin".into(),
+            columns: derived_columns,
+        });
+        s1.joins = s.joins[split_len..].to_vec();
+        return Some((s1, columns.to_vec()));
     }
     let types = crate::decorrelate::slot_types(s)?;
     let width = types.len();
     let aggregates = crate::aggregate::aggregates(s);
+    let mut s0 = s.clone();
     let mut s1 = s.clone();
     let mut pulled: Vec<(TypedExpr, DataType)> = Vec::new();
     let mut ok = true;
     let mut pull = |e: &mut TypedExpr, ok: &mut bool| pull_correlated(e, width, &mut pulled, ok);
     let mut inner = Vec::new();
     let mut outer = Vec::new();
+    // For INNER JOINs, correlated conjuncts in `ON` are equivalent to `WHERE` predicates.
+    for j in &mut s0.joins {
+        if j.kind == JoinKind::Inner
+            && j.on.as_ref().is_some_and(has_correlated)
+            && let Some(on_expr) = j.on.take()
+        {
+            let mut parts = Vec::new();
+            crate::decorrelate::conjuncts(on_expr, &mut parts);
+            let mut plain_on = Vec::new();
+            for mut c in parts {
+                if has_correlated(&c) {
+                    pull(&mut c, &mut ok);
+                    outer.push(c);
+                } else {
+                    plain_on.push(c);
+                }
+            }
+            j.on = rizzdb_sql::combine_typed_conjuncts(plain_on);
+        }
+    }
     if let Some(f) = s1.filter.take() {
         let mut parts = Vec::new();
         crate::decorrelate::conjuncts(f, &mut parts);
@@ -1041,6 +1173,7 @@ fn split_correlated(
             }
         }
     }
+    let pulled_row_filter = !outer.is_empty();
     s1.filter = rizzdb_sql::combine_typed_conjuncts(outer);
     let in_select = s1.projections.iter().any(|p| has_correlated(&p.expr))
         || s1.order_by.iter().any(|o| match &o.target {
@@ -1058,7 +1191,7 @@ fn split_correlated(
             BoundOrderTarget::OutputSlot(_) => false,
         });
     if (in_select || in_having) && aggregates && per_group {
-        return if s.filter.as_ref().is_some_and(has_correlated) {
+        return if pulled_row_filter {
             None
         } else {
             split_aggregate(s, columns)
@@ -1103,7 +1236,6 @@ fn split_correlated(
         .iter()
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
-    let mut s0 = s.clone();
     s0.filter = rizzdb_sql::combine_typed_conjuncts(inner);
     s0.group_by.clear();
     s0.having = None;
@@ -1805,5 +1937,329 @@ impl Correlated {
             Kind::Scalar(ExprType::Known(dt)) => dt,
             _ => self.sub.column,
         }
+    }
+
+    fn eval_row(
+        &self,
+        memo: &mut HashMap<Vec<Value>, Memo>,
+        row: &[Value],
+        env: Env<'_>,
+        storage: &dyn Storage,
+        held: &mut rizzdb_core::ctx::Reservation<'_>,
+    ) -> Result<Value> {
+        if let Some(g) = &self.guard {
+            let taken = crate::expr::eval_row(g, row, &[], &env)?;
+            if !crate::expr::expect_bool_condition(taken, "CASE WHEN")? {
+                return Ok(Value::Null);
+            }
+        }
+        let key: Vec<Value> = self.outer.iter().map(|&s| row[s].clone()).collect();
+        let m = match memo.get(&key) {
+            Some(m) => m.clone(),
+            None => {
+                env.rc.check_cancel()?;
+                let mut params: Vec<Value> = env.params.to_vec();
+                params.resize(self.own_params, Value::Null);
+                params.extend(key.iter().cloned());
+                let inner = Env {
+                    params: &params,
+                    scans: &[],
+                    ..env
+                };
+                let (v, set) = self.sub.value(inner, storage)?;
+                let bytes: usize = key
+                    .iter()
+                    .chain(std::iter::once(&v))
+                    .chain(set.iter())
+                    .map(rizzdb_core::query_memory::value_bytes)
+                    .sum();
+                held.grow(bytes + 64 + 16 * set.len())?;
+                let m = match (&self.lhs, &self.sub.kind) {
+                    (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values(
+                        lhs.clone(),
+                        set,
+                        self.sub.column,
+                        *negated,
+                    )),
+                    _ => Memo::Value(v),
+                };
+                memo.insert(key, m.clone());
+                m
+            }
+        };
+        match m {
+            Memo::Value(v) => Ok(v),
+            Memo::In(test) => crate::expr::eval_row(&test, row, &[], &env),
+        }
+    }
+}
+
+/// A `LEFT JOIN` whose `ON` clause contains one or more correlated subqueries reading left, right,
+/// or both sides of the join.
+#[derive(Clone, Debug)]
+pub(crate) struct CorrelatedLeftJoin {
+    left: Box<Statement>,
+    right: Box<Statement>,
+    plain_on: Vec<TypedExpr>,
+    corr_on: Vec<TypedExpr>,
+    subs: Vec<Correlated>,
+    types: Vec<DataType>,
+    left_width: usize,
+    right_width: usize,
+}
+
+/// Whether `s` is a bare `LEFT JOIN` prefix whose final join has a correlated `ON` clause and
+/// projects all `FROM`+`JOIN` slots in positional order.
+fn left_join_apply_shaped(s: &BoundSelect) -> bool {
+    let Some((last, earlier)) = s.joins.split_last() else {
+        return false;
+    };
+    if last.kind != JoinKind::Left
+        // scope: planner bail-out, not a scoping rule (SQL forbids NATURAL JOIN with ON).
+        || last.natural
+        || !last.on.as_ref().is_some_and(has_correlated)
+        || earlier
+            .iter()
+            .any(|j| j.on.as_ref().is_some_and(has_correlated))
+        || s.filter.is_some()
+        || !s.group_by.is_empty()
+        || s.having.is_some()
+        || !s.order_by.is_empty()
+        || s.limit.is_some()
+        || s.offset.is_some()
+        || s.limit_expr.is_some()
+        || s.offset_expr.is_some()
+        || s.distinct
+        || !s.unions.is_empty()
+    {
+        return false;
+    }
+    let Some(width) = crate::decorrelate::slot_types(s).map(|t| t.len()) else {
+        return false;
+    };
+    s.projections.len() == width
+        && s.projections
+            .iter()
+            .enumerate()
+            .all(|(i, p)| matches!(&p.expr, TypedExpr::Column(b) if b.depth == 0 && b.slot.0 == i))
+}
+
+fn identity_projections(types: &[DataType]) -> (Vec<BoundProjection>, Vec<(String, DataType)>) {
+    let projections: Vec<BoundProjection> = types
+        .iter()
+        .enumerate()
+        .map(|(i, &data_type)| BoundProjection {
+            name: format!("c{i}"),
+            expr: TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(i),
+                depth: 0,
+                data_type,
+            }),
+            data_type,
+        })
+        .collect();
+    let cols: Vec<(String, DataType)> = projections
+        .iter()
+        .map(|p| (p.name.clone(), p.data_type))
+        .collect();
+    (projections, cols)
+}
+
+fn left_join_apply_of(s: &BoundSelect) -> Option<CorrelatedLeftJoin> {
+    if !left_join_apply_shaped(s) {
+        return None;
+    }
+    let mut left_select = s.clone();
+    let last = left_select.joins.pop()?;
+    let left_types = crate::decorrelate::slot_types(&left_select)?;
+    let left_width = left_types.len();
+    let (left_proj, left_cols) = identity_projections(&left_types);
+    left_select.projections = left_proj;
+    left_select.output_schema = left_cols.clone();
+    let left = Box::new(plan(&left_select, &left_cols)?);
+
+    let mut right_select = left_select.clone();
+    right_select.from = Some(last.right);
+    right_select.joins.clear();
+    right_select.locking.clear();
+    right_select.outer_refs.clear();
+    let right_types = crate::decorrelate::slot_types(&right_select)?;
+    let right_width = right_types.len();
+    let (right_proj, right_cols) = identity_projections(&right_types);
+    right_select.projections = right_proj;
+    right_select.output_schema = right_cols.clone();
+    let right = Box::new(plan(&right_select, &right_cols)?);
+
+    let total_width = left_width + right_width;
+    let mut parts = Vec::new();
+    crate::decorrelate::conjuncts(last.on?, &mut parts);
+    let mut plain_on = Vec::new();
+    let mut corr_on = Vec::new();
+    let mut pulled: Vec<(TypedExpr, DataType)> = Vec::new();
+    let mut ok = true;
+    for mut c in parts {
+        if has_correlated(&c) {
+            pull_correlated(&mut c, total_width, &mut pulled, &mut ok);
+            corr_on.push(c);
+        } else {
+            plain_on.push(c);
+        }
+    }
+    if !ok || pulled.is_empty() {
+        return None;
+    }
+    let mut subs = Vec::with_capacity(pulled.len());
+    for (e, _) in &pulled {
+        let (guard, inner) = guarded(e)?;
+        let mut c = correlated_of(inner)?;
+        c.guard = guard.cloned();
+        subs.push(c);
+    }
+    let mut types = left_types;
+    types.extend(right_types);
+    Some(CorrelatedLeftJoin {
+        left,
+        right,
+        plain_on,
+        corr_on,
+        subs,
+        types,
+        left_width,
+        right_width,
+    })
+}
+
+impl CorrelatedLeftJoin {
+    fn run<'a>(
+        &'a self,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let mut right_rows: Vec<Vec<Value>> = Vec::new();
+        for b in self.right.run(env, storage)? {
+            let b = b?;
+            let cols = b.columns();
+            for i in 0..b.len() {
+                env.rc.check_cancel()?;
+                let row: Vec<Value> = cols.iter().map(|c| c.get(i)).collect();
+                let bytes: usize = row.iter().map(rizzdb_core::query_memory::value_bytes).sum();
+                held.grow(bytes + 32)?;
+                right_rows.push(row);
+            }
+        }
+        let mut left_iter = self.left.run(env, storage)?;
+        let mut memo: Vec<HashMap<Vec<Value>, Memo>> = vec![HashMap::new(); self.subs.len()];
+        let mut done = false;
+        Ok(Box::new(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let next_batch = match left_iter.next() {
+                Some(Ok(b)) => b,
+                Some(Err(e)) => {
+                    done = true;
+                    return Some(Err(e));
+                }
+                None => {
+                    done = true;
+                    return None;
+                }
+            };
+            let n = next_batch.len();
+            let lcols = next_batch.columns();
+            let mut out_cols: Vec<Column> = self
+                .types
+                .iter()
+                .map(|&dt| Column::with_capacity(dt, n))
+                .collect();
+            let mut combined =
+                Vec::with_capacity(self.left_width + self.right_width + self.subs.len());
+            for i in 0..n {
+                if let Err(e) = env.rc.check_cancel() {
+                    done = true;
+                    return Some(Err(e));
+                }
+                let mut matched = false;
+                for rrow in &right_rows {
+                    combined.clear();
+                    for lc in lcols {
+                        combined.push(lc.get(i));
+                    }
+                    combined.extend(rrow.iter().cloned());
+                    let mut plain_ok = true;
+                    for p in &self.plain_on {
+                        match crate::expr::eval_row(p, &combined, &[], &env)
+                            .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                plain_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                done = true;
+                                return Some(Err(e));
+                            }
+                        }
+                    }
+                    if !plain_ok {
+                        continue;
+                    }
+                    for (c, m) in self.subs.iter().zip(memo.iter_mut()) {
+                        match c.eval_row(m, &combined, env, storage, &mut held) {
+                            Ok(v) => combined.push(v),
+                            Err(e) => {
+                                done = true;
+                                return Some(Err(e));
+                            }
+                        }
+                    }
+                    let mut corr_ok = true;
+                    for p in &self.corr_on {
+                        match crate::expr::eval_row(p, &combined, &[], &env)
+                            .and_then(|v| crate::expr::expect_bool_condition(v, "JOIN ON"))
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                corr_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                done = true;
+                                return Some(Err(e));
+                            }
+                        }
+                    }
+                    if corr_ok {
+                        matched = true;
+                        for (col, val) in out_cols
+                            .iter_mut()
+                            .zip(&combined[..self.left_width + self.right_width])
+                        {
+                            if let Err(message) = col.try_push(val) {
+                                done = true;
+                                return Some(Err(Error::InvalidQuery { message }));
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    for (idx, col) in out_cols.iter_mut().enumerate() {
+                        let val = if idx < self.left_width {
+                            lcols[idx].get(i)
+                        } else {
+                            Value::Null
+                        };
+                        if let Err(message) = col.try_push(&val) {
+                            done = true;
+                            return Some(Err(Error::InvalidQuery { message }));
+                        }
+                    }
+                }
+            }
+            Some(Ok(ResultBatch::new(out_cols)))
+        })))
     }
 }

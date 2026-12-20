@@ -169,6 +169,9 @@ pub struct BindScope {
     pub scope_id: ScopeId,
     /// Columns in positional slot order (`slot == SlotId(index)`).
     pub entries: Vec<ScopeEntry>,
+    /// Visible column slot indices in PostgreSQL `*` expansion order (`NATURAL JOIN` places
+    /// common columns first, followed by remaining left columns, then remaining right columns).
+    star_order: Vec<usize>,
 }
 
 impl BindScope {
@@ -178,6 +181,7 @@ impl BindScope {
         Self {
             scope_id,
             entries: Vec::new(),
+            star_order: Vec::new(),
         }
     }
 
@@ -185,7 +189,7 @@ impl BindScope {
     /// matching qualifier strings (empty string means unqualified).
     #[must_use]
     pub fn from_meta(scope_id: ScopeId, cols: &[(String, DataType)], quals: &[String]) -> Self {
-        let entries = cols
+        let entries: Vec<ScopeEntry> = cols
             .iter()
             .enumerate()
             .map(|(slot, (name, dt))| ScopeEntry {
@@ -200,13 +204,18 @@ impl BindScope {
                 natural_shadow: false,
             })
             .collect();
-        Self { scope_id, entries }
+        let star_order = (0..entries.len()).collect();
+        Self {
+            scope_id,
+            entries,
+            star_order,
+        }
     }
 
     /// Builds a [`BindScope`] from a catalog [`TableDef`].
     #[must_use]
     pub fn from_table_def(scope_id: ScopeId, qualifier: String, def: &TableDef) -> Self {
-        let entries = def
+        let entries: Vec<ScopeEntry> = def
             .live_columns()
             .enumerate()
             .map(|(slot, (_, col))| ScopeEntry {
@@ -221,7 +230,12 @@ impl BindScope {
                 natural_shadow: false,
             })
             .collect();
-        Self { scope_id, entries }
+        let star_order = (0..entries.len()).collect();
+        Self {
+            scope_id,
+            entries,
+            star_order,
+        }
     }
 
     /// Resolves `r` within this single scope frame (no parent lookup).
@@ -269,7 +283,9 @@ impl BindScope {
         qualifier: Option<String>,
         cols: Vec<(String, DataType)>,
     ) -> Result<std::ops::Range<usize>> {
-        self.push_cols(qualifier, cols, |_| false)
+        let slots = self.push_cols(qualifier, cols, |_| false)?;
+        self.star_order.extend(slots.clone());
+        Ok(slots)
     }
 
     /// Appends the right-hand item of a join. For `NATURAL`, each column whose name is also a
@@ -279,7 +295,7 @@ impl BindScope {
     /// # Errors
     ///
     /// `InvalidQuery` past the column limit, for a common name that appears more than once
-    /// on the left, or for a common pair whose types do not compare.
+    /// on either side, or for a common pair whose types do not compare.
     pub fn push_join(
         &mut self,
         qualifier: Option<String>,
@@ -302,6 +318,11 @@ impl BindScope {
                         "NATURAL JOIN column {name:?} is ambiguous on left side"
                     )));
                 }
+                if cols.iter().filter(|(n, _)| n == name).count() > 1 {
+                    return Err(invalid(format!(
+                        "NATURAL JOIN column {name:?} is ambiguous on right side"
+                    )));
+                }
                 if !DataType::comparable(l.binding.data_type, *dt) {
                     return Err(invalid(format!(
                         "NATURAL JOIN column {name:?} has incompatible types {:?} and {dt:?}",
@@ -315,6 +336,29 @@ impl BindScope {
         let slots = self.push_cols(qualifier, cols, |i| {
             pairs.iter().any(|&(_, r)| r == start + i)
         })?;
+        if natural {
+            let mut next_star = Vec::with_capacity(self.star_order.len() + slots.len());
+            // PostgreSQL rule: common columns first (in left-hand order), then non-common left
+            // columns, then non-common right columns.
+            for &s in &self.star_order {
+                if pairs.iter().any(|&(l, _)| l == s) {
+                    next_star.push(s);
+                }
+            }
+            for &s in &self.star_order {
+                if !pairs.iter().any(|&(l, _)| l == s) {
+                    next_star.push(s);
+                }
+            }
+            for s in slots.clone() {
+                if !self.entries[s].natural_shadow {
+                    next_star.push(s);
+                }
+            }
+            self.star_order = next_star;
+        } else {
+            self.star_order.extend(slots.clone());
+        }
         Ok(JoinedItem {
             slots,
             natural_pairs: pairs,
@@ -326,12 +370,14 @@ impl BindScope {
     pub fn close_join(&mut self, kind: crate::JoinKind, item: &JoinedItem) {
         if matches!(kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
             self.entries.truncate(item.slots.start);
+            self.star_order.retain(|&s| s < item.slots.start);
         }
     }
 
-    /// The columns of `*`: every column but the shadowed `NATURAL` ones.
+    /// The columns of `*`: every column but the shadowed `NATURAL` ones, in PostgreSQL expansion
+    /// order.
     pub fn star(&self) -> impl Iterator<Item = &ScopeEntry> {
-        self.entries.iter().filter(|e| !e.natural_shadow)
+        self.star_order.iter().map(|&i| &self.entries[i])
     }
 
     /// The columns of `qualifier.*`, shadowed ones included.
@@ -1334,9 +1380,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             };
 
             // Bind FROM relation (with empty inner scope on top of stack).
+            let mut seen_quals: Vec<String> = Vec::new();
             let bound_from = match &select.from {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
+                    seen_quals.push(qual.clone());
                     let slots = scope.push_item(Some(qual), cols)?;
                     self.note_oid_slots(scope_id, &bf, slots);
                     Some(bf)
@@ -1352,6 +1400,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     *top = BindScope::new(scope_id);
                 }
                 let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+                if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
+                    if self.mode == BindMode::Strict && seen_quals.contains(&qual) {
+                        return Err(invalid(format!(
+                            "table name {qual:?} specified more than once"
+                        )));
+                    }
+                    seen_quals.push(qual.clone());
+                }
                 let joined = scope.push_join(Some(qual), cols, join.natural)?;
                 self.note_oid_slots(scope_id, &right, joined.slots.clone());
                 let bound_on = match &join.on {

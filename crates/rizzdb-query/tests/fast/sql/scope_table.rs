@@ -257,3 +257,91 @@ fn default_output_column_names_follow_postgresql_figure_colname() {
     let ret_names: Vec<&str> = ret.columns().iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(ret_names, ["?column?", "id", "k"]);
 }
+
+#[test]
+fn natural_join_right_duplicates_star_order_from_aliases_and_correlated_join_on() {
+    let e = engine();
+    execute_sql(&e, "CREATE TABLE sc_s (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    execute_sql(&e, "INSERT INTO sc_s VALUES (1, 10), (2, 20)").unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE sc_nat_l (x TEXT, k BIGINT, id BIGINT PRIMARY KEY)",
+    )
+    .unwrap();
+    execute_sql(
+        &e,
+        "CREATE TABLE sc_nat_r (y TEXT, id BIGINT PRIMARY KEY, k BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&e, "INSERT INTO sc_nat_l VALUES ('lx', 10, 1)").unwrap();
+    execute_sql(&e, "INSERT INTO sc_nat_r VALUES ('ry', 1, 10)").unwrap();
+
+    // 1. NATURAL JOIN rejects duplicate common column on the right side.
+    let err = execute_sql(
+        &e,
+        "SELECT * FROM sc_l NATURAL JOIN (SELECT 1 AS k, 2 AS k) d",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+
+    // 2. SELECT * over NATURAL JOIN puts common columns first in left-hand order, then
+    // non-common left columns, then non-common right columns.
+    let SqlResult::Query(rs) =
+        execute_sql(&e, "SELECT * FROM sc_nat_l NATURAL JOIN sc_nat_r").unwrap()
+    else {
+        panic!("expected query result");
+    };
+    let names: Vec<&str> = rs.columns().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["k", "id", "x", "y"]);
+    assert_eq!(
+        rs.to_rows(),
+        vec![vec![
+            rizzdb_core::Value::Int64(10),
+            rizzdb_core::Value::Int64(1),
+            rizzdb_core::Value::text("lx"),
+            rizzdb_core::Value::text("ry"),
+        ]]
+    );
+
+    // 3. Duplicate table names or aliases in one FROM/JOIN are rejected.
+    for sql in [
+        "SELECT * FROM sc_l, sc_l",
+        "SELECT * FROM sc_l a, sc_r a",
+        "SELECT * FROM sc_l JOIN sc_l ON true",
+        "SELECT * FROM (SELECT 1 AS x) a JOIN (SELECT 2 AS y) a ON true",
+    ] {
+        let err = execute_sql(&e, sql).unwrap_err().to_string();
+        assert!(err.contains("specified more than once"), "{sql}: {err}");
+    }
+
+    // 4. Correlated subqueries in INNER JOIN ON and LEFT JOIN ON see both joined tables.
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT l.id, r.id FROM sc_l l INNER JOIN sc_r r \
+             ON l.k = r.k AND EXISTS (SELECT 1 FROM sc_s s WHERE s.id = l.id AND s.v = r.k * 10) \
+             ORDER BY l.id, r.id"
+        ),
+        vec![
+            vec![rizzdb_core::Value::Int64(1), rizzdb_core::Value::Int64(1)],
+            vec![rizzdb_core::Value::Int64(2), rizzdb_core::Value::Int64(2)],
+            vec![rizzdb_core::Value::Int64(2), rizzdb_core::Value::Int64(5)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT l.id, r.id FROM sc_l l LEFT JOIN sc_r r \
+             ON l.k = r.k AND EXISTS (SELECT 1 FROM sc_s s WHERE s.id = l.id AND s.v = r.k * 10) \
+             ORDER BY l.id, r.id"
+        ),
+        vec![
+            vec![rizzdb_core::Value::Int64(1), rizzdb_core::Value::Int64(1)],
+            vec![rizzdb_core::Value::Int64(2), rizzdb_core::Value::Int64(2)],
+            vec![rizzdb_core::Value::Int64(2), rizzdb_core::Value::Int64(5)],
+            vec![rizzdb_core::Value::Int64(3), rizzdb_core::Value::Null],
+            vec![rizzdb_core::Value::Int64(4), rizzdb_core::Value::Null],
+        ]
+    );
+}
