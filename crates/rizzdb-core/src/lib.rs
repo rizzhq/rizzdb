@@ -55,9 +55,10 @@ pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
-    ForeignKeyConstraint, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_INDEX_COLUMNS,
-    MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, TableConstraints, TableDef, TableDefInput,
-    TableStorage, ViewDef,
+    ForeignKeyConstraint, IdentityKind, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN,
+    MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, SequenceDef,
+    TableConstraints, TableDef, TableDefInput, TableStorage, ViewDef, make_schema_key,
+    split_schema_name,
 };
 pub use semantics::{
     BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,

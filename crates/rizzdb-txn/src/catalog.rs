@@ -81,16 +81,45 @@ pub(crate) struct ViewEntry {
     pub def: Option<Arc<rizzdb_core::ViewDef>>,
 }
 
+/// One schema create or drop step in the catalog history.
+#[derive(Clone, Debug)]
+pub(crate) struct SchemaEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    /// ASCII-lowercased schema name.
+    pub key: Arc<str>,
+    /// `true` on `CREATE SCHEMA`; `false` on `DROP SCHEMA`.
+    pub live: bool,
+}
+
+/// One sequence create, alter/advance, or drop step in the catalog history.
+#[derive(Clone, Debug)]
+pub(crate) struct SequenceEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    /// ASCII-lowercased canonical sequence key (`"seq"` or `"schema.seq"`).
+    pub key: Arc<str>,
+    /// `Some(def)` on create/alter/advance; `None` on drop.
+    pub def: Option<Arc<rizzdb_core::SequenceDef>>,
+    /// `true` when produced by a non-transactional `nextval`/`setval` advance (so unrelated
+    /// transactional DDL commits do not raise a spurious catalog-version conflict).
+    pub value_only: bool,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
-    /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`, and
-    /// `lifecycle`).
+    /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`,
+    /// `schemas`, `sequences`, and `lifecycle`).
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
     /// View DDL, ascending catalog version.
     pub views: Vec<ViewEntry>,
+    /// Schema DDL, ascending catalog version.
+    pub schemas: Vec<SchemaEntry>,
+    /// Sequence DDL and durable advances, ascending catalog version.
+    pub sequences: Vec<SequenceEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
@@ -121,6 +150,16 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
+        let schemas = self
+            .schemas
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
+        let sequences = self
+            .sequences
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
         let lifecycle = self
             .lifecycle
             .iter()
@@ -129,6 +168,8 @@ impl Catalog {
         tables
             .chain(indexes)
             .chain(views)
+            .chain(schemas)
+            .chain(sequences)
             .chain(lifecycle)
             .max()
             .unwrap_or(CatalogVersion::ZERO)
@@ -138,8 +179,34 @@ impl Catalog {
         let t = self.tables.last().map(|e| e.version);
         let i = self.indexes.last().map(|e| e.version);
         let v = self.views.last().map(|e| e.version);
+        let sc = self.schemas.last().map(|e| e.version);
+        let sq = self.sequences.last().map(|e| e.version);
         let l = self.lifecycle.last().map(|e| e.version);
-        t.max(i).max(v).max(l).unwrap_or(CatalogVersion::ZERO)
+        t.max(i)
+            .max(v)
+            .max(sc)
+            .max(sq)
+            .max(l)
+            .unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Returns `true` when every catalog entry with `version > base` is a value-only sequence
+    /// advance (`nextval` / `setval`), meaning no structural DDL committed after `base`.
+    pub fn only_sequence_advances_since(&self, base: CatalogVersion) -> bool {
+        let structural_after = |v: Option<CatalogVersion>| v.is_some_and(|ver| ver > base);
+        if structural_after(self.tables.last().map(|e| e.version))
+            || structural_after(self.indexes.last().map(|e| e.version))
+            || structural_after(self.views.last().map(|e| e.version))
+            || structural_after(self.schemas.last().map(|e| e.version))
+            || structural_after(self.lifecycle.last().map(|e| e.version))
+        {
+            return false;
+        }
+        self.sequences
+            .iter()
+            .rev()
+            .take_while(|e| e.version > base)
+            .all(|e| e.value_only)
     }
 
     /// Records a view creation, replacement, or drop.
@@ -166,6 +233,76 @@ impl Catalog {
     pub fn live_views(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::ViewDef>> {
         let mut live: BTreeMap<&str, &Arc<rizzdb_core::ViewDef>> = BTreeMap::new();
         for e in self.views.iter().take_while(|e| e.version <= version) {
+            match &e.def {
+                Some(def) => {
+                    live.insert(e.key.as_ref(), def);
+                }
+                None => {
+                    live.remove(e.key.as_ref());
+                }
+            }
+        }
+        live.into_values().cloned().collect()
+    }
+
+    /// Records a schema creation or drop.
+    pub fn add_schema(&mut self, entry: SchemaEntry) {
+        self.schemas.push(entry);
+    }
+
+    /// Whether user schema `name` (ASCII case-insensitive) is live at `version`.
+    /// Note: `"public"` is always implicitly live.
+    pub fn schema_exists(&self, version: CatalogVersion, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        if key == "public" {
+            return true;
+        }
+        self.schemas
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.key.as_ref() == key.as_str())
+            .last()
+            .is_some_and(|e| e.live)
+    }
+
+    /// Returns all live user-created schema names (ASCII-lowercased, excluding implicit `"public"`)
+    /// at `version`, in lexicographical order.
+    pub fn live_schemas(&self, version: CatalogVersion) -> Vec<String> {
+        let mut live: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for e in self.schemas.iter().take_while(|e| e.version <= version) {
+            if e.live {
+                live.insert(e.key.as_ref());
+            } else {
+                live.remove(e.key.as_ref());
+            }
+        }
+        live.into_iter().map(str::to_owned).collect()
+    }
+
+    /// Records a sequence creation, alteration/advance, or drop.
+    pub fn add_sequence(&mut self, entry: SequenceEntry) {
+        self.sequences.push(entry);
+    }
+
+    /// Returns the live sequence named `name` (ASCII case-insensitive) at `version`, if any.
+    pub fn sequence_by_name(
+        &self,
+        version: CatalogVersion,
+        name: &str,
+    ) -> Option<&Arc<rizzdb_core::SequenceDef>> {
+        let key = name.to_ascii_lowercase();
+        self.sequences
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.key.as_ref() == key.as_str())
+            .last()
+            .and_then(|e| e.def.as_ref())
+    }
+
+    /// Returns all live sequences at `version`, ordered by lowercased canonical key.
+    pub fn live_sequences(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::SequenceDef>> {
+        let mut live: BTreeMap<&str, &Arc<rizzdb_core::SequenceDef>> = BTreeMap::new();
+        for e in self.sequences.iter().take_while(|e| e.version <= version) {
             match &e.def {
                 Some(def) => {
                     live.insert(e.key.as_ref(), def);

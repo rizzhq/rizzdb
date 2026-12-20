@@ -599,9 +599,10 @@ impl CastRegistry {
             }
             if let Some(s) = elem.take() {
                 let casted = Self::cast(Value::text(&s), leaf_target, ctx)?;
+                let elem_dt = leaf_target.output_data_type();
                 let formatted = match casted {
                     Value::Null => None,
-                    other => other.pg_text(),
+                    other => Some(other.format_text_for(elem_dt)),
                 };
                 let added = formatted.as_ref().map_or(4, String::len) + 4;
                 total_bytes = total_bytes.saturating_add(added);

@@ -73,8 +73,10 @@ impl BlobKind {
     pub const fn matches_data_type(self, dt: DataType) -> bool {
         matches!(
             (self, dt),
-            (Self::Text, DataType::Text | DataType::Array(_))
-                | (Self::Json, DataType::Json)
+            (
+                Self::Text,
+                DataType::Text | DataType::Uuid | DataType::Array(_)
+            ) | (Self::Json, DataType::Json)
                 | (Self::Bytes, DataType::Bytes)
         )
     }
@@ -83,7 +85,7 @@ impl BlobKind {
     #[must_use]
     pub const fn for_data_type(dt: DataType) -> Option<Self> {
         match dt {
-            DataType::Text | DataType::Array(_) => Some(Self::Text),
+            DataType::Text | DataType::Uuid | DataType::Array(_) => Some(Self::Text),
             DataType::Json => Some(Self::Json),
             DataType::Bytes => Some(Self::Bytes),
             _ => None,

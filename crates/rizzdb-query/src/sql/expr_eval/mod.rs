@@ -23,10 +23,28 @@ pub(super) fn eval_typed_expr(
     row: &[Value],
     outer_rows: &[&[Value]],
 ) -> Result<Value> {
+    eval_typed_expr_with_catalog(
+        res,
+        expr,
+        row,
+        outer_rows,
+        &super::catalog_funcs::eval_catalog_func,
+    )
+}
+
+/// Like [`eval_typed_expr`], supplying a caller-provided catalog-function dispatcher (used by
+/// `COPY FROM STDIN` to evaluate `DEFAULT nextval(...)` against the active transaction snapshot).
+pub(super) fn eval_typed_expr_with_catalog(
+    res: &dyn rizzdb_core::ctx::Resources,
+    expr: &rizzdb_sql::TypedExpr,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+    catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+) -> Result<Value> {
     let env = rizzdb_exec::expr::Env {
         params: &[],
         rc: res,
-        catalog_funcs: Some(&super::catalog_funcs::eval_catalog_func),
+        catalog_funcs: Some(catalog_funcs),
         scans: &[],
         cte_tables: None,
     };

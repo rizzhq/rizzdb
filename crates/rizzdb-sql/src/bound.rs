@@ -284,6 +284,8 @@ pub struct BoundInsert {
     pub def: std::sync::Arc<rizzdb_core::TableDef>,
     /// The columns the source fills, in order.
     pub slots: Vec<rizzdb_core::ColumnId>,
+    /// Optional `OVERRIDING {SYSTEM | USER} VALUE` modifier.
+    pub overriding: Option<crate::parser::OverridingKind>,
     /// The rows to insert.
     pub source: BoundInsertSource,
     /// The default expression of each column that has one (SQL text, bound constant).
@@ -389,6 +391,7 @@ pub fn bind(
         Statement::Insert {
             table,
             columns,
+            overriding,
             source,
             on_conflict,
             returning,
@@ -399,6 +402,7 @@ pub fn bind(
                 param_hints,
                 table,
                 columns.as_deref(),
+                *overriding,
                 source,
                 on_conflict.as_ref(),
                 returning.as_deref(),
@@ -694,6 +698,7 @@ fn bind_insert(
     param_hints: &[Option<DataType>],
     table: &str,
     columns: Option<&[String]>,
+    overriding: Option<crate::parser::OverridingKind>,
     source: &crate::parser::InsertSource,
     on_conflict: Option<&crate::parser::OnConflictClause>,
     returning: Option<&[crate::parser::SelectItem]>,
@@ -826,6 +831,7 @@ fn bind_insert(
         checks: crate::row_bind::bind_checks(&def)?,
         def,
         slots,
+        overriding,
         source,
         defaults,
         on_conflict,

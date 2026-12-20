@@ -177,6 +177,7 @@ fn describe_typed(
         Statement::Insert {
             table,
             columns,
+            overriding: _,
             source,
             on_conflict,
             returning,

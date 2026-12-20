@@ -73,6 +73,10 @@ pub(crate) struct StagedCatalog {
     /// Optional build-failure error recorded atomically when an online unique-index build
     /// auto-drops on `UniqueViolation` (`ADR-0030` decision 5).
     pub(crate) drop_index_failure: Option<(IndexId, Error)>,
+    /// Uncommitted `nextval`/`setval` advances on sequences staged within this transaction.
+    pub(crate) staged_seq_overrides: std::sync::Arc<
+        std::sync::Mutex<std::collections::BTreeMap<String, rizzdb_core::SequenceDef>>,
+    >,
 }
 
 impl StagedCatalog {
@@ -103,6 +107,9 @@ impl StagedCatalog {
 pub(crate) struct DdlUndoMark {
     tables_len: usize,
     indexes_len: usize,
+    views_len: usize,
+    schemas_len: usize,
+    sequences_len: usize,
     lifecycle_len: usize,
     ops_len: usize,
     version: CatalogVersion,
@@ -195,6 +202,10 @@ impl<'e> Txn<'e> {
                 staged_unique_existing: HashMap::new(),
                 staged_unique_bytes: 0,
                 drop_index_failure: None,
+                // lock: leaf (held only to update uncommitted transaction-local sequence value overrides)
+                staged_seq_overrides: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::BTreeMap::new(),
+                )),
             }));
         }
         self.staged_ddl.as_deref_mut().expect("initialized above")
@@ -215,6 +226,9 @@ impl<'e> Txn<'e> {
         DdlUndoMark {
             tables_len: s.overlay.catalog.tables.len(),
             indexes_len: s.overlay.catalog.indexes.len(),
+            views_len: s.overlay.catalog.views.len(),
+            schemas_len: s.overlay.catalog.schemas.len(),
+            sequences_len: s.overlay.catalog.sequences.len(),
             lifecycle_len: s.overlay.catalog.lifecycle.len(),
             ops_len: s.ops.len(),
             version: s.version,
@@ -238,6 +252,9 @@ impl<'e> Txn<'e> {
         }
         s.overlay.catalog.tables.truncate(mark.tables_len);
         s.overlay.catalog.indexes.truncate(mark.indexes_len);
+        s.overlay.catalog.views.truncate(mark.views_len);
+        s.overlay.catalog.schemas.truncate(mark.schemas_len);
+        s.overlay.catalog.sequences.truncate(mark.sequences_len);
         s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
         s.ops.truncate(mark.ops_len);
         s.version = mark.version;
@@ -349,7 +366,16 @@ impl<'e> Txn<'e> {
                 constraints,
             };
             def.validate()?;
-            if store.catalog.table_by_name(ver, &def.name).is_ok() {
+            let (target_schema, _) = rizzdb_core::split_schema_name(&def.name);
+            if !store.catalog.schema_exists(ver, target_schema) {
+                return Err(Error::InvalidQuery {
+                    message: format!("schema \"{target_schema}\" does not exist"),
+                });
+            }
+            if store.catalog.table_by_name(ver, &def.name).is_ok()
+                || store.catalog.view_by_name(ver, &def.name).is_some()
+                || store.catalog.sequence_by_name(ver, &def.name).is_some()
+            {
                 if if_not_exists {
                     return Ok(None);
                 }
@@ -1067,6 +1093,18 @@ impl<'e> Txn<'e> {
                 .forget_with_undo(table, rid, !self.savepoints.is_empty());
         }
 
+        let dropped_table_name = self.table_def(table)?.name.clone();
+        let owned_sequences: Vec<String> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|seq| {
+                seq.owned_by
+                    .as_ref()
+                    .is_some_and(|(tbl, _)| tbl.eq_ignore_ascii_case(&dropped_table_name))
+            })
+            .map(|seq| seq.name.clone())
+            .collect();
+
         let record_undo = !self.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -1082,6 +1120,21 @@ impl<'e> Txn<'e> {
                 change: Lifecycle::DropIndex(idx_id),
             });
             s.ops.push(CatalogChange::DropIndex { index: idx_id });
+        }
+        for seq_name in owned_sequences {
+            s.overlay
+                .catalog
+                .add_sequence(crate::catalog::SequenceEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    key: Arc::from(seq_name.to_ascii_lowercase()),
+                    def: None,
+                    value_only: false,
+                });
+            if let Ok(mut guard) = s.staged_seq_overrides.lock() {
+                guard.remove(&seq_name.to_ascii_lowercase());
+            }
+            s.ops.push(CatalogChange::DropSequence { name: seq_name });
         }
         s.overlay.catalog.add_lifecycle(LifecycleEntry {
             commit_ts: read_ts,
@@ -1104,7 +1157,13 @@ impl<'e> Txn<'e> {
                 message: "view name and SQL definition must be non-empty".to_owned(),
             });
         }
-        if self.table_unguarded(&def.name).is_ok() {
+        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        if !self.schema_exists(schema) {
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{schema}\" does not exist"),
+            });
+        }
+        if self.table_unguarded(&def.name).is_ok() || self.sequence_def(&def.name).is_some() {
             return Err(Error::TableExists {
                 name: def.name.clone(),
             });
@@ -1174,6 +1233,320 @@ impl<'e> Txn<'e> {
             self.undo.push(UndoEntry::Ddl(m));
         }
         Ok(true)
+    }
+
+    /// Stages `CREATE SCHEMA [IF NOT EXISTS]` inside this transaction.
+    pub fn create_schema(&mut self, name: &str, if_not_exists: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        let lower = name.to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "schema name must be non-empty".to_owned(),
+            });
+        }
+        if lower.starts_with("pg_") || lower == "information_schema" {
+            return Err(Error::InvalidQuery {
+                message: format!("unacceptable schema name \"{name}\": reserved prefix"),
+            });
+        }
+        if self.schema_exists(&lower) {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{name}\" already exists"),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(lower.as_str()),
+            live: true,
+        });
+        s.ops.push(CatalogChange::CreateSchema { name: lower });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `DROP SCHEMA [IF EXISTS] <name> [CASCADE | RESTRICT]` inside this transaction.
+    pub fn drop_schema(&mut self, name: &str, if_exists: bool, cascade: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "public" | "pg_catalog" | "information_schema"
+        ) || lower.starts_with("pg_")
+        {
+            return Err(Error::InvalidQuery {
+                message: format!("cannot drop system schema \"{name}\""),
+            });
+        }
+        if !self.schema_exists(&lower) {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{name}\" does not exist"),
+            });
+        }
+        let tables_in_schema: Vec<TableId> = self
+            .live_tables()
+            .into_iter()
+            .filter(|t| {
+                rizzdb_core::split_schema_name(&t.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|t| t.id)
+            .collect();
+        let views_in_schema: Vec<String> = self
+            .live_views()
+            .into_iter()
+            .filter(|v| {
+                rizzdb_core::split_schema_name(&v.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|v| v.name.clone())
+            .collect();
+        let seqs_in_schema: Vec<String> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|sq| {
+                rizzdb_core::split_schema_name(&sq.name)
+                    .0
+                    .eq_ignore_ascii_case(&lower)
+            })
+            .map(|sq| sq.name.clone())
+            .collect();
+        if !cascade
+            && (!tables_in_schema.is_empty()
+                || !views_in_schema.is_empty()
+                || !seqs_in_schema.is_empty())
+        {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "cannot drop schema \"{name}\" because other objects depend on it; use DROP SCHEMA ... CASCADE"
+                ),
+            });
+        }
+        for v in views_in_schema {
+            let _ = self.drop_view(&v, true)?;
+        }
+        // Drop tables (best-effort child-first ordering for intra-schema FKs).
+        let mut remaining = tables_in_schema;
+        while !remaining.is_empty() {
+            let mut progressed = false;
+            let mut next_round = Vec::new();
+            for tid in remaining {
+                match self.drop_table(tid) {
+                    Ok(()) => progressed = true,
+                    Err(Error::ForeignKeyViolation { .. }) => next_round.push(tid),
+                    Err(e) => return Err(e),
+                }
+            }
+            if !progressed && !next_round.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: format!(
+                        "cannot drop schema \"{name}\" because tables in other schemas reference it"
+                    ),
+                });
+            }
+            remaining = next_round;
+        }
+        for sq in seqs_in_schema {
+            let _ = self.drop_sequence(&sq, true)?;
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(lower.as_str()),
+            live: false,
+        });
+        s.ops.push(CatalogChange::DropSchema { name: lower });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `CREATE SEQUENCE [IF NOT EXISTS]` inside this transaction.
+    pub fn create_sequence(
+        &mut self,
+        def: rizzdb_core::SequenceDef,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        def.validate()?;
+        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        if !self.schema_exists(schema) {
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{schema}\" does not exist"),
+            });
+        }
+        if self.sequence_def(&def.name).is_some()
+            || self.table_unguarded(&def.name).is_ok()
+            || self.view(&def.name).is_some()
+        {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(def.name.to_ascii_lowercase()),
+                def: Some(Arc::new(def.clone())),
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::CreateSequence(def));
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Stages `ALTER SEQUENCE` inside this transaction.
+    pub fn alter_sequence(&mut self, def: rizzdb_core::SequenceDef) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        def.validate()?;
+        if self.sequence_def(&def.name).is_none() {
+            return Err(Error::UnknownTableName {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        let key_lower = def.name.to_ascii_lowercase();
+        if let Ok(mut guard) = s.staged_seq_overrides.lock() {
+            guard.remove(&key_lower);
+        }
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(key_lower),
+                def: Some(Arc::new(def.clone())),
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::AlterSequence(def));
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `DROP SEQUENCE [IF EXISTS]` inside this transaction.
+    pub fn drop_sequence(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        if self.sequence_def(name).is_none() {
+            if self.table_unguarded(name).is_ok() || self.view(name).is_some() {
+                return Err(Error::InvalidQuery {
+                    message: format!("\"{name}\" is not a sequence"),
+                });
+            }
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        let key_lower = name.to_ascii_lowercase();
+        if let Ok(mut guard) = s.staged_seq_overrides.lock() {
+            guard.remove(&key_lower);
+        }
+        s.overlay
+            .catalog
+            .add_sequence(crate::catalog::SequenceEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                key: Arc::from(key_lower),
+                def: None,
+                value_only: false,
+            });
+        s.ops.push(CatalogChange::DropSequence {
+            name: name.to_owned(),
+        });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
+    /// Resets every sequence owned by `table_name` back to `(start_value, is_called = false)`
+    /// for `TRUNCATE ... RESTART IDENTITY`.
+    pub fn restart_owned_sequences(&mut self, table_name: &str) -> Result<()> {
+        let owned: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|seq| {
+                seq.owned_by
+                    .as_ref()
+                    .is_some_and(|(tbl, _)| tbl.eq_ignore_ascii_case(table_name))
+            })
+            .map(|seq| {
+                let mut reset = (*seq).clone();
+                reset.last_value = reset.start_value;
+                reset.is_called = false;
+                reset
+            })
+            .collect();
+        for seq in owned {
+            self.alter_sequence(seq)?;
+        }
+        Ok(())
     }
 
     /// Stages metadata-level `TRUNCATE TABLE` inside this transaction (`ADR-0060`): atomically
@@ -1984,9 +2357,16 @@ impl<'e> Txn<'e> {
             return (Err(e), Some(trace));
         }
 
-        // FCW 1: Reject if any concurrent DDL committed since `BEGIN` (SQLSTATE 40001).
+        // FCW 1: Reject if any concurrent structural DDL committed since `BEGIN` (SQLSTATE 40001).
+        // Value-only non-transactional sequence advances (`nextval`/`setval`) do not invalidate
+        // unrelated staged DDL.
         let latest_ver = section.catalog.catalog.latest_catalog_version();
-        if latest_ver != staged.base_version {
+        if latest_ver != staged.base_version
+            && !section
+                .catalog
+                .catalog
+                .only_sequence_advances_since(staged.base_version)
+        {
             let conflict_table = staged
                 .ops
                 .iter()
@@ -2093,18 +2473,36 @@ impl<'e> Txn<'e> {
             }
         }
 
+        // Fold any uncommitted `nextval`/`setval` advances on staged sequences into `commit_ops`.
+        let mut commit_ops = staged.ops.clone();
+        if let Ok(overrides) = staged.staged_seq_overrides.lock() {
+            for (key, updated_def) in overrides.iter() {
+                for op in commit_ops.iter_mut().rev() {
+                    match op {
+                        CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d)
+                            if d.name.eq_ignore_ascii_case(key) =>
+                        {
+                            *d = updated_def.clone();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // Build the atomic `CatalogRecord` (all staged ops at one `cat_ts` and `cat_version`).
         let cat_ts = section.durable.meta().visible_ts.next();
         let cat_version = latest_ver.next();
-        let keep_batch = staged.ops.len() > 1
+        let keep_batch = commit_ops.len() > 1
             || matches!(
-                staged.ops.as_slice(),
+                commit_ops.as_slice(),
                 [CatalogChange::CreateIndex(def)] if def.is_ordered() && def.is_unique()
             );
         let change = if keep_batch {
-            CatalogChange::Batch(staged.ops.clone())
+            CatalogChange::Batch(commit_ops.clone())
         } else {
-            staged.ops[0].clone()
+            commit_ops[0].clone()
         };
         let cat_rec = CatalogRecord {
             commit_ts: cat_ts,
@@ -2452,6 +2850,44 @@ impl<'e> Txn<'e> {
                         key: std::sync::Arc::from(name.to_ascii_lowercase()),
                         def: None,
                     });
+                }
+                CatalogChange::CreateSchema { name } => {
+                    next_snap.catalog.add_schema(crate::catalog::SchemaEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        live: true,
+                    });
+                }
+                CatalogChange::DropSchema { name } => {
+                    next_snap.catalog.add_schema(crate::catalog::SchemaEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        live: false,
+                    });
+                }
+                CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                    next_snap
+                        .catalog
+                        .add_sequence(crate::catalog::SequenceEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            def: Some(std::sync::Arc::new(def.clone())),
+                            value_only: false,
+                        });
+                }
+                CatalogChange::DropSequence { name } => {
+                    next_snap
+                        .catalog
+                        .add_sequence(crate::catalog::SequenceEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            def: None,
+                            value_only: false,
+                        });
                 }
                 _ => {}
             }

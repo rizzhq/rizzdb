@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Self
@@ -279,11 +280,18 @@ def norm_val(v: Any) -> Any:
         return ("NUM", _DEC_CTX.normalize(decimal.Decimal(f"{fv:.9f}")))
     if isinstance(v, (bytes, bytearray, memoryview)):
         return ("BYTES", bytes(v))
+    if isinstance(v, uuid.UUID):
+        return ("UUID", str(v))
     if isinstance(v, datetime.datetime):
-        return ("TS", v.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"))
+        if v.tzinfo is not None:
+            utc_dt = v.astimezone(datetime.UTC)
+            return ("TSTZ", utc_dt.isoformat(sep=" ", timespec="microseconds"))
+        return ("TS", v.isoformat(sep=" ", timespec="microseconds"))
     if isinstance(v, datetime.date):
         return ("DATE", v.isoformat())
-    if isinstance(v, (dict, list)):
+    if isinstance(v, list):
+        return ("LIST", tuple(norm_val(x) for x in v))
+    if isinstance(v, dict):
         return ("JSON", json.dumps(v, sort_keys=True))
     return ("STR", str(v))
 

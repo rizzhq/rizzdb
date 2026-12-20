@@ -66,6 +66,60 @@ impl EngineInner {
         CommitFence::durable_commit(self, section, record, what)
     }
 
+    /// Atomically advances or updates a committed sequence outside the caller's transaction
+    /// (PostgreSQL non-transactional `nextval` / `setval` semantics) and appends the new
+    /// sequence state durably to the WAL.
+    pub(crate) fn mutate_sequence_durable(
+        &self,
+        name: &str,
+        mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
+    ) -> Result<i64> {
+        let mut section = self.ddl_section()?;
+        let latest_ver = section.catalog.catalog.latest_catalog_version();
+        let current = section
+            .catalog
+            .catalog
+            .sequence_by_name(latest_ver, name)
+            .ok_or_else(|| Error::UnknownTableName {
+                name: name.to_owned(),
+            })?;
+        let mut updated = (**current).clone();
+        let value = mutate(&mut updated)?;
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let cat_version = latest_ver.next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: cat_version,
+            change: CatalogChange::AlterSequence(updated.clone()),
+        });
+        self.ddl_append(&mut section, &record, "sequence advance")?;
+        let key: std::sync::Arc<str> = std::sync::Arc::from(updated.name.to_ascii_lowercase());
+        let def = std::sync::Arc::new(updated);
+        let prev = {
+            let _poison = self.poison_on_unwind();
+            self.publish_ddl(
+                &mut section,
+                commit_ts,
+                |next| {
+                    next.catalog.add_sequence(crate::catalog::SequenceEntry {
+                        commit_ts,
+                        version: cat_version,
+                        key,
+                        def: Some(def),
+                        value_only: true,
+                    });
+                },
+                |s| {
+                    s.push_history(&record);
+                    s.publish(&record, &[]);
+                },
+            )
+        };
+        drop(section);
+        drop(prev);
+        Ok(value)
+    }
+
     /// Executes a synchronous autocommit DDL operation through the unified transactional DDL
     /// engine (`txn/ddl.rs`, `ADR-0060`), retrying transparently if a concurrent DDL advanced
     /// `catalog_version` or GC moved the snapshot horizon between `Txn::begin` and

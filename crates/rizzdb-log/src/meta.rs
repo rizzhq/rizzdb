@@ -42,6 +42,10 @@ pub struct DurableMeta {
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
     /// Live SQL view definitions keyed by ASCII-lowercased view name.
     pub views: BTreeMap<String, rizzdb_core::ViewDef>,
+    /// Live user-created SQL schema names (ASCII-lowercased; `public` is always implicitly present).
+    pub schemas: std::collections::BTreeSet<String>,
+    /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
+    pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -304,6 +308,19 @@ impl DurableMeta {
             }
             CatalogChange::DropView { name } => {
                 self.views.remove(&name.to_ascii_lowercase());
+            }
+            CatalogChange::CreateSchema { name } => {
+                self.schemas.insert(name.to_ascii_lowercase());
+            }
+            CatalogChange::DropSchema { name } => {
+                self.schemas.remove(&name.to_ascii_lowercase());
+            }
+            CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                self.sequences
+                    .insert(def.name.to_ascii_lowercase(), def.clone());
+            }
+            CatalogChange::DropSequence { name } => {
+                self.sequences.remove(&name.to_ascii_lowercase());
             }
             CatalogChange::Batch(_) => {
                 unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -672,6 +689,24 @@ pub(crate) fn validate_lifecycle(
         CatalogChange::DropView { name } => {
             if name.is_empty() {
                 return Err("view name must be non-empty".to_owned());
+            }
+            Ok(())
+        }
+        CatalogChange::CreateSchema { name } | CatalogChange::DropSchema { name } => {
+            if name.is_empty() {
+                return Err("schema name must be non-empty".to_owned());
+            }
+            Ok(())
+        }
+        CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+            if def.name.is_empty() {
+                return Err("sequence name must be non-empty".to_owned());
+            }
+            def.validate().map_err(|e| e.to_string())
+        }
+        CatalogChange::DropSequence { name } => {
+            if name.is_empty() {
+                return Err("sequence name must be non-empty".to_owned());
             }
             Ok(())
         }

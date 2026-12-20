@@ -547,6 +547,9 @@ fn pg_typeof_cast_target(target: &CastTarget) -> String {
         CastTarget::Scalar { data_type, bound } => match bound {
             Some(rizzdb_core::ColumnTypeBound::Varchar(_)) => "character varying".to_owned(),
             Some(rizzdb_core::ColumnTypeBound::Char(_)) => "character".to_owned(),
+            None if data_type.is_array() => {
+                DataType::format_pg_type_oid(i64::from(data_type.pg_oid()), -1)
+            }
             None => data_type.pg_info_schema_type().to_owned(),
         },
         CastTarget::UnboundedNumeric => "numeric".to_owned(),

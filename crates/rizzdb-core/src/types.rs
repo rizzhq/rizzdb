@@ -83,6 +83,10 @@ pub enum DataType {
     Timestamp,
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes,
+    /// RFC 4122 128-bit universally unique identifier (`UUID`, OID 2950).
+    Uuid,
+    /// UTC-normalized microseconds since 1970-01-01T00:00:00Z (`TIMESTAMPTZ`, OID 1184).
+    Timestamptz,
     /// PostgreSQL-compatible array (1D or multi-dimensional; dimensions stored in value/wire
     /// representation, matching PostgreSQL's single array type OID per element type).
     Array(ArrayElemType),
@@ -121,6 +125,10 @@ pub enum ArrayElemType {
     Timestamp,
     /// `bytea[]`
     Bytes,
+    /// `uuid[]`
+    Uuid,
+    /// `timestamptz[]`
+    Timestamptz,
 }
 
 impl ArrayElemType {
@@ -140,6 +148,8 @@ impl ArrayElemType {
             DataType::Date => Some(Self::Date),
             DataType::Timestamp => Some(Self::Timestamp),
             DataType::Bytes => Some(Self::Bytes),
+            DataType::Uuid => Some(Self::Uuid),
+            DataType::Timestamptz => Some(Self::Timestamptz),
             DataType::Array(_) => None,
         }
     }
@@ -160,6 +170,8 @@ impl ArrayElemType {
             Self::Date => DataType::Date,
             Self::Timestamp => DataType::Timestamp,
             Self::Bytes => DataType::Bytes,
+            Self::Uuid => DataType::Uuid,
+            Self::Timestamptz => DataType::Timestamptz,
         }
     }
 }
@@ -1891,6 +1903,198 @@ impl TimestampMicros {
             )
         }
     }
+
+    /// Parses a PostgreSQL `TIMESTAMPTZ` string with optional timezone offset (`Z`, `UTC`, `GMT`,
+    /// `±HH`, `±HH:MM`, `±HHMM`, `±HH:MM:SS`, `±HHMMSS`), normalizing to UTC microseconds.
+    pub fn parse_pg_tz(text: &str) -> Result<TimestampMicros> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidDatetimeFormat {
+                message: "invalid input syntax for type timestamp with time zone: \"\"".to_owned(),
+            });
+        }
+        let (ts_part, offset_secs) = split_tz_suffix(trimmed)?;
+        let base = Self::parse_pg(ts_part.trim_end())?;
+        let offset_us =
+            offset_secs
+                .checked_mul(1_000_000)
+                .ok_or_else(|| Error::DatetimeFieldOverflow {
+                    message: "timestamp with time zone offset overflow".to_owned(),
+                })?;
+        let utc =
+            base.micros()
+                .checked_sub(offset_us)
+                .ok_or_else(|| Error::DatetimeFieldOverflow {
+                    message: "timestamp with time zone out of range".to_owned(),
+                })?;
+        Self::from_micros(utc)
+    }
+
+    /// Formats this UTC timestamp in PostgreSQL `ISO, MDY` `TIMESTAMPTZ` text format
+    /// (`YYYY-MM-DD HH:MM:SS[.frac]+00` with trailing fractional zeros trimmed).
+    pub fn format_pg_tz(&self) -> String {
+        let days = self.0.div_euclid(MICROS_PER_DAY);
+        let of_day = self.0.rem_euclid(MICROS_PER_DAY);
+        let date = Date(i32::try_from(days).expect("in range"));
+        let (secs, us) = (of_day / 1_000_000, of_day % 1_000_000);
+        if us != 0 {
+            let frac = format!("{us:06}");
+            let trimmed = frac.trim_end_matches('0');
+            format!(
+                "{date} {:02}:{:02}:{:02}.{trimmed}+00",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        } else {
+            format!(
+                "{date} {:02}:{:02}:{:02}+00",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        }
+    }
+}
+
+fn split_tz_suffix(s: &str) -> Result<(&str, i64)> {
+    // Strip trailing `Z`/`z` or ` UTC`/` GMT`.
+    if let Some(prefix) = s.strip_suffix(['Z', 'z'])
+        && !prefix.is_empty()
+    {
+        return Ok((prefix, 0));
+    }
+    if s.len() > 3 {
+        let tail = &s[s.len() - 3..];
+        if (tail.eq_ignore_ascii_case("UTC") || tail.eq_ignore_ascii_case("GMT"))
+            && s.as_bytes()[s.len() - 4].is_ascii_whitespace()
+        {
+            return Ok((&s[..s.len() - 3], 0));
+        }
+    }
+    // Look for `+` or `-` ONLY after the date/time separator (`T`, `t`, or space preceded by a digit).
+    let bytes = s.as_bytes();
+    let Some(sep_idx) = (1..bytes.len())
+        .find(|&i| matches!(bytes[i], b'T' | b't' | b' ') && bytes[i - 1].is_ascii_digit())
+    else {
+        return Ok((s, 0));
+    };
+    let time_and_tz = &s[sep_idx + 1..];
+    let Some(sign_rel) = time_and_tz.rfind(['+', '-']) else {
+        return Ok((s, 0));
+    };
+    let sign = if time_and_tz.as_bytes()[sign_rel] == b'+' {
+        1i64
+    } else {
+        -1i64
+    };
+    let tz_raw = &time_and_tz[sign_rel + 1..];
+    let prefix = &s[..sep_idx + 1 + sign_rel];
+    let bad = || Error::InvalidDatetimeFormat {
+        message: format!("invalid input syntax for type timestamp with time zone: {s:?}"),
+    };
+    let (h, m, sec): (i64, i64, i64) = if tz_raw.contains(':') {
+        let parts: Vec<&str> = tz_raw.split(':').collect();
+        match parts.as_slice() {
+            [hs, ms] if hs.len() <= 2 && ms.len() == 2 => (
+                hs.parse().map_err(|_| bad())?,
+                ms.parse().map_err(|_| bad())?,
+                0,
+            ),
+            [hs, ms, ss] if hs.len() <= 2 && ms.len() == 2 && ss.len() == 2 => (
+                hs.parse().map_err(|_| bad())?,
+                ms.parse().map_err(|_| bad())?,
+                ss.parse().map_err(|_| bad())?,
+            ),
+            _ => return Err(bad()),
+        }
+    } else {
+        match tz_raw.len() {
+            1 | 2 => (tz_raw.parse().map_err(|_| bad())?, 0, 0),
+            4 => (
+                tz_raw[0..2].parse().map_err(|_| bad())?,
+                tz_raw[2..4].parse().map_err(|_| bad())?,
+                0,
+            ),
+            6 => (
+                tz_raw[0..2].parse().map_err(|_| bad())?,
+                tz_raw[2..4].parse().map_err(|_| bad())?,
+                tz_raw[4..6].parse().map_err(|_| bad())?,
+            ),
+            _ => return Err(bad()),
+        }
+    };
+    if !(0..=15).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return Err(Error::DatetimeFieldOverflow {
+            message: format!("time zone displacement out of range: {s:?}"),
+        });
+    }
+    Ok((prefix, sign * (h * 3600 + m * 60 + sec)))
+}
+
+/// Parses a PostgreSQL UUID string (hyphenated, 32-hex, `{...}`, or `urn:uuid:...`) into 16 raw
+/// big-endian bytes.
+pub fn parse_uuid_bytes(text: &str) -> Result<[u8; 16]> {
+    let bad = || invalid_value(format!("invalid input syntax for type uuid: {text:?}"));
+    let mut s = text.trim();
+    if let Some(inner) = s.strip_prefix('{') {
+        s = inner.strip_suffix('}').ok_or_else(bad)?;
+    }
+    if s.len() >= 9 && s[..9].eq_ignore_ascii_case("urn:uuid:") {
+        s = &s[9..];
+    }
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return Err(bad());
+    }
+    let mut nibbles = [0u8; 32];
+    let mut count = 0usize;
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_hyphen {
+                return Err(bad());
+            }
+            prev_hyphen = true;
+            continue;
+        }
+        prev_hyphen = false;
+        let nib = hex_nibble(b).ok_or_else(bad)?;
+        if count >= 32 {
+            return Err(bad());
+        }
+        nibbles[count] = nib;
+        count += 1;
+    }
+    if count != 32 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (nibbles[i * 2] << 4) | nibbles[i * 2 + 1];
+    }
+    Ok(out)
+}
+
+/// Formats 16 UUID bytes into canonical lowercase hyphenated `8-4-4-4-12` text.
+#[must_use]
+pub fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Parses and canonicalizes a PostgreSQL UUID literal into lowercase `8-4-4-4-12` text.
+pub fn canonicalize_uuid(text: &str) -> Result<String> {
+    let bytes = parse_uuid_bytes(text)?;
+    Ok(format_uuid_bytes(&bytes))
 }
 
 /// Formats an `f32` in PostgreSQL text format (`NaN`, `Infinity`, `-Infinity`, or decimal string).
@@ -1980,10 +2184,13 @@ impl DataType {
         matches!(self, DataType::Array(_))
     }
 
-    /// Whether this type is a calendar/clock temporal type (`Date` or `Timestamp`).
+    /// Whether this type is a calendar/clock temporal type (`Date`, `Timestamp`, or `Timestamptz`).
     #[inline]
     pub const fn is_temporal(self) -> bool {
-        matches!(self, DataType::Date | DataType::Timestamp)
+        matches!(
+            self,
+            DataType::Date | DataType::Timestamp | DataType::Timestamptz
+        )
     }
 
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
@@ -1996,13 +2203,15 @@ impl DataType {
             DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION => {
                 PhysicalType::I128
             }
-            DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
-                PhysicalType::I64
-            }
+            DataType::Int64
+            | DataType::Decimal { .. }
+            | DataType::Date
+            | DataType::Timestamp
+            | DataType::Timestamptz => PhysicalType::I64,
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
-            DataType::Text | DataType::Array(_) => PhysicalType::Text,
+            DataType::Text | DataType::Uuid | DataType::Array(_) => PhysicalType::Text,
             DataType::Json => PhysicalType::Json,
             DataType::Bytes => PhysicalType::Bytes,
         }
@@ -2026,7 +2235,9 @@ impl DataType {
                 }
             }
             DataType::Date => Some((Date::MIN.0 as i64, Date::MAX.0 as i64)),
-            DataType::Timestamp => Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0)),
+            DataType::Timestamp | DataType::Timestamptz => {
+                Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0))
+            }
             _ => None,
         }
     }
@@ -2054,11 +2265,11 @@ impl DataType {
             DataType::Float32 => TypeKind::Float32,
             DataType::Float64 => TypeKind::Float64,
             DataType::Bool => TypeKind::Bool,
-            DataType::Text | DataType::Array(_) => TypeKind::Text,
+            DataType::Text | DataType::Uuid | DataType::Array(_) => TypeKind::Text,
             DataType::Json => TypeKind::Json,
             DataType::Decimal { .. } => TypeKind::Decimal,
             DataType::Date => TypeKind::Date,
-            DataType::Timestamp => TypeKind::Timestamp,
+            DataType::Timestamp | DataType::Timestamptz => TypeKind::Timestamp,
             DataType::Bytes => TypeKind::Bytes,
         }
     }
@@ -2080,6 +2291,8 @@ impl DataType {
             DataType::Decimal { .. } => "numeric",
             DataType::Date => "date",
             DataType::Timestamp => "timestamp",
+            DataType::Uuid => "uuid",
+            DataType::Timestamptz => "timestamptz",
             DataType::Array(elem) => match elem {
                 ArrayElemType::Bool => "_bool",
                 ArrayElemType::Int16 => "_int2",
@@ -2093,6 +2306,8 @@ impl DataType {
                 ArrayElemType::Decimal { .. } => "_numeric",
                 ArrayElemType::Date => "_date",
                 ArrayElemType::Timestamp => "_timestamp",
+                ArrayElemType::Uuid => "_uuid",
+                ArrayElemType::Timestamptz => "_timestamptz",
             },
         }
     }
@@ -2139,10 +2354,10 @@ impl DataType {
             | (DataType::Float32, Value::Float32(_))
             | (DataType::Float64, Value::Float64(_))
             | (DataType::Bool, Value::Bool(_))
-            | (DataType::Text | DataType::Array(_), Value::Text(_))
+            | (DataType::Text | DataType::Uuid | DataType::Array(_), Value::Text(_))
             | (DataType::Json, Value::Json(_))
             | (DataType::Date, Value::Date(_))
-            | (DataType::Timestamp, Value::Timestamp(_))
+            | (DataType::Timestamp | DataType::Timestamptz, Value::Timestamp(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
                 max_units(precision, scale).is_some_and(|m| {
@@ -2154,7 +2369,7 @@ impl DataType {
     }
 
     /// Whether the type can be a primary-key column (ADR-0025): `Int16`, `Int32`, `Int64`,
-    /// `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`.
+    /// `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Uuid`, `Timestamptz`.
     pub fn is_key_type(self) -> bool {
         !matches!(
             self,
@@ -2172,7 +2387,7 @@ impl DataType {
     }
 
     /// Whether a bitmap-index position on a column of the type can be banded (ADR-0033 decision
-    /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`.
+    /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`, `Timestamptz`.
     pub fn is_bandable(self) -> bool {
         matches!(
             self,
@@ -2182,6 +2397,7 @@ impl DataType {
                 | DataType::Decimal { .. }
                 | DataType::Date
                 | DataType::Timestamp
+                | DataType::Timestamptz
         )
     }
 
@@ -2235,7 +2451,10 @@ impl DataType {
         (a.is_numeric() && b.is_numeric())
             || matches!(
                 (a, b),
-                (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date)
+                (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+                    | (DataType::Timestamp | DataType::Timestamptz, DataType::Date)
+                    | (DataType::Timestamp, DataType::Timestamptz)
+                    | (DataType::Timestamptz, DataType::Timestamp)
             )
     }
 
@@ -2321,6 +2540,10 @@ impl DataType {
             }
             (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => {
                 Some(DataType::Timestamp)
+            }
+            (DataType::Date | DataType::Timestamp, DataType::Timestamptz)
+            | (DataType::Timestamptz, DataType::Date | DataType::Timestamp) => {
+                Some(DataType::Timestamptz)
             }
             _ => None,
         }
@@ -2712,6 +2935,8 @@ impl DataType {
             }
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
+            DataType::Timestamptz => Value::Timestamp(TimestampMicros::parse_pg_tz(text)?),
+            DataType::Uuid => Value::text(&canonicalize_uuid(text)?),
             DataType::Bytes => {
                 let hex = text
                     .strip_prefix("\\x")
@@ -2940,6 +3165,8 @@ impl DataType {
             DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
             DataType::Bytes => Self::parse_pg_bytea(text),
             DataType::Timestamp => TimestampMicros::parse_pg(text).map(Value::Timestamp),
+            DataType::Timestamptz => TimestampMicros::parse_pg_tz(text).map(Value::Timestamp),
+            DataType::Uuid => canonicalize_uuid(text).map(|s| Value::text(&s)),
             _ => self.parse_value(text),
         }
     }
@@ -3010,12 +3237,12 @@ impl DataType {
             "BOOL" | "BOOLEAN" => Some(Self::Bool),
             "TEXT" | "VARCHAR" | "STRING" | "CHAR" | "BPCHAR" | "CHARACTER" | "NAME"
             | "REGCLASS" | "REGTYPE" | "REGNAMESPACE" | "REGPROC" | "REGPROCEDURE" | "REGOPER"
-            | "REGOPERATOR" | "REGROLE" | "REGCONFIG" | "REGDICTIONARY" | "UUID" => {
-                Some(Self::Text)
-            }
+            | "REGOPERATOR" | "REGROLE" | "REGCONFIG" | "REGDICTIONARY" => Some(Self::Text),
+            "UUID" => Some(Self::Uuid),
             "JSON" | "JSONB" => Some(Self::Json),
             "DATE" => Some(Self::Date),
-            "TIMESTAMP" | "TIMESTAMPTZ" => Some(Self::Timestamp),
+            "TIMESTAMP" => Some(Self::Timestamp),
+            "TIMESTAMPTZ" => Some(Self::Timestamptz),
             "BYTES" | "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => Some(Self::Bytes),
             _ => None,
         }
@@ -3035,7 +3262,9 @@ impl DataType {
             Self::Float64 => 701,         // FLOAT8OID
             Self::Date => 1082,           // DATEOID
             Self::Timestamp => 1114,      // TIMESTAMPOID
+            Self::Timestamptz => 1184,    // TIMESTAMPTZOID
             Self::Decimal { .. } => 1700, // NUMERICOID
+            Self::Uuid => 2950,           // UUIDOID
             Self::Array(elem) => match elem {
                 ArrayElemType::Bool => 1000,           // _bool
                 ArrayElemType::Bytes => 1001,          // _bytea
@@ -3047,7 +3276,9 @@ impl DataType {
                 ArrayElemType::Float64 => 1022,        // _float8
                 ArrayElemType::Timestamp => 1115,      // _timestamp
                 ArrayElemType::Date => 1182,           // _date
+                ArrayElemType::Timestamptz => 1185,    // _timestamptz
                 ArrayElemType::Decimal { .. } => 1231, // _numeric
+                ArrayElemType::Uuid => 2951,           // _uuid
                 ArrayElemType::Json => 199,            // _json
             },
         }
@@ -3062,7 +3293,7 @@ impl DataType {
             21 => Some(Self::Int16),
             22 => Some(Self::Array(ArrayElemType::Int16)), // int2vector
             23 => Some(Self::Int32),
-            19 | 25 | 1042 | 1043 | 2205 | 2206 | 2950 => Some(Self::Text),
+            19 | 25 | 1042 | 1043 | 2205 | 2206 => Some(Self::Text),
             30 => Some(Self::Array(ArrayElemType::Int64)), // oidvector
             114 | 3802 => Some(Self::Json),
             199 | 3807 => Some(Self::Array(ArrayElemType::Json)),
@@ -3072,14 +3303,16 @@ impl DataType {
             1001 => Some(Self::Array(ArrayElemType::Bytes)),
             1005 => Some(Self::Array(ArrayElemType::Int16)),
             1007 => Some(Self::Array(ArrayElemType::Int32)),
-            1009 | 1014 | 1015 | 1003 | 2951 => Some(Self::Array(ArrayElemType::Text)),
+            1009 | 1014 | 1015 | 1003 => Some(Self::Array(ArrayElemType::Text)),
             1016 | 1028 => Some(Self::Array(ArrayElemType::Int64)),
             1021 => Some(Self::Array(ArrayElemType::Float32)),
             1022 => Some(Self::Array(ArrayElemType::Float64)),
             1082 => Some(Self::Date),
-            1114 | 1184 => Some(Self::Timestamp),
-            1115 | 1185 => Some(Self::Array(ArrayElemType::Timestamp)),
+            1114 => Some(Self::Timestamp),
+            1115 => Some(Self::Array(ArrayElemType::Timestamp)),
             1182 => Some(Self::Array(ArrayElemType::Date)),
+            1184 => Some(Self::Timestamptz),
+            1185 => Some(Self::Array(ArrayElemType::Timestamptz)),
             1231 => Some(Self::Array(ArrayElemType::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: 6,
@@ -3088,6 +3321,8 @@ impl DataType {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: 6,
             }),
+            2950 => Some(Self::Uuid),
+            2951 => Some(Self::Array(ArrayElemType::Uuid)),
             _ => None,
         }
     }
@@ -3106,6 +3341,8 @@ impl DataType {
             Self::Float64 => "float8",
             Self::Date => "date",
             Self::Timestamp => "timestamp",
+            Self::Timestamptz => "timestamptz",
+            Self::Uuid => "uuid",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => self.pg_short_name(),
         }
@@ -3125,6 +3362,8 @@ impl DataType {
             Self::Float64 => "double precision",
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
+            Self::Timestamptz => "timestamp with time zone",
+            Self::Uuid => "uuid",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => "ARRAY",
         }
@@ -3168,6 +3407,7 @@ impl DataType {
                 | Self::Float64
                 | Self::Date
                 | Self::Timestamp
+                | Self::Timestamptz
         )
     }
 
@@ -3181,7 +3421,9 @@ impl DataType {
             | Self::Float32
             | Self::Float64
             | Self::Date
-            | Self::Timestamp => "p",
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Uuid => "p",
             Self::Decimal { .. } => "m",
             Self::Text | Self::Json | Self::Bytes | Self::Array(_) => "x",
         }
@@ -3190,7 +3432,7 @@ impl DataType {
     /// PostgreSQL `pg_attribute.attalign` code (`'c'` char, `'s'` short, `'i'` int, `'d'` double).
     pub fn pg_align_code(self) -> &'static str {
         match self {
-            Self::Bool => "c",
+            Self::Bool | Self::Uuid => "c",
             Self::Int16 => "s",
             Self::Int32
             | Self::Float32
@@ -3200,7 +3442,7 @@ impl DataType {
             | Self::Bytes
             | Self::Array(_)
             | Self::Decimal { .. } => "i",
-            Self::Int64 | Self::Float64 | Self::Timestamp => "d",
+            Self::Int64 | Self::Float64 | Self::Timestamp | Self::Timestamptz => "d",
         }
     }
 
@@ -3266,6 +3508,7 @@ impl DataType {
             2205 => "regclass".to_owned(),
             2206 => "regtype".to_owned(),
             2950 => "uuid".to_owned(),
+            2951 => "uuid[]".to_owned(),
             3802 => "jsonb".to_owned(),
             other => format!("oid({other})"),
         }
@@ -3303,7 +3546,8 @@ impl DataType {
             Self::Bool => 1,
             Self::Int16 => 2,
             Self::Int32 | Self::Float32 | Self::Date => 4,
-            Self::Int64 | Self::Float64 | Self::Timestamp => 8,
+            Self::Int64 | Self::Float64 | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Uuid => 16,
             Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } | Self::Array(_) => -1,
         }
     }
@@ -3313,11 +3557,30 @@ impl DataType {
         true
     }
 
+    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`], returning `false`
+    /// for `Value::Null`.
+    pub fn write_pg_text_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
+        if *val == Value::Null {
+            return false;
+        }
+        if let (Self::Timestamptz, Value::Timestamp(ts)) = (self, val) {
+            out.extend_from_slice(ts.format_pg_tz().as_bytes());
+            return true;
+        }
+        val.write_pg_text(out)
+    }
+
     /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning `false`
     /// for `Value::Null`.
     pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
         if *val == Value::Null {
             return false;
+        }
+        if let (Self::Uuid, Value::Text(raw)) = (self, val)
+            && let Ok(bytes) = parse_uuid_bytes(raw)
+        {
+            out.extend_from_slice(&bytes);
+            return true;
         }
         if let (Self::Array(elem), Value::Text(raw)) = (self, val) {
             let start = out.len();
@@ -3398,6 +3661,10 @@ impl DataType {
                         i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                     )
                 }),
+            2950 => bytes
+                .try_into()
+                .map(|arr: [u8; 16]| Value::text(&format_uuid_bytes(&arr)))
+                .map_err(|_| invalid_value("binary UUID expects 16 bytes")),
             _ => return None,
         })
     }
@@ -3451,11 +3718,15 @@ impl DataType {
                 let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
                 Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
             }
-            Self::Timestamp if bytes.len() == 8 => {
+            Self::Timestamp | Self::Timestamptz if bytes.len() == 8 => {
                 let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
                 Value::timestamp_micros(
                     i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                 )
+            }
+            Self::Uuid if bytes.len() == 16 => {
+                let arr: [u8; 16] = bytes.try_into().expect("16 bytes");
+                Ok(Value::text(&format_uuid_bytes(&arr)))
             }
             Self::Json => {
                 let s = std::str::from_utf8(bytes)
@@ -3520,6 +3791,15 @@ impl Value {
         match self {
             Value::Date(d) => Some(i128::from(d.days()).saturating_mul(i128::from(MICROS_PER_DAY))),
             Value::Timestamp(t) => Some(i128::from(t.micros())),
+            _ => None,
+        }
+    }
+
+    /// Formats a timestamp value in PostgreSQL UTC `timestamptz` text form (`...+00`).
+    #[inline]
+    pub fn format_pg_tz_str(&self) -> Option<String> {
+        match self {
+            Value::Timestamp(t) => Some(t.format_pg_tz()),
             _ => None,
         }
     }
@@ -3788,7 +4068,7 @@ impl Value {
                 #[allow(clippy::cast_possible_truncation)]
                 Value::Date(Date(days as i32))
             }
-            (DataType::Timestamp, Physical::I64(us)) => {
+            (DataType::Timestamp | DataType::Timestamptz, Physical::I64(us)) => {
                 debug_assert!(
                     TimestampMicros::from_micros(us).is_ok(),
                     "timestamp in range"
@@ -3798,7 +4078,9 @@ impl Value {
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
-            (DataType::Text | DataType::Array(_), Physical::Text(s)) => Value::text(s),
+            (DataType::Text | DataType::Uuid | DataType::Array(_), Physical::Text(s)) => {
+                Value::text(s)
+            }
             (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
             (DataType::Bytes, Physical::Bytes(b)) => Value::bytes(b),
             (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
@@ -3826,7 +4108,7 @@ impl Value {
             (DataType::Date, Physical::I64(days)) => {
                 Value::Date(Date::from_days(i32::try_from(days).ok()?).ok()?)
             }
-            (DataType::Timestamp, Physical::I64(us)) => {
+            (DataType::Timestamp | DataType::Timestamptz, Physical::I64(us)) => {
                 Value::Timestamp(TimestampMicros::from_micros(us).ok()?)
             }
             (DataType::Int16, Physical::I16(_))
@@ -3835,7 +4117,7 @@ impl Value {
             | (DataType::Float32, Physical::F32(_))
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
-            | (DataType::Text | DataType::Array(_), Physical::Text(_))
+            | (DataType::Text | DataType::Uuid | DataType::Array(_), Physical::Text(_))
             | (DataType::Json, Physical::Json(_))
             | (DataType::Bytes, Physical::Bytes(_)) => Value::from_physical(t, p),
             _ => return None,
@@ -4161,7 +4443,9 @@ impl Value {
                 }
             }
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
-            (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
+            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
+                Ok(Value::Timestamp(d.to_timestamp_micros()))
+            }
             (other, target) => Err(invalid_value(format!(
                 "cannot coerce {other:?} to {target:?}"
             ))),
@@ -4319,7 +4603,7 @@ impl Value {
                 .and_then(|r| i64::try_from(r.units()).ok())
                 .map(Value::Int64),
             (Value::Decimal(d), DataType::Float64) => Some(Value::float(d.to_f64())),
-            (Value::Date(d), DataType::Timestamp) => {
+            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => {
                 Some(Value::Timestamp(d.to_timestamp_micros()))
             }
             (Value::Float32(f), DataType::Float64) => Some(Value::float(f64::from(f.get()))),
@@ -4791,7 +5075,7 @@ impl Value {
                 let text = f.get().to_string();
                 Some(Decimal::parse_rounded(&text, precision, scale).map(Value::Decimal))
             }
-            (Value::Date(d), DataType::Timestamp) => Some(
+            (Value::Date(d), DataType::Timestamp | DataType::Timestamptz) => Some(
                 TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
                     .map(Value::Timestamp),
             ),
@@ -4805,6 +5089,17 @@ impl Value {
                 )
             }
             _ => None,
+        }
+    }
+
+    /// Formats a non-null value as PostgreSQL text for the given [`DataType`], preserving
+    /// timezone suffixes for `DataType::Timestamptz`.
+    pub fn format_text_for(&self, dt: DataType) -> String {
+        let mut buf = Vec::new();
+        if dt.write_pg_text_value(self, &mut buf) {
+            String::from_utf8(buf).unwrap_or_default()
+        } else {
+            String::new()
         }
     }
 

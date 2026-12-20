@@ -2,7 +2,6 @@
 -- Covers TRUNCATE TABLE, constraint/index preservation across truncate, FK enforcement, and re-insert.
 
 -- @skip[non-goal:inherits]: TRUNCATE ONLY and inheritance hierarchies
--- @skip[planned:ISS-bkqg]: TRUNCATE ... RESTART IDENTITY / CONTINUE IDENTITY sequences
 -- @skip[non-goal:trigger]: ON TRUNCATE triggers
 -- @skip[non-goal:truncate-cascade]: TRUNCATE parent CASCADE across foreign-key graphs
 

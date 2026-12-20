@@ -11,7 +11,7 @@ mod routed;
 mod write_template;
 
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
-pub use dml::{CompiledTableConstraints, InsertFkValidator};
+pub use dml::{CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator};
 mod catalog_funcs;
 mod catalog_storage;
 mod fk;
@@ -284,6 +284,11 @@ impl PreparedSql {
                     | Utility::AlterTable { .. }
                     | Utility::CreateView(_)
                     | Utility::DropView { .. }
+                    | Utility::CreateSchema { .. }
+                    | Utility::DropSchema { .. }
+                    | Utility::CreateSequence(_)
+                    | Utility::AlterSequence(_)
+                    | Utility::DropSequence { .. }
             )
         )
     }
@@ -304,6 +309,11 @@ impl PreparedSql {
                 Utility::AlterTable { .. } => "ALTER TABLE",
                 Utility::CreateView(_) => "CREATE VIEW",
                 Utility::DropView { .. } => "DROP VIEW",
+                Utility::CreateSchema { .. } => "CREATE SCHEMA",
+                Utility::DropSchema { .. } => "DROP SCHEMA",
+                Utility::CreateSequence(_) => "CREATE SEQUENCE",
+                Utility::AlterSequence(_) => "ALTER SEQUENCE",
+                Utility::DropSequence { .. } => "DROP SEQUENCE",
                 Utility::Truncate { .. } => "TRUNCATE TABLE",
                 Utility::Checkpoint => "CHECKPOINT",
                 Utility::CompactTable { .. } => "COMPACT TABLE",

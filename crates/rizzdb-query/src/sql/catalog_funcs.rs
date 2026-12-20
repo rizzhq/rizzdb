@@ -127,13 +127,212 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             let Value::Text(s) = eval(&args[0])? else {
                 return Ok(Value::Null);
             };
-            let oid = match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
-                "pg_catalog" => Some(super::pg_catalog::OID_NS_PG_CATALOG),
-                "public" => Some(super::pg_catalog::OID_NS_PUBLIC),
-                "information_schema" => Some(super::pg_catalog::OID_NS_INFO_SCHEMA),
-                _ => None,
-            };
+            let oid = snap.and_then(|sn| sn.namespace_oid_of(&s)).or_else(|| {
+                match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+                    "pg_catalog" => Some(super::pg_catalog::OID_NS_PG_CATALOG),
+                    "public" => Some(super::pg_catalog::OID_NS_PUBLIC),
+                    "information_schema" => Some(super::pg_catalog::OID_NS_INFO_SCHEMA),
+                    _ => None,
+                }
+            });
             Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
+        }
+        "CURRENT_SCHEMA" => {
+            if !args.is_empty() {
+                return Err(invalid("CURRENT_SCHEMA takes no arguments"));
+            }
+            Ok(match snap {
+                Some(sn) => sn.current_schema().map_or(Value::Null, |s| Value::text(&s)),
+                None => Value::text("public"),
+            })
+        }
+        "CURRENT_SCHEMAS" => {
+            if args.len() != 1 {
+                return Err(invalid("CURRENT_SCHEMAS requires 1 argument"));
+            }
+            let include_implicit = match eval(&args[0])? {
+                Value::Bool(b) => b,
+                Value::Null => return Ok(Value::Null),
+                _ => return Err(invalid("CURRENT_SCHEMAS requires boolean argument")),
+            };
+            let list = match snap {
+                Some(sn) => sn.current_schemas(include_implicit),
+                None => {
+                    if include_implicit {
+                        vec!["pg_catalog".to_owned(), "public".to_owned()]
+                    } else {
+                        vec!["public".to_owned()]
+                    }
+                }
+            };
+            let inner = list
+                .iter()
+                .map(|s| rizzdb_core::format_pg_array_element(Some(s)))
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(Value::text(&format!("{{{inner}}}")))
+        }
+        "PG_TABLE_IS_VISIBLE" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_TABLE_IS_VISIBLE requires 1 argument"));
+            }
+            let oid = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
+                Value::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => return Ok(Value::Bool(false)),
+            };
+            Ok(Value::Bool(snap.is_none_or(|sn| sn.is_rel_visible(oid))))
+        }
+        "PG_GET_SERIAL_SEQUENCE" => {
+            if args.len() != 2 {
+                return Err(invalid("PG_GET_SERIAL_SEQUENCE requires 2 arguments"));
+            }
+            let (Value::Text(tbl), Value::Text(col)) = (eval(&args[0])?, eval(&args[1])?) else {
+                return Ok(Value::Null);
+            };
+            Ok(snap
+                .and_then(|sn| sn.serial_sequence(&tbl, &col))
+                .map_or(Value::Null, |s| Value::text(&s)))
+        }
+        "NEXTVAL" => {
+            if args.len() != 1 {
+                return Err(invalid("NEXTVAL requires 1 argument"));
+            }
+            let sn = snap.ok_or_else(|| invalid("NEXTVAL requires an active catalog snapshot"))?;
+            let seq_key = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Text(s) => sn.resolve_sequence_key(&s).ok_or_else(|| {
+                    rizzdb_core::Error::UnknownTableName {
+                        name: s.to_string(),
+                    }
+                })?,
+                v if v.as_i64().is_some() => {
+                    let oid = v.as_i64().expect("checked integer");
+                    sn.sequence_key_by_oid(oid).ok_or_else(|| {
+                        rizzdb_core::Error::UnknownTableName {
+                            name: oid.to_string(),
+                        }
+                    })?
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "NEXTVAL requires regclass/text argument, found {other:?}"
+                    )));
+                }
+            };
+            let acc = sn
+                .seq_accessor()
+                .ok_or_else(|| invalid("NEXTVAL requires a transaction-backed session"))?;
+            let val = acc.advance(&seq_key)?;
+            if let Ok(mut st) = sn.seq_state().lock() {
+                st.record(&seq_key, val);
+            }
+            Ok(Value::Int64(val))
+        }
+        "CURRVAL" => {
+            if args.len() != 1 {
+                return Err(invalid("CURRVAL requires 1 argument"));
+            }
+            let sn = snap.ok_or_else(|| invalid("CURRVAL requires an active catalog snapshot"))?;
+            let (display_name, seq_key) = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Text(s) => {
+                    let key = sn.resolve_sequence_key(&s).ok_or_else(|| {
+                        rizzdb_core::Error::UnknownTableName {
+                            name: s.to_string(),
+                        }
+                    })?;
+                    (s.to_string(), key)
+                }
+                v if v.as_i64().is_some() => {
+                    let oid = v.as_i64().expect("checked integer");
+                    let key = sn.sequence_key_by_oid(oid).ok_or_else(|| {
+                        rizzdb_core::Error::UnknownTableName {
+                            name: oid.to_string(),
+                        }
+                    })?;
+                    let disp = sn.regclass(oid).unwrap_or_else(|| key.clone());
+                    (disp, key)
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "CURRVAL requires regclass/text argument, found {other:?}"
+                    )));
+                }
+            };
+            let st = sn.seq_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.currval(&seq_key).map(Value::Int64).ok_or_else(|| {
+                invalid(format!(
+                    "currval of sequence \"{display_name}\" is not yet defined in this session"
+                ))
+            })
+        }
+        "LASTVAL" => {
+            if !args.is_empty() {
+                return Err(invalid("LASTVAL takes no arguments"));
+            }
+            let sn = snap.ok_or_else(|| invalid("LASTVAL requires an active catalog snapshot"))?;
+            let st = sn.seq_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.lastval()
+                .map(Value::Int64)
+                .ok_or_else(|| invalid("lastval is not yet defined in this session"))
+        }
+        "SETVAL" => {
+            if !(2..=3).contains(&args.len()) {
+                return Err(invalid("SETVAL requires 2 or 3 arguments"));
+            }
+            let sn = snap.ok_or_else(|| invalid("SETVAL requires an active catalog snapshot"))?;
+            let seq_key = match eval(&args[0])? {
+                Value::Null => return Ok(Value::Null),
+                Value::Text(s) => sn.resolve_sequence_key(&s).ok_or_else(|| {
+                    rizzdb_core::Error::UnknownTableName {
+                        name: s.to_string(),
+                    }
+                })?,
+                v if v.as_i64().is_some() => {
+                    let oid = v.as_i64().expect("checked integer");
+                    sn.sequence_key_by_oid(oid).ok_or_else(|| {
+                        rizzdb_core::Error::UnknownTableName {
+                            name: oid.to_string(),
+                        }
+                    })?
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "SETVAL requires regclass/text first argument, found {other:?}"
+                    )));
+                }
+            };
+            let val = match eval(&args[1])? {
+                Value::Null => return Ok(Value::Null),
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
+                other => {
+                    return Err(invalid(format!(
+                        "SETVAL value must be integer, found {other:?}"
+                    )));
+                }
+            };
+            let is_called = match args.get(2) {
+                None => true,
+                Some(a) => match eval(a)? {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Bool(b) => b,
+                    other => {
+                        return Err(invalid(format!(
+                            "SETVAL third argument must be boolean, found {other:?}"
+                        )));
+                    }
+                },
+            };
+            let acc = sn
+                .seq_accessor()
+                .ok_or_else(|| invalid("SETVAL requires a transaction-backed session"))?;
+            let res = acc.set_value(&seq_key, val, is_called)?;
+            if is_called && let Ok(mut st) = sn.seq_state().lock() {
+                st.record(&seq_key, res);
+            }
+            Ok(Value::Int64(res))
         }
         "PG_PARTITION_ANCESTORS" => {
             if args.len() != 1 {

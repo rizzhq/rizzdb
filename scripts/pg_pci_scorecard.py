@@ -84,8 +84,8 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             ),
             PciItem(
                 "Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains",
-                "unsupported",
-                "planned:ISS-bkqg, planned:ISS-6bgk, planned:ISS-0023",
+                "partial",
+                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:ISS-0023",
             ),
         ),
     ),
@@ -121,7 +121,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "PG formatting/crypto/array SRFs (format, to_char, unnest, generate_series)",
                 "partial",
-                "planned:ISS-bkqg",
+                "unnest/generate_subscripts/generate_series/gen_random_uuid full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql); format/to_char remain backlog",
             ),
         ),
     ),
@@ -146,13 +146,13 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             ),
             PciItem(
                 "CREATE VIEW / MATERIALIZED VIEW & CREATE SCHEMA",
-                "unsupported",
-                "planned:ISS-hxbe, planned:ISS-6bgk",
+                "partial",
+                "CREATE/DROP VIEW, CREATE/DROP SCHEMA + search_path, CREATE/ALTER/DROP SEQUENCE full (tests/pg_regress/views.sql, schemas.sql, sequences.sql, ADR-0093, ADR-0096); MATERIALIZED VIEW remains backlog",
             ),
             PciItem(
                 "Transactional DDL inside mixed DML BEGIN blocks",
-                "partial",
-                "ADR-0058, ISS-fdw8 (clean DDL-only supported; mixed DML+DDL rejected 25001)",
+                "full",
+                "ADR-0060 (staged catalog overlay: interleaved DDL+DML, ROLLBACK, SAVEPOINT, FCW 40001)",
             ),
         ),
     ),
@@ -161,9 +161,9 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
         "Constraints & Integrity",
         (
             PciItem(
-                "PRIMARY KEY (single & composite, auto NOT NULL), NOT NULL, DEFAULT",
+                "PRIMARY KEY (single & composite, auto NOT NULL), NOT NULL, DEFAULT, SERIAL/IDENTITY",
                 "full",
-                "tests/pg_regress/constraints.sql",
+                "tests/pg_regress/constraints.sql, sequences.sql",
             ),
             PciItem(
                 "UNIQUE constraints (single & composite, distinct NULL semantics, 23505)",
@@ -194,7 +194,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "INSERT VALUES (multi-row, expressions, DEFAULT), INSERT ... SELECT",
                 "full",
-                "tests/pg_regress/insert.sql",
+                "tests/pg_regress/insert.sql, sequences.sql",
             ),
             PciItem(
                 "UPDATE & DELETE (expressions, DEFAULT, statement atomicity, DQE-verified)",
@@ -210,19 +210,19 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
                 "RETURNING on INSERT / UPDATE / DELETE", "full", "tests/pg_regress/returning.sql"
             ),
             PciItem(
-                "TRUNCATE TABLE preserving schema, constraints, and indexes",
+                "TRUNCATE TABLE (RESTART/CONTINUE IDENTITY, preserving schema, constraints, and indexes)",
                 "full",
-                "tests/pg_regress/truncate.sql",
+                "tests/pg_regress/truncate.sql, sequences.sql",
             ),
             PciItem(
                 "COPY FROM STDIN (text & CSV, DELIMITER, HEADER, NULL, atomic rollback)",
                 "full",
-                "tests/pg_regress/copy2.sql",
+                "tests/pg_regress/copy2.sql, sequences.sql",
             ),
             PciItem(
                 "COPY TO STDOUT, COPY BINARY, UPDATE ... FROM, DELETE ... USING",
-                "unsupported",
-                "planned:ISS-6bgk, non-goal:update-from, non-goal:copy-binary",
+                "partial",
+                "COPY TO STDOUT (text & CSV, table & query) full (ADR-0096); non-goal:update-from, non-goal:copy-binary",
             ),
         ),
     ),
@@ -252,8 +252,8 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             ),
             PciItem(
                 "RIGHT / FULL OUTER JOIN, LATERAL, general correlated subqueries, WITH RECURSIVE",
-                "unsupported",
-                "planned:ISS-xwph, planned:ISS-hxbe",
+                "partial",
+                "RIGHT/FULL OUTER JOIN, correlated scalar/EXISTS, WITH RECURSIVE, and LATERAL SRFs full (tests/pg_regress/join.sql, subselect.sql, with.sql, arrays.sql); arbitrary LATERAL subqueries remain backlog",
             ),
         ),
     ),
@@ -262,9 +262,9 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
         "Aggregation, Grouping & Set Operations",
         (
             PciItem(
-                "COUNT(*)/COUNT(col)/DISTINCT, SUM, AVG (exact NUMERIC), MIN, MAX",
+                "COUNT(*)/COUNT(col)/DISTINCT, SUM, AVG (exact NUMERIC), MIN, MAX, FILTER, array_agg/string_agg ORDER BY",
                 "full",
-                "tests/pg_regress/aggregates.sql, tpch_tiny.sql",
+                "tests/pg_regress/aggregates.sql, arrays.sql, tpch_tiny.sql",
             ),
             PciItem(
                 "GROUP BY (multi-column, expressions, NULL group) + HAVING (grouped & ungrouped)",
@@ -283,8 +283,8 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             ),
             PciItem(
                 "INTERSECT / EXCEPT, GROUPING SETS/ROLLUP/CUBE, Window functions (OVER)",
-                "unsupported",
-                "planned:ISS-hxbe, planned:ISS-tqcm",
+                "partial",
+                "INTERSECT/EXCEPT and Window functions (OVER/PARTITION/ORDER/ROWS/RANGE/WINDOW) full (tests/pg_regress/union.sql, window.sql, ADR-0093, ADR-0094); non-goal:grouping-sets",
             ),
         ),
     ),
@@ -314,8 +314,8 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             ),
             PciItem(
                 "SERIALIZABLE (SSI), READ COMMITTED row locks (FOR UPDATE), 2PC (PREPARE TRANSACTION)",
-                "unsupported",
-                "planned:ISS-0023, non-goal:read-committed-row-locks",
+                "partial",
+                "FOR UPDATE/SHARE row locks (NOWAIT, SKIP LOCKED, deadlock detection) full via ADR-0082; SSI planned:ISS-0023, 2PC non-goal",
             ),
         ),
     ),
@@ -329,15 +329,15 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
                 "crates/rizzdb-server/src/protocol.rs",
             ),
             PciItem(
-                "Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC + Parse OID hints",
+                "Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC, ARRAY, UUID, TIMESTAMPTZ + Parse OID hints",
                 "full",
-                "ISS-xeye, verify-pg-compat.py",
+                "ISS-xeye, ADR-0095, ADR-0096, verify-pg-compat.py",
             ),
             PciItem(
                 "SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest", "full", "ADR-0055"
             ),
             PciItem(
-                "Pooler commands (SET, SHOW, RESET ALL, DISCARD ALL, DEALLOCATE) + exact Class 22/23/25/40/42 SQLSTATEs",
+                "Pooler commands (SET, SHOW, RESET ALL, DISCARD ALL/SEQUENCES, DEALLOCATE) + exact Class 22/23/25/40/42 SQLSTATEs",
                 "full",
                 "wire.rs, verify-orm-compat.py",
             ),
@@ -353,24 +353,24 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
         "System Catalogs & Introspection",
         (
             PciItem(
-                "Virtual pg_catalog (pg_class, pg_attribute, pg_constraint, pg_index, pg_namespace, pg_type, pg_attrdef)",
+                "Virtual pg_catalog (pg_class, pg_attribute, pg_constraint, pg_index, pg_namespace, pg_type, pg_attrdef, pg_views, pg_sequences, pg_sequence)",
                 "full",
-                "ADR-0057",
+                "ADR-0057, ADR-0093, ADR-0096",
             ),
             PciItem(
-                "information_schema (tables, columns, table_constraints, key_column_usage)",
+                "information_schema (tables, views, columns, table_constraints, key_column_usage)",
                 "full",
-                "ADR-0057, sqlancer_oracles.py",
+                "ADR-0057, ADR-0093, sqlancer_oracles.py",
             ),
             PciItem(
-                "regclass casts, to_regtype/to_regclass, psql \\dt / \\d / \\di / \\dn reflection",
+                "regclass casts, to_regtype/to_regclass, pg_get_serial_sequence, pg_table_is_visible, current_schemas, psql \\dt / \\d / \\di / \\dn reflection",
                 "full",
                 "verify-orm-compat.py",
             ),
             PciItem(
                 "SQLAlchemy inspect() & Drizzle introspection compatibility",
                 "full",
-                "verify-orm-compat.py (322/322 passed)",
+                "verify-orm-compat.py (sqlalchemy-orm 12/12 unskipped, 50 upstream SQLAlchemy classes)",
             ),
             PciItem(
                 "Full pg_proc / pg_rewrite / pg_statistic / pg_locks parity",
@@ -413,7 +413,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
                 "verify-orm-compat.py",
             ),
             PciItem(
-                "SQLAlchemy 2.x ORM + upstream sqlalchemy.testing.suite (32 classes, 284 passed)",
+                "SQLAlchemy 2.x ORM + upstream sqlalchemy.testing.suite (50 classes, 416 passed)",
                 "full",
                 "verify-orm-compat.py",
             ),

@@ -24,8 +24,8 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 | `SCRAM-SHA-256` auth (default) + TLS (`rustls`, optional `require_tls`) | **Supported** | [ADR-0055](adr/0055-server-scram-sha-256-auth-and-safe-default.md) |
 | Connection pooler commands (`SET`, `SHOW`, `RESET ALL`, `DISCARD ALL`, `DEALLOCATE`) | **Supported** | Verified with `sqlx::PgPool`, `psycopg_pool`, SQLAlchemy `QueuePool`, `pg.Pool`; unsupported `SET` GUCs are session-level no-ops where required by poolers |
 | Async pub/sub (`LISTEN`, `UNLISTEN`, `NOTIFY`) | **Non-goal** | Rejected with `0A000` (`Unsupported`); not implemented in `rizzdb-server` |
-| `COPY ... FROM STDIN` (`text` & `csv`) | **Supported** | Verified with `psycopg` v3 `copy()` and `psql \copy` (`6.3–6.4×` faster than 500-row `INSERT` batches) |
-| `COPY ... TO STDOUT` / `COPY BINARY` | **Planned** | `COPY TO STDOUT` tracked in `ISS-6bgk` (`MS-0023`); `COPY BINARY` is a non-goal |
+| `COPY ... FROM STDIN` (`text` & `csv`) | **Supported** | Verified with `psycopg` v3 `copy()` and `psql \copy` (`6.3–6.4×` faster than 500-row `INSERT` batches); evaluates per-row volatile/sequence defaults |
+| `COPY ... TO STDOUT` (`text` & `csv`, table & `COPY (SELECT ...)`) | **Supported** | Streams 64 KiB `CopyData` frames with bounded memory ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)); `COPY BINARY` is a non-goal |
 | Logical / physical PG replication protocol | **Non-goal** | RizzDB uses an internal binary WAL replication protocol (`MS-0025`, `ISS-0021`) |
 | Columnar wire / single-RTT Search+Facets API | **Future option** | Additive protocols (e.g., Arrow Flight SQL or HTTP Search API) alongside `pgwire` (`ADR-0058`) |
 
@@ -33,19 +33,19 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `BOOL` (full PG input literals `'t'/'f'/'y'/'yes'/'n'/'no'/'on'/'off'/'of'/'1'/'0'`), `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIMESTAMP`, `JSON`/`JSONB` | **Supported** | Native `Int16`/`Int32`/`Int64`/`Float32`/`Float64` storage, expression typing, width-preserving arithmetic, and wire OIDs (`21`/`23`/`20`/`700`/`701`); `pg_typeof`; untyped string literals coerce in comparisons; exact `22003`/`22007`/`22008`/`22P02` SQLSTATEs; `Float -> Int` rounds half-to-even ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md)) |
+| `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `BOOL` (full PG input literals `'t'/'f'/'y'/'yes'/'n'/'no'/'on'/'off'/'of'/'1'/'0'`), `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `UUID`, `JSON`/`JSONB` | **Supported** | Native `Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Uuid`/`TimestampTz` storage, expression typing, width-preserving arithmetic, and wire OIDs (`21`/`23`/`20`/`700`/`701`/`2950`/`1184`); `gen_random_uuid()`, `pg_typeof`; untyped string literals coerce in comparisons; exact `22003`/`22007`/`22008`/`22P02` SQLSTATEs; `Float -> Int` rounds half-to-even ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
 | Exact 128-bit `DECIMAL(p, s)` / `NUMERIC(p, s)` (`+`, `-`, `*`, `/`, `%`, mixed-scale coercion, `AVG(numeric)`, decimal `generate_series`, scientific notation text input) | **Supported** | Up to 38 digits (`1 ≤ p ≤ 38`, `0 ≤ s ≤ p`); one decimal scale per expression: division keeps `max(s1, s2, 16)` fractional digits (`1.00 / 3` is `0.3333333333333333`; PostgreSQL's per-value `select_div_scale` gives 20) and `AVG(numeric(p, s))` the same scale within the input's integer digits; bare `::numeric` of text, floats or JSON has 16 places, half-away-from-zero scale rounding on `INSERT`/`UPDATE`/`COPY`/`DEFAULT`/`CAST`, lossless predicates, exact `NUMERIC` return from `AVG(numeric)`; typed `CASE`/`COALESCE` branches without a common type fail when bound; values exceeding 38 digits raise `22003` ([ADR-0010](adr/0010-p0-data-types.md), [ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)) |
-| `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` type aliases | **Partial** | Mapped to integer columns (explicit PK values; auto-incrementing sequences tracked in `ISS-6bgk`) |
-| `::` casts, `CAST(...)`, typed literals (`BOOL`/`TEXT`/`DATE`/`TIMESTAMP`/`NUMERIC`/`JSON '...'`), PG 16+ radix literals (`0x`/`0o`/`0b`), `_` digit separators, `E'...'` escape strings, `\|\|`, `%`, `ILIKE`, `LIKE` (default `\` escape & `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`, lazy quantifiers, `2201B`), `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, `TRIM(... FROM ...)`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`/`CONCAT_WS`, `SQRT`/`POWER`/`EXP`/`LN` (`2201E`/`2201F`), `EXTRACT`, `DATE_TRUNC`, `NOW`/`CURRENT_DATE`, `pg_typeof` | **Supported** | Live differential-tested against pinned PostgreSQL 19 (`tests/pg_regress/*.sql`) |
-| JSON operators (`->`, `->>`, negative array indexing, `json_extract`, `json_build_object` / `jsonb_build_object`, dot paths in `SELECT`/`WHERE`/`UPDATE SET`/`RETURNING`) | **Supported** | Prefer PG `->`/`->>` over 3-part dot paths (`a.b.c` is reserved for `schema.table.column`) |
-| Native SQL `ARRAY` types, `array_agg(... ORDER BY ...)`, `unnest`, `generate_subscripts` | **Planned** | Tracked in `ISS-bkqg` (`MS-0023`); catalog array columns and `ARRAY(SELECT ...)` currently format as PG `{...}` text |
-| `UUID`, `TIMESTAMPTZ` (timezone-aware), `INTERVAL`, `ENUM`, composite/range/domain types | **Planned / Backlog** | `UUID` & `TIMESTAMPTZ` tracked in `ISS-6bgk` (`MS-0023`) |
+| `SEQUENCE` (`CREATE`/`ALTER`/`DROP SEQUENCE`), `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY` (`OVERRIDING {SYSTEM \| USER} VALUE`), `nextval`/`currval`/`lastval`/`setval`, `INSERT ... DEFAULT VALUES`, `TRUNCATE ... RESTART/CONTINUE IDENTITY` | **Supported** | Persistent non-transactional sequence state (survives `ROLLBACK` and restart) with per-session `currval`/`lastval` (`55000` before `nextval`, cleared by `DISCARD SEQUENCES`/`DISCARD ALL`) and `428C9` enforcement on `GENERATED ALWAYS` ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
+| `::` casts, `CAST(...)`, typed literals (`BOOL`/`TEXT`/`DATE`/`TIMESTAMP`/`TIMESTAMPTZ`/`UUID`/`NUMERIC`/`JSON '...'`), PG 16+ radix literals (`0x`/`0o`/`0b`), `_` digit separators, `E'...'` escape strings, `\|\|`, `%`, `ILIKE`, `LIKE` (default `\` escape & `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`, lazy quantifiers, `2201B`), `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, `TRIM(... FROM ...)`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`/`CONCAT_WS`, `SQRT`/`POWER`/`EXP`/`LN` (`2201E`/`2201F`), `EXTRACT`, `DATE_TRUNC`, `NOW`/`CURRENT_DATE`, `gen_random_uuid`, `pg_typeof` | **Supported** | Live differential-tested against pinned PostgreSQL 19 (`tests/pg_regress/*.sql`) |
+| JSON operators (`->`, `->>`, negative array indexing, `json_extract`, `json_build_object` / `jsonb_build_object`, dot paths in `SELECT`/`WHERE`/`UPDATE SET`/`RETURNING`) | **Supported** | Prefer PG `->`/`->>` over 3-part dot paths (`schema.table.col` takes precedence when matching an in-scope relation) |
+| Native SQL `ARRAY` types (`T[]`), `ARRAY[...]` / `ARRAY(SELECT ...)`, `ANY`/`ALL`, `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`, `unnest`, `generate_subscripts`, `LATERAL` SRF joins | **Supported** | 1D native array columns and expressions with text/binary `pgwire` codecs across all scalar element types including `UUID[]` and `TIMESTAMPTZ[]` ([ADR-0095](adr/0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
+| `INTERVAL`, `ENUM`, composite/range/domain types | **Planned / Backlog** | Tracked in post-v1 backlog (`ISS-0023`) |
 
 ## 3. DDL, Constraints & Transactions
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE ADD/DROP/RENAME COLUMN`, `IF [NOT] EXISTS` | **Supported** | Supports explicit single/composite `PRIMARY KEY` (automatically `NOT NULL`), `ALTER TABLE ... ADD COLUMN ... NOT NULL` on empty tables (`23502` on non-empty), and tables without `PRIMARY KEY` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)) |
+| `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE ADD/DROP/RENAME COLUMN`, `CREATE [OR REPLACE] VIEW` / `DROP VIEW`, `CREATE SCHEMA` / `DROP SCHEMA [RESTRICT \| CASCADE]`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `IF [NOT] EXISTS` | **Supported** | Persisted via WAL/manifest with explicit single/composite `PRIMARY KEY`, `ALTER TABLE ... ADD COLUMN ... NOT NULL` on empty tables (`23502` on non-empty), tables without `PRIMARY KEY` ([ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md)), persisted views ([ADR-0093](adr/0093-persisted-views-set-operations-and-recursive-ctes.md)), and user namespaces + `search_path` ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
 | `NOT NULL`, `PRIMARY KEY`, `UNIQUE`, column `DEFAULT`, `CHECK` | **Supported** | Persisted in catalog ([ADR-0056](adr/0056-catalog-persistence-for-sql-defaults-and-check.md)); `CREATE TABLE (... UNIQUE ...)` builds empty indexes synchronously |
 | `FOREIGN KEY` (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`, composite `MATCH SIMPLE`) | **Supported** | Enforced atomically under MVCC (including concurrent parent `UNIQUE`-`UPDATE` vs child `COPY`); live PG 19 & `pg_isolation`-verified |
 | `BEGIN` / `COMMIT` / `ROLLBACK`, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (including quoted case-sensitive names) | **Supported** | Snapshot Isolation with first-committer-wins (embedded and pgwire); multi-statement Simple Query batches and Extended Query pipelines run atomically in an implicit transaction up to end-of-query / `Sync` |
@@ -60,12 +60,13 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| `SELECT`, `INNER` (incl. expression-key hash joins and correlated `ON` subqueries) / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL` joins, `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`), `DISTINCT`, parameterized/expression `LIMIT`/`OFFSET`, non-recursive `WITH` CTEs | **Supported** | Vectorized execution with ordered/bitmap/FTS pushdown and Grace hash-join spill |
-| `INSERT ... VALUES` (arbitrary expressions & subqueries), `INSERT ... SELECT`, `UPDATE` (incl. `SET` subqueries & JSON dot paths), `DELETE` | **Supported** | DQE-verified against PostgreSQL 19 |
-| `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE` (`EXCLUDED.*`, `WHERE`, subqueries, `21000`) & `RETURNING` (incl. correlated subqueries) on `INSERT`/`UPDATE`/`DELETE` | **Supported** | Embedded and pgwire |
-| `UNION [ALL]`, scalar/IN/correlated & uncorrelated `EXISTS` subqueries (`SELECT`/`WHERE`/`HAVING`), derived tables | **Supported** | `INTERSECT`/`EXCEPT`, `VIEW`, `WITH RECURSIVE`, window functions (`OVER`), and `LATERAL` are planned in `MS-0023` (`ISS-hxbe`, `ISS-tqcm`, `ISS-bkqg`) |
-| Virtual `pg_catalog` & `information_schema` overlay, `::regclass`, `to_regtype`, `to_regclass`, `pg_typeof`, `psql \dt`/`\dn`/`\di`/`\d` | **Supported** | Snapshot-derived, zero storage overhead ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)) |
-| Multiple user schemas (`CREATE SCHEMA`) | **Planned / Backlog** | `public`, `pg_catalog`, and `information_schema` supported today; `CREATE SCHEMA` tracked in `ISS-6bgk` |
+| `SELECT`, `INNER` (incl. expression-key hash joins and correlated `ON` subqueries) / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL` joins, `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`NULLS FIRST/LAST`), `DISTINCT`, parameterized/expression `LIMIT`/`OFFSET`, `WITH [RECURSIVE]` CTEs, standalone `FROM (VALUES ...)` | **Supported** | Vectorized execution with ordered/bitmap/FTS pushdown, Grace hash-join spill, and memory/timeout-bounded `WITH RECURSIVE` ([ADR-0093](adr/0093-persisted-views-set-operations-and-recursive-ctes.md), [ADR-0095](adr/0095-native-sql-arrays-ordered-set-aggregates-and-set.md)) |
+| Window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, named `WINDOW`, `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`, windowed aggregates) | **Supported** | Memory- and timeout-bounded partition evaluation ([ADR-0094](adr/0094-sql-window-functions-and-aggregate-filter.md)) |
+| `INSERT ... VALUES` (arbitrary expressions, subqueries, `DEFAULT VALUES`), `INSERT ... SELECT`, `UPDATE` (incl. `SET` subqueries & JSON dot paths), `DELETE` | **Supported** | DQE-verified against PostgreSQL 19 |
+| `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE` (`EXCLUDED.*`, `WHERE`, subqueries, `21000`) & `RETURNING` (incl. correlated subqueries & 3-part `schema.table.col`) on `INSERT`/`UPDATE`/`DELETE` | **Supported** | Embedded and pgwire |
+| `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]` (incl. parenthesized branch `ORDER BY`/`LIMIT`/`OFFSET`), persisted `VIEW`s, scalar/`IN`/correlated & uncorrelated `EXISTS` subqueries (`SELECT`/`WHERE`/`HAVING`), derived tables | **Supported** | Verified differentially against live PostgreSQL 19 across `row` and `column` storage ([ADR-0093](adr/0093-persisted-views-set-operations-and-recursive-ctes.md)) |
+| Virtual `pg_catalog` (incl. `pg_views`, `pg_sequences`, `pg_sequence`) & `information_schema` (incl. `views`) overlay, `::regclass`, `to_regtype`, `to_regclass`, `pg_get_serial_sequence`, `pg_table_is_visible`, `current_schema`, `current_schemas`, `pg_typeof`, `psql \dt`/`\dn`/`\di`/`\d` | **Supported** | Snapshot-derived, zero storage overhead ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0093](adr/0093-persisted-views-set-operations-and-recursive-ctes.md), [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
+| Multiple user schemas (`CREATE SCHEMA` / `DROP SCHEMA` + `SET search_path`) | **Supported** | Persistent namespaces with session `search_path`, schema-qualified DDL/DML/queries, and 3-part `schema.table.col` resolution ([ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)) |
 
 ## 5. RizzDB-Native SQL Extensions (Layer 1)
 
@@ -88,13 +89,15 @@ PostgreSQL ORMs on the same database:
   `pg_publication_rel.prexcept`, `pg_publication.puballsequences`) and PG 19 SQL-standard
   `FOREIGN KEY` SQLSTATEs (`23001` on `RESTRICT`, `23503` on `NO ACTION` and missing parent).
 - **ORM & client harness (`scripts/verify-orm-compat.py --require-all`, nightly job `orm-compat`):**
-  unmodified upstream `sqlalchemy.testing.suite` (32 classes, 284 passed), SQLAlchemy 2.x ORM +
-  `inspect()`, Drizzle ORM 0.45, Rust `sqlx::PgPool`, `psql 19`, and `psycopg 3.3` +
+  unmodified upstream `sqlalchemy.testing.suite` (50 classes, 416 passed), SQLAlchemy 2.x ORM +
+  `inspect()` (12/12 unskipped, including `get_pk_constraint`, `get_unique_constraints`,
+  `get_indexes`), Drizzle ORM 0.45, Rust `sqlx::PgPool`, `psql 19`, and `psycopg 3.3` +
   `psycopg_pool`.
 - **Live PostgreSQL 19 differential, fuzzing & isolation harness (`scripts/verify-pg-compat.py --expect-pg-major 19`, nightly job `pg-compat`):**
   launches an isolated pinned PostgreSQL 19 instance alongside `rizzdb-server` and enforces 0
-  failures across **36** adapted `tests/pg_regress/*.sql` files (including `int2`/`int4`/`float4`,
-  `scoping`, and Tiny TPC-H) in `row` & `column`, SQLancer TLP + NoREC + DQE + 3-table
+  failures across **42** adapted `tests/pg_regress/*.sql` files (including `int2`/`int4`/`float4`,
+  `scoping`, `views`, `window`, `arrays`, `uuid_timestamptz`, `sequences`, `schemas`, and Tiny
+  TPC-H) in `row` & `column`, SQLancer TLP + NoREC + DQE + 3-table
   `JOIN`/`HAVING`/`DISTINCT` 4-way oracles, schema-aware `SQLsmith` AST fuzzer over `pgwire`,
   complete Kleppmann Hermitage SI suite + multi-threaded Elle black-box SI cycle checker
   (including `SIGKILL`+restart) + **8** adapted `tests/pg_isolation/*.spec` concurrent specs, and
@@ -103,11 +106,11 @@ PostgreSQL ORMs on the same database:
   PostgreSQL-dialect SQLite `sqllogictest` (`onlyif`/`skipif postgresql`, `valuesort`,
   `hash-threshold`), Apache DataFusion `pg_compat`, and DuckDB SQLancer/Rigger minimized
   regressions across `Reference`, `Lsm`, and `Column` storage.
-- **PostgreSQL Compatibility Index (PCI) Scorecard (`scripts/pg_pci_scorecard.py`):** **81.5%**
-  across 12 categories (`49` full, `3` partial, `10` unsupported / planned / non-goal out of 62
+- **PostgreSQL Compatibility Index (PCI) Scorecard (`scripts/pg_pci_scorecard.py`):** **87.1%**
+  across 12 categories (`50` full, `8` partial, `4` unsupported / planned / non-goal out of 62
   evaluated items), synced with the machine-checked `@skip[non-goal:* | planned:ISS-XXXX]`
-  manifest (**111** structured annotations across 36 `pg_regress` files and 8 `pg_isolation`
-  specs: `80` `non-goal:*`, `31` `planned:ISS-XXXX`, 0 untagged).
+  manifest (**104** structured annotations across 42 `pg_regress` files and 8 `pg_isolation`
+  specs: `82` `non-goal:*`, `22` `planned:ISS-XXXX`, 0 untagged).
 
 ---
 

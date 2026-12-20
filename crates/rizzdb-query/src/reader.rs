@@ -42,6 +42,27 @@ pub trait Reader {
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Vec::new()
     }
+    /// Whether schema `name` (ASCII case-insensitive; `"public"` is always present) exists.
+    fn schema_exists(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("public")
+    }
+    /// All live user-created schema names (excluding implicit `"public"`).
+    fn live_schemas(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Returns the persisted sequence named `name` (ASCII case-insensitive), if one exists.
+    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        let _ = name;
+        None
+    }
+    /// All live (not dropped) user sequences in the snapshot, ordered by canonical key.
+    fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        Vec::new()
+    }
+    /// Returns a `'static + Send + Sync` handle for `nextval`/`setval`, when backed by a `Txn`.
+    fn sequence_accessor(&self) -> Option<rizzdb_txn::SequenceAccessor> {
+        self.as_txn().map(Txn::sequence_accessor)
+    }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).
@@ -868,6 +889,18 @@ impl Reader for Txn<'_> {
     }
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Txn::live_views(self)
+    }
+    fn schema_exists(&self, name: &str) -> bool {
+        Txn::schema_exists(self, name)
+    }
+    fn live_schemas(&self) -> Vec<String> {
+        Txn::live_schemas(self)
+    }
+    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        Txn::sequence_def(self, name)
+    }
+    fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        Txn::live_sequences(self)
     }
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let rows = profile::timed(Phase::Scan, || Txn::scan(self, t))?;

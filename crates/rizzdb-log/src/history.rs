@@ -214,6 +214,8 @@ impl CatalogHistory {
         let mut indexes = self.current.indexes.clone();
         indexes.retain(|_, (_, created)| *created <= ts);
         let mut views = BTreeMap::new();
+        let mut schemas = std::collections::BTreeSet::new();
+        let mut sequences = BTreeMap::new();
         for rec in self.records_through(ts) {
             for op in rec.change.ops() {
                 match op {
@@ -222,6 +224,18 @@ impl CatalogHistory {
                     }
                     CatalogChange::DropView { name } => {
                         views.remove(&name.to_ascii_lowercase());
+                    }
+                    CatalogChange::CreateSchema { name } => {
+                        schemas.insert(name.to_ascii_lowercase());
+                    }
+                    CatalogChange::DropSchema { name } => {
+                        schemas.remove(&name.to_ascii_lowercase());
+                    }
+                    CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                        sequences.insert(def.name.to_ascii_lowercase(), def.clone());
+                    }
+                    CatalogChange::DropSequence { name } => {
+                        sequences.remove(&name.to_ascii_lowercase());
                     }
                     _ => {}
                 }
@@ -234,6 +248,8 @@ impl CatalogHistory {
             tables,
             indexes,
             views,
+            schemas,
+            sequences,
             lifecycle: self.current.lifecycle.at(ts),
         }
     }

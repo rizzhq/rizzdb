@@ -96,6 +96,81 @@ impl Account {
 /// A check whether the client of the statement went away.
 pub type DisconnectCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// Per-session sequence state for PostgreSQL `currval(seq)` and `lastval()`.
+#[derive(Clone, Debug, Default)]
+pub struct SessionSeqState {
+    /// Last value returned by `nextval` or set by `setval` for each canonical lowercased sequence key.
+    pub by_seq: std::collections::BTreeMap<String, i64>,
+    /// Last value returned by `nextval` or set by `setval` for any sequence in this session.
+    pub last: Option<i64>,
+}
+
+impl SessionSeqState {
+    /// Records a value produced by `nextval` or `setval` for `seq_key`.
+    pub fn record(&mut self, seq_key: &str, value: i64) {
+        self.by_seq.insert(seq_key.to_ascii_lowercase(), value);
+        self.last = Some(value);
+    }
+
+    /// Returns the last session value for `seq_key`, if `nextval`/`setval` was called on it.
+    #[must_use]
+    pub fn currval(&self, seq_key: &str) -> Option<i64> {
+        self.by_seq.get(&seq_key.to_ascii_lowercase()).copied()
+    }
+
+    /// Returns the last session sequence value across all sequences, if any.
+    #[must_use]
+    pub fn lastval(&self) -> Option<i64> {
+        self.last
+    }
+}
+
+/// Parses a PostgreSQL `search_path` GUC string (e.g. `"\"$user\", public"` or `"app, public"`)
+/// into ordered schema names (lowercased for unquoted identifiers).
+#[must_use]
+pub fn parse_search_path(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut was_quoted = false;
+    let mut chars = raw.chars().peekable();
+    let flush = |out: &mut Vec<String>, cur: &mut String, quoted: &mut bool| {
+        let trimmed = if *quoted {
+            cur.clone()
+        } else {
+            cur.trim().to_ascii_lowercase()
+        };
+        cur.clear();
+        *quoted = false;
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    };
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            was_quoted = true;
+        } else if ch == ',' {
+            flush(&mut out, &mut cur, &mut was_quoted);
+        } else {
+            cur.push(ch);
+        }
+    }
+    flush(&mut out, &mut cur, &mut was_quoted);
+    out
+}
+
 /// One SQL statement's memory account, cancellation and time (module docs).
 pub struct Statement {
     account: Option<Mutex<Account>>,
@@ -109,6 +184,10 @@ pub struct Statement {
     micros: OnceLock<i64>,
     /// The plans the statement reports, while a caller collects them.
     capture: Mutex<Option<PlanCapture>>,
+    /// Session `search_path` schema resolution order (default: `["public"]`).
+    search_path: Vec<String>,
+    /// Per-session `currval`/`lastval` state shared across statements in one session.
+    seq_state: Arc<Mutex<SessionSeqState>>,
 }
 
 /// The plans a statement ran, collected for its query stats or its `EXPLAIN ANALYZE`.
@@ -152,7 +231,36 @@ impl Statement {
             micros: OnceLock::new(),
             // lock: leaf (held only to swap or append a captured plan)
             capture: Mutex::new(None),
+            search_path: vec!["public".to_owned()],
+            // lock: leaf (held only to read/update per-session currval/lastval map)
+            seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
         }
+    }
+
+    /// Sets the session `search_path` for unqualified object lookup and DDL creation.
+    #[must_use]
+    pub fn with_search_path(mut self, search_path: Vec<String>) -> Self {
+        self.search_path = search_path;
+        self
+    }
+
+    /// Attaches shared per-session sequence state (`currval`/`lastval`).
+    #[must_use]
+    pub fn with_seq_state(mut self, seq_state: Arc<Mutex<SessionSeqState>>) -> Self {
+        self.seq_state = seq_state;
+        self
+    }
+
+    /// The statement's active `search_path` schema list.
+    #[must_use]
+    pub fn search_path(&self) -> &[String] {
+        &self.search_path
+    }
+
+    /// Shared per-session `currval`/`lastval` sequence state.
+    #[must_use]
+    pub fn seq_state(&self) -> &Arc<Mutex<SessionSeqState>> {
+        &self.seq_state
     }
 
     /// This statement, charging `pool` (none: unmetered).

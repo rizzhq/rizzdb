@@ -5,12 +5,18 @@ use rizzdb_core::{Error, Result, Row, TableDef, Value};
 use rizzdb_sql::row_bind::RowBinder;
 pub(super) use rizzdb_sql::row_bind::{BoundRowExpr as RowExpr, RowClause, RowScope};
 
-use super::expr_eval::eval_typed_expr;
+use super::expr_eval::{eval_typed_expr, eval_typed_expr_with_catalog};
 
 /// Evaluation of a [`RowExpr`].
 pub(super) trait RowEval {
     /// Evaluates a constant expression.
     fn eval_constant(&self, res: &dyn rizzdb_core::ctx::Resources) -> Result<Value>;
+    /// Evaluates a constant expression with a transaction-scoped catalog-function dispatcher.
+    fn eval_constant_with_catalog(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+    ) -> Result<Value>;
     /// Evaluates over `row` of `def` (and `excluded` for an `ON CONFLICT` scope).
     fn eval_row(
         &self,
@@ -25,6 +31,15 @@ impl RowEval for RowExpr {
     fn eval_constant(&self, res: &dyn rizzdb_core::ctx::Resources) -> Result<Value> {
         debug_assert!(self.inputs.is_empty());
         eval_typed_expr(res, &self.expr, &[], &[])
+    }
+
+    fn eval_constant_with_catalog(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+    ) -> Result<Value> {
+        debug_assert!(self.inputs.is_empty());
+        eval_typed_expr_with_catalog(res, &self.expr, &[], &[], catalog_funcs)
     }
 
     fn eval_row(

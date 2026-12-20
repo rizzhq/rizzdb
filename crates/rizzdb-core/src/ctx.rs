@@ -75,6 +75,17 @@ pub trait Resources {
     /// The statement time, microseconds since the Unix epoch in UTC, fixed for the statement
     /// (`now()`, `CURRENT_TIMESTAMP`).
     fn statement_micros(&self) -> i64;
+
+    /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
+    fn random_u64(&self) -> u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        RandomState::new().hash_one(seq)
+    }
 }
 
 /// Bytes held against a [`Resources`] account, returned when dropped.

@@ -80,6 +80,12 @@ impl Calls {
 /// The output batches of an execution, pulled one at a time; dropping it stops the reads.
 pub type Output<'a> = Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>;
 
+/// Whether `expr` calls any function whose uppercase canonical name is listed in `names`.
+#[must_use]
+pub fn expr_calls_any(expr: &rizzdb_sql::TypedExpr, names: &[&str]) -> bool {
+    select::calls_expr(expr, names)
+}
+
 /// Prepares `stmt`, or `None` when its shape is not covered yet.
 ///
 /// # Errors

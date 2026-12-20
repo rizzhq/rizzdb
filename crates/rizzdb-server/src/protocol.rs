@@ -657,6 +657,8 @@ struct SessionState {
     frame_timeout: Duration,
     /// Whether SQL `CHECKPOINT` / `COMPACT` are permitted over this wire session (ADR-0054).
     allow_maintenance: bool,
+    /// Per-session `currval`/`lastval` state across statements on this connection.
+    seq_state: Arc<std::sync::Mutex<rizzdb_query::SessionSeqState>>,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
     disconnect_tcp: Option<TcpStream>,
 }
@@ -1059,6 +1061,9 @@ fn handle_post_startup(
         statement_timeout: runtime.statement_timeout,
         frame_timeout,
         allow_maintenance: runtime.allow_maintenance,
+        seq_state: Arc::new(std::sync::Mutex::new(
+            rizzdb_query::SessionSeqState::default(),
+        )),
         disconnect_tcp,
     };
 
@@ -2397,6 +2402,9 @@ fn execute_control(
                 }
                 state.clear_statements();
                 state.portals.clear();
+                if let Ok(mut seq) = state.seq_state.lock() {
+                    *seq = rizzdb_query::SessionSeqState::default();
+                }
                 let param_statuses = state.gucs.reset_all();
                 Ok(PortalResult::Command {
                     tag: "DISCARD ALL".to_owned(),
@@ -2407,7 +2415,12 @@ fn execute_control(
                 state.clear_statements();
                 Ok(PortalResult::command("DISCARD PLANS"))
             }
-            DiscardKind::Sequences => Ok(PortalResult::command("DISCARD SEQUENCES")),
+            DiscardKind::Sequences => {
+                if let Ok(mut seq) = state.seq_state.lock() {
+                    *seq = rizzdb_query::SessionSeqState::default();
+                }
+                Ok(PortalResult::command("DISCARD SEQUENCES"))
+            }
             DiscardKind::Temp => Ok(PortalResult::command("DISCARD TEMP")),
         },
         ControlCommand::CloseAll => {
@@ -2604,7 +2617,9 @@ fn session_statement(
             .metered(state.query_pool.as_ref())
             .with_deadline(deadline)
             .with_cancel_flag(Arc::clone(&state.cancel_flag))
-            .with_disconnect_check(build_disconnect_hook(state)),
+            .with_disconnect_check(build_disconnect_hook(state))
+            .with_search_path(rizzdb_query::parse_search_path(&state.gucs.cur.search_path))
+            .with_seq_state(Arc::clone(&state.seq_state)),
     )
 }
 
@@ -2753,24 +2768,35 @@ fn run_copy_from_stdin(
         engine,
         session,
         txn,
+        txn_snapshot_used,
         ..
     } = state;
     let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
     let stream: &mut ClientStream = &mut guarded;
     statement.check_now()?;
-    crate::copy::handle_copy_from_stdin(
-        stream,
-        engine,
-        session,
-        txn,
-        spec,
-        &shutdown,
-        frame_timeout,
-        pool.as_ref(),
-        statement_timeout,
-        &cancel_flag,
-        &statement,
-    )?;
+    match spec.direction {
+        crate::copy::CopyDirection::FromStdin => {
+            crate::copy::handle_copy_from_stdin(
+                stream,
+                engine,
+                session,
+                txn,
+                spec,
+                &shutdown,
+                frame_timeout,
+                pool.as_ref(),
+                statement_timeout,
+                &cancel_flag,
+                &statement,
+            )?;
+        }
+        crate::copy::CopyDirection::ToStdout => {
+            crate::copy::handle_copy_to_stdout(stream, engine, txn.as_ref(), spec, &statement)?;
+            if txn.is_some() {
+                *txn_snapshot_used = true;
+            }
+        }
+    }
     statement.finish()?;
     Ok(())
 }
@@ -3187,11 +3213,14 @@ fn describe_bound_statement(
                     }
                 })
                 .collect();
+            let stmt_ctx = session_statement(state, None);
             let desc = if let Some(tx) = state.txn.as_ref() {
-                prepared.describe_with_param_hints(tx, &param_hints)?
+                stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
             } else {
                 let ro = state.engine.begin_read_only();
-                prepared.describe_with_param_hints(&ro, &param_hints)?
+                stmt_ctx.run(&ro, || {
+                    prepared.describe_with_param_hints(&ro, &param_hints)
+                })?
             };
             Ok(desc.columns)
         }
@@ -3293,11 +3322,14 @@ fn describe_statement_with_params(
             }
         })
         .collect();
+    let stmt_ctx = session_statement(state, None);
     let desc: PreparedDescription = if let Some(tx) = state.txn.as_ref() {
-        prepared.describe_with_param_hints(tx, &param_hints)?
+        stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
     } else {
         let ro = state.engine.begin_read_only();
-        prepared.describe_with_param_hints(&ro, &param_hints)?
+        stmt_ctx.run(&ro, || {
+            prepared.describe_with_param_hints(&ro, &param_hints)
+        })?
     };
     let n = desc.param_types.len().max(declared_param_oids.len());
     let mut oids = Vec::with_capacity(n);

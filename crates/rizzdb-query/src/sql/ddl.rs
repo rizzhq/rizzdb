@@ -1,7 +1,8 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
 use rizzdb_sql::utility::{
-    AlterTableOp, CreateIndex, CreateTable, CreateView, ParsedForeignKey, Utility,
+    AlterSequence, AlterTableOp, CreateIndex, CreateSequence, CreateTable, CreateView,
+    ParsedForeignKey, SequenceOptions, Utility,
 };
 
 use super::dml::{build_table_constraints, validate_table_checks};
@@ -28,6 +29,361 @@ pub(super) fn with_stmt_savepoint<T>(
             Err(e)
         }
     }
+}
+
+fn active_search_path(txn: &Txn<'_>) -> Vec<String> {
+    let shared = txn.statement();
+    crate::Statement::of(&shared)
+        .map(|s| s.search_path().to_vec())
+        .unwrap_or_else(|| vec!["public".to_owned()])
+}
+
+fn effective_search_path(txn: &Txn<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in active_search_path(txn) {
+        let resolved = if entry == "$user" {
+            "rizzdb"
+        } else {
+            entry.as_str()
+        };
+        if txn.schema_exists(resolved) {
+            let lower = resolved.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
+    if let Some((sch, bare)) = raw.split_once('.') {
+        if !txn.schema_exists(sch) {
+            return Err(Error::InvalidQuery {
+                message: format!("schema \"{sch}\" does not exist"),
+            });
+        }
+        Ok(rizzdb_core::make_schema_key(sch, bare))
+    } else {
+        let path = effective_search_path(txn);
+        let Some(first) = path.first() else {
+            return Err(Error::InvalidQuery {
+                message: "no schema has been selected to create in".to_owned(),
+            });
+        };
+        Ok(rizzdb_core::make_schema_key(first, raw))
+    }
+}
+
+pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::TableId> {
+    if raw.contains('.') {
+        return txn.table(raw);
+    }
+    for sch in effective_search_path(txn) {
+        let key = rizzdb_core::make_schema_key(&sch, raw);
+        if let Ok(tid) = txn.table(&key) {
+            return Ok(tid);
+        }
+    }
+    Err(Error::UnknownTableName {
+        name: raw.to_owned(),
+    })
+}
+
+fn resolve_view_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
+    if raw.contains('.') {
+        return txn.view(raw).map(|v| v.name.clone());
+    }
+    for sch in effective_search_path(txn) {
+        let key = rizzdb_core::make_schema_key(&sch, raw);
+        if let Some(v) = txn.view(&key) {
+            return Some(v.name.clone());
+        }
+    }
+    None
+}
+
+fn resolve_sequence_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
+    if raw.contains('.') {
+        return txn.sequence_def(raw).map(|s| s.name.clone());
+    }
+    for sch in effective_search_path(txn) {
+        let key = rizzdb_core::make_schema_key(&sch, raw);
+        if let Some(s) = txn.sequence_def(&key) {
+            return Some(s.name.clone());
+        }
+    }
+    None
+}
+
+fn resolve_owned_by(
+    txn: &Txn<'_>,
+    owned: &Option<Option<(String, String)>>,
+) -> Result<Option<(String, String)>> {
+    match owned {
+        None | Some(None) => Ok(None),
+        Some(Some((tbl, col))) => {
+            let tid = resolve_table(txn, tbl)?;
+            let def = txn.table_def(tid)?;
+            let cid = live_col_ci(&def, col)
+                .ok_or_else(|| Error::UnknownColumnName { name: col.clone() })?;
+            Ok(Some((
+                def.name.clone(),
+                def.columns[cid.index()].name.clone(),
+            )))
+        }
+    }
+}
+
+fn build_sequence_def(
+    txn: &Txn<'_>,
+    canonical_name: String,
+    default_type: DataType,
+    opts: &SequenceOptions,
+    explicit_owner: Option<(String, String)>,
+    identity: Option<rizzdb_core::IdentityKind>,
+) -> Result<rizzdb_core::SequenceDef> {
+    let data_type = opts.data_type.unwrap_or(default_type);
+    let increment = opts.increment.unwrap_or(1);
+    if increment == 0 {
+        return Err(Error::InvalidParameterValue {
+            message: "INCREMENT must not be zero".to_owned(),
+        });
+    }
+    let (default_min, default_max) =
+        rizzdb_core::SequenceDef::default_bounds(data_type, increment)?;
+    let min_value = match opts.min_value {
+        Some(Some(v)) => v,
+        _ => default_min,
+    };
+    let max_value = match opts.max_value {
+        Some(Some(v)) => v,
+        _ => default_max,
+    };
+    let start_value = opts
+        .start_value
+        .unwrap_or(if increment > 0 { min_value } else { max_value });
+    let cache = opts.cache.unwrap_or(1);
+    let cycle = opts.cycle.unwrap_or(false);
+    let owned_by = if explicit_owner.is_some() {
+        explicit_owner
+    } else {
+        resolve_owned_by(txn, &opts.owned_by)?
+    };
+    let def = rizzdb_core::SequenceDef {
+        name: canonical_name,
+        data_type,
+        increment,
+        min_value,
+        max_value,
+        start_value,
+        cache,
+        cycle,
+        last_value: start_value,
+        is_called: false,
+        owned_by,
+        identity,
+    };
+    def.validate()?;
+    Ok(def)
+}
+
+fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
+    let canonical_name = resolve_create_name(txn, &ct.name)?;
+    if txn.table(&canonical_name).is_ok()
+        || txn.view(&canonical_name).is_some()
+        || txn.sequence_def(&canonical_name).is_some()
+    {
+        if ct.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::TableExists {
+            name: canonical_name,
+        });
+    }
+    let mut default_exprs = ct.default_exprs.clone();
+    let mut auto_seqs: Vec<rizzdb_core::SequenceDef> = Vec::with_capacity(ct.auto_sequences.len());
+    if !ct.auto_sequences.is_empty() {
+        let (tbl_schema, tbl_bare) = rizzdb_core::split_schema_name(&canonical_name);
+        let mut used_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for auto in &ct.auto_sequences {
+            let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
+            let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &base_bare);
+            let mut suffix = 1usize;
+            while used_keys.contains(&cand_key.to_ascii_lowercase())
+                || txn.sequence_def(&cand_key).is_some()
+                || txn.table(&cand_key).is_ok()
+                || txn.view(&cand_key).is_some()
+            {
+                let numbered = format!("{base_bare}_{suffix}");
+                cand_key = rizzdb_core::make_schema_key(tbl_schema, &numbered);
+                suffix += 1;
+            }
+            used_keys.insert(cand_key.to_ascii_lowercase());
+            let seq_def = build_sequence_def(
+                txn,
+                cand_key.clone(),
+                auto.data_type,
+                &auto.options,
+                Some((canonical_name.clone(), auto.column.clone())),
+                auto.identity,
+            )?;
+            let nextval_sql = format!("nextval('{}'::regclass)", cand_key.replace('\'', "''"));
+            if let Some(existing) = default_exprs.iter_mut().find(|(c, _)| c == &auto.column) {
+                existing.1 = nextval_sql;
+            } else {
+                default_exprs.push((auto.column.clone(), nextval_sql));
+            }
+            auto_seqs.push(seq_def);
+        }
+    }
+    let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
+        txn,
+        &canonical_name,
+        &ct.columns,
+        &ct.primary_key,
+        &default_exprs,
+        &ct.checks,
+        &ct.unique_constraints,
+        &ct.foreign_keys,
+        &ct.type_bounds,
+    )?;
+    let created = txn.create_table_with_unique_indexes(
+        input,
+        ct.storage,
+        constraints,
+        resolved_uniques,
+        ct.if_not_exists,
+    )?;
+    if created.is_some() {
+        for seq in auto_seqs {
+            let _ = txn.create_sequence(seq, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn exec_create_sequence_in_txn(txn: &mut Txn<'_>, cs: &CreateSequence) -> Result<()> {
+    let canonical_name = resolve_create_name(txn, &cs.name)?;
+    if txn.sequence_def(&canonical_name).is_some()
+        || txn.table(&canonical_name).is_ok()
+        || txn.view(&canonical_name).is_some()
+    {
+        if cs.if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::TableExists {
+            name: canonical_name,
+        });
+    }
+    let def = build_sequence_def(
+        txn,
+        canonical_name,
+        DataType::Int64,
+        &cs.options,
+        None,
+        None,
+    )?;
+    let _ = txn.create_sequence(def, cs.if_not_exists)?;
+    Ok(())
+}
+
+fn exec_alter_sequence_in_txn(txn: &mut Txn<'_>, alt: &AlterSequence) -> Result<()> {
+    let Some(seq_key) = resolve_sequence_key(txn, &alt.name) else {
+        if resolve_table(txn, &alt.name).is_ok() || resolve_view_key(txn, &alt.name).is_some() {
+            return Err(Error::InvalidQuery {
+                message: format!("\"{}\" is not a sequence", alt.name),
+            });
+        }
+        if alt.if_exists {
+            return Ok(());
+        }
+        return Err(Error::UnknownTableName {
+            name: alt.name.clone(),
+        });
+    };
+    let current = txn
+        .sequence_def(&seq_key)
+        .ok_or_else(|| Error::UnknownTableName {
+            name: alt.name.clone(),
+        })?;
+    let mut next = (*current).clone();
+    let opts = &alt.options;
+    let old_dt = next.data_type;
+    if let Some(new_dt) = opts.data_type {
+        next.data_type = new_dt;
+    }
+    if let Some(inc) = opts.increment {
+        if inc == 0 {
+            return Err(Error::InvalidParameterValue {
+                message: "INCREMENT must not be zero".to_owned(),
+            });
+        }
+        next.increment = inc;
+    }
+    let (old_min_lim, old_max_lim) = rizzdb_core::SequenceDef::type_limits(old_dt)?;
+    let (new_def_min, new_def_max) =
+        rizzdb_core::SequenceDef::default_bounds(next.data_type, next.increment)?;
+    let (new_min_lim, new_max_lim) = rizzdb_core::SequenceDef::type_limits(next.data_type)?;
+    match opts.min_value {
+        Some(Some(v)) => next.min_value = v,
+        Some(None) => next.min_value = new_def_min,
+        None if opts.data_type.is_some()
+            && (next.min_value == old_min_lim || next.min_value < new_min_lim) =>
+        {
+            next.min_value = new_def_min;
+        }
+        None => {}
+    }
+    match opts.max_value {
+        Some(Some(v)) => next.max_value = v,
+        Some(None) => next.max_value = new_def_max,
+        None if opts.data_type.is_some()
+            && (next.max_value == old_max_lim || next.max_value > new_max_lim) =>
+        {
+            next.max_value = new_def_max;
+        }
+        None => {}
+    }
+    if let Some(sv) = opts.start_value {
+        next.start_value = sv;
+    }
+    if let Some(c) = opts.cache {
+        next.cache = c;
+    }
+    if let Some(cy) = opts.cycle {
+        next.cycle = cy;
+    }
+    if let Some(ref own) = opts.owned_by {
+        next.owned_by = resolve_owned_by(txn, &Some(own.clone()))?;
+    }
+    match opts.restart {
+        Some(None) => {
+            next.last_value = next.start_value;
+            next.is_called = false;
+        }
+        Some(Some(v)) => {
+            next.last_value = v;
+            next.is_called = false;
+        }
+        None => {}
+    }
+    txn.alter_sequence(next)
+}
+
+fn exec_drop_sequences_in_txn(txn: &mut Txn<'_>, names: &[String], if_exists: bool) -> Result<()> {
+    for name in names {
+        if let Some(key) = resolve_sequence_key(txn, name) {
+            let _ = txn.drop_sequence(&key, if_exists)?;
+        } else if resolve_table(txn, name).is_ok() || resolve_view_key(txn, name).is_some() {
+            return Err(Error::InvalidQuery {
+                message: format!("\"{name}\" is not a sequence"),
+            });
+        } else if !if_exists {
+            return Err(Error::UnknownTableName { name: name.clone() });
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn exec_stmt_in_txn(
@@ -61,8 +417,12 @@ pub(super) fn exec_stmt_in_txn(
         };
     };
     match utility {
-        Utility::Truncate { table } => {
-            let table_id = txn.table(table)?;
+        Utility::Truncate {
+            table,
+            restart_identity,
+        } => {
+            let table_id = resolve_table(txn, table)?;
+            let table_name = txn.table_def(table_id)?.name.clone();
             fk::check_no_external_fk_dependents(txn, table_id)?;
             let est = txn.table_rows_estimate(table_id);
             let approx_rows = if est.is_some_and(|n| n > 4096) {
@@ -83,47 +443,16 @@ pub(super) fn exec_stmt_in_txn(
             };
             with_stmt_savepoint(txn, |txn| {
                 txn.truncate_table(table_id)?;
+                if *restart_identity {
+                    txn.restart_owned_sequences(&table_name)?;
+                }
                 Ok(SqlResult::Affected(
                     usize::try_from(approx_rows).unwrap_or(usize::MAX),
                 ))
             })
         }
-        Utility::CreateTable(CreateTable {
-            name,
-            if_not_exists,
-            columns,
-            primary_key,
-            storage,
-            default_exprs,
-            checks,
-            unique_constraints,
-            foreign_keys,
-            type_bounds,
-        }) => with_stmt_savepoint(txn, |txn| {
-            if txn.view(name).is_some() {
-                if *if_not_exists {
-                    return Ok(SqlResult::Ddl);
-                }
-                return Err(Error::TableExists { name: name.clone() });
-            }
-            let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
-                txn,
-                name,
-                columns,
-                primary_key,
-                default_exprs,
-                checks,
-                unique_constraints,
-                foreign_keys,
-                type_bounds,
-            )?;
-            let _ = txn.create_table_with_unique_indexes(
-                input,
-                *storage,
-                constraints,
-                resolved_uniques,
-                *if_not_exists,
-            )?;
+        Utility::CreateTable(ct) => with_stmt_savepoint(txn, |txn| {
+            exec_create_table_in_txn(txn, ct)?;
             Ok(SqlResult::Ddl)
         }),
         Utility::CreateIndex(CreateIndex {
@@ -137,7 +466,7 @@ pub(super) fn exec_stmt_in_txn(
             bitmap,
             fulltext,
         }) => with_stmt_savepoint(txn, |txn| {
-            let table_id = txn.table(table)?;
+            let table_id = resolve_table(txn, table)?;
             let def = txn.table_def(table_id)?;
             let mut col_ids = Vec::with_capacity(columns.len());
             for col_name in columns {
@@ -202,7 +531,7 @@ pub(super) fn exec_stmt_in_txn(
             Ok(SqlResult::Ddl)
         }),
         Utility::DropTable { name, if_exists } => with_stmt_savepoint(txn, |txn| {
-            let found = txn.table(name);
+            let found = resolve_table(txn, name);
             match found {
                 Ok(table_id) => {
                     fk::check_no_external_fk_dependents(txn, table_id)?;
@@ -214,7 +543,7 @@ pub(super) fn exec_stmt_in_txn(
             }
         }),
         Utility::AlterTable { table, op } => with_stmt_savepoint(txn, |txn| {
-            let table_id = txn.table(table)?;
+            let table_id = resolve_table(txn, table)?;
             let def = txn.table_def(table_id)?;
             match op {
                 AlterTableOp::AddColumn {
@@ -276,6 +605,39 @@ pub(super) fn exec_stmt_in_txn(
             cascade,
         } => with_stmt_savepoint(txn, |txn| {
             exec_drop_views_in_txn(txn, names, *if_exists, *cascade)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::CreateSchema {
+            name,
+            if_not_exists,
+        } => with_stmt_savepoint(txn, |txn| {
+            let _ = txn.create_schema(name, *if_not_exists)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::DropSchema {
+            names,
+            if_exists,
+            cascade,
+        } => with_stmt_savepoint(txn, |txn| {
+            for name in names {
+                let _ = txn.drop_schema(name, *if_exists, *cascade)?;
+            }
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::CreateSequence(cs) => with_stmt_savepoint(txn, |txn| {
+            exec_create_sequence_in_txn(txn, cs)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::AlterSequence(alt) => with_stmt_savepoint(txn, |txn| {
+            exec_alter_sequence_in_txn(txn, alt)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::DropSequence {
+            names,
+            if_exists,
+            cascade: _,
+        } => with_stmt_savepoint(txn, |txn| {
+            exec_drop_sequences_in_txn(txn, names, *if_exists)?;
             Ok(SqlResult::Ddl)
         }),
         Utility::Checkpoint | Utility::CompactTable { .. } => Err(Error::InvalidQuery {
@@ -433,44 +795,12 @@ pub(super) fn exec_stmt_on_engine(
         };
     };
     match utility {
-        Utility::CreateTable(CreateTable {
-            name,
-            if_not_exists,
-            columns,
-            primary_key,
-            storage,
-            default_exprs,
-            checks,
-            unique_constraints,
-            foreign_keys,
-            type_bounds,
-        }) => {
-            let ro = engine.begin_read_only();
-            if ro.view(name).is_some() {
-                if *if_not_exists {
-                    return Ok(SqlResult::Ddl);
-                }
-                return Err(Error::TableExists { name: name.clone() });
-            }
-            let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
-                &ro,
-                name,
-                columns,
-                primary_key,
-                default_exprs,
-                checks,
-                unique_constraints,
-                foreign_keys,
-                type_bounds,
-            )?;
-            drop(ro);
-            let _ = engine.create_table_with_unique_indexes(
-                input,
-                *storage,
-                constraints,
-                resolved_uniques,
-                *if_not_exists,
-            )?;
+        Utility::CreateTable(ct) => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            exec_create_table_in_txn(&mut txn, ct)?;
+            drop(entered);
+            let _ = txn.commit()?;
             Ok(SqlResult::Ddl)
         }
         Utility::CreateIndex(CreateIndex {
@@ -485,8 +815,10 @@ pub(super) fn exec_stmt_on_engine(
             fulltext,
         }) => {
             let ro = engine.begin_read_only();
-            let table_id = ro.table(table)?;
+            let entered = ro.enter_statement(statement.shared());
+            let table_id = resolve_table(&ro, table)?;
             let def = ro.table_def(table_id)?;
+            drop(entered);
             drop(ro);
             let mut col_ids = Vec::with_capacity(columns.len());
             for col_name in columns {
@@ -582,15 +914,15 @@ pub(super) fn exec_stmt_on_engine(
             Ok(SqlResult::Ddl)
         }
         Utility::DropTable { name, if_exists } => {
-            let ro = engine.begin_read_only();
-            let found = ro.table(name);
-            if let Ok(table_id) = found {
-                fk::check_no_external_fk_dependents(&ro, table_id)?;
-            }
-            drop(ro);
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            let found = resolve_table(&txn, name);
             match found {
                 Ok(table_id) => {
-                    let _ = engine.drop_table(table_id)?;
+                    fk::check_no_external_fk_dependents(&txn, table_id)?;
+                    txn.drop_table(table_id)?;
+                    drop(entered);
+                    let _ = txn.commit()?;
                     Ok(SqlResult::Ddl)
                 }
                 Err(Error::UnknownTableName { .. }) if *if_exists => Ok(SqlResult::Ddl),
@@ -599,7 +931,8 @@ pub(super) fn exec_stmt_on_engine(
         }
         Utility::AlterTable { table, op } => {
             let ro = engine.begin_read_only();
-            let table_id = ro.table(table)?;
+            let entered = ro.enter_statement(statement.shared());
+            let table_id = resolve_table(&ro, table)?;
             let def = ro.table_def(table_id)?;
             match op {
                 AlterTableOp::AddColumn {
@@ -607,6 +940,7 @@ pub(super) fn exec_stmt_on_engine(
                     default,
                     type_bound,
                 } => {
+                    drop(entered);
                     drop(ro);
                     let coerced_default =
                         default.clone().coerce_numeric_literal(column.data_type)?;
@@ -631,10 +965,12 @@ pub(super) fn exec_stmt_on_engine(
                         }
                     }
                     fk::check_drop_column_fks(&ro, table_id, &def, cid)?;
+                    drop(entered);
                     drop(ro);
                     let _ = engine.drop_column(table_id, cid)?;
                 }
                 AlterTableOp::RenameColumn { old_name, new_name } => {
+                    drop(entered);
                     drop(ro);
                     let cid =
                         live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
@@ -654,19 +990,34 @@ pub(super) fn exec_stmt_on_engine(
             }
             Ok(SqlResult::Ddl)
         }
-        Utility::Truncate { table } => {
+        Utility::Truncate {
+            table,
+            restart_identity,
+        } => {
             let ro = engine.begin_read_only();
-            let table_id = ro.table(table)?;
+            let entered = ro.enter_statement(statement.shared());
+            let table_id = resolve_table(&ro, table)?;
+            let table_name = ro.table_def(table_id)?.name.clone();
             fk::check_no_external_fk_dependents(&ro, table_id)?;
+            drop(entered);
             drop(ro);
             let (_, removed, _) = engine.truncate_table(table_id)?;
+            if *restart_identity {
+                let mut tx = engine.begin();
+                let entered = tx.enter_statement(statement.shared());
+                tx.restart_owned_sequences(&table_name)?;
+                drop(entered);
+                let _ = tx.commit()?;
+            }
             Ok(SqlResult::Affected(
                 usize::try_from(removed).unwrap_or(usize::MAX),
             ))
         }
         Utility::CreateView(cv) => {
             let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
             exec_create_view_in_txn(&mut txn, cv)?;
+            drop(entered);
             let _ = txn.commit()?;
             Ok(SqlResult::Ddl)
         }
@@ -676,7 +1027,62 @@ pub(super) fn exec_stmt_on_engine(
             cascade,
         } => {
             let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
             exec_drop_views_in_txn(&mut txn, names, *if_exists, *cascade)?;
+            drop(entered);
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::CreateSchema {
+            name,
+            if_not_exists,
+        } => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            let _ = txn.create_schema(name, *if_not_exists)?;
+            drop(entered);
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::DropSchema {
+            names,
+            if_exists,
+            cascade,
+        } => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            for name in names {
+                let _ = txn.drop_schema(name, *if_exists, *cascade)?;
+            }
+            drop(entered);
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::CreateSequence(cs) => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            exec_create_sequence_in_txn(&mut txn, cs)?;
+            drop(entered);
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::AlterSequence(alt) => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            exec_alter_sequence_in_txn(&mut txn, alt)?;
+            drop(entered);
+            let _ = txn.commit()?;
+            Ok(SqlResult::Ddl)
+        }
+        Utility::DropSequence {
+            names,
+            if_exists,
+            cascade: _,
+        } => {
+            let mut txn = engine.begin();
+            let entered = txn.enter_statement(statement.shared());
+            exec_drop_sequences_in_txn(&mut txn, names, *if_exists)?;
+            drop(entered);
             let _ = txn.commit()?;
             Ok(SqlResult::Ddl)
         }
@@ -685,7 +1091,11 @@ pub(super) fn exec_stmt_on_engine(
             Ok(SqlResult::Ddl)
         }
         Utility::CompactTable { table } => {
-            let table_id = engine.begin_read_only().table(table)?;
+            let ro = engine.begin_read_only();
+            let entered = ro.enter_statement(statement.shared());
+            let table_id = resolve_table(&ro, table)?;
+            drop(entered);
+            drop(ro);
             engine.checkpoint_flushing()?;
             match engine.lsm_compact_all(table_id) {
                 Ok(()) => Ok(SqlResult::Ddl),
@@ -701,11 +1111,23 @@ pub(super) fn exec_stmt_on_engine(
     }
 }
 
+fn quote_sql_rel_name(canonical: &str) -> String {
+    if let Some((sch, bare)) = canonical.split_once('.') {
+        format!(
+            "\"{}\".\"{}\"",
+            sch.replace('"', "\"\""),
+            bare.replace('"', "\"\"")
+        )
+    } else {
+        format!("\"{}\"", canonical.replace('"', "\"\""))
+    }
+}
+
 /// Stages `CREATE [OR REPLACE] VIEW` in `txn` and verifies that the resulting view graph is
 /// acyclic (catching self-referential or mutually recursive `OR REPLACE` definitions).
 fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
     let def = prepare_create_view_ddl(txn, cv)?;
-    let check_sql = format!("SELECT * FROM \"{}\"", def.name.replace('"', "\"\""));
+    let check_sql = format!("SELECT * FROM {}", quote_sql_rel_name(&def.name));
     txn.create_view(def, cv.or_replace)?;
     if cv.or_replace {
         let parsed = rizzdb_sql::parse(&check_sql)?;
@@ -718,15 +1140,16 @@ fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
 /// Validates `CREATE [OR REPLACE] VIEW` by binding its defining query against the active
 /// snapshot and checking PostgreSQL `OR REPLACE` column-compatibility rules.
 fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core::ViewDef> {
-    if txn.table(&cv.name).is_ok() {
+    let canonical_name = resolve_create_name(txn, &cv.name)?;
+    if txn.table(&canonical_name).is_ok() || txn.sequence_def(&canonical_name).is_some() {
         return Err(Error::TableExists {
-            name: cv.name.clone(),
+            name: canonical_name,
         });
     }
-    let existing = txn.view(&cv.name);
+    let existing = txn.view(&canonical_name);
     if !cv.or_replace && existing.is_some() {
         return Err(Error::TableExists {
-            name: cv.name.clone(),
+            name: canonical_name,
         });
     }
     let parsed = rizzdb_sql::parse(&cv.query_sql)?;
@@ -785,7 +1208,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
         }
     }
     Ok(rizzdb_core::ViewDef {
-        name: cv.name.clone(),
+        name: canonical_name,
         sql: cv.query_sql.clone(),
         columns: cols,
     })
@@ -801,7 +1224,11 @@ fn exec_drop_views_in_txn(
 ) -> Result<()> {
     let mut dropped_any = false;
     for name in names {
-        if txn.drop_view(name, if_exists)? {
+        if let Some(resolved) = resolve_view_key(txn, name) {
+            if txn.drop_view(&resolved, if_exists)? {
+                dropped_any = true;
+            }
+        } else if txn.drop_view(name, if_exists)? {
             dropped_any = true;
         }
     }

@@ -60,6 +60,30 @@ fn attrdef_oid(id: TableId, attnum: i64) -> i64 {
     800_000 + i64::from(id.get()) * 1000 + attnum
 }
 
+fn fnv1a_32(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        h ^= u32::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Deterministic OID for built-in and persisted user schemas.
+pub(super) fn namespace_oid(name: &str) -> i64 {
+    match name.to_ascii_lowercase().as_str() {
+        "pg_catalog" => OID_NS_PG_CATALOG,
+        "public" => OID_NS_PUBLIC,
+        "information_schema" => OID_NS_INFO_SCHEMA,
+        other => 20_000 + i64::from(fnv1a_32(other) % 79_999),
+    }
+}
+
+/// Deterministic relation OID for a persisted sequence (`relkind = 'S'`).
+pub(super) fn sequence_oid(canonical_key: &str) -> i64 {
+    900_000 + i64::from(fnv1a_32(canonical_key) % 99_999)
+}
+
 fn fk_action_code(action: ForeignKeyAction) -> &'static str {
     match action {
         ForeignKeyAction::Restrict => "r",
@@ -518,6 +542,14 @@ impl CatalogView {
                 ("schemaname", Text),
                 ("sequencename", Text),
                 ("sequenceowner", Text),
+                ("data_type", Text),
+                ("start_value", Int64),
+                ("min_value", Int64),
+                ("max_value", Int64),
+                ("increment_by", Int64),
+                ("cycle", Bool),
+                ("cache_size", Int64),
+                ("last_value", Int64),
             ],
             Self::InfoSchemata => &[
                 ("catalog_name", Text),
@@ -775,33 +807,90 @@ fn format_fk_constraintdef(
     s
 }
 
-/// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, and `::regclass`
+/// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, `::regclass`,
+/// `pg_table_is_visible`, `current_schema(s)`, `pg_get_serial_sequence`, and sequence functions
 /// (ADR-0057).
-#[derive(Default)]
 pub(super) struct CatalogFnSnapshot {
     constraint_defs: HashMap<i64, String>,
     index_defs: HashMap<i64, String>,
     index_cols: HashMap<i64, Vec<String>>,
+    /// OID -> canonical internal key (`"tbl"` in `public`, `"schema.tbl"` otherwise).
     table_names: HashMap<i64, String>,
+    /// OID -> `(schema_lower, bare_name_lower)` for tables, views, sequences, and indexes.
+    rel_schemas: HashMap<i64, (String, String)>,
+    /// Live user schemas (excluding implicit `public`).
+    schemas: Vec<String>,
+    /// Session `search_path` list.
+    search_path: Vec<String>,
+    /// `(table_key_lower, col_lower)` -> canonical sequence key for `pg_get_serial_sequence`.
+    serial_sequences: HashMap<(String, String), String>,
+    /// Live sequence keys (lowercased) for name resolution.
+    seq_keys: std::collections::BTreeSet<String>,
+    /// `'static` handle to advance/set sequences against the transaction.
+    seq_accessor: Option<rizzdb_txn::SequenceAccessor>,
+    /// Shared per-session `currval`/`lastval` state.
+    seq_state: std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>>,
+}
+
+impl Default for CatalogFnSnapshot {
+    fn default() -> Self {
+        Self {
+            constraint_defs: HashMap::new(),
+            index_defs: HashMap::new(),
+            index_cols: HashMap::new(),
+            table_names: HashMap::new(),
+            rel_schemas: HashMap::new(),
+            schemas: Vec::new(),
+            search_path: vec!["public".to_owned()],
+            serial_sequences: HashMap::new(),
+            seq_keys: std::collections::BTreeSet::new(),
+            seq_accessor: None,
+            // lock: leaf (held only to read/update per-session currval/lastval map)
+            seq_state: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::budget::SessionSeqState::default(),
+            )),
+        }
+    }
 }
 
 impl CatalogFnSnapshot {
-    /// The definitions and names of the catalog `reader` sees.
+    /// The definitions, schemas, sequences, and session state of the catalog `reader` sees.
     pub(super) fn of(reader: &(impl Reader + ?Sized)) -> Self {
         let tables = reader.live_tables();
+        let views = reader.live_views();
+        let sequences = reader.live_sequences();
+        let schemas = reader.live_schemas();
         let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
-        let mut snap = CatalogFnSnapshot::default();
+        let mut snap = CatalogFnSnapshot {
+            schemas,
+            seq_accessor: reader.sequence_accessor(),
+            ..CatalogFnSnapshot::default()
+        };
+        let shared = reader.statement();
+        if let Some(stmt) = crate::Statement::of(&shared) {
+            snap.search_path = stmt.search_path().to_vec();
+            snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
+        }
         for def in &tables {
-            snap.table_names.insert(table_oid(def.id), def.name.clone());
+            let oid = table_oid(def.id);
+            let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+            snap.table_names.insert(oid, def.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
             if def.has_primary_key() {
                 snap.constraint_defs
                     .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
             }
             for ix in reader.indexes_of(def.id) {
-                let oid = sec_index_oid(ix.id);
-                snap.index_defs.insert(oid, format_sec_indexdef(def, &ix));
+                let ix_oid = sec_index_oid(ix.id);
+                snap.rel_schemas.insert(
+                    ix_oid,
+                    (sch.to_ascii_lowercase(), ix.name.to_ascii_lowercase()),
+                );
+                snap.index_defs
+                    .insert(ix_oid, format_sec_indexdef(def, &ix));
                 snap.index_cols.insert(
-                    oid,
+                    ix_oid,
                     ix.columns()
                         .iter()
                         .map(|cid| def.columns[cid.index()].name.clone())
@@ -821,6 +910,27 @@ impl CatalogFnSnapshot {
                 snap.constraint_defs.insert(
                     fk_con_oid(def.id, k),
                     format_fk_constraintdef(def, pdef, fk),
+                );
+            }
+        }
+        for (i, vdef) in views.iter().enumerate() {
+            let oid = view_oid(i);
+            let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+            snap.table_names.insert(oid, vdef.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+        }
+        for seq in &sequences {
+            let oid = sequence_oid(&seq.name);
+            let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+            snap.table_names.insert(oid, seq.name.clone());
+            snap.rel_schemas
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+            snap.seq_keys.insert(seq.name.to_ascii_lowercase());
+            if let Some((tbl, col)) = &seq.owned_by {
+                snap.serial_sequences.insert(
+                    (tbl.to_ascii_lowercase(), col.to_ascii_lowercase()),
+                    seq.name.clone(),
                 );
             }
         }
@@ -846,22 +956,207 @@ impl CatalogFnSnapshot {
         self.table_names.get(&oid).cloned()
     }
 
-    /// The OID of the relation `name` (optionally `public.`-qualified or quoted) names.
-    pub(super) fn regclass_oid(&self, name: &str) -> Option<i64> {
-        let trimmed = name.trim();
-        let bare = trimmed
-            .strip_prefix("public.")
-            .or_else(|| trimmed.strip_prefix("PUBLIC."))
-            .unwrap_or(trimmed);
-        let target = if bare.len() >= 2 && bare.starts_with('"') && bare.ends_with('"') {
-            bare[1..bare.len() - 1].replace("\"\"", "\"")
+    fn schema_live(&self, schema: &str) -> bool {
+        let lower = schema.to_ascii_lowercase();
+        lower == "public"
+            || lower == "pg_catalog"
+            || lower == "information_schema"
+            || self.schemas.iter().any(|s| s.eq_ignore_ascii_case(&lower))
+    }
+
+    /// Effective existing schemas in `search_path` order.
+    pub(super) fn effective_search_path(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.search_path {
+            let resolved = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if self.schema_live(resolved) {
+                let lower = resolved.to_ascii_lowercase();
+                if !out.contains(&lower) {
+                    out.push(lower);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn current_schema(&self) -> Option<String> {
+        self.effective_search_path().into_iter().next()
+    }
+
+    pub(super) fn current_schemas(&self, include_implicit: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if include_implicit {
+            out.push("pg_catalog".to_owned());
+        }
+        for s in self.effective_search_path() {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    pub(super) fn namespace_oid_of(&self, name: &str) -> Option<i64> {
+        let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+        if self.schema_live(&lower) {
+            Some(namespace_oid(&lower))
         } else {
-            bare.to_ascii_lowercase()
+            None
+        }
+    }
+
+    /// PostgreSQL `pg_table_is_visible(oid)` semantics: `true` iff the relation's schema is in
+    /// the effective `search_path` and no earlier schema in `search_path` has a relation with
+    /// the same bare name.
+    pub(super) fn is_rel_visible(&self, oid: i64) -> bool {
+        let Some((rel_schema, bare_name)) = self.rel_schemas.get(&oid) else {
+            return true;
         };
-        self.table_names
-            .iter()
-            .find(|(_, v)| **v == target)
-            .map(|(k, _)| *k)
+        for sch in self.effective_search_path() {
+            if sch == *rel_schema {
+                return true;
+            }
+            let shadowed = self
+                .rel_schemas
+                .values()
+                .any(|(s, n)| s == &sch && n == bare_name);
+            if shadowed {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Parses a PostgreSQL object name string (`"s"."t"`, `s.t`, `"t"`, `t`) into
+    /// `(optional_schema, object_name)`.
+    fn parse_pg_regname(raw: &str) -> (Option<String>, String) {
+        let trimmed = raw.trim();
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut was_quoted = false;
+        let mut chars = trimmed.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        let _ = chars.next();
+                        cur.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' {
+                in_quotes = true;
+                was_quoted = true;
+            } else if ch == '.' {
+                let piece = if was_quoted {
+                    cur.clone()
+                } else {
+                    cur.trim().to_ascii_lowercase()
+                };
+                parts.push(piece);
+                cur.clear();
+                was_quoted = false;
+            } else {
+                cur.push(ch);
+            }
+        }
+        let last = if was_quoted {
+            cur
+        } else {
+            cur.trim().to_ascii_lowercase()
+        };
+        parts.push(last);
+        if parts.len() >= 2 {
+            (Some(parts[0].clone()), parts[1].clone())
+        } else {
+            (None, parts.into_iter().next().unwrap_or_default())
+        }
+    }
+
+    /// The OID of the relation `name` (optionally schema-qualified or quoted) names.
+    pub(super) fn regclass_oid(&self, name: &str) -> Option<i64> {
+        let (schema_opt, bare) = Self::parse_pg_regname(name);
+        if let Some(sch) = schema_opt {
+            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            return self
+                .table_names
+                .iter()
+                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+                .map(|(k, _)| *k);
+        }
+        for sch in self.effective_search_path() {
+            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            if let Some((oid, _)) = self
+                .table_names
+                .iter()
+                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+            {
+                return Some(*oid);
+            }
+        }
+        None
+    }
+
+    /// Resolves a sequence OID (from `'seq'::regclass`) directly to its canonical catalog key.
+    pub(super) fn sequence_key_by_oid(&self, oid: i64) -> Option<String> {
+        let key = self.table_names.get(&oid)?.to_ascii_lowercase();
+        self.seq_keys.contains(&key).then_some(key)
+    }
+
+    /// Resolves a sequence name (qualified or via `search_path`) to its canonical catalog key.
+    pub(super) fn resolve_sequence_key(&self, raw: &str) -> Option<String> {
+        let (schema_opt, bare) = Self::parse_pg_regname(raw);
+        if let Some(sch) = schema_opt {
+            let key = rizzdb_core::make_schema_key(&sch, &bare).to_ascii_lowercase();
+            return self.seq_keys.contains(&key).then_some(key);
+        }
+        for sch in self.effective_search_path() {
+            let key = rizzdb_core::make_schema_key(&sch, &bare).to_ascii_lowercase();
+            if self.seq_keys.contains(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// Implements `pg_get_serial_sequence(table_name, column_name)`.
+    pub(super) fn serial_sequence(&self, table_raw: &str, col_raw: &str) -> Option<String> {
+        let (schema_opt, bare) = Self::parse_pg_regname(table_raw);
+        let col = col_raw.trim().trim_matches('"').to_ascii_lowercase();
+        let try_tbl = |tbl_key: &str| -> Option<String> {
+            let seq_key = self
+                .serial_sequences
+                .get(&(tbl_key.to_ascii_lowercase(), col.clone()))?;
+            let (sch, name) = rizzdb_core::split_schema_name(seq_key);
+            Some(format!("{sch}.{name}"))
+        };
+        if let Some(sch) = schema_opt {
+            return try_tbl(&rizzdb_core::make_schema_key(&sch, &bare));
+        }
+        for sch in self.effective_search_path() {
+            if let Some(found) = try_tbl(&rizzdb_core::make_schema_key(&sch, &bare)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub(super) fn seq_accessor(&self) -> Option<&rizzdb_txn::SequenceAccessor> {
+        self.seq_accessor.as_ref()
+    }
+
+    pub(super) fn seq_state(
+        &self,
+    ) -> &std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>> {
+        &self.seq_state
     }
 }
 
@@ -892,27 +1187,40 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
     fn materialize_rows(&self, view: CatalogView) -> Vec<Vec<Value>> {
         let tables = self.inner.live_tables();
         let views = self.inner.live_views();
+        let schemas = self.inner.live_schemas();
+        let sequences = self.inner.live_sequences();
         match view {
-            CatalogView::PgNamespace => vec![
-                vec![
-                    Value::Int64(OID_NS_PG_CATALOG),
-                    Value::text("pg_catalog"),
-                    Value::Int64(OID_ROLE_RIZZDB),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Int64(OID_NS_PUBLIC),
-                    Value::text("public"),
-                    Value::Int64(OID_ROLE_RIZZDB),
-                    Value::Null,
-                ],
-                vec![
-                    Value::Int64(OID_NS_INFO_SCHEMA),
-                    Value::text("information_schema"),
-                    Value::Int64(OID_ROLE_RIZZDB),
-                    Value::Null,
-                ],
-            ],
+            CatalogView::PgNamespace => {
+                let mut rows = vec![
+                    vec![
+                        Value::Int64(OID_NS_PG_CATALOG),
+                        Value::text("pg_catalog"),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::Int64(OID_NS_PUBLIC),
+                        Value::text("public"),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::Int64(OID_NS_INFO_SCHEMA),
+                        Value::text("information_schema"),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Null,
+                    ],
+                ];
+                for s in &schemas {
+                    rows.push(vec![
+                        Value::Int64(namespace_oid(s)),
+                        Value::text(s),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Null,
+                    ]);
+                }
+                rows
+            }
             CatalogView::PgAm => vec![
                 vec![
                     Value::Int64(OID_AM_HEAP),
@@ -967,6 +1275,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgClass => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let ns_oid = namespace_oid(sch);
                     let natts = def.live_columns().count() as i64;
                     let nchecks = def.constraints.checks.len() as i64;
                     let has_fks = !def.constraints.foreign_keys.is_empty()
@@ -981,8 +1291,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     // Table entry (`relkind = 'r'`).
                     rows.push(vec![
                         Value::Int64(table_oid(def.id)),
-                        Value::text(&def.name),
-                        Value::Int64(OID_NS_PUBLIC),
+                        Value::text(bare),
+                        Value::Int64(ns_oid),
                         Value::Int64(0),
                         Value::Int64(0),
                         Value::Int64(OID_ROLE_RIZZDB),
@@ -1015,17 +1325,19 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         rows.push(pg_class_index_row(
                             sec_index_oid(ix.id),
                             &ix.name,
+                            ns_oid,
                             ix.columns().len() as i64,
                             est,
                         ));
                     }
                 }
                 for (i, vdef) in views.iter().enumerate() {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     let oid = view_oid(i);
                     rows.push(vec![
                         Value::Int64(oid),
-                        Value::text(&vdef.name),
-                        Value::Int64(OID_NS_PUBLIC),
+                        Value::text(bare),
+                        Value::Int64(namespace_oid(sch)),
                         Value::Int64(0),
                         Value::Int64(0),
                         Value::Int64(OID_ROLE_RIZZDB),
@@ -1054,6 +1366,41 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         Value::Null,
                     ]);
                 }
+                for seq in &sequences {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+                    let oid = sequence_oid(&seq.name);
+                    rows.push(vec![
+                        Value::Int64(oid),
+                        Value::text(bare),
+                        Value::Int64(namespace_oid(sch)),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(OID_ROLE_RIZZDB),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(1),
+                        Value::float(1.0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::text("p"),
+                        Value::text("S"),
+                        Value::Int64(3),
+                        Value::Int64(0),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(false),
+                        Value::Bool(true),
+                        Value::text("n"),
+                        Value::Bool(false),
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                }
                 rows
             }
             CatalogView::PgAttribute => {
@@ -1062,8 +1409,18 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     let relid = table_oid(def.id);
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let attnum = (pos as i64) + 1;
-                        let has_def = def.constraints.default_exprs.contains_key(&cid)
-                            || def.default_of(cid) != &Value::Null;
+                        let identity_code = sequences
+                            .iter()
+                            .find_map(|seq| {
+                                let (tbl, cname) = seq.owned_by.as_ref()?;
+                                (tbl.eq_ignore_ascii_case(&def.name)
+                                    && cname.eq_ignore_ascii_case(&col.name))
+                                .then_some(seq.identity?)
+                            })
+                            .map_or("", rizzdb_core::IdentityKind::pg_code);
+                        let has_def = identity_code.is_empty()
+                            && (def.constraints.default_exprs.contains_key(&cid)
+                                || def.default_of(cid) != &Value::Null);
                         let dt = col.data_type;
                         rows.push(vec![
                             Value::Int64(relid),
@@ -1081,7 +1438,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::Bool(!col.nullable),
                             Value::Bool(has_def),
                             Value::Bool(false),
-                            Value::text(""),
+                            Value::text(identity_code),
                             Value::text(""),
                             Value::Bool(false),
                             Value::Bool(true),
@@ -1152,6 +1509,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     let relid = table_oid(def.id);
+                    let ns_oid = namespace_oid(rizzdb_core::split_schema_name(&def.name).0);
                     if def.has_primary_key() {
                         let pk_attnums: Vec<i64> =
                             def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
@@ -1161,7 +1519,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         rows.push(vec![
                             Value::Int64(pk_con_oid(def.id)),
                             Value::text(&pk_name),
-                            Value::Int64(OID_NS_PUBLIC),
+                            Value::Int64(ns_oid),
                             Value::text("p"),
                             Value::Bool(false),
                             Value::Bool(false),
@@ -1194,7 +1552,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         rows.push(vec![
                             Value::Int64(uniq_con_oid(ix.id)),
                             Value::text(&ix.name),
-                            Value::Int64(OID_NS_PUBLIC),
+                            Value::Int64(ns_oid),
                             Value::text("u"),
                             Value::Bool(false),
                             Value::Bool(false),
@@ -1226,7 +1584,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         rows.push(vec![
                             Value::Int64(check_con_oid(def.id, k)),
                             Value::text(&cname),
-                            Value::Int64(OID_NS_PUBLIC),
+                            Value::Int64(ns_oid),
                             Value::text("c"),
                             Value::Bool(false),
                             Value::Bool(false),
@@ -1285,7 +1643,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         rows.push(vec![
                             Value::Int64(fk_con_oid(def.id, k)),
                             Value::text(&fk_display_name(def, fk)),
-                            Value::Int64(OID_NS_PUBLIC),
+                            Value::Int64(ns_oid),
                             Value::text("f"),
                             Value::Bool(false),
                             Value::Bool(false),
@@ -1315,7 +1673,17 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     let relid = table_oid(def.id);
-                    for (pos, (cid, _)) in def.live_columns().enumerate() {
+                    for (pos, (cid, col)) in def.live_columns().enumerate() {
+                        let is_identity = sequences.iter().any(|seq| {
+                            seq.identity.is_some()
+                                && seq.owned_by.as_ref().is_some_and(|(tbl, cname)| {
+                                    tbl.eq_ignore_ascii_case(&def.name)
+                                        && cname.eq_ignore_ascii_case(&col.name)
+                                })
+                        });
+                        if is_identity {
+                            continue;
+                        }
                         let attnum = (pos as i64) + 1;
                         let expr_sql = if let Some(sql) = def.constraints.default_exprs.get(&cid) {
                             Some(sql.clone())
@@ -1337,9 +1705,10 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgTables => tables
                 .iter()
                 .map(|def| {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     vec![
-                        Value::text("public"),
-                        Value::text(&def.name),
+                        Value::text(sch),
+                        Value::text(bare),
                         Value::text("rizzdb"),
                         Value::Null,
                         Value::Bool(true),
@@ -1352,10 +1721,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgIndexes => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(vec![
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text(&ix.name),
                             Value::Null,
                             Value::text(&format_sec_indexdef(def, &ix)),
@@ -1419,40 +1789,52 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     ),
                 ],
             ],
-            CatalogView::InfoSchemata => vec![
-                vec![
-                    Value::text("rizzdb"),
-                    Value::text("public"),
-                    Value::text("rizzdb"),
-                ],
-                vec![
-                    Value::text("rizzdb"),
-                    Value::text("pg_catalog"),
-                    Value::text("rizzdb"),
-                ],
-                vec![
-                    Value::text("rizzdb"),
-                    Value::text("information_schema"),
-                    Value::text("rizzdb"),
-                ],
-            ],
+            CatalogView::InfoSchemata => {
+                let mut rows = vec![
+                    vec![
+                        Value::text("rizzdb"),
+                        Value::text("public"),
+                        Value::text("rizzdb"),
+                    ],
+                    vec![
+                        Value::text("rizzdb"),
+                        Value::text("pg_catalog"),
+                        Value::text("rizzdb"),
+                    ],
+                    vec![
+                        Value::text("rizzdb"),
+                        Value::text("information_schema"),
+                        Value::text("rizzdb"),
+                    ],
+                ];
+                for s in &schemas {
+                    rows.push(vec![
+                        Value::text("rizzdb"),
+                        Value::text(s),
+                        Value::text("rizzdb"),
+                    ]);
+                }
+                rows
+            }
             CatalogView::InfoTables => {
                 let mut rows: Vec<Vec<Value>> = tables
                     .iter()
                     .map(|def| {
+                        let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                         vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text("BASE TABLE"),
                         ]
                     })
                     .collect();
                 for vdef in &views {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     rows.push(vec![
                         Value::text("rizzdb"),
-                        Value::text("public"),
-                        Value::text(&vdef.name),
+                        Value::text(sch),
+                        Value::text(bare),
                         Value::text("VIEW"),
                     ]);
                 }
@@ -1461,9 +1843,18 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoColumns => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
-                        let col_default = if let Some(sql) = def.constraints.default_exprs.get(&cid)
-                        {
+                        let is_identity = sequences.iter().any(|seq| {
+                            seq.identity.is_some()
+                                && seq.owned_by.as_ref().is_some_and(|(tbl, cname)| {
+                                    tbl.eq_ignore_ascii_case(&def.name)
+                                        && cname.eq_ignore_ascii_case(&col.name)
+                                })
+                        });
+                        let col_default = if is_identity {
+                            Value::Null
+                        } else if let Some(sql) = def.constraints.default_exprs.get(&cid) {
                             Value::text(sql)
                         } else {
                             def.default_of(cid)
@@ -1494,8 +1885,8 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             };
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text(&col.name),
                             Value::Int64((pos as i64) + 1),
                             col_default,
@@ -1507,18 +1898,19 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                             Value::text("rizzdb"),
                             Value::text("pg_catalog"),
                             Value::text(udt_name),
-                            Value::text("NO"),
+                            Value::text(if is_identity { "YES" } else { "NO" }),
                             Value::text("NEVER"),
                         ]);
                     }
                 }
                 for vdef in &views {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     for (pos, (col_name, dt)) in vdef.columns.iter().enumerate() {
                         let (num_prec, num_scale) = dt.pg_numeric_precision_scale();
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&vdef.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text(col_name),
                             Value::Int64((pos as i64) + 1),
                             Value::Null,
@@ -1540,15 +1932,16 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoTableConstraints => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     if def.has_primary_key() {
                         let pk_name = self.pk_constraint_name(def);
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&pk_name),
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text("PRIMARY KEY"),
                             Value::text("NO"),
                             Value::text("NO"),
@@ -1561,11 +1954,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         }
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&ix.name),
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text("UNIQUE"),
                             Value::text("NO"),
                             Value::text("NO"),
@@ -1576,14 +1969,14 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         let cname = chk
                             .name
                             .clone()
-                            .unwrap_or_else(|| format!("{}_check_{}", def.name, k + 1));
+                            .unwrap_or_else(|| format!("{bare}_check_{}", k + 1));
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&cname),
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text("CHECK"),
                             Value::text("NO"),
                             Value::text("NO"),
@@ -1593,11 +1986,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                     for fk in &def.constraints.foreign_keys {
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&fk_display_name(def, fk)),
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text("FOREIGN KEY"),
                             Value::text("NO"),
                             Value::text("NO"),
@@ -1610,15 +2003,16 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoKeyColumnUsage => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     let pk_name = self.pk_constraint_name(def);
                     for (pos, &cid) in def.primary_key.iter().enumerate() {
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&pk_name),
                             Value::text("rizzdb"),
-                            Value::text("public"),
-                            Value::text(&def.name),
+                            Value::text(sch),
+                            Value::text(bare),
                             Value::text(&def.columns[cid.index()].name),
                             Value::Int64((pos as i64) + 1),
                             Value::Null,
@@ -1631,11 +2025,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         for (pos, &cid) in ix.columns().iter().enumerate() {
                             rows.push(vec![
                                 Value::text("rizzdb"),
-                                Value::text("public"),
+                                Value::text(sch),
                                 Value::text(&ix.name),
                                 Value::text("rizzdb"),
-                                Value::text("public"),
-                                Value::text(&def.name),
+                                Value::text(sch),
+                                Value::text(bare),
                                 Value::text(&def.columns[cid.index()].name),
                                 Value::Int64((pos as i64) + 1),
                                 Value::Null,
@@ -1647,11 +2041,11 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         for (pos, &cid) in fk.columns.iter().enumerate() {
                             rows.push(vec![
                                 Value::text("rizzdb"),
-                                Value::text("public"),
+                                Value::text(sch),
                                 Value::text(&fk_name),
                                 Value::text("rizzdb"),
-                                Value::text("public"),
-                                Value::text(&def.name),
+                                Value::text(sch),
+                                Value::text(bare),
                                 Value::text(&def.columns[cid.index()].name),
                                 Value::Int64((pos as i64) + 1),
                                 Value::Int64((pos as i64) + 1),
@@ -1665,10 +2059,14 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 let by_id: HashMap<TableId, &TableDef> = tables.iter().map(|t| (t.id, t)).collect();
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
                     for fk in &def.constraints.foreign_keys {
                         let mut target_sorted = fk.parent_columns.clone();
                         target_sorted.sort_unstable();
                         let pdef = by_id.get(&fk.parent_table).copied();
+                        let parent_sch = pdef
+                            .map(|p| rizzdb_core::split_schema_name(&p.name).0)
+                            .unwrap_or("public");
                         let matches_pk = pdef.is_some_and(|p| {
                             if !p.has_primary_key() {
                                 return false;
@@ -1698,10 +2096,10 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                         };
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&fk_display_name(def, fk)),
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(parent_sch),
                             Value::text(&parent_con),
                             Value::text("SIMPLE"),
                             Value::text(fk_action_rule(fk.on_update)),
@@ -1714,14 +2112,15 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoCheckConstraints => {
                 let mut rows = Vec::new();
                 for def in &tables {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
                     for (k, chk) in def.constraints.checks.iter().enumerate() {
                         let cname = chk
                             .name
                             .clone()
-                            .unwrap_or_else(|| format!("{}_check_{}", def.name, k + 1));
+                            .unwrap_or_else(|| format!("{bare}_check_{}", k + 1));
                         rows.push(vec![
                             Value::text("rizzdb"),
-                            Value::text("public"),
+                            Value::text(sch),
                             Value::text(&cname),
                             Value::text(&chk.expr),
                         ]);
@@ -1732,9 +2131,10 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::PgViews => views
                 .iter()
                 .map(|vdef| {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     vec![
-                        Value::text("public"),
-                        Value::text(&vdef.name),
+                        Value::text(sch),
+                        Value::text(bare),
                         Value::text("rizzdb"),
                         Value::text(&vdef.sql),
                     ]
@@ -1743,11 +2143,50 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             CatalogView::InfoViews => views
                 .iter()
                 .map(|vdef| {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     vec![
                         Value::text("rizzdb"),
-                        Value::text("public"),
-                        Value::text(&vdef.name),
+                        Value::text(sch),
+                        Value::text(bare),
                         Value::text(&vdef.sql),
+                    ]
+                })
+                .collect(),
+            CatalogView::PgSequences => sequences
+                .iter()
+                .map(|seq| {
+                    let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+                    vec![
+                        Value::text(sch),
+                        Value::text(bare),
+                        Value::text("rizzdb"),
+                        Value::text(seq.data_type.pg_info_schema_type()),
+                        Value::Int64(seq.start_value),
+                        Value::Int64(seq.min_value),
+                        Value::Int64(seq.max_value),
+                        Value::Int64(seq.increment),
+                        Value::Bool(seq.cycle),
+                        Value::Int64(seq.cache),
+                        if seq.is_called {
+                            Value::Int64(seq.last_value)
+                        } else {
+                            Value::Null
+                        },
+                    ]
+                })
+                .collect(),
+            CatalogView::PgSequence => sequences
+                .iter()
+                .map(|seq| {
+                    vec![
+                        Value::Int64(sequence_oid(&seq.name)),
+                        Value::Int64(i64::from(seq.data_type.pg_oid())),
+                        Value::Int64(seq.start_value),
+                        Value::Int64(seq.increment),
+                        Value::Int64(seq.max_value),
+                        Value::Int64(seq.min_value),
+                        Value::Int64(seq.cache),
+                        Value::Bool(seq.cycle),
                     ]
                 })
                 .collect(),
@@ -1757,14 +2196,12 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
             | CatalogView::PgTrigger
             | CatalogView::PgEnum
             | CatalogView::PgMatviews
-            | CatalogView::PgSequences
             | CatalogView::PgPolicy
             | CatalogView::PgStatisticExt
             | CatalogView::PgPublication
             | CatalogView::PgPublicationRel
             | CatalogView::PgPublicationNamespace
-            | CatalogView::PgOpclass
-            | CatalogView::PgSequence => Vec::new(),
+            | CatalogView::PgOpclass => Vec::new(),
         }
     }
 
@@ -1788,11 +2225,17 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
     }
 }
 
-fn pg_class_index_row(oid: i64, name: &str, natts: i64, tuples: f64) -> Vec<Value> {
+fn pg_class_index_row(
+    oid: i64,
+    name: &str,
+    relnamespace: i64,
+    natts: i64,
+    tuples: f64,
+) -> Vec<Value> {
     vec![
         Value::Int64(oid),
         Value::text(name),
-        Value::Int64(OID_NS_PUBLIC),
+        Value::Int64(relnamespace),
         Value::Int64(0),
         Value::Int64(0),
         Value::Int64(OID_ROLE_RIZZDB),
@@ -1947,21 +2390,42 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     fn table_id(&self, name: &str) -> Result<TableId> {
         // Real user tables always win for unqualified names unless no user table exists;
         // schema-qualified `pg_catalog.*` and `information_schema.*` always resolve to views.
-        if name.contains('.')
-            && let Some(view) = CatalogView::from_name(name)
-        {
-            return Ok(view.table_id());
+        if name.contains('.') {
+            if let Some(view) = CatalogView::from_name(name) {
+                return Ok(view.table_id());
+            }
+            return self.inner.table_id(name);
         }
-        match self.inner.table_id(name) {
-            Ok(id) => Ok(id),
-            Err(err) => {
+        let shared = self.inner.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        for entry in &search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if sch.eq_ignore_ascii_case("pg_catalog") {
                 if let Some(view) = CatalogView::from_name(name) {
-                    Ok(view.table_id())
-                } else {
-                    Err(err)
+                    return Ok(view.table_id());
                 }
+                continue;
+            }
+            if !self.inner.schema_exists(sch) {
+                continue;
+            }
+            let key = rizzdb_core::make_schema_key(sch, name);
+            if let Ok(id) = self.inner.table_id(&key) {
+                return Ok(id);
             }
         }
+        if let Some(view) = CatalogView::from_name(name) {
+            return Ok(view.table_id());
+        }
+        Err(rizzdb_core::Error::UnknownTableName {
+            name: name.to_owned(),
+        })
     }
 
     fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
@@ -1976,11 +2440,48 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     }
 
     fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
-        self.inner.view_def(name)
+        if name.contains('.') {
+            return self.inner.view_def(name);
+        }
+        let shared = self.inner.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        for entry in &search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if !self.inner.schema_exists(sch) {
+                continue;
+            }
+            let key = rizzdb_core::make_schema_key(sch, name);
+            if let Some(v) = self.inner.view_def(&key) {
+                return Some(v);
+            }
+        }
+        None
     }
 
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         self.inner.live_views()
+    }
+
+    fn schema_exists(&self, name: &str) -> bool {
+        self.inner.schema_exists(name)
+    }
+
+    fn live_schemas(&self) -> Vec<String> {
+        self.inner.live_schemas()
+    }
+
+    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        self.inner.sequence_def(name)
+    }
+
+    fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        self.inner.live_sequences()
     }
 
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {

@@ -15,7 +15,8 @@ use rizzdb_txn::{BulkLoadMode, Engine, OwnedTxn, Session};
 const MAX_COPY_ROW_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::wire::{
-    ClientStream, MAX_MESSAGE_LEN, try_read_message, write_command_complete, write_copy_in_response,
+    ClientStream, MAX_MESSAGE_LEN, try_read_message, write_command_complete, write_copy_data,
+    write_copy_done, write_copy_in_response, write_copy_out_response,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,109 +25,154 @@ pub(crate) enum CopyFormat {
     Csv,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyDirection {
+    FromStdin,
+    ToStdout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopySource {
+    Table {
+        table: String,
+        columns: Option<Vec<String>>,
+    },
+    Query(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyForceQuote {
+    None,
+    All,
+    Columns(Vec<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CopySpec {
-    pub(crate) table: String,
-    pub(crate) columns: Option<Vec<String>>,
+    pub(crate) source: CopySource,
+    pub(crate) direction: CopyDirection,
     pub(crate) format: CopyFormat,
     pub(crate) delimiter: u8,
     pub(crate) null_str: String,
     pub(crate) header: bool,
     pub(crate) quote: u8,
     pub(crate) escape: u8,
+    pub(crate) force_quote: CopyForceQuote,
 }
 
-/// Parses `COPY [public.]<table> [(cols)] FROM STDIN [WITH] [(options) | legacy options]`.
+/// Parses `COPY ([schema.]<table> [(cols)] | (<query>)) {FROM STDIN | TO STDOUT} [WITH] [(options) | legacy options]`.
 pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
     let mut p = CopySqlParser::new(raw);
     p.expect_kw("COPY")?;
     p.skip_ws();
-    if p.peek() == Some(b'(') {
-        return Err(Error::Unsupported {
-            message: "COPY (query) TO is not supported; use SELECT or COPY <table> FROM STDIN"
-                .to_owned(),
-        });
-    }
-
-    let first_ident = p.parse_ident()?;
-    p.skip_ws();
-    let table = if p.peek() == Some(b'.') {
-        p.pos += 1;
-        if !first_ident.eq_ignore_ascii_case("public") {
-            return Err(Error::UnknownTableName {
-                name: format!("{first_ident}.{}", p.parse_ident()?),
-            });
-        }
-        p.parse_ident()?
+    let source = if p.peek() == Some(b'(') {
+        let query = p.parse_parenthesized_query()?;
+        CopySource::Query(query)
     } else {
-        first_ident
-    };
-
-    p.skip_ws();
-    let columns = if p.peek() == Some(b'(') {
-        p.pos += 1;
-        let mut cols = Vec::new();
-        loop {
-            p.skip_ws();
-            if p.peek() == Some(b')') {
-                p.pos += 1;
-                break;
+        let first_ident = p.parse_ident()?;
+        p.skip_ws();
+        let table = if p.peek() == Some(b'.') {
+            p.pos += 1;
+            let tbl = p.parse_ident()?;
+            if first_ident.eq_ignore_ascii_case("public") {
+                tbl
+            } else {
+                format!("{first_ident}.{tbl}")
             }
-            cols.push(p.parse_ident()?);
-            p.skip_ws();
-            match p.peek() {
-                Some(b',') => p.pos += 1,
-                Some(b')') => {
+        } else {
+            first_ident
+        };
+
+        p.skip_ws();
+        let columns = if p.peek() == Some(b'(') {
+            p.pos += 1;
+            let mut cols = Vec::new();
+            loop {
+                p.skip_ws();
+                if p.peek() == Some(b')') {
                     p.pos += 1;
                     break;
                 }
-                _ => {
-                    return Err(Error::InvalidQuery {
-                        message: "expected ',' or ')' in COPY column list".to_owned(),
-                    });
+                cols.push(p.parse_ident()?);
+                p.skip_ws();
+                match p.peek() {
+                    Some(b',') => p.pos += 1,
+                    Some(b')') => {
+                        p.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        return Err(Error::InvalidQuery {
+                            message: "expected ',' or ')' in COPY column list".to_owned(),
+                        });
+                    }
                 }
             }
-        }
-        if cols.is_empty() {
-            return Err(Error::InvalidQuery {
-                message: "COPY column list cannot be empty".to_owned(),
-            });
-        }
-        Some(cols)
-    } else {
-        None
+            if cols.is_empty() {
+                return Err(Error::InvalidQuery {
+                    message: "COPY column list cannot be empty".to_owned(),
+                });
+            }
+            Some(cols)
+        } else {
+            None
+        };
+        CopySource::Table { table, columns }
     };
 
     p.skip_ws();
     let dir = p.parse_word()?;
-    if dir.eq_ignore_ascii_case("TO") {
-        return Err(Error::Unsupported {
-            message: "COPY ... TO is not supported; use SELECT or COPY ... FROM STDIN".to_owned(),
-        });
-    }
-    if !dir.eq_ignore_ascii_case("FROM") {
+    let direction = if dir.eq_ignore_ascii_case("FROM") {
+        if matches!(source, CopySource::Query(_)) {
+            return Err(Error::InvalidQuery {
+                message: "COPY (query) FROM is not supported; use COPY (query) TO STDOUT"
+                    .to_owned(),
+            });
+        }
+        p.skip_ws();
+        if p.peek() == Some(b'\'') {
+            return Err(Error::Unsupported {
+                message: "COPY FROM file is not supported; use COPY ... FROM STDIN".to_owned(),
+            });
+        }
+        let src = p.parse_word()?;
+        if src.eq_ignore_ascii_case("PROGRAM") {
+            return Err(Error::Unsupported {
+                message: "COPY FROM PROGRAM is not supported; use COPY ... FROM STDIN".to_owned(),
+            });
+        }
+        if !src.eq_ignore_ascii_case("STDIN") {
+            return Err(Error::Unsupported {
+                message: format!("unsupported COPY source {src:?}; only FROM STDIN is supported"),
+            });
+        }
+        CopyDirection::FromStdin
+    } else if dir.eq_ignore_ascii_case("TO") {
+        p.skip_ws();
+        if p.peek() == Some(b'\'') {
+            return Err(Error::Unsupported {
+                message: "COPY TO file is not supported; use COPY ... TO STDOUT".to_owned(),
+            });
+        }
+        let dst = p.parse_word()?;
+        if dst.eq_ignore_ascii_case("PROGRAM") {
+            return Err(Error::Unsupported {
+                message: "COPY TO PROGRAM is not supported; use COPY ... TO STDOUT".to_owned(),
+            });
+        }
+        if !dst.eq_ignore_ascii_case("STDOUT") {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "unsupported COPY destination {dst:?}; only TO STDOUT is supported"
+                ),
+            });
+        }
+        CopyDirection::ToStdout
+    } else {
         return Err(Error::InvalidQuery {
-            message: format!("expected FROM in COPY statement, got {dir:?}"),
+            message: format!("expected FROM or TO in COPY statement, got {dir:?}"),
         });
-    }
-
-    p.skip_ws();
-    if p.peek() == Some(b'\'') {
-        return Err(Error::Unsupported {
-            message: "COPY FROM file is not supported; use COPY ... FROM STDIN".to_owned(),
-        });
-    }
-    let src = p.parse_word()?;
-    if src.eq_ignore_ascii_case("PROGRAM") {
-        return Err(Error::Unsupported {
-            message: "COPY FROM PROGRAM is not supported; use COPY ... FROM STDIN".to_owned(),
-        });
-    }
-    if !src.eq_ignore_ascii_case("STDIN") {
-        return Err(Error::Unsupported {
-            message: format!("unsupported COPY source {src:?}; only FROM STDIN is supported"),
-        });
-    }
+    };
 
     let mut format = CopyFormat::Text;
     let mut delimiter: Option<u8> = None;
@@ -134,6 +180,7 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
     let mut header = false;
     let mut quote: Option<u8> = None;
     let mut escape: Option<u8> = None;
+    let mut force_quote = CopyForceQuote::None;
 
     p.skip_ws();
     // Optional `WITH` keyword.
@@ -180,6 +227,47 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
                     let s = p.parse_string()?;
                     escape = Some(parse_single_ascii_byte("ESCAPE", &s, true)?);
                 }
+                "FORCE_QUOTE" => {
+                    if p.peek() == Some(b'*') {
+                        p.pos += 1;
+                        force_quote = CopyForceQuote::All;
+                    } else if p.peek() == Some(b'(') {
+                        p.pos += 1;
+                        let mut cols = Vec::new();
+                        loop {
+                            p.skip_ws();
+                            if p.peek() == Some(b')') {
+                                p.pos += 1;
+                                break;
+                            }
+                            cols.push(p.parse_ident()?);
+                            p.skip_ws();
+                            match p.peek() {
+                                Some(b',') => p.pos += 1,
+                                Some(b')') => {
+                                    p.pos += 1;
+                                    break;
+                                }
+                                _ => {
+                                    return Err(Error::InvalidQuery {
+                                        message: "expected ',' or ')' in COPY FORCE_QUOTE list"
+                                            .to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                        if cols.is_empty() {
+                            return Err(Error::InvalidQuery {
+                                message: "COPY FORCE_QUOTE column list cannot be empty".to_owned(),
+                            });
+                        }
+                        force_quote = CopyForceQuote::Columns(cols);
+                    } else {
+                        return Err(Error::InvalidQuery {
+                            message: "COPY FORCE_QUOTE expects '*' or '(col, ...)'".to_owned(),
+                        });
+                    }
+                }
                 "ENCODING" => {
                     let enc = p.parse_string()?;
                     if !enc.eq_ignore_ascii_case("UTF8") && !enc.eq_ignore_ascii_case("UTF-8") {
@@ -210,7 +298,7 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
         }
     } else {
         // Legacy PostgreSQL option sequence: [BINARY] [CSV] [DELIMITER [AS] 'c'] [NULL [AS] 's']
-        // [HEADER] [QUOTE [AS] 'c'] [ESCAPE [AS] 'c'] [ENCODING 'UTF8']
+        // [HEADER] [QUOTE [AS] 'c'] [ESCAPE [AS] 'c'] [FORCE QUOTE * | col, ...] [ENCODING 'UTF8']
         while !p.is_eof() {
             let opt = p.parse_word()?.to_ascii_uppercase();
             p.skip_ws();
@@ -252,6 +340,26 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
                     let s = p.parse_string()?;
                     escape = Some(parse_single_ascii_byte("ESCAPE", &s, true)?);
                 }
+                "FORCE" => {
+                    p.expect_kw("QUOTE")?;
+                    p.skip_ws();
+                    if p.peek() == Some(b'*') {
+                        p.pos += 1;
+                        force_quote = CopyForceQuote::All;
+                    } else {
+                        let mut cols = vec![p.parse_ident()?];
+                        loop {
+                            p.skip_ws();
+                            if p.peek() == Some(b',') {
+                                p.pos += 1;
+                                cols.push(p.parse_ident()?);
+                            } else {
+                                break;
+                            }
+                        }
+                        force_quote = CopyForceQuote::Columns(cols);
+                    }
+                }
                 "ENCODING" => {
                     let enc = p.parse_string()?;
                     if !enc.eq_ignore_ascii_case("UTF8") && !enc.eq_ignore_ascii_case("UTF-8") {
@@ -282,6 +390,18 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
             message: "COPY QUOTE and ESCAPE options require FORMAT csv".to_owned(),
         });
     }
+    if force_quote != CopyForceQuote::None {
+        if format != CopyFormat::Csv {
+            return Err(Error::InvalidQuery {
+                message: "COPY FORCE_QUOTE requires FORMAT csv".to_owned(),
+            });
+        }
+        if direction != CopyDirection::ToStdout {
+            return Err(Error::InvalidQuery {
+                message: "COPY FORCE_QUOTE is only supported in COPY TO mode".to_owned(),
+            });
+        }
+    }
 
     let delimiter = delimiter.unwrap_or(match format {
         CopyFormat::Text => b'\t',
@@ -305,14 +425,15 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
     }
 
     Ok(CopySpec {
-        table,
-        columns,
+        source,
+        direction,
         format,
         delimiter,
         null_str,
         header,
         quote,
         escape,
+        force_quote,
     })
 }
 
@@ -542,6 +663,143 @@ impl<'a> CopySqlParser<'a> {
             self.parse_ident()
         }
     }
+
+    fn parse_parenthesized_query(&mut self) -> Result<String> {
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return Err(Error::InvalidQuery {
+                message: "expected '(' starting COPY query".to_owned(),
+            });
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut depth = 1usize;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\'' => {
+                    self.pos += 1;
+                    while let Some(c) = self.peek() {
+                        self.pos += 1;
+                        if c == b'\'' {
+                            if self.peek() == Some(b'\'') {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                b'"' => {
+                    self.pos += 1;
+                    while let Some(c) = self.peek() {
+                        self.pos += 1;
+                        if c == b'"' {
+                            if self.peek() == Some(b'"') {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                b'-' if self.bytes.get(self.pos + 1) == Some(&b'-') => {
+                    self.pos += 2;
+                    while let Some(c) = self.peek() {
+                        self.pos += 1;
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    self.pos += 2;
+                    let mut cdepth = 1usize;
+                    while cdepth > 0 && self.pos < self.bytes.len() {
+                        if self.bytes[self.pos] == b'/'
+                            && self.bytes.get(self.pos + 1) == Some(&b'*')
+                        {
+                            cdepth += 1;
+                            self.pos += 2;
+                        } else if self.bytes[self.pos] == b'*'
+                            && self.bytes.get(self.pos + 1) == Some(&b'/')
+                        {
+                            cdepth -= 1;
+                            self.pos += 2;
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                b'$' => {
+                    if let Some(tag_end) = self.match_dollar_tag() {
+                        let tag = &self.bytes[self.pos..tag_end];
+                        self.pos = tag_end;
+                        let mut closed = false;
+                        while self.pos + tag.len() <= self.bytes.len() {
+                            if &self.bytes[self.pos..self.pos + tag.len()] == tag {
+                                self.pos += tag.len();
+                                closed = true;
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                        if !closed {
+                            return Err(Error::InvalidQuery {
+                                message: "unterminated dollar-quoted string in COPY query"
+                                    .to_owned(),
+                            });
+                        }
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = self.src[start..self.pos].trim().to_owned();
+                        self.pos += 1;
+                        if inner.is_empty() {
+                            return Err(Error::InvalidQuery {
+                                message: "COPY query cannot be empty".to_owned(),
+                            });
+                        }
+                        return Ok(inner);
+                    }
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(Error::InvalidQuery {
+            message: "unterminated '(' in COPY query".to_owned(),
+        })
+    }
+
+    fn match_dollar_tag(&self) -> Option<usize> {
+        if self.bytes.get(self.pos) != Some(&b'$') {
+            return None;
+        }
+        let mut i = self.pos + 1;
+        while i < self.bytes.len() {
+            let b = self.bytes[i];
+            if b == b'$' {
+                return Some(i + 1);
+            }
+            if i == self.pos + 1 {
+                if !(b.is_ascii_alphabetic() || b == b'_') {
+                    return None;
+                }
+            } else if !(b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 /// Resolved target table and column mapping validated before emitting `CopyInResponse`.
@@ -551,9 +809,63 @@ struct ResolvedCopyTarget {
     def: std::sync::Arc<TableDef>,
     target_slots: Vec<ColumnId>,
     row_defaults: Vec<Value>,
+    volatile_default_cols: Vec<ColumnId>,
+    default_ctx: Option<rizzdb_query::CatalogDefaultContext>,
     compiled: rizzdb_query::CompiledTableConstraints,
     /// The `COPY` statement: its time for `DEFAULT` and `CHECK` expressions (ADR-0080).
     statement: Arc<rizzdb_query::Statement>,
+}
+
+fn resolve_copy_table_id(
+    txn: &rizzdb_txn::Txn<'_>,
+    table: &str,
+    search_path: &[String],
+) -> Result<TableId> {
+    if table.contains('.') {
+        return txn.table(table);
+    }
+    for entry in search_path {
+        let sch = if entry == "$user" {
+            "rizzdb"
+        } else {
+            entry.as_str()
+        };
+        if !txn.schema_exists(sch) {
+            continue;
+        }
+        let key = rizzdb_core::make_schema_key(sch, table);
+        if let Ok(tid) = txn.table(&key) {
+            return Ok(tid);
+        }
+    }
+    Err(Error::UnknownTableName {
+        name: table.to_owned(),
+    })
+}
+
+fn resolve_copy_view_exists(
+    txn: &rizzdb_txn::Txn<'_>,
+    table: &str,
+    search_path: &[String],
+) -> bool {
+    if table.contains('.') {
+        return txn.view(table).is_some();
+    }
+    for entry in search_path {
+        let sch = if entry == "$user" {
+            "rizzdb"
+        } else {
+            entry.as_str()
+        };
+        if !txn.schema_exists(sch) {
+            continue;
+        }
+        let key = rizzdb_core::make_schema_key(sch, table);
+        if txn.view(&key).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_copy_target(
@@ -562,18 +874,27 @@ fn resolve_copy_target(
     spec: &CopySpec,
     statement: &Arc<rizzdb_query::Statement>,
 ) -> Result<ResolvedCopyTarget> {
-    let (table_id, catalog_version, def) = if let Some(tx) = txn {
-        let tid = tx.table(&spec.table)?;
+    let CopySource::Table { table, columns } = &spec.source else {
+        return Err(Error::InvalidQuery {
+            message: "COPY FROM STDIN requires a target table".to_owned(),
+        });
+    };
+    let (table_id, catalog_version, def, default_ctx) = if let Some(tx) = txn {
+        let tid = resolve_copy_table_id(tx, table, statement.search_path())?;
         let def = tx.table_def(tid)?;
-        (tid, tx.snapshot().catalog_version, def)
+        let ctx = rizzdb_query::CatalogDefaultContext::from_txn(tx);
+        (tid, tx.snapshot().catalog_version, def, ctx)
     } else {
         let ro = engine.begin_read_only();
-        let tid = ro.table(&spec.table)?;
+        let entered = ro.enter_statement(statement.shared());
+        let tid = resolve_copy_table_id(&ro, table, statement.search_path())?;
         let def = ro.table_def(tid)?;
-        (tid, ro.snapshot().catalog_version, def)
+        let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);
+        drop(entered);
+        (tid, ro.snapshot().catalog_version, def, ctx)
     };
 
-    let target_slots: Vec<ColumnId> = match &spec.columns {
+    let target_slots: Vec<ColumnId> = match columns {
         None => def.live_columns().map(|(id, _)| id).collect(),
         Some(names) => {
             let mut ids = Vec::with_capacity(names.len());
@@ -597,11 +918,15 @@ fn resolve_copy_target(
     for &slot in &target_slots {
         specified[slot.index()] = true;
     }
+    let mut volatile_default_cols = Vec::new();
     let row_defaults: Vec<Value> = {
         let mut vals = Vec::with_capacity(def.columns.len());
         for (i, &is_spec) in specified.iter().enumerate() {
             let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
             if def.is_dropped(cid) || is_spec {
+                vals.push(Value::Null);
+            } else if compiled.is_volatile_default(cid) {
+                volatile_default_cols.push(cid);
                 vals.push(Value::Null);
             } else {
                 vals.push(compiled.eval_default(&def, cid, &**statement)?);
@@ -616,6 +941,8 @@ fn resolve_copy_target(
         def,
         target_slots,
         row_defaults,
+        default_ctx: (!volatile_default_cols.is_empty()).then_some(default_ctx),
+        volatile_default_cols,
         compiled,
         statement: Arc::clone(statement),
     })
@@ -659,6 +986,293 @@ pub(crate) fn handle_copy_from_stdin(
         cancel_flag,
         statement,
     )
+}
+
+/// Chunk flush threshold for streaming `CopyData` frames in `COPY ... TO STDOUT`.
+const COPY_OUT_CHUNK_BYTES: usize = 64 * 1024;
+
+fn quote_sql_ident(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 2);
+    out.push('"');
+    for ch in ident.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn quote_sql_table_ref(raw: &str) -> String {
+    if let Some((schema, table)) = raw.split_once('.') {
+        format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(table))
+    } else {
+        quote_sql_ident(raw)
+    }
+}
+
+fn write_copy_text_field(raw: &[u8], delimiter: u8, out: &mut Vec<u8>) {
+    for &b in raw {
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            other if other == delimiter => {
+                out.push(b'\\');
+                out.push(other);
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+fn write_copy_csv_field(
+    raw: &[u8],
+    delimiter: u8,
+    quote: u8,
+    escape: u8,
+    null_str: &str,
+    force_quote: bool,
+    out: &mut Vec<u8>,
+) {
+    let needs_quote = force_quote
+        || raw == null_str.as_bytes()
+        || raw
+            .iter()
+            .any(|&b| b == delimiter || b == quote || b == b'\n' || b == b'\r');
+    if !needs_quote {
+        out.extend_from_slice(raw);
+        return;
+    }
+    out.push(quote);
+    for &b in raw {
+        if b == quote || b == escape {
+            out.push(escape);
+        }
+        out.push(b);
+    }
+    out.push(quote);
+}
+
+/// Executes a validated `COPY ... TO STDOUT` over `stream`, streaming `CopyData` chunks in
+/// PostgreSQL text or CSV format without materializing the full result set.
+pub(crate) fn handle_copy_to_stdout(
+    stream: &mut ClientStream,
+    engine: &Engine,
+    txn: Option<&OwnedTxn>,
+    spec: &CopySpec,
+    statement: &Arc<rizzdb_query::Statement>,
+) -> Result<()> {
+    statement.check_now()?;
+    let query_sql = match &spec.source {
+        CopySource::Query(q) => q.clone(),
+        CopySource::Table { table, columns } => {
+            let sp = statement.search_path();
+            let def = if let Some(tx) = txn {
+                match resolve_copy_table_id(tx, table, sp) {
+                    Ok(tid) => tx.table_def(tid)?,
+                    Err(Error::UnknownTableName { .. })
+                        if resolve_copy_view_exists(tx, table, sp) =>
+                    {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
+                            ),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let ro = engine.begin_read_only();
+                match resolve_copy_table_id(&ro, table, sp) {
+                    Ok(tid) => ro.table_def(tid)?,
+                    Err(Error::UnknownTableName { .. })
+                        if resolve_copy_view_exists(&ro, table, sp) =>
+                    {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
+                            ),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let col_names: Vec<String> = match columns {
+                None => def
+                    .live_columns()
+                    .map(|(_, col)| col.name.clone())
+                    .collect(),
+                Some(names) => {
+                    let mut seen = Vec::with_capacity(names.len());
+                    for name in names {
+                        let cid = def
+                            .live_column_named(name)
+                            .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                        if seen.contains(&cid) {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "column {name:?} specified more than once in COPY"
+                                ),
+                            });
+                        }
+                        seen.push(cid);
+                    }
+                    seen.into_iter()
+                        .map(|cid| def.columns[cid.index()].name.clone())
+                        .collect()
+                }
+            };
+            let projection = col_names
+                .iter()
+                .map(|c| quote_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT {projection} FROM {}",
+                quote_sql_table_ref(&def.name)
+            )
+        }
+    };
+
+    let prepared = rizzdb_query::prepare_sql_with(&query_sql, statement)?;
+    if !prepared.is_select() {
+        return Err(Error::InvalidQuery {
+            message: "COPY (query) TO STDOUT requires a SELECT query".to_owned(),
+        });
+    }
+
+    let mut col_types: Vec<DataType> = Vec::new();
+    let mut force_quote_mask: Vec<bool> = Vec::new();
+    let mut out_buf: Vec<u8> = Vec::with_capacity(COPY_OUT_CHUNK_BYTES);
+    let mut cell_buf: Vec<u8> = Vec::with_capacity(256);
+
+    let run_res = {
+        let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+            match item {
+                rizzdb_query::StreamItem::Columns(cols) => {
+                    col_types = cols.iter().map(|(_, dt)| *dt).collect();
+                    force_quote_mask = match &spec.force_quote {
+                        CopyForceQuote::None => vec![false; cols.len()],
+                        CopyForceQuote::All => vec![true; cols.len()],
+                        CopyForceQuote::Columns(names) => {
+                            let mut mask = vec![false; cols.len()];
+                            for name in names {
+                                let pos = cols
+                                    .iter()
+                                    .position(|(c, _)| c.eq_ignore_ascii_case(name))
+                                    .ok_or_else(|| Error::UnknownColumnName {
+                                        name: name.clone(),
+                                    })?;
+                                mask[pos] = true;
+                            }
+                            mask
+                        }
+                    };
+                    write_copy_out_response(stream, cols.len())
+                        .map_err(|e| crate::io_err("copy_out_response", e))?;
+                    if spec.header {
+                        for (idx, (name, _)) in cols.iter().enumerate() {
+                            if idx > 0 {
+                                out_buf.push(spec.delimiter);
+                            }
+                            match spec.format {
+                                CopyFormat::Text => {
+                                    write_copy_text_field(
+                                        name.as_bytes(),
+                                        spec.delimiter,
+                                        &mut out_buf,
+                                    );
+                                }
+                                CopyFormat::Csv => {
+                                    write_copy_csv_field(
+                                        name.as_bytes(),
+                                        spec.delimiter,
+                                        spec.quote,
+                                        spec.escape,
+                                        &spec.null_str,
+                                        false,
+                                        &mut out_buf,
+                                    );
+                                }
+                            }
+                        }
+                        out_buf.push(b'\n');
+                    }
+                }
+                rizzdb_query::StreamItem::Batch(batch) => {
+                    for (row_idx, row) in batch.rows().enumerate() {
+                        if (row_idx & 63) == 0 {
+                            statement.check_now()?;
+                        }
+                        for col_idx in 0..row.len() {
+                            if col_idx > 0 {
+                                out_buf.push(spec.delimiter);
+                            }
+                            let val = row.get(col_idx);
+                            if val == Value::Null {
+                                out_buf.extend_from_slice(spec.null_str.as_bytes());
+                                continue;
+                            }
+                            cell_buf.clear();
+                            let dt = col_types
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or_else(|| row.column_type(col_idx));
+                            dt.write_pg_text_value(&val, &mut cell_buf);
+                            match spec.format {
+                                CopyFormat::Text => {
+                                    write_copy_text_field(&cell_buf, spec.delimiter, &mut out_buf);
+                                }
+                                CopyFormat::Csv => {
+                                    let fq =
+                                        force_quote_mask.get(col_idx).copied().unwrap_or(false);
+                                    write_copy_csv_field(
+                                        &cell_buf,
+                                        spec.delimiter,
+                                        spec.quote,
+                                        spec.escape,
+                                        &spec.null_str,
+                                        fq,
+                                        &mut out_buf,
+                                    );
+                                }
+                            }
+                        }
+                        out_buf.push(b'\n');
+                        if out_buf.len() >= COPY_OUT_CHUNK_BYTES {
+                            write_copy_data(stream, &out_buf)
+                                .map_err(|e| crate::io_err("copy_out_data", e))?;
+                            out_buf.clear();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(tx) = txn {
+            statement.run(tx, || prepared.stream_query(tx, &[], sink))
+        } else {
+            let ro = engine.begin_read_only();
+            statement.run(&ro, || prepared.stream_query(&ro, &[], sink))
+        }
+    };
+    let row_count = run_res?;
+    if !out_buf.is_empty() {
+        write_copy_data(stream, &out_buf).map_err(|e| crate::io_err("copy_out_data", e))?;
+    }
+    write_copy_done(stream).map_err(|e| crate::io_err("copy_out_done", e))?;
+    write_command_complete(stream, &format!("COPY {row_count}"))
+        .map_err(|e| crate::io_err("copy_out_complete", e))?;
+    stream
+        .flush()
+        .map_err(|e| crate::io_err("copy_out_flush", e))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
@@ -722,7 +1336,10 @@ fn handle_copy_from_stdin_inner(
                 Err(err)
             }
         }
-    } else if !has_fks && engine.can_direct_bulk_load(target.table_id) {
+    } else if !has_fks
+        && target.volatile_default_cols.is_empty()
+        && engine.can_direct_bulk_load(target.table_id)
+    {
         // Buffer a small prefix first so empty or small unprivileged `COPY` streams commit
         // via a normal transaction without triggering a flushing checkpoint or manifest rewrite.
         // Only streams exceeding the threshold enter direct-run bulk load (whose staging now runs
@@ -1374,6 +1991,14 @@ impl CopyRecordParser {
                     ),
                 });
             }
+            for &cid in &target.volatile_default_cols {
+                full[cid.index()] = target.compiled.eval_default_with_context(
+                    &target.def,
+                    cid,
+                    &*target.statement,
+                    target.default_ctx.as_ref(),
+                )?;
+            }
             return Ok(Some(target.compiled.finalize_insert_row(
                 &target.def,
                 full,
@@ -1639,6 +2264,14 @@ impl CopyRecordParser {
                         field_idx + 1
                     ),
                 });
+            }
+            for &cid in &target.volatile_default_cols {
+                full[cid.index()] = target.compiled.eval_default_with_context(
+                    &target.def,
+                    cid,
+                    &*target.statement,
+                    target.default_ctx.as_ref(),
+                )?;
             }
             return Ok(Some(target.compiled.finalize_insert_row(
                 &target.def,
