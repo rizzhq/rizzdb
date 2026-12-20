@@ -1689,8 +1689,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 branch_res?;
             }
 
-            // Compute unified output schema (folding UNION branch column types via
-            // select_common_type_opt so untyped NULL arms adopt the typed arm's DataType).
+            // Compute unified output schema (folding UNION branch column types so untyped NULLs,
+            // `$n` parameters, and untyped string literals adopt their sibling branches' type).
             let mut output_schema: Vec<(String, DataType)> = projections
                 .iter()
                 .map(|p| (p.name.clone(), p.data_type))
@@ -1699,13 +1699,15 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
                     let first_dt = projections
                         .get(col_idx)
+                        .filter(|p| !is_untyped_text_literal(&p.expr))
                         .and_then(|p| p.expr.expr_type().as_data_type());
                     let branch_dts = std::iter::once(first_dt).chain(
                         unions
                             .iter()
-                            .map(|ub| bound_select_col_type(&ub.select, col_idx)),
+                            .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
                     );
-                    // Untyped `NULL` arms take their peers' type; typed arms must share one.
+                    // Untyped `NULL`, `$n`, and string literals take their peers' type; typed arms
+                    // must share one.
                     let mut common: Option<DataType> = None;
                     for dt in branch_dts.flatten() {
                         common = Some(match common {
@@ -1719,8 +1721,25 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             }
                         });
                     }
+                    let common = common.or_else(|| {
+                        let any_text_lit = projections
+                            .get(col_idx)
+                            .is_some_and(|p| is_untyped_text_literal(&p.expr))
+                            || unions
+                                .iter()
+                                .any(|ub| bound_select_has_text_lit(&ub.select, col_idx));
+                        any_text_lit.then_some(DataType::Text)
+                    });
                     if let Some(common) = common {
                         *col_dt = common;
+                        if let Some(proj) = projections.get_mut(col_idx) {
+                            param_as(&mut proj.expr, common, params);
+                            coerce_untyped_literal_to(&mut proj.expr, common)?;
+                            proj.data_type = common;
+                        }
+                        for ub in &mut unions {
+                            propagate_union_col_type(&mut ub.select, col_idx, common, params)?;
+                        }
                     }
                 }
             }
@@ -2491,8 +2510,23 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
                 param_as(a, DataType::Text, params);
             }
         }
+        "DATE_TRUNC" | "EXTRACT" | "DATE_PART" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Text, params);
+            }
+            if let Some(a) = args.get_mut(1)
+                && let Some(ts) = DataType::from_sql_name("TIMESTAMP")
+            {
+                param_as(a, ts, params);
+            }
+        }
+        "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" => {
+            if let Some(a) = args.first_mut() {
+                param_as(a, DataType::Text, params);
+            }
+        }
         // A `$n` among the values takes their common type, as in PostgreSQL.
-        "COALESCE" | "GREATEST" | "LEAST" | "NULLIF" => {
+        "COALESCE" | "GREATEST" | "LEAST" | "NULLIF" | "MOD" => {
             params_as_common(args.iter_mut().collect(), params);
         }
         _ => {}
@@ -2604,10 +2638,23 @@ fn check_branch_types<'a>(
     Ok(())
 }
 
-/// Types each bare untyped `$n` in `exprs` as the common type of the typed ones.
+/// Types each bare untyped `$n` in `exprs` as the common type of the typed ones (preferring
+/// non-untyped-string-literal siblings, falling back to `Text` if all known siblings are untyped
+/// string literals).
 fn params_as_common(mut exprs: Vec<&mut TypedExpr>, params: &mut [Option<DataType>]) {
-    let common =
-        rizzdb_core::select_common_type_opt(exprs.iter().filter_map(|e| e.data_type()).map(Some));
+    let common = rizzdb_core::select_common_type_opt(
+        exprs
+            .iter()
+            .filter(|e| !is_untyped_text_literal(e))
+            .filter_map(|e| e.data_type())
+            .map(Some),
+    )
+    .or_else(|| {
+        exprs
+            .iter()
+            .any(|e| is_untyped_text_literal(e))
+            .then_some(DataType::Text)
+    });
     if let Some(dt) = common {
         for e in &mut exprs {
             param_as(e, dt, params);
@@ -2631,6 +2678,59 @@ fn propagate_binary_param_types(
             *ty = ExprType::Known(other_dt);
         }
     }
+}
+
+/// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
+/// nested `UNION`/`VALUES` branches, ignoring untyped string literals so they can adopt a sibling
+/// branch's type.
+fn bound_select_typed_col_type(bs: &BoundSelect, col_idx: usize) -> Option<DataType> {
+    let first = bs
+        .projections
+        .get(col_idx)
+        .filter(|p| !is_untyped_text_literal(&p.expr))
+        .and_then(|p| p.expr.expr_type().as_data_type());
+    if bs.unions.is_empty() {
+        return first;
+    }
+    let dts = std::iter::once(first).chain(
+        bs.unions
+            .iter()
+            .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
+    );
+    rizzdb_core::select_common_type_opt(dts)
+}
+
+/// Whether column `col_idx` in `bs` or any nested `UNION` branch is an untyped string literal.
+fn bound_select_has_text_lit(bs: &BoundSelect, col_idx: usize) -> bool {
+    bs.projections
+        .get(col_idx)
+        .is_some_and(|p| is_untyped_text_literal(&p.expr))
+        || bs
+            .unions
+            .iter()
+            .any(|ub| bound_select_has_text_lit(&ub.select, col_idx))
+}
+
+/// Propagates the unified `UNION` column type `target` down into a branch's bare `$n` parameters,
+/// untyped string literals, projection metadata, and `output_schema`.
+fn propagate_union_col_type(
+    bs: &mut BoundSelect,
+    col_idx: usize,
+    target: DataType,
+    params: &mut [Option<DataType>],
+) -> Result<()> {
+    if let Some(proj) = bs.projections.get_mut(col_idx) {
+        param_as(&mut proj.expr, target, params);
+        coerce_untyped_literal_to(&mut proj.expr, target)?;
+        proj.data_type = target;
+    }
+    if let Some((_, dt)) = bs.output_schema.get_mut(col_idx) {
+        *dt = target;
+    }
+    for ub in &mut bs.unions {
+        propagate_union_col_type(&mut ub.select, col_idx, target, params)?;
+    }
+    Ok(())
 }
 
 /// Recursively resolves column `col_idx`'s unified [`DataType`] across a [`BoundSelect`] and any
