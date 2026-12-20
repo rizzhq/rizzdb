@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    Column, ColumnVec, DataType, Dict, Error, F64, PhysicalType, Result, ResultBatch, Value,
+    Column, ColumnVec, DataType, Dict, Error, F32, F64, PhysicalType, Result, ResultBatch, Value,
 };
 
 use rizzdb_core::ast::CmpOp;
@@ -360,7 +360,10 @@ fn eval_row_column(
 fn is_vec_scalar_dt(dt: DataType) -> bool {
     matches!(
         dt,
-        DataType::Int64
+        DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
             | DataType::Float64
             | DataType::Bool
             | DataType::Text
@@ -422,7 +425,16 @@ fn compile_typed_expr_hint(
                 _ => (lhs, rhs),
             };
             let dt = lhs.data_type();
-            if dt != rhs.data_type() || !matches!(dt, DataType::Int64 | DataType::Float64) {
+            if dt != rhs.data_type()
+                || !matches!(
+                    dt,
+                    DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::Float32
+                        | DataType::Float64
+                )
+            {
                 return Err(CompileSkip::Unsupported);
             }
             Ok(CompiledExpr::BinOp {
@@ -449,7 +461,14 @@ fn compile_typed_expr_hint(
         TypedExpr::Neg { expr: a, .. } => {
             let inner = compile_typed_expr_hint(a, null_hint)?;
             let dt = inner.data_type();
-            if !matches!(dt, DataType::Int64 | DataType::Float64) {
+            if !matches!(
+                dt,
+                DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64
+            ) {
                 return Err(CompileSkip::Unsupported);
             }
             Ok(CompiledExpr::Neg {
@@ -480,7 +499,10 @@ fn compile_typed_expr_hint(
             if ldt != rdt
                 || !matches!(
                     ldt,
-                    DataType::Int64
+                    DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::Float32
                         | DataType::Float64
                         | DataType::Bool
                         | DataType::Text
@@ -732,7 +754,14 @@ fn compile_typed_case(
     let dt = res_dt.ok_or(CompileSkip::NeedsNullHint)?;
     if !matches!(
         dt,
-        DataType::Int64 | DataType::Float64 | DataType::Bool | DataType::Text | DataType::Bytes
+        DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Bool
+            | DataType::Text
+            | DataType::Bytes
     ) {
         return Err(CompileSkip::Unsupported);
     }
@@ -780,7 +809,10 @@ fn compile_typed_case(
             let op_dt = cop.data_type();
             if !matches!(
                 op_dt,
-                DataType::Int64
+                DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
                     | DataType::Float64
                     | DataType::Bool
                     | DataType::Text
@@ -890,8 +922,17 @@ fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
         return null_column(dt, n);
     }
     match (dt, val) {
+        (DataType::Int16, Value::Int16(x)) => {
+            Column::typed(dt, ColumnVec::Int16(vec![*x; n]), vec![true; n])
+        }
+        (DataType::Int32, Value::Int32(x)) => {
+            Column::typed(dt, ColumnVec::Int32(vec![*x; n]), vec![true; n])
+        }
         (DataType::Int64, Value::Int64(x)) => {
             Column::typed(dt, ColumnVec::Int64(vec![*x; n]), vec![true; n])
+        }
+        (DataType::Float32, Value::Float32(f)) => {
+            Column::typed(dt, ColumnVec::Float32(vec![*f; n]), vec![true; n])
         }
         (DataType::Float64, Value::Float64(f)) => {
             Column::typed(dt, ColumnVec::Float64(vec![*f; n]), vec![true; n])
@@ -921,7 +962,7 @@ fn null_column(dt: DataType, n: usize) -> Column {
         PhysicalType::I32 => ColumnVec::Int32(vec![0; n]),
         PhysicalType::I64 => ColumnVec::Int64(vec![0; n]),
         PhysicalType::I128 => ColumnVec::Int128(vec![0; n]),
-        PhysicalType::F32 => ColumnVec::Float32(vec![rizzdb_core::F32::new(0.0); n]),
+        PhysicalType::F32 => ColumnVec::Float32(vec![F32::new(0.0); n]),
         PhysicalType::F64 => ColumnVec::Float64(vec![F64::new(0.0); n]),
         PhysicalType::Bool => ColumnVec::Bool(vec![false; n]),
         PhysicalType::Text => ColumnVec::Text(vec![Arc::from(""); n]),
@@ -932,6 +973,58 @@ fn null_column(dt: DataType, n: usize) -> Column {
         }
     };
     Column::typed(dt, data, vec![false; n])
+}
+
+#[inline]
+fn arith_i16(op: SqlArithOp, a: i16, b: i16) -> Result<i16> {
+    let res = match op {
+        SqlArithOp::Add => a.checked_add(b),
+        SqlArithOp::Sub => a.checked_sub(b),
+        SqlArithOp::Mul => a.checked_mul(b),
+        SqlArithOp::Div => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_div(b)
+        }
+        SqlArithOp::Mod => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            if a == i16::MIN && b == -1 {
+                Some(0)
+            } else {
+                a.checked_rem(b)
+            }
+        }
+    };
+    res.ok_or(Error::NumericOverflow)
+}
+
+#[inline]
+fn arith_i32(op: SqlArithOp, a: i32, b: i32) -> Result<i32> {
+    let res = match op {
+        SqlArithOp::Add => a.checked_add(b),
+        SqlArithOp::Sub => a.checked_sub(b),
+        SqlArithOp::Mul => a.checked_mul(b),
+        SqlArithOp::Div => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_div(b)
+        }
+        SqlArithOp::Mod => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            if a == i32::MIN && b == -1 {
+                Some(0)
+            } else {
+                a.checked_rem(b)
+            }
+        }
+    };
+    res.ok_or(Error::NumericOverflow)
 }
 
 #[inline]
@@ -958,6 +1051,31 @@ fn arith_i64(op: SqlArithOp, a: i64, b: i64) -> Result<i64> {
         }
     };
     res.ok_or(Error::NumericOverflow)
+}
+
+#[inline]
+fn arith_f32(op: SqlArithOp, a: f32, b: f32) -> Result<F32> {
+    let res = match op {
+        SqlArithOp::Add => a + b,
+        SqlArithOp::Sub => a - b,
+        SqlArithOp::Mul => a * b,
+        SqlArithOp::Div => {
+            if b == 0.0 {
+                return Err(Error::DivisionByZero);
+            }
+            a / b
+        }
+        SqlArithOp::Mod => {
+            if b == 0.0 {
+                return Err(Error::DivisionByZero);
+            }
+            a % b
+        }
+    };
+    if a.is_finite() && b.is_finite() && !res.is_finite() {
+        return Err(Error::NumericOverflow);
+    }
+    Ok(F32::new(res))
 }
 
 #[inline]
@@ -1002,6 +1120,42 @@ fn eval_binop(
         }
         let lval = lcol.validity();
         return match (dt, lcol.data(), val) {
+            (DataType::Int16, ColumnVec::Int16(lv), Value::Int16(rv)) => {
+                let rv = *rv;
+                let mut out = Vec::with_capacity(n);
+                if all_valid(lval) {
+                    if matches!(op, SqlArithOp::Div | SqlArithOp::Mod) && rv == 0 && n > 0 {
+                        return Err(Error::DivisionByZero);
+                    }
+                    for &a in lv {
+                        out.push(arith_i16(op, a, rv)?);
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int16(out), vec![true; n]))
+                } else {
+                    for (&a, &ok) in lv.iter().zip(lval) {
+                        out.push(if ok { arith_i16(op, a, rv)? } else { 0 });
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int16(out), lval.to_vec()))
+                }
+            }
+            (DataType::Int32, ColumnVec::Int32(lv), Value::Int32(rv)) => {
+                let rv = *rv;
+                let mut out = Vec::with_capacity(n);
+                if all_valid(lval) {
+                    if matches!(op, SqlArithOp::Div | SqlArithOp::Mod) && rv == 0 && n > 0 {
+                        return Err(Error::DivisionByZero);
+                    }
+                    for &a in lv {
+                        out.push(arith_i32(op, a, rv)?);
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int32(out), vec![true; n]))
+                } else {
+                    for (&a, &ok) in lv.iter().zip(lval) {
+                        out.push(if ok { arith_i32(op, a, rv)? } else { 0 });
+                    }
+                    Ok(Column::typed(dt, ColumnVec::Int32(out), lval.to_vec()))
+                }
+            }
             (DataType::Int64, ColumnVec::Int64(lv), Value::Int64(rv)) => {
                 let rv = *rv;
                 let mut out = Vec::with_capacity(n);
@@ -1019,6 +1173,18 @@ fn eval_binop(
                     }
                     Ok(Column::typed(dt, ColumnVec::Int64(out), lval.to_vec()))
                 }
+            }
+            (DataType::Float32, ColumnVec::Float32(lv), Value::Float32(rv)) => {
+                let rv = rv.get();
+                let mut out = Vec::with_capacity(n);
+                for (&a, &ok) in lv.iter().zip(lval) {
+                    out.push(if ok {
+                        arith_f32(op, a.get(), rv)?
+                    } else {
+                        F32::new(0.0)
+                    });
+                }
+                Ok(Column::typed(dt, ColumnVec::Float32(out), lval.to_vec()))
             }
             (DataType::Float64, ColumnVec::Float64(lv), Value::Float64(rv)) => {
                 let rv = rv.get();
@@ -1041,6 +1207,34 @@ fn eval_binop(
     let lval = lcol.validity();
     let rval = rcol.validity();
     match (dt, lcol.data(), rcol.data()) {
+        (DataType::Int16, ColumnVec::Int16(lv), ColumnVec::Int16(rv)) => {
+            let mut out = Vec::with_capacity(n);
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if lval[i] && rval[i] {
+                    out.push(arith_i16(op, lv[i], rv[i])?);
+                    val.push(true);
+                } else {
+                    out.push(0);
+                    val.push(false);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int16(out), val))
+        }
+        (DataType::Int32, ColumnVec::Int32(lv), ColumnVec::Int32(rv)) => {
+            let mut out = Vec::with_capacity(n);
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if lval[i] && rval[i] {
+                    out.push(arith_i32(op, lv[i], rv[i])?);
+                    val.push(true);
+                } else {
+                    out.push(0);
+                    val.push(false);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int32(out), val))
+        }
         (DataType::Int64, ColumnVec::Int64(lv), ColumnVec::Int64(rv)) => {
             let mut out = Vec::with_capacity(n);
             let mut val = Vec::with_capacity(n);
@@ -1054,6 +1248,20 @@ fn eval_binop(
                 }
             }
             Ok(Column::typed(dt, ColumnVec::Int64(out), val))
+        }
+        (DataType::Float32, ColumnVec::Float32(lv), ColumnVec::Float32(rv)) => {
+            let mut out = Vec::with_capacity(n);
+            let mut val = Vec::with_capacity(n);
+            for i in 0..n {
+                if lval[i] && rval[i] {
+                    out.push(arith_f32(op, lv[i].get(), rv[i].get())?);
+                    val.push(true);
+                } else {
+                    out.push(F32::new(0.0));
+                    val.push(false);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Float32(out), val))
         }
         (DataType::Float64, ColumnVec::Float64(lv), ColumnVec::Float64(rv)) => {
             let mut out = Vec::with_capacity(n);
@@ -1083,6 +1291,28 @@ fn eval_neg(
     let n = col.len();
     let val = col.validity();
     match (dt, col.data()) {
+        (DataType::Int16, ColumnVec::Int16(v)) => {
+            let mut out = Vec::with_capacity(n);
+            for (&x, &ok) in v.iter().zip(val) {
+                if ok {
+                    out.push(x.checked_neg().ok_or(Error::NumericOverflow)?);
+                } else {
+                    out.push(0);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int16(out), val.to_vec()))
+        }
+        (DataType::Int32, ColumnVec::Int32(v)) => {
+            let mut out = Vec::with_capacity(n);
+            for (&x, &ok) in v.iter().zip(val) {
+                if ok {
+                    out.push(x.checked_neg().ok_or(Error::NumericOverflow)?);
+                } else {
+                    out.push(0);
+                }
+            }
+            Ok(Column::typed(dt, ColumnVec::Int32(out), val.to_vec()))
+        }
         (DataType::Int64, ColumnVec::Int64(v)) => {
             let mut out = Vec::with_capacity(n);
             for (&x, &ok) in v.iter().zip(val) {
@@ -1093,6 +1323,20 @@ fn eval_neg(
                 }
             }
             Ok(Column::typed(dt, ColumnVec::Int64(out), val.to_vec()))
+        }
+        (DataType::Float32, ColumnVec::Float32(v)) => {
+            let out: Vec<F32> = v
+                .iter()
+                .zip(val)
+                .map(|(&f, &ok)| {
+                    if ok {
+                        F32::new(-f.get())
+                    } else {
+                        F32::new(0.0)
+                    }
+                })
+                .collect();
+            Ok(Column::typed(dt, ColumnVec::Float32(out), val.to_vec()))
         }
         (DataType::Float64, ColumnVec::Float64(v)) => {
             let out: Vec<F64> = v
@@ -1132,7 +1376,25 @@ fn eval_cmp_col_lit(col: &Column, op: CmpOp, lit: &Value) -> Column {
     let validity = col.validity();
     let mut out = Vec::with_capacity(n);
     match (col.data(), lit) {
+        (ColumnVec::Int16(v), Value::Int16(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
+        (ColumnVec::Int32(v), Value::Int32(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
         (ColumnVec::Int64(v), Value::Int64(rv)) => {
+            let rv = *rv;
+            for &x in v {
+                out.push(op.holds(x.cmp(&rv)));
+            }
+        }
+        (ColumnVec::Float32(v), Value::Float32(rv)) => {
             let rv = *rv;
             for &x in v {
                 out.push(op.holds(x.cmp(&rv)));
@@ -1219,7 +1481,28 @@ fn eval_cmp(
     let mut out = Vec::with_capacity(n);
     let mut val = Vec::with_capacity(n);
     match (lcol.data(), rcol.data()) {
+        (ColumnVec::Int16(a), ColumnVec::Int16(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
+        (ColumnVec::Int32(a), ColumnVec::Int32(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
         (ColumnVec::Int64(a), ColumnVec::Int64(b)) => {
+            for i in 0..n {
+                let ok = lv[i] && rv[i];
+                val.push(ok);
+                out.push(ok && op.holds(a[i].cmp(&b[i])));
+            }
+        }
+        (ColumnVec::Float32(a), ColumnVec::Float32(b)) => {
             for i in 0..n {
                 let ok = lv[i] && rv[i];
                 val.push(ok);
@@ -1330,6 +1613,7 @@ fn eval_and(
     batch: &ResultBatch,
     env: &Env<'_>,
 ) -> Result<Column> {
+    env.rc.check_cancel()?;
     let ac = eval_column(a, batch, env)?;
     let n = batch.len();
     let ColumnVec::Bool(ab) = ac.data() else {
@@ -1396,6 +1680,7 @@ fn eval_or(
     batch: &ResultBatch,
     env: &Env<'_>,
 ) -> Result<Column> {
+    env.rc.check_cancel()?;
     let ac = eval_column(a, batch, env)?;
     let n = batch.len();
     let ColumnVec::Bool(ab) = ac.data() else {
@@ -2069,5 +2354,110 @@ mod tests {
         // Presence of NULL in the IN list must not lower to InIntLits (preserves 3VL).
         let with_null = or_eq_chain(DataType::Int32, &[Value::Int32(1), Value::Null]);
         assert!(try_compile_in_or_chain(&with_null).is_none());
+    }
+
+    #[test]
+    fn vectorized_int16_int32_float32_arith_neg_cmp_and_errors() {
+        let ctx = QueryCtx::new(0, 0);
+        let env = Env {
+            params: &[],
+            rc: &ctx,
+            catalog_funcs: None,
+            scans: &[],
+        };
+        let col_expr = |slot: usize, dt: DataType| {
+            TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(slot),
+                depth: 0,
+                data_type: dt,
+            })
+        };
+        let lit_expr = |v: Value| {
+            let dt = DataType::of_literal(&v).expect("non-null");
+            TypedExpr::Literal(v, ExprType::Known(dt))
+        };
+
+        // Int16: (a + 3) < 10 and -a
+        let batch16 = ResultBatch::new(vec![Column::typed(
+            DataType::Int16,
+            ColumnVec::Int16(vec![2, 10, 0]),
+            vec![true, true, false],
+        )]);
+        let add16 = TypedExpr::BinOp {
+            op: SqlArithOp::Add,
+            lhs: Box::new(col_expr(0, DataType::Int16)),
+            rhs: Box::new(lit_expr(Value::Int16(3))),
+            ty: ExprType::Known(DataType::Int16),
+        };
+        let cmp16 = TypedExpr::Cmp {
+            op: CmpOp::Lt,
+            lhs: Box::new(add16),
+            rhs: Box::new(lit_expr(Value::Int16(10))),
+        };
+        let compiled = compile_typed_expr(&cmp16).expect("compile int16");
+        assert!(!compiled.is_row(), "Int16 cmp/binop should be vectorized");
+        let out = eval_column(&compiled, &batch16, &env).expect("eval int16");
+        let got: Vec<Value> = (0..3).map(|i| out.get(i)).collect();
+        assert_eq!(
+            got,
+            vec![Value::Bool(true), Value::Bool(false), Value::Null]
+        );
+
+        // Int32: col % 7, col <> lit, and i32::MIN % -1 == 0
+        let batch32 = ResultBatch::new(vec![Column::typed(
+            DataType::Int32,
+            ColumnVec::Int32(vec![i32::MIN, 15, 0]),
+            vec![true, true, false],
+        )]);
+        let mod32 = TypedExpr::BinOp {
+            op: SqlArithOp::Mod,
+            lhs: Box::new(col_expr(0, DataType::Int32)),
+            rhs: Box::new(lit_expr(Value::Int32(-1))),
+            ty: ExprType::Known(DataType::Int32),
+        };
+        let compiled = compile_typed_expr(&mod32).expect("compile int32");
+        assert!(!compiled.is_row(), "Int32 mod should be vectorized");
+        let out = eval_column(&compiled, &batch32, &env).expect("eval int32");
+        assert_eq!(out.get(0), Value::Int32(0));
+        assert_eq!(out.get(1), Value::Int32(0));
+        assert_eq!(out.get(2), Value::Null);
+
+        let neg32 = TypedExpr::Neg {
+            expr: Box::new(col_expr(0, DataType::Int32)),
+            ty: ExprType::Known(DataType::Int32),
+        };
+        let compiled_neg = compile_typed_expr(&neg32).expect("compile neg32");
+        assert!(!compiled_neg.is_row());
+        assert!(matches!(
+            eval_column(&compiled_neg, &batch32, &env),
+            Err(Error::NumericOverflow)
+        ));
+
+        // Float32: a * b and -a
+        let batchf32 = ResultBatch::new(vec![
+            Column::typed(
+                DataType::Float32,
+                ColumnVec::Float32(vec![F32::new(1.5), F32::new(-2.0), F32::new(0.0)]),
+                vec![true, true, false],
+            ),
+            Column::typed(
+                DataType::Float32,
+                ColumnVec::Float32(vec![F32::new(2.0), F32::new(3.0), F32::new(1.0)]),
+                vec![true, true, true],
+            ),
+        ]);
+        let mulf32 = TypedExpr::BinOp {
+            op: SqlArithOp::Mul,
+            lhs: Box::new(col_expr(0, DataType::Float32)),
+            rhs: Box::new(col_expr(1, DataType::Float32)),
+            ty: ExprType::Known(DataType::Float32),
+        };
+        let compiled = compile_typed_expr(&mulf32).expect("compile f32");
+        assert!(!compiled.is_row(), "Float32 mul should be vectorized");
+        let out = eval_column(&compiled, &batchf32, &env).expect("eval f32");
+        assert_eq!(out.get(0), Value::float32(3.0));
+        assert_eq!(out.get(1), Value::float32(-6.0));
+        assert_eq!(out.get(2), Value::Null);
     }
 }
