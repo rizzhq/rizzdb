@@ -55,6 +55,11 @@ INSERT INTO pg_insert_tbl (id, col1, col2, col3)
   FROM pg_insert_tbl
   WHERE id <= 2;
 
+-- Scalar subqueries in INSERT ... VALUES (uncorrelated and empty -> NULL)
+INSERT INTO pg_insert_tbl (id, col1, col2, col3) VALUES
+    (200, (SELECT MAX(n) FROM pg_insert_src), (SELECT label FROM pg_insert_src WHERE id = 10), 1.50),
+    (201, (SELECT n FROM pg_insert_src WHERE id = 999), 'empty_sub', 2.50);
+
 SELECT id, col1, col2, col3 FROM pg_insert_tbl ORDER BY id;
 
 DROP TABLE pg_insert_src;

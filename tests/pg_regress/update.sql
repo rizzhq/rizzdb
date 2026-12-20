@@ -53,4 +53,12 @@ SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
 UPDATE pg_update_tbl SET b = 100 / (id - 3);
 SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
 
+-- Subqueries in UPDATE ... SET (uncorrelated, self-referencing snapshot, and cardinality error)
+UPDATE pg_update_tbl SET a = (SELECT MAX(b) FROM pg_update_tbl), c = (SELECT c FROM pg_update_tbl WHERE id = 1) WHERE id >= 3;
+SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
+
+-- @sqlstate
+UPDATE pg_update_tbl SET b = (SELECT b FROM pg_update_tbl) WHERE id = 1;
+SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
+
 DROP TABLE pg_update_tbl;

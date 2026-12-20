@@ -38,6 +38,8 @@ pub struct RowClause<'a> {
     pub place: &'a str,
     /// Whether positional parameters are allowed.
     pub params: bool,
+    /// Whether scalar/`EXISTS`/`IN`/`ARRAY` subqueries are allowed.
+    pub subqueries: bool,
 }
 
 impl RowClause<'static> {
@@ -45,6 +47,7 @@ impl RowClause<'static> {
     pub const ANY: Self = Self {
         place: "here",
         params: true,
+        subqueries: false,
     };
 }
 
@@ -177,21 +180,33 @@ impl<'a> RowBinder<'a> {
         clause: RowClause<'_>,
         params: &mut [Option<DataType>],
     ) -> Result<BoundRowExpr> {
+        self.bind_inferring_with_catalog(&EmptyCatalog, expr, clause, params)
+    }
+
+    /// [`Self::bind_inferring`] with `catalog` available to bind subqueries when
+    /// `clause.subqueries` is true.
+    pub(crate) fn bind_inferring_with_catalog<C: crate::CatalogLookup>(
+        &self,
+        catalog: &C,
+        expr: &SqlExpr,
+        clause: RowClause<'_>,
+        params: &mut [Option<DataType>],
+    ) -> Result<BoundRowExpr> {
         check_restrictions(expr, self.scope, clause)?;
         if contains_agg(expr) {
             return Err(not_allowed("aggregate functions are", clause));
         }
-        let mut binder = SqlBinder::new(&EmptyCatalog, BindMode::Strict);
+        let mut binder = SqlBinder::new(catalog, BindMode::Strict);
         let mut bound = TypeCoercer::coerce_expr(binder.bind_expr_lent(
             expr,
             &mut self.bind_scope.borrow_mut(),
             params,
         )?);
         let mut used = Vec::new();
-        collect_slots(&bound, &mut used);
+        collect_slots_at(&bound, 0, &mut used);
         used.sort_unstable();
         used.dedup();
-        remap_slots(&mut bound, &used);
+        remap_slots_at(&mut bound, 0, &used);
         let n = self.ids.len();
         let inputs = used
             .into_iter()
@@ -236,7 +251,8 @@ pub struct BoundReturning {
 ///
 /// As [`RowBinder::bind`] in a `RETURNING` clause; `InvalidQuery` for `table.*` naming
 /// another table or past the column limit.
-pub(crate) fn bind_returning(
+pub(crate) fn bind_returning<C: crate::CatalogLookup>(
+    catalog: &C,
     def: &TableDef,
     items: &[SelectItem],
     params: &mut [Option<DataType>],
@@ -244,6 +260,7 @@ pub(crate) fn bind_returning(
     let clause = RowClause {
         place: "in RETURNING",
         params: true,
+        subqueries: true,
     };
     let binder = RowBinder::new(RowScope::Table(def))?;
     let mut cols = Vec::new();
@@ -272,14 +289,19 @@ pub(crate) fn bind_returning(
                 out.push(ReturningItem::Wildcard);
             }
             SelectItem::Column { col, alias } => {
-                let e = binder.bind_inferring(&SqlExpr::Column(col.clone()), clause, params)?;
+                let e = binder.bind_inferring_with_catalog(
+                    catalog,
+                    &SqlExpr::Column(col.clone()),
+                    clause,
+                    params,
+                )?;
                 let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
                 cols.push((alias.clone().unwrap_or_else(|| col.column.clone()), dt));
                 out.push(ReturningItem::Expr(e));
             }
             SelectItem::Agg { .. } => return Err(not_allowed("aggregate functions are", clause)),
             SelectItem::Expr { expr, alias } => {
-                let e = binder.bind_inferring(expr, clause, params)?;
+                let e = binder.bind_inferring_with_catalog(catalog, expr, clause, params)?;
                 let dt = e.expr.describe_data_type().unwrap_or(DataType::Int64);
                 cols.push((
                     alias
@@ -344,10 +366,18 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
         }
         SqlExpr::Param(_) if !clause.params => Err(not_allowed("parameters are", clause)),
         SqlExpr::Agg { .. } => Err(not_allowed("aggregate functions are", clause)),
-        SqlExpr::InSubquery { .. }
-        | SqlExpr::Exists { .. }
-        | SqlExpr::ScalarSubquery(_)
-        | SqlExpr::ArraySubquery(_) => Err(not_allowed("subqueries are", clause)),
+        SqlExpr::InSubquery { expr, .. } => {
+            if !clause.subqueries {
+                return Err(not_allowed("subqueries are", clause));
+            }
+            check_restrictions(expr, scope, clause)
+        }
+        SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) | SqlExpr::ArraySubquery(_) => {
+            if !clause.subqueries {
+                return Err(not_allowed("subqueries are", clause));
+            }
+            Ok(())
+        }
         _ => {
             let mut res = Ok(());
             expr.for_each_child(|c| {
@@ -369,21 +399,154 @@ fn qualifier_mismatch(t: &str, table: &str, or: &str, clause: RowClause<'_>) -> 
     }
 }
 
-fn collect_slots(e: &TypedExpr, out: &mut Vec<usize>) {
+fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
     match e {
-        TypedExpr::Column(b) if b.depth == 0 => out.push(b.slot.0),
-        _ => e.for_each_child(|c| collect_slots(c, out)),
+        TypedExpr::Column(b) if b.depth == target_depth => out.push(b.slot.0),
+        TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery } => {
+            collect_select_slots(subquery, target_depth + 1, out);
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            collect_slots_at(expr, target_depth, out);
+            collect_select_slots(subquery, target_depth + 1, out);
+        }
+        _ => e.for_each_child(|c| collect_slots_at(c, target_depth, out)),
     }
 }
 
-fn remap_slots(e: &mut TypedExpr, used: &[usize]) {
+fn collect_select_slots(s: &crate::ir::BoundSelect, target_depth: u16, out: &mut Vec<usize>) {
+    for (_, cte) in &s.ctes {
+        collect_select_slots(cte, target_depth, out);
+    }
+    if let Some(from) = &s.from {
+        collect_from_slots(from, target_depth, out);
+    }
+    for j in &s.joins {
+        collect_from_slots(&j.right, target_depth, out);
+        if let Some(on) = &j.on {
+            collect_slots_at(on, target_depth, out);
+        }
+    }
+    if let Some(f) = &s.filter {
+        collect_slots_at(f, target_depth, out);
+    }
+    for g in &s.group_by {
+        collect_slots_at(g, target_depth, out);
+    }
+    if let Some(h) = &s.having {
+        collect_slots_at(h, target_depth, out);
+    }
+    for p in &s.projections {
+        collect_slots_at(&p.expr, target_depth, out);
+    }
+    for o in &s.order_by {
+        if let crate::ir::BoundOrderTarget::Expr(e) = &o.target {
+            collect_slots_at(e, target_depth, out);
+        }
+    }
+    for e in s.limit_expr.iter().chain(s.offset_expr.iter()) {
+        collect_slots_at(e, target_depth, out);
+    }
+    for ub in &s.unions {
+        collect_select_slots(&ub.select, target_depth, out);
+    }
+}
+
+fn collect_from_slots(from: &crate::ir::BoundFrom, target_depth: u16, out: &mut Vec<usize>) {
+    match from {
+        crate::ir::BoundFrom::Subquery { query, .. } => {
+            collect_select_slots(query, target_depth + 1, out);
+        }
+        crate::ir::BoundFrom::TableFunc { args, .. } => {
+            for a in args {
+                collect_slots_at(a, target_depth, out);
+            }
+        }
+        crate::ir::BoundFrom::Table { .. }
+        | crate::ir::BoundFrom::CteRef { .. }
+        | crate::ir::BoundFrom::Virtual { .. } => {}
+    }
+}
+
+fn remap_slots_at(e: &mut TypedExpr, target_depth: u16, used: &[usize]) {
     match e {
-        TypedExpr::Column(b) if b.depth == 0 => {
+        TypedExpr::Column(b) if b.depth == target_depth => {
             if let Ok(p) = used.binary_search(&b.slot.0) {
                 b.slot = crate::ir::SlotId(p);
             }
         }
-        _ => e.for_each_child_mut(|c| remap_slots(c, used)),
+        TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery } => {
+            remap_select_slots(subquery, target_depth + 1, used);
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            remap_slots_at(expr, target_depth, used);
+            remap_select_slots(subquery, target_depth + 1, used);
+        }
+        _ => e.for_each_child_mut(|c| remap_slots_at(c, target_depth, used)),
+    }
+}
+
+fn remap_select_slots(s: &mut crate::ir::BoundSelect, target_depth: u16, used: &[usize]) {
+    for r in &mut s.outer_refs {
+        if r.depth == target_depth
+            && let Ok(p) = used.binary_search(&r.slot.0)
+        {
+            r.slot = crate::ir::SlotId(p);
+        }
+    }
+    for (_, cte) in &mut s.ctes {
+        remap_select_slots(cte, target_depth, used);
+    }
+    if let Some(from) = &mut s.from {
+        remap_from_slots(from, target_depth, used);
+    }
+    for j in &mut s.joins {
+        remap_from_slots(&mut j.right, target_depth, used);
+        if let Some(on) = &mut j.on {
+            remap_slots_at(on, target_depth, used);
+        }
+    }
+    if let Some(f) = &mut s.filter {
+        remap_slots_at(f, target_depth, used);
+    }
+    for g in &mut s.group_by {
+        remap_slots_at(g, target_depth, used);
+    }
+    if let Some(h) = &mut s.having {
+        remap_slots_at(h, target_depth, used);
+    }
+    for p in &mut s.projections {
+        remap_slots_at(&mut p.expr, target_depth, used);
+    }
+    for o in &mut s.order_by {
+        if let crate::ir::BoundOrderTarget::Expr(e) = &mut o.target {
+            remap_slots_at(e, target_depth, used);
+        }
+    }
+    for e in s.limit_expr.iter_mut().chain(s.offset_expr.iter_mut()) {
+        remap_slots_at(e, target_depth, used);
+    }
+    for ub in &mut s.unions {
+        remap_select_slots(&mut ub.select, target_depth, used);
+    }
+}
+
+fn remap_from_slots(from: &mut crate::ir::BoundFrom, target_depth: u16, used: &[usize]) {
+    match from {
+        crate::ir::BoundFrom::Subquery { query, .. } => {
+            remap_select_slots(query, target_depth + 1, used);
+        }
+        crate::ir::BoundFrom::TableFunc { args, .. } => {
+            for a in args {
+                remap_slots_at(a, target_depth, used);
+            }
+        }
+        crate::ir::BoundFrom::Table { .. }
+        | crate::ir::BoundFrom::CteRef { .. }
+        | crate::ir::BoundFrom::Virtual { .. } => {}
     }
 }
 
@@ -400,6 +563,7 @@ pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>
     let check = RowClause {
         place: "in CHECK constraint",
         params: false,
+        subqueries: false,
     };
     def.constraints
         .checks
@@ -422,6 +586,7 @@ mod tests {
         RowClause {
             place: "in TEST",
             params: false,
+            subqueries: false,
         }
     }
 

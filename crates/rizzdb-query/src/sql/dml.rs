@@ -10,10 +10,12 @@ fn check_finite_float(v: Value) -> Result<Value> {
 const DEFAULT_CLAUSE: RowClause<'static> = RowClause {
     place: "in DEFAULT expression",
     params: false,
+    subqueries: false,
 };
 const CHECK_CLAUSE: RowClause<'static> = RowClause {
     place: "in CHECK constraint",
     params: false,
+    subqueries: false,
 };
 
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an

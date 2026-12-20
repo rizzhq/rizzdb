@@ -1987,6 +1987,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let id = scope.scope_id;
+        self.next_scope_id = self.next_scope_id.max(id.0.wrapping_add(1));
         self.scope_stack
             .push(std::mem::replace(scope, BindScope::new(id)));
         let res = self.bind_expr_inner(expr, params);

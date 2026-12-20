@@ -40,4 +40,17 @@ SELECT id, f1, f2, f3 FROM pg_ret_tbl ORDER BY id;
 INSERT INTO pg_ret_tbl (id, f1) VALUES (5, 50), (1, 10) RETURNING id;
 SELECT id, f1, f2, f3 FROM pg_ret_tbl ORDER BY id;
 
+-- Correlated subqueries in INSERT / UPDATE / DELETE ... RETURNING
+CREATE TABLE pg_ret_lookup (k BIGINT PRIMARY KEY, label TEXT);
+INSERT INTO pg_ret_lookup VALUES (1, 'one'), (3, 'three'), (6, 'six');
+
+INSERT INTO pg_ret_tbl (id, f1, f2) VALUES (6, 60, 'sixth')
+  RETURNING id, (SELECT label FROM pg_ret_lookup WHERE k = pg_ret_tbl.id) AS lbl;
+-- @unordered
+UPDATE pg_ret_tbl SET f1 = f1 + 1 WHERE id IN (1, 3)
+  RETURNING id, f1, (SELECT label FROM pg_ret_lookup WHERE k = pg_ret_tbl.id) AS lbl;
+DELETE FROM pg_ret_tbl WHERE id = 6
+  RETURNING id, (SELECT label FROM pg_ret_lookup WHERE k = pg_ret_tbl.id) AS lbl;
+
+DROP TABLE pg_ret_lookup;
 DROP TABLE pg_ret_tbl;
