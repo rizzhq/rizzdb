@@ -294,11 +294,35 @@ fn rejected_ddl_changes_nothing() {
                 data_type: DataType::Int64,
                 nullable: false,
             },
-            Value::Null,
+            Value::text("wrong"),
         ),
         Err(Error::InvalidSchema { .. })
     ));
     assert_eq!(e.visible_ts(), ts, "nothing committed");
+
+    // Once the table has a row, adding a NOT NULL column with a NULL default fails with
+    // NullViolation (23502) and commits nothing.
+    let mut tx = e.begin();
+    tx.insert(
+        t,
+        Row::new(vec![Value::Int64(1), Value::text("a"), Value::Int64(10)]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let ts_after_row = e.visible_ts();
+    assert!(matches!(
+        e.add_column(
+            t,
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Value::Null,
+        ),
+        Err(Error::NullViolation { .. })
+    ));
+    assert_eq!(e.visible_ts(), ts_after_row, "nothing committed");
 }
 
 /// Reference storage schema evolution: rows stored before an `ADD` read the

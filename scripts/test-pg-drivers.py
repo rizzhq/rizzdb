@@ -442,32 +442,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .prepare("INSERT INTO rust_items VALUES ($1, $2, $3, $4, $5, $6)")
         .await?;
     client
-        .execute(&ins, &[&1_i64, &"keyboard", &2_i64, &8000_i64, &Some(4.8_f64), &true])
+        .execute(&ins, &[&1_i32, &"keyboard", &2_i32, &8000_i32, &Some(4.8_f64), &true])
         .await?;
     client
-        .execute(&ins, &[&2_i64, &"mouse", &3_i64, &2500_i64, &None::<f64>, &false])
+        .execute(&ins, &[&2_i32, &"mouse", &3_i32, &2500_i32, &None::<f64>, &false])
         .await?;
 
     let sel = client
         .prepare("SELECT id, name, rating, active FROM rust_items WHERE id = $1")
         .await?;
-    let row = client.query_one(&sel, &[&1_i64]).await?;
-    assert_eq!(row.get::<_, i64>(0), 1);
+    let row = client.query_one(&sel, &[&1_i32]).await?;
+    assert_eq!(row.get::<_, i32>(0), 1);
     assert_eq!(row.get::<_, String>(1), "keyboard");
     assert_eq!(row.get::<_, Option<f64>>(2), Some(4.8));
     assert!(row.get::<_, bool>(3));
 
-    let row2 = client.query_one(&sel, &[&2_i64]).await?;
+    let row2 = client.query_one(&sel, &[&2_i32]).await?;
     assert_eq!(row2.get::<_, Option<f64>>(2), None);
     assert!(!row2.get::<_, bool>(3));
 
     // Transaction rollback & commit + error recovery.
     {
         let tx = client.transaction().await?;
-        tx.execute(&ins, &[&99_i64, &"ghost", &1_i64, &100_i64, &None::<f64>, &false]).await?;
+        tx.execute(&ins, &[&99_i32, &"ghost", &1_i32, &100_i32, &None::<f64>, &false]).await?;
         tx.rollback().await?;
     }
-    assert!(client.query_opt(&sel, &[&99_i64]).await?.is_none());
+    assert!(client.query_opt(&sel, &[&99_i32]).await?.is_none());
 
     {
         let tx = client.transaction().await?;
@@ -488,10 +488,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO rust_items VALUES ($1, $2, $3, $4, $5, $6)")
-        .bind(3_i64)
+        .bind(3_i32)
         .bind("monitor")
-        .bind(1_i64)
-        .bind(35000_i64)
+        .bind(1_i32)
+        .bind(35000_i32)
         .bind(Some(4.9_f64))
         .bind(true)
         .execute(&mut *tx)
@@ -499,11 +499,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tx.commit().await?;
 
     let row = sqlx::query("SELECT name, qty * price AS total FROM rust_items WHERE id = $1")
-        .bind(3_i64)
+        .bind(3_i32)
         .fetch_one(&pool)
         .await?;
     assert_eq!(row.try_get::<String, _>("name")?, "monitor");
-    assert_eq!(row.try_get::<i64, _>("total")?, 35000);
+    assert_eq!(row.try_get::<i32, _>("total")?, 35000);
 
     // Error recovery on pooled connection.
     assert!(sqlx::query("SELECT * FROM no_such_table").fetch_all(&pool).await.is_err());
@@ -529,8 +529,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql("DISCARD ALL").execute(&mut *conn).await?;
     drop(conn);
 
-    // Concurrent pooled queries and multi-row streaming SELECT.
-    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS sqlx_stream (id INT PRIMARY KEY, body TEXT NOT NULL)")
+    // Concurrent pooled queries and multi-row streaming SELECT (BIGINT / i64 path).
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS sqlx_stream (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
         .execute(&pool)
         .await?;
     let body = "s".repeat(200);

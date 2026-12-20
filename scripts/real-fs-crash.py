@@ -272,7 +272,13 @@ def run_campaign(
     rng = random.Random(seed)
     start_t = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix=f"rizz-realfs-{mode}-") as tmp:
+    # LazyFS's main.cpp checks `strcasestr(argv[i + 1], "-o")` on `--config-path` and silently
+    # falls back to `config/default.toml` if the path contains `-o` / `-O` (a trailing `-` prefix
+    # plus `mkdtemp`'s random suffix hits `-o` ~1 in 37 runs). Python's `mkdtemp` alphabet is
+    # `[a-z0-9_]`, so an underscore prefix guarantees no `-o` unless `TMPDIR` itself contains it.
+    tmp_parent = tempfile.gettempdir()
+    base_dir = "/tmp" if "-o" in tmp_parent.lower() else None
+    with tempfile.TemporaryDirectory(prefix=f"rizz_realfs_{mode}_", dir=base_dir) as tmp:
         work_dir = Path(tmp)
         lazyfs: LazyFsMount | None = None
         if mode == "lazyfs":

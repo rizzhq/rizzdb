@@ -1684,9 +1684,13 @@ impl Compiled {
     /// Compiles with each parameter `NULL`, or `None` when an expression has no compiled form.
     fn new(filter: Option<&TypedExpr>, outputs: &[TypedExpr]) -> Result<Option<Self>> {
         let compile = |e: &TypedExpr| -> Result<Option<Arc<CompiledExpr>>> {
-            let mut e = e.clone();
-            bind_params(&mut e, None)?;
-            Ok(compile_typed_expr(&e).map(Arc::new))
+            if has_params(e) {
+                let mut e = e.clone();
+                bind_params(&mut e, None)?;
+                Ok(compile_typed_expr(&e).map(Arc::new))
+            } else {
+                Ok(compile_typed_expr(e).map(Arc::new))
+            }
         };
         let filter = match filter {
             Some(f) => match compile(f)? {
