@@ -256,28 +256,36 @@ fn documented_postgresql_sqlstates_match_live_server() {
 
     // Row: Core scalar types -> `22003`/`22007`/`22008`/`22P02`.
     check_row(
-        "`INT`/`BIGINT`",
+        "`SMALLINT`/`INT2`",
         "22003",
         "int64 out of range",
         c.query_sqlstate("SELECT '99999999999999999999'::bigint"),
     );
     check_row(
-        "`INT`/`BIGINT`",
+        "`SMALLINT`/`INT2`",
         "22007",
         "invalid date syntax",
         c.query_sqlstate("SELECT 'not-a-date'::date"),
     );
     check_row(
-        "`INT`/`BIGINT`",
+        "`SMALLINT`/`INT2`",
         "22008",
         "date field overflow",
         c.query_sqlstate("SELECT '2026-02-30'::date"),
     );
     check_row(
-        "`INT`/`BIGINT`",
+        "`SMALLINT`/`INT2`",
         "22P02",
         "invalid integer text input",
         c.query_sqlstate("SELECT 'abc'::int"),
+    );
+
+    // Row: CREATE TABLE / ALTER TABLE ADD COLUMN NOT NULL on non-empty table -> `23502`.
+    check_row(
+        "`ALTER TABLE ADD/DROP/RENAME COLUMN`",
+        "23502",
+        "ALTER TABLE non-empty ADD COLUMN NOT NULL without DEFAULT",
+        c.query_sqlstate("ALTER TABLE lock_t ADD COLUMN nn INT NOT NULL"),
     );
 
     // Row: Exact 128-bit DECIMAL/NUMERIC -> `22003`.

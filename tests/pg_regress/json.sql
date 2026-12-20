@@ -2,7 +2,7 @@
 -- Covers JSON validation, object/array extraction (->, ->>, #>, #>>), signed negative indexing,
 -- JSON_EXTRACT, and table-backed JSON queries across row and column layouts.
 
--- @skip[non-goal:pg-internal-funcs]: row_to_json, array_to_json, json_populate_record, json_to_record, json_each, json_object_keys, json_build_object
+-- @skip[non-goal:pg-internal-funcs]: row_to_json, array_to_json, json_populate_record, json_to_record, json_each, json_object_keys
 -- @skip[non-goal:pg17-plus-syntax]: SQL/JSON JSON_TABLE, JSON_QUERY, JSON_VALUE, JSON_EXISTS constructors
 
 -- Valid JSON literals & casts

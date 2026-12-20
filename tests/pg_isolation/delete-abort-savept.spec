@@ -1,8 +1,7 @@
 # Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/delete-abort-savept.spec
 # Tests concurrent DELETE / UPDATE combined with SAVEPOINT and ROLLBACK TO SAVEPOINT under Snapshot Isolation.
 #
-# @skip[non-goal:read-committed-row-locks]: SELECT ... FOR KEY SHARE / FOR UPDATE row-level lock upgrade tests (ADR-0005 optimistic SI)
-# @skip[non-goal:read-committed-row-locks]: eval-plan-qual*, deadlock-*, lock-*, tuplelock-* pessimistic row-lock specs
+# @skip[non-goal:read-committed-row-locks]: READ COMMITTED eval-plan-qual* specs (ADR-0005 / ADR-0082 Snapshot Isolation + row locks)
 
 setup
 {

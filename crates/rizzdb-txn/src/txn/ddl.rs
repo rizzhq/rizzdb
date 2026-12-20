@@ -1510,6 +1510,27 @@ impl<'e> Txn<'e> {
         type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<ColumnId> {
         crate::blobs::check_value_size(&default)?;
+        if !column.nullable && default == Value::Null {
+            let mut has_rows = false;
+            self.scan_chunks(table, |rows| {
+                if !rows.is_empty() {
+                    has_rows = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if has_rows {
+                let col_idx = self
+                    .catalog_view()
+                    .catalog
+                    .table_def(self.effective_catalog_version(), table)?
+                    .columns
+                    .len();
+                return Err(Error::NullViolation {
+                    column: ColumnId::new(u16::try_from(col_idx).unwrap_or(u16::MAX)),
+                });
+            }
+        }
         let change = match type_bound {
             Some(type_bound) => SchemaChange::AddColumnBounded {
                 column,
@@ -1924,20 +1945,32 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // FCW 2b: a dropped table — `DROP TABLE`, or the old table of a `TRUNCATE` — must have
-        // had no commit after `read_ts`: dropping it would discard rows another transaction
-        // committed after this snapshot (first committer wins, ADR-0017).
+        // FCW 2b: a dropped table (`DROP TABLE`/`TRUNCATE`) or a table receiving a `NOT NULL`
+        // column without a `DEFAULT` (validated empty at `read_ts`) must have had no commit after
+        // `read_ts` (first committer wins, ADR-0017).
         for op in &staged.ops {
-            if let CatalogChange::DropTable { table: t } = op
+            let needs_unmutated = match op {
+                CatalogChange::DropTable { table: t } => Some(*t),
+                CatalogChange::AlterTable {
+                    table: t,
+                    change:
+                        SchemaChange::AddColumn { column, default }
+                        | SchemaChange::AddColumnBounded {
+                            column, default, ..
+                        },
+                } if !column.nullable && *default == Value::Null => Some(*t),
+                _ => None,
+            };
+            if let Some(t) = needs_unmutated
                 && t.get() < staged.base_table_count
-                && (section.catalog.last_mutation(*t) > self.snapshot.read_ts
+                && (section.catalog.last_mutation(t) > self.snapshot.read_ts
                     || section
                         .conflicts
-                        .table_bulk_loaded_after(*t, self.snapshot.read_ts))
+                        .table_bulk_loaded_after(t, self.snapshot.read_ts))
             {
                 return (
                     Err(Error::WriteConflict {
-                        table: *t,
+                        table: t,
                         target: ConflictTarget::Row(RowId::new(0)),
                     }),
                     Some(trace),

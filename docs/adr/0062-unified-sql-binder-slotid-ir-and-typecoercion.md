@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc, ISS-jazp, ISS-g946]
+issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc, ISS-jazp, ISS-g946, ISS-208r]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -133,4 +133,14 @@ WHEN ...`, and `expr IN (SELECT ...)`):
 - **Catalog special case deleted:** The `pg_catalog`-only OID literal rewrite (`oid_slots`,
   `CatalogLookup::oid_column`, `is_catalog_oid_col`) is removed; `pg_catalog` OID comparisons now
   work through the same general rule.
+
+### 2026-12-20, ISS-208r
+
+Clarified the `Alternatives considered` note on mixed `Int64`/`Float64` comparisons (`DIFF-21`,
+`keep`): PostgreSQL promotes `int8` to `float8` in `int8 = float8` (so
+`9007199254740993 = 9007199254740992.0::float8` evaluates to `true` in PostgreSQL, whereas
+`9007199254740993 = 9007199254740992.0` compares against `numeric` and evaluates to `false`).
+RizzDB intentionally keeps exact mathematical comparison via `sql_cmp_mixed` across `Int64` and
+`Float64` above $2^{53}$ (`9007199254740993 = 9007199254740992.0::float8` evaluates to `false`),
+avoiding silent precision loss in mixed numeric predicates.
 

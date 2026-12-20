@@ -187,8 +187,8 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "test_limit_offset_in_unions_from_alias": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
             "test_limit_offset_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
             "test_order_by_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch ORDER BY)",
-            "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 6, ADR-0026)",
-            "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 6, ADR-0026)",
+            "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
+            "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
         }
         deselect_expr = " and ".join(f"not {expr}" for expr in deselect_reasons)
         dburi = f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb"

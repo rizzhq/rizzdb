@@ -4,7 +4,6 @@
 
 -- @skip[non-goal:cursor]: DECLARE CURSOR / FETCH / HOLD cursors across transactions
 -- @skip[non-goal:two-phase-commit]: PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED
--- @skip[non-goal:transactional-ddl]: CREATE/DROP TABLE inside mixed DML explicit BEGIN transactions (ADR-0058)
 -- @skip[non-goal:plpgsql]: DO blocks and PL/pgSQL exception handlers
 
 DROP TABLE IF EXISTS pg_xact_tbl;

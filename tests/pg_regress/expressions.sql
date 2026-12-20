@@ -2,9 +2,8 @@
 -- Covers operator precedence, BETWEEN/NOT BETWEEN, IN/NOT IN with NULLs, IS [NOT] DISTINCT FROM,
 -- nested expressions, and cast chains.
 
--- @skip[non-goal:pg-internal-funcs]: CURRENT_CATALOG/CURRENT_ROLE/SESSION_USER/CURRENT_USER, pg_typeof, regclass
+-- @skip[non-goal:pg-internal-funcs]: CURRENT_CATALOG/CURRENT_ROLE/SESSION_USER/CURRENT_USER
 -- @skip[planned:ISS-bkqg]: ARRAY[...] constructors, ANY(ARRAY[...]), row constructors (a, b) = (c, d)
--- @skip[non-goal:pg-escape-string-syntax]: E'...' escape string literals
 
 -- Operator precedence & parenthesization
 SELECT 1 + 2 * 3, (1 + 2) * 3, -2 * 3 + 4, 10 - 3 - 2;
@@ -92,7 +91,20 @@ SELECT '10' = '10', '5' BETWEEN 1 AND 10, '10' IN (5, 10);
 SELECT id FROM pg_expr_tbl WHERE a = 'not_a_number';
 -- @sqlstate
 SELECT id FROM pg_expr_tbl WHERE false AND a = 'not_a_number';
+-- @sqlstate
 SELECT id FROM pg_expr_tbl WHERE a = s;
+-- @sqlstate
 SELECT id FROM pg_expr_tbl WHERE a = '10'::text;
+
+-- PostgreSQL 16+ radix integer literals, underscore digit separators, and E'...' escape strings
+SELECT 0x10, 0XFF, 0x1_000, 0o77, 0O1_0, 0b1010, 0B1111_0000, 1_000_000, 1_000.50_0, 1_0e1_0;
+SELECT pg_typeof(0x10), pg_typeof(0x1_0000_0000);
+SELECT E'a\nb\tc\rd\\e\'f\b\f\x41\101\u0042\U00000043', e'hello\nworld', E'it''s';
+-- @sqlstate
+SELECT 0x;
+-- @sqlstate
+SELECT 0b102;
+-- @sqlstate
+SELECT 1__0;
 
 DROP TABLE pg_expr_tbl;
