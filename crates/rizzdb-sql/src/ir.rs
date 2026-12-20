@@ -26,6 +26,10 @@ pub enum JoinKind {
     Inner,
     /// Left outer join.
     Left,
+    /// Right outer join.
+    Right,
+    /// Full outer join.
+    Full,
     /// Left semi-join (left rows that match at least one right row).
     Semi,
     /// Left anti-join (left rows that match no right row).
@@ -37,6 +41,8 @@ impl std::fmt::Display for JoinKind {
         match self {
             Self::Inner => f.write_str("Inner"),
             Self::Left => f.write_str("Left"),
+            Self::Right => f.write_str("Right"),
+            Self::Full => f.write_str("Full"),
             Self::Semi => f.write_str("Semi"),
             Self::Anti => f.write_str("Anti"),
         }
@@ -157,9 +163,38 @@ pub struct ScopeEntry {
     pub name: String,
     /// Integer slot coordinate and static type.
     pub binding: ColumnBinding,
-    /// `true` for the right-hand common column of a `NATURAL JOIN`, hidden from `SELECT *` and
+    /// `true` for the shadowed side of a `NATURAL JOIN` common column, hidden from `SELECT *` and
     /// unqualified column lookups (still reachable when table-qualified).
     pub natural_shadow: bool,
+    /// Extra common-column bindings merged via `COALESCE` for unqualified and `*` references to a
+    /// `NATURAL FULL JOIN` common column.
+    pub coalesce_with: Vec<ColumnBinding>,
+}
+
+impl ScopeEntry {
+    /// Builds the typed expression for this entry at lexical `depth` (`COALESCE` when merged by a
+    /// `NATURAL FULL JOIN`, otherwise a direct column reference).
+    #[must_use]
+    pub fn to_expr(&self, depth: u16) -> TypedExpr {
+        let mut first = self.binding;
+        first.depth = depth;
+        if self.coalesce_with.is_empty() {
+            return TypedExpr::Column(first);
+        }
+        let mut args = Vec::with_capacity(1 + self.coalesce_with.len());
+        args.push(TypedExpr::Column(first));
+        for &b in &self.coalesce_with {
+            let mut b = b;
+            b.depth = depth;
+            args.push(TypedExpr::Column(b));
+        }
+        let ty = ExprType::Known(self.binding.data_type);
+        TypedExpr::Func {
+            name: "COALESCE".to_owned(),
+            args,
+            ty,
+        }
+    }
 }
 
 /// Lexical scope frame mapping `[table.]column` names to [`ColumnBinding`] slots.
@@ -202,6 +237,7 @@ impl BindScope {
                     data_type: *dt,
                 },
                 natural_shadow: false,
+                coalesce_with: Vec::new(),
             })
             .collect();
         let star_order = (0..entries.len()).collect();
@@ -228,6 +264,7 @@ impl BindScope {
                     data_type: col.data_type,
                 },
                 natural_shadow: false,
+                coalesce_with: Vec::new(),
             })
             .collect();
         let star_order = (0..entries.len()).collect();
@@ -243,13 +280,18 @@ impl BindScope {
     /// Returns `Ok(Some(binding))` on an unambiguous match, `Ok(None)` when absent, and
     /// `Err(Error::InvalidQuery)` when multiple columns match.
     pub fn resolve_local(&self, r: &ColRef) -> Result<Option<ColumnBinding>> {
+        Ok(self.resolve_local_entry(r)?.map(|e| e.binding))
+    }
+
+    /// Resolves `r` within this single scope frame and returns the matched [`ScopeEntry`].
+    pub fn resolve_local_entry(&self, r: &ColRef) -> Result<Option<&ScopeEntry>> {
         let found = resolve_in(
             self.entries
                 .iter()
                 .map(|e| (e.name.as_str(), e.qualifier.as_deref(), e.natural_shadow)),
             r,
         )?;
-        Ok(found.map(|i| self.entries[i].binding))
+        Ok(found.map(|i| &self.entries[i]))
     }
 
     /// Returns the `(name, DataType)` output schema for all slots in this scope.
@@ -368,11 +410,25 @@ impl BindScope {
     }
 
     /// Ends a join after its `ON` condition was bound (the right-hand columns are visible to
-    /// `ON`): a `SEMI` or `ANTI` join keeps only the left columns.
+    /// `ON`): a `SEMI` or `ANTI` join keeps only the left columns; a `NATURAL RIGHT JOIN` exposes
+    /// the right common column; a `NATURAL FULL JOIN` merges common columns via `COALESCE`.
     pub fn close_join(&mut self, kind: crate::JoinKind, item: &JoinedItem) {
         if matches!(kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
             self.entries.truncate(item.slots.start);
             self.star_order.retain(|&s| s < item.slots.start);
+        } else if kind == crate::JoinKind::Right && !item.natural_pairs.is_empty() {
+            for &(l, r) in &item.natural_pairs {
+                self.entries[l].natural_shadow = true;
+                self.entries[r].natural_shadow = false;
+                if let Some(pos) = self.star_order.iter().position(|&s| s == l) {
+                    self.star_order[pos] = r;
+                }
+            }
+        } else if kind == crate::JoinKind::Full && !item.natural_pairs.is_empty() {
+            for &(l, r) in &item.natural_pairs {
+                let rb = self.entries[r].binding;
+                self.entries[l].coalesce_with.push(rb);
+            }
         }
     }
 
@@ -412,6 +468,7 @@ impl BindScope {
                     data_type: dt,
                 },
                 natural_shadow: shadow(i),
+                coalesce_with: Vec::new(),
             });
         }
         Ok(start..self.entries.len())
@@ -1241,12 +1298,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     /// A column reference; `json_col.key` where no item is named `json_col` is the key's text.
     #[inline(never)]
     fn bind_column(&mut self, col: &ColRef, params: &mut [Option<DataType>]) -> Result<TypedExpr> {
-        match self.resolve_col(col) {
-            Ok(Some(b)) => Ok(TypedExpr::Column(b)),
+        match self.resolve_col_expr(col) {
+            Ok(Some(e)) => Ok(e),
             Ok(None) | Err(Error::UnknownColumnName { .. }) => match self.json_dot_path(col)? {
                 Some(call) => self.bind_expr_inner(&call, params),
-                None => Ok(match self.resolve_col(col)? {
-                    Some(b) => TypedExpr::Column(b),
+                None => Ok(match self.resolve_col_expr(col)? {
+                    Some(e) => e,
                     None => TypedExpr::UnresolvedColumn(col.clone()),
                 }),
             },
@@ -1307,6 +1364,50 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
         let _ = stack_len;
+        if self.mode == BindMode::Permissive {
+            return Ok(None);
+        }
+        Err(Error::UnknownColumnName {
+            name: match &r.table {
+                Some(t) => format!("{t}.{}", r.column),
+                None => r.column.clone(),
+            },
+        })
+    }
+
+    /// Like [`Self::resolve_col`], returning a `COALESCE` expression for unqualified references
+    /// to common columns merged by a `NATURAL FULL JOIN`.
+    fn resolve_col_expr(&mut self, r: &ColRef) -> Result<Option<TypedExpr>> {
+        for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
+            if let Some(entry) = scope.resolve_local_entry(r)? {
+                let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+                if r.table.is_none() && !entry.coalesce_with.is_empty() {
+                    let expr = entry.to_expr(depth);
+                    if depth > 0
+                        && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                    {
+                        for mut b in std::iter::once(entry.binding)
+                            .chain(entry.coalesce_with.iter().copied())
+                        {
+                            b.depth = depth;
+                            if !outer_refs.contains(&b) {
+                                outer_refs.push(b);
+                            }
+                        }
+                    }
+                    return Ok(Some(expr));
+                }
+                let mut binding = entry.binding;
+                binding.depth = depth;
+                if depth > 0
+                    && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                    && !outer_refs.contains(&binding)
+                {
+                    outer_refs.push(binding);
+                }
+                return Ok(Some(TypedExpr::Column(binding)));
+            }
+        }
         if self.mode == BindMode::Permissive {
             return Ok(None);
         }
@@ -1455,7 +1556,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             check_col_limit(projections.len().saturating_add(1))?;
                             projections.push(BoundProjection {
                                 name: entry.name.clone(),
-                                expr: TypedExpr::Column(entry.binding),
+                                expr: entry.to_expr(0),
                                 data_type: entry.binding.data_type,
                             });
                         }

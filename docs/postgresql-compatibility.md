@@ -60,10 +60,10 @@ matrix tracks what is supported today, what is planned, and what is intentionall
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| `SELECT`, `INNER` (incl. expression-key hash joins and correlated `ON` subqueries) / `LEFT` / `CROSS` / `NATURAL` joins, `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`), `DISTINCT`, parameterized/expression `LIMIT`/`OFFSET`, non-recursive `WITH` CTEs | **Supported** | Vectorized execution with ordered/bitmap/FTS pushdown and Grace hash-join spill |
+| `SELECT`, `INNER` (incl. expression-key hash joins and correlated `ON` subqueries) / `LEFT` / `RIGHT` / `FULL` / `CROSS` / `NATURAL` joins, `GROUP BY`, `HAVING`, `ORDER BY` (`NULLS FIRST/LAST`), `DISTINCT`, parameterized/expression `LIMIT`/`OFFSET`, non-recursive `WITH` CTEs | **Supported** | Vectorized execution with ordered/bitmap/FTS pushdown and Grace hash-join spill |
 | `INSERT ... VALUES` (arbitrary expressions & subqueries), `INSERT ... SELECT`, `UPDATE` (incl. `SET` subqueries & JSON dot paths), `DELETE` | **Supported** | DQE-verified against PostgreSQL 19 |
 | `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE` (`EXCLUDED.*`, `WHERE`, subqueries, `21000`) & `RETURNING` (incl. correlated subqueries) on `INSERT`/`UPDATE`/`DELETE` | **Supported** | Embedded and pgwire |
-| `UNION [ALL]`, scalar/IN/correlated & uncorrelated `EXISTS` subqueries, derived tables | **Supported** | `INTERSECT`/`EXCEPT`, `RIGHT`/`FULL` joins, `LATERAL`, `VIEW`, `WITH RECURSIVE`, and window functions (`OVER`) are planned in `MS-0023` (`ISS-xwph`, `ISS-hxbe`, `ISS-tqcm`) |
+| `UNION [ALL]`, scalar/IN/correlated & uncorrelated `EXISTS` subqueries (`SELECT`/`WHERE`/`HAVING`), derived tables | **Supported** | `INTERSECT`/`EXCEPT`, `VIEW`, `WITH RECURSIVE`, window functions (`OVER`), and `LATERAL` are planned in `MS-0023` (`ISS-hxbe`, `ISS-tqcm`, `ISS-bkqg`) |
 | Virtual `pg_catalog` & `information_schema` overlay, `::regclass`, `to_regtype`, `to_regclass`, `pg_typeof`, `psql \dt`/`\dn`/`\di`/`\d` | **Supported** | Snapshot-derived, zero storage overhead ([ADR-0057](adr/0057-virtual-pg-catalog-and-information-schema-views.md)) |
 | Multiple user schemas (`CREATE SCHEMA`) | **Planned / Backlog** | `public`, `pg_catalog`, and `information_schema` supported today; `CREATE SCHEMA` tracked in `ISS-6bgk` |
 

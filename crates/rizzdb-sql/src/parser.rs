@@ -878,9 +878,9 @@ impl<'a> Parser<'a> {
         matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
     }
 
-    /// Whether the next token starts a join clause (`[NATURAL] [INNER|LEFT|CROSS] JOIN`).
+    /// Whether the next token starts a join clause (`[NATURAL] [INNER|LEFT|RIGHT|FULL|CROSS] JOIN`).
     fn peek_join_keyword(&self) -> bool {
-        ["NATURAL", "INNER", "JOIN", "LEFT", "CROSS"]
+        ["NATURAL", "INNER", "JOIN", "LEFT", "RIGHT", "FULL", "CROSS"]
             .iter()
             .any(|kw| self.is_kw(kw))
     }
@@ -1401,6 +1401,14 @@ impl<'a> Parser<'a> {
                         self.expect_kw("JOIN")?;
                         Some(JoinKind::Left)
                     }
+                } else if self.eat_kw("RIGHT") {
+                    let _ = self.eat_kw("OUTER");
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Right)
+                } else if self.eat_kw("FULL") {
+                    let _ = self.eat_kw("OUTER");
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Full)
                 } else if self.eat_kw("CROSS") {
                     if natural {
                         return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
@@ -1424,6 +1432,9 @@ impl<'a> Parser<'a> {
                     }
                     Some(self.parse_expr()?)
                 } else {
+                    if !natural && matches!(kind, JoinKind::Right | JoinKind::Full) {
+                        return Err(self.err("RIGHT/FULL OUTER JOIN requires an ON clause"));
+                    }
                     None
                 };
                 joins.push(JoinClause {

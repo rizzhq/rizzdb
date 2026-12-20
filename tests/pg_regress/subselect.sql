@@ -1,9 +1,9 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/subselect.sql
 -- Covers scalar subqueries, IN / NOT IN subqueries (including NULL 3VL semantics),
--- uncorrelated EXISTS / NOT EXISTS, derived tables in FROM, and nested subqueries.
+-- correlated & uncorrelated EXISTS / NOT EXISTS / scalar subqueries in SELECT, WHERE, and HAVING,
+-- derived tables in FROM, and nested subqueries.
 
--- @skip[planned:ISS-xwph]: correlated scalar/EXISTS subqueries referencing outer columns and LATERAL subqueries
--- @skip[planned:ISS-bkqg]: ARRAY(SELECT ...) subqueries and ANY/ALL with arbitrary comparison operators
+-- @skip[planned:ISS-bkqg]: LATERAL subqueries, ARRAY(SELECT ...) subqueries, and ANY/ALL with arbitrary comparison operators
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) subplan / initplan plan checks
 
 -- @include _test_setup.sql
@@ -47,6 +47,77 @@ SELECT id, v FROM pg_sub_a WHERE EXISTS (SELECT 1 FROM pg_sub_b WHERE v = 20) OR
 SELECT id, v FROM pg_sub_a WHERE EXISTS (SELECT 1 FROM pg_sub_b WHERE v = 999) ORDER BY id;
 SELECT id, v FROM pg_sub_a WHERE NOT EXISTS (SELECT 1 FROM pg_sub_b WHERE v = 999) ORDER BY id;
 SELECT id, v FROM pg_sub_a WHERE NOT EXISTS (SELECT 1 FROM pg_sub_b WHERE v IS NULL) ORDER BY id;
+
+-- Correlated EXISTS / NOT EXISTS in WHERE (including NULL key handling & non-equi predicates)
+SELECT a.id, a.v
+  FROM pg_sub_a a
+  WHERE EXISTS (SELECT 1 FROM pg_sub_b b WHERE b.v = a.v)
+  ORDER BY a.id;
+
+SELECT a.id, a.v
+  FROM pg_sub_a a
+  WHERE NOT EXISTS (SELECT 1 FROM pg_sub_b b WHERE b.v = a.v)
+  ORDER BY a.id;
+
+SELECT a.id, a.v
+  FROM pg_sub_a a
+  WHERE EXISTS (SELECT 1 FROM pg_sub_b b WHERE b.v < a.v)
+  ORDER BY a.id;
+
+-- Correlated scalar subquery in SELECT (matched, empty -> NULL, aggregate -> 0/NULL)
+SELECT a.id, a.v,
+       (SELECT COUNT(*) FROM pg_sub_b b WHERE b.v = a.v) AS eq_cnt,
+       (SELECT MAX(b.id) FROM pg_sub_b b WHERE b.v = a.v) AS max_bid,
+       (SELECT b.id FROM pg_sub_b b WHERE b.v = a.v) AS exact_bid
+  FROM pg_sub_a a
+  ORDER BY a.id;
+
+-- Correlated scalar subquery in SELECT returning >1 row must fail with SQLSTATE 21000
+-- @sqlstate
+SELECT a.id, (SELECT b.id FROM pg_sub_b b WHERE b.id >= a.id) FROM pg_sub_a a ORDER BY a.id;
+
+-- Correlated scalar subquery in WHERE (with aggregates and NULL handling)
+SELECT a.id, a.v
+  FROM pg_sub_a a
+  WHERE a.v >= COALESCE((SELECT MAX(b.v) FROM pg_sub_b b WHERE b.id <= a.id), 0)
+  ORDER BY a.id;
+
+SELECT unique1, four
+  FROM onek o
+  WHERE unique1 = (SELECT MAX(i.unique1) FROM onek i WHERE i.four = o.four)
+  ORDER BY four;
+
+-- Correlated subqueries in HAVING and SELECT with GROUP BY (mixing aggregates and correlated scalar/EXISTS)
+SELECT o.four,
+       COUNT(*) AS cnt,
+       SUM(o.unique1) + COALESCE((SELECT MIN(i.unique1) FROM onek i WHERE i.four = o.four), 0) AS adj_sum
+  FROM onek o
+  GROUP BY o.four
+  HAVING SUM(o.unique1) > (SELECT AVG(i.unique1) * 5 FROM onek i WHERE i.four = o.four)
+  ORDER BY o.four;
+
+SELECT o.four, COUNT(*) AS cnt
+  FROM onek o
+  GROUP BY o.four
+  HAVING EXISTS (SELECT 1 FROM onek i WHERE i.four = o.four AND i.unique1 > 15)
+  ORDER BY o.four;
+
+-- Combined correlated WHERE + GROUP BY + correlated HAVING & SELECT
+SELECT o.four,
+       COUNT(*) AS cnt,
+       (SELECT MAX(i.unique1) FROM onek i WHERE i.four = o.four) AS max_u1
+  FROM onek o
+  WHERE EXISTS (SELECT 1 FROM onek i WHERE i.four = o.four AND i.unique1 < o.unique1)
+  GROUP BY o.four
+  HAVING COUNT(*) >= (SELECT COUNT(*) / 2 FROM onek i WHERE i.four = o.four)
+  ORDER BY o.four;
+
+-- Correlated subquery in SELECT with EXISTS / NOT EXISTS boolean output
+SELECT a.id,
+       EXISTS (SELECT 1 FROM pg_sub_b b WHERE b.v = a.v) AS has_match,
+       NOT EXISTS (SELECT 1 FROM pg_sub_b b WHERE b.v = a.v) AS no_match
+  FROM pg_sub_a a
+  ORDER BY a.id;
 
 -- Scalar subquery in WHERE comparison
 SELECT unique1, four FROM onek

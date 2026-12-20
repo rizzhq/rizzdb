@@ -1152,8 +1152,10 @@ fn split_correlated(
             .chain(s.offset_expr.iter())
             .any(has_correlated)
         || s.joins.iter().any(|j| {
-            matches!(j.kind, JoinKind::Semi | JoinKind::Anti)
-                && j.on.as_ref().is_some_and(has_correlated)
+            matches!(
+                j.kind,
+                JoinKind::Semi | JoinKind::Anti | JoinKind::Right | JoinKind::Full
+            ) && j.on.as_ref().is_some_and(has_correlated)
         })
     {
         return None;
@@ -1280,11 +1282,75 @@ fn split_correlated(
             BoundOrderTarget::OutputSlot(_) => false,
         });
     if (in_select || in_having) && aggregates && per_group {
-        return if pulled_row_filter {
-            None
-        } else {
-            split_aggregate(s, columns)
-        };
+        if !pulled_row_filter {
+            return split_aggregate(s, columns);
+        }
+        if !ok || pulled.is_empty() {
+            return None;
+        }
+        // Isolate the correlated row-level `WHERE` (and `INNER JOIN ON`) into a derived table so
+        // the outer aggregating query sees plain filtered rows and can then run `split_aggregate`.
+        let base_projections: Vec<BoundProjection> = types
+            .iter()
+            .enumerate()
+            .map(|(i, &data_type)| BoundProjection {
+                name: format!("c{i}"),
+                expr: TypedExpr::Column(ColumnBinding {
+                    scope: ScopeId(0),
+                    slot: SlotId(i),
+                    depth: 0,
+                    data_type,
+                }),
+                data_type,
+            })
+            .collect();
+        let base_columns: Vec<(String, DataType)> = base_projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect();
+        let mut s0_projections = base_projections.clone();
+        for (e, data_type) in pulled {
+            s0_projections.push(BoundProjection {
+                name: format!("c{}", s0_projections.len()),
+                expr: e,
+                data_type,
+            });
+        }
+        let s0_columns: Vec<(String, DataType)> = s0_projections
+            .iter()
+            .map(|p| (p.name.clone(), p.data_type))
+            .collect();
+        s0.filter = rizzdb_sql::combine_typed_conjuncts(inner);
+        s0.group_by.clear();
+        s0.having = None;
+        s0.projections = s0_projections;
+        s0.order_by.clear();
+        s0.limit = None;
+        s0.offset = None;
+        s0.limit_expr = None;
+        s0.offset_expr = None;
+        s0.distinct = false;
+        s0.wildcard = false;
+        s0.output_schema = s0_columns.clone();
+
+        let mut s_mid = s0.clone();
+        s_mid.from = Some(BoundFrom::Subquery {
+            query: Box::new(s0),
+            qualifier: "\u{0}apply".into(),
+            columns: s0_columns,
+        });
+        s_mid.joins.clear();
+        s_mid.filter = s1.filter.take();
+        s_mid.projections = base_projections;
+        s_mid.output_schema = base_columns.clone();
+
+        s1.from = Some(BoundFrom::Subquery {
+            query: Box::new(s_mid),
+            qualifier: "\u{0}wfilt".into(),
+            columns: base_columns,
+        });
+        s1.joins.clear();
+        return Some((s1, columns.to_vec()));
     }
     for p in &mut s1.projections {
         pull(&mut p.expr, &mut ok);
@@ -1348,7 +1414,6 @@ fn split_correlated(
 
 /// `s`, which aggregates, as its aggregation (a derived table of its other outputs and the
 /// grouped columns its correlated subqueries read) followed by the subqueries over its rows.
-/// Each correlated subquery is a whole select-list or `ORDER BY` item.
 fn split_aggregate(
     s: &BoundSelect,
     columns: &[(String, DataType)],
@@ -1382,7 +1447,10 @@ fn split_aggregate(
     };
     let mut carried: Vec<(usize, usize)> = Vec::new();
     // `e` with its reads of the statement's grouped columns read from the aggregation.
-    let mut rebind = |agg: &mut BoundSelect, e: &TypedExpr| -> Option<TypedExpr> {
+    let rebind_subquery = |agg: &mut BoundSelect,
+                           carried: &mut Vec<(usize, usize)>,
+                           e: &TypedExpr|
+     -> Option<TypedExpr> {
         let mut e = e.clone();
         let body = subquery_mut(&mut e)?;
         let mut reads = Vec::new();
@@ -1413,7 +1481,7 @@ fn split_aggregate(
             carried.push((slot, at));
         }
         visit_at(body, 0, &mut |q, n| {
-            for_each_expr_mut(q, &mut |x| move_slots(x, n + 1, &carried));
+            for_each_expr_mut(q, &mut |x| move_slots(x, n + 1, carried));
             q.outer_refs.iter_mut().for_each(|b| {
                 if b.depth == n + 1
                     && let Some(&(_, at)) = carried.iter().find(|&&(s, _)| s == b.slot.0)
@@ -1424,22 +1492,30 @@ fn split_aggregate(
         });
         Some(e)
     };
-    // `HAVING` conjuncts with a correlated subquery filter the aggregation's rows when the
-    // subqueries are all they read.
+    let rebind_expr =
+        |agg: &mut BoundSelect, carried: &mut Vec<(usize, usize)>, e: &mut TypedExpr| -> bool {
+            let mut ok = true;
+            rebind_group_expr(
+                e,
+                agg,
+                carried,
+                &|agg, carried, sub| rebind_subquery(agg, carried, sub),
+                &mut ok,
+            );
+            ok
+        };
+    // `HAVING` conjuncts with a correlated subquery filter the aggregation's rows.
     let mut having = Vec::new();
     let mut after = Vec::new();
     if let Some(h) = agg.having.take() {
         let mut parts = Vec::new();
         crate::decorrelate::conjuncts(h, &mut parts);
-        for c in parts {
+        for mut c in parts {
             if !has_correlated(&c) {
                 having.push(c);
                 continue;
             }
-            let mut c = c;
-            let mut ok = true;
-            rebind_in(&mut c, &mut |e| rebind(&mut agg, e), &mut ok);
-            if !ok {
+            if !rebind_expr(&mut agg, &mut carried, &mut c) {
                 return None;
             }
             after.push(c);
@@ -1448,12 +1524,26 @@ fn split_aggregate(
     agg.having = rizzdb_sql::combine_typed_conjuncts(having);
     let mut projections = Vec::with_capacity(s.projections.len());
     for p in &s.projections {
-        let expr = if is_correlated(&p.expr) {
-            rebind(&mut agg, &p.expr)?
-        } else if has_correlated(&p.expr) {
-            return None;
+        let expr = if has_correlated(&p.expr) {
+            let mut e = p.expr.clone();
+            if !rebind_expr(&mut agg, &mut carried, &mut e) {
+                return None;
+            }
+            e
+        } else if let TypedExpr::Column(b) = &p.expr
+            && b.depth == 0
+            && let Some(&(_, at)) = carried.iter().find(|&&(slot, _)| slot == b.slot.0)
+        {
+            column(at, p.data_type)
         } else {
-            carry(&mut agg, p.expr.clone(), p.data_type)
+            let at = agg.projections.len();
+            let c = carry(&mut agg, p.expr.clone(), p.data_type);
+            if let TypedExpr::Column(b) = &p.expr
+                && b.depth == 0
+            {
+                carried.push((b.slot.0, at));
+            }
+            c
         };
         projections.push(BoundProjection {
             name: p.name.clone(),
@@ -1465,10 +1555,13 @@ fn split_aggregate(
     for o in &s.order_by {
         let target = match &o.target {
             BoundOrderTarget::OutputSlot(k) => BoundOrderTarget::OutputSlot(*k),
-            BoundOrderTarget::Expr(e) if is_correlated(e) => {
-                BoundOrderTarget::Expr(rebind(&mut agg, e)?)
+            BoundOrderTarget::Expr(e) if has_correlated(e) => {
+                let mut e = e.clone();
+                if !rebind_expr(&mut agg, &mut carried, &mut e) {
+                    return None;
+                }
+                BoundOrderTarget::Expr(e)
             }
-            BoundOrderTarget::Expr(e) if has_correlated(e) => return None,
             BoundOrderTarget::Expr(e) => {
                 let data_type = e.data_type().unwrap_or(DataType::Int64);
                 BoundOrderTarget::Expr(carry(&mut agg, e.clone(), data_type))
@@ -1500,26 +1593,106 @@ fn split_aggregate(
     Some((s2, columns.to_vec()))
 }
 
-/// `e` with each correlated subquery replaced by `f`'s; clears `ok` when `e` reads a column or
-/// aggregates outside them, or `f` fails.
-fn rebind_in(e: &mut TypedExpr, f: &mut dyn FnMut(&TypedExpr) -> Option<TypedExpr>, ok: &mut bool) {
+/// Whether `e` reads any current-scope column (`depth == 0`) or aggregate expression.
+fn reads_group_state(e: &TypedExpr) -> bool {
+    let mut found = false;
+    crate::select::walk(e, |n| match n {
+        TypedExpr::Column(b) if b.depth == 0 => found = true,
+        TypedExpr::Agg { .. } => found = true,
+        TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => found = true,
+        _ => {}
+    });
+    found
+}
+
+/// Rewrites `e` to run over the output of `agg`: correlated subqueries are rebound to `agg`'s
+/// carried group columns, and non-correlated subexpressions reading `depth == 0` columns or
+/// aggregates are carried out of `agg`.
+fn rebind_group_expr<F>(
+    e: &mut TypedExpr,
+    agg: &mut BoundSelect,
+    carried: &mut Vec<(usize, usize)>,
+    rebind_sub: &F,
+    ok: &mut bool,
+) where
+    F: Fn(&mut BoundSelect, &mut Vec<(usize, usize)>, &TypedExpr) -> Option<TypedExpr>,
+{
+    if !*ok {
+        return;
+    }
     if is_correlated(e) {
-        match f(e) {
+        match rebind_sub(agg, carried, e) {
             Some(r) => *e = r,
             None => *ok = false,
         }
         return;
     }
+    if !has_correlated(e) {
+        if !reads_group_state(e) {
+            return;
+        }
+        if let TypedExpr::Column(b) = e
+            && b.depth == 0
+        {
+            let (slot, dt) = (b.slot.0, b.data_type);
+            if let Some(&(_, at)) = carried.iter().find(|&&(s, _)| s == slot) {
+                *e = TypedExpr::Column(ColumnBinding {
+                    scope: ScopeId(0),
+                    slot: SlotId(at),
+                    depth: 0,
+                    data_type: dt,
+                });
+                return;
+            }
+            let at = agg.projections.len();
+            agg.projections.push(BoundProjection {
+                name: format!("c{at}"),
+                expr: e.clone(),
+                data_type: dt,
+            });
+            carried.push((slot, at));
+            *e = TypedExpr::Column(ColumnBinding {
+                scope: ScopeId(0),
+                slot: SlotId(at),
+                depth: 0,
+                data_type: dt,
+            });
+            return;
+        }
+        let Some(dt) = e.data_type() else {
+            *ok = false;
+            return;
+        };
+        let at = agg.projections.len();
+        agg.projections.push(BoundProjection {
+            name: format!("c{at}"),
+            expr: e.clone(),
+            data_type: dt,
+        });
+        *e = TypedExpr::Column(ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(at),
+            depth: 0,
+            data_type: dt,
+        });
+        return;
+    }
     match e {
-        TypedExpr::Column(_) | TypedExpr::Agg { .. } => *ok = false,
-        TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => *ok = false,
+        TypedExpr::Agg { .. } => {
+            *ok = false;
+            return;
+        }
+        TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name) => {
+            *ok = false;
+            return;
+        }
         _ => {}
     }
     if subquery_of(e).is_some() {
         *ok = false;
         return;
     }
-    e.for_each_child_mut(|c| rebind_in(c, f, ok));
+    e.for_each_child_mut(|c| rebind_group_expr(c, agg, carried, rebind_sub, ok));
 }
 
 /// `e` with each read at `depth` of a carried slot read from its aggregation column.

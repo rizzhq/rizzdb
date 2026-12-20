@@ -338,6 +338,8 @@ fn hash_join_spills_inner_and_left() {
     for sql in [
         "SELECT l.id, r.id, l.pad, r.pad FROM l INNER JOIN r ON l.k = r.k AND l.score <= r.score",
         "SELECT l.id, r.id, r.pad FROM l LEFT JOIN r ON l.k = r.k AND l.score = r.score",
+        "SELECT l.id, r.id, r.pad FROM l RIGHT JOIN r ON l.k = r.k AND l.score = r.score",
+        "SELECT l.id, r.id, l.pad, r.pad FROM l FULL OUTER JOIN r ON l.k = r.k AND l.score = r.score",
         "SELECT l.id, r.id, r.pad FROM l INNER JOIN r ON l.k = r.k + 1",
     ] {
         let mut expected = query_rows(&engine, sql);
@@ -411,6 +413,8 @@ fn hash_join_spills_skewed_single_key_bnl() {
     for sql in [
         "SELECT sk_l.id, sk_r.id, sk_l.pad, sk_r.pad FROM sk_l INNER JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
         "SELECT sk_l.id, sk_r.id, sk_r.pad FROM sk_l LEFT JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
+        "SELECT sk_l.id, sk_r.id, sk_r.pad FROM (SELECT * FROM sk_l WHERE id < 40) sk_l RIGHT JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v",
+        "SELECT sk_l.id, sk_r.id, sk_r.pad FROM (SELECT * FROM sk_l WHERE id < 40) sk_l FULL OUTER JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v",
         "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) = LENGTH(sk_l.pad))",
         "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND NOT EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) = LENGTH(sk_l.pad))",
     ] {
