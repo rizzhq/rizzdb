@@ -18,6 +18,8 @@ on:
       - "rust-toolchain.toml"
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
+      # Embedded via `include_str!` in `rizzdb-server::sqlstate_doc_parity`.
+      - "docs/postgresql-compatibility.md"
       # The scripts `compat-smoke` runs.
       - "scripts/compat-smoke.py"
       - "scripts/verify-pg-compat.py"

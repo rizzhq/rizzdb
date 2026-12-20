@@ -59,7 +59,7 @@ const SMOKE_POOL_BYTES: usize = 1536 * 1024;
 const SMOKE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const SMOKE_FAT_ROWS: usize = 24;
 const SMOKE_FAT_BYTES: usize = 512 * 1024;
-const SMOKE_WIDE_CASES: &str = "0,1,2";
+const SMOKE_WIDE_CASES: &str = "0,1,2,6";
 
 const CHILD_VAR: &str = "RIZZDB_RESOURCE_CHILD";
 const CASE_VAR: &str = "RIZZDB_RESOURCE_CASE";
@@ -146,6 +146,20 @@ fn pinned(idx: usize) -> Option<Case> {
             Case {
                 class: Class::DerivedTables,
                 sql: format!("SELECT max(x) FROM ({sql}) e"),
+                dml: false,
+            }
+        }
+        6 => {
+            let mut list = String::with_capacity(12_000);
+            for i in 0..2_000usize {
+                if i > 0 {
+                    list.push(',');
+                }
+                let _ = write!(list, "{i}");
+            }
+            Case {
+                class: Class::DeepExpressions,
+                sql: format!("SELECT count(*) FROM t WHERE k IN ({list})"),
                 dml: false,
             }
         }
@@ -560,6 +574,15 @@ fn fixture(dir: &std::path::Path, storage: StorageKind, smoke: bool) -> Database
             let sql = format!("INSERT INTO fat VALUES ({id}, repeat('{letter}', {fat_bytes}))");
             conn.execute(&sql).expect("insert fat");
         }
+        let mut values = String::new();
+        for id in 0..200usize {
+            if id > 0 {
+                values.push_str(", ");
+            }
+            let _ = write!(values, "({id}, {}, 'row-{id}-{}')", id % 97, id % 13);
+        }
+        conn.execute(&format!("INSERT INTO t VALUES {values}"))
+            .expect("insert smoke t");
         conn.commit().expect("commit smoke load");
     } else {
         for id in 0..fat_rows {

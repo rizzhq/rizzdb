@@ -625,7 +625,11 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
         std::fs::remove_file(f.path()).unwrap();
     }
     {
-        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        let cfg = DatabaseConfig {
+            workers: 0,
+            ..DatabaseConfig::embedded()
+        };
+        let db = Database::open_with(dir.path(), cfg).unwrap();
         let r = db.fts_search("idx_art_fts", "wifi", 10).unwrap();
         assert_eq!(r.total_hits, 1);
         assert_eq!(r.rows.row(0).get_i64("id").unwrap(), Some(3));

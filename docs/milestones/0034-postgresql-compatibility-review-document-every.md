@@ -1,8 +1,9 @@
 ---
 id: MS-0034
 title: "PostgreSQL compatibility review: document every difference and decide whether it is a good choice"
-status: in-review
+status: done
 created: 2026-12-14
+closed: 2026-12-20
 ---
 
 # MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice

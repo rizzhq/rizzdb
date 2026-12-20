@@ -1238,13 +1238,37 @@ def run_psycopg(server_bin: Path) -> SuiteResult:
     return res
 
 
+def default_server_bin(root: Path = ROOT) -> Path:
+    for rel in ("target/debug/rizzdb-server", "target/release/rizzdb-server"):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return root / "target" / "release" / "rizzdb-server"
+
+
+def build_debug_server() -> Path | None:
+    """Build debug `rizzdb-server` so local runs never test a stale binary."""
+    cmd = ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"]
+    print(f"verify-orm-compat: building rizzdb-server: {' '.join(cmd)}", file=sys.stderr)
+    res = subprocess.run(cmd, cwd=ROOT, check=False)
+    if res.returncode != 0:
+        print("verify-orm-compat: rizzdb-server build failed", file=sys.stderr)
+        return None
+    return ROOT / "target" / "debug" / "rizzdb-server"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--server-bin",
         type=Path,
-        default=ROOT / "target" / "release" / "rizzdb-server",
-        help="Path to rizzdb-server binary (default: target/release/rizzdb-server)",
+        default=None,
+        help="Path to an existing rizzdb-server binary (skips cargo build)",
+    )
+    parser.add_argument(
+        "--no-build",
+        action="store_true",
+        help="Reuse an existing target/{debug,release}/rizzdb-server without running cargo build",
     )
     parser.add_argument(
         "--only",
@@ -1270,10 +1294,19 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.server_bin is None:
+        if args.no_build:
+            args.server_bin = default_server_bin()
+        else:
+            built = build_debug_server()
+            if built is None:
+                return 2
+            args.server_bin = built
+
     if not args.server_bin.exists():
         print(
             f"error: server binary not found at {args.server_bin} "
-            "(build with: cargo build --release -p rizzdb-server --bin rizzdb-server)",
+            "(build with: cargo build -p rizzdb-server --bin rizzdb-server)",
             file=sys.stderr,
         )
         return 2

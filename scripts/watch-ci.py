@@ -411,6 +411,33 @@ class GhCli:
             return None
         return runs[0] if runs else None
 
+    def active_nightly_for_sha(self, sha: str) -> WorkflowRun | None:
+        """Return an in-progress/queued `nightly.yml` run for `sha`, if one exists."""
+        cmd = self._base(
+            "run",
+            "list",
+            "--workflow",
+            NIGHTLY_WORKFLOW,
+            "--commit",
+            sha,
+        )
+        proc = subprocess.run(
+            [*cmd, "--limit", "5", "--json", RUN_FIELDS],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return None
+        try:
+            runs = parse_runs(json.loads(proc.stdout or "[]"))
+        except json.JSONDecodeError:
+            return None
+        for run in runs:
+            if not run.completed:
+                return run
+        return None
+
     def has_code_run(self, sha: str) -> bool:
         try:
             return any(
@@ -1003,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
                 code, more = watch_commit(parent, gh, args)
                 lines.extend(more)
         if code == 0 and not args.no_nightly:
-            code, more = check_nightly(gh, args.max_log_lines)
+            code, more = check_nightly(gh, args.max_log_lines, sha)
             lines.extend(more)
     stream = sys.stdout if code == 0 else sys.stderr
     for line in lines:
@@ -1011,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
     return code
 
 
-def check_nightly(gh: GhCli, max_log_lines: int) -> tuple[int, list[str]]:
+def check_nightly(gh: GhCli, max_log_lines: int, sha: str | None = None) -> tuple[int, list[str]]:
     run = gh.latest_nightly()
     if run is None:
         return 0, []
@@ -1020,6 +1047,14 @@ def check_nightly(gh: GhCli, max_log_lines: int) -> tuple[int, list[str]]:
     lines = [f"watch-ci: WARNING {where}:", *warnings] if warnings else []
     if not failed:
         return 0, lines
+    if sha is not None and not run.head_sha.startswith(sha[:7]):
+        active = gh.active_nightly_for_sha(sha)
+        if active is not None:
+            lines.append(
+                f"watch-ci: NOTE {where} failed, but newer {NIGHTLY_WORKFLOW} "
+                f"(id={active.database_id}, {sha[:7]}) is {active.status}: {active.url}"
+            )
+            return 0, lines
     lines += ["", f"NIGHTLY FAILED: {where}", *failed]
     tail = gh.failed_log_tail(run.database_id, max_log_lines)
     if tail:

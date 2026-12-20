@@ -742,6 +742,46 @@ class WorkflowAndRunIdTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             p.parse_args(["--workflow", "nightly.yml", "--run-id", "123"])
 
+    def test_check_nightly_skips_exit_5_when_head_has_active_nightly(self) -> None:
+        failed_old = make_run(
+            500, "Nightly", event="workflow_dispatch", conclusion="failure", head_sha="aaaaaaa1111"
+        )
+        active_new = make_run(
+            501,
+            "Nightly",
+            event="workflow_dispatch",
+            status="in_progress",
+            conclusion="",
+            head_sha="bbbbbbb2222",
+        )
+
+        class FakeGh:
+            def __init__(self, active: object) -> None:
+                self._active = active
+
+            def latest_nightly(self) -> object:
+                return failed_old
+
+            def run_jobs(self, _run_id: int) -> list[dict[str, object]]:
+                return [
+                    {"name": "full", "status": "completed", "conclusion": "failure", "steps": []}
+                ]
+
+            def active_nightly_for_sha(self, _sha: str) -> object:
+                return self._active
+
+            def failed_log_tail(self, _run_id: int, _n: int) -> list[str]:
+                return ["boom"]
+
+        code_active, lines_active = mod.check_nightly(FakeGh(active_new), 20, "bbbbbbb2222")
+        self.assertEqual(code_active, 0)
+        self.assertIn("NOTE", "\n".join(lines_active))
+        self.assertIn("501", "\n".join(lines_active))
+
+        code_none, lines_none = mod.check_nightly(FakeGh(None), 20, "bbbbbbb2222")
+        self.assertEqual(code_none, 5)
+        self.assertIn("NIGHTLY FAILED", "\n".join(lines_none))
+
 
 if __name__ == "__main__":
     unittest.main()
