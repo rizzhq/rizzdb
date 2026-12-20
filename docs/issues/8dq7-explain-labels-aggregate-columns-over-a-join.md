@@ -3,6 +3,7 @@ id: ISS-8dq7
 title: "EXPLAIN labels aggregate columns over a join from the wrong input"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-17
 ---

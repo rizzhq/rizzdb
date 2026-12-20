@@ -3,6 +3,7 @@ id: ISS-33jz
 title: "Plain EXPLAIN rejects scalar-function WHERE and expression GROUP BY that execute"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-15
 ---

@@ -42,7 +42,16 @@ difference found by a corpus enters the catalogue.
 
 ## Scope
 
-In scope: differences in features RizzDB supports today, and the existing `planned`/`non-goal`
-annotations re-checked for whether the decision still holds. Out of scope: building missing
-features (MS-0023 and later), unless a difference is cheap and clearly worth closing inside the
-review.
+In scope: differences in features RizzDB supports today, existing `planned`/`non-goal` annotations
+re-checked for whether the decision still holds, and the known PostgreSQL dialect, wire-protocol,
+and `EXPLAIN` compatibility gaps queued for this review:
+
+- Catalogue & decisions (`ISS-mqxj`, `ISS-208r`);
+- Wire protocol, extended query, and streaming timeout behaviour (`ISS-neax`, `ISS-yryk`,
+  `ISS-9qex`);
+- SQL dialect, scoping, typing, and literal semantics (`ISS-tvpm`, `ISS-cajm`, `ISS-hn93`,
+  `ISS-g946`, `ISS-07x4`, `ISS-vper`, `ISS-y4y6`);
+- `EXPLAIN` parity for supported queries (`ISS-33jz`, `ISS-8dq7`).
+
+Out of scope: building missing SQL features (`MS-0023` and later), unless a difference is cheap and
+clearly worth closing inside the review.

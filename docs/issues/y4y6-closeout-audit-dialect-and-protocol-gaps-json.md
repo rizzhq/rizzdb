@@ -3,6 +3,7 @@ id: ISS-y4y6
 title: "Closeout-audit dialect and protocol gaps: JSON dot path in UPDATE SET, COPY portal then Sync, decimal generate_series, expression join keys"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-15
 ---

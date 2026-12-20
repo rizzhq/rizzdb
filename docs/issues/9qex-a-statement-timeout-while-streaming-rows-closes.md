@@ -3,6 +3,7 @@ id: ISS-9qex
 title: "A statement timeout while streaming rows closes the connection instead of sending 57014"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-17
 ---

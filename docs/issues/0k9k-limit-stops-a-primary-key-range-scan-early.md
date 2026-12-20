@@ -3,6 +3,7 @@ id: ISS-0k9k
 title: "LIMIT stops a primary-key range scan early"
 status: planned
 priority: P2
+milestone: MS-0010
 depends: []
 created: 2026-12-14
 ---

@@ -19,7 +19,8 @@ zero-sidecar binary"):
 - Enforce the honest Snapshot Isolation contract across all `pgwire` startup parameters, `options`,
   and `SET` / `BEGIN` surfaces so unsupported isolation levels (including `SERIALIZABLE`) and
   `READ ONLY` mode are never silently downgraded (`ISS-dgmp`);
-- Park background index coverage waits instead of spinning CPU (`ISS-0077`);
+- Park background index coverage waits instead of spinning CPU (`ISS-0077`) and keep debug-build
+  connection threads within stack bounds at the parser's depth limits (`ISS-0x2n`);
 - Decouple `demo-shop` web service and OTel onto standalone `rizzdb-server` over `pgwire` using
   standard PostgreSQL connection pooling (`ISS-gax7`, after `ISS-2wpb` and `ISS-e62k`), shipping
   two official blueprints from the same image: `deploy/compose/` (single-node VM/local) and

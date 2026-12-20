@@ -3,6 +3,7 @@ id: ISS-neax
 title: "Follow PostgreSQL on extended-protocol edge cases: re-Execute of a completed portal, Bind/Parse validation, Sync during COPY FROM STDIN"
 status: planned
 priority: P1
+milestone: MS-0034
 depends: []
 created: 2026-12-14
 ---

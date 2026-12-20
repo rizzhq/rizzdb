@@ -3,6 +3,7 @@ id: ISS-tvpm
 title: "Reject duplicate NATURAL JOIN columns and FROM aliases, order NATURAL star columns, and scope correlated subqueries in JOIN ON"
 status: planned
 priority: P1
+milestone: MS-0034
 depends: []
 created: 2026-12-14
 ---

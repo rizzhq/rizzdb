@@ -14,48 +14,52 @@ scripts/records.py issue next                       # what to work on
 ## Now
 
 No active milestone — next up is
-[MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md).
+[MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md).
 
 ## Next
 
-Target-architecture restructuring (`MS-0036`–`MS-0041`, ADR-0077), `MS-0031`, and `MS-0033` are
-complete. The next milestones run in this order:
+The next milestones run in this order:
 
-- [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
-  parallel morsel execution (`ISS-0016`), pipelined multi-way joins & spilling (`ISS-0019`),
-  whole-buffer SIMD `LIKE` & zero-copy high-card text `GROUP BY` (`ISS-0146`), flat join hash
-  tables (`ISS-0105`), join/`DISTINCT` hash bit-mixing (`ISS-0115`), and idle regrouping of
-  insert-only runs (`ISS-0075`).
-- [MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md):
-  `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
-  `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), and window functions
-  (`ISS-tqcm`).
-- [MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md):
-  catalogue every behavioural difference from PostgreSQL in supported features against the
-  reference PostgreSQL (`ISS-mqxj`), decide keep (with reason/ADR) or close for each and pin it
-  with a test (`ISS-208r`), starting with integer width typing (`ISS-hn93`).
-- [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
-  `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
-  (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
-  parked index-coverage wait (`ISS-0077`), decouple `demo-shop` + OTel onto standalone
-  `rizzdb-server` over `pgwire` (`ISS-gax7`), production GCP deployment (`ISS-c30j`), and
-  operational `docs/server.md`.
-- [MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):
-  schemas and query shapes of open-source apps that run PostgreSQL + ClickHouse / OpenSearch
-  today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured on RizzDB against the
-  reference databases; after `MS-0023`, `UUID` / `TIMESTAMPTZ` (`ISS-6bgk`) and ideally `MS-0010`.
-- [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
-  primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
-  cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
-  stability / versioning contract & cross-version upgrade transitions (`ISS-t5ag`).
+1. [MS-0034 — PostgreSQL compatibility review: document every difference and decide whether it is a good choice](milestones/0034-postgresql-compatibility-review-document-every.md):
+   catalogue every behavioural difference from PostgreSQL in supported features against the
+   reference PostgreSQL (`ISS-mqxj`), decide keep (with reason/ADR) or close for each and pin it
+   with a test (`ISS-208r`), and close the queued PG wire-protocol (`ISS-neax`, `ISS-yryk`,
+   `ISS-9qex`), SQL dialect/typing (`ISS-tvpm`, `ISS-cajm`, `ISS-hn93`, `ISS-g946`, `ISS-07x4`,
+   `ISS-vper`, `ISS-y4y6`), and `EXPLAIN` (`ISS-33jz`, `ISS-8dq7`) gaps.
+2. [MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md):
+   `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
+   `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), window functions (`ISS-tqcm`),
+   `array_agg(... ORDER BY ...)` & `unnest`/`generate_subscripts` SRFs (`ISS-bkqg`), and
+   `SEQUENCE`/`SERIAL`, `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, and `CREATE SCHEMA` (`ISS-6bgk`).
+3. [MS-0010 — Single-node analytical scaling](milestones/0010-scaling-on-one-node-and-beyond.md):
+   parallel morsel execution, packed validity & RLE/DICT filters (`ISS-0016`), pipelined multi-way
+   joins & join reordering (`ISS-0019`), whole-buffer SIMD `LIKE` & zero-copy high-card text
+   `GROUP BY` (`ISS-0146`), flat join hash tables (`ISS-0105`), join/`DISTINCT` hash bit-mixing
+   (`ISS-0115`), `LIMIT` early-stop on PK range scans (`ISS-0k9k`), and idle regrouping of
+   insert-only runs (`ISS-0075`).
+4. [MS-0024 — Production hosted-server ops and decoupled cloud demo](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md):
+   `/healthz`/`/readyz` probes, graceful `SIGTERM`, production `Dockerfile`, and GCS backup/restore
+   (`ISS-g798`), strict isolation-level/read-only rejection across startup & `SET` (`ISS-dgmp`),
+   parked index-coverage wait (`ISS-0077`) & debug-build connection stack bounds (`ISS-0x2n`),
+   decouple `demo-shop` + OTel onto standalone `rizzdb-server` over `pgwire` (`ISS-gax7`),
+   production GCP deployment (`ISS-c30j`), and operational `docs/server.md`.
+5. [MS-0035 — Real-world application workloads: analytics and search stacks on one engine](milestones/0035-real-world-application-workloads-analytics-and.md):
+   schemas and query shapes of open-source apps that run PostgreSQL + ClickHouse / OpenSearch
+   today (Plausible, PostHog, Langfuse, Mastodon) plus ClickBench, measured on RizzDB against the
+   reference databases.
+6. [MS-0025 — Production durability, HA, and replication](milestones/0025-production-durability-ha-and-replication.md):
+   primary-follower streaming WAL replication (`ISS-0021`), continuous WAL archiving, PITR,
+   cross-host restore, RPO/RTO & compaction-pressure drills (`ISS-8ytk`), and on-disk format
+   stability / versioning contract & cross-version upgrade transitions (`ISS-t5ag`).
 
 ## Later
 
 - Post-v1 unattached backlog (`P3`): single-node partitions (`ISS-0020`), vector ANN & geospatial
   index families (`ISS-0022`), serializable snapshot isolation & optional extension API
   (`ISS-0023`; [MS-0011](milestones/0011-extensions.md) dropped as out of v1 scope), larger-than-
-  memory / LTO benchmarks (`ISS-0018`), embedded range-scan cache (`ISS-0029`), and long `IN` list
-  parser optimization (`ISS-0108`).
+  memory / LTO benchmarks (`ISS-0018`), embedded range-scan cache (`ISS-0029`), long `IN` list
+  parser & ordered range-stop optimizations (`ISS-0108`, `ISS-p2qz`), and stateful property-test
+  pilot (`ISS-hktr`).
 
 ## Done
 

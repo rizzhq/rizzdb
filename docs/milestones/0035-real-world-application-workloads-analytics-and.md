@@ -38,6 +38,7 @@ Out of scope as whole applications: running an application's own test suite or O
 non-goals), ClickHouse dialect features (`argMax`, `windowFunnel`, Kafka engines), and very large
 stacks (Sentry, GitLab) that add setup cost without new query shapes.
 
-Depends on `MS-0023` (window functions, views, `FULL JOIN`) and on `UUID` / `TIMESTAMPTZ`
-(`ISS-6bgk`); best run after `MS-0010` so analytical results reflect parallel execution. Exit
-criteria and a protocol are set with the user before it becomes active.
+Depends on `MS-0034` (PostgreSQL behaviour parity), `MS-0023` (window functions, views,
+`FULL JOIN`, `UUID`, `TIMESTAMPTZ` / `ISS-6bgk`), `MS-0010` (parallel analytical execution), and
+`MS-0024` (hosted-server ops & deployment). Exit criteria and a protocol are set with the user
+before it becomes active.

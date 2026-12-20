@@ -3,6 +3,7 @@ id: ISS-0x2n
 title: "Keep debug-build connection threads within their stack at the parser's depth limits"
 status: planned
 priority: P2
+milestone: MS-0024
 depends: []
 created: 2026-12-14
 ---

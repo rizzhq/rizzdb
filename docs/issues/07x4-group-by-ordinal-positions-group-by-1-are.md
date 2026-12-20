@@ -3,6 +3,7 @@ id: ISS-07x4
 title: "GROUP BY ordinal positions (GROUP BY 1) are rejected"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-14
 ---

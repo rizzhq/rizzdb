@@ -3,6 +3,7 @@ id: ISS-yryk
 title: "Infer parameter types in COALESCE, GREATEST, NULLIF, UNION, and timestamp/interval, and type ::regclass independent of the value"
 status: planned
 priority: P1
+milestone: MS-0034
 depends: []
 created: 2026-12-14
 ---

@@ -3,6 +3,7 @@ id: ISS-vper
 title: "Accept PostgreSQL assignment casts, subqueries in VALUES/SET/RETURNING, and typed ARRAY(SELECT ...)"
 status: planned
 priority: P2
+milestone: MS-0034
 depends: []
 created: 2026-12-14
 ---
