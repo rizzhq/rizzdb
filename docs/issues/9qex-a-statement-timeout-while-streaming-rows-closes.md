@@ -1,11 +1,12 @@
 ---
 id: ISS-9qex
 title: "A statement timeout while streaming rows closes the connection instead of sending 57014"
-status: planned
+status: done
 priority: P2
 milestone: MS-0034
 depends: []
 created: 2026-12-17
+closed: 2026-12-20
 ---
 
 # ISS-9qex — A statement timeout while streaming rows closes the connection instead of sending 57014
@@ -34,3 +35,23 @@ time.
 Done when a statement timeout (and a `CancelRequest`) during streaming ends the statement with
 `57014` at a frame boundary and the connection stays usable, with a server suite test; a client
 that stops reading is still bounded by the socket write timeout.
+
+## Outcome
+
+Fixed `statement_timeout` and `CancelRequest` during streaming `DataRow` emission so actively
+reading clients receive `ErrorResponse` (`57014`) cleanly at a frame boundary and keep their
+connection usable, while stalled readers still abort promptly:
+
+- Added `check_frame_cancel_or_timeout` in `crates/rizzdb-server/src/protocol.rs` and checked it
+  before each `write_row_view` in `stream_prepared_select`, `emit_portal_result_all`, and
+  `handle_execute` (`PortalResult::Rows`).
+- Updated `ClientStream::write_all_checked` and `flush_inner_checked` in
+  `crates/rizzdb-server/src/wire.rs` to check `shutdown` and `write_timeout` unconditionally and
+  check `statement_deadline`/`cancel` only when the socket actually blocks (`WouldBlock`/
+  `TimedOut`/`Interrupted`).
+- Added `streaming_statement_timeout_and_cancel_return_57014_and_keep_connection_usable` in
+  `crates/rizzdb-server/tests/suite/pgwire_extended.rs` covering Simple Query timeout, Extended
+  Query unbounded streaming timeout, and `CancelRequest` (plus existing stalled-reader test
+  `materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_wire_write`, 70/70
+  `rizzdb-server` tests passing).
+- Gate: `scripts/check-closeout.py --pre-push`.

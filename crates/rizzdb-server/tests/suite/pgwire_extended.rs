@@ -2819,3 +2819,140 @@ fn pgwire_extended_protocol_edge_cases_match_postgresql() {
     );
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn streaming_statement_timeout_and_cancel_return_57014_and_keep_connection_usable() {
+    // 1. Active reader hitting statement_timeout during streaming Simple and Extended SELECT.
+    let db = Database::in_memory().expect("db");
+    db.execute("CREATE TABLE h (id BIGINT PRIMARY KEY, pad TEXT)")
+        .expect("create h");
+    let pad = rizzdb_core::Value::text(&"x".repeat(64));
+    db.bulk_load(
+        "h",
+        (0..2_000_i64).map(|i| vec![rizzdb_core::Value::Int64(i), pad.clone()]),
+    )
+    .expect("bulk_load");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            statement_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("connect");
+
+    let drain_expect_57014 = |client: &mut ExtClient, label: &str| {
+        let mut saw_row = false;
+        let mut saw_57014 = false;
+        loop {
+            let msg = client
+                .read_msg()
+                .unwrap_or_else(|e| panic!("{label}: connection closed unexpectedly: {e}"));
+            match msg.tag {
+                b'D' => saw_row = true,
+                b'E' => {
+                    let text = String::from_utf8_lossy(&msg.body);
+                    assert!(
+                        msg.body.windows(6).any(|w| w == b"C57014"),
+                        "{label}: expected 57014, got {text:?}"
+                    );
+                    saw_57014 = true;
+                }
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_row,
+            "{label}: expected at least one streamed DataRow before timeout"
+        );
+        assert!(saw_57014, "{label}: expected 57014 ErrorResponse");
+    };
+
+    // Simple Query streaming timeout -> 57014, connection stays usable.
+    c.send_msg(b'Q', b"SELECT * FROM h a, h b\0");
+    drain_expect_57014(&mut c, "simple streaming timeout");
+    let (msgs, status) = c.simple_query("SELECT 42");
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'));
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+
+    // Extended Query unbounded Execute streaming timeout -> 57014, connection stays usable.
+    c.send_parse("", "SELECT * FROM h a, h b", &[]);
+    c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 0);
+    c.send_sync();
+    drain_expect_57014(&mut c, "extended streaming timeout");
+    let (msgs, status) = c.simple_query("SELECT 43");
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'));
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+    handle.shutdown().expect("shutdown");
+
+    // 2. Active reader cancelled via CancelRequest during streaming -> 57014, connection stays usable.
+    let db2 = Database::in_memory().expect("db2");
+    db2.execute("CREATE TABLE h (id BIGINT PRIMARY KEY, pad TEXT)")
+        .expect("create h");
+    db2.bulk_load(
+        "h",
+        (0..2_000_i64).map(|i| vec![rizzdb_core::Value::Int64(i), pad.clone()]),
+    )
+    .expect("bulk_load");
+    let handle2 = Server::start(
+        db2,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server2");
+    let addr2 = handle2.local_addr();
+    let mut c2 = ExtClient::connect_plain(addr2, "app", None).expect("connect2");
+    let (pid, key) = c2.backend_key.expect("backend_key");
+    c2.send_msg(b'Q', b"SELECT * FROM h a, h b\0");
+    let mut rows_seen = 0usize;
+    let mut cancel_sent = false;
+    let mut saw_57014 = false;
+    loop {
+        let msg = c2
+            .read_msg()
+            .expect("connection must stay open after streaming CancelRequest");
+        match msg.tag {
+            b'D' => {
+                rows_seen += 1;
+                if rows_seen == 200 && !cancel_sent {
+                    cancel_sent = true;
+                    let mut cancel = TcpStream::connect(addr2).expect("cancel connect");
+                    let mut pkt = Vec::with_capacity(16);
+                    pkt.extend_from_slice(&16u32.to_be_bytes());
+                    pkt.extend_from_slice(&80_877_102u32.to_be_bytes());
+                    pkt.extend_from_slice(&pid.to_be_bytes());
+                    pkt.extend_from_slice(&key.to_be_bytes());
+                    cancel.write_all(&pkt).expect("send cancel");
+                }
+            }
+            b'E' => {
+                assert!(
+                    msg.body.windows(6).any(|w| w == b"C57014"),
+                    "expected 57014 on CancelRequest, got {:?}",
+                    String::from_utf8_lossy(&msg.body)
+                );
+                saw_57014 = true;
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(
+        cancel_sent,
+        "expected 200 streamed rows before CancelRequest"
+    );
+    assert!(saw_57014, "expected 57014 after CancelRequest");
+    let (msgs, status) = c2.simple_query("SELECT 99");
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'));
+    assert!(msgs.iter().any(|m| m.tag == b'D'));
+    handle2.shutdown().expect("shutdown2");
+}

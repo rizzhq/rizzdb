@@ -2556,8 +2556,7 @@ fn execute_simple_statement(
             Arc::clone(&state.cancel_flag),
             deadline,
             res,
-        )
-        .map_err(|e| crate::io_err("pgwire_write", e));
+        );
     }
     check_not_aborted(state, false)?;
     let pre_parse_bytes = trimmed.len();
@@ -2592,7 +2591,6 @@ fn execute_simple_statement(
         deadline,
         res,
     )
-    .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
 /// The context of one statement of the session (ADR-0080): its memory pool, the session's
@@ -2714,7 +2712,8 @@ fn stream_prepared_select(
                     }
                 }
                 rizzdb_query::StreamItem::Batch(batch) => {
-                    for row in batch.rows() {
+                    for (idx, row) in batch.rows().enumerate() {
+                        check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
                         write_row_view(stream, row, &formats, row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
@@ -2929,27 +2928,54 @@ fn execute_prepared_sql(
     })
 }
 
+/// Checks user cancellation and statement timeout at a clean `DataRow` frame boundary so an
+/// actively reading client receives SQLSTATE `57014` (`ErrorResponse`) and keeps its connection
+/// usable instead of suffering a mid-frame socket close.
+#[allow(clippy::disallowed_methods)]
+fn check_frame_cancel_or_timeout(
+    cancel_flag: &AtomicBool,
+    deadline: Option<Instant>,
+    row_idx: usize,
+) -> Result<()> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(Error::QueryCancelled {
+            reason: "canceling statement due to user request".to_owned(),
+        });
+    }
+    if row_idx & 63 == 0
+        && let Some(dl) = deadline
+        && Instant::now() >= dl
+    {
+        return Err(Error::QueryCancelled {
+            reason: "canceling statement due to statement timeout".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn emit_portal_result_all(
     stream: &mut ClientStream,
     row_scratch: &mut Vec<u8>,
     cancel_flag: Arc<AtomicBool>,
     deadline: Option<Instant>,
     res: PortalResult,
-) -> io::Result<()> {
+) -> Result<()> {
     match res {
-        PortalResult::Empty => write_empty_query(stream),
+        PortalResult::Empty => {
+            write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))
+        }
         PortalResult::Command {
             tag,
             param_statuses,
         } => {
             for (k, v) in &param_statuses {
-                write_param_status(stream, k, v)?;
+                write_param_status(stream, k, v).map_err(|e| crate::io_err("pgwire_write", e))?;
             }
-            write_command_complete(stream, &tag)
+            write_command_complete(stream, &tag).map_err(|e| crate::io_err("pgwire_write", e))
         }
         PortalResult::NoticeAndCommand { code, notice, tag } => {
-            write_notice(stream, code, notice)?;
-            write_command_complete(stream, &tag)
+            write_notice(stream, code, notice).map_err(|e| crate::io_err("pgwire_write", e))?;
+            write_command_complete(stream, &tag).map_err(|e| crate::io_err("pgwire_write", e))
         }
         PortalResult::Rows {
             rs,
@@ -2958,14 +2984,20 @@ fn emit_portal_result_all(
             mem: _mem,
             ..
         } => {
-            let mut guarded = CancelFlagGuard::new(stream, cancel_flag, deadline);
-            write_row_description(&mut *guarded, rs.columns(), &formats)?;
-            for row in rs.rows() {
-                write_row_view(&mut *guarded, row, &formats, row_scratch)?;
+            let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
+            write_row_description(&mut *guarded, rs.columns(), &formats)
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
+            for (idx, row) in rs.rows().enumerate() {
+                check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
+                write_row_view(&mut *guarded, row, &formats, row_scratch)
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
             write_command_complete(&mut *guarded, &tag)
+                .map_err(|e| crate::io_err("pgwire_write", e))
         }
-        PortalResult::Completed { .. } => write_command_complete(stream, "SELECT 0"),
+        PortalResult::Completed { .. } => {
+            write_command_complete(stream, "SELECT 0").map_err(|e| crate::io_err("pgwire_write", e))
+        }
     }
 }
 
@@ -3862,7 +3894,8 @@ fn handle_execute(
                         Arc::clone(&state.cancel_flag),
                         write_deadline,
                     );
-                    for row in rs.rows().skip(*cursor).take(take) {
+                    for (idx, row) in rs.rows().skip(*cursor).take(take).enumerate() {
+                        check_frame_cancel_or_timeout(&state.cancel_flag, write_deadline, idx)?;
                         write_row_view(&mut *guarded, row, formats, &mut state.row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
