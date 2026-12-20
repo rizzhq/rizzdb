@@ -520,8 +520,9 @@ fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
             assert_eq!(obs.query_ids(&t), Vec::<i64>::new());
 
             // 4. Bind error mid-pipeline rolls back earlier executed insert.
+            let param_stmt = format!("param_ins_{layout}");
             w.send_parse(
-                "param_ins",
+                &param_stmt,
                 &format!("INSERT INTO {t} VALUES ($1, 1)"),
                 &[23],
             );
@@ -531,7 +532,7 @@ fn extended_query_pipeline_atomicity_flush_sync_and_controls() {
             assert!(error_sqlstate(&msgs).is_none());
 
             w.send_exec_unnamed(&format!("INSERT INTO {t} VALUES (3, 1)"));
-            w.send_bind("", "param_ins", &[0], &[Some(b"not_an_int")], &[]);
+            w.send_bind("", &param_stmt, &[0], &[Some(b"not_an_int")], &[]);
             w.send_execute("", 0);
             w.send_sync();
             let (msgs, status) = w.read_until_ready();
@@ -897,8 +898,9 @@ fn implicit_txn_dml_copy_pins_and_commit_conflict() {
 
         // 6. COPY FROM STDIN in an Extended Query pipeline rolls back when followed by a failing
         // statement before Sync.
-        w.send_parse("cp_stmt", &format!("COPY {t} FROM STDIN"), &[]);
-        w.send_bind("", "cp_stmt", &[], &[], &[]);
+        let cp_stmt = format!("cp_stmt_{layout}");
+        w.send_parse(&cp_stmt, &format!("COPY {t} FROM STDIN"), &[]);
+        w.send_bind("", &cp_stmt, &[], &[], &[]);
         w.send_execute("", 0);
         w.send_flush();
         loop {
