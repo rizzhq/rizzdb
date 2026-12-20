@@ -1411,7 +1411,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
             // Bind SELECT projections (expanding `*` and `table.*`).
             let mut projections = Vec::new();
-            for (idx, item) in select.items.iter().enumerate() {
+            for item in &select.items {
                 match item {
                     SelectItem::Wildcard => {
                         if select.from.is_none() && self.mode == BindMode::Strict {
@@ -1468,9 +1468,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             *func,
                             arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
                         );
-                        let name = alias.clone().unwrap_or_else(|| {
-                            func.output_name(col.as_ref().map(|c| c.column.as_str()))
-                        });
+                        let name = alias.clone().unwrap_or_else(|| func.name().to_owned());
                         projections.push(BoundProjection {
                             name,
                             expr: TypedExpr::Agg {
@@ -1485,7 +1483,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         check_col_limit(projections.len().saturating_add(1))?;
                         let bound_expr = self.bind_expr_inner(expr, params)?;
                         let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
-                        let name = alias.clone().unwrap_or_else(|| format!("expr_{idx}"));
+                        let name = alias
+                            .clone()
+                            .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));
                         projections.push(BoundProjection {
                             name,
                             expr: bound_expr,
@@ -2533,5 +2533,161 @@ pub(crate) fn bound_select_col_type(bs: &BoundSelect, col_idx: usize) -> Option<
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
         message: msg.into(),
+    }
+}
+
+/// Strength of a PostgreSQL-style derived output column name (`FigureColnameInternal`).
+enum ColName {
+    /// No intrinsic name; becomes `"?column?"` at the top level.
+    None,
+    /// Weak fallback (`"case"`, target type short name of a `CAST`, `"regclass"`).
+    Weak(String),
+    /// Explicit identifier (column, function, aggregate, `EXISTS`, `ARRAY`, or subquery output).
+    Strong(String),
+}
+
+/// Derives the default unaliased output column name for an expression following PostgreSQL's
+/// `FigureColname` rules (`ADR-0058`).
+pub(crate) fn figure_col_name(expr: &SqlExpr, bound: Option<&TypedExpr>) -> String {
+    match figure_col_name_inner(expr, bound) {
+        ColName::Strong(name) | ColName::Weak(name) => name,
+        ColName::None => "?column?".to_owned(),
+    }
+}
+
+fn unwrap_implicit_cast<'a>(expr: &SqlExpr, bound: Option<&'a TypedExpr>) -> Option<&'a TypedExpr> {
+    let mut cur = bound?;
+    if !matches!(expr, SqlExpr::Cast { .. }) {
+        while let TypedExpr::Cast { expr: inner, .. } = cur {
+            cur = inner.as_ref();
+        }
+    }
+    Some(cur)
+}
+
+fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -> ColName {
+    let bound = unwrap_implicit_cast(expr, bound);
+    match expr {
+        SqlExpr::Column(c) => ColName::Strong(c.column.clone()),
+        SqlExpr::Agg { func, .. } => ColName::Strong(func.name().to_owned()),
+        SqlExpr::Exists { negated: false, .. } => ColName::Strong("exists".to_owned()),
+        SqlExpr::ArraySubquery(_) => ColName::Strong("array".to_owned()),
+        SqlExpr::ScalarSubquery(sub) => {
+            if let Some(TypedExpr::ScalarSubquery { subquery, .. }) = bound {
+                return match subquery.projections.first() {
+                    Some(first) if first.name != "?column?" => ColName::Strong(first.name.clone()),
+                    _ => ColName::None,
+                };
+            }
+            match sub.items.first() {
+                Some(SelectItem::Column { col, alias }) => {
+                    ColName::Strong(alias.clone().unwrap_or_else(|| col.column.clone()))
+                }
+                Some(SelectItem::Agg { func, alias, .. }) => {
+                    ColName::Strong(alias.clone().unwrap_or_else(|| func.name().to_owned()))
+                }
+                Some(SelectItem::Expr {
+                    alias: Some(alias), ..
+                }) => ColName::Strong(alias.clone()),
+                Some(SelectItem::Expr { expr, alias: None }) => figure_col_name_inner(expr, None),
+                _ => ColName::None,
+            }
+        }
+        SqlExpr::Case { else_expr, .. } => {
+            if let Some(else_e) = else_expr {
+                let bound_else = match bound {
+                    Some(TypedExpr::Case { else_expr, .. }) => else_expr.as_deref(),
+                    _ => None,
+                };
+                if let ColName::Strong(name) = figure_col_name_inner(else_e, bound_else) {
+                    return ColName::Strong(name);
+                }
+            }
+            ColName::Weak("case".to_owned())
+        }
+        SqlExpr::Cast {
+            expr: inner,
+            target,
+        } => {
+            let bound_inner = match bound {
+                Some(TypedExpr::Cast { expr, .. }) => Some(expr.as_ref()),
+                _ => None,
+            };
+            if let ColName::Strong(name) = figure_col_name_inner(inner, bound_inner) {
+                return ColName::Strong(name);
+            }
+            ColName::Weak(cast_target_col_name(target).to_owned())
+        }
+        SqlExpr::Func { name, args } => {
+            let bound_arg0 = match bound {
+                Some(TypedExpr::Func { args, .. }) => args.first(),
+                _ => None,
+            };
+            match name.as_str() {
+                "PG_ARRAY" => ColName::Strong("array".to_owned()),
+                "PG_ARRAY_INDEX" => args
+                    .first()
+                    .map_or(ColName::None, |a| figure_col_name_inner(a, bound_arg0)),
+                "PG_REGCLASS" => {
+                    if let Some(a) = args.first()
+                        && let ColName::Strong(s) = figure_col_name_inner(a, bound_arg0)
+                    {
+                        return ColName::Strong(s);
+                    }
+                    ColName::Weak("regclass".to_owned())
+                }
+                "STRING_AGG_DISTINCT" => ColName::Strong("string_agg".to_owned()),
+                "TRIM" => ColName::Strong("btrim".to_owned()),
+                "PG_IS_TRUE"
+                | "PG_IS_NOT_TRUE"
+                | "PG_IS_FALSE"
+                | "PG_IS_NOT_FALSE"
+                | "IS_DISTINCT_FROM"
+                | "IS_NOT_DISTINCT_FROM"
+                | "PG_LIKE_ESCAPE"
+                | "PG_ILIKE_ESCAPE"
+                | "PG_REGEX_MATCH"
+                | "PG_REGEX_IMATCH"
+                | "PG_CMP_ANY_ARRAY"
+                | "PG_CMP_ALL_ARRAY"
+                | "PG_CMP_ANY_LIST"
+                | "PG_CMP_ALL_LIST"
+                | "PG_BETWEEN"
+                | "PG_IN_LIST"
+                | "CONCAT_OP"
+                | "JSON_EXTRACT"
+                | "JSON_TEXT"
+                | "JSON_FIELD"
+                | "JSON_FIELD_TEXT"
+                | "FTS_MATCH_COLS" => ColName::None,
+                other => ColName::Strong(other.to_ascii_lowercase()),
+            }
+        }
+        SqlExpr::Literal(_)
+        | SqlExpr::Param(_)
+        | SqlExpr::Cmp(_, _, _)
+        | SqlExpr::And(_, _)
+        | SqlExpr::Or(_, _)
+        | SqlExpr::Not(_)
+        | SqlExpr::IsNull(_)
+        | SqlExpr::Like { .. }
+        | SqlExpr::BinOp(_, _, _)
+        | SqlExpr::Neg(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { negated: true, .. } => ColName::None,
+    }
+}
+
+fn cast_target_col_name(target: &CastTarget) -> &'static str {
+    match target {
+        CastTarget::UnboundedNumeric => "numeric",
+        CastTarget::Array(elem) => cast_target_col_name(elem),
+        CastTarget::Scalar { data_type, bound } => match bound {
+            Some(rizzdb_core::ColumnTypeBound::SmallInt) => "int2",
+            Some(rizzdb_core::ColumnTypeBound::Int) => "int4",
+            Some(rizzdb_core::ColumnTypeBound::Varchar(_)) => "varchar",
+            Some(rizzdb_core::ColumnTypeBound::Char(_)) => "bpchar",
+            None => data_type.pg_short_name(),
+        },
     }
 }

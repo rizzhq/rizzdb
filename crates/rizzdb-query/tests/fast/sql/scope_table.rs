@@ -148,6 +148,7 @@ fn order_by_a_name_of_two_outputs_needs_them_equal() {
     for sql in [
         "SELECT id AS k, k FROM sc_l ORDER BY k",
         "SELECT id AS k, k FROM (SELECT id, k FROM sc_l) s ORDER BY k",
+        "SELECT id, CASE WHEN id = 1 THEN 10 ELSE id END FROM sc_l ORDER BY id",
     ] {
         let err = execute_sql(&e, sql).unwrap_err().to_string();
         assert!(err.contains("ambiguous ORDER BY column"), "{sql}: {err}");
@@ -163,4 +164,96 @@ fn order_by_a_name_of_two_outputs_needs_them_equal() {
             rizzdb_core::Value::Int64(2)
         ]]
     );
+}
+
+#[test]
+fn default_output_column_names_follow_postgresql_figure_colname() {
+    let e = engine();
+    let cols = |sql: &str| -> Vec<String> {
+        let rizzdb_query::SqlResult::Query(rs) = execute_sql(&e, sql).unwrap() else {
+            panic!("expected query result for {sql}");
+        };
+        rs.columns().iter().map(|(n, _)| n.clone()).collect()
+    };
+
+    // CASE: strong name from ELSE only, otherwise "case"; strength precedence with CAST.
+    assert_eq!(
+        cols(
+            "SELECT CASE WHEN id = 1 THEN 10 ELSE id END, \
+                    CASE WHEN id = 1 THEN id ELSE 10 END, \
+                    CASE WHEN id = 1 THEN id END, \
+                    CASE WHEN id = 1 THEN 10 ELSE CASE WHEN id = 2 THEN 20 ELSE k END END, \
+                    CAST(CASE WHEN id = 1 THEN 1 ELSE 2 END AS TEXT), \
+                    CASE WHEN id = 1 THEN 1 ELSE CAST(1 AS INT) END, \
+                    CAST(CASE WHEN id = 1 THEN 1 ELSE id END AS TEXT), \
+                    CASE WHEN id = 1 THEN 'a' ELSE CAST(id AS TEXT) END \
+             FROM sc_l"
+        ),
+        ["id", "case", "case", "k", "text", "case", "id", "id"]
+    );
+
+    // CAST over columns vs literals, functions, operators, aggregates, subqueries, arrays.
+    assert_eq!(
+        cols(
+            "SELECT CAST(id AS TEXT), CAST(1 AS SMALLINT), CAST(1 AS INT), CAST(1 AS BIGINT), \
+                    CAST(1 AS DOUBLE PRECISION), CAST(true AS BOOLEAN), CAST(1 AS NUMERIC), \
+                    CAST('a' AS VARCHAR(5)), CAST('a' AS CHAR(5)), CAST('2026-01-01' AS DATE), \
+                    CAST('2026-01-01' AS TIMESTAMP), CAST('t' AS BYTEA), CAST('1' AS JSON), \
+                    CAST('{1}' AS INT[]) \
+             FROM sc_l"
+        ),
+        [
+            "id",
+            "int2",
+            "int4",
+            "int8",
+            "float8",
+            "bool",
+            "numeric",
+            "varchar",
+            "bpchar",
+            "date",
+            "timestamp",
+            "bytea",
+            "json",
+            "int4"
+        ]
+    );
+
+    assert_eq!(
+        cols(
+            "SELECT 1, id + 1, -id, id = 1, id IS NULL, (id = 1) IS TRUE, \
+                    id IS DISTINCT FROM 1, a LIKE 'l%', a || 'x', \
+                    ARRAY[1, 2], (ARRAY[1, 2])[1], \
+                    COALESCE(k, 1), NULLIF(k, 1), LOWER(a), TRIM(a), \
+                    EXISTS(SELECT 1), NOT EXISTS(SELECT 1), \
+                    (SELECT id FROM sc_r LIMIT 1), (SELECT 1), ARRAY(SELECT id FROM sc_r) \
+             FROM sc_l"
+        ),
+        [
+            "?column?", "?column?", "?column?", "?column?", "?column?", "?column?", "?column?",
+            "?column?", "?column?", "array", "array", "coalesce", "nullif", "lower", "btrim",
+            "exists", "?column?", "id", "?column?", "array"
+        ]
+    );
+
+    // Unaliased CASE with ELSE `id` is directly orderable by `id` when unambiguous.
+    assert_eq!(
+        query_rows(
+            &e,
+            "SELECT CASE WHEN id = 1 THEN 100 ELSE id END FROM sc_l ORDER BY id DESC LIMIT 1"
+        ),
+        vec![vec![rizzdb_core::Value::Int64(100)]]
+    );
+
+    // RETURNING follows the same FigureColname rules.
+    let rizzdb_query::SqlResult::Query(ret) = execute_sql(
+        &e,
+        "INSERT INTO sc_l VALUES (99, 5, 'x') RETURNING k + 1, CASE WHEN k = 5 THEN 0 ELSE id END, CAST(k AS TEXT)",
+    )
+    .unwrap() else {
+        panic!("expected RETURNING result");
+    };
+    let ret_names: Vec<&str> = ret.columns().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(ret_names, ["?column?", "id", "k"]);
 }

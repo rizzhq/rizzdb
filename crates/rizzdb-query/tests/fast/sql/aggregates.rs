@@ -128,17 +128,7 @@ fn aggregates_over_distinct_values() {
     assert_eq!(
         names,
         [
-            "count(distinct x)",
-            "sum(distinct x)",
-            "avg(distinct x)",
-            "count(distinct f)",
-            "sum(distinct f)",
-            "count(distinct s)",
-            "count(distinct g)",
-            "min(x)",
-            "max(s)",
-            "count(x)",
-            "sum(x)"
+            "count", "sum", "avg", "count", "sum", "count", "count", "min", "max", "count", "sum"
         ]
     );
     assert_eq!(

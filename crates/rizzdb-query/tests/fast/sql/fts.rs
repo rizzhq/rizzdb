@@ -1853,10 +1853,10 @@ fn verification_round2_p0_regressions() {
         "Semi join unqualified right-hand column in ON must not be hijacked to outer so.v"
     );
 
-    // 3. Derived-table default column names (`expr_0`) must shadow outer columns accurately.
+    // 3. Derived-table default column names (`?column?`) must shadow outer columns accurately.
     execute_sql(
         &engine,
-        "CREATE TABLE do_t (id INT PRIMARY KEY, expr_0 INT)",
+        "CREATE TABLE do_t (id INT PRIMARY KEY, \"?column?\" INT)",
     )
     .unwrap();
     execute_sql(&engine, "CREATE TABLE da_t (id INT PRIMARY KEY, x INT)").unwrap();
@@ -1865,10 +1865,10 @@ fn verification_round2_p0_regressions() {
     assert_eq!(
         query_rows(
             &engine,
-            "SELECT do_t.id, (SELECT expr_0 FROM (SELECT x + 1 FROM da_t) s) FROM do_t",
+            "SELECT do_t.id, (SELECT \"?column?\" FROM (SELECT x + 1 FROM da_t) s) FROM do_t",
         ),
         vec![vec![Value::Int64(1), Value::Int64(6)]],
-        "derived table default name `expr_0` must shadow outer `do_t.expr_0`"
+        "derived table default name `?column?` must shadow outer `do_t.\"?column?\"`"
     );
 
     // 4. Chained multi-dimensional array casts over nested PG_ARRAY must honor MAX_AST_NODES.
