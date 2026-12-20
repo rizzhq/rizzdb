@@ -503,7 +503,3 @@ fn exec_explain(
     let rows = rs?.row_count();
     Ok(format!("{}\nRows: {rows}\n{profile}", plans.join("\n")))
 }
-
-pub(crate) fn catalog_oid_column(table: rizzdb_core::TableId, column: &str) -> bool {
-    pg_catalog::CatalogView::is_view(table) && pg_catalog::is_catalog_oid_col(column)
-}

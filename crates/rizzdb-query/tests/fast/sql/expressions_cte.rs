@@ -1806,6 +1806,10 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
     ));
     assert!(matches!(
         execute_sql(&engine, "SELECT CASE 1 WHEN 'a' THEN 10 ELSE 20 END"),
+        Err(rizzdb_core::Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "SELECT CASE 1 WHEN 'a'::text THEN 10 ELSE 20 END"),
         Err(rizzdb_core::Error::InvalidQuery { .. })
     ));
 
@@ -1862,11 +1866,18 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
         ),
         Err(rizzdb_core::Error::UnknownColumnName { .. })
     ));
-    // Type mismatch on IN subquery returns InvalidQuery cleanly.
+    // Untyped string literal fails 22P02 when invalid for subquery type; explicit ::text fails type mismatch.
     assert!(matches!(
         execute_sql(
             &engine,
             "SELECT id FROM big WHERE 'text' IN (SELECT id FROM big WHERE id < 5)"
+        ),
+        Err(rizzdb_core::Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        execute_sql(
+            &engine,
+            "SELECT id FROM big WHERE 'text'::text IN (SELECT id FROM big WHERE id < 5)"
         ),
         Err(rizzdb_core::Error::InvalidQuery { .. })
     ));
@@ -2855,7 +2866,11 @@ fn pg_regex_validation_distinct_json_array_and_string_scalars() {
             ),
             vec![vec![Value::Int64(2)]]
         );
-        assert!(execute_sql(&engine, "SELECT 1 IS DISTINCT FROM '1'").is_err());
+        assert_eq!(
+            query_rows(&engine, "SELECT 1 IS DISTINCT FROM '1'"),
+            vec![vec![Value::Bool(false)]]
+        );
+        assert!(execute_sql(&engine, "SELECT 1 IS DISTINCT FROM '1'::text").is_err());
 
         // 3. JSON integer array indexing (`->` / `->>`), including negative indices and chaining.
         assert_eq!(

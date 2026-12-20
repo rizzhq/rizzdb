@@ -3880,6 +3880,17 @@ impl<'a> Parser<'a> {
             self.last_height = 1;
             return Ok(SqlExpr::Param(idx));
         }
+        if self.is_kw("TEXT") && matches!(self.peek_next(), Some(Token::Str(_))) {
+            self.pos += 1;
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            self.last_height = 2;
+            return Ok(SqlExpr::Cast {
+                expr: Box::new(SqlExpr::Literal(Value::text(&s))),
+                target: rizzdb_core::CastTarget::scalar(DataType::Text),
+            });
+        }
         if self.is_literal_start() {
             let val = self.parse_literal()?;
             self.last_height = 1;

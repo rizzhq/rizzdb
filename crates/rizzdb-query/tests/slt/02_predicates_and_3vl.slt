@@ -64,12 +64,20 @@ SELECT id FROM items WHERE name NOT LIKE '%a%' ORDER BY id ASC
 4
 5
 
-# Strict typing: LIKE on INT and INT = TEXT are errors; numeric INT = DOUBLE coerces
+# Strict typing: LIKE on INT and INT = TEXT (typed) are errors; untyped string literals and numeric INT = DOUBLE coerce
 statement error
 SELECT id FROM items WHERE id LIKE '1%'
 
 statement error
+SELECT id FROM items WHERE id = '1'::text
+
+statement error
+SELECT id FROM items WHERE id = 'not_an_int'
+
+query I nosort
 SELECT id FROM items WHERE id = '1'
+----
+1
 
 query I nosort
 SELECT id FROM items WHERE id = 1.0
