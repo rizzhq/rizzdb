@@ -1901,7 +1901,13 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         std::fs::write(&fts_path, &raw).unwrap();
     }
     {
-        let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+        // Disable background workers so background FTS maintenance cannot race on the
+        // intentionally corrupted segment and fail `close()` before foreground search finishes.
+        let cfg = DatabaseConfig {
+            workers: 0,
+            ..DatabaseConfig::embedded()
+        };
+        let db = Database::open_with(dir.path(), cfg).unwrap();
         let err = db.fts_search("idx_items_fts", "laptop", 10).unwrap_err();
         assert!(
             matches!(err, rizzdb::Error::StorageCorrupted { .. }),
