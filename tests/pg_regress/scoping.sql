@@ -62,6 +62,31 @@ INSERT INTO sc_s VALUES (10, 1) RETURNING *;
 UPDATE sc_s SET v = v + 1 WHERE id = 10 RETURNING sc_s.*, v * 2 AS dbl;
 DELETE FROM sc_s WHERE id = 10 RETURNING id, v;
 
+-- NATURAL JOIN: duplicate right-side common column is rejected (42702) and * lists common columns first
+SELECT * FROM sc_l NATURAL JOIN (SELECT 1 AS k, 2 AS k) d;
+CREATE TABLE sc_nat_l (x TEXT, k BIGINT, id BIGINT PRIMARY KEY);
+CREATE TABLE sc_nat_r (y TEXT, id BIGINT PRIMARY KEY, k BIGINT);
+INSERT INTO sc_nat_l VALUES ('lx', 10, 1);
+INSERT INTO sc_nat_r VALUES ('ry', 1, 10);
+SELECT * FROM sc_nat_l NATURAL JOIN sc_nat_r ORDER BY id;
+DROP TABLE sc_nat_l;
+DROP TABLE sc_nat_r;
+
+-- Duplicate FROM table names / aliases are rejected (42712)
+SELECT * FROM sc_l, sc_l;
+SELECT * FROM sc_l a, sc_r a;
+
+-- Correlated subqueries in INNER JOIN ON and LEFT JOIN ON see both joined tables
+SELECT l.id, r.id FROM sc_l l INNER JOIN sc_r r
+  ON l.k = r.k AND EXISTS (SELECT 1 FROM sc_s s WHERE s.id = l.id AND s.v = r.k * 10)
+  ORDER BY l.id, r.id;
+SELECT l.id, r.id FROM sc_l l LEFT JOIN sc_r r
+  ON l.k = r.k AND EXISTS (SELECT 1 FROM sc_s s WHERE s.id = l.id AND s.v = r.k * 10)
+  ORDER BY l.id, r.id;
+SELECT l.id, r.b FROM sc_l l LEFT JOIN sc_r r
+  ON r.k = (SELECT max(s.id) FROM sc_s s WHERE s.id <= l.id AND s.id <= r.id)
+  ORDER BY l.id, r.b;
+
 DROP TABLE sc_l;
 DROP TABLE sc_r;
 DROP TABLE sc_s;
