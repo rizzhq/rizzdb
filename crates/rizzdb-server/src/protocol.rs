@@ -544,6 +544,11 @@ enum PortalResult {
         tag: String,
     },
     Empty,
+    /// Portal ran to completion; row-returning portals return `SELECT 0` on re-`Execute`,
+    /// whereas command/empty portals fail with SQLSTATE `55000` (`portal ... cannot be run`).
+    Completed {
+        is_query: bool,
+    },
 }
 
 impl PortalResult {
@@ -2960,6 +2965,7 @@ fn emit_portal_result_all(
             }
             write_command_complete(&mut *guarded, &tag)
         }
+        PortalResult::Completed { .. } => write_command_complete(stream, "SELECT 0"),
     }
 }
 
@@ -3000,10 +3006,13 @@ fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
         check_not_aborted(state, allowed_end)?;
     }
 
-    if !stmt_name.is_empty()
-        && !state.statements.contains_key(&stmt_name)
-        && state.statements.len() >= MAX_STATEMENTS_PER_CONN
-    {
+    if !stmt_name.is_empty() && state.statements.contains_key(&stmt_name) {
+        return Err(Error::InvalidQuery {
+            message: format!("prepared statement \"{stmt_name}\" already exists"),
+        });
+    }
+
+    if !stmt_name.is_empty() && state.statements.len() >= MAX_STATEMENTS_PER_CONN {
         return Err(Error::InvalidQuery {
             message: format!("too many prepared statements (limit {MAX_STATEMENTS_PER_CONN})"),
         });
@@ -3393,19 +3402,43 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     }
 
+    for &fmt in &param_fmts {
+        if fmt != 0 && fmt != 1 {
+            return Err(Error::InvalidParameterValue {
+                message: format!("unsupported format code: {fmt}"),
+            });
+        }
+    }
+    if num_param_fmts > 1 && num_param_fmts != num_params {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "bind message has {num_param_fmts} parameter formats but {num_params} parameters"
+            ),
+        });
+    }
+
     let num_result_fmts =
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
             message: "negative result format count in Bind".to_owned(),
         })?;
     let mut result_formats = Vec::with_capacity(num_result_fmts);
     for _ in 0..num_result_fmts {
-        result_formats.push(read_i16(body, &mut off)?);
+        let fmt = read_i16(body, &mut off)?;
+        if fmt != 0 && fmt != 1 {
+            return Err(Error::InvalidParameterValue {
+                message: format!("unsupported format code: {fmt}"),
+            });
+        }
+        result_formats.push(fmt);
     }
 
-    if !portal_name.is_empty()
-        && !state.portals.contains_key(&portal_name)
-        && state.portals.len() >= MAX_PORTALS_PER_CONN
-    {
+    if !portal_name.is_empty() && state.portals.contains_key(&portal_name) {
+        return Err(Error::InvalidQuery {
+            message: format!("cursor \"{portal_name}\" already exists"),
+        });
+    }
+
+    if !portal_name.is_empty() && state.portals.len() >= MAX_PORTALS_PER_CONN {
         return Err(Error::InvalidQuery {
             message: format!("too many open portals (limit {MAX_PORTALS_PER_CONN})"),
         });
@@ -3415,6 +3448,30 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         return Err(Error::InvalidQuery {
             message: format!("prepared statement {stmt_name:?} does not exist"),
         });
+    }
+
+    let expected_params = match &state.statements[&stmt_name].kind {
+        StatementKind::Sql { prepared, .. } => prepared.param_count(),
+        StatementKind::Empty | StatementKind::Control(_) => 0,
+    };
+    if num_params != expected_params {
+        return Err(Error::InvalidQuery {
+            message: format!(
+                "bind message supplies {num_params} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}"
+            ),
+        });
+    }
+
+    if num_result_fmts > 1 {
+        let bound_preview = BoundStatement::from_kind(&state.statements[&stmt_name].kind);
+        let ncols = describe_bound_statement(state, &bound_preview)?.map_or(0, |cols| cols.len());
+        if num_result_fmts != ncols {
+            return Err(Error::InvalidQuery {
+                message: format!(
+                    "bind message has {num_result_fmts} result formats but query has {ncols} columns"
+                ),
+            });
+        }
     }
 
     // A described statement whose catalog changed is described again: a result that differs
@@ -3664,7 +3721,7 @@ fn handle_execute(
             && !prepared.is_locking_select()
         {
             let prepared = Arc::clone(prepared);
-            return stream_prepared_select(
+            let res = stream_prepared_select(
                 stream,
                 state,
                 &prepared,
@@ -3673,6 +3730,12 @@ fn handle_execute(
                 false,
                 portal.described.as_deref(),
             );
+            if res.is_ok() {
+                portal.executed = Some(PortalResult::Completed { is_query: true });
+                portal.result_bytes = 0;
+                state.portals.insert(portal_name, portal);
+            }
+            return res;
         }
         if let BoundStatement::Control(ControlCommand::Copy(spec)) = &portal.bound_stmt {
             let spec = spec.clone();
@@ -3680,7 +3743,13 @@ fn handle_execute(
             if state.txn_mode == TxnMode::None {
                 state.begin_implicit_txn()?;
             }
-            return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
+            let res = run_copy_from_stdin(stream, state, &spec, stmt_deadline);
+            if res.is_ok() {
+                portal.executed = Some(PortalResult::Completed { is_query: false });
+                portal.result_bytes = 0;
+                state.portals.insert(portal_name, portal);
+            }
+            return res;
         }
         let exec_res = match &portal.bound_stmt {
             BoundStatement::Empty => Ok(PortalResult::Empty),
@@ -3718,6 +3787,7 @@ fn handle_execute(
 
     let write_deadline = stmt_deadline;
     let mut done = true;
+    let mut completed_is_query = false;
     {
         let StoredPortal {
             executed,
@@ -3725,6 +3795,17 @@ fn handle_execute(
             ..
         } = &mut portal;
         match executed.as_mut().expect("populated above") {
+            PortalResult::Completed { is_query: true } => {
+                write_command_complete(stream, "SELECT 0")
+                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+                completed_is_query = true;
+            }
+            PortalResult::Completed { is_query: false } => {
+                state.portals.insert(portal_name.clone(), portal);
+                return Err(Error::InvalidQuery {
+                    message: format!("portal \"{portal_name}\" cannot be run"),
+                });
+            }
             PortalResult::Empty => {
                 write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
             }
@@ -3792,6 +3873,7 @@ fn handle_execute(
                 } else {
                     write_command_complete(stream, tag)
                         .map_err(|e| crate::io_err("pgwire_write", e))?;
+                    completed_is_query = true;
                 }
             }
         }
@@ -3799,6 +3881,17 @@ fn handle_execute(
 
     if !done {
         write_portal_suspended(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
+        state.portals.insert(portal_name, portal);
+    } else if !matches!(
+        portal.bound_stmt,
+        BoundStatement::Control(ControlCommand::Commit | ControlCommand::Rollback)
+    ) {
+        // Retain completed portal (releasing materialized rows/memory) until Close, re-Bind of
+        // the unnamed portal, or transaction end — matching PostgreSQL extended-query semantics.
+        portal.executed = Some(PortalResult::Completed {
+            is_query: completed_is_query,
+        });
+        portal.result_bytes = 0;
         state.portals.insert(portal_name, portal);
     }
     Ok(())

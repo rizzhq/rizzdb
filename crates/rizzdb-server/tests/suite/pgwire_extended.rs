@@ -2598,10 +2598,11 @@ fn a_described_portal_fails_when_ddl_changed_its_shape() {
         ] {
             c.simple_query(sql);
         }
-        c.send_parse("s", "SELECT * FROM sc4", &[]);
-        c.send_bind("p", "s", &[], &[], &[1]);
+        let stmt_name = format!("s_{max_rows}");
+        c.send_parse(&stmt_name, "SELECT * FROM sc4", &[]);
+        c.send_bind("p", &stmt_name, &[], &[], &[1]);
         c.send_describe(b'P', "p");
-        c.send_bind("q", "s", &[], &[], &[1]);
+        c.send_bind("q", &stmt_name, &[], &[], &[1]);
         c.send_sync();
         let (msgs, _) = c.read_until_ready();
         assert!(msgs.iter().any(|m| m.tag == b'T'), "RowDescription");
@@ -2654,4 +2655,167 @@ fn a_described_portal_fails_when_ddl_changed_its_shape() {
     let (msgs, _) = c.read_until_ready();
     assert!(msgs.iter().any(|m| m.tag == b'D'));
     c.simple_query("COMMIT");
+}
+
+#[test]
+fn pgwire_extended_protocol_edge_cases_match_postgresql() {
+    let db = Database::in_memory().expect("ok");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ok");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("ok");
+    c.simple_query("CREATE TABLE ext_t (id INT PRIMARY KEY, v TEXT)");
+
+    let assert_err_code = |msgs: &[WireMsg], code: &str, ctx: &str| {
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .unwrap_or_else(|| panic!("{ctx}: expected ErrorResponse, got {msgs:?}"));
+        let needle = format!("C{code}");
+        assert!(
+            err.body
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes()),
+            "{ctx}: expected SQLSTATE {code}, got {:?}",
+            String::from_utf8_lossy(&err.body)
+        );
+    };
+
+    // 1. Re-Execute of a completed streaming SELECT portal returns SELECT 0 and keeps txn valid.
+    c.simple_query("BEGIN");
+    c.send_parse("", "SELECT 1", &[]);
+    c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 0);
+    c.send_execute("", 0);
+    c.send_describe(b'P', "");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'T', "transaction must stay valid after re-Execute");
+    assert!(
+        !msgs.iter().any(|m| m.tag == b'E'),
+        "unexpected error: {msgs:?}"
+    );
+    let tags: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.tag == b'C')
+        .map(|m| {
+            String::from_utf8_lossy(&m.body)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(tags, vec!["SELECT 1", "SELECT 0"]);
+    assert!(
+        msgs.iter().any(|m| m.tag == b'T'),
+        "Describe on completed portal must return RowDescription"
+    );
+    c.simple_query("COMMIT");
+
+    // 2. Re-Execute of a completed suspended SELECT portal returns SELECT 0.
+    c.send_parse("", "SELECT 1", &[]);
+    c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 1);
+    c.send_execute("", 1);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'));
+    let tags: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.tag == b'C')
+        .map(|m| {
+            String::from_utf8_lossy(&m.body)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(tags, vec!["SELECT 1", "SELECT 0"]);
+
+    // 3. Re-Execute of a completed non-query command portal fails with 55000.
+    c.send_parse("", "INSERT INTO ext_t VALUES (1, 'a')", &[]);
+    c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 0);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "55000", "re-Execute completed INSERT");
+
+    // 4. Re-Parse of an existing named statement fails with 42P05.
+    c.send_parse("dup_stmt", "SELECT 1", &[]);
+    c.send_parse("dup_stmt", "SELECT 2", &[]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "42P05", "re-Parse named statement");
+
+    // 5. Re-Bind of an existing named portal fails with 42P03.
+    c.simple_query("BEGIN");
+    c.send_bind("dup_p", "dup_stmt", &[], &[], &[]);
+    c.send_bind("dup_p", "dup_stmt", &[], &[], &[]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "42P03", "re-Bind named portal");
+    c.simple_query("ROLLBACK");
+
+    // 6. Bind with extra parameters fails with 08P01.
+    c.send_parse("", "SELECT 1", &[]);
+    c.send_bind("", "", &[], &[Some(b"42")], &[]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "08P01", "Bind extra parameters");
+
+    // 7. Bind with invalid result format code fails with 22023.
+    c.send_parse("", "SELECT 1", &[]);
+    c.send_bind("", "", &[], &[], &[2]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "22023", "Bind invalid result format code");
+
+    // 8. Bind with invalid param format code fails with 22023.
+    c.send_parse("", "SELECT $1::int", &[23]);
+    c.send_bind("", "", &[2], &[Some(b"1")], &[]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "22023", "Bind invalid param format code");
+
+    // 9. Bind with mismatched result format count fails with 08P01.
+    c.send_parse("", "SELECT 1", &[]);
+    c.send_bind("", "", &[], &[], &[0, 0]);
+    c.send_sync();
+    let (msgs, _) = c.read_until_ready();
+    assert_err_code(&msgs, "08P01", "Bind mismatched result format count");
+
+    // 10. Sync sent during extended-protocol COPY FROM STDIN is ignored until CopyDone.
+    c.send_parse("", "COPY ext_t FROM STDIN", &[]);
+    c.send_bind("", "", &[], &[], &[]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let mut got_copy_in = false;
+    while !got_copy_in {
+        let m = c.read_msg().expect("copy in response");
+        assert_ne!(
+            m.tag,
+            b'E',
+            "COPY must not fail on Sync: {:?}",
+            String::from_utf8_lossy(&m.body)
+        );
+        if m.tag == b'G' {
+            got_copy_in = true;
+        }
+    }
+    c.send_msg(b'd', b"10\thello\n11\tworld\n");
+    c.send_msg(b'c', &[]);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'), "COPY failed: {msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.tag == b'C' && m.body.starts_with(b"COPY 2"))
+    );
+    handle.shutdown().expect("shutdown");
 }

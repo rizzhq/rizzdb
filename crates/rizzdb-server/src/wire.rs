@@ -1145,6 +1145,16 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
                 "42P10"
             } else if message.contains("aggregate functions are not allowed in GROUP BY") {
                 "42803"
+            } else if message.starts_with("prepared statement ")
+                && message.ends_with(" already exists")
+            {
+                "42P05"
+            } else if message.starts_with("cursor ") && message.ends_with(" already exists") {
+                "42P03"
+            } else if message.starts_with("bind message ") {
+                "08P01"
+            } else if message.ends_with(" cannot be run") {
+                "55000"
             } else {
                 "42601"
             }

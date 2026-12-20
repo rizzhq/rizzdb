@@ -987,7 +987,7 @@ impl<'a> CopyWireIter<'a> {
                 MAX_MESSAGE_LEN,
                 rem.max(Duration::from_millis(1)),
             ) {
-                Ok(Some((b'd' | b'H', _))) => continue,
+                Ok(Some((b'd' | b'H' | b'S', _))) => continue,
                 Ok(Some((b'c' | b'f', _))) => {
                     self.done_on_wire = true;
                     return true;
@@ -1070,7 +1070,7 @@ impl Iterator for CopyWireIter<'_> {
                             },
                         }));
                     }
-                    Ok(Some((b'H', _))) => continue,
+                    Ok(Some((b'H' | b'S', _))) => continue,
                     Ok(Some((tag, _))) => {
                         self.emitted_error = true;
                         return Some(Err(Error::InvalidQuery {
