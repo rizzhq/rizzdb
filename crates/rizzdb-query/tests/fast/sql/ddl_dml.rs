@@ -153,6 +153,69 @@ fn ddl_dml_transactions_and_typed_literals() {
 }
 
 #[test]
+fn plain_explain_handles_scalar_where_json_bitmap_and_expr_group_by() {
+    let vfs = Arc::new(SimVfs::new(3402));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE items (id INT PRIMARY KEY, title TEXT, attrs JSON)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_items_attrs ON items USING BITMAP (attrs)",
+    )
+    .unwrap();
+    let mut values = Vec::with_capacity(100);
+    for i in 0..100 {
+        let color = if i == 0 { "red" } else { "blue" };
+        let brand = if i % 2 == 0 { "acme" } else { "globex" };
+        values.push(format!(
+            "({i}, 'Item{i}', '{{\"color\":\"{color}\",\"brand\":\"{brand}\"}}')"
+        ));
+    }
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO items VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+
+    for sql in [
+        "SELECT count(*) FROM items WHERE attrs->>'color' = 'red'",
+        "SELECT count(*) FROM items WHERE lower(title) = 'alpha'",
+        "SELECT attrs->>'brand' AS b, count(*) FROM items GROUP BY attrs->>'brand'",
+    ] {
+        let SqlResult::Explain(plain) = execute_sql(&engine, &format!("EXPLAIN {sql}")).unwrap()
+        else {
+            panic!("expected plain EXPLAIN for {sql}");
+        };
+        let SqlResult::Explain(analyzed) =
+            execute_sql(&engine, &format!("EXPLAIN ANALYZE {sql}")).unwrap()
+        else {
+            panic!("expected EXPLAIN ANALYZE for {sql}");
+        };
+        let plain_lines: Vec<&str> = plain.lines().collect();
+        let analyzed_lines: Vec<&str> = analyzed.lines().take(plain_lines.len()).collect();
+        assert_eq!(
+            plain_lines, analyzed_lines,
+            "plain EXPLAIN differed from EXPLAIN ANALYZE prefix for {sql}"
+        );
+    }
+
+    let SqlResult::Explain(json_plan) = execute_sql(
+        &engine,
+        "EXPLAIN SELECT count(*) FROM items WHERE attrs->>'color' = 'red'",
+    )
+    .unwrap() else {
+        panic!("expected Explain");
+    };
+    assert!(
+        json_plan.contains("JsonBitmapScan idx_items_attrs"),
+        "expected JsonBitmapScan in plain EXPLAIN: {json_plan}"
+    );
+}
+
+#[test]
 fn sql_matches_reference_model_and_enforces_safety_guards() {
     let vfs = Arc::new(SimVfs::new(3403));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
