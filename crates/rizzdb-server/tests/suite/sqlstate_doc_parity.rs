@@ -162,8 +162,15 @@ fn extract_doc_table_rows(doc: &str) -> Vec<DocTableRow> {
 
 #[test]
 fn documented_postgresql_sqlstates_match_live_server() {
-    let doc_codes = extract_sqlstates(COMPAT_DOC);
-    let table_rows = extract_doc_table_rows(COMPAT_DOC);
+    // Sections 1–6 state RizzDB's capability matrix; Section 7 contrasts PostgreSQL 19's
+    // SQLSTATEs against RizzDB's (pinned by its own difference tests), so only parse the
+    // capability matrix here.
+    let matrix_doc = COMPAT_DOC
+        .split("\n## 7. Behavioural Difference Catalogue")
+        .next()
+        .unwrap_or(COMPAT_DOC);
+    let doc_codes = extract_sqlstates(matrix_doc);
+    let table_rows = extract_doc_table_rows(matrix_doc);
     assert!(
         !doc_codes.is_empty() && !table_rows.is_empty(),
         "expected SQLSTATE codes in docs/postgresql-compatibility.md"
