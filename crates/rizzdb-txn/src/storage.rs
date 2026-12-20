@@ -982,6 +982,11 @@ impl EngineInner {
         // The last failed help step's error: a timeout after failed help steps names it in
         // `WriteStalled`'s reason.
         let mut help_error: Option<Error> = None;
+        // Consecutive full-slice real-time timeouts with no progress and no clock advance under
+        // `Maintenance::Manual` (~500 ms: 5x above multi-threaded backoff tests' 100 ms quiet
+        // checks while still failing single-threaded frozen-`SimClock` stalls well under 1 s).
+        const FROZEN_CLOCK_STALL_SLICES: u32 = 50;
+        let mut frozen_slices: u32 = 0;
         loop {
             let seen = progress.generation();
             let Some(stall) = self.stall_of(lsm) else {
@@ -1006,7 +1011,7 @@ impl EngineInner {
                 record();
                 return Err(Error::Closed);
             }
-            if clock.now() >= deadline {
+            if clock.now() >= deadline || frozen_slices >= FROZEN_CLOCK_STALL_SLICES {
                 record();
                 counters.stall_timeouts.fetch_add(1, RELAXED);
                 let mut reason = stall.describe();
@@ -1037,7 +1042,10 @@ impl EngineInner {
             {
                 help_not_before = None;
                 match self.help(stall) {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        frozen_slices = 0;
+                        continue;
+                    }
                     Ok(false) => {}
                     // A failed help step (a flush's I/O error, retried with backoff by the
                     // next one) is waited out: the commit fails only at `stall_timeout`.
@@ -1064,9 +1072,21 @@ impl EngineInner {
             }
             // Sleeps on progress (in slices re-reading the clock) until the stall clears,
             // the help backoff ends or the deadline passes.
+            let now = clock.now();
             let slice = clock.before_wait(STALL_SLICE);
             if !slice.is_zero() {
-                progress.wait_unchanged(seen, slice);
+                let timed_out = progress.wait_unchanged(seen, slice);
+                if timed_out
+                    && self.tasks.executor.is_none()
+                    && progress.generation() == seen
+                    && clock.now() == now
+                {
+                    frozen_slices += 1;
+                } else {
+                    frozen_slices = 0;
+                }
+            } else {
+                frozen_slices = 0;
             }
         }
     }

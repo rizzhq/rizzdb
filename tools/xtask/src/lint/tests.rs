@@ -24,6 +24,7 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["loom/names.rs", "loom/gated_loom.rs"],
             &loom_names,
         ),
+        ("bin-exe", &["bin_exe/uses.rs"], &bare_cargo_bin_exe),
         ("raw-parts", &["raw_parts/uses.rs"], &raw_parts_uses),
         (
             "canonical-semantics",

@@ -22,8 +22,8 @@ pub(crate) use query_rules::{
     thread_locals, whole_reads,
 };
 pub(crate) use safety_rules::{
-    index_gates, loom_names, model_uses, raw_parts_uses, std_locks, test_feature_cfgs,
-    testing_gates, tree_features, unsafe_words,
+    bare_cargo_bin_exe, index_gates, loom_names, model_uses, raw_parts_uses, std_locks,
+    test_feature_cfgs, testing_gates, tree_features, unsafe_words,
 };
 
 use crate::tokens::{Item, Tok, direct, items, lex};
@@ -228,6 +228,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.dispatch()?;
     lint.unsafe_code()?;
     lint.loom()?;
+    lint.bin_exe()?;
     lint.raw_parts()?;
     lint.canonical_semantics()?;
     lint.query_limits()?;

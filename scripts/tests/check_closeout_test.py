@@ -57,6 +57,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
                 "cargo check (experimental)",
+                "cargo check (release demo-shop)",
                 "cargo check (loom)",
                 "cargo test (shuttle)",
                 "nextest (ci)",

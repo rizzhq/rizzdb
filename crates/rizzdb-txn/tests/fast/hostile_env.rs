@@ -547,3 +547,53 @@ fn blob_append_io_failure_never_corrupts_subsequent_staged_blob_reads() {
         Err(other) => panic!("unexpected commit error: {other:?}"),
     }
 }
+
+/// Under `Maintenance::Manual` with a frozen `SimClock` and a long `stall_timeout`, a write stall
+/// whose `help()` flush fails under injected I/O errors must fail cleanly with `WriteStalled`
+/// instead of spinning indefinitely waiting for simulated time with no driver.
+#[test]
+fn manual_maintenance_frozen_sim_clock_fails_write_stalled_without_hanging() {
+    let clock = SimClock::new();
+    let vfs = SimVfs::new(0x57A1_1001);
+    let mut lsm = LsmConfig::tiny();
+    lsm.max_frozen = 2;
+    lsm.stall_timeout = Duration::from_secs(60);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        clock: clock.clone(),
+        lsm,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (tid, _) = engine.create_table(kv_table()).unwrap();
+
+    // Fill and freeze `max_frozen` memtables so the next commit enters the stall loop.
+    for k in 0..2i64 {
+        let mut tx = engine.begin();
+        tx.insert(tid, make_row(k, "seed")).unwrap();
+        tx.commit().unwrap();
+        assert!(engine.lsm_freeze(tid).unwrap());
+    }
+
+    // Fail writes so `help()` cannot flush a frozen memtable while `SimClock` stays frozen at 0.
+    vfs.fail_writes(1.0);
+    let mut tx = engine.begin();
+    tx.insert(tid, make_row(99, "stalled")).unwrap();
+    let err = tx
+        .commit()
+        .expect_err("stalled manual-maintenance commit under frozen SimClock must fail");
+    assert!(
+        matches!(err, Error::WriteStalled { table, .. } if table == tid),
+        "expected WriteStalled for table {tid}, got {err:?}"
+    );
+    assert_eq!(engine.lsm_stats().stall_timeouts, 1);
+    assert_eq!(clock.now().0, 0, "SimClock stayed frozen");
+
+    // Once faults clear, the next commit helps flush and succeeds cleanly.
+    vfs.clear_faults();
+    let mut tx = engine.begin();
+    tx.insert(tid, make_row(100, "recovered")).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(engine.begin_read_only().scan(tid).unwrap().len(), 3);
+}

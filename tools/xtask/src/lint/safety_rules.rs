@@ -382,3 +382,55 @@ pub(crate) fn std_locks(src: &Source) -> BTreeSet<usize> {
         .filter(|&l| !marked(src, l, "// lock:", &uses))
         .collect()
 }
+
+/// Unquotes a Rust normal (`"..."`) or raw (`r"..."`, `r#"..."#`) string literal token.
+fn unquote_str_lit(raw: &str) -> Option<&str> {
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner);
+    }
+    let rest = raw.strip_prefix('r')?;
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let after_open = rest.get(hashes..)?.strip_prefix('"')?;
+    let end = after_open.len().checked_sub(1 + hashes)?;
+    let (inner, close) = after_open.split_at(end);
+    let close_hashes = close.strip_prefix('"')?;
+    (close_hashes.len() == hashes && close_hashes.bytes().all(|b| b == b'#')).then_some(inner)
+}
+
+/// Flags compile-time `env!("CARGO_BIN_EXE_<bin>")` / `option_env!("CARGO_BIN_EXE_<bin>")` calls
+/// unless the same file also checks `"NEXTEST_BIN_EXE_<bin>"`, because archived nextest runs
+/// (`cargo nextest run --archive-file`) relocate binaries and bake stale paths into `env!`.
+pub(crate) fn bare_cargo_bin_exe(src: &Source) -> BTreeSet<usize> {
+    let t = &src.toks;
+    let nextest_bins: BTreeSet<&str> = t
+        .iter()
+        .filter_map(|tok| match &tok.kind {
+            Kind::Lit(raw) => unquote_str_lit(raw)?.strip_prefix("NEXTEST_BIN_EXE_"),
+            _ => None,
+        })
+        .collect();
+    let mut out = BTreeSet::new();
+    for i in 0..t.len() {
+        if !(t[i].is_ident("env") || t[i].is_ident("option_env")) {
+            continue;
+        }
+        if !t.get(i + 1).is_some_and(|x| x.is_punct('!')) {
+            continue;
+        }
+        let Some(close) = t.get(i + 2).and_then(|x| {
+            x.opens('(')
+                .or_else(|| x.opens('['))
+                .or_else(|| x.opens('{'))
+        }) else {
+            continue;
+        };
+        if i + 3 < close
+            && let Kind::Lit(raw) = &t[i + 3].kind
+            && let Some(bin) = unquote_str_lit(raw).and_then(|s| s.strip_prefix("CARGO_BIN_EXE_"))
+            && !nextest_bins.contains(bin)
+        {
+            out.insert(t[i].line);
+        }
+    }
+    out
+}

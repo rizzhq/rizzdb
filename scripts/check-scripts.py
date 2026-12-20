@@ -107,6 +107,62 @@ def check_workflow_python(workflows_dir: Path, cache_dir: str) -> tuple[int, boo
     return len(blocks), ok
 
 
+def check_workflow_yaml(workflows_dir: Path) -> tuple[int, bool]:
+    """Validate YAML syntax for every `.yml`/`.yaml` file under `workflows_dir`.
+
+    Uses `PyYAML` when available, otherwise falls back to `ruby -ryaml`. A missing parser is an
+    error so broken workflow YAML never slips past silently. Returns `(file_count, ok)`.
+    """
+    if not workflows_dir.is_dir():
+        return 0, True
+    files = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+    )
+    if not files:
+        return 0, True
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        ok = True
+        for wf in files:
+            try:
+                yaml.safe_load(wf.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"check-scripts: workflow YAML syntax error in {wf.name}: {exc}",
+                    file=sys.stderr,
+                )
+                ok = False
+        return len(files), ok
+    ruby = shutil.which("ruby")
+    if ruby is None:
+        print(
+            "check-scripts: neither PyYAML nor ruby is installed to validate workflow YAML",
+            file=sys.stderr,
+        )
+        return len(files), False
+    script = (
+        "require 'yaml'; ok = true; "
+        "ARGV.each { |f| begin; YAML.load_file(f); "
+        'rescue StandardError => e; warn "#{f}: #{e.message}"; ok = false; end }; '
+        "exit(ok ? 0 : 1)"
+    )
+    proc = subprocess.run(
+        [ruby, "-e", script, *map(str, files)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        print("check-scripts: workflow YAML syntax check failed", file=sys.stderr)
+        return len(files), False
+    return len(files), True
+
+
 def need(tool: str, install: str = INSTALL) -> None:
     if shutil.which(tool) is None:
         print(f"check-scripts: '{tool}' is not installed (install: {install})", file=sys.stderr)
@@ -202,6 +258,10 @@ def main() -> int:
         print(
             f"check-scripts: ruff check, ruff format --check, and py_compile on {len(python_files)} Python files"
         )
+        yaml_count, yaml_ok = check_workflow_yaml(ROOT / ".github" / "workflows")
+        if not yaml_ok:
+            failed = True
+        print(f"check-scripts: YAML syntax ok on {yaml_count} workflow file(s)")
         wf_count, wf_ok = check_workflow_python(ROOT / ".github" / "workflows", cache)
         if not wf_ok:
             failed = True

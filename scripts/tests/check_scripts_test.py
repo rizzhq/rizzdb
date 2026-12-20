@@ -77,6 +77,31 @@ class CheckScriptsWorkflowPythonTests(unittest.TestCase):
             self.assertGreaterEqual(count, 2)
             self.assertTrue(ok)
 
+    def test_valid_and_invalid_workflow_yaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = Path(tmp) / "workflows"
+            wf_dir.mkdir()
+            (wf_dir / "good.yml").write_text(
+                "name: Good\non: [push]\njobs:\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            count, ok = mod.check_workflow_yaml(wf_dir)
+            self.assertEqual(count, 1)
+            self.assertTrue(ok)
+
+            (wf_dir / "bad.yml").write_text(
+                "name: Bad\njobs:\n  ok:\n    steps:\n      - name: Run peak:: check\n        run: echo hi\n",
+                encoding="utf-8",
+            )
+            count, ok = mod.check_workflow_yaml(wf_dir)
+            self.assertEqual(count, 2)
+            self.assertFalse(ok)
+
+    def test_repo_workflows_pass_yaml_syntax(self) -> None:
+        count, ok = mod.check_workflow_yaml(ROOT / ".github" / "workflows")
+        self.assertGreaterEqual(count, 5)
+        self.assertTrue(ok)
+
 
 if __name__ == "__main__":
     unittest.main()
