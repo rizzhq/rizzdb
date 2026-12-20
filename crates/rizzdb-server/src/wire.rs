@@ -389,25 +389,46 @@ impl ClientStream {
     }
 
     #[allow(clippy::disallowed_methods)]
+    fn check_shutdown_or_socket_timeout(
+        &self,
+        socket_deadline: Instant,
+        kind_label: &str,
+    ) -> io::Result<()> {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "server shutting down",
+            ));
+        }
+        if Instant::now() >= socket_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("socket {kind_label} timed out"),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::disallowed_methods)]
     fn write_all_checked(&mut self, mut buf: &[u8]) -> io::Result<()> {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.write_all(buf);
         }
-        let mut deadline = Instant::now() + self.write_timeout;
+        let socket_deadline = Instant::now() + self.write_timeout;
+        let mut abort_deadline = socket_deadline;
         if let Some(stmt_dl) = self.statement_deadline {
-            deadline = deadline.min(stmt_dl);
+            abort_deadline = abort_deadline.min(stmt_dl);
         }
-        let check_ctrl =
-            self.shutdown.is_some() || self.cancel.is_some() || self.statement_deadline.is_some();
         while !buf.is_empty() {
-            if check_ctrl {
-                self.check_write_abort(deadline, "write")?;
-            } else if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "socket write timed out",
-                ));
-            }
+            // Only shutdown and the socket write timeout abort an actively draining write;
+            // statement timeout and user cancel are checked cleanly at DataRow frame boundaries
+            // while the client keeps reading, and inside the socket-blocked (`WouldBlock` /
+            // `TimedOut`) branch below if a client stalls.
+            self.check_shutdown_or_socket_timeout(socket_deadline, "write")?;
             match &mut self.inner {
                 Transport::Plain(sock) => match sock.write(buf) {
                     Ok(0) => {
@@ -425,6 +446,7 @@ impl ClientStream {
                                 | io::ErrorKind::Interrupted
                         ) =>
                     {
+                        self.check_write_abort(abort_deadline, "write")?;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -432,8 +454,8 @@ impl ClientStream {
                 #[cfg(feature = "tls")]
                 Transport::Tls { conn, sock } => {
                     // Drain any pending TLS ciphertext one syscall at a time before buffering
-                    // additional plaintext so outbound TLS memory stays bounded and every syscall
-                    // re-checks `shutdown`, `cancel`, and `deadline`.
+                    // additional plaintext so outbound TLS memory stays bounded and every stalled
+                    // syscall re-checks `shutdown`, `cancel`, and `deadline`.
                     if conn.wants_write() {
                         match conn.write_tls(sock) {
                             Ok(0) => {
@@ -451,6 +473,7 @@ impl ClientStream {
                                         | io::ErrorKind::Interrupted
                                 ) =>
                             {
+                                self.check_write_abort(abort_deadline, "write")?;
                                 continue;
                             }
                             Err(e) => return Err(e),
@@ -476,21 +499,13 @@ impl ClientStream {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.flush();
         }
-        let mut deadline = Instant::now() + self.write_timeout;
+        let socket_deadline = Instant::now() + self.write_timeout;
+        let mut abort_deadline = socket_deadline;
         if let Some(stmt_dl) = self.statement_deadline {
-            deadline = deadline.min(stmt_dl);
+            abort_deadline = abort_deadline.min(stmt_dl);
         }
-        let check_ctrl =
-            self.shutdown.is_some() || self.cancel.is_some() || self.statement_deadline.is_some();
         loop {
-            if check_ctrl {
-                self.check_write_abort(deadline, "flush")?;
-            } else if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "socket flush timed out",
-                ));
-            }
+            self.check_shutdown_or_socket_timeout(socket_deadline, "flush")?;
             match &mut self.inner {
                 Transport::Plain(sock) => match sock.flush() {
                     Ok(()) => return Ok(()),
@@ -502,6 +517,7 @@ impl ClientStream {
                                 | io::ErrorKind::Interrupted
                         ) =>
                     {
+                        self.check_write_abort(abort_deadline, "flush")?;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -527,6 +543,7 @@ impl ClientStream {
                                     | io::ErrorKind::Interrupted
                             ) =>
                         {
+                            self.check_write_abort(abort_deadline, "flush")?;
                             continue;
                         }
                         Err(e) => return Err(e),
