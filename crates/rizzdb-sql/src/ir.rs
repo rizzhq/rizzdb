@@ -323,7 +323,9 @@ impl BindScope {
                         "NATURAL JOIN column {name:?} is ambiguous on right side"
                     )));
                 }
-                if !DataType::comparable(l.binding.data_type, *dt) {
+                if !DataType::comparable(l.binding.data_type, *dt)
+                    && !DataType::is_mixed_comparable(l.binding.data_type, *dt)
+                {
                     return Err(invalid(format!(
                         "NATURAL JOIN column {name:?} has incompatible types {:?} and {dt:?}",
                         l.binding.data_type
@@ -932,6 +934,7 @@ impl TypedExpr {
             | "ARRAY_TO_STRING"
             | "PG_ARRAY_INDEX"
             | "PG_GET_STATISTICSOBJDEF_COLUMNS"
+            | "PG_TYPEOF"
             | "STRING_AGG"
             | "STRING_AGG_DISTINCT" => ExprType::Known(DataType::Text),
             "CURRENT_TIMESTAMP" | "NOW" | "DATE_TRUNC" => {
@@ -946,7 +949,7 @@ impl TypedExpr {
             "ROUND" => {
                 let digits = match args.get(1) {
                     None => None,
-                    Some(Self::Literal(Value::Int64(d), _)) => Some(*d),
+                    Some(Self::Literal(v, _)) if v.as_i64().is_some() => v.as_i64(),
                     Some(_) => Some(18),
                 };
                 match args.first().map(Self::expr_type) {
@@ -2420,11 +2423,19 @@ fn table_func_columns(
 ) -> Vec<(String, DataType)> {
     let mut cols = match name {
         "GENERATE_SERIES" => {
-            let dt = args
-                .first()
-                .and_then(TypedExpr::data_type)
-                .unwrap_or(DataType::Int64);
-            vec![("generate_series".to_owned(), dt)]
+            let mut dt: Option<DataType> = None;
+            for arg in args {
+                if let Some(adt) = arg.data_type() {
+                    dt = Some(match (dt, adt) {
+                        (None, DataType::Int16) => DataType::Int32,
+                        (None, t) => t,
+                        (Some(DataType::Int64), _) | (_, DataType::Int64) => DataType::Int64,
+                        (Some(a), b) if a.is_integer() && b.is_integer() => DataType::Int32,
+                        (Some(a), _) => a,
+                    });
+                }
+            }
+            vec![("generate_series".to_owned(), dt.unwrap_or(DataType::Int64))]
         }
         "UNNEST" => vec![("unnest".to_owned(), DataType::Text)],
         "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int64)],
@@ -2739,8 +2750,6 @@ fn cast_target_col_name(target: &CastTarget) -> &'static str {
         CastTarget::UnboundedNumeric => "numeric",
         CastTarget::Array(elem) => cast_target_col_name(elem),
         CastTarget::Scalar { data_type, bound } => match bound {
-            Some(rizzdb_core::ColumnTypeBound::SmallInt) => "int2",
-            Some(rizzdb_core::ColumnTypeBound::Int) => "int4",
             Some(rizzdb_core::ColumnTypeBound::Varchar(_)) => "varchar",
             Some(rizzdb_core::ColumnTypeBound::Char(_)) => "bpchar",
             None => data_type.pg_short_name(),

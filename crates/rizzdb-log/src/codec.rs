@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{
     BLOB_REF_LEN, BlobKind, BlobReader, BlobRef, CatalogVersion, CheckConstraint, Column,
-    ColumnDef, ColumnId, ColumnTypeBound, DataType, Date, Decimal, F64, IndexDef, IndexId,
+    ColumnDef, ColumnId, ColumnTypeBound, DataType, Date, Decimal, F32, F64, IndexDef, IndexId,
     IndexKind, Json, MAX_KEY_COLUMNS, MAX_VALUE_BYTES, Physical, Row, RowId, SchemaChange,
     TableConstraints, TableDef, TableId, TableStorage, TextFilter, Timestamp, TimestampMicros,
     TxnId, Value, ValueRange,
@@ -161,6 +161,14 @@ impl Writer {
     pub fn u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
+    /// Writes an `i16`.
+    pub fn i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    /// Writes an `i32`.
+    pub fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
     /// Writes an `i64`.
     pub fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -240,10 +248,20 @@ impl<'a> Reader<'a> {
     pub fn u16(&mut self) -> DecodeResult<u16> {
         Ok(u16::from_le_bytes(self.array()?))
     }
+    /// Reads an `i16`.
+    #[inline]
+    pub fn i16(&mut self) -> DecodeResult<i16> {
+        Ok(i16::from_le_bytes(self.array()?))
+    }
     /// Reads a `u32`.
     #[inline]
     pub fn u32(&mut self) -> DecodeResult<u32> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+    /// Reads an `i32`.
+    #[inline]
+    pub fn i32(&mut self) -> DecodeResult<i32> {
+        Ok(i32::from_le_bytes(self.array()?))
     }
     /// Reads a `u64`.
     #[inline]
@@ -335,6 +353,18 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.len(b.len());
             w.raw(b);
         }
+        Value::Int16(n) => {
+            w.u8(14);
+            w.i16(*n);
+        }
+        Value::Int32(n) => {
+            w.u8(15);
+            w.i32(*n);
+        }
+        Value::Float32(f) => {
+            w.u8(16);
+            w.u32(f.get().to_bits());
+        }
     }
 }
 
@@ -383,6 +413,16 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
                 return Err("non-canonical decimal128".to_owned());
             }
             Value::decimal(units, scale).map_err(|e| e.to_string())?
+        }
+        14 => Value::Int16(r.i16()?),
+        15 => Value::Int32(r.i32()?),
+        16 => {
+            let bits = r.u32()?;
+            let f = F32::new(f32::from_bits(bits));
+            if f.get().to_bits() != bits {
+                return Err("non-canonical float32".to_owned());
+            }
+            Value::Float32(f)
         }
         t => return Err(format!("invalid value tag {t}")),
     })
@@ -473,6 +513,8 @@ pub fn value_len(v: &Value) -> usize {
     1 + match v {
         Value::Null => 0,
         Value::Bool(_) => 1,
+        Value::Int16(_) => 2,
+        Value::Int32(_) | Value::Float32(_) => 4,
         Value::Int64(_) | Value::Float64(_) => 8,
         Value::Text(s) => 4 + s.len(),
         Value::Json(j) => 4 + j.as_str().len(),
@@ -598,6 +640,21 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             let _ = get_blob_ref(r)?;
             32
         }
+        14 => {
+            r.i16()?;
+            0
+        }
+        15 => {
+            r.i32()?;
+            0
+        }
+        16 => {
+            let bits = r.u32()?;
+            if F32::new(f32::from_bits(bits)).get().to_bits() != bits {
+                return Err("non-canonical float32".to_owned());
+            }
+            0
+        }
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -620,6 +677,8 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
         match data.get(p) {
             Some(0) => r.pos = p + 1,
             Some(2) if rest >= 9 => r.pos = p + 9,
+            Some(14) if rest >= 3 => r.pos = p + 3,
+            Some(15) if rest >= 5 => r.pos = p + 5,
             Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
             Some(4 | 5 | 9) if rest >= 5 => {
                 let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes"));
@@ -652,6 +711,8 @@ pub fn skip_row_framing(r: &mut Reader<'_>) -> DecodeResult<usize> {
         match data.get(p) {
             Some(0) => r.pos = p + 1,
             Some(2) if rest >= 9 => r.pos = p + 9,
+            Some(14) if rest >= 3 => r.pos = p + 3,
+            Some(15) if rest >= 5 => r.pos = p + 5,
             Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
             Some(4 | 5 | 9) if rest >= 5 => {
                 let len =
@@ -714,6 +775,14 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 2;
             return Ok(());
         }
+        Some(14) if rest >= 3 => {
+            r.pos = p + 3;
+            return Ok(());
+        }
+        Some(7 | 15 | 16) if rest >= 5 => {
+            r.pos = p + 5;
+            return Ok(());
+        }
         Some(2 | 3 | 8) if rest >= 9 => {
             r.pos = p + 9;
             return Ok(());
@@ -729,10 +798,6 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 10;
             return Ok(());
         }
-        Some(7) if rest >= 5 => {
-            r.pos = p + 5;
-            return Ok(());
-        }
         Some(10) if rest >= 18 => {
             r.pos = p + 18;
             return Ok(());
@@ -746,10 +811,11 @@ fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
     let n = match r.u8()? {
         0 => 0,
         1 => 1,
+        14 => 2,
+        7 | 15 | 16 => 4,
         2 | 3 | 8 => 8,
         4 | 5 | 9 => r.count(1)?,
         6 => 9,
-        7 => 4,
         10 => 17,
         TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES => BLOB_REF_LEN,
         t => return Err(format!("invalid value tag {t}")),
@@ -1247,7 +1313,8 @@ pub const DECIMAL_TYPE_TAG: u8 = 5;
 
 /// Encodes a data type (catalog records and persisted index files): a tag (0 `Int64`,
 /// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
-/// `scale: u8`, 6 `Date`, 7 `Timestamp`; ADR-0026 decision 7).
+/// `scale: u8`, 6 `Date`, 7 `Timestamp`, 8 `Bytes`, 9 `Int16`, 10 `Int32`, 11 `Float32`;
+/// ADR-0026 decision 7).
 pub fn put_data_type(w: &mut Writer, t: DataType) {
     match t {
         DataType::Int64 => w.u8(0),
@@ -1263,6 +1330,9 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
         DataType::Date => w.u8(6),
         DataType::Timestamp => w.u8(7),
         DataType::Bytes => w.u8(8),
+        DataType::Int16 => w.u8(9),
+        DataType::Int32 => w.u8(10),
+        DataType::Float32 => w.u8(11),
     }
 }
 
@@ -1285,6 +1355,9 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         6 => DataType::Date,
         7 => DataType::Timestamp,
         8 => DataType::Bytes,
+        9 => DataType::Int16,
+        10 => DataType::Int32,
+        11 => DataType::Float32,
         t => return Err(format!("invalid data type tag {t}")),
     })
 }
@@ -1649,15 +1722,12 @@ fn catalog_change_has_type_bounds(change: &CatalogChange) -> bool {
 fn put_column_type_bound(w: &mut Writer, bound: ColumnTypeBound) {
     w.u8(bound.tag());
     match bound {
-        ColumnTypeBound::SmallInt | ColumnTypeBound::Int => {}
         ColumnTypeBound::Varchar(n) | ColumnTypeBound::Char(n) => w.u32(n),
     }
 }
 
 fn get_column_type_bound(r: &mut Reader<'_>) -> DecodeResult<ColumnTypeBound> {
     match r.u8()? {
-        1 => Ok(ColumnTypeBound::SmallInt),
-        2 => Ok(ColumnTypeBound::Int),
         3 => {
             let n = r.u32()?;
             if n == 0 {
@@ -2944,7 +3014,31 @@ mod tests {
         for bad in [[5, 0, 0], [5, 39, 2], [5, 4, 5]] {
             assert!(get_data_type(&mut Reader::new(&bad)).is_err(), "{bad:?}");
         }
-        assert!(get_data_type(&mut Reader::new(&[9])).is_err());
+        assert!(get_data_type(&mut Reader::new(&[12])).is_err());
+
+        // Narrow numerics: Int16 (tag 9 / value tag 14), Int32 (tag 10 / value tag 15),
+        // Float32 (tag 11 / value tag 16).
+        let mut w = Writer::new();
+        for t in [DataType::Int16, DataType::Int32, DataType::Float32] {
+            put_data_type(&mut w, t);
+        }
+        let dt_bytes = w.into_bytes();
+        assert_eq!(dt_bytes, [9, 10, 11]);
+        let mut r = Reader::new(&dt_bytes);
+        assert_eq!(get_data_type(&mut r).unwrap(), DataType::Int16);
+        assert_eq!(get_data_type(&mut r).unwrap(), DataType::Int32);
+        assert_eq!(get_data_type(&mut r).unwrap(), DataType::Float32);
+
+        let mut w = Writer::new();
+        put_value(&mut w, &Value::Int16(-32000));
+        put_value(&mut w, &Value::Int32(1_000_000));
+        put_value(&mut w, &Value::float32(1.5));
+        let val_bytes = w.into_bytes();
+        let mut r = Reader::new(&val_bytes);
+        assert_eq!(get_value(&mut r).unwrap(), Value::Int16(-32000));
+        assert_eq!(get_value(&mut r).unwrap(), Value::Int32(1_000_000));
+        assert_eq!(get_value(&mut r).unwrap(), Value::float32(1.5));
+        assert!(r.finish().is_ok());
     }
 
     #[test]
@@ -4008,8 +4102,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut type_bounds = BTreeMap::new();
-        type_bounds.insert(ColumnId::new(0), ColumnTypeBound::SmallInt);
-        type_bounds.insert(ColumnId::new(1), ColumnTypeBound::Int);
         type_bounds.insert(ColumnId::new(2), ColumnTypeBound::Varchar(16));
         type_bounds.insert(ColumnId::new(3), ColumnTypeBound::Char(4));
 
@@ -4019,12 +4111,12 @@ mod tests {
             columns: vec![
                 ColumnDef {
                     name: "s".to_owned(),
-                    data_type: DataType::Int64,
+                    data_type: DataType::Int16,
                     nullable: false,
                 },
                 ColumnDef {
                     name: "i".to_owned(),
-                    data_type: DataType::Int64,
+                    data_type: DataType::Int32,
                     nullable: true,
                 },
                 ColumnDef {
@@ -4117,11 +4209,11 @@ mod tests {
                 change: SchemaChange::AddColumnBounded {
                     column: ColumnDef {
                         name: "code".to_owned(),
-                        data_type: DataType::Int64,
+                        data_type: DataType::Text,
                         nullable: true,
                     },
-                    default: Value::Int64(7),
-                    type_bound: ColumnTypeBound::SmallInt,
+                    default: Value::text("ok"),
+                    type_bound: ColumnTypeBound::Varchar(8),
                 },
             },
         });

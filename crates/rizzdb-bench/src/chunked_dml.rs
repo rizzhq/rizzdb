@@ -129,9 +129,9 @@ pub fn run_chunked_dml(dir: &Path, opts: &ChunkedDmlOpts) -> ChunkedDmlReport {
 
     let (load_secs, insert_select_secs, update_secs) = {
         let db = Database::create_with(dir, cfg.clone()).expect("create database");
-        db.execute("CREATE TABLE src (id INT PRIMARY KEY, val INT NOT NULL)")
+        db.execute("CREATE TABLE src (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
             .expect("create src");
-        db.execute("CREATE TABLE dst (id INT PRIMARY KEY, val INT NOT NULL)")
+        db.execute("CREATE TABLE dst (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
             .expect("create dst");
 
         let t0 = Instant::now();

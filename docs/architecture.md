@@ -102,11 +102,12 @@ flowchart TB
 codecs, comparison kernels, and index encoders dispatch on a compact set of physical types whose
 order matches logical order ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)):
 
-- **Logical types:** `Int64`, `Float64` (canonicalized NaN/signed zero), `Bool`, `Text` (UTF-8),
-  `Json` (normalized), `Decimal { precision: 1..=38, scale }`, `Date` (Gregorian day),
-  `Timestamp` (microseconds without time zone), and `Bytes`.
-- **Physical types:** `I64` (`Int64`, narrow `Decimal` with `p ≤ 18`, `Date`, `Timestamp`),
-  `I128` (wide `Decimal` with `19 ≤ p ≤ 38`), `F64`, `Bool`, `Text`, `Json`, and `Bytes`.
+- **Logical types:** `Int16`, `Int32`, `Int64`, `Float32`, `Float64` (canonicalized NaN/signed
+  zero), `Bool`, `Text` (UTF-8), `Json` (normalized), `Decimal { precision: 1..=38, scale }`,
+  `Date` (Gregorian day), `Timestamp` (microseconds without time zone), and `Bytes`.
+- **Physical types:** `I16`, `I32`, `I64` (`Int64`, narrow `Decimal` with `p ≤ 18`, `Date`,
+  `Timestamp`), `I128` (wide `Decimal` with `19 ≤ p ≤ 38`), `F32`, `F64`, `Bool`, `Text`, `Json`,
+  and `Bytes`.
 - **Schema evolution ([ADR-0020](adr/0020-stable-column-ids-and-schema-evolution.md)):**
   Columns carry stable `ColumnId`s independent of positional display order. Adding, dropping, or
   renaming columns records a catalog version change without rewriting existing run files.

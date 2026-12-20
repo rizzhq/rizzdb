@@ -36,7 +36,7 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             }
             let oid = match eval(&args[0])? {
                 Value::Null => return Ok(Value::Null),
-                Value::Int64(n) => n,
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
                 Value::Text(s) => s.parse::<i64>().unwrap_or(0),
                 _ => return Ok(Value::Null),
             };
@@ -53,7 +53,7 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             }
             let oid = match eval(&args[0])? {
                 Value::Null => return Ok(Value::Null),
-                Value::Int64(n) => n,
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
                 Value::Text(s) => s.parse::<i64>().unwrap_or(0),
                 _ => return Ok(Value::Null),
             };
@@ -71,11 +71,14 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
                 // `oid::regclass` formats as relation name (regclassout).
-                Value::Int64(oid) => Ok(Value::text(
-                    &snap
-                        .and_then(|s| s.regclass(oid))
-                        .unwrap_or_else(|| oid.to_string()),
-                )),
+                v if v.as_i64().is_some() => {
+                    let oid = v.as_i64().expect("checked integer");
+                    Ok(Value::text(
+                        &snap
+                            .and_then(|s| s.regclass(oid))
+                            .unwrap_or_else(|| oid.to_string()),
+                    ))
+                }
                 // `'100001'::regclass` or `'users'::regclass` resolves to OID (regclassin).
                 Value::Text(s) => {
                     let trimmed = s.trim();
@@ -125,7 +128,7 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             }
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
-                Value::Int64(oid) => Ok(Value::Int64(oid)),
+                v if v.as_i64().is_some() => Ok(Value::Int64(v.as_i64().expect("checked integer"))),
                 Value::Text(s) => {
                     let trimmed = s.trim();
                     if let Ok(oid) = trimmed.parse::<i64>() {

@@ -77,12 +77,12 @@ mod typed_ir_tests {
         );
         assert_eq!(
             bound.output_schema[1],
-            ("score".to_owned(), DataType::Int64)
+            ("score".to_owned(), DataType::Int32)
         );
 
         // Row-level SlotId evaluator matches exact coerced types and values.
-        let row0 = vec![Value::Int64(1), Value::float(2.5), Value::Int64(4)];
-        let row1 = vec![Value::Int64(2), Value::float(1.5), Value::Int64(10)];
+        let row0 = vec![Value::Int32(1), Value::float(2.5), Value::Int32(4)];
+        let row1 = vec![Value::Int32(2), Value::float(1.5), Value::Int32(10)];
         assert_eq!(
             eval_typed_expr(&RES, &bound.projections[0].expr, &row0, &[]).unwrap(),
             Value::float(2.5)
@@ -93,7 +93,7 @@ mod typed_ir_tests {
         );
         assert_eq!(
             eval_typed_expr(&RES, &bound.projections[1].expr, &row1, &[]).unwrap(),
-            Value::Int64(21)
+            Value::Int32(21)
         );
 
         // Correlated outer slot (`depth = 1`) resolves by integer coordinate with zero string lookup.

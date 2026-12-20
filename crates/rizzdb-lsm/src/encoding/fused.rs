@@ -140,6 +140,10 @@ impl FusedCheck {
                 self.i128_max
                     .map(|x| Value::from_physical(t, Physical::I128(x))),
             ),
+            Data::Float32(_) => (
+                self.fmin.map(|f| Value::float32(f.get() as f32)),
+                self.fmax.map(|f| Value::float32(f.get() as f32)),
+            ),
             Data::Float(_) => (
                 self.fmin.map(|f| Value::from_physical(t, Physical::F64(f))),
                 self.fmax.map(|f| Value::from_physical(t, Physical::F64(f))),
@@ -228,10 +232,18 @@ pub(super) fn check_bitmap_padding(
     Ok(())
 }
 
-/// The value of `I64` type `t` with integer `v`, checked (G12).
+/// The value of integer-backed type `t` (`I16`, `I32`, `I64`) with integer `v`, checked (G12).
 pub(super) fn i64_value(t: DataType, v: i64) -> Result<Value, String> {
-    Value::try_from_physical(t, Physical::I64(v))
-        .ok_or_else(|| format!("G12: {v} is not a value of {t:?}"))
+    match t.physical() {
+        PhysicalType::I16 => i16::try_from(v)
+            .ok()
+            .and_then(|x| Value::try_from_physical(t, Physical::I16(x))),
+        PhysicalType::I32 => i32::try_from(v)
+            .ok()
+            .and_then(|x| Value::try_from_physical(t, Physical::I32(x))),
+        _ => Value::try_from_physical(t, Physical::I64(v)),
+    }
+    .ok_or_else(|| format!("G12: {v} is not a value of {t:?}"))
 }
 
 /// Whether `v` is an integer of `I64` type `t` (G12), without building a `Value` (item A10b:

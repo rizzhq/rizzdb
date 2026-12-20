@@ -263,7 +263,7 @@ fn a_subquery_under_case_and_or_runs_only_where_its_branch_is_taken() {
         ),
         (
             format!("SELECT o.id, 0 FROM cb_o o WHERE o.id = 1 OR {sub} = 20 ORDER BY o.id"),
-            vec![(1, Value::Int64(0)), (2, Value::Int64(0))],
+            vec![(1, Value::Int32(0)), (2, Value::Int32(0))],
         ),
     ];
     for (sql, want) in cases {

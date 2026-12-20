@@ -43,8 +43,11 @@ pub fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
         (true, true) => {}
     }
     match col.data() {
+        ColumnVec::Int16(v) => v[i].cmp(&v[j]),
+        ColumnVec::Int32(v) => v[i].cmp(&v[j]),
         ColumnVec::Int64(v) => v[i].cmp(&v[j]),
         ColumnVec::Int128(v) => v[i].cmp(&v[j]),
+        ColumnVec::Float32(v) => v[i].cmp(&v[j]),
         ColumnVec::Float64(v) => v[i].cmp(&v[j]),
         ColumnVec::Bool(v) => v[i].cmp(&v[j]),
         ColumnVec::Text(v) => v[i].as_ref().cmp(v[j].as_ref()),
@@ -103,11 +106,17 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
             .map(|(x, ok)| ok.then(|| op.holds(f(x))))
             .collect()
     }
-    // An `I64` or `I128` column (`Int64`, `Decimal`, `Date`, `Timestamp`) compares its integers:
-    // the binder checked that the literal's type is comparable with the column's (ADR-0026: a
-    // decimal at the column's scale), so physical order is the logical order.
+    // An integer or decimal/temporal column compares its physical integers: the binder checked
+    // that the literal's type is comparable with the column's (ADR-0026: a decimal at the
+    // column's scale), so physical order is the logical order.
     if DataType::of_literal(lit).is_some_and(|lt| DataType::comparable(col.data_type(), lt)) {
         match (col.data(), lit.physical_for(col.data_type())) {
+            (ColumnVec::Int16(v), Physical::I16(x)) => {
+                return Some(map(v, col.validity(), |a| a.cmp(&x), op));
+            }
+            (ColumnVec::Int32(v), Physical::I32(x)) => {
+                return Some(map(v, col.validity(), |a| a.cmp(&x), op));
+            }
             (ColumnVec::Int64(v), Physical::I64(x)) => {
                 return Some(map(v, col.validity(), |a| a.cmp(&x), op));
             }
@@ -119,6 +128,7 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
     }
     Some(match (col.data(), lit) {
         (_, Value::Null) => vec![None; col.len()],
+        (ColumnVec::Float32(v), Value::Float32(x)) => map(v, col.validity(), |a| a.cmp(x), op),
         (ColumnVec::Float64(v), Value::Float64(x)) => map(v, col.validity(), |a| a.cmp(x), op),
         (ColumnVec::Text(v), Value::Text(x)) => {
             map(v, col.validity(), |a| a.as_ref().cmp(x.as_ref()), op)
@@ -279,6 +289,28 @@ fn in_list(list: &InList, col: &Column) -> Vec<Tri> {
             .is_ok()
     };
     match (col.data(), list.ints()) {
+        (ColumnVec::Int16(v), Some(set)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| {
+                if *ok {
+                    list.answer(set.contains(i64::from(*x)))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        (ColumnVec::Int32(v), Some(set)) => v
+            .iter()
+            .zip(valid)
+            .map(|(x, ok)| {
+                if *ok {
+                    list.answer(set.contains(i64::from(*x)))
+                } else {
+                    None
+                }
+            })
+            .collect(),
         (ColumnVec::Int64(v), Some(set)) => v
             .iter()
             .zip(valid)
@@ -398,6 +430,7 @@ pub struct Sums {
     pub int_lo: u128,
     pub int_hi: i64,
     pub float: f64,
+    pub float32: f32,
 }
 
 impl Sums {
@@ -443,6 +476,20 @@ pub fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]
     }
     let valid = col.validity();
     match col.data() {
+        ColumnVec::Int16(v) => {
+            for (&r, &g) in rows.iter().zip(group) {
+                if valid[r] {
+                    sums[g as usize].add_i128(i128::from(v[r]));
+                }
+            }
+        }
+        ColumnVec::Int32(v) => {
+            for (&r, &g) in rows.iter().zip(group) {
+                if valid[r] {
+                    sums[g as usize].add_i128(i128::from(v[r]));
+                }
+            }
+        }
         ColumnVec::Int64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
                 if valid[r] {
@@ -454,6 +501,17 @@ pub fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]
             for (&r, &g) in rows.iter().zip(group) {
                 if valid[r] {
                     sums[g as usize].add_i128(v[r]);
+                }
+            }
+        }
+        ColumnVec::Float32(v) => {
+            for (&r, &g) in rows.iter().zip(group) {
+                if valid[r] {
+                    let s = &mut sums[g as usize];
+                    let fx = v[r].get();
+                    s.non_null += 1;
+                    s.float32 += fx;
+                    s.float += f64::from(fx);
                 }
             }
         }
@@ -481,6 +539,16 @@ pub fn accumulate_whole(col: &Column, group: &[u32], sums: &mut [Sums]) {
     let valid = col.validity();
     let whole = all_valid(valid);
     match col.data() {
+        ColumnVec::Int16(v) if whole => {
+            for (&x, &g) in v.iter().zip(group) {
+                sums[g as usize].add_i128(i128::from(x));
+            }
+        }
+        ColumnVec::Int32(v) if whole => {
+            for (&x, &g) in v.iter().zip(group) {
+                sums[g as usize].add_i128(i128::from(x));
+            }
+        }
         ColumnVec::Int64(v) if whole => {
             for (&x, &g) in v.iter().zip(group) {
                 sums[g as usize].add_i128(i128::from(x));
@@ -491,11 +559,34 @@ pub fn accumulate_whole(col: &Column, group: &[u32], sums: &mut [Sums]) {
                 sums[g as usize].add_i128(x);
             }
         }
+        ColumnVec::Float32(v) if whole => {
+            for (&x, &g) in v.iter().zip(group) {
+                let s = &mut sums[g as usize];
+                let fx = x.get();
+                s.non_null += 1;
+                s.float32 += fx;
+                s.float += f64::from(fx);
+            }
+        }
         ColumnVec::Float64(v) if whole => {
             for (&x, &g) in v.iter().zip(group) {
                 let s = &mut sums[g as usize];
                 s.non_null += 1;
                 s.float += x.get();
+            }
+        }
+        ColumnVec::Int16(v) => {
+            for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
+                if ok {
+                    sums[g as usize].add_i128(i128::from(x));
+                }
+            }
+        }
+        ColumnVec::Int32(v) => {
+            for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
+                if ok {
+                    sums[g as usize].add_i128(i128::from(x));
+                }
             }
         }
         ColumnVec::Int64(v) => {
@@ -509,6 +600,17 @@ pub fn accumulate_whole(col: &Column, group: &[u32], sums: &mut [Sums]) {
             for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
                 if ok {
                     sums[g as usize].add_i128(x);
+                }
+            }
+        }
+        ColumnVec::Float32(v) => {
+            for ((&x, &ok), &g) in v.iter().zip(valid).zip(group) {
+                if ok {
+                    let s = &mut sums[g as usize];
+                    let fx = x.get();
+                    s.non_null += 1;
+                    s.float32 += fx;
+                    s.float += f64::from(fx);
                 }
             }
         }
@@ -537,12 +639,20 @@ pub fn accumulate_whole(col: &Column, group: &[u32], sums: &mut [Sums]) {
 }
 
 /// [`accumulate`] of every row of `col` into one group: the column read in place, no row list
-/// and no group per row. A `Float64` sum adds in row order, as the per-row fold.
+/// and no group per row. A float sum adds in row order, as the per-row fold.
 pub fn accumulate_all(col: &Column, sums: &mut Sums) {
     let valid = col.validity();
     let whole = all_valid(valid);
     let n = i64::try_from(valid.len()).expect("a batch's rows fit i64");
     match col.data() {
+        ColumnVec::Int16(v) if whole => {
+            sums.non_null += n;
+            sums.add_i128_only(v.iter().map(|x| i128::from(*x)).sum::<i128>());
+        }
+        ColumnVec::Int32(v) if whole => {
+            sums.non_null += n;
+            sums.add_i128_only(v.iter().map(|x| i128::from(*x)).sum::<i128>());
+        }
         ColumnVec::Int64(v) if whole => {
             sums.non_null += n;
             sums.add_i128_only(v.iter().map(|x| i128::from(*x)).sum::<i128>());
@@ -552,6 +662,18 @@ pub fn accumulate_all(col: &Column, sums: &mut Sums) {
                 sums.add_i128(x);
             }
         }
+        ColumnVec::Float32(v) if whole => {
+            sums.non_null += n;
+            let mut total32 = sums.float32;
+            let mut total64 = sums.float;
+            for x in v {
+                let fx = x.get();
+                total32 += fx;
+                total64 += f64::from(fx);
+            }
+            sums.float32 = total32;
+            sums.float = total64;
+        }
         ColumnVec::Float64(v) if whole => {
             sums.non_null += n;
             let mut total = sums.float;
@@ -559,6 +681,20 @@ pub fn accumulate_all(col: &Column, sums: &mut Sums) {
                 total += x.get();
             }
             sums.float = total;
+        }
+        ColumnVec::Int16(v) => {
+            for (x, ok) in v.iter().zip(valid) {
+                if *ok {
+                    sums.add_i128(i128::from(*x));
+                }
+            }
+        }
+        ColumnVec::Int32(v) => {
+            for (x, ok) in v.iter().zip(valid) {
+                if *ok {
+                    sums.add_i128(i128::from(*x));
+                }
+            }
         }
         ColumnVec::Int64(v) => {
             for (x, ok) in v.iter().zip(valid) {
@@ -571,6 +707,16 @@ pub fn accumulate_all(col: &Column, sums: &mut Sums) {
             for (&x, &ok) in v.iter().zip(valid) {
                 if ok {
                     sums.add_i128(x);
+                }
+            }
+        }
+        ColumnVec::Float32(v) => {
+            for (x, ok) in v.iter().zip(valid) {
+                if *ok {
+                    let fx = x.get();
+                    sums.non_null += 1;
+                    sums.float32 += fx;
+                    sums.float += f64::from(fx);
                 }
             }
         }
@@ -1350,8 +1496,11 @@ fn slot_physical(col: &Column, r: usize) -> Option<Physical<'_>> {
         return Some(Physical::Null);
     }
     Some(match col.data() {
+        ColumnVec::Int16(v) => Physical::I16(v[r]),
+        ColumnVec::Int32(v) => Physical::I32(v[r]),
         ColumnVec::Int64(v) => Physical::I64(v[r]),
         ColumnVec::Int128(v) => Physical::I128(v[r]),
+        ColumnVec::Float32(v) => Physical::F32(v[r]),
         ColumnVec::Float64(v) => Physical::F64(v[r]),
         ColumnVec::Bool(v) => Physical::Bool(v[r]),
         ColumnVec::Text(v) => Physical::Text(&v[r]),
@@ -1369,6 +1518,8 @@ fn value_hash(p: Physical<'_>) -> u64 {
     let mut h = FxHasher::default();
     match p {
         Physical::Null => return NULL_HASH,
+        Physical::I16(x) => return i64::from(x) as u64,
+        Physical::I32(x) => return i64::from(x) as u64,
         Physical::I64(x) => return x as u64,
         Physical::I128(x) => {
             if let Ok(n) = i64::try_from(x) {
@@ -1377,6 +1528,7 @@ fn value_hash(p: Physical<'_>) -> u64 {
             x.hash(&mut h);
         }
         Physical::Bool(b) => return u64::from(b) + 2,
+        Physical::F32(x) => x.hash(&mut h),
         Physical::F64(x) => x.hash(&mut h),
         Physical::Text(s) => {
             h.write(s.as_bytes());
@@ -1635,8 +1787,11 @@ fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
             )
         }
         ColumnVec::Dict(d) => assign_hashed(col, rows, |r| d.codes[r]),
+        ColumnVec::Int16(v) => assign_hashed(col, rows, |r| v[r]),
+        ColumnVec::Int32(v) => assign_hashed(col, rows, |r| v[r]),
         ColumnVec::Int64(v) => assign_hashed(col, rows, |r| v[r]),
         ColumnVec::Text(v) => assign_hashed(col, rows, |r| v[r].as_ref()),
+        ColumnVec::Float32(v) => assign_hashed(col, rows, |r| v[r]),
         ColumnVec::Float64(v) => assign_hashed(col, rows, |r| v[r]),
         ColumnVec::Bool(v) => assign_hashed(col, rows, |r| v[r]),
         _ => assign_hashed(col, rows, |r| col.get(r)),
@@ -2335,8 +2490,11 @@ mod tests {
         for (i, s) in seeds.iter().enumerate() {
             if s.is_none() {
                 match &mut data {
+                    ColumnVec::Int16(v) => v[i] = 42,
+                    ColumnVec::Int32(v) => v[i] = 42,
                     ColumnVec::Int64(v) => v[i] = 42,
                     ColumnVec::Int128(v) => v[i] = 42,
+                    ColumnVec::Float32(v) => v[i] = rizzdb_core::F32::new(f32::NAN),
                     ColumnVec::Float64(v) => v[i] = rizzdb_core::F64::new(f64::NAN),
                     ColumnVec::Bool(v) => v[i] = true,
                     ColumnVec::Text(v) => v[i] = Arc::from("junk"),

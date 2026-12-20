@@ -227,51 +227,51 @@ impl Rng {
 pub fn ensure_tables(db: &Database) -> Result<()> {
     let tables = [
         "CREATE TABLE IF NOT EXISTS categories (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             slug TEXT NOT NULL,
             name TEXT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS products (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             sku TEXT NOT NULL,
             name TEXT NOT NULL,
-            category_id INT NOT NULL,
+            category_id BIGINT NOT NULL,
             brand TEXT NOT NULL,
             color TEXT NOT NULL,
-            warranty_months INT NOT NULL,
-            price_cents INT NOT NULL,
-            stock INT NOT NULL,
+            warranty_months BIGINT NOT NULL,
+            price_cents BIGINT NOT NULL,
+            stock BIGINT NOT NULL,
             in_stock BOOL NOT NULL,
-            rating_tenths INT NOT NULL,
+            rating_tenths BIGINT NOT NULL,
             specs JSON NOT NULL,
             tags TEXT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS users (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             email TEXT NOT NULL,
             name TEXT NOT NULL,
             city TEXT NOT NULL,
-            signup_week INT NOT NULL
+            signup_week BIGINT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS orders (
-            id INT PRIMARY KEY,
-            user_id INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
             status TEXT NOT NULL,
             total_cents BIGINT NOT NULL,
-            week INT NOT NULL,
+            week BIGINT NOT NULL,
             created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS order_items (
-            id INT PRIMARY KEY,
-            order_id INT NOT NULL,
-            product_id INT NOT NULL,
-            category_id INT NOT NULL,
-            qty INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            order_id BIGINT NOT NULL,
+            product_id BIGINT NOT NULL,
+            category_id BIGINT NOT NULL,
+            qty BIGINT NOT NULL,
             unit_price_cents BIGINT NOT NULL,
             line_total_cents BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS user_profiles (
-            user_id INT PRIMARY KEY,
+            user_id BIGINT PRIMARY KEY,
             role TEXT NOT NULL,
             status TEXT NOT NULL,
             loyalty_tier TEXT NOT NULL,
@@ -279,25 +279,25 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             country TEXT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS warehouses (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             code TEXT NOT NULL,
             name TEXT NOT NULL,
             city TEXT NOT NULL,
             country TEXT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS inventory_movements (
-            id INT PRIMARY KEY,
-            product_id INT NOT NULL,
-            warehouse_id INT NOT NULL,
-            delta_qty INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            product_id BIGINT NOT NULL,
+            warehouse_id BIGINT NOT NULL,
+            delta_qty BIGINT NOT NULL,
             reason TEXT NOT NULL,
-            ref_order_id INT NOT NULL,
+            ref_order_id BIGINT NOT NULL,
             created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS shipments (
-            id INT PRIMARY KEY,
-            order_id INT NOT NULL,
-            warehouse_id INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            order_id BIGINT NOT NULL,
+            warehouse_id BIGINT NOT NULL,
             carrier TEXT NOT NULL,
             tracking_no TEXT NOT NULL,
             status TEXT NOT NULL,
@@ -306,8 +306,8 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             updated_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS order_events (
-            id INT PRIMARY KEY,
-            order_id INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            order_id BIGINT NOT NULL,
             from_status TEXT NOT NULL,
             to_status TEXT NOT NULL,
             actor TEXT NOT NULL,
@@ -315,10 +315,10 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS reviews (
-            id INT PRIMARY KEY,
-            product_id INT NOT NULL,
-            user_id INT NOT NULL,
-            rating INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            product_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            rating BIGINT NOT NULL,
             title TEXT NOT NULL,
             body TEXT NOT NULL,
             verified_purchase BOOL NOT NULL,
@@ -326,21 +326,21 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
             created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",
         "CREATE TABLE IF NOT EXISTS cart_items (
-            id INT PRIMARY KEY,
-            user_id INT NOT NULL,
-            product_id INT NOT NULL,
-            qty INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            product_id BIGINT NOT NULL,
+            qty BIGINT NOT NULL,
             updated_at_ms BIGINT NOT NULL
         )",
         "CREATE TABLE IF NOT EXISTS product_events (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             session_id TEXT NOT NULL,
-            user_id INT NOT NULL,
+            user_id BIGINT NOT NULL,
             event_type TEXT NOT NULL,
             page_path TEXT NOT NULL,
-            category_id INT NOT NULL,
-            product_id INT NOT NULL,
-            order_id INT NOT NULL,
+            category_id BIGINT NOT NULL,
+            product_id BIGINT NOT NULL,
+            order_id BIGINT NOT NULL,
             detail_json TEXT NOT NULL,
             created_at_ms BIGINT NOT NULL
         ) WITH (storage = 'column')",

@@ -10,7 +10,7 @@
 use std::fmt;
 
 use crate::error::{Error, Result};
-use crate::value::{F64, Json, Value};
+use crate::value::{F32, F64, Json, Value};
 
 /// The largest precision of a narrow [`DataType::Decimal`] stored physically as `i64` (18 digits;
 /// `ADR-0026`).
@@ -48,12 +48,19 @@ const fn max_units(precision: u8, scale: u8) -> Option<i128> {
     }
 }
 
-/// Column data types (ADR-0010; ADR-0026 adds `Decimal`, `Date` and `Timestamp`).
+/// Column data types (ADR-0010; ADR-0026 adds `Decimal`, `Date`, `Timestamp`, `Int16`, `Int32`,
+/// and `Float32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataType {
-    /// 64-bit signed integer.
+    /// 16-bit signed integer (`SMALLINT` / `INT2`).
+    Int16,
+    /// 32-bit signed integer (`INT` / `INTEGER` / `INT4`).
+    Int32,
+    /// 64-bit signed integer (`BIGINT` / `INT8`).
     Int64,
-    /// 64-bit float, canonicalized.
+    /// 32-bit float, canonicalized (`REAL` / `FLOAT4`).
+    Float32,
+    /// 64-bit float, canonicalized (`DOUBLE PRECISION` / `FLOAT8`).
     Float64,
     /// Boolean.
     Bool,
@@ -82,10 +89,16 @@ pub enum DataType {
 /// encoding dispatch on. Physical order equals logical order for every data type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalType {
+    /// `i16`: `Int16`.
+    I16,
+    /// `i32`: `Int32`.
+    I32,
     /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp` (microseconds).
     I64,
     /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units).
     I128,
+    /// Canonical `f32`.
+    F32,
     /// Canonical `f64`.
     F64,
     /// Boolean.
@@ -101,8 +114,14 @@ pub enum PhysicalType {
 /// A data type without its parameters ([`Value::kind`], [`DataType::kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypeKind {
+    /// [`DataType::Int16`].
+    Int16,
+    /// [`DataType::Int32`].
+    Int32,
     /// [`DataType::Int64`].
     Int64,
+    /// [`DataType::Float32`].
+    Float32,
     /// [`DataType::Float64`].
     Float64,
     /// [`DataType::Bool`].
@@ -126,11 +145,17 @@ pub enum TypeKind {
 pub enum Physical<'a> {
     /// NULL.
     Null,
+    /// A 16-bit signed integer ([`PhysicalType::I16`]).
+    I16(i16),
+    /// A 32-bit signed integer ([`PhysicalType::I32`]).
+    I32(i32),
     /// The integer of an [`PhysicalType::I64`] type.
     I64(i64),
     /// The integer of a [`PhysicalType::I128`] type.
     I128(i128),
-    /// A float.
+    /// A 32-bit float.
+    F32(F32),
+    /// A 64-bit float.
     F64(F64),
     /// A boolean.
     Bool(bool),
@@ -1789,6 +1814,21 @@ impl TimestampMicros {
     }
 }
 
+/// Formats an `f32` in PostgreSQL text format (`NaN`, `Infinity`, `-Infinity`, or decimal string).
+pub fn format_pg_f32(x: f32) -> String {
+    if x.is_nan() {
+        "NaN".to_owned()
+    } else if x.is_infinite() {
+        if x.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        }
+    } else {
+        x.to_string()
+    }
+}
+
 /// Formats an `f64` in PostgreSQL text format (`NaN`, `Infinity`, `-Infinity`, or decimal string).
 pub fn format_pg_f64(x: f64) -> String {
     if x.is_nan() {
@@ -1834,16 +1874,19 @@ const fn widened_decimal_precision(p: u8) -> u8 {
 
 impl DataType {
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
-    /// decimals (`19 ≤ p ≤ 38`) use `I128`.
+    /// decimals (`19 ≤ p ≤ 38`) use `I128`, narrow integers use `I16`/`I32`, `Float32` uses `F32`.
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
+            DataType::Int16 => PhysicalType::I16,
+            DataType::Int32 => PhysicalType::I32,
             DataType::Decimal { precision, .. } if precision > MAX_NARROW_DECIMAL_PRECISION => {
                 PhysicalType::I128
             }
             DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
                 PhysicalType::I64
             }
+            DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
             DataType::Text => PhysicalType::Text,
@@ -1852,14 +1895,16 @@ impl DataType {
         }
     }
 
-    /// For an `I64` type, the integers that are values of it, inclusive
-    /// (`Value::try_from_physical(self, Physical::I64(v))` is `Some` exactly inside): all of
+    /// For an integer-backed type (`I16`, `I32`, `I64`), the integers that are values of it,
+    /// inclusive: `i16::MIN..=i16::MAX` for `Int16`, `i32::MIN..=i32::MAX` for `Int32`, all of
     /// `i64` for `Int64`, `±(10^p − 1)` units for narrow `Decimal(p, s)` (`p ≤ 18`), the day and
     /// microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for
     /// other types (including wide `Decimal`s with `p > 18`) and for an invalid `Decimal`
     /// ([`DataType::is_valid`]).
     pub const fn i64_range(self) -> Option<(i64, i64)> {
         match self {
+            DataType::Int16 => Some((i16::MIN as i64, i16::MAX as i64)),
+            DataType::Int32 => Some((i32::MIN as i64, i32::MAX as i64)),
             DataType::Int64 => Some((i64::MIN, i64::MAX)),
             DataType::Decimal { precision, scale } if precision <= MAX_NARROW_DECIMAL_PRECISION => {
                 match max_units(precision, scale) {
@@ -1890,7 +1935,10 @@ impl DataType {
     /// The type without its parameters.
     pub const fn kind(self) -> TypeKind {
         match self {
+            DataType::Int16 => TypeKind::Int16,
+            DataType::Int32 => TypeKind::Int32,
             DataType::Int64 => TypeKind::Int64,
+            DataType::Float32 => TypeKind::Float32,
             DataType::Float64 => TypeKind::Float64,
             DataType::Bool => TypeKind::Bool,
             DataType::Text => TypeKind::Text,
@@ -1902,12 +1950,16 @@ impl DataType {
         }
     }
 
-    /// PostgreSQL internal short type name (`int8`, `float8`, `bool`, `numeric`, ...), used for
-    /// `FigureColname` default names of `CAST` expressions (`ADR-0026`, `ADR-0058`).
+    /// PostgreSQL internal short type name (`int2`, `int4`, `int8`, `float4`, `float8`, `bool`,
+    /// `numeric`, ...), used for `FigureColname` default names of `CAST` expressions (`ADR-0026`,
+    /// `ADR-0058`).
     pub const fn pg_short_name(self) -> &'static str {
         match self {
             DataType::Bool => "bool",
+            DataType::Int16 => "int2",
+            DataType::Int32 => "int4",
             DataType::Int64 => "int8",
+            DataType::Float32 => "float4",
             DataType::Float64 => "float8",
             DataType::Text => "text",
             DataType::Bytes => "bytea",
@@ -1951,7 +2003,10 @@ impl DataType {
     #[inline]
     pub fn admits(self, v: &Value) -> bool {
         match (self, v) {
-            (DataType::Int64, Value::Int64(_))
+            (DataType::Int16, Value::Int16(_))
+            | (DataType::Int32, Value::Int32(_))
+            | (DataType::Int64, Value::Int64(_))
+            | (DataType::Float32, Value::Float32(_))
             | (DataType::Float64, Value::Float64(_))
             | (DataType::Bool, Value::Bool(_))
             | (DataType::Text, Value::Text(_))
@@ -1968,10 +2023,13 @@ impl DataType {
         }
     }
 
-    /// Whether the type can be a primary-key column (ADR-0025): `Int64`, `Bool`, `Text`,
-    /// `Decimal`, `Date`, `Timestamp`.
+    /// Whether the type can be a primary-key column (ADR-0025): `Int16`, `Int32`, `Int64`,
+    /// `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`.
     pub fn is_key_type(self) -> bool {
-        !matches!(self, DataType::Float64 | DataType::Json | DataType::Bytes)
+        !matches!(
+            self,
+            DataType::Float32 | DataType::Float64 | DataType::Json | DataType::Bytes
+        )
     }
 
     /// Whether the type can be a bitmap-index column: the key types.
@@ -1980,18 +2038,23 @@ impl DataType {
     }
 
     /// Whether a bitmap-index position on a column of the type can be banded (ADR-0033 decision
-    /// 3): `Int64`, `Decimal`, `Date`, `Timestamp`.
+    /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`.
     pub fn is_bandable(self) -> bool {
         matches!(
             self,
-            DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Decimal { .. }
+                | DataType::Date
+                | DataType::Timestamp
         )
     }
 
     /// Whether the type can be a column of an ordered index (ADR-0029 decision 2): the key
-    /// types and `Float64`.
+    /// types and `Float32` / `Float64`.
     pub fn is_ordered_index_type(self) -> bool {
-        self.is_key_type() || self == DataType::Float64
+        self.is_key_type() || matches!(self, DataType::Float32 | DataType::Float64)
     }
 
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
@@ -2009,11 +2072,21 @@ impl DataType {
         }
     }
 
-    /// Whether this type is numeric (`Int64`, `Float64`, or `Decimal`).
+    /// Whether this type is a signed integer (`Int16`, `Int32`, or `Int64`).
+    pub const fn is_integer(self) -> bool {
+        matches!(self, DataType::Int16 | DataType::Int32 | DataType::Int64)
+    }
+
+    /// Whether this type is numeric (`Int16`, `Int32`, `Int64`, `Float32`, `Float64`, or `Decimal`).
     pub const fn is_numeric(self) -> bool {
         matches!(
             self,
-            DataType::Int64 | DataType::Float64 | DataType::Decimal { .. }
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal { .. }
         )
     }
 
@@ -2043,15 +2116,21 @@ impl DataType {
         )
     }
 
-    /// Common output type for two expression branches (e.g. `CASE` / `COALESCE`, ADR-0026):
-    /// exact equality for non-numeric types, and the numeric promotion lattice
-    /// `Int64 -> Decimal -> Float64` (`Decimal` pair widens scale to `max(s1, s2)`).
-    /// Returns `None` for incompatible types.
+    /// Common output type for two expression branches (e.g. `CASE` / `COALESCE` / `UNION`,
+    /// ADR-0026): exact equality for non-numeric types, integer widening `Int16 -> Int32 -> Int64`,
+    /// decimal promotion `Int* -> Decimal`, and float promotion (`Float32 + Float32 -> Float32`,
+    /// `Int16 + Float32 -> Float32`, wider mixes -> `Float64`). Returns `None` for incompatible
+    /// types.
     pub fn common_type(self, other: DataType) -> Option<DataType> {
         if self == other {
             return Some(self);
         }
         match (self, other) {
+            (DataType::Int16, DataType::Int32) | (DataType::Int32, DataType::Int16) => {
+                Some(DataType::Int32)
+            }
+            (DataType::Int16 | DataType::Int32, DataType::Int64)
+            | (DataType::Int64, DataType::Int16 | DataType::Int32) => Some(DataType::Int64),
             (
                 DataType::Decimal {
                     precision: p1,
@@ -2072,17 +2151,34 @@ impl DataType {
                 };
                 Some(DataType::Decimal { precision, scale })
             }
-            (DataType::Int64, DataType::Decimal { precision, scale })
-            | (DataType::Decimal { precision, scale }, DataType::Int64) => {
-                let int_digits = precision.saturating_sub(scale).max(19);
+            (int_ty, DataType::Decimal { precision, scale })
+            | (DataType::Decimal { precision, scale }, int_ty)
+                if int_ty.is_integer() =>
+            {
+                let int_width = match int_ty {
+                    DataType::Int16 => 5,
+                    DataType::Int32 => 10,
+                    _ => 19,
+                };
+                let int_digits = precision.saturating_sub(scale).max(int_width);
                 let needed = int_digits.saturating_add(scale).min(MAX_DECIMAL_PRECISION);
                 Some(DataType::Decimal {
                     precision: widened_decimal_precision(needed),
                     scale,
                 })
             }
-            (DataType::Int64 | DataType::Decimal { .. }, DataType::Float64)
-            | (DataType::Float64, DataType::Int64 | DataType::Decimal { .. }) => {
+            (DataType::Int16, DataType::Float32) | (DataType::Float32, DataType::Int16) => {
+                Some(DataType::Float32)
+            }
+            (
+                DataType::Int32 | DataType::Int64 | DataType::Decimal { .. } | DataType::Float64,
+                DataType::Float32,
+            )
+            | (
+                DataType::Float32,
+                DataType::Int32 | DataType::Int64 | DataType::Decimal { .. } | DataType::Float64,
+            ) => Some(DataType::Float64),
+            (a, DataType::Float64) | (DataType::Float64, a) if a.is_numeric() => {
                 Some(DataType::Float64)
             }
             (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => {
@@ -2092,18 +2188,26 @@ impl DataType {
         }
     }
 
-    /// Output [`DataType`] of `self op other` (`ADR-0026`). A decimal result states the scale
-    /// every value of the operation has ([`Value::eval_numeric_arith`]): the common
-    /// scale for `+ - %`, `s1 + s2` for `*` (PostgreSQL's exact product), and `max(s1, s2,`
-    /// [`MIN_DIV_SCALE`]`)` for `/`, whatever the precisions (a quotient needing more integer
-    /// digits than remain overflows).
+    /// Output [`DataType`] of `self op other` (`ADR-0026`, `ADR-0058`). Integer arithmetic
+    /// preserves the wider operand width (`int2 op int2 -> int2`, `int4 op int4 -> int4`,
+    /// `int8 op int8 -> int8`); `float4 op float4 -> float4`, while mixed `int*`/`numeric` with
+    /// `float4` widens to `float8` (matching PostgreSQL). A decimal result states the scale every
+    /// value of the operation has ([`Value::eval_numeric_arith`]).
     pub fn arith_result(self, other: DataType, op: NumericOp) -> Option<DataType> {
+        // PostgreSQL widens mixed integer/numeric + float4 arithmetic to float8.
+        if (self == DataType::Float32 && other != DataType::Float32 && other.is_numeric())
+            || (other == DataType::Float32 && self != DataType::Float32 && self.is_numeric())
+        {
+            return Some(DataType::Float64);
+        }
         let common = self.common_type(other)?;
         let DataType::Decimal { .. } = common else {
-            return matches!(common, DataType::Int64 | DataType::Float64).then_some(common);
+            return common.is_numeric().then_some(common);
         };
         let ps = |t: DataType| match t {
             DataType::Decimal { precision, scale } => (precision, scale),
+            DataType::Int16 => (5, 0),
+            DataType::Int32 => (10, 0),
             _ => (19, 0),
         };
         let ((p1, s1), (p2, s2)) = (ps(self), ps(other));
@@ -2134,7 +2238,8 @@ impl DataType {
     /// Output [`DataType`] of `ROUND(x[, digits])` / `FLOOR(x)` / `CEIL(x)` (`ADR-0026`).
     pub fn round_result(self, digits: Option<i64>) -> Option<DataType> {
         match self {
-            DataType::Int64 => Some(DataType::Int64),
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(self),
+            DataType::Float32 => Some(DataType::Float64),
             DataType::Float64 => Some(DataType::Float64),
             DataType::Decimal { precision, scale } => {
                 let out_scale = match digits {
@@ -2158,7 +2263,10 @@ impl DataType {
         Some(match v {
             Value::Null => return None,
             Value::Bool(_) => DataType::Bool,
+            Value::Int16(_) => DataType::Int16,
+            Value::Int32(_) => DataType::Int32,
             Value::Int64(_) => DataType::Int64,
+            Value::Float32(_) => DataType::Float32,
             Value::Float64(_) => DataType::Float64,
             Value::Text(_) => DataType::Text,
             Value::Json(_) => DataType::Json,
@@ -2178,12 +2286,14 @@ impl DataType {
         })
     }
 
-    /// The result type of `SUM` over the type: `Int64` → `Int64`, `Float64` → `Float64`,
-    /// narrow `Decimal(p ≤ 18, s)` → `Decimal(18, s)`, wide `Decimal(p > 18, s)` →
-    /// `Decimal(38, s)`; `None` where `SUM` is rejected.
+    /// The result type of `SUM` over the type (`ADR-0026`, `ADR-0058`): `Int16`/`Int32`/`Int64`
+    /// → `Int64`, `Float32` → `Float32`, `Float64` → `Float64`, narrow `Decimal(p ≤ 18, s)` →
+    /// `Decimal(18, s)`, wide `Decimal(p > 18, s)` → `Decimal(38, s)`; `None` where `SUM` is
+    /// rejected.
     pub fn sum_type(self) -> Option<DataType> {
         match self {
-            DataType::Int64 | DataType::Float64 => Some(self),
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(DataType::Int64),
+            DataType::Float32 | DataType::Float64 => Some(self),
             DataType::Decimal { precision, scale } => Some(DataType::Decimal {
                 precision: widened_decimal_precision(precision),
                 scale,
@@ -2193,11 +2303,15 @@ impl DataType {
     }
 
     /// The result type of `AVG` over the type: `Decimal(38, avg_scale(p, s))` for
-    /// `Decimal(p, s)`, `Float64` for `Int64` and `Float64`; `None` where `AVG` is rejected
-    /// (`ADR-0026`).
+    /// `Decimal(p, s)`, `Float64` for all integer and floating-point types; `None` where `AVG`
+    /// is rejected (`ADR-0026`, `ADR-0058`).
     pub fn avg_type(self) -> Option<DataType> {
         match self {
-            DataType::Int64 | DataType::Float64 => Some(DataType::Float64),
+            DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64 => Some(DataType::Float64),
             DataType::Decimal { precision, scale } => Some(DataType::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: avg_scale(precision, scale),
@@ -2207,8 +2321,8 @@ impl DataType {
     }
 
     /// The `SUM` result from the exact `i128` sum of the physical integers of a column of this
-    /// type (`Int64`: fits `i64`; narrow `Decimal(p ≤ 18, s)`: at most 18 digits as
-    /// `Decimal(18, s)`; wide `Decimal(p > 18, s)`: at most 38 digits as `Decimal(38, s)`).
+    /// type (`Int16`/`Int32`/`Int64`: fits `i64`; narrow `Decimal(p ≤ 18, s)`: at most 18 digits
+    /// as `Decimal(18, s)`; wide `Decimal(p > 18, s)`: at most 38 digits as `Decimal(38, s)`).
     ///
     /// # Errors
     ///
@@ -2216,7 +2330,7 @@ impl DataType {
     /// an integer sum.
     pub fn sum_finish(self, sum: i128) -> Result<Value> {
         match self {
-            DataType::Int64 => i64::try_from(sum)
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => i64::try_from(sum)
                 .map(Value::Int64)
                 .map_err(|_| Error::NumericOverflow),
             DataType::Decimal { precision, scale } => {
@@ -2382,7 +2496,10 @@ impl DataType {
     pub fn parse_value(self, text: &str) -> Result<Value> {
         let bad = || invalid_value(format!("{text:?} is not a {self:?}"));
         Ok(match self {
+            DataType::Int16 => Value::Int16(text.parse().map_err(|_| bad())?),
+            DataType::Int32 => Value::Int32(text.parse().map_err(|_| bad())?),
             DataType::Int64 => Value::Int64(text.parse().map_err(|_| bad())?),
+            DataType::Float32 => Value::float32(text.parse().map_err(|_| bad())?),
             DataType::Float64 => Value::float(text.parse().map_err(|_| bad())?),
             DataType::Bool => match text {
                 "true" => Value::Bool(true),
@@ -2561,6 +2678,21 @@ impl DataType {
         })
     }
 
+    /// Parses a PostgreSQL `float4` text literal (`float4in`).
+    pub fn parse_pg_float32(text: &str) -> Result<f32> {
+        let s = text.trim();
+        let f = s
+            .parse::<f32>()
+            .map_err(|_| invalid_value(format!("invalid input syntax for type real: {text:?}")))?;
+        if f.is_infinite() {
+            let bare = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !bare.eq_ignore_ascii_case("infinity") && !bare.eq_ignore_ascii_case("inf") {
+                return Err(Error::NumericOverflow);
+            }
+        }
+        Ok(f)
+    }
+
     /// Parses a PostgreSQL `float8` text literal (`float8in`): trimmed decimal/scientific float
     /// plus `NaN`, `Infinity`, `-Infinity`, `+Infinity`, `inf`, `-inf`, `+inf` (case-insensitive).
     pub fn parse_pg_float(text: &str) -> Result<f64> {
@@ -2585,12 +2717,23 @@ impl DataType {
     /// excess fractional digits half away from zero per SQL / PostgreSQL (`ADR-0026`) and
     /// rejects integer overflow with [`Error::NumericOverflow`]; for `Bool`, accepts PostgreSQL
     /// boolean text literals via [`Self::parse_pg_bool`]; for `Bytes`, parses PostgreSQL `bytea`
-    /// hex/escape syntax via [`Self::parse_pg_bytea`]; for `Int64`/`Float64`, accepts trimmed PG
-    /// literals including `NaN`/`Infinity`/`-Infinity`; delegates to [`Self::parse_value`] for
-    /// all other types.
+    /// hex/escape syntax via [`Self::parse_pg_bytea`]; for integer and float types, accepts
+    /// trimmed PG literals including `NaN`/`Infinity`/`-Infinity` and range-checks `Int16`/`Int32`;
+    /// delegates to [`Self::parse_value`] for all other types.
     pub fn parse_assignment_value(self, text: &str) -> Result<Value> {
         match self {
+            DataType::Int16 => Self::parse_pg_int(text).and_then(|n| {
+                i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow)
+            }),
+            DataType::Int32 => Self::parse_pg_int(text).and_then(|n| {
+                i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow)
+            }),
             DataType::Int64 => Self::parse_pg_int(text).map(Value::Int64),
+            DataType::Float32 => Self::parse_pg_float32(text).map(Value::float32),
             DataType::Float64 => Self::parse_pg_float(text).map(Value::float),
             DataType::Decimal { precision, scale } => {
                 Decimal::parse_rounded(text, precision, scale).map(Value::Decimal)
@@ -2604,7 +2747,7 @@ impl DataType {
 
     /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),
     /// preserving full untyped decimal scale for numeric comparisons and falling back to
-    /// `Decimal` / `Float64` when an `Int64` or `Decimal` LHS meets a wider numeric element
+    /// `Decimal` / `Float64` when an integer or `Decimal` LHS meets a wider numeric element
     /// (`ADR-0026`).
     pub fn parse_comparison_value(self, text: &str) -> Result<Value> {
         let trimmed = text.trim();
@@ -2616,12 +2759,14 @@ impl DataType {
                         .parse_assignment_value(trimmed)
                         .map_err(|_| e)
                 }),
-            DataType::Int64 => self.parse_assignment_value(text).or_else(|e| {
-                Decimal::parse_untyped(trimmed)
-                    .map(Value::Decimal)
-                    .or_else(|_| DataType::Float64.parse_assignment_value(trimmed))
-                    .map_err(|_| e)
-            }),
+            DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                self.parse_assignment_value(text).or_else(|e| {
+                    Decimal::parse_untyped(trimmed)
+                        .map(Value::Decimal)
+                        .or_else(|_| DataType::Float64.parse_assignment_value(trimmed))
+                        .map_err(|_| e)
+                })
+            }
             other => other.parse_assignment_value(text),
         }
     }
@@ -2643,9 +2788,11 @@ impl DataType {
     /// Resolves a non-parameterized SQL type name (ASCII case-insensitive) to its [`DataType`].
     pub fn from_sql_name(name: &str) -> Option<Self> {
         match name.to_ascii_uppercase().as_str() {
-            "INT" | "INTEGER" | "BIGINT" | "INT64" | "INT2" | "INT4" | "INT8" | "SMALLINT"
-            | "OID" | "SERIAL" | "BIGSERIAL" | "SMALLSERIAL" => Some(Self::Int64),
-            "FLOAT" | "DOUBLE" | "FLOAT64" | "REAL" | "FLOAT4" | "FLOAT8" => Some(Self::Float64),
+            "SMALLINT" | "INT2" | "SMALLSERIAL" => Some(Self::Int16),
+            "INT" | "INTEGER" | "INT4" | "SERIAL" => Some(Self::Int32),
+            "BIGINT" | "INT64" | "INT8" | "OID" | "BIGSERIAL" => Some(Self::Int64),
+            "REAL" | "FLOAT4" => Some(Self::Float32),
+            "FLOAT" | "DOUBLE" | "FLOAT64" | "FLOAT8" => Some(Self::Float64),
             "BOOL" | "BOOLEAN" => Some(Self::Bool),
             "TEXT" | "VARCHAR" | "STRING" | "CHAR" | "BPCHAR" | "CHARACTER" | "NAME"
             | "REGCLASS" | "REGTYPE" | "REGNAMESPACE" | "REGPROC" | "REGPROCEDURE" | "REGOPER"
@@ -2666,8 +2813,11 @@ impl DataType {
             Self::Bool => 16,             // BOOLOID
             Self::Bytes => 17,            // BYTEAOID
             Self::Int64 => 20,            // INT8OID
+            Self::Int16 => 21,            // INT2OID
+            Self::Int32 => 23,            // INT4OID
             Self::Text => 25,             // TEXTOID
             Self::Json => 114,            // JSONOID
+            Self::Float32 => 700,         // FLOAT4OID
             Self::Float64 => 701,         // FLOAT8OID
             Self::Date => 1082,           // DATEOID
             Self::Timestamp => 1114,      // TIMESTAMPOID
@@ -2680,10 +2830,13 @@ impl DataType {
         match oid {
             16 => Some(Self::Bool),
             17 => Some(Self::Bytes),
-            20 | 21 | 23 | 26 => Some(Self::Int64),
+            20 | 26 => Some(Self::Int64),
+            21 => Some(Self::Int16),
+            23 => Some(Self::Int32),
             19 | 25 | 1042 | 1043 | 2205 | 2206 | 2950 => Some(Self::Text),
             114 | 3802 => Some(Self::Json),
-            700 | 701 => Some(Self::Float64),
+            700 => Some(Self::Float32),
+            701 => Some(Self::Float64),
             1082 => Some(Self::Date),
             1114 | 1184 => Some(Self::Timestamp),
             1700 => Some(Self::Decimal {
@@ -2699,9 +2852,12 @@ impl DataType {
         match self {
             Self::Bool => "bool",
             Self::Bytes => "bytea",
+            Self::Int16 => "int2",
+            Self::Int32 => "int4",
             Self::Int64 => "int8",
             Self::Text => "text",
             Self::Json => "json",
+            Self::Float32 => "float4",
             Self::Float64 => "float8",
             Self::Date => "date",
             Self::Timestamp => "timestamp",
@@ -2714,9 +2870,12 @@ impl DataType {
         match self {
             Self::Bool => "boolean",
             Self::Bytes => "bytea",
+            Self::Int16 => "smallint",
+            Self::Int32 => "integer",
             Self::Int64 => "bigint",
             Self::Text => "text",
             Self::Json => "json",
+            Self::Float32 => "real",
             Self::Float64 => "double precision",
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
@@ -2738,7 +2897,10 @@ impl DataType {
     /// `(numeric_precision, numeric_scale)` for `information_schema.columns` (ADR-0057).
     pub fn pg_numeric_precision_scale(self) -> (Option<i64>, Option<i64>) {
         match self {
+            Self::Int16 => (Some(16), Some(0)),
+            Self::Int32 => (Some(32), Some(0)),
             Self::Int64 => (Some(64), Some(0)),
+            Self::Float32 => (Some(24), None),
             Self::Float64 => (Some(53), None),
             Self::Decimal { precision, scale } => {
                 (Some(i64::from(precision)), Some(i64::from(scale)))
@@ -2751,24 +2913,45 @@ impl DataType {
     pub fn pg_byval(self) -> bool {
         matches!(
             self,
-            Self::Bool | Self::Int64 | Self::Float64 | Self::Date | Self::Timestamp
+            Self::Bool
+                | Self::Int16
+                | Self::Int32
+                | Self::Int64
+                | Self::Float32
+                | Self::Float64
+                | Self::Date
+                | Self::Timestamp
         )
     }
 
     /// PostgreSQL `pg_attribute.attstorage` code (`'p'` plain, `'x'` extended, `'m'` main).
     pub fn pg_storage_code(self) -> &'static str {
         match self {
-            Self::Bool | Self::Int64 | Self::Float64 | Self::Date | Self::Timestamp => "p",
+            Self::Bool
+            | Self::Int16
+            | Self::Int32
+            | Self::Int64
+            | Self::Float32
+            | Self::Float64
+            | Self::Date
+            | Self::Timestamp => "p",
             Self::Decimal { .. } => "m",
             Self::Text | Self::Json | Self::Bytes => "x",
         }
     }
 
-    /// PostgreSQL `pg_attribute.attalign` code (`'c'` char, `'i'` int, `'d'` double).
+    /// PostgreSQL `pg_attribute.attalign` code (`'c'` char, `'s'` short, `'i'` int, `'d'` double).
     pub fn pg_align_code(self) -> &'static str {
         match self {
             Self::Bool => "c",
-            Self::Date | Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } => "i",
+            Self::Int16 => "s",
+            Self::Int32
+            | Self::Float32
+            | Self::Date
+            | Self::Text
+            | Self::Json
+            | Self::Bytes
+            | Self::Decimal { .. } => "i",
             Self::Int64 | Self::Float64 | Self::Timestamp => "d",
         }
     }
@@ -2852,7 +3035,8 @@ impl DataType {
     pub fn pg_type_size(self) -> i16 {
         match self {
             Self::Bool => 1,
-            Self::Date => 4,
+            Self::Int16 => 2,
+            Self::Int32 | Self::Float32 | Self::Date => 4,
             Self::Int64 | Self::Float64 | Self::Timestamp => 8,
             Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } => -1,
         }
@@ -2879,11 +3063,11 @@ impl DataType {
             }
             21 => bytes
                 .try_into()
-                .map(|arr: [u8; 2]| Value::Int64(i64::from(i16::from_be_bytes(arr))))
+                .map(|arr: [u8; 2]| Value::Int16(i16::from_be_bytes(arr)))
                 .map_err(|_| invalid_value("binary INT2 expects 2 bytes")),
             23 => bytes
                 .try_into()
-                .map(|arr: [u8; 4]| Value::Int64(i64::from(i32::from_be_bytes(arr))))
+                .map(|arr: [u8; 4]| Value::Int32(i32::from_be_bytes(arr)))
                 .map_err(|_| invalid_value("binary INT4 expects 4 bytes")),
             20 => bytes
                 .try_into()
@@ -2891,7 +3075,7 @@ impl DataType {
                 .map_err(|_| invalid_value("binary INT8 expects 8 bytes")),
             700 => bytes
                 .try_into()
-                .map(|arr: [u8; 4]| Value::float(f64::from(f32::from_be_bytes(arr))))
+                .map(|arr: [u8; 4]| Value::float32(f32::from_be_bytes(arr)))
                 .map_err(|_| invalid_value("binary FLOAT4 expects 4 bytes")),
             701 => bytes
                 .try_into()
@@ -2936,6 +3120,18 @@ impl DataType {
 
         match self {
             Self::Bool if bytes.len() == 1 => Ok(Value::Bool(bytes[0] != 0)),
+            Self::Int16 if bytes.len() == 2 => {
+                let arr: [u8; 2] = bytes.try_into().expect("2 bytes");
+                Ok(Value::Int16(i16::from_be_bytes(arr)))
+            }
+            Self::Int32 if bytes.len() == 4 => {
+                let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+                Ok(Value::Int32(i32::from_be_bytes(arr)))
+            }
+            Self::Int32 if bytes.len() == 2 => {
+                let arr: [u8; 2] = bytes.try_into().expect("2 bytes");
+                Ok(Value::Int32(i32::from(i16::from_be_bytes(arr))))
+            }
             Self::Int64 if bytes.len() == 8 => {
                 let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
                 Ok(Value::Int64(i64::from_be_bytes(arr)))
@@ -2947,6 +3143,10 @@ impl DataType {
             Self::Int64 if bytes.len() == 2 => {
                 let arr: [u8; 2] = bytes.try_into().expect("2 bytes");
                 Ok(Value::Int64(i64::from(i16::from_be_bytes(arr))))
+            }
+            Self::Float32 if bytes.len() == 4 => {
+                let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+                Ok(Value::float32(f32::from_be_bytes(arr)))
             }
             Self::Float64 if bytes.len() == 8 => {
                 let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
@@ -3013,7 +3213,10 @@ impl Value {
             Value::Null => None,
             Value::Bool(true) => Some("t".to_owned()),
             Value::Bool(false) => Some("f".to_owned()),
+            Value::Int16(n) => Some(n.to_string()),
+            Value::Int32(n) => Some(n.to_string()),
             Value::Int64(n) => Some(n.to_string()),
+            Value::Float32(f) => Some(format_pg_f32(f.get())),
             Value::Float64(f) => Some(format_pg_f64(f.get())),
             Value::Text(s) => Some(s.as_ref().to_owned()),
             Value::Json(j) => Some(j.as_str().to_owned()),
@@ -3031,7 +3234,22 @@ impl Value {
             Value::Null => "NULL".to_owned(),
             Value::Bool(true) => "TRUE".to_owned(),
             Value::Bool(false) => "FALSE".to_owned(),
+            Value::Int16(n) => n.to_string(),
+            Value::Int32(n) => n.to_string(),
             Value::Int64(n) => n.to_string(),
+            Value::Float32(f) => {
+                let v = f.get();
+                if !v.is_finite() {
+                    format!("'{v}'")
+                } else {
+                    let s = v.to_string();
+                    if s.contains(['e', 'E']) {
+                        s
+                    } else {
+                        format!("{s}e0")
+                    }
+                }
+            }
             Value::Float64(f) => {
                 let v = f.get();
                 if !v.is_finite() {
@@ -3062,7 +3280,10 @@ impl Value {
         match self {
             Value::Null => None,
             Value::Bool(b) => Some(vec![u8::from(*b)]),
+            Value::Int16(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Int32(n) => Some(n.to_be_bytes().to_vec()),
             Value::Int64(n) => Some(n.to_be_bytes().to_vec()),
+            Value::Float32(f) => Some(f.get().to_be_bytes().to_vec()),
             Value::Float64(f) => Some(f.get().to_be_bytes().to_vec()),
             Value::Text(s) => Some(s.as_bytes().to_vec()),
             Value::Json(j) => Some(j.as_str().as_bytes().to_vec()),
@@ -3094,8 +3315,17 @@ impl Value {
             Value::Null => return false,
             Value::Bool(true) => out.push(b't'),
             Value::Bool(false) => out.push(b'f'),
+            Value::Int16(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int32(n) => {
+                let _ = write!(out, "{n}");
+            }
             Value::Int64(n) => {
                 let _ = write!(out, "{n}");
+            }
+            Value::Float32(f) => {
+                out.extend_from_slice(format_pg_f32(f.get()).as_bytes());
             }
             Value::Float64(f) => {
                 out.extend_from_slice(format_pg_f64(f.get()).as_bytes());
@@ -3132,7 +3362,10 @@ impl Value {
         match self {
             Value::Null => return false,
             Value::Bool(b) => out.push(u8::from(*b)),
+            Value::Int16(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Int32(n) => out.extend_from_slice(&n.to_be_bytes()),
             Value::Int64(n) => out.extend_from_slice(&n.to_be_bytes()),
+            Value::Float32(f) => out.extend_from_slice(&f.get().to_be_bytes()),
             Value::Float64(f) => out.extend_from_slice(&f.get().to_be_bytes()),
             Value::Text(s) => out.extend_from_slice(s.as_bytes()),
             Value::Json(j) => out.extend_from_slice(j.as_str().as_bytes()),
@@ -3158,7 +3391,10 @@ impl Value {
         match self {
             Value::Null => Physical::Null,
             Value::Bool(b) => Physical::Bool(*b),
+            Value::Int16(n) => Physical::I16(*n),
+            Value::Int32(n) => Physical::I32(*n),
             Value::Int64(n) => Physical::I64(*n),
+            Value::Float32(x) => Physical::F32(*x),
             Value::Float64(x) => Physical::F64(*x),
             Value::Text(s) => Physical::Text(s),
             Value::Json(j) => Physical::Json(j),
@@ -3197,6 +3433,8 @@ impl Value {
     pub fn from_physical(t: DataType, p: Physical<'_>) -> Value {
         match (t, p) {
             (_, Physical::Null) => Value::Null,
+            (DataType::Int16, Physical::I16(n)) => Value::Int16(n),
+            (DataType::Int32, Physical::I32(n)) => Value::Int32(n),
             (DataType::Int64, Physical::I64(n)) => Value::Int64(n),
             (DataType::Decimal { precision, scale }, Physical::I64(units))
                 if precision <= MAX_NARROW_DECIMAL_PRECISION =>
@@ -3226,6 +3464,7 @@ impl Value {
                 );
                 Value::Timestamp(TimestampMicros(us))
             }
+            (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
             (DataType::Text, Physical::Text(s)) => Value::text(s),
@@ -3259,7 +3498,10 @@ impl Value {
             (DataType::Timestamp, Physical::I64(us)) => {
                 Value::Timestamp(TimestampMicros::from_micros(us).ok()?)
             }
-            (DataType::Int64, Physical::I64(_))
+            (DataType::Int16, Physical::I16(_))
+            | (DataType::Int32, Physical::I32(_))
+            | (DataType::Int64, Physical::I64(_))
+            | (DataType::Float32, Physical::F32(_))
             | (DataType::Float64, Physical::F64(_))
             | (DataType::Bool, Physical::Bool(_))
             | (DataType::Text, Physical::Text(_))
@@ -3277,7 +3519,10 @@ impl Value {
         match self {
             Value::Null => "NULL".to_owned(),
             Value::Bool(b) => b.to_string(),
+            Value::Int16(i) => i.to_string(),
+            Value::Int32(i) => i.to_string(),
             Value::Int64(i) => i.to_string(),
+            Value::Float32(f) => format!("{:?}", f.get()),
             Value::Float64(f) => format!("{:?}", f.get()),
             Value::Text(s) => format!("'{s}'"),
             Value::Json(j) => format!("json'{}'", j.as_str()),
@@ -3308,8 +3553,8 @@ impl Value {
     }
 
     /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare
-    /// accurately across `Int64`, `Float64`, and `Decimal`, and incompatible types return
-    /// [`Error::InvalidQuery`]; ADR-0026).
+    /// accurately across `Int16`, `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal`, and
+    /// incompatible types return [`Error::InvalidQuery`]; ADR-0026).
     ///
     /// # Errors
     ///
@@ -3319,25 +3564,33 @@ impl Value {
         if *self == Value::Null || *other == Value::Null {
             return Ok(None);
         }
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return Ok(Some(a.cmp(&b)));
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return Ok(Some(F64::new(a).cmp(&F64::new(b))));
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return Ok(cmp_i64_f64(i, f));
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return Ok(cmp_i64_f64(i, f).map(std::cmp::Ordering::reverse));
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return Ok(Some(id.cmp_mixed(*d)));
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return Ok(Some(d.cmp_mixed(id)));
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return Ok(Some(F64::new(canonical_dec_to_f64(*d)).cmp(&F64::new(f))));
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return Ok(Some(F64::new(f).cmp(&F64::new(canonical_dec_to_f64(*d)))));
+        }
         match (self, other) {
-            (Value::Int64(i), Value::Float64(f)) => return Ok(cmp_i64_f64(*i, f.get())),
-            (Value::Float64(f), Value::Int64(i)) => {
-                return Ok(cmp_i64_f64(*i, f.get()).map(std::cmp::Ordering::reverse));
-            }
-            (Value::Int64(i), Value::Decimal(d)) => {
-                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
-                return Ok(Some(id.cmp_mixed(*d)));
-            }
-            (Value::Decimal(d), Value::Int64(i)) => {
-                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
-                return Ok(Some(d.cmp_mixed(id)));
-            }
-            (Value::Decimal(d), Value::Float64(f)) => {
-                return Ok(Some(F64::new(canonical_dec_to_f64(*d)).cmp(f)));
-            }
-            (Value::Float64(f), Value::Decimal(d)) => {
-                return Ok(Some(f.cmp(&F64::new(canonical_dec_to_f64(*d)))));
-            }
             (Value::Date(d), Value::Timestamp(t)) => {
                 let dt = TimestampMicros(i64::from(d.days()) * MICROS_PER_DAY);
                 return Ok(Some(dt.cmp(t)));
@@ -3363,24 +3616,36 @@ impl Value {
     /// cross-numeric values numerically while falling back to `Ord::cmp` for all other variants
     /// (`ADR-0026`).
     pub fn sql_order_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return a.cmp(&b);
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return F64::new(a).cmp(&F64::new(b));
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return id.cmp_mixed(*d);
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            let id = Decimal::new(i128::from(i), 0).expect("i64 fits 38 digits");
+            return d.cmp_mixed(id);
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return cmp_i64_f64(i, f).unwrap_or(std::cmp::Ordering::Equal);
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return cmp_i64_f64(i, f)
+                .map(std::cmp::Ordering::reverse)
+                .unwrap_or(std::cmp::Ordering::Equal);
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return cmp_decimal_f64(*d, f);
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return cmp_decimal_f64(*d, f).reverse();
+        }
         match (self, other) {
             (Value::Decimal(dx), Value::Decimal(dy)) => dx.cmp_mixed(*dy),
-            (Value::Int64(i), Value::Decimal(d)) => {
-                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
-                id.cmp_mixed(*d)
-            }
-            (Value::Decimal(d), Value::Int64(i)) => {
-                let id = Decimal::new(i128::from(*i), 0).expect("i64 fits 38 digits");
-                d.cmp_mixed(id)
-            }
-            (Value::Int64(i), Value::Float64(f)) => {
-                cmp_i64_f64(*i, f.get()).unwrap_or(std::cmp::Ordering::Equal)
-            }
-            (Value::Float64(f), Value::Int64(i)) => cmp_i64_f64(*i, f.get())
-                .map(std::cmp::Ordering::reverse)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            (Value::Decimal(d), Value::Float64(f)) => cmp_decimal_f64(*d, f.get()),
-            (Value::Float64(f), Value::Decimal(d)) => cmp_decimal_f64(*d, f.get()).reverse(),
             (Value::Date(d), Value::Timestamp(t)) => d.to_timestamp_micros().cmp(t),
             (Value::Timestamp(t), Value::Date(d)) => t.cmp(&d.to_timestamp_micros()),
             _ => self.cmp(other),
@@ -3392,21 +3657,36 @@ impl Value {
     /// `DATE '2024-01-01' == TIMESTAMP '2024-01-01 00:00:00'`, `NULL == NULL` in set semantics;
     /// `ADR-0026`).
     ///
-    /// Uses exact mathematical comparison across `Int64`, `Decimal`, and `Float64` (and injective
+    /// Uses exact mathematical comparison across integer, decimal, and float types (and injective
     /// midnight promotion from `Date` to `Timestamp`) so equality is reflexive, symmetric,
     /// transitive, and consistent with [`Self::sql_set_hash`].
     pub fn sql_set_eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (self.as_f64(), other.as_f64()) {
+            return F64::new(a) == F64::new(b);
+        }
+        if let (Some(i), Value::Decimal(d)) = (self.as_i64(), other) {
+            return d.canonical_key() == (0, i128::from(i));
+        }
+        if let (Value::Decimal(d), Some(i)) = (self, other.as_i64()) {
+            return d.canonical_key() == (0, i128::from(i));
+        }
+        if let (Some(i), Some(f)) = (self.as_i64(), other.as_f64()) {
+            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Some(f), Some(i)) = (self.as_f64(), other.as_i64()) {
+            return cmp_i64_f64(i, f) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Value::Decimal(d), Some(f)) = (self, other.as_f64()) {
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+        }
+        if let (Some(f), Value::Decimal(d)) = (self.as_f64(), other) {
+            return !f.is_nan() && cmp_decimal_f64(*d, f) == std::cmp::Ordering::Equal;
+        }
         match (self, other) {
             (Value::Decimal(da), Value::Decimal(db)) => da.canonical_key() == db.canonical_key(),
-            (Value::Int64(i), Value::Decimal(d)) | (Value::Decimal(d), Value::Int64(i)) => {
-                d.canonical_key() == (0, i128::from(*i))
-            }
-            (Value::Int64(i), Value::Float64(f)) | (Value::Float64(f), Value::Int64(i)) => {
-                cmp_i64_f64(*i, f.get()) == Some(std::cmp::Ordering::Equal)
-            }
-            (Value::Decimal(d), Value::Float64(f)) | (Value::Float64(f), Value::Decimal(d)) => {
-                !f.get().is_nan() && cmp_decimal_f64(*d, f.get()) == std::cmp::Ordering::Equal
-            }
             (Value::Date(d), Value::Timestamp(t)) | (Value::Timestamp(t), Value::Date(d)) => {
                 d.to_timestamp_micros() == *t
             }
@@ -3420,6 +3700,14 @@ impl Value {
     pub fn sql_set_hash<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash;
         match self {
+            Value::Int16(i) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(*i)).hash(state);
+            }
+            Value::Int32(i) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(*i)).hash(state);
+            }
             Value::Int64(i) => {
                 0xDE_u8.hash(state);
                 F64::new(*i as f64).hash(state);
@@ -3427,6 +3715,10 @@ impl Value {
             Value::Decimal(d) => {
                 0xDE_u8.hash(state);
                 F64::new(canonical_dec_to_f64(*d)).hash(state);
+            }
+            Value::Float32(f) => {
+                0xDE_u8.hash(state);
+                F64::new(f64::from(f.get())).hash(state);
             }
             Value::Float64(f) => {
                 0xDE_u8.hash(state);
@@ -3454,9 +3746,10 @@ impl Value {
         }
     }
 
-    /// Coerces `self` to `target` along the numeric promotion lattice (`Int64 -> Decimal -> Float64`,
-    /// plus `Decimal` scale widening and `Date -> Timestamp` midnight promotion; ADR-0026).
-    /// `Value::Null` and already-admitted values pass through unchanged.
+    /// Coerces `self` to `target` along the numeric promotion lattice (`Int16 -> Int32 -> Int64
+    /// -> Decimal -> Float32/Float64`, plus `Decimal` scale widening and `Date -> Timestamp`
+    /// midnight promotion; ADR-0026). `Value::Null` and already-admitted values pass through
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -3467,6 +3760,39 @@ impl Value {
         if self == Value::Null || target.admits(&self) {
             return Ok(self);
         }
+        if let Some(n) = self.as_i64() {
+            return match target {
+                DataType::Int16 => i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow),
+                DataType::Int32 => i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow),
+                DataType::Int64 => Ok(Value::Int64(n)),
+                DataType::Decimal { scale, .. } => {
+                    let Some(&factor) = POW10.get(usize::from(scale)) else {
+                        return Err(invalid_value(format!("integer {n} overflows {target:?}")));
+                    };
+                    let scaled = i128::from(n)
+                        .checked_mul(factor)
+                        .filter(|u| u.unsigned_abs() <= MAX_UNITS_U128)
+                        .ok_or_else(|| {
+                            invalid_value(format!("integer {n} overflows {target:?}"))
+                        })?;
+                    let v = Value::Decimal(Decimal::new(scaled, scale)?);
+                    if target.admits(&v) {
+                        Ok(v)
+                    } else {
+                        Err(invalid_value(format!("integer {n} overflows {target:?}")))
+                    }
+                }
+                DataType::Float32 => Ok(Value::float32(n as f32)),
+                DataType::Float64 => Ok(Value::float(n as f64)),
+                other => Err(invalid_value(format!(
+                    "cannot coerce {self:?} to {other:?}"
+                ))),
+            };
+        }
         match (self, target) {
             (Value::Decimal(d), DataType::Decimal { scale, .. }) => {
                 let rescaled = Value::Decimal(d.rescale(scale)?);
@@ -3476,22 +3802,15 @@ impl Value {
                     Err(invalid_value(format!("decimal {d} overflows {target:?}")))
                 }
             }
-            (Value::Int64(n), DataType::Decimal { scale, .. }) => {
-                let Some(&factor) = POW10.get(usize::from(scale)) else {
-                    return Err(invalid_value(format!("integer {n} overflows {target:?}")));
-                };
-                let scaled = i128::from(n)
-                    .checked_mul(factor)
-                    .filter(|u| u.unsigned_abs() <= MAX_UNITS_U128)
-                    .ok_or_else(|| invalid_value(format!("integer {n} overflows {target:?}")))?;
-                let v = Value::Decimal(Decimal::new(scaled, scale)?);
-                if target.admits(&v) {
-                    Ok(v)
+            (Value::Float32(f), DataType::Float64) => Ok(Value::float(f64::from(f.get()))),
+            (Value::Decimal(d), DataType::Float32) => {
+                let f = d.to_f64() as f32;
+                if !f.is_finite() {
+                    Err(Error::NumericOverflow)
                 } else {
-                    Err(invalid_value(format!("integer {n} overflows {target:?}")))
+                    Ok(Value::float32(f))
                 }
             }
-            (Value::Int64(n), DataType::Float64) => Ok(Value::float(n as f64)),
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
             (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
             (other, target) => Err(invalid_value(format!(
@@ -3500,24 +3819,65 @@ impl Value {
         }
     }
 
-    /// Coerces numeric values (`Int64`, `Float64`, or wider/narrower `Decimal`) to a target
-    /// `Decimal` or `Float64` column type during SQL `INSERT`/`UPDATE`/`DEFAULT`, rounding excess
-    /// decimal fractional digits half away from zero (`ADR-0026`). Non-numeric or already-admitted
-    /// values are returned unchanged so normal schema validation reports `TypeMismatch`.
+    /// Coerces numeric values along integer widths, float widths, or to a target `Decimal` /
+    /// `Float32` / `Float64` column type during SQL `INSERT`/`UPDATE`/`DEFAULT`, rounding excess
+    /// decimal fractional digits half away from zero (`ADR-0026`). Lossy float/decimal-to-integer
+    /// conversions and non-numeric values are returned unchanged so normal schema validation
+    /// reports `TypeMismatch`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NumericOverflow`] (`22003`) if a numeric value overflows the target
-    /// `Decimal` integer precision, or [`Error::InvalidValue`] (`22P02`) for non-finite floats.
+    /// integer, `Float32`, or `Decimal` range, or [`Error::InvalidValue`] (`22P02`) for
+    /// non-finite floats into `Decimal`.
     #[allow(clippy::cast_precision_loss)]
     pub fn coerce_numeric_literal(self, target: DataType) -> Result<Value> {
         if self == Value::Null || target.admits(&self) {
             return Ok(self);
         }
+        if let Some(n) = self.as_i64() {
+            return match target {
+                DataType::Int16 => i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow),
+                DataType::Int32 => i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow),
+                DataType::Int64 => Ok(Value::Int64(n)),
+                DataType::Float32 => Ok(Value::float32(n as f32)),
+                DataType::Float64 => Ok(Value::float(n as f64)),
+                DataType::Decimal { precision, scale } => {
+                    Decimal::parse_rounded(&n.to_string(), precision, scale).map(Value::Decimal)
+                }
+                _ => Ok(self),
+            };
+        }
         match (self, target) {
-            (Value::Int64(n), DataType::Float64) => Ok(Value::float(n as f64)),
-            (Value::Int64(n), DataType::Decimal { precision, scale }) => {
-                Decimal::parse_rounded(&n.to_string(), precision, scale).map(Value::Decimal)
+            (Value::Float32(f), DataType::Float64) => Ok(Value::float(f64::from(f.get()))),
+            (Value::Float64(f), DataType::Float32) => {
+                let x = f.get();
+                let narrowed = x as f32;
+                if x.is_finite() && !narrowed.is_finite() {
+                    Err(Error::NumericOverflow)
+                } else {
+                    Ok(Value::float32(narrowed))
+                }
+            }
+            (Value::Float32(f), DataType::Decimal { precision, scale }) => {
+                let x = f64::from(f.get());
+                if !x.is_finite() {
+                    return Err(invalid_value(format!(
+                        "cannot coerce non-finite float {} to {target:?}",
+                        f.get()
+                    )));
+                }
+                let s = f.get().to_string();
+                if s.contains(['e', 'E']) {
+                    let fixed = format!("{:.*}", usize::from(scale), x);
+                    Decimal::parse_rounded(&fixed, precision, scale).map(Value::Decimal)
+                } else {
+                    Decimal::parse_rounded(&s, precision, scale).map(Value::Decimal)
+                }
             }
             (Value::Float64(f), DataType::Decimal { precision, scale }) => {
                 if !f.get().is_finite() {
@@ -3542,6 +3902,15 @@ impl Value {
                     Err(Error::NumericOverflow)
                 }
             }
+            (Value::Decimal(d), DataType::Float32) => {
+                let x = d.to_f64();
+                let narrowed = x as f32;
+                if x.is_finite() && !narrowed.is_finite() {
+                    Err(Error::NumericOverflow)
+                } else {
+                    Ok(Value::float32(narrowed))
+                }
+            }
             (Value::Decimal(d), DataType::Float64) => Ok(Value::float(d.to_f64())),
             (other, _) => Ok(other),
         }
@@ -3556,21 +3925,45 @@ impl Value {
         if *self == Value::Null || col_dt.admits(self) {
             return Some(self.clone());
         }
-        match (self, col_dt) {
-            (Value::Int64(n), DataType::Float64) => {
-                let f = *n as f64;
-                if (f as i64) == *n && *n != i64::MAX {
-                    Some(Value::float(f))
-                } else {
-                    None
+        if let Some(n) = self.as_i64() {
+            return match col_dt {
+                DataType::Int16 => i16::try_from(n).ok().map(Value::Int16),
+                DataType::Int32 => i32::try_from(n).ok().map(Value::Int32),
+                DataType::Int64 => Some(Value::Int64(n)),
+                DataType::Float32 => {
+                    let f = n as f32;
+                    if f.is_finite() && (f as i64) == n && i64::from(f as i32) == n {
+                        Some(Value::float32(f))
+                    } else {
+                        None
+                    }
                 }
-            }
-            (Value::Int64(n), DataType::Decimal { .. }) => {
-                Value::Int64(*n).coerce_to_type(col_dt).ok()
-            }
+                DataType::Float64 => {
+                    let f = n as f64;
+                    if (f as i64) == n && n != i64::MAX {
+                        Some(Value::float(f))
+                    } else {
+                        None
+                    }
+                }
+                DataType::Decimal { .. } => Value::Int64(n).coerce_to_type(col_dt).ok(),
+                _ => None,
+            };
+        }
+        match (self, col_dt) {
             (Value::Decimal(d), DataType::Decimal { .. }) => {
                 Value::Decimal(*d).coerce_to_type(col_dt).ok()
             }
+            (Value::Decimal(d), DataType::Int16) => d
+                .rescale(0)
+                .ok()
+                .and_then(|r| i16::try_from(r.units()).ok())
+                .map(Value::Int16),
+            (Value::Decimal(d), DataType::Int32) => d
+                .rescale(0)
+                .ok()
+                .and_then(|r| i32::try_from(r.units()).ok())
+                .map(Value::Int32),
             (Value::Decimal(d), DataType::Int64) => d
                 .rescale(0)
                 .ok()
@@ -3580,14 +3973,31 @@ impl Value {
             (Value::Date(d), DataType::Timestamp) => {
                 Some(Value::Timestamp(d.to_timestamp_micros()))
             }
-            (Value::Float64(f), DataType::Int64) => {
+            (Value::Float32(f), DataType::Float64) => Some(Value::float(f64::from(f.get()))),
+            (Value::Float64(f), DataType::Float32) => {
                 let x = f.get();
+                let n = x as f32;
+                if (x.is_nan() && n.is_nan()) || (f64::from(n) == x) {
+                    Some(Value::float32(n))
+                } else {
+                    None
+                }
+            }
+            (val, DataType::Int16 | DataType::Int32 | DataType::Int64)
+                if val.as_f64().is_some() =>
+            {
+                let x = val.as_f64().expect("float");
                 const MIN_F: f64 = -9_223_372_036_854_775_808.0;
                 const MAX_EXCL_F: f64 = 9_223_372_036_854_775_808.0;
                 if x.is_finite() && x.fract() == 0.0 && (MIN_F..MAX_EXCL_F).contains(&x) {
                     let i = x as i64;
                     if (i as f64) == x {
-                        return Some(Value::Int64(i));
+                        return match col_dt {
+                            DataType::Int16 => i16::try_from(i).ok().map(Value::Int16),
+                            DataType::Int32 => i32::try_from(i).ok().map(Value::Int32),
+                            DataType::Int64 => Some(Value::Int64(i)),
+                            _ => None,
+                        };
                     }
                 }
                 None
@@ -3634,7 +4044,37 @@ impl Value {
         }
         let inv = |msg: String| Error::InvalidQuery { message: msg };
         match (lhs, rhs) {
-            (Value::Int64(a), Value::Int64(b)) => {
+            (Value::Int16(a), Value::Int16(b)) => {
+                let res = match op {
+                    NumericOp::Add => a.checked_add(b),
+                    NumericOp::Sub => a.checked_sub(b),
+                    NumericOp::Mul => a.checked_mul(b),
+                    NumericOp::Div => {
+                        if b == 0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        a.checked_div(b)
+                    }
+                    NumericOp::Rem => {
+                        if b == 0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        if a == i16::MIN && b == -1 {
+                            Some(0)
+                        } else {
+                            a.checked_rem(b)
+                        }
+                    }
+                }
+                .ok_or(Error::NumericOverflow)?;
+                Ok(Value::Int16(res))
+            }
+            (Value::Int32(a), Value::Int32(b)) => eval_i32_op(op, a, b),
+            (Value::Int16(a), Value::Int32(b)) => eval_i32_op(op, i32::from(a), b),
+            (Value::Int32(a), Value::Int16(b)) => eval_i32_op(op, a, i32::from(b)),
+            (l, r) if l.as_i64().is_some() && r.as_i64().is_some() => {
+                let a = l.as_i64().expect("int");
+                let b = r.as_i64().expect("int");
                 let res = match op {
                     NumericOp::Add => a.checked_add(b),
                     NumericOp::Sub => a.checked_sub(b),
@@ -3659,12 +4099,38 @@ impl Value {
                 .ok_or(Error::NumericOverflow)?;
                 Ok(Value::Int64(res))
             }
+            (Value::Float32(a), Value::Float32(b)) => {
+                let (a, b) = (a.get(), b.get());
+                let res = match op {
+                    NumericOp::Add => a + b,
+                    NumericOp::Sub => a - b,
+                    NumericOp::Mul => a * b,
+                    NumericOp::Div => {
+                        if b == 0.0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        a / b
+                    }
+                    NumericOp::Rem => {
+                        if b == 0.0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        a % b
+                    }
+                };
+                if a.is_finite() && b.is_finite() && !res.is_finite() {
+                    return Err(Error::NumericOverflow);
+                }
+                Ok(Value::float32(res))
+            }
             (Value::Decimal(a), Value::Decimal(b)) => eval_decimal_op(op, a, b, scale),
-            (Value::Decimal(a), Value::Int64(b)) => {
+            (Value::Decimal(a), r) if r.as_i64().is_some() => {
+                let b = r.as_i64().expect("int");
                 let bd = Decimal::new(i128::from(b), 0).map_err(|_| Error::NumericOverflow)?;
                 eval_decimal_op(op, a, bd, scale)
             }
-            (Value::Int64(a), Value::Decimal(b)) => {
+            (l, Value::Decimal(b)) if l.as_i64().is_some() => {
+                let a = l.as_i64().expect("int");
                 let ad = Decimal::new(i128::from(a), 0).map_err(|_| Error::NumericOverflow)?;
                 eval_decimal_op(op, ad, b, scale)
             }
@@ -3701,7 +4167,7 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `ROUND(self, digits)` on `Int64`, `Float64` (IEEE-754 ties-to-even,
+    /// Evaluates SQL `ROUND(self, digits)` on integer, float (IEEE-754 ties-to-even,
     /// matching PostgreSQL `round(double precision)`), and `Decimal` (half away from zero,
     /// matching PostgreSQL `round(numeric)`) (`ADR-0026`).
     ///
@@ -3712,22 +4178,20 @@ impl Value {
     pub fn eval_round(self, digits: i64) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
-            Value::Int64(n) => {
-                if digits >= 0 {
-                    return Ok(Value::Int64(n));
-                }
-                let shift = digits.unsigned_abs();
-                if shift >= 20 {
-                    return Ok(Value::Int64(0));
-                }
-                let factor = 10_i128.pow(shift as u32);
-                let rounded = div_round_half_away(i128::from(n), factor)
-                    .checked_mul(factor)
-                    .ok_or(Error::NumericOverflow)?;
-                i64::try_from(rounded)
-                    .map(Value::Int64)
+            Value::Int16(n) => {
+                let r = round_int(i64::from(n), digits)?;
+                i16::try_from(r)
+                    .map(Value::Int16)
                     .map_err(|_| Error::NumericOverflow)
             }
+            Value::Int32(n) => {
+                let r = round_int(i64::from(n), digits)?;
+                i32::try_from(r)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow)
+            }
+            Value::Int64(n) => round_int(n, digits).map(Value::Int64),
+            Value::Float32(f) => Value::float(f64::from(f.get())).eval_round(digits),
             Value::Float64(f) => {
                 let x = f.get();
                 if !x.is_finite() {
@@ -3772,11 +4236,14 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `FLOOR(self)` on `Int64`, `Float64`, and `Decimal` (`ADR-0026`).
+    /// Evaluates SQL `FLOOR(self)` on integer, float, and `Decimal` (`ADR-0026`).
     pub fn eval_floor(self) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
+            Value::Int16(n) => Ok(Value::Int16(n)),
+            Value::Int32(n) => Ok(Value::Int32(n)),
             Value::Int64(n) => Ok(Value::Int64(n)),
+            Value::Float32(f) => Ok(Value::float(f64::from(f.get()).floor())),
             Value::Float64(f) => Ok(Value::float(f.get().floor())),
             Value::Decimal(d) => d.floor().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
@@ -3788,12 +4255,15 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `CEIL(self)` / `CEILING(self)` on `Int64`, `Float64`, and `Decimal`
+    /// Evaluates SQL `CEIL(self)` / `CEILING(self)` on integer, float, and `Decimal`
     /// (`ADR-0026`).
     pub fn eval_ceil(self) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
+            Value::Int16(n) => Ok(Value::Int16(n)),
+            Value::Int32(n) => Ok(Value::Int32(n)),
             Value::Int64(n) => Ok(Value::Int64(n)),
+            Value::Float32(f) => Ok(Value::float(f64::from(f.get()).ceil())),
             Value::Float64(f) => Ok(Value::float(f.get().ceil())),
             Value::Decimal(d) => d.ceil().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
@@ -3863,7 +4333,18 @@ impl Value {
         match self {
             Value::Null => Ok(Value::Null),
             Value::Decimal(d) => Ok(Value::Decimal(*d)),
+            Value::Int16(n) => Decimal::new(i128::from(*n), 0).map(Value::Decimal),
+            Value::Int32(n) => Decimal::new(i128::from(*n), 0).map(Value::Decimal),
             Value::Int64(n) => Decimal::new(i128::from(*n), 0).map(Value::Decimal),
+            Value::Float32(f) => {
+                if !f.get().is_finite() {
+                    return Err(invalid_value(format!(
+                        "cannot cast non-finite float {} to NUMERIC",
+                        f.get()
+                    )));
+                }
+                Decimal::parse_untyped(&f.get().to_string()).map(Value::Decimal)
+            }
             Value::Float64(f) => {
                 if !f.get().is_finite() {
                     return Err(invalid_value(format!(
@@ -3892,11 +4373,30 @@ impl Value {
     /// dispatch). Returns `None` when neither source nor target is one of those types.
     pub fn try_cast_special(&self, target: DataType) -> Option<Result<Value>> {
         match (self, target) {
+            (Value::Decimal(d), DataType::Int16) => Some(
+                d.round(0)
+                    .and_then(|r| i16::try_from(r.units()).map_err(|_| Error::NumericOverflow))
+                    .map(Value::Int16),
+            ),
+            (Value::Decimal(d), DataType::Int32) => Some(
+                d.round(0)
+                    .and_then(|r| i32::try_from(r.units()).map_err(|_| Error::NumericOverflow))
+                    .map(Value::Int32),
+            ),
             (Value::Decimal(d), DataType::Int64) => Some(
                 d.round(0)
                     .and_then(|r| i64::try_from(r.units()).map_err(|_| Error::NumericOverflow))
                     .map(Value::Int64),
             ),
+            (Value::Decimal(d), DataType::Float32) => Some({
+                let x = d.to_f64();
+                let f = x as f32;
+                if x.is_finite() && !f.is_finite() {
+                    Err(Error::NumericOverflow)
+                } else {
+                    Ok(Value::float32(f))
+                }
+            }),
             (Value::Decimal(d), DataType::Float64) => Some(Ok(Value::float(d.to_f64()))),
             (Value::Decimal(d), DataType::Decimal { .. }) => {
                 let DataType::Decimal { scale, .. } = target else {
@@ -3917,11 +4417,21 @@ impl Value {
                 });
                 Some(res)
             }
-            (Value::Int64(n), DataType::Decimal { .. }) => Some(
-                Value::Int64(*n)
+            (val, DataType::Decimal { .. }) if val.as_i64().is_some() => Some(
+                Value::Int64(val.as_i64().expect("int"))
                     .coerce_to_type(target)
                     .map_err(|_| Error::NumericOverflow),
             ),
+            (Value::Float32(f), DataType::Decimal { precision, scale }) => {
+                if !f.get().is_finite() {
+                    return Some(Err(invalid_value(format!(
+                        "cannot cast non-finite float {} to {target:?}",
+                        f.get()
+                    ))));
+                }
+                let text = f.get().to_string();
+                Some(Decimal::parse_rounded(&text, precision, scale).map(Value::Decimal))
+            }
             (Value::Float64(f), DataType::Decimal { precision, scale }) => {
                 if !f.get().is_finite() {
                     return Some(Err(invalid_value(format!(
@@ -3964,9 +4474,10 @@ impl Value {
         }
     }
 
-    /// Accumulates a non-null numeric value (`Int64`, `Float64`, or `Decimal`) into a running
-    /// `SUM` accumulator (`ADR-0026` type dispatch), widening mixed numeric types along
-    /// `Int64 -> Decimal -> Float64`.
+    /// Accumulates a non-null numeric value into a running `SUM` accumulator (`ADR-0026` type
+    /// dispatch): integers widen to `Int64` (with temporary `Decimal` overflow tracking finished
+    /// by [`Self::finish_int_sum`]), `Float32` sums in `Float32`, `Float64` in `Float64`, and
+    /// `Decimal` in `Decimal`.
     ///
     /// # Errors
     ///
@@ -3976,23 +4487,31 @@ impl Value {
     pub fn sum_accum(acc: Option<Value>, val: &Value) -> Result<Value> {
         let err = |msg: String| Error::InvalidQuery { message: msg };
         match (acc, val) {
-            (None, Value::Int64(x)) => Ok(Value::Int64(*x)),
-            (Some(Value::Int64(a)), Value::Int64(x)) => match a.checked_add(*x) {
-                Some(sum) => Ok(Value::Int64(sum)),
-                None => Decimal::new(i128::from(a) + i128::from(*x), 0)
-                    .map(Value::Decimal)
-                    .map_err(|_| Error::NumericOverflow),
-            },
+            (None, v) if v.as_i64().is_some() => Ok(Value::Int64(v.as_i64().expect("int"))),
+            (Some(Value::Int64(a)), v) if v.as_i64().is_some() => {
+                let x = v.as_i64().expect("int");
+                match a.checked_add(x) {
+                    Some(sum) => Ok(Value::Int64(sum)),
+                    None => Decimal::new(i128::from(a) + i128::from(x), 0)
+                        .map(Value::Decimal)
+                        .map_err(|_| Error::NumericOverflow),
+                }
+            }
+            (None, Value::Float32(f)) => Ok(Value::float32(f.get())),
+            (Some(Value::Float32(a)), Value::Float32(f)) => Ok(Value::float32(a.get() + f.get())),
             (None, Value::Float64(f)) => Ok(Value::float(f.get())),
             (Some(Value::Float64(a)), Value::Float64(f)) => Ok(Value::float(a.get() + f.get())),
             (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
             (Some(Value::Decimal(a)), Value::Decimal(b)) => {
                 a.checked_add_mixed(*b).map(Value::Decimal)
             }
-            (Some(Value::Decimal(a)), Value::Int64(b)) => Decimal::new(i128::from(*b), 0)
-                .map_err(|_| Error::NumericOverflow)
-                .and_then(|bd| a.checked_add_mixed(bd))
-                .map(Value::Decimal),
+            (Some(Value::Decimal(a)), v) if v.as_i64().is_some() => {
+                let b = v.as_i64().expect("int");
+                Decimal::new(i128::from(b), 0)
+                    .map_err(|_| Error::NumericOverflow)
+                    .and_then(|bd| a.checked_add_mixed(bd))
+                    .map(Value::Decimal)
+            }
             (Some(Value::Int64(a)), Value::Decimal(b)) => Decimal::new(i128::from(a), 0)
                 .map_err(|_| Error::NumericOverflow)
                 .and_then(|ad| ad.checked_add_mixed(*b))
@@ -4008,22 +4527,28 @@ impl Value {
         }
     }
 
-    /// Converts a numeric [`Value`] (`Int64`, `Float64`, or `Decimal`) to `f64` for `AVG`.
+    /// Converts a numeric [`Value`] to `f64` for `AVG` and float arithmetic.
     #[allow(clippy::cast_precision_loss)]
     pub fn as_numeric_f64(&self) -> Option<f64> {
         match self {
+            Value::Int16(x) => Some(f64::from(*x)),
+            Value::Int32(x) => Some(f64::from(*x)),
             Value::Int64(x) => Some(*x as f64),
+            Value::Float32(f) => Some(f64::from(f.get())),
             Value::Float64(f) => Some(f.get()),
             Value::Decimal(d) => Some(d.to_f64()),
             _ => None,
         }
     }
 
-    /// Formats a numeric [`Value`] (`Int64`, finite `Float64`, or `Decimal`) as a JSON number
-    /// literal, keeping `Decimal` dispatch inside `types.rs` (ADR-0026).
+    /// Formats a numeric [`Value`] as a JSON number literal, keeping `Decimal` dispatch inside
+    /// `types.rs` (ADR-0026).
     pub fn format_json_number(&self) -> Option<String> {
         match self {
+            Value::Int16(n) => Some(n.to_string()),
+            Value::Int32(n) => Some(n.to_string()),
             Value::Int64(n) => Some(n.to_string()),
+            Value::Float32(f) if f.get().is_finite() => Some(f.get().to_string()),
             Value::Float64(f) if f.get().is_finite() => Some(f.get().to_string()),
             Value::Decimal(d) => Some(d.to_string()),
             _ => None,
@@ -4088,6 +4613,47 @@ impl Value {
     pub fn timestamp_micros(us: i64) -> Result<Value> {
         TimestampMicros::from_micros(us).map(Value::Timestamp)
     }
+}
+
+fn eval_i32_op(op: NumericOp, a: i32, b: i32) -> Result<Value> {
+    let res = match op {
+        NumericOp::Add => a.checked_add(b),
+        NumericOp::Sub => a.checked_sub(b),
+        NumericOp::Mul => a.checked_mul(b),
+        NumericOp::Div => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            a.checked_div(b)
+        }
+        NumericOp::Rem => {
+            if b == 0 {
+                return Err(Error::DivisionByZero);
+            }
+            if a == i32::MIN && b == -1 {
+                Some(0)
+            } else {
+                a.checked_rem(b)
+            }
+        }
+    }
+    .ok_or(Error::NumericOverflow)?;
+    Ok(Value::Int32(res))
+}
+
+fn round_int(n: i64, digits: i64) -> Result<i64> {
+    if digits >= 0 {
+        return Ok(n);
+    }
+    let shift = digits.unsigned_abs();
+    if shift >= 20 {
+        return Ok(0);
+    }
+    let factor = 10_i128.pow(shift as u32);
+    let rounded = div_round_half_away(i128::from(n), factor)
+        .checked_mul(factor)
+        .ok_or(Error::NumericOverflow)?;
+    i64::try_from(rounded).map_err(|_| Error::NumericOverflow)
 }
 
 /// The scale of `AVG` over `Decimal(p, s)`: `max(s, 16)` places as SQL `/` gives
@@ -4160,13 +4726,13 @@ fn scale_i192_by_pow10(lo: &mut u128, hi: &mut i64, delta: u8) -> Result<()> {
 /// Accumulator for SQL `AVG(...)` over arbitrary expressions (`ADR-0026`).
 ///
 /// Produces an exact `Decimal` result (via PostgreSQL's `select_div_scale`) for `Decimal` and
-/// mixed `Int64`/`Decimal` inputs, and `Float64` for `Int64` or `Float64` inputs.
+/// mixed integer/`Decimal` inputs, and `Float64` for integer or float inputs.
 #[derive(Clone, Debug, Default)]
 pub enum AvgAcc {
     /// No non-null values accumulated yet.
     #[default]
     Empty,
-    /// Exact `Int64` sum and count (finishes as `Float64`).
+    /// Exact integer sum and count (finishes as `Float64`).
     Int {
         /// Exact `i128` running sum.
         sum: i128,
@@ -4203,9 +4769,9 @@ impl AvgAcc {
     #[allow(clippy::cast_precision_loss)]
     pub fn push(&mut self, val: &Value) -> Result<()> {
         match (&mut *self, val) {
-            (Self::Empty, Value::Int64(x)) => {
+            (Self::Empty, v) if v.as_i64().is_some() => {
                 *self = Self::Int {
-                    sum: i128::from(*x),
+                    sum: i128::from(v.as_i64().expect("int")),
                     count: 1,
                 };
                 Ok(())
@@ -4220,16 +4786,16 @@ impl AvgAcc {
                 };
                 Ok(())
             }
-            (Self::Empty, Value::Float64(f)) => {
+            (Self::Empty, v) if v.as_f64().is_some() => {
                 *self = Self::Float {
-                    sum: f.get(),
+                    sum: v.as_f64().expect("float"),
                     count: 1,
                 };
                 Ok(())
             }
-            (Self::Int { sum, count }, Value::Int64(x)) => {
+            (Self::Int { sum, count }, v) if v.as_i64().is_some() => {
                 *sum = sum
-                    .checked_add(i128::from(*x))
+                    .checked_add(i128::from(v.as_i64().expect("int")))
                     .ok_or(Error::NumericOverflow)?;
                 *count += 1;
                 Ok(())
@@ -4254,9 +4820,9 @@ impl AvgAcc {
                 };
                 Ok(())
             }
-            (Self::Int { sum, count }, Value::Float64(f)) => {
+            (Self::Int { sum, count }, v) if v.as_f64().is_some() => {
                 *self = Self::Float {
-                    sum: *sum as f64 + f.get(),
+                    sum: *sum as f64 + v.as_f64().expect("float"),
                     count: *count + 1,
                 };
                 Ok(())
@@ -4296,13 +4862,14 @@ impl AvgAcc {
                     scale,
                     count,
                 },
-                Value::Int64(x),
-            ) => {
+                v,
+            ) if v.as_i64().is_some() => {
+                let x = v.as_i64().expect("int");
                 let (mag_hi, mag_lo) = mul_u128_wide(
-                    i128::from(*x).unsigned_abs(),
+                    i128::from(x).unsigned_abs(),
                     POW10[usize::from(*scale)] as u128,
                 );
-                let (add_lo, add_hi) = signed_u256_to_i192(*x < 0, mag_hi, mag_lo)?;
+                let (add_lo, add_hi) = signed_u256_to_i192(x < 0, mag_hi, mag_lo)?;
                 add_i192(lo, hi, add_lo, add_hi)?;
                 *count += 1;
                 Ok(())
@@ -4314,15 +4881,15 @@ impl AvgAcc {
                     scale,
                     count,
                 },
-                Value::Float64(f),
-            ) => {
+                v,
+            ) if v.as_f64().is_some() => {
                 let dt = DataType::Decimal {
                     precision: MAX_DECIMAL_PRECISION,
                     scale: *scale,
                 };
                 let cur_sum = dt.avg_finish_i192(*lo, *hi, 1);
                 *self = Self::Float {
-                    sum: cur_sum + f.get(),
+                    sum: cur_sum + v.as_f64().expect("float"),
                     count: *count + 1,
                 };
                 Ok(())

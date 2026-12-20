@@ -722,6 +722,8 @@ impl InList {
                     .values
                     .iter()
                     .map(|v| match v.physical() {
+                        crate::Physical::I16(x) => Some(i64::from(x)),
+                        crate::Physical::I32(x) => Some(i64::from(x)),
                         crate::Physical::I64(x) => Some(x),
                         _ => None,
                     })

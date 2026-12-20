@@ -599,7 +599,7 @@ fn randomized_sql_matches_reference_model() {
 
         execute_sql(
             &engine,
-            "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, v INT)",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, grp TEXT, v BIGINT)",
         )
         .unwrap();
         let mut vals = Vec::new();
@@ -685,8 +685,8 @@ fn randomized_sql_matches_reference_model() {
 #[test]
 fn sql_differential_against_sqlite() {
     let setup: &[&str] = &[
-        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, tier TEXT)",
-        "CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT, status TEXT, qty INT, price INT)",
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT NOT NULL, tier TEXT)",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, cust_id BIGINT, status TEXT, qty BIGINT, price BIGINT)",
         "INSERT INTO customers VALUES (1, 'Alice', 'gold'), (2, 'Bob', 'silver'), (3, 'Carol', NULL), (4, 'Dave', 'gold')",
         "INSERT INTO orders VALUES (10, 1, 'paid', 2, 50), (11, 1, 'paid', 3, 20), (12, 2, 'paid', 1, 200), (13, 2, 'cancelled', 5, 10), (14, 3, 'paid', NULL, 40), (15, NULL, 'paid', 4, 15)",
         "UPDATE orders SET price = (price + 10) * 2 / 2 WHERE id = 10",

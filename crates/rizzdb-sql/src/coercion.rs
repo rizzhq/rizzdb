@@ -330,6 +330,20 @@ impl TypeCoercer {
                 }
             }
         }
+        // `pg_typeof(expr)`: resolve static PostgreSQL type name from the coerced expression while
+        // keeping `expr` in `args[0]` so runtime evaluation still triggers side effects like `1/0`.
+        if name == "PG_TYPEOF" && args.len() == 1 {
+            let type_name = pg_typeof_name(&args[0]);
+            args.push(TypedExpr::Literal(
+                Value::text(&type_name),
+                ExprType::Known(DataType::Text),
+            ));
+            return TypedExpr::Func {
+                name,
+                args,
+                ty: ExprType::Known(DataType::Text),
+            };
+        }
         let ty = TypedExpr::infer_func_type(&name, &args);
         TypedExpr::Func { name, args, ty }
     }
@@ -371,6 +385,31 @@ impl TypeCoercer {
         TypedExpr::ArraySubquery {
             subquery: Box::new(Self::coerce_select(*subquery)),
         }
+    }
+}
+
+/// PostgreSQL `pg_typeof(expr)` display name (`format_type` spelling) for a coerced expression.
+fn pg_typeof_name(expr: &TypedExpr) -> String {
+    match expr {
+        TypedExpr::Literal(Value::Null, ExprType::Null) => "unknown".to_owned(),
+        TypedExpr::Literal(Value::Text(_), _) => "unknown".to_owned(),
+        TypedExpr::Cast { target, .. } => pg_typeof_cast_target(target),
+        _ => match expr.expr_type() {
+            ExprType::Known(dt) => dt.pg_info_schema_type().to_owned(),
+            ExprType::Null | ExprType::Unknown => "unknown".to_owned(),
+        },
+    }
+}
+
+fn pg_typeof_cast_target(target: &CastTarget) -> String {
+    match target {
+        CastTarget::Scalar { data_type, bound } => match bound {
+            Some(rizzdb_core::ColumnTypeBound::Varchar(_)) => "character varying".to_owned(),
+            Some(rizzdb_core::ColumnTypeBound::Char(_)) => "character".to_owned(),
+            None => data_type.pg_info_schema_type().to_owned(),
+        },
+        CastTarget::UnboundedNumeric => "numeric".to_owned(),
+        CastTarget::Array(elem) => format!("{}[]", pg_typeof_cast_target(elem)),
     }
 }
 
@@ -441,7 +480,7 @@ const UNBOUNDED_NUMERIC_SCALE: u8 = 16;
 fn unbounded_numeric_target(input: ExprType) -> CastTarget {
     let dt = match input {
         ExprType::Known(dt) if dt.is_decimal() => Ok(dt),
-        ExprType::Known(DataType::Int64) => DataType::decimal(38, 0),
+        ExprType::Known(dt) if dt.is_integer() => DataType::decimal(38, 0),
         _ => DataType::decimal(38, UNBOUNDED_NUMERIC_SCALE),
     };
     // Both are valid decimal types.

@@ -209,7 +209,7 @@ pub(super) fn resolve_create_table_fks(
         }
         for (&ccid, &ptype) in child_cols.iter().zip(&parent_types) {
             let ctype = columns[ccid.index()].data_type;
-            if ctype != ptype {
+            if ctype != ptype && !(ctype.is_integer() && ptype.is_integer()) {
                 return Err(Error::InvalidQuery {
                     message: format!(
                         "FOREIGN KEY column {:?} type {:?} does not match referenced column type {:?}",
@@ -339,13 +339,21 @@ fn parent_key_exists(
     vals: &[Value],
 ) -> Result<bool> {
     let parent_def = txn.table_def(parent_table)?;
+    let mut coerced = Vec::with_capacity(vals.len());
+    for (&pcid, val) in parent_columns.iter().zip(vals) {
+        let pty = parent_def.columns[pcid.index()].data_type;
+        match val.clone().coerce_numeric_literal(pty) {
+            Ok(v) if pty.admits(&v) => coerced.push(v),
+            _ => return Ok(false),
+        }
+    }
     // Fast path 1: referenced columns match the parent's PRIMARY KEY (in any permutation).
     if parent_def.has_primary_key() && parent_columns.len() == parent_def.primary_key.len() {
         let mut pk_vals = Vec::with_capacity(parent_def.primary_key.len());
         let mut all_matched = true;
         for &pk_col in &parent_def.primary_key {
             if let Some(pos) = parent_columns.iter().position(|&c| c == pk_col) {
-                pk_vals.push(vals[pos].clone());
+                pk_vals.push(coerced[pos].clone());
             } else {
                 all_matched = false;
                 break;
@@ -365,7 +373,7 @@ fn parent_key_exists(
         .find(|ix| sorted_cols(&ix.columns()) == target_sorted)
     {
         let mut probe_slots = vec![Value::Null; parent_def.columns.len()];
-        for (&pcid, val) in parent_columns.iter().zip(vals) {
+        for (&pcid, val) in parent_columns.iter().zip(&coerced) {
             probe_slots[pcid.index()] = val.clone();
         }
         let probe_row = Row::new(probe_slots);

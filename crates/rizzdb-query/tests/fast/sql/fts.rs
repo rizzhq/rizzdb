@@ -587,9 +587,9 @@ fn sql_fts_top_k_bm25_pushdown_with_tie_breakers_parity() {
     execute_sql(
         &engine,
         "CREATE TABLE items (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             name TEXT NOT NULL,
-            price_cents INT NOT NULL,
+            price_cents BIGINT NOT NULL,
             tag TEXT
         )",
     )
@@ -782,7 +782,7 @@ fn fts_order_by_ordinal_with_wildcard_and_ambiguous_alias() {
     let engine = Engine::create(Arc::new(SimVfs::new(4299)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE docs (id INT PRIMARY KEY, rank INT, body TEXT)",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, rank BIGINT, body TEXT)",
     )
     .unwrap();
     execute_sql(&engine, "CREATE FULLTEXT INDEX ft_body ON docs (body)").unwrap();
@@ -1053,7 +1053,7 @@ fn shredded_json_fts_phrase_preserves_canonical_key_order() {
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE docs (id INT PRIMARY KEY, doc JSON NOT NULL)",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, doc JSON NOT NULL)",
     )
     .unwrap();
     // Mixed-type `"b"` (text on row 1, int on row 2) stays in residual while `"a"` and `"c"`
@@ -1122,16 +1122,24 @@ fn ms0029_red_team_p0_and_p1_regressions() {
     let engine = Engine::create(Arc::new(SimVfs::new(4272)), EngineConfig::default()).unwrap();
 
     // 1. Domain 3 P0-1: NATURAL JOIN SlotId shift in decorrelation (outer AND inner).
-    execute_sql(&engine, "CREATE TABLE na (id INT PRIMARY KEY, aval INT)").unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE nb (id INT PRIMARY KEY, bval INT, bsecret INT)",
+        "CREATE TABLE na (id BIGINT PRIMARY KEY, aval BIGINT)",
     )
     .unwrap();
-    execute_sql(&engine, "CREATE TABLE nc (id INT PRIMARY KEY, cid INT)").unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE nd (id INT PRIMARY KEY, dval INT, dother INT)",
+        "CREATE TABLE nb (id BIGINT PRIMARY KEY, bval BIGINT, bsecret BIGINT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nc (id BIGINT PRIMARY KEY, cid BIGINT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nd (id BIGINT PRIMARY KEY, dval BIGINT, dother BIGINT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO na VALUES (1, 10)").unwrap();
@@ -1162,12 +1170,12 @@ fn ms0029_red_team_p0_and_p1_regressions() {
     // 2. Domain 3 P0-2: STRING_AGG & ORDER BY agg inside EXISTS / outer SELECT.
     execute_sql(
         &engine,
-        "CREATE TABLE orders (id INT PRIMARY KEY, name TEXT)",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, name TEXT)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, order_id INT, name TEXT)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT, name TEXT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO orders VALUES (1, 'a'), (2, 'b')").unwrap();
@@ -1228,12 +1236,12 @@ fn ms0029_red_team_p0_and_p1_regressions() {
     // 4. Domain 4 P0-1: Dropped column collision in qualify_group_by_for_join.
     execute_sql(
         &engine,
-        "CREATE TABLE ga (id INT PRIMARY KEY, cat INT, v INT)",
+        "CREATE TABLE ga (id BIGINT PRIMARY KEY, cat BIGINT, v BIGINT)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE gb (id INT PRIMARY KEY, cat INT, w INT)",
+        "CREATE TABLE gb (id BIGINT PRIMARY KEY, cat BIGINT, w BIGINT)",
     )
     .unwrap();
     execute_sql(&engine, "ALTER TABLE gb DROP COLUMN cat").unwrap();
@@ -1263,7 +1271,7 @@ fn ms0029_red_team_p0_and_p1_regressions() {
     // 5. Domain 4 P0-2 + P1-6c: Json range comparison via PreparedSql & MIN/MAX on Json rejected.
     execute_sql(
         &engine,
-        "CREATE TABLE jdocs (id INT PRIMARY KEY, meta JSON NOT NULL, body TEXT NOT NULL)",
+        "CREATE TABLE jdocs (id BIGINT PRIMARY KEY, meta JSON NOT NULL, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1353,8 +1361,8 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
 
     // 1. Bind failures in SELECT expressions must not silently rewrite to NULL, and HAVING
     //    aliases must survive coercion rewriting.
-    execute_sql(&engine, "CREATE TABLE ca (id INT PRIMARY KEY, x INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE cb (id INT PRIMARY KEY, y INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ca (id BIGINT PRIMARY KEY, x BIGINT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE cb (id BIGINT PRIMARY KEY, y BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO ca VALUES (1, 10)").unwrap();
     execute_sql(&engine, "INSERT INTO cb VALUES (1, 20)").unwrap();
     let having_res = query_rows(
@@ -1388,7 +1396,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     // 3. CTE shadowing a base table with different column types inside EXISTS.
     execute_sql(
         &engine,
-        "CREATE TABLE shadow_t (id INT PRIMARY KEY, a DOUBLE, b INT)",
+        "CREATE TABLE shadow_t (id BIGINT PRIMARY KEY, a DOUBLE, b BIGINT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO shadow_t VALUES (1, 1.5, 2)").unwrap();
@@ -1399,7 +1407,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     );
     assert_eq!(
         shadow_div,
-        vec![vec![Value::Int64(0)]],
+        vec![vec![Value::Int32(0)]],
         "CTE shadowing base table must use CTE INT/INT division rather than base DOUBLE/INT"
     );
     let shadow_dec = query_rows(
@@ -1409,7 +1417,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     );
     assert_eq!(
         shadow_dec,
-        vec![vec![Value::Int64(1)]],
+        vec![vec![Value::Int32(1)]],
         "CTE (Decimal, Float64) equality must coerce cleanly inside decorrelated EXISTS"
     );
 
@@ -1427,7 +1435,11 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     );
 
     // 5. Nested EXISTS referencing a CTE column that shadows an outer table column.
-    execute_sql(&engine, "CREATE TABLE out_t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE out_t (id BIGINT PRIMARY KEY, x BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO out_t VALUES (1, 999)").unwrap();
     let nested_cte = query_rows(
         &engine,
@@ -1443,7 +1455,11 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     );
 
     // 6. Correlated table-valued function arguments inside EXISTS.
-    execute_sql(&engine, "CREATE TABLE tvf_o (id INT PRIMARY KEY, n INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE tvf_o (id BIGINT PRIMARY KEY, n BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO tvf_o VALUES (1, 0), (2, 3)").unwrap();
     let tvf_res = query_rows(
         &engine,
@@ -1459,7 +1475,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     // 7. JsonBitmap nested '$' key path (`$.$.brand`) must not strip the literal `$` key.
     execute_sql(
         &engine,
-        "CREATE TABLE jb_dollar (id INT PRIMARY KEY, meta JSON NOT NULL)",
+        "CREATE TABLE jb_dollar (id BIGINT PRIMARY KEY, meta JSON NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1486,7 +1502,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     // 8. Over-budget JsonBitmap candidate fetch falls back cleanly without latching Meter::exceeded.
     execute_sql(
         &engine,
-        "CREATE TABLE jb_big (id INT PRIMARY KEY, meta JSON NOT NULL)",
+        "CREATE TABLE jb_big (id BIGINT PRIMARY KEY, meta JSON NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1528,7 +1544,7 @@ fn verification_audit_sql_ir_bitmap_and_cancel_regressions() {
     // 9. Cancelled FTS search returns Error::QueryCancelled cooperatively.
     execute_sql(
         &engine,
-        "CREATE TABLE fts_cancel (id INT PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE fts_cancel (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1565,14 +1581,18 @@ fn final_blind_audit_p0_regressions() {
     let engine = Engine::create(Arc::new(SimVfs::new(4274)), EngineConfig::default()).unwrap();
 
     // 1. LEFT SEMI JOIN must not shift subsequent table SlotIds in decorrelated EXISTS.
-    execute_sql(&engine, "CREATE TABLE sa (id INT PRIMARY KEY)").unwrap();
-    execute_sql(&engine, "CREATE TABLE sb (id INT PRIMARY KEY, pad INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE sa (id BIGINT PRIMARY KEY)").unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE sc (id INT PRIMARY KEY, x INT, y INT, z INT)",
+        "CREATE TABLE sb (id BIGINT PRIMARY KEY, pad BIGINT)",
     )
     .unwrap();
-    execute_sql(&engine, "CREATE TABLE sd (k INT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE sc (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT, z BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE sd (k BIGINT PRIMARY KEY)").unwrap();
     execute_sql(&engine, "INSERT INTO sa VALUES (1)").unwrap();
     execute_sql(&engine, "INSERT INTO sb VALUES (1, 999)").unwrap();
     execute_sql(&engine, "INSERT INTO sc VALUES (1, 10, 20, 30)").unwrap();
@@ -1607,12 +1627,12 @@ fn final_blind_audit_p0_regressions() {
     // 2. Later CTE shadowing a base table must not retroactively overwrite earlier CTE's columns.
     execute_sql(
         &engine,
-        "CREATE TABLE ct_t (id INT PRIMARY KEY, secret INT)",
+        "CREATE TABLE ct_t (id BIGINT PRIMARY KEY, secret BIGINT)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE ct_o (id INT PRIMARY KEY, secret INT)",
+        "CREATE TABLE ct_o (id BIGINT PRIMARY KEY, secret BIGINT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO ct_t VALUES (1, 10)").unwrap();
@@ -1631,7 +1651,7 @@ fn final_blind_audit_p0_regressions() {
     );
 
     // 3. UNION with nested VALUES (NULL), (0.1) must propagate Decimal(38, 1) to outer UNION.
-    execute_sql(&engine, "CREATE TABLE ud (id INT PRIMARY KEY, k DOUBLE)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ud (id BIGINT PRIMARY KEY, k DOUBLE)").unwrap();
     execute_sql(&engine, "INSERT INTO ud VALUES (1, 0.1)").unwrap();
     let union_val = query_rows(
         &engine,
@@ -1645,7 +1665,7 @@ fn final_blind_audit_p0_regressions() {
     );
 
     // 4. UNION with `*` before untyped NULL must align column indices after wildcard expansion.
-    execute_sql(&engine, "CREATE TABLE ut1 (a INT PRIMARY KEY, b INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ut1 (a BIGINT PRIMARY KEY, b BIGINT)").unwrap();
     execute_sql(&engine, "INSERT INTO ut1 VALUES (1, NULL)").unwrap();
     assert!(
         execute_sql(
@@ -1655,14 +1675,14 @@ fn final_blind_audit_p0_regressions() {
         .is_err(),
         "Text UNION Int64 after wildcard expansion must fail"
     );
-    execute_sql(&engine, "CREATE TABLE ut2 (a INT PRIMARY KEY, b DOUBLE)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ut2 (a BIGINT PRIMARY KEY, b DOUBLE)").unwrap();
     execute_sql(&engine, "INSERT INTO ut2 VALUES (1, 1.5)").unwrap();
     let ut2_rows = query_rows(
         &engine,
         "SELECT 1, 1, 99 UNION SELECT *, NULL FROM ut2 ORDER BY 2",
     );
     assert_eq!(ut2_rows.len(), 2);
-    execute_sql(&engine, "CREATE TABLE ut3 (a INT PRIMARY KEY, b TEXT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE ut3 (a BIGINT PRIMARY KEY, b TEXT)").unwrap();
     execute_sql(&engine, "INSERT INTO ut3 VALUES (1, 'hello')").unwrap();
     let ut3_rows = query_rows(
         &engine,
@@ -1677,9 +1697,17 @@ fn final_blind_audit_p0_regressions() {
     );
 
     // 5. Correlated NATURAL [LEFT] JOIN preserves right-hand common columns for `b.*` and `b.id`.
-    execute_sql(&engine, "CREATE TABLE nja (id INT PRIMARY KEY, x INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE njb (id INT PRIMARY KEY, y INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE njc (k INT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE nja (id BIGINT PRIMARY KEY, x BIGINT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE njb (id BIGINT PRIMARY KEY, y BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE TABLE njc (k BIGINT PRIMARY KEY)").unwrap();
     execute_sql(&engine, "INSERT INTO nja VALUES (1, 10), (2, 20)").unwrap();
     execute_sql(&engine, "INSERT INTO njb VALUES (1, 100)").unwrap();
     execute_sql(&engine, "INSERT INTO njc VALUES (1)").unwrap();
@@ -1706,12 +1734,12 @@ fn final_blind_audit_p0_regressions() {
     //    post-fetch filters discard all fetched rows.
     execute_sql(
         &engine,
-        "CREATE TABLE pj_orders (id INT PRIMARY KEY, prod_id INT)",
+        "CREATE TABLE pj_orders (id BIGINT PRIMARY KEY, prod_id BIGINT)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE pj_products (id INT PRIMARY KEY, flag INT, payload TEXT)",
+        "CREATE TABLE pj_products (id BIGINT PRIMARY KEY, flag BIGINT, payload TEXT)",
     )
     .unwrap();
     {
@@ -1773,7 +1801,7 @@ fn final_blind_audit_p0_regressions() {
     // 7. Repeated FTS query tokens deduplicate and stay fast & bounded.
     execute_sql(
         &engine,
-        "CREATE TABLE fts_rep (id INT PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE fts_rep (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1801,7 +1829,7 @@ fn verification_round2_p0_regressions() {
     // 1. Cross-precision Decimal range filter with ordered index on facets must not fail with TypeMismatch.
     execute_sql(
         &engine,
-        "CREATE TABLE fdec (id INT PRIMARY KEY, cat TEXT NOT NULL, price DECIMAL(5, 2) NOT NULL)",
+        "CREATE TABLE fdec (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, price DECIMAL(5, 2) NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1825,9 +1853,17 @@ fn verification_round2_p0_regressions() {
     }
 
     // 2. LEFT SEMI JOIN ON clause inside subqueries must resolve right-hand columns locally.
-    execute_sql(&engine, "CREATE TABLE so (id INT PRIMARY KEY, v INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE s_a (id INT PRIMARY KEY, k INT)").unwrap();
-    execute_sql(&engine, "CREATE TABLE s_b (id INT PRIMARY KEY, v INT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE so (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE s_a (id BIGINT PRIMARY KEY, k BIGINT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE s_b (id BIGINT PRIMARY KEY, v BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO so VALUES (1, 999)").unwrap();
     execute_sql(&engine, "INSERT INTO s_a VALUES (1, 1)").unwrap();
     execute_sql(&engine, "INSERT INTO s_b VALUES (1, 1)").unwrap();
@@ -1856,10 +1892,14 @@ fn verification_round2_p0_regressions() {
     // 3. Derived-table default column names (`?column?`) must shadow outer columns accurately.
     execute_sql(
         &engine,
-        "CREATE TABLE do_t (id INT PRIMARY KEY, \"?column?\" INT)",
+        "CREATE TABLE do_t (id BIGINT PRIMARY KEY, \"?column?\" INT)",
     )
     .unwrap();
-    execute_sql(&engine, "CREATE TABLE da_t (id INT PRIMARY KEY, x INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE da_t (id BIGINT PRIMARY KEY, x BIGINT)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO do_t VALUES (1, 999)").unwrap();
     execute_sql(&engine, "INSERT INTO da_t VALUES (1, 5)").unwrap();
     assert_eq!(
@@ -1896,7 +1936,7 @@ fn verification_round2_p0_regressions() {
     );
     execute_sql(
         &engine,
-        "CREATE TABLE ut_dbl (id INT PRIMARY KEY, x DOUBLE)",
+        "CREATE TABLE ut_dbl (id BIGINT PRIMARY KEY, x DOUBLE)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO ut_dbl VALUES (1, 1.5)").unwrap();
@@ -1915,12 +1955,16 @@ fn verification_round2_p0_regressions() {
     assert!(
         execute_sql(
             &engine,
-            &format!("CREATE TABLE big_def (id INT PRIMARY KEY, c TEXT DEFAULT '{huge_def}')")
+            &format!("CREATE TABLE big_def (id BIGINT PRIMARY KEY, c TEXT DEFAULT '{huge_def}')")
         )
         .is_err(),
         "oversized DEFAULT expression (>16 KiB) must be rejected"
     );
-    execute_sql(&engine, "CREATE TABLE alt_cap (id INT PRIMARY KEY, c0 INT)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE alt_cap (id BIGINT PRIMARY KEY, c0 BIGINT)",
+    )
+    .unwrap();
     let mut tx = engine.begin();
     let mut hit_cap = false;
     for i in 0..300 {
@@ -1957,7 +2001,7 @@ fn verification_round3_p0_regressions() {
     let conds = vec!["x > 0"; 250].join(" AND ");
     execute_sql(
         &engine,
-        &format!("CREATE TABLE evo_cap (id INT PRIMARY KEY, x INT CHECK ({conds}))"),
+        &format!("CREATE TABLE evo_cap (id BIGINT PRIMARY KEY, x BIGINT CHECK ({conds}))"),
     )
     .unwrap();
     let long_name = "c".repeat(100);
@@ -2006,8 +2050,12 @@ fn verification_round3_p0_regressions() {
     );
 
     // 3. LEFT SEMI/ANTI JOIN ON must apply float coercion using right-hand table column types.
-    execute_sql(&engine, "CREATE TABLE sm_a (id INT PRIMARY KEY)").unwrap();
-    execute_sql(&engine, "CREATE TABLE sm_b (id INT PRIMARY KEY, f DOUBLE)").unwrap();
+    execute_sql(&engine, "CREATE TABLE sm_a (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE sm_b (id BIGINT PRIMARY KEY, f DOUBLE)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO sm_a VALUES (1)").unwrap();
     execute_sql(&engine, "INSERT INTO sm_b VALUES (1, NULL)").unwrap();
     assert_eq!(
@@ -2032,7 +2080,7 @@ fn verification_round3_p0_regressions() {
     // 4. UNION untyped-NULL mask must resolve derived tables without colliding with same-named base tables.
     execute_sql(
         &engine,
-        "CREATE TABLE sh1 (id INT PRIMARY KEY, a INT, b INT)",
+        "CREATE TABLE sh1 (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
     )
     .unwrap();
     assert!(
@@ -2050,8 +2098,8 @@ fn verification_round3_p0_regressions() {
     assert_eq!(
         union_rows,
         vec![
-            vec![Value::Int64(1), Value::text("hello")],
-            vec![Value::Int64(1), Value::Null],
+            vec![Value::Int32(1), Value::text("hello")],
+            vec![Value::Int32(1), Value::Null],
         ],
         "derived table wildcard + untyped NULL must align column positions accurately in UNION"
     );
@@ -2059,7 +2107,7 @@ fn verification_round3_p0_regressions() {
     // 5. FTS Top-K BM25 honors QueryMemoryPool on wide rows and falls back cleanly for OFFSET > 4096.
     execute_sql(
         &engine,
-        "CREATE TABLE fts_wide (id INT PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE fts_wide (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -2108,7 +2156,7 @@ fn verification_round3_p0_regressions() {
     // 6. Chunked facet hydration must not double-charge QueryMemoryPool across final handoff.
     execute_sql(
         &engine,
-        "CREATE TABLE fac_mem (id INT PRIMARY KEY, cat TEXT NOT NULL, pad TEXT NOT NULL)",
+        "CREATE TABLE fac_mem (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, pad TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -2183,11 +2231,19 @@ fn verification_round4_p0_regressions() {
     // 3. Incremental JOIN ON scope: later JOIN columns must not break coercion in earlier JOIN ON.
     execute_sql(
         &engine,
-        "CREATE TABLE jc_a (id INT PRIMARY KEY, i INT, flag BOOL)",
+        "CREATE TABLE jc_a (id BIGINT PRIMARY KEY, i BIGINT, flag BOOL)",
     )
     .unwrap();
-    execute_sql(&engine, "CREATE TABLE jc_b (id INT PRIMARY KEY, f DOUBLE)").unwrap();
-    execute_sql(&engine, "CREATE TABLE jc_c (id INT PRIMARY KEY, f DOUBLE)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE jc_b (id BIGINT PRIMARY KEY, f DOUBLE)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE jc_c (id BIGINT PRIMARY KEY, f DOUBLE)",
+    )
+    .unwrap();
     execute_sql(&engine, "INSERT INTO jc_a VALUES (1, 1, TRUE)").unwrap();
     execute_sql(&engine, "INSERT INTO jc_b VALUES (1, 2.5)").unwrap();
     execute_sql(&engine, "INSERT INTO jc_c VALUES (1, 9.9)").unwrap();
@@ -2225,7 +2281,7 @@ fn verification_round4_p0_regressions() {
     // 4. Facet ordered_ranges with wide TEXT index keys reads IDs only and honors cancellation.
     execute_sql(
         &engine,
-        "CREATE TABLE wide_ix (id INT PRIMARY KEY, k TEXT NOT NULL, cat TEXT NOT NULL)",
+        "CREATE TABLE wide_ix (id BIGINT PRIMARY KEY, k TEXT NOT NULL, cat TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(&engine, "CREATE INDEX idx_wide_k ON wide_ix (k)").unwrap();

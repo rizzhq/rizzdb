@@ -15,9 +15,9 @@ fn descending_ordered_index_limit_and_unfiltered_pushdown() {
     execute_sql(
         &engine,
         "CREATE TABLE items (
-            id INT PRIMARY KEY,
-            cat INT NOT NULL,
-            price INT NOT NULL
+            id BIGINT PRIMARY KEY,
+            cat BIGINT NOT NULL,
+            price BIGINT NOT NULL
         )",
     )
     .unwrap();
@@ -146,10 +146,10 @@ fn ordered_index_early_stop_filter_limit() {
     execute_sql(
         &engine,
         "CREATE TABLE products (
-            id INT PRIMARY KEY,
-            cat INT NOT NULL,
-            price INT NOT NULL,
-            rating INT NOT NULL
+            id BIGINT PRIMARY KEY,
+            cat BIGINT NOT NULL,
+            price BIGINT NOT NULL,
+            rating BIGINT NOT NULL
         ) WITH (storage = 'column')",
     )
     .unwrap();
@@ -266,11 +266,11 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
                 &engine,
                 &format!(
                     "CREATE TABLE {tbl} (
-                        id INT PRIMARY KEY,
-                        cat INT NOT NULL,
+                        id BIGINT PRIMARY KEY,
+                        cat BIGINT NOT NULL,
                         brand TEXT NOT NULL,
-                        in_stock INT NOT NULL,
-                        rating INT,
+                        in_stock BIGINT NOT NULL,
+                        rating BIGINT,
                         tag TEXT,
                         sku TEXT NOT NULL
                     ) WITH (storage = '{storage}')"
@@ -549,7 +549,7 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE ev (id INT PRIMARY KEY, dim INT NOT NULL, region TEXT NOT NULL, ts INT NOT NULL, amt INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE ev (id BIGINT PRIMARY KEY, dim BIGINT NOT NULL, region TEXT NOT NULL, ts BIGINT NOT NULL, amt BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -673,7 +673,7 @@ fn slow_ordered_index_single_cursor_count_and_cost_crossover() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE inv (id INT PRIMARY KEY, stock INT NOT NULL, price INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE inv (id BIGINT PRIMARY KEY, stock BIGINT NOT NULL, price BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -812,12 +812,12 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
             &engine,
             &format!(
                 "CREATE TABLE ledger (
-                    id INT PRIMARY KEY,
-                    cat INT NOT NULL,
-                    stock INT NOT NULL,
-                    score INT NOT NULL,
-                    opt_a INT,
-                    opt_b INT
+                    id BIGINT PRIMARY KEY,
+                    cat BIGINT NOT NULL,
+                    stock BIGINT NOT NULL,
+                    score BIGINT NOT NULL,
+                    opt_a BIGINT,
+                    opt_b BIGINT
                 ) WITH (storage = '{storage}')"
             ),
         )
@@ -1071,8 +1071,8 @@ fn composite_keyset_or_bounds_on_ordered_indexes_and_primary_keys() {
             &engine,
             &format!(
                 "CREATE TABLE events_pk (
-                    tenant INT NOT NULL,
-                    seq INT NOT NULL,
+                    tenant BIGINT NOT NULL,
+                    seq BIGINT NOT NULL,
                     payload TEXT NOT NULL,
                     PRIMARY KEY (tenant, seq)
                 ) WITH (storage = '{storage}')"
@@ -1145,9 +1145,9 @@ fn order_by_nulls_first_last_and_index_pushdown() {
             &engine,
             &format!(
                 "CREATE TABLE t (
-                    id INT PRIMARY KEY,
-                    v INT,
-                    nn INT NOT NULL,
+                    id BIGINT PRIMARY KEY,
+                    v BIGINT,
+                    nn BIGINT NOT NULL,
                     grp TEXT
                 ) WITH (storage = '{storage}')"
             ),
@@ -1410,7 +1410,7 @@ fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediat
                 let tbl = format!("t_{storage}_{tag}");
                 execute_sql(
                     &engine,
-                    &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"),
+                    &format!("CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, u BIGINT) WITH (storage = '{storage}')"),
                 )
                 .unwrap();
                 let vals: Vec<String> = (1..=prefill).map(|i| format!("({i}, {i})")).collect();
@@ -1449,7 +1449,7 @@ fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediat
             execute_sql(
                 &engine,
                 &format!(
-                    "CREATE TABLE dups (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+                    "CREATE TABLE dups (id BIGINT PRIMARY KEY, u BIGINT) WITH (storage = '{storage}')"
                 ),
             )
             .unwrap();
@@ -1482,7 +1482,7 @@ fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediat
                 execute_sql(
                     &engine,
                     &format!(
-                        "CREATE TABLE race (id INT PRIMARY KEY, u INT) WITH (storage = '{storage}')"
+                        "CREATE TABLE race (id BIGINT PRIMARY KEY, u BIGINT) WITH (storage = '{storage}')"
                     ),
                 )
                 .unwrap();

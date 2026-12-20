@@ -178,6 +178,16 @@ impl Zone {
 
     fn from_physical_bounds(min_p: Physical<'_>, max_p: Physical<'_>, nulls: u32) -> Self {
         let (min, max, rounded) = match (min_p, max_p) {
+            (Physical::I16(a), Physical::I16(b)) => (
+                ZoneValue::Int(i64::from(a)),
+                Some(ZoneValue::Int(i64::from(b))),
+                false,
+            ),
+            (Physical::I32(a), Physical::I32(b)) => (
+                ZoneValue::Int(i64::from(a)),
+                Some(ZoneValue::Int(i64::from(b))),
+                false,
+            ),
             (Physical::I64(a), Physical::I64(b)) => {
                 (ZoneValue::Int(a), Some(ZoneValue::Int(b)), false)
             }
@@ -192,6 +202,11 @@ impl Zone {
             (Physical::I128(a), Physical::I64(b)) => (
                 ZoneValue::Int128(a),
                 Some(ZoneValue::Int128(i128::from(b))),
+                false,
+            ),
+            (Physical::F32(a), Physical::F32(b)) => (
+                ZoneValue::Float(F64::new(f64::from(a.get()))),
+                Some(ZoneValue::Float(F64::new(f64::from(b.get())))),
                 false,
             ),
             (Physical::F64(a), Physical::F64(b)) => {
@@ -242,6 +257,60 @@ impl Zone {
         let validity = col.validity();
         let mut nulls = 0u32;
         match col.data() {
+            ColumnVec::Int16(v) => {
+                let mut bounds: Option<(i16, i16)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Int(i64::from(lo))),
+                        max: Some(ZoneValue::Int(i64::from(hi))),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Int32(v) => {
+                let mut bounds: Option<(i32, i32)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Int(i64::from(lo))),
+                        max: Some(ZoneValue::Int(i64::from(hi))),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
             ColumnVec::Int64(v) => {
                 let mut bounds: Option<(i64, i64)> = None;
                 for (&x, &ok) in v.iter().zip(validity.iter()) {
@@ -286,6 +355,33 @@ impl Zone {
                         nulls,
                         min: Some(ZoneValue::Int128(lo)),
                         max: Some(ZoneValue::Int128(hi)),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Float32(v) => {
+                let mut bounds: Option<(rizzdb_core::F32, rizzdb_core::F32)> = None;
+                for (&x, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Float(F64::new(f64::from(lo.get())))),
+                        max: Some(ZoneValue::Float(F64::new(f64::from(hi.get())))),
                         rounded: false,
                     },
                     None => Zone {
@@ -469,9 +565,14 @@ impl Zone {
         // compare as logical ones.
         let cmp = |z: &ZoneValue, v: &Value| -> Option<Ordering> {
             match (z, v.physical()) {
+                (ZoneValue::Int(a), Physical::I16(b)) => Some(a.cmp(&i64::from(b))),
+                (ZoneValue::Int(a), Physical::I32(b)) => Some(a.cmp(&i64::from(b))),
                 (ZoneValue::Int(a), Physical::I64(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Int128(a), Physical::I128(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Int128(a), Physical::I64(b)) => Some(a.cmp(&i128::from(b))),
+                (ZoneValue::Float(a), Physical::F32(b)) => {
+                    Some(a.cmp(&F64::new(f64::from(b.get()))))
+                }
                 (ZoneValue::Float(a), Physical::F64(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Bool(a), Physical::Bool(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Bytes(a), Physical::Text(b)) => Some((**a).cmp(b.as_bytes())),
@@ -612,6 +713,26 @@ impl Zone {
         }
         let value = |at: &mut usize| -> Result<ZoneValue, String> {
             Ok(match t.physical() {
+                PhysicalType::I16 => {
+                    let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
+                    let Ok(narrow) = i16::try_from(i) else {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    };
+                    if Value::try_from_physical(t, Physical::I16(narrow)).is_none() {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    }
+                    ZoneValue::Int(i)
+                }
+                PhysicalType::I32 => {
+                    let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
+                    let Ok(narrow) = i32::try_from(i) else {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    };
+                    if Value::try_from_physical(t, Physical::I32(narrow)).is_none() {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    }
+                    ZoneValue::Int(i)
+                }
                 PhysicalType::I64 => {
                     let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     if Value::try_from_physical(t, Physical::I64(i)).is_none() {
@@ -626,7 +747,7 @@ impl Zone {
                     }
                     ZoneValue::Int128(i)
                 }
-                PhysicalType::F64 => {
+                PhysicalType::F32 | PhysicalType::F64 => {
                     let bits = u64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     let f = F64::new(f64::from_bits(bits));
                     if f.get().to_bits() != bits {

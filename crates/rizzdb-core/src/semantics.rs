@@ -387,30 +387,123 @@ impl CastRegistry {
                     None => Err(invalid_cast(&other, "Text")),
                 },
             },
-            DataType::Int64 => match v {
-                Value::Int64(n) => Ok(Value::Int64(n)),
-                Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
-                Value::Float64(f) => {
-                    let x = f.get();
-                    let r = x.round_ties_even();
-                    if !r.is_finite() || r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 {
-                        return Err(Error::NumericOverflow);
-                    }
-                    Ok(Value::Int64(r as i64))
-                }
-                Value::Text(s) => DataType::parse_pg_int(&s).map(Value::Int64),
+            DataType::Int16 => match v {
+                Value::Int16(n) => Ok(Value::Int16(n)),
+                Value::Int32(n) => i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow),
+                Value::Int64(n) => i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow),
+                Value::Bool(b) => Ok(Value::Int16(i16::from(b))),
+                Value::Float32(f) => round_f64_to_i16(f64::from(f.get())),
+                Value::Float64(f) => round_f64_to_i16(f.get()),
+                Value::Text(s) => DataType::parse_pg_int(&s).and_then(|n| {
+                    i16::try_from(n)
+                        .map(Value::Int16)
+                        .map_err(|_| Error::NumericOverflow)
+                }),
                 Value::Json(j) => match json_to_scalar(&j)? {
                     Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
+                    Some(Value::Int64(n)) => i16::try_from(n)
+                        .map(Value::Int16)
+                        .map_err(|_| Error::NumericOverflow),
+                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
+                        i16::try_from(n)
+                            .map(Value::Int16)
+                            .map_err(|_| Error::NumericOverflow)
+                    }),
+                    _ => Err(Error::InvalidQuery {
+                        message: format!("cannot CAST JSON {} to SMALLINT", j.as_str()),
+                    }),
+                },
+                other => Err(invalid_cast(&other, "SMALLINT")),
+            },
+            DataType::Int32 => match v {
+                Value::Int16(n) => Ok(Value::Int32(i32::from(n))),
+                Value::Int32(n) => Ok(Value::Int32(n)),
+                Value::Int64(n) => i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow),
+                Value::Bool(b) => Ok(Value::Int32(i32::from(b))),
+                Value::Float32(f) => round_f64_to_i32(f64::from(f.get())),
+                Value::Float64(f) => round_f64_to_i32(f.get()),
+                Value::Text(s) => DataType::parse_pg_int(&s).and_then(|n| {
+                    i32::try_from(n)
+                        .map(Value::Int32)
+                        .map_err(|_| Error::NumericOverflow)
+                }),
+                Value::Json(j) => match json_to_scalar(&j)? {
+                    Some(Value::Null) => Ok(Value::Null),
+                    Some(Value::Int64(n)) => i32::try_from(n)
+                        .map(Value::Int32)
+                        .map_err(|_| Error::NumericOverflow),
+                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
+                        i32::try_from(n)
+                            .map(Value::Int32)
+                            .map_err(|_| Error::NumericOverflow)
+                    }),
                     _ => Err(Error::InvalidQuery {
                         message: format!("cannot CAST JSON {} to INT", j.as_str()),
                     }),
                 },
                 other => Err(invalid_cast(&other, "INT")),
             },
+            DataType::Int64 => match v {
+                Value::Int16(n) => Ok(Value::Int64(i64::from(n))),
+                Value::Int32(n) => Ok(Value::Int64(i64::from(n))),
+                Value::Int64(n) => Ok(Value::Int64(n)),
+                Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
+                Value::Float32(f) => round_f64_to_i64(f64::from(f.get())),
+                Value::Float64(f) => round_f64_to_i64(f.get()),
+                Value::Text(s) => DataType::parse_pg_int(&s).map(Value::Int64),
+                Value::Json(j) => match json_to_scalar(&j)? {
+                    Some(Value::Null) => Ok(Value::Null),
+                    Some(Value::Int64(n)) => Ok(Value::Int64(n)),
+                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
+                    _ => Err(Error::InvalidQuery {
+                        message: format!("cannot CAST JSON {} to BIGINT", j.as_str()),
+                    }),
+                },
+                other => Err(invalid_cast(&other, "BIGINT")),
+            },
+            DataType::Float32 => match v {
+                Value::Float32(f) => Ok(Value::Float32(f)),
+                Value::Float64(f) => {
+                    let x = f.get();
+                    let y = x as f32;
+                    if x.is_finite() && !y.is_finite() {
+                        return Err(Error::NumericOverflow);
+                    }
+                    Ok(Value::float32(y))
+                }
+                Value::Int16(n) => Ok(Value::float32(f32::from(n))),
+                Value::Int32(n) => Ok(Value::float32(n as f32)),
+                Value::Int64(n) => Ok(Value::float32(n as f32)),
+                Value::Text(s) => DataType::parse_pg_float32(&s).map(Value::float32),
+                Value::Json(j) => match json_to_scalar(&j)? {
+                    Some(Value::Null) => Ok(Value::Null),
+                    Some(Value::Int64(n)) => Ok(Value::float32(n as f32)),
+                    Some(Value::Float64(f)) => {
+                        let x = f.get();
+                        let y = x as f32;
+                        if x.is_finite() && !y.is_finite() {
+                            return Err(Error::NumericOverflow);
+                        }
+                        Ok(Value::float32(y))
+                    }
+                    Some(Value::Text(s)) => DataType::parse_pg_float32(&s).map(Value::float32),
+                    _ => Err(Error::InvalidQuery {
+                        message: format!("cannot CAST JSON {} to REAL", j.as_str()),
+                    }),
+                },
+                other => Err(invalid_cast(&other, "REAL")),
+            },
             DataType::Float64 => match v {
                 Value::Float64(f) => Ok(Value::Float64(f)),
+                Value::Float32(f) => Ok(Value::float(f64::from(f.get()))),
+                Value::Int16(n) => Ok(Value::float(f64::from(n))),
+                Value::Int32(n) => Ok(Value::float(f64::from(n))),
                 Value::Int64(n) => Ok(Value::float(n as f64)),
                 Value::Text(s) => DataType::parse_pg_float(&s).map(Value::float),
                 Value::Json(j) => match json_to_scalar(&j)? {
@@ -426,6 +519,8 @@ impl CastRegistry {
             },
             DataType::Bool => match v {
                 Value::Bool(b) => Ok(Value::Bool(b)),
+                Value::Int16(n) => Ok(Value::Bool(n != 0)),
+                Value::Int32(n) => Ok(Value::Bool(n != 0)),
                 Value::Int64(n) => Ok(Value::Bool(n != 0)),
                 Value::Text(s) => DataType::parse_pg_bool(&s).map(Value::Bool),
                 Value::Json(j) => match json_to_scalar(&j)? {
@@ -440,7 +535,10 @@ impl CastRegistry {
             DataType::Json => match v {
                 Value::Json(j) => Ok(Value::Json(j)),
                 Value::Text(s) => Ok(Value::Json(Json::parse(&s)?)),
+                Value::Int16(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+                Value::Int32(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
                 Value::Int64(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+                Value::Float32(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
                 Value::Float64(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
                 Value::Bool(b) => Ok(Value::Json(Json::parse(if b { "true" } else { "false" })?)),
                 other => Err(invalid_cast(&other, "JSON")),
@@ -517,6 +615,33 @@ impl CastRegistry {
         out.push('}');
         Ok(Value::text(&out))
     }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn round_f64_to_i16(x: f64) -> Result<Value> {
+    let r = x.round_ties_even();
+    if !r.is_finite() || r < f64::from(i16::MIN) || r > f64::from(i16::MAX) {
+        return Err(Error::NumericOverflow);
+    }
+    Ok(Value::Int16(r as i16))
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn round_f64_to_i32(x: f64) -> Result<Value> {
+    let r = x.round_ties_even();
+    if !r.is_finite() || r < f64::from(i32::MIN) || r > f64::from(i32::MAX) {
+        return Err(Error::NumericOverflow);
+    }
+    Ok(Value::Int32(r as i32))
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn round_f64_to_i64(x: f64) -> Result<Value> {
+    let r = x.round_ties_even();
+    if !r.is_finite() || r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 {
+        return Err(Error::NumericOverflow);
+    }
+    Ok(Value::Int64(r as i64))
 }
 
 fn invalid_cast(v: &Value, target: &str) -> Error {

@@ -58,11 +58,24 @@ fn parent_key_exists(
     vals: &[Value],
 ) -> Result<bool> {
     let def = txn.table_def(parent)?;
+    let mut coerced = Vec::with_capacity(vals.len());
+    for (&c, v) in columns.iter().zip(vals) {
+        let pty = def.columns[c.index()].data_type;
+        match v.clone().coerce_numeric_literal(pty) {
+            Ok(cv) if pty.admits(&cv) => coerced.push(cv),
+            _ => return Ok(false),
+        }
+    }
     if def.has_primary_key() && columns.len() == def.primary_key.len() {
         let key: Option<Vec<Value>> = def
             .primary_key
             .iter()
-            .map(|k| columns.iter().position(|c| c == k).map(|p| vals[p].clone()))
+            .map(|k| {
+                columns
+                    .iter()
+                    .position(|c| c == k)
+                    .map(|p| coerced[p].clone())
+            })
             .collect();
         if let Some(key) = key {
             return txn.assert_pk_exists(parent, &key);
@@ -75,7 +88,7 @@ fn parent_key_exists(
         .find(|ix| sorted(&ix.columns()) == target)
     {
         let mut probe = vec![Value::Null; def.columns.len()];
-        for (c, v) in columns.iter().zip(vals) {
+        for (c, v) in columns.iter().zip(&coerced) {
             probe[c.index()] = v.clone();
         }
         return txn.assert_unique_index_exists(parent, ix.id, &Row::new(probe));
@@ -124,10 +137,10 @@ fn matching_children(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let lookup: std::collections::HashMap<&[Value], usize> = keys
+    let lookup: std::collections::HashMap<Vec<rizzdb_core::SqlSetKey>, usize> = keys
         .iter()
         .enumerate()
-        .map(|(i, k)| (k.as_slice(), i))
+        .map(|(i, k)| (k.iter().cloned().map(rizzdb_core::SqlSetKey).collect(), i))
         .collect();
     let mut out = Vec::new();
     txn.scan_chunks(child.id, |chunk| {
@@ -136,7 +149,9 @@ fn matching_children(
             let Some(vals) = tuple(child, &row, &fk.columns) else {
                 continue;
             };
-            if let Some(&i) = lookup.get(vals.as_slice()) {
+            let probe: Vec<rizzdb_core::SqlSetKey> =
+                vals.into_iter().map(rizzdb_core::SqlSetKey).collect();
+            if let Some(&i) = lookup.get(&probe) {
                 held.grow(
                     row.values()
                         .iter()

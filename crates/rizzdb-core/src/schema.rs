@@ -111,16 +111,12 @@ pub const MAX_VARCHAR_LEN: u32 = 10_485_760;
 /// Maximum declared fixed width for blank-padded `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)`.
 pub const MAX_CHAR_LEN: u32 = 65_536;
 
-/// Persisted PostgreSQL-compatible column range or character-length modifier (ADR-0056 amendment).
+/// Persisted PostgreSQL-compatible character-length modifier (ADR-0056 amendment).
 ///
-/// Underlying storage stays [`DataType::Int64`] (for `SmallInt`/`Int`) or [`DataType::Text`] (for
-/// `Varchar`/`Char`), while every write path and explicit `CAST` enforces the declared bound.
+/// Underlying storage stays [`DataType::Text`], while every write path and explicit `CAST`
+/// enforces the declared bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColumnTypeBound {
-    /// `SMALLINT` / `INT2` / `SMALLSERIAL`: signed 16-bit range (`i16::MIN..=i16::MAX`, SQLSTATE `22003`).
-    SmallInt,
-    /// `INT` / `INTEGER` / `INT4` / `SERIAL`: signed 32-bit range (`i32::MIN..=i32::MAX`, SQLSTATE `22003`).
-    Int,
     /// `VARCHAR(n)` / `CHARACTER VARYING(n)`: at most `n` Unicode scalar values (SQLSTATE `22001`).
     Varchar(u32),
     /// `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)`: fixed `n` Unicode scalar values, blank-padded (SQLSTATE `22001`).
@@ -131,7 +127,6 @@ impl ColumnTypeBound {
     /// Whether this bound is structurally valid (bounded positive length for `Varchar`/`Char`).
     pub const fn is_valid(self) -> bool {
         match self {
-            Self::SmallInt | Self::Int => true,
             Self::Varchar(n) => n >= 1 && n <= MAX_VARCHAR_LEN,
             Self::Char(n) => n >= 1 && n <= MAX_CHAR_LEN,
         }
@@ -141,16 +136,13 @@ impl ColumnTypeBound {
     pub const fn compatible_with(self, data_type: DataType) -> bool {
         matches!(
             (self, data_type),
-            (Self::SmallInt | Self::Int, DataType::Int64)
-                | (Self::Varchar(_) | Self::Char(_), DataType::Text)
+            (Self::Varchar(_) | Self::Char(_), DataType::Text)
         )
     }
 
     /// Encodes the bound kind as a stable catalog tag byte.
     pub const fn tag(self) -> u8 {
         match self {
-            Self::SmallInt => 1,
-            Self::Int => 2,
             Self::Varchar(_) => 3,
             Self::Char(_) => 4,
         }
@@ -158,27 +150,12 @@ impl ColumnTypeBound {
 
     /// Enforces this bound on SQL assignment (`INSERT`, `UPDATE`, `COPY`, `DEFAULT`, `ADD COLUMN`).
     ///
-    /// Matches PostgreSQL rules: integer range violations return [`Error::NumericOverflow`]
-    /// (`22003`); `VARCHAR(n)` / `CHAR(n)` trim trailing ASCII spaces beyond `n` and reject any
-    /// non-space excess with [`Error::StringDataRightTruncation`] (`22001`); `CHAR(n)` right-pads
-    /// shorter strings with ASCII spaces to `n` characters.
+    /// Matches PostgreSQL rules: `VARCHAR(n)` / `CHAR(n)` trim trailing ASCII spaces beyond `n`
+    /// and reject any non-space excess with [`Error::StringDataRightTruncation`] (`22001`);
+    /// `CHAR(n)` right-pads shorter strings with ASCII spaces to `n` characters.
     pub fn enforce_assignment(self, value: Value) -> Result<Value> {
         let Value::Null = value else {
             return match (self, value) {
-                (Self::SmallInt, Value::Int64(n)) => {
-                    if i16::try_from(n).is_err() {
-                        Err(Error::NumericOverflow)
-                    } else {
-                        Ok(Value::Int64(n))
-                    }
-                }
-                (Self::Int, Value::Int64(n)) => {
-                    if i32::try_from(n).is_err() {
-                        Err(Error::NumericOverflow)
-                    } else {
-                        Ok(Value::Int64(n))
-                    }
-                }
                 (Self::Varchar(max), Value::Text(s)) => {
                     let limit = max as usize;
                     if let Some((cut, _)) = s.char_indices().nth(limit) {
@@ -239,16 +216,13 @@ impl ColumnTypeBound {
         Ok(Value::Null)
     }
 
-    /// Enforces this bound on an explicit SQL `CAST` (`x::smallint`, `x::int`, `x::varchar(n)`,
-    /// `x::char(n)`).
+    /// Enforces this bound on an explicit SQL `CAST` (`x::varchar(n)`, `x::char(n)`).
     ///
-    /// Matches PostgreSQL rules: integer range violations still return [`Error::NumericOverflow`]
-    /// (`22003`), while explicit `VARCHAR(n)` / `CHAR(n)` casts silently truncate to `n`
+    /// Matches PostgreSQL rules: explicit `VARCHAR(n)` / `CHAR(n)` casts silently truncate to `n`
     /// characters (and `CHAR(n)` right-pads shorter values with spaces).
     pub fn enforce_cast(self, value: Value) -> Result<Value> {
         let Value::Null = value else {
             return match (self, value) {
-                (Self::SmallInt | Self::Int, v) => self.enforce_assignment(v),
                 (Self::Varchar(max), Value::Text(s)) => {
                     let limit = max as usize;
                     if let Some((cut, _)) = s.char_indices().nth(limit) {
@@ -300,20 +274,6 @@ impl ColumnTypeBound {
     pub fn check_stored(self, value: &Value) -> Result<()> {
         match (self, value) {
             (_, Value::Null) => Ok(()),
-            (Self::SmallInt, Value::Int64(n)) => {
-                if i16::try_from(*n).is_err() {
-                    Err(Error::NumericOverflow)
-                } else {
-                    Ok(())
-                }
-            }
-            (Self::Int, Value::Int64(n)) => {
-                if i32::try_from(*n).is_err() {
-                    Err(Error::NumericOverflow)
-                } else {
-                    Ok(())
-                }
-            }
             (Self::Varchar(max), Value::Text(s)) => {
                 if s.chars().count() > max as usize {
                     Err(Error::StringDataRightTruncation {
@@ -1958,6 +1918,8 @@ fn evolved_default_bytes(value: &Value) -> usize {
     match value {
         Value::Null => 0,
         Value::Bool(_) => 1,
+        Value::Int16(_) => 2,
+        Value::Int32(_) | Value::Float32(_) => 4,
         Value::Int64(_) | Value::Float64(_) => 8,
         Value::Text(s) => s.len(),
         Value::Json(j) => j.as_str().len(),

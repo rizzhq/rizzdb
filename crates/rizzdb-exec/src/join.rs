@@ -112,7 +112,7 @@ fn column_eq(e: &TypedExpr) -> Option<(usize, usize)> {
         && let (TypedExpr::Column(a), TypedExpr::Column(b)) = (&**lhs, &**rhs)
         && a.depth == 0
         && b.depth == 0
-        && a.data_type == b.data_type
+        && (a.data_type == b.data_type || (a.data_type.is_integer() && b.data_type.is_integer()))
     {
         return Some((a.slot.0, b.slot.0));
     }
@@ -423,14 +423,18 @@ fn concat(batches: Vec<ResultBatch>, types: &[DataType]) -> (Vec<Column>, usize)
     (cols, len)
 }
 
-/// The `i64` of row `i` of an `i64`-backed column (`None` for `NULL`).
+/// The `i64` of row `i` of an integer or `i64`-backed column (`None` for `NULL`).
 fn i64_at(col: &Column, i: usize) -> Option<i64> {
     if !col.validity()[i] {
         return None;
     }
     match col.data() {
+        ColumnVec::Int16(v) => Some(i64::from(v[i])),
+        ColumnVec::Int32(v) => Some(i64::from(v[i])),
         ColumnVec::Int64(v) => Some(v[i]),
         _ => match col.get(i).physical() {
+            rizzdb_core::Physical::I16(x) => Some(i64::from(x)),
+            rizzdb_core::Physical::I32(x) => Some(i64::from(x)),
             rizzdb_core::Physical::I64(x) => Some(x),
             _ => None,
         },
@@ -520,7 +524,12 @@ impl KeyTable {
             return Ok(Self::All((0..len).collect()));
         }
         if let [key] = keys
-            && key.data_type().physical() == rizzdb_core::PhysicalType::I64
+            && matches!(
+                key.data_type().physical(),
+                rizzdb_core::PhysicalType::I16
+                    | rizzdb_core::PhysicalType::I32
+                    | rizzdb_core::PhysicalType::I64
+            )
         {
             let groups = Groups::new(env, len, |i| i64_at(key, i))?;
             return Ok(Self::dense(&groups).unwrap_or(Self::I64(groups)));

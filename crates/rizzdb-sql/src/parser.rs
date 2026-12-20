@@ -1138,13 +1138,14 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr()?;
                 let target = match &expr {
                     SqlExpr::Column(col) => OrderTarget::Col(col.clone()),
-                    SqlExpr::Literal(Value::Int64(n)) => {
-                        if *n < 1 {
+                    SqlExpr::Literal(v) if v.as_i64().is_some() => {
+                        let n = v.as_i64().expect("checked");
+                        if n < 1 {
                             return Err(
                                 self.err(format!("ORDER BY position {n} is not in select list"))
                             );
                         }
-                        let pos = usize::try_from(*n)
+                        let pos = usize::try_from(n)
                             .map_err(|_| self.err("ORDER BY position out of range"))?;
                         OrderTarget::Ordinal(pos)
                     }
@@ -1210,7 +1211,8 @@ impl<'a> Parser<'a> {
                 } else {
                     let e = self.parse_expr()?;
                     match e {
-                        SqlExpr::Literal(Value::Int64(n)) => {
+                        SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
+                            let n = v.as_i64().expect("checked");
                             limit = Some(
                                 usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?,
                             );
@@ -1230,7 +1232,8 @@ impl<'a> Parser<'a> {
                 seen_offset = true;
                 let e = self.parse_expr()?;
                 match e {
-                    SqlExpr::Literal(Value::Int64(n)) => {
+                    SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
+                        let n = v.as_i64().expect("checked");
                         offset =
                             Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?);
                     }
@@ -2385,13 +2388,8 @@ impl<'a> Parser<'a> {
                 .map(|dt| (dt, None))
                 .ok_or_else(|| self.err("TIMESTAMP type unavailable"));
         }
-        let int_bound = match name.to_ascii_uppercase().as_str() {
-            "SMALLINT" | "INT2" | "SMALLSERIAL" => Some(ColumnTypeBound::SmallInt),
-            "INT" | "INTEGER" | "INT4" | "SERIAL" => Some(ColumnTypeBound::Int),
-            _ => None,
-        };
         if let Some(dt) = DataType::from_sql_name(&name) {
-            return Ok((dt, int_bound));
+            return Ok((dt, None));
         }
         if name.eq_ignore_ascii_case("DECIMAL") || name.eq_ignore_ascii_case("NUMERIC") {
             if !self.consume_if(&Token::LParen) {
@@ -3963,8 +3961,13 @@ impl<'a> Parser<'a> {
         if self.consume_if(&Token::Minus) {
             return match self.bump() {
                 Some(Token::Int(n)) => {
-                    const MIN_ABS: u64 = i64::MIN.unsigned_abs();
-                    if n == MIN_ABS {
+                    const I32_MIN_ABS: u64 = i32::MIN.unsigned_abs() as u64;
+                    const I64_MIN_ABS: u64 = i64::MIN.unsigned_abs();
+                    if n == I32_MIN_ABS {
+                        Ok(Value::Int32(i32::MIN))
+                    } else if let Ok(pos) = i32::try_from(n) {
+                        Ok(Value::Int32(-pos))
+                    } else if n == I64_MIN_ABS {
                         Ok(Value::Int64(i64::MIN))
                     } else if let Ok(pos) = i64::try_from(n) {
                         Ok(Value::Int64(-pos))
@@ -4031,10 +4034,15 @@ impl<'a> Parser<'a> {
             return Ok(Value::Json(Json::parse(&s)?));
         }
         match self.bump() {
-            Some(Token::Int(n)) => match i64::try_from(n) {
-                Ok(v) => Ok(Value::Int64(v)),
-                Err(_) => Value::decimal(i128::from(n), 0),
-            },
+            Some(Token::Int(n)) => {
+                if let Ok(v) = i32::try_from(n) {
+                    Ok(Value::Int32(v))
+                } else if let Ok(v) = i64::try_from(n) {
+                    Ok(Value::Int64(v))
+                } else {
+                    Value::decimal(i128::from(n), 0)
+                }
+            }
             Some(Token::Float(f)) => Ok(Value::float(f)),
             Some(Token::Decimal(s)) => Value::parse_decimal_untyped(&s),
             Some(Token::Str(s)) => Ok(Value::text(&s)),

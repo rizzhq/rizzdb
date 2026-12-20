@@ -553,11 +553,11 @@ fn wide_row_sort_and_join_stream_bounded_batches_under_tight_pool() {
                 if let StreamItem::Batch(batch) = item {
                     max_batch_rows = max_batch_rows.max(batch.len());
                     for i in 0..batch.len() {
-                        let Value::Int64(a_id) = batch.columns()[0].get(i) else {
-                            panic!("expected Int64");
+                        let Some(a_id) = batch.columns()[0].get(i).as_i64() else {
+                            panic!("expected integer");
                         };
-                        let Value::Int64(b_id) = batch.columns()[1].get(i) else {
-                            panic!("expected Int64");
+                        let Some(b_id) = batch.columns()[1].get(i).as_i64() else {
+                            panic!("expected integer");
                         };
                         let Value::Text(a_v) = batch.columns()[2].get(i) else {
                             panic!("expected Text");

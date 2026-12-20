@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p, ISS-hn93]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -138,3 +138,25 @@ described as `int8` but returned `numeric`, so a binary-format client decoded a 
 The error matches PostgreSQL's `sum(int4)` ("bigint out of range"). PostgreSQL types
 `sum(int8)` as `numeric`; matching that needs the declared column width in expression typing
 (ISS-hn93).
+
+### 2026-12-20, ISS-hn93
+
+Declared integer and floating-point widths (`int2`/`smallint`, `int4`/`integer`, `int8`/`bigint`,
+`float4`/`real`, `float8`/`double precision`) now flow end-to-end from storage and `pg_catalog`
+through SQL expression typing, operators, aggregates, and `pgwire` `RowDescription` OIDs
+(`21`/`23`/`20`/`700`/`701`) within the single Layer 1 SQL dialect:
+
+- **Width-preserving arithmetic & literals:** Integer literals in `i32::MIN..=i32::MAX` type as
+  `int4` (`Int32`) and larger literals fitting `i64` as `int8` (`Int64`). Same-width arithmetic
+  preserves width (`int2 op int2 -> int2`, `int4 op int4 -> int4`, `int8 op int8 -> int8`,
+  `float4 op float4 -> float4`) with checked overflow (`SQLSTATE 22003`); mixed widths widen to
+  the wider integer type or `float8` (including `int*`/`numeric` + `float4` -> `float8`), matching
+  PostgreSQL.
+- **Aggregate typing (deliberate `keep` on `SUM(int8)` and `AVG(int*)`):** `SUM(int2)`,
+  `SUM(int4)`, and `SUM(int8)` all return `int8` (`Int64`) accumulated in `i128` with checked
+  `22003` overflow rather than widening `SUM(int8)` to `numeric` (keeping fast fixed-width integer
+  aggregation and a single integer `SUM` contract); `SUM(float4)` returns `float4`; `AVG` over any
+  integer or floating-point width returns `float8` (`AVG(numeric)` remains exact `Decimal`).
+- **Introspection:** Added `pg_typeof(expr)` returning PostgreSQL `format_type` names while
+  strictly evaluating its argument (e.g. `pg_typeof(1/0)` raises `22012`), matching PostgreSQL.
+

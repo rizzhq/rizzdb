@@ -19,7 +19,7 @@ fn ddl_dml_transactions_and_typed_literals() {
         execute_sql(
             &engine,
             "CREATE TABLE items (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 name TEXT NOT NULL,
                 price DECIMAL(10, 2),
                 day DATE,
@@ -158,7 +158,7 @@ fn plain_explain_handles_scalar_where_json_bitmap_and_expr_group_by() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, title TEXT, attrs JSON)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, title TEXT, attrs JSON)",
     )
     .unwrap();
     execute_sql(
@@ -221,7 +221,7 @@ fn explain_aggregate_over_join_labels_columns_from_joined_inputs() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, cat INT, qty INT, price INT)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT, qty BIGINT, price BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -248,7 +248,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, v INT, f DOUBLE)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, grp TEXT, v BIGINT, f DOUBLE)",
     )
     .unwrap();
     execute_sql(
@@ -319,9 +319,9 @@ fn phase44_update_arithmetic_expressions() {
     execute_sql(
         &engine,
         "CREATE TABLE accounts (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             balance BIGINT,
-            bonus INT,
+            bonus BIGINT,
             rate DOUBLE
         )",
     )
@@ -422,7 +422,7 @@ fn a_row_table_scan_over_runs_equals_the_rows_by_hand() {
     let engine = Engine::create(vfs, config).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE r (id INT PRIMARY KEY, a INT, s TEXT, m7 INT, m10 INT, m50 INT, m33 INT)",
+        "CREATE TABLE r (id BIGINT PRIMARY KEY, a BIGINT, s TEXT, m7 BIGINT, m10 BIGINT, m50 BIGINT, m33 BIGINT)",
     )
     .unwrap();
     // id -> (a, s, c); `c` is the column added later (default 7).
@@ -466,7 +466,11 @@ fn a_row_table_scan_over_runs_equals_the_rows_by_hand() {
         rows.insert(i, (a_of(i), format!("t{}", i % 4), 7));
     }
     engine.checkpoint().unwrap();
-    execute_sql(&engine, "ALTER TABLE r ADD COLUMN c INT NOT NULL DEFAULT 7").unwrap();
+    execute_sql(
+        &engine,
+        "ALTER TABLE r ADD COLUMN c BIGINT NOT NULL DEFAULT 7",
+    )
+    .unwrap();
     execute_sql(&engine, "UPDATE r SET a = 1000 WHERE m7 = 3").unwrap();
     execute_sql(&engine, "DELETE FROM r WHERE m10 = 9").unwrap();
     insert(&engine, 3000..4000, true);
@@ -550,7 +554,7 @@ fn phase45_ddl_drop_alter_truncate() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, qty BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -568,7 +572,7 @@ fn phase45_ddl_drop_alter_truncate() {
     assert_eq!(
         execute_sql(
             &engine,
-            "ALTER TABLE items ADD COLUMN price INT NOT NULL DEFAULT 5"
+            "ALTER TABLE items ADD COLUMN price BIGINT NOT NULL DEFAULT 5"
         )
         .unwrap(),
         SqlResult::Ddl
@@ -673,7 +677,7 @@ fn phase45_ddl_drop_alter_truncate() {
     );
 
     // Table name can be reused with a fresh schema and survives engine reopen.
-    execute_sql(&engine, "CREATE TABLE items (k INT PRIMARY KEY, v TEXT)").unwrap();
+    execute_sql(&engine, "CREATE TABLE items (k BIGINT PRIMARY KEY, v TEXT)").unwrap();
     execute_sql(&engine, "INSERT INTO items VALUES (42, 'reborn')").unwrap();
     engine.close().unwrap();
 
@@ -696,9 +700,9 @@ fn per_table_storage_ddl_htap_and_reopen() {
             execute_sql(
                 &engine,
                 "CREATE TABLE products (
-                    id INT PRIMARY KEY,
+                    id BIGINT PRIMARY KEY,
                     brand TEXT NOT NULL,
-                    price INT NOT NULL
+                    price BIGINT NOT NULL
                 ) WITH (storage = 'column')"
             )
             .unwrap(),
@@ -708,9 +712,9 @@ fn per_table_storage_ddl_htap_and_reopen() {
             execute_sql(
                 &engine,
                 "CREATE TABLE orders (
-                    id INT PRIMARY KEY,
-                    product_id INT NOT NULL,
-                    qty INT NOT NULL
+                    id BIGINT PRIMARY KEY,
+                    product_id BIGINT NOT NULL,
+                    qty BIGINT NOT NULL
                 ) WITH (storage = 'row')"
             )
             .unwrap(),
@@ -730,14 +734,14 @@ fn per_table_storage_ddl_htap_and_reopen() {
         assert!(matches!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad1 (id INT PRIMARY KEY) WITH (storage = 'parquet')"
+                "CREATE TABLE bad1 (id BIGINT PRIMARY KEY) WITH (storage = 'parquet')"
             ),
             Err(Error::InvalidQuery { .. })
         ));
         assert!(matches!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad2 (id INT PRIMARY KEY) WITH (compression = 'zstd')"
+                "CREATE TABLE bad2 (id BIGINT PRIMARY KEY) WITH (compression = 'zstd')"
             ),
             Err(Error::InvalidQuery { .. })
         ));
@@ -808,7 +812,7 @@ fn create_index_with_bands() {
     let engine = Engine::create(Arc::clone(&vfs), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL, \
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, price BIGINT NOT NULL, \
          made DATE NOT NULL)",
     )
     .unwrap();
@@ -883,7 +887,7 @@ fn update_and_delete_by_a_predicate_change_the_rows_a_select_returns() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE w (id INT PRIMARY KEY, g INT NOT NULL, a INT, s TEXT NOT NULL) \
+                "CREATE TABLE w (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, a BIGINT, s TEXT NOT NULL) \
                  WITH (storage = '{storage}')"
             ),
         )
@@ -1036,7 +1040,7 @@ fn predicate_update_and_delete_across_row_and_column_storage_with_indexes_and_ov
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, code INT NOT NULL, qty INT NOT NULL, note TEXT) WITH (storage = '{storage}')"
+                "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, code BIGINT NOT NULL, qty BIGINT NOT NULL, note TEXT) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -1164,7 +1168,7 @@ fn create_table_and_index_if_not_exists() {
     let engine = Engine::create(Arc::new(SimVfs::new(7301)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS items (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, code BIGINT NOT NULL, body TEXT NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1176,7 +1180,7 @@ fn create_table_and_index_if_not_exists() {
     // Idempotent second CREATE TABLE IF NOT EXISTS preserves existing rows.
     execute_sql(
         &engine,
-        "CREATE TABLE IF NOT EXISTS items (id INT PRIMARY KEY, cat TEXT NOT NULL, code INT NOT NULL, body TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS items (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, code BIGINT NOT NULL, body TEXT NOT NULL)",
     )
     .unwrap();
     let SqlResult::Query(rs) = execute_sql(&engine, "SELECT COUNT(*) FROM items").unwrap() else {
@@ -1187,7 +1191,7 @@ fn create_table_and_index_if_not_exists() {
     // Plain CREATE TABLE still errors with TableExists.
     let err = execute_sql(
         &engine,
-        "CREATE TABLE items (id INT PRIMARY KEY, x INT NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, x BIGINT NOT NULL)",
     );
     assert!(matches!(err, Err(Error::TableExists { .. })), "{err:?}");
 
@@ -1216,7 +1220,7 @@ fn exact_decimal_literals_preserve_18_digits_without_f64_rounding() {
     let engine = Engine::create(Arc::new(SimVfs::new(3501)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18, 4) NOT NULL)",
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount DECIMAL(18, 4) NOT NULL)",
     )
     .unwrap();
     execute_sql(
@@ -1264,7 +1268,7 @@ fn explicit_txn_statement_failure_rolls_back_partial_writes_only() {
     let engine = Engine::create(Arc::new(SimVfs::new(3502)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE accounts (id INT PRIMARY KEY, code INT NOT NULL, bal INT NOT NULL)",
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, code BIGINT NOT NULL, bal BIGINT NOT NULL)",
     )
     .unwrap();
     execute_sql(&engine, "CREATE UNIQUE INDEX idx_code ON accounts (code)").unwrap();
@@ -1308,7 +1312,7 @@ fn sql_validation_rejects_non_finite_floats_duplicate_columns_multiple_pks_and_n
     assert!(
         execute_sql(
             &engine,
-            "CREATE TABLE bad_dup (id INT PRIMARY KEY, a INT, A INT)"
+            "CREATE TABLE bad_dup (id BIGINT PRIMARY KEY, a BIGINT, A INT)"
         )
         .is_err()
     );
@@ -1316,21 +1320,21 @@ fn sql_validation_rejects_non_finite_floats_duplicate_columns_multiple_pks_and_n
     assert!(
         execute_sql(
             &engine,
-            "CREATE TABLE bad_pk1 (a INT PRIMARY KEY, b INT PRIMARY KEY)"
+            "CREATE TABLE bad_pk1 (a BIGINT PRIMARY KEY, b BIGINT PRIMARY KEY)"
         )
         .is_err()
     );
     assert!(
         execute_sql(
             &engine,
-            "CREATE TABLE bad_pk2 (a INT PRIMARY KEY, b INT, PRIMARY KEY (a, b))"
+            "CREATE TABLE bad_pk2 (a BIGINT PRIMARY KEY, b BIGINT, PRIMARY KEY (a, b))"
         )
         .is_err()
     );
 
     execute_sql(
         &engine,
-        "CREATE TABLE nums (id INT PRIMARY KEY, x INT NOT NULL, f FLOAT)",
+        "CREATE TABLE nums (id BIGINT PRIMARY KEY, x BIGINT NOT NULL, f FLOAT)",
     )
     .unwrap();
     // Case-insensitive duplicate column in ALTER TABLE ADD / RENAME.
@@ -1369,15 +1373,15 @@ fn dml_insert_select_values_and_update_expressions() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE src (id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL)",
+        "CREATE TABLE src (id BIGINT PRIMARY KEY, name TEXT NOT NULL, qty BIGINT NOT NULL)",
     )
     .unwrap();
     execute_sql(
         &engine,
         "CREATE TABLE dst (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             label TEXT NOT NULL DEFAULT 'unset',
-            total INT NOT NULL DEFAULT 0,
+            total BIGINT NOT NULL DEFAULT 0,
             price DECIMAL(10, 2) NOT NULL DEFAULT 1.50
         )",
     )
@@ -1507,10 +1511,10 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
         execute_sql(
             &engine,
             "CREATE TABLE accounts (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT 'anon',
-                balance INT NOT NULL DEFAULT 100 CHECK (balance >= 0),
-                tier INT CHECK (tier IS NULL OR tier >= 1),
+                balance BIGINT NOT NULL DEFAULT 100 CHECK (balance >= 0),
+                tier BIGINT CHECK (tier IS NULL OR tier >= 1),
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 CONSTRAINT chk_name_nonempty CHECK (LENGTH(name) > 0)
             )",
@@ -1521,14 +1525,14 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad_def (id INT PRIMARY KEY, x INT DEFAULT 'not_int')"
+                "CREATE TABLE bad_def (id BIGINT PRIMARY KEY, x BIGINT DEFAULT 'not_int')"
             )
             .is_err()
         );
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad_chk (id INT PRIMARY KEY, CHECK (no_such_col > 0))"
+                "CREATE TABLE bad_chk (id BIGINT PRIMARY KEY, CHECK (no_such_col > 0))"
             )
             .is_err()
         );
@@ -1636,19 +1640,19 @@ fn dml_insert_on_conflict_upsert_and_unique_constraints() {
     execute_sql(
         &engine,
         "CREATE TABLE users (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             email TEXT UNIQUE,
             name TEXT NOT NULL DEFAULT 'anon',
-            hits INT NOT NULL DEFAULT 1 CHECK (hits >= 0)
+            hits BIGINT NOT NULL DEFAULT 1 CHECK (hits >= 0)
         )",
     )
     .unwrap();
     execute_sql(
         &engine,
         "CREATE TABLE pairs (
-            id INT PRIMARY KEY,
-            a INT NOT NULL,
-            b INT NOT NULL,
+            id BIGINT PRIMARY KEY,
+            a BIGINT NOT NULL,
+            b BIGINT NOT NULL,
             label TEXT NOT NULL,
             UNIQUE (a, b)
         )",
@@ -1849,9 +1853,9 @@ fn dml_returning_on_insert_update_delete() {
     execute_sql(
         &engine,
         "CREATE TABLE items (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             name TEXT NOT NULL DEFAULT 'unnamed',
-            qty INT NOT NULL DEFAULT 1
+            qty BIGINT NOT NULL DEFAULT 1
         )",
     )
     .unwrap();
@@ -1994,34 +1998,34 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         // DDL validation errors: missing parent, non-unique parent column, type mismatch, arity.
         execute_sql(
             &engine,
-            "CREATE TABLE orgs (id INT PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
+            "CREATE TABLE orgs (id BIGINT PRIMARY KEY, code TEXT UNIQUE, title TEXT)",
         )
         .unwrap();
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad1 (id INT PRIMARY KEY, o INT REFERENCES nonexistent(id))"
+                "CREATE TABLE bad1 (id BIGINT PRIMARY KEY, o BIGINT REFERENCES nonexistent(id))"
             )
             .is_err()
         );
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad2 (id INT PRIMARY KEY, t TEXT REFERENCES orgs(title))"
+                "CREATE TABLE bad2 (id BIGINT PRIMARY KEY, t TEXT REFERENCES orgs(title))"
             )
             .is_err()
         );
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad3 (id INT PRIMARY KEY, o TEXT REFERENCES orgs(id))"
+                "CREATE TABLE bad3 (id BIGINT PRIMARY KEY, o TEXT REFERENCES orgs(id))"
             )
             .is_err()
         );
         assert!(
             execute_sql(
                 &engine,
-                "CREATE TABLE bad4 (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES orgs(id))"
+                "CREATE TABLE bad4 (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES orgs(id))"
             )
             .is_err()
         );
@@ -2030,8 +2034,8 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         execute_sql(
             &engine,
             "CREATE TABLE teams (
-                id INT PRIMARY KEY,
-                org_id INT REFERENCES orgs(id) ON DELETE RESTRICT,
+                id BIGINT PRIMARY KEY,
+                org_id BIGINT REFERENCES orgs(id) ON DELETE RESTRICT,
                 org_code TEXT REFERENCES orgs(code) ON UPDATE CASCADE ON DELETE SET NULL
             )",
         )
@@ -2039,8 +2043,8 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         execute_sql(
             &engine,
             "CREATE TABLE members (
-                id INT PRIMARY KEY,
-                team_id INT REFERENCES teams(id) ON DELETE CASCADE
+                id BIGINT PRIMARY KEY,
+                team_id BIGINT REFERENCES teams(id) ON DELETE CASCADE
             )",
         )
         .unwrap();
@@ -2049,7 +2053,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
             &engine,
             "CREATE TABLE region_codes (
                 country TEXT NOT NULL,
-                code INT NOT NULL,
+                code BIGINT NOT NULL,
                 label TEXT,
                 PRIMARY KEY (country, code)
             )",
@@ -2058,9 +2062,9 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         execute_sql(
             &engine,
             "CREATE TABLE addresses (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 country TEXT,
-                code INT,
+                code BIGINT,
                 CONSTRAINT fk_addr_region FOREIGN KEY (country, code)
                     REFERENCES region_codes (country, code) ON DELETE RESTRICT
             )",
@@ -2070,8 +2074,8 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         execute_sql(
             &engine,
             "CREATE TABLE nodes (
-                id INT PRIMARY KEY,
-                parent_id INT REFERENCES nodes(id) ON DELETE CASCADE
+                id BIGINT PRIMARY KEY,
+                parent_id BIGINT REFERENCES nodes(id) ON DELETE CASCADE
             )",
         )
         .unwrap();
@@ -2204,10 +2208,10 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         );
 
         // SET NULL into a NOT NULL or CHECK-violating column aborts parent delete atomically.
-        execute_sql(&engine, "CREATE TABLE p_nn (id INT PRIMARY KEY)").unwrap();
+        execute_sql(&engine, "CREATE TABLE p_nn (id BIGINT PRIMARY KEY)").unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE c_nn (id INT PRIMARY KEY, pid INT NOT NULL REFERENCES p_nn(id) ON DELETE SET NULL)",
+            "CREATE TABLE c_nn (id BIGINT PRIMARY KEY, pid BIGINT NOT NULL REFERENCES p_nn(id) ON DELETE SET NULL)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO p_nn VALUES (1)").unwrap();
@@ -2284,12 +2288,12 @@ fn dml_foreign_keys_differential_vs_sqlite() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
 
     let stmts: &[&str] = &[
-        "CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE)",
-        "CREATE TABLE c_restrict (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE RESTRICT)",
-        "CREATE TABLE c_cascade (id INT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE)",
-        "CREATE TABLE c_setnull (id INT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE SET NULL ON DELETE SET NULL)",
-        "CREATE TABLE gc (id INT PRIMARY KEY, cid INT REFERENCES c_cascade(id) ON DELETE CASCADE)",
-        "CREATE TABLE tree (id INT PRIMARY KEY, pid INT REFERENCES tree(id) ON DELETE CASCADE)",
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, code TEXT UNIQUE)",
+        "CREATE TABLE c_restrict (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id) ON DELETE RESTRICT)",
+        "CREATE TABLE c_cascade (id BIGINT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE)",
+        "CREATE TABLE c_setnull (id BIGINT PRIMARY KEY, pcode TEXT REFERENCES p(code) ON UPDATE SET NULL ON DELETE SET NULL)",
+        "CREATE TABLE gc (id BIGINT PRIMARY KEY, cid BIGINT REFERENCES c_cascade(id) ON DELETE CASCADE)",
+        "CREATE TABLE tree (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES tree(id) ON DELETE CASCADE)",
         "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         "INSERT INTO c_restrict VALUES (1, 1), (2, NULL)",
         "INSERT INTO c_restrict VALUES (3, 99)", // error
@@ -2336,7 +2340,9 @@ fn dml_foreign_keys_differential_vs_sqlite() {
                     row.into_iter()
                         .map(|v| match v {
                             Value::Null => "NULL".to_owned(),
-                            Value::Int64(n) => n.to_string(),
+                            v if v.as_i64().is_some() => {
+                                v.as_i64().expect("checked integer").to_string()
+                            }
                             Value::Text(s) => s.to_string(),
                             other => format!("{other:?}"),
                         })
@@ -2726,9 +2732,9 @@ fn sql_union_correlated_subqueries_regex_and_generate_series() {
     assert_eq!(
         ua,
         vec![
-            vec![Value::Int64(1)],
-            vec![Value::Int64(1)],
-            vec![Value::Int64(2)],
+            vec![Value::Int32(1)],
+            vec![Value::Int32(1)],
+            vec![Value::Int32(2)],
         ]
     );
 
@@ -2755,9 +2761,9 @@ fn sql_union_correlated_subqueries_regex_and_generate_series() {
     assert_eq!(
         gs,
         vec![
-            vec![Value::Int64(1)],
-            vec![Value::Int64(3)],
-            vec![Value::Int64(5)],
+            vec![Value::Int32(1)],
+            vec![Value::Int32(3)],
+            vec![Value::Int32(5)],
         ]
     );
 
@@ -2822,14 +2828,14 @@ fn orm_dialect_extensions_limit_escape_json_and_three_part_refs() {
         .query(&ro, &[Value::Int64(1), Value::Int64(1)])
         .unwrap()
         .to_rows();
-    assert_eq!(paged, vec![vec![Value::Int64(2)]]);
+    assert_eq!(paged, vec![vec![Value::Int32(2)]]);
     drop(ro);
 
     let expr_lim = query_rows(
         &engine,
         "SELECT id FROM accounts ORDER BY id OFFSET 1 + 0 LIMIT 1 + 1",
     );
-    assert_eq!(expr_lim, vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]);
+    assert_eq!(expr_lim, vec![vec![Value::Int32(2)], vec![Value::Int32(3)]]);
 
     // LIKE ... ESCAPE and NOT LIKE ... ESCAPE.
     let esc = query_rows(
@@ -3156,11 +3162,11 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
         execute_sql(
             &engine,
             "CREATE TABLE items (\
-                drop_me INT, \
+                drop_me BIGINT, \
                 id BIGINT PRIMARY KEY, \
                 pid BIGINT NOT NULL REFERENCES parents(id), \
                 self_id BIGINT REFERENCES items(id), \
-                qty INT NOT NULL DEFAULT 7 CHECK (qty > 0)\
+                qty BIGINT NOT NULL DEFAULT 7 CHECK (qty > 0)\
             )",
         )
         .unwrap();
@@ -3185,7 +3191,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
                 code TEXT NOT NULL UNIQUE, \
                 pcode TEXT NOT NULL REFERENCES parents(code), \
                 parent_code TEXT REFERENCES keyless_items(code), \
-                qty INT NOT NULL DEFAULT 5 CHECK (qty >= 1)\
+                qty BIGINT NOT NULL DEFAULT 5 CHECK (qty >= 1)\
             )",
         )
         .unwrap();
@@ -3412,7 +3418,7 @@ fn upsert_proposed_row_validation_and_cardinality_matches_postgres() {
             "CREATE TABLE items (\
                 id BIGINT PRIMARY KEY, \
                 code TEXT NOT NULL UNIQUE, \
-                qty INT NOT NULL CHECK (qty > 0), \
+                qty BIGINT NOT NULL CHECK (qty > 0), \
                 pid BIGINT REFERENCES parents(id), \
                 tag TEXT\
             )",
@@ -3425,7 +3431,7 @@ fn upsert_proposed_row_validation_and_cardinality_matches_postgres() {
             &engine,
             "CREATE TABLE keyless_items (\
                 code TEXT NOT NULL UNIQUE, \
-                qty INT NOT NULL CHECK (qty > 0)\
+                qty BIGINT NOT NULL CHECK (qty > 0)\
             )",
         )
         .unwrap();
@@ -3691,7 +3697,7 @@ fn create_table_unique_collision_is_atomic_with_and_without_if_not_exists() {
 
         execute_sql(
             &engine,
-            "CREATE TABLE good_keyless (code TEXT NOT NULL UNIQUE, val INT NOT NULL)",
+            "CREATE TABLE good_keyless (code TEXT NOT NULL UNIQUE, val BIGINT NOT NULL)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO good_keyless VALUES ('k1', 1)").unwrap();
@@ -3748,7 +3754,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
             &engine,
             "CREATE TABLE ledger (\
                 id BIGINT PRIMARY KEY, \
-                amount INT NOT NULL CHECK (amount > 0), \
+                amount BIGINT NOT NULL CHECK (amount > 0), \
                 \"cap limit\" INT NOT NULL, \
                 tag TEXT NOT NULL CHECK (tag <> 'tag'), \
                 CONSTRAINT ck_multi CHECK (amount <= \"cap limit\")\
@@ -3767,7 +3773,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
         execute_sql(&engine, "ALTER TABLE ledger RENAME COLUMN tag TO label").unwrap();
         execute_sql(
             &engine,
-            "ALTER TABLE ledger ADD COLUMN amount INT NOT NULL DEFAULT -99",
+            "ALTER TABLE ledger ADD COLUMN amount BIGINT NOT NULL DEFAULT -99",
         )
         .unwrap();
 
@@ -3899,7 +3905,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
         // `cost` or fails to parse.
         execute_sql(
             &reopened_ckpt,
-            "CREATE TABLE quote_ck (id INT PRIMARY KEY, x INT CHECK (x > 0), cost INT)",
+            "CREATE TABLE quote_ck (id BIGINT PRIMARY KEY, x BIGINT CHECK (x > 0), cost BIGINT)",
         )
         .unwrap();
         execute_sql(
@@ -4122,7 +4128,7 @@ fn wide_decimal_128bit_precision_across_storage_indexes_aggregates_and_reopen() 
     let agg_eng = Engine::create(Arc::new(SimVfs::new(42)), EngineConfig::default()).unwrap();
     execute_sql(
         &agg_eng,
-        "CREATE TABLE wide_grp (id INT PRIMARY KEY, k DECIMAL(25, 5), v DECIMAL(38, 0))",
+        "CREATE TABLE wide_grp (id BIGINT PRIMARY KEY, k DECIMAL(25, 5), v DECIMAL(38, 0))",
     )
     .unwrap();
     execute_sql(
@@ -4221,20 +4227,20 @@ fn type_bounds_enforced_across_dml_ddl_truncate_and_reopen() {
             query_rows(&engine, "SELECT id, n, vc, ch FROM tb ORDER BY id"),
             vec![
                 vec![
-                    Value::Int64(-32768),
-                    Value::Int64(-2_147_483_648),
+                    Value::Int16(-32768),
+                    Value::Int32(-2_147_483_648),
                     Value::text("hello"),
                     Value::text("a  "),
                 ],
                 vec![
-                    Value::Int64(1),
-                    Value::Int64(42),
+                    Value::Int16(1),
+                    Value::Int32(42),
                     Value::text("abc"),
                     Value::text("x  "),
                 ],
                 vec![
-                    Value::Int64(32767),
-                    Value::Int64(2_147_483_647),
+                    Value::Int16(32767),
+                    Value::Int32(2_147_483_647),
                     Value::text("ééééé"),
                     Value::text("ab "),
                 ],
@@ -4300,7 +4306,7 @@ fn type_bounds_enforced_across_dml_ddl_truncate_and_reopen() {
                 Value::text("abc"),
                 Value::text("a   "),
                 Value::text("abcd"),
-                Value::Int64(32767),
+                Value::Int16(32767),
             ]]
         );
         assert!(matches!(
@@ -4438,15 +4444,15 @@ fn identifier_case_folding_matches_postgresql() {
     assert_eq!(
         query_rows(&engine, "SELECT id, val FROM Foo ORDER BY ID"),
         vec![
-            vec![Value::Int64(1), Value::text("one")],
-            vec![Value::Int64(2), Value::text("two")],
+            vec![Value::Int32(1), Value::text("one")],
+            vec![Value::Int32(2), Value::text("two")],
         ]
     );
     assert_eq!(
         query_rows(&engine, "SELECT F.ID, f.VAL FROM FOO AS F ORDER BY f.id"),
         vec![
-            vec![Value::Int64(1), Value::text("one")],
-            vec![Value::Int64(2), Value::text("two")],
+            vec![Value::Int32(1), Value::text("one")],
+            vec![Value::Int32(2), Value::text("two")],
         ]
     );
 
@@ -4463,7 +4469,7 @@ fn identifier_case_folding_matches_postgresql() {
     // Double-quoted mixed-case tables and columns preserve exact case and coexist with lowercase.
     execute_sql(
         &engine,
-        r#"CREATE TABLE "Mixed" ("Col" INT PRIMARY KEY, col INT, "Val" TEXT)"#,
+        r#"CREATE TABLE "Mixed" ("Col" INT PRIMARY KEY, col BIGINT, "Val" TEXT)"#,
     )
     .unwrap();
     execute_sql(
@@ -4474,7 +4480,7 @@ fn identifier_case_folding_matches_postgresql() {
     assert_eq!(
         query_rows(&engine, r#"SELECT "Col", col, COL, "Val" FROM "Mixed""#),
         vec![vec![
-            Value::Int64(10),
+            Value::Int32(10),
             Value::Int64(20),
             Value::Int64(20),
             Value::text("hi"),
@@ -4504,7 +4510,7 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
 
     // 1. Mixed-type RETURNING must return InvalidQuery (no panic) and widen compatible numerics.
-    execute_sql(&engine, "CREATE TABLE rt (id INT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE rt (id BIGINT PRIMARY KEY)").unwrap();
     assert!(
         matches!(
             execute_sql(
@@ -4534,12 +4540,12 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
     // 2. Multi-row FK key shift (`1 -> 3, 2 -> 1`) must cascade all children cleanly.
     execute_sql(
         &engine,
-        "CREATE TABLE p_cas (pk INT PRIMARY KEY, k INT UNIQUE)",
+        "CREATE TABLE p_cas (pk BIGINT PRIMARY KEY, k BIGINT UNIQUE)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE c_cas (id INT PRIMARY KEY, pid INT REFERENCES p_cas(k) ON UPDATE CASCADE)",
+        "CREATE TABLE c_cas (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p_cas(k) ON UPDATE CASCADE)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO p_cas VALUES (1, 1), (2, 2)").unwrap();
@@ -4561,12 +4567,12 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
     // shift where the old key (`1`) is still owned by a surviving parent row at statement end.
     execute_sql(
         &engine,
-        "CREATE TABLE p_res (pk INT PRIMARY KEY, k INT UNIQUE)",
+        "CREATE TABLE p_res (pk BIGINT PRIMARY KEY, k BIGINT UNIQUE)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE c_res (id INT PRIMARY KEY, pid INT REFERENCES p_res(k) ON UPDATE RESTRICT)",
+        "CREATE TABLE c_res (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p_res(k) ON UPDATE RESTRICT)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO p_res VALUES (1, 1), (2, 2)").unwrap();
@@ -4584,12 +4590,12 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE p_na (pk INT PRIMARY KEY, k INT UNIQUE)",
+        "CREATE TABLE p_na (pk BIGINT PRIMARY KEY, k BIGINT UNIQUE)",
     )
     .unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE c_na (id INT PRIMARY KEY, pid INT REFERENCES p_na(k) ON UPDATE NO ACTION)",
+        "CREATE TABLE c_na (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p_na(k) ON UPDATE NO ACTION)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO p_na VALUES (1, 1), (2, 2)").unwrap();
@@ -4645,15 +4651,15 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
     //    SET NULL together without spuriously failing mid-cascade.
     execute_sql(
         &engine,
-        "CREATE TABLE p_sib (pk INT PRIMARY KEY, k INT UNIQUE)",
+        "CREATE TABLE p_sib (pk BIGINT PRIMARY KEY, k BIGINT UNIQUE)",
     )
     .unwrap();
     execute_sql(
         &engine,
         "CREATE TABLE c_sib ( \
-             id INT PRIMARY KEY, \
-             p1 INT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL, \
-             p2 INT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL \
+             id BIGINT PRIMARY KEY, \
+             p1 BIGINT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL, \
+             p2 BIGINT REFERENCES p_sib(k) ON UPDATE CASCADE ON DELETE SET NULL \
          )",
     )
     .unwrap();
@@ -4673,7 +4679,7 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
     // 5. Self-referencing ON UPDATE CASCADE on a row pointing to itself must succeed.
     execute_sql(
         &engine,
-        "CREATE TABLE emp (pk INT PRIMARY KEY, code INT UNIQUE, mgr INT REFERENCES emp(code) ON UPDATE CASCADE)",
+        "CREATE TABLE emp (pk BIGINT PRIMARY KEY, code BIGINT UNIQUE, mgr BIGINT REFERENCES emp(code) ON UPDATE CASCADE)",
     )
     .unwrap();
     execute_sql(&engine, "INSERT INTO emp VALUES (1, 1, 1), (2, 2, 1)").unwrap();
@@ -4703,7 +4709,7 @@ fn dml_expressions_bind_and_coerce_like_select() {
     execute_sql(
         &engine,
         "CREATE TABLE dc (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             d DECIMAL(10, 2) DEFAULT (CASE WHEN true THEN 1 ELSE 1.5 END / 2),
             CHECK (CASE WHEN id > 0 THEN 1 ELSE 1.5 END / 2 > 0)
         )",
@@ -4768,7 +4774,7 @@ fn dml_clauses_name_columns_as_the_binder_does() {
     let engine = Engine::create(Arc::new(SimVfs::new(0x51d3)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE rb (id INT PRIMARY KEY, v INT CHECK (rb.v > 0))",
+        "CREATE TABLE rb (id BIGINT PRIMARY KEY, v BIGINT CHECK (rb.v > 0))",
     )
     .unwrap();
     assert_eq!(
@@ -4820,11 +4826,11 @@ fn dml_clauses_name_columns_as_the_binder_does() {
             "aggregate functions are not allowed in RETURNING",
         ),
         (
-            "CREATE TABLE rb2 (a INT DEFAULT (a + 1))",
+            "CREATE TABLE rb2 (a BIGINT DEFAULT (a + 1))",
             "is not allowed in DEFAULT expression",
         ),
         (
-            "CREATE TABLE rb2 (a INT CHECK (other.a > 0))",
+            "CREATE TABLE rb2 (a BIGINT CHECK (other.a > 0))",
             "does not match target table \"rb2\" in CHECK constraint",
         ),
     ] {
@@ -4841,7 +4847,7 @@ fn untyped_parameters_are_described_as_they_run() {
     let engine = Engine::create(Arc::new(SimVfs::new(0x7a3e)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE up (id INT PRIMARY KEY, a INT, s TEXT)",
+        "CREATE TABLE up (id BIGINT PRIMARY KEY, a BIGINT, s TEXT)",
     )
     .unwrap();
     for (sql, params, cols) in [
@@ -4890,12 +4896,12 @@ fn dropping_a_table_written_after_the_snapshot_conflicts() {
         let engine = Engine::create(Arc::new(SimVfs::new(9301)), EngineConfig::default()).unwrap();
         execute_sql(
             &engine,
-            &format!("CREATE TABLE tl (id INT PRIMARY KEY, v TEXT){storage}"),
+            &format!("CREATE TABLE tl (id BIGINT PRIMARY KEY, v TEXT){storage}"),
         )
         .unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE tl_archive (id INT PRIMARY KEY, v TEXT)",
+            "CREATE TABLE tl_archive (id BIGINT PRIMARY KEY, v TEXT)",
         )
         .unwrap();
         execute_sql(&engine, "INSERT INTO tl VALUES (1, 'old')").unwrap();
@@ -4935,7 +4941,11 @@ fn dropping_a_table_written_after_the_snapshot_conflicts() {
 #[test]
 fn catalog_oid_columns_take_quoted_integers_and_catalog_functions_read_the_snapshot() {
     let engine = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).expect("engine");
-    execute_sql(&engine, "CREATE TABLE oid_t (id INT PRIMARY KEY, n INT)").expect("create");
+    execute_sql(
+        &engine,
+        "CREATE TABLE oid_t (id BIGINT PRIMARY KEY, n BIGINT)",
+    )
+    .expect("create");
     let oid = match query_rows(
         &engine,
         "SELECT oid FROM pg_catalog.pg_class WHERE relname = 'oid_t'",
@@ -4993,7 +5003,7 @@ fn writes_that_differ_only_in_literals_read_each_literal_as_its_own_statement_wo
     let engine = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).expect("engine");
     execute_sql(
         &engine,
-        "CREATE TABLE lit_t (id INT PRIMARY KEY, n INT, f DOUBLE, s TEXT, b BOOL, v VARCHAR(3))",
+        "CREATE TABLE lit_t (id BIGINT PRIMARY KEY, n BIGINT, f DOUBLE, s TEXT, b BOOL, v VARCHAR(3))",
     )
     .expect("create");
     for i in 1..=6 {

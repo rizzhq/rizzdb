@@ -77,8 +77,8 @@ fn returning_wildcards_are_bounded_by_max_columns() {
 #[test]
 fn natural_join_keeps_qualified_right_columns() {
     let e = engine();
-    execute_sql(&e, "CREATE TABLE l (id INT PRIMARY KEY, x INT)").expect("ok");
-    execute_sql(&e, "CREATE TABLE r (id INT PRIMARY KEY, y INT)").expect("ok");
+    execute_sql(&e, "CREATE TABLE l (id BIGINT PRIMARY KEY, x BIGINT)").expect("ok");
+    execute_sql(&e, "CREATE TABLE r (id BIGINT PRIMARY KEY, y BIGINT)").expect("ok");
     execute_sql(&e, "INSERT INTO l VALUES (1, 10), (2, 20)").expect("ok");
     execute_sql(&e, "INSERT INTO r VALUES (1, 100), (3, 300)").expect("ok");
     // `*` lists the common column once; `r.id` and `r.*` still name the right-hand side.

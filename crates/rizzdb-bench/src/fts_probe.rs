@@ -137,12 +137,12 @@ pub fn run_fts_probe(dir: &Path, opts: &FtsProbeOpts) -> FtsProbeReport {
     let db = Database::create_with(dir, cfg.clone()).expect("create db");
     db.execute(
         "CREATE TABLE products (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             title TEXT NOT NULL,
             description TEXT NOT NULL,
-            category_id INT NOT NULL,
+            category_id BIGINT NOT NULL,
             brand TEXT NOT NULL,
-            price_cents INT NOT NULL,
+            price_cents BIGINT NOT NULL,
             in_stock BOOL NOT NULL
         )",
     )

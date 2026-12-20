@@ -258,7 +258,7 @@ impl Kind {
                         mem.charge(bytes)?;
                     }
                 }
-                *ints &= matches!(val, Value::Int64(_));
+                *ints &= val.as_i64().is_some();
                 *acc = Some(Value::sum_accum(acc.take(), &val)?);
             }
             Self::Avg { distinct, acc, .. } => {

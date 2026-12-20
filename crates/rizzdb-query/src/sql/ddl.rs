@@ -161,7 +161,11 @@ pub(super) fn exec_stmt_in_txn(
                                 .as_ref()
                                 .map(|b| {
                                     let ty = def.columns[column.index()].data_type;
-                                    rizzdb_core::Bands::new(ty, b.clone())
+                                    let coerced = b
+                                        .iter()
+                                        .map(|v| v.clone().coerce_numeric_literal(ty))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    rizzdb_core::Bands::new(ty, coerced)
                                 })
                                 .transpose()?;
                             Ok(rizzdb_core::BitmapColumn { column, bands })
@@ -483,7 +487,11 @@ pub(super) fn exec_stmt_on_engine(
                                 .as_ref()
                                 .map(|b| {
                                     let ty = def.columns[column.index()].data_type;
-                                    rizzdb_core::Bands::new(ty, b.clone())
+                                    let coerced = b
+                                        .iter()
+                                        .map(|v| v.clone().coerce_numeric_literal(ty))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    rizzdb_core::Bands::new(ty, coerced)
                                 })
                                 .transpose()?;
                             Ok(rizzdb_core::BitmapColumn { column, bands })

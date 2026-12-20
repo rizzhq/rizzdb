@@ -165,6 +165,35 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result;
                 }
+                (Data::Float32(at), ColumnVec::Float32(v)) => {
+                    let before = v.len();
+                    let bytes = &b[at + 4 * r.start..at + 4 * r.end];
+                    let mut extremes: Option<(F64, F64)> = None;
+                    let mut result = Ok(());
+                    v.reserve(r.len());
+                    for word in bytes.as_chunks::<4>().0 {
+                        let bits = u32::from_le_bytes(*word);
+                        let x = rizzdb_core::F32::new(f32::from_bits(bits));
+                        if x.get().to_bits() != bits {
+                            result = Err("G12: float32 not canonical".to_owned());
+                            break;
+                        }
+                        let xf = F64::new(f64::from(x.get()));
+                        extremes =
+                            Some(extremes.map_or((xf, xf), |(lo, hi)| (lo.min(xf), hi.max(xf))));
+                        v.push(x);
+                    }
+                    validity.extend(std::iter::repeat_n(true, v.len() - before));
+                    if folding && let Some(f) = fused {
+                        if let Some((lo, hi)) = extremes {
+                            f.fmin = Some(f.fmin.map_or(lo, |m| m.min(lo)));
+                            f.fmax = Some(f.fmax.map_or(hi, |m| m.max(hi)));
+                        }
+                        f.folded(end, result.is_ok());
+                    }
+                    out.debug_assert_parts();
+                    return result;
+                }
                 (Data::Float(at), ColumnVec::Float64(v)) => {
                     let before = v.len();
                     let bytes = &b[at + 8 * r.start..at + 8 * r.end];

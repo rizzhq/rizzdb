@@ -30,3 +30,4 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 ## Open
 
 - 2026-12-20 (ISS-33jz): ci.yml push paths omit docs/postgresql-compatibility.md even though crates/rizzdb-server/tests/suite/sqlstate_doc_parity.rs embeds it via include_str!, so docs-only edits to that file bypass push CI and only fail on the next code push or nightly
+- 2026-12-20 (ISS-hn93): verify-pg-compat.py and verify-orm-compat.py silently reuse a stale target/debug/rizzdb-server binary if present instead of checking mtime or rebuilding, which can test pre-edit server behavior; defaulting to cargo build (with --no-build to skip) or warning when sources are newer would avoid stale runs.

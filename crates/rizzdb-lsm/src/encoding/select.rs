@@ -53,9 +53,11 @@ impl<'a> TextPred<'a> {
 }
 
 impl ValueChunk {
-    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR or Delta2 slot without NULLs.
+    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR or Delta2 `I64` slot without NULLs.
     pub fn selects_i64(&self) -> bool {
-        self.validity.is_none() && matches!(self.data, Data::For(_) | Data::Delta2 { .. })
+        self.spec.data_type.physical() == rizzdb_core::PhysicalType::I64
+            && self.validity.is_none()
+            && matches!(self.data, Data::For(_) | Data::Delta2 { .. })
     }
 
     /// Whether this chunk is a non-dictionary `Text` slot (`Plain` or `Fsst`) where evaluating

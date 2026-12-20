@@ -438,6 +438,7 @@ pub(crate) struct TableFunc {
     name: String,
     args: Vec<TypedExpr>,
     with_ordinality: bool,
+    col_type: DataType,
 }
 
 /// The most rows `generate_series` gives.
@@ -458,9 +459,10 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<Statement> {
     else {
         return None;
     };
+    let col_type = columns.first().map_or(DataType::Int64, |c| c.1);
     let ok = match name.as_str() {
         "GENERATE_SERIES" => {
-            (2..=3).contains(&args.len()) && columns.first().map(|c| c.1) == Some(DataType::Int64)
+            (2..=3).contains(&args.len()) && matches!(col_type, DataType::Int32 | DataType::Int64)
         }
         "PG_PARTITION_ANCESTORS" => true,
         _ => false,
@@ -472,6 +474,7 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<Statement> {
         name: name.clone(),
         args: args.clone(),
         with_ordinality: *with_ordinality,
+        col_type,
     })))
 }
 
@@ -490,9 +493,9 @@ impl TableFunc {
         if self.name != "GENERATE_SERIES" {
             return Ok(Box::new(std::iter::empty()));
         }
-        let step = values.get(2).cloned().unwrap_or(Value::Int64(1));
-        let (Value::Int64(start), Value::Int64(stop), Value::Int64(step)) =
-            (values[0].clone(), values[1].clone(), step)
+        let step_val = values.get(2).cloned().unwrap_or(Value::Int64(1));
+        let (Some(start), Some(stop), Some(step)) =
+            (values[0].as_i64(), values[1].as_i64(), step_val.as_i64())
         else {
             return Ok(Box::new(std::iter::empty()));
         };
@@ -502,6 +505,7 @@ impl TableFunc {
             });
         }
         let with_ordinality = self.with_ordinality;
+        let col_type = self.col_type;
         let mut next = Some(start);
         let mut rows = 0usize;
         Ok(Box::new(std::iter::from_fn(move || {
@@ -513,7 +517,7 @@ impl TableFunc {
                 next = None;
                 return Some(Err(e));
             }
-            let mut col = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
+            let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
             let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
             while col.len() < TABLE_FUNC_BATCH
                 && ((step > 0 && cur <= stop) || (step < 0 && cur >= stop))
@@ -525,7 +529,15 @@ impl TableFunc {
                     }));
                 }
                 rows += 1;
-                col.push_i64(cur);
+                if col_type == DataType::Int32 {
+                    let Ok(v) = i32::try_from(cur) else {
+                        next = None;
+                        return Some(Err(Error::NumericOverflow));
+                    };
+                    col.push_i32(v);
+                } else {
+                    col.push_i64(cur);
+                }
                 if with_ordinality {
                     ord.push_i64(rows as i64);
                 }

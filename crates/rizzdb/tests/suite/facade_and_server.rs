@@ -20,7 +20,7 @@ fn embedding_facade_persistence_transactions_and_online_backup() {
     assert_eq!(
         db.execute(
             "CREATE TABLE products (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 name TEXT NOT NULL,
                 price DOUBLE,
                 in_stock BOOL
@@ -90,7 +90,7 @@ fn embedding_facade_persistence_transactions_and_online_backup() {
 fn database_close_releases_lock_with_live_prepared_statement_and_connection() {
     let dir = tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-    db.execute("CREATE TABLE p (id INT PRIMARY KEY, v TEXT NOT NULL)")
+    db.execute("CREATE TABLE p (id BIGINT PRIMARY KEY, v TEXT NOT NULL)")
         .unwrap();
     db.execute("INSERT INTO p VALUES (1, 'alpha')").unwrap();
 
@@ -390,7 +390,7 @@ fn mvcc_row_cache_preserves_snapshot_isolation_across_updates_and_deletes() {
 fn prepared_sql_pk_range_fast_path_bounds_mvcc_and_fallbacks() {
     let dir = tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, score INT, label TEXT)")
+    db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, score BIGINT, label TEXT)")
         .unwrap();
     let ins = db.prepare("INSERT INTO items VALUES ($1, $2, $3)").unwrap();
     for i in 1..=50_i64 {
@@ -508,7 +508,7 @@ fn bytes_type_blob_bytea_round_trip() {
         let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
 
         // Native DataType::Bytes via SQL BLOB / BYTEA + prepared parameters.
-        db.execute("CREATE TABLE blobs (id INT PRIMARY KEY, raw BLOB, tag BYTEA)")
+        db.execute("CREATE TABLE blobs (id BIGINT PRIMARY KEY, raw BLOB, tag BYTEA)")
             .unwrap();
         let ins = db.prepare("INSERT INTO blobs VALUES ($1, $2, $3)").unwrap();
         ins.execute(&[Value::Int64(1), Value::bytes(payload.clone()), Value::Null])
@@ -545,7 +545,7 @@ fn phase58_persistent_fulltext_index_ddl_dml_reopen_and_crash_rebuild() {
         let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
         db.execute(
             "CREATE TABLE articles (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 title TEXT NOT NULL,
                 body TEXT NOT NULL
             )",
@@ -653,10 +653,10 @@ fn fts_patch_skips_unindexed_columns_and_updates_indexed_columns() {
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute(
         "CREATE TABLE products (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             title TEXT NOT NULL,
             body TEXT NOT NULL,
-            stock INT NOT NULL
+            stock BIGINT NOT NULL
         )",
     )
     .unwrap();
@@ -717,8 +717,8 @@ fn full_text_matches_restrict_facets_and_rows() {
     use rizzdb::{FacetPath, FacetQuery, Order, col, lit};
     let db = Database::in_memory().unwrap();
     db.execute(
-        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, tags TEXT NOT NULL, \
-         brand TEXT NOT NULL, price INT NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, tags TEXT NOT NULL, \
+         brand TEXT NOT NULL, price BIGINT NOT NULL)",
     )
     .unwrap();
     // Item i: brand b{i % 3}, price i * 7 % 100; tags "laptops" for i % 4 == 0, "keyboards"
@@ -821,7 +821,7 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
         ..Default::default()
     })
     .unwrap();
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, s TEXT NOT NULL)")
+    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, s TEXT NOT NULL)")
         .unwrap();
     for chunk in (0..60_000).collect::<Vec<i64>>().chunks(10_000) {
         let rows: Vec<String> = chunk
@@ -873,7 +873,7 @@ fn slow_read_queries_fail_past_the_query_memory_limit() {
 fn facet_rows_without_bitmap_index_uses_direct_fetch_and_topk() {
     use rizzdb::{FacetQuery, Order};
     let db = Database::in_memory().unwrap();
-    db.execute("CREATE TABLE docs (id INT PRIMARY KEY, grp INT NOT NULL, price INT NOT NULL, title TEXT NOT NULL)")
+    db.execute("CREATE TABLE docs (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, price BIGINT NOT NULL, title TEXT NOT NULL)")
         .unwrap();
     db.execute("CREATE FULLTEXT INDEX idx_docs_fts ON docs (title)")
         .unwrap();
@@ -999,8 +999,8 @@ fn facet_rows_pages_equal_the_sorted_rows(storage: rizzdb::StorageKind) {
     };
     let db = Database::create_with(dir.path(), config).unwrap();
     db.execute(
-        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, rating INT NOT NULL, \
-         price INT NOT NULL, w INT NOT NULL, tier INT NOT NULL, name TEXT NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, rating BIGINT NOT NULL, \
+         price BIGINT NOT NULL, w BIGINT NOT NULL, tier BIGINT NOT NULL, name TEXT NOT NULL)",
     )
     .unwrap();
     // Ids in a scrambled order, so `RowId` order is not id order.
@@ -1231,10 +1231,12 @@ fn query_profile_and_explain_analyze() {
 
     let dir = tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-    db.execute("CREATE TABLE cats (id INT PRIMARY KEY, name TEXT NOT NULL)")
+    db.execute("CREATE TABLE cats (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
         .unwrap();
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, price INT NOT NULL)")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, price BIGINT NOT NULL)",
+    )
+    .unwrap();
     db.execute("CREATE INDEX items_price ON items (price, id)")
         .unwrap();
     db.execute("INSERT INTO cats VALUES (1, 'a'), (2, 'b'), (3, 'c')")
@@ -1344,7 +1346,7 @@ fn query_profile_and_explain_analyze() {
 #[test]
 fn explain_analyze_covers_expressions_and_ctes() {
     let db = Database::in_memory().unwrap();
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL)")
+    db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, v BIGINT NOT NULL)")
         .unwrap();
     db.execute("INSERT INTO t VALUES (1, 1, 100), (2, 1, 300), (3, 2, 500)")
         .unwrap();
@@ -1395,7 +1397,7 @@ mod slow {
             },
         )
         .unwrap();
-        db.execute("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL, pad TEXT NOT NULL)")
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT NOT NULL, pad TEXT NOT NULL)")
             .unwrap();
         for batch in 0..8 {
             let mut conn = db.connect();
@@ -1472,7 +1474,7 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
             ..DatabaseConfig::embedded()
         })
         .unwrap();
-        db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL)")
+        db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL)")
             .unwrap();
         let insert = |from: i64, to: i64, with_c: bool| {
             let rows: Vec<String> = (from..to)
@@ -1491,7 +1493,7 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
         insert(0, 600, false);
         db.checkpoint().unwrap();
         insert(600, 750, false);
-        db.execute("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7")
+        db.execute("ALTER TABLE t ADD COLUMN c BIGINT NOT NULL DEFAULT 7")
             .unwrap();
         insert(750, 1_000, true);
         db.checkpoint().unwrap();
@@ -1536,7 +1538,7 @@ fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let db = Arc::new(Database::in_memory().unwrap());
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, score INT NOT NULL)")
+    db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")
         .unwrap();
     let vals: Vec<String> = (1..=2_000)
         .map(|i| format!("({i}, {})", (i * 37) % 500))
@@ -1596,8 +1598,8 @@ fn facet_rows_after_matches_full_sorted_order_across_all_paths() {
     let dir = tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute(
-        "CREATE TABLE items (id INT PRIMARY KEY, cat INT NOT NULL, rating INT NOT NULL, \
-         price INT NOT NULL, weight INT NOT NULL, name TEXT NOT NULL)",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, cat BIGINT NOT NULL, rating BIGINT NOT NULL, \
+         price BIGINT NOT NULL, weight BIGINT NOT NULL, name TEXT NOT NULL)",
     )
     .unwrap();
     let mut vals = Vec::new();
@@ -1713,7 +1715,7 @@ fn insert_rows_batches_with_live_columns_atomicity_and_durability() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
     db.execute(
-        "CREATE TABLE events (id INT PRIMARY KEY, obsolete TEXT, tag TEXT NOT NULL, score INT NOT NULL)",
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, obsolete TEXT, tag TEXT NOT NULL, score BIGINT NOT NULL)",
     )
     .unwrap();
     db.execute("CREATE INDEX idx_events_tag ON events USING ORDERED (tag, id)")
@@ -1781,7 +1783,7 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
         db.execute(
             "CREATE TABLE items (
-                id INT PRIMARY KEY,
+                id BIGINT PRIMARY KEY,
                 obsolete TEXT,
                 title TEXT NOT NULL,
                 attrs JSON
@@ -1917,7 +1919,7 @@ fn online_fts_and_json_bitmap_builds_catch_up_concurrent_commits() {
         std::sync::Arc::new(Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap());
     db.execute(
         "CREATE TABLE catalog (
-            id INT PRIMARY KEY,
+            id BIGINT PRIMARY KEY,
             title TEXT NOT NULL,
             meta JSON NOT NULL
         )",
@@ -2002,7 +2004,7 @@ fn statement_timeout_and_metadata_truncate_through_facade() {
         ..Default::default()
     })
     .unwrap();
-    db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL)")
+    db.execute("CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, k BIGINT NOT NULL)")
         .unwrap();
     let mut rows = Vec::with_capacity(15_000);
     for i in 0..15_000i64 {
@@ -2060,7 +2062,7 @@ fn sql_checkpoint_and_compact_table_flush_and_reject_active_transactions() {
             ..Default::default()
         })
         .unwrap();
-        db.execute("CREATE TABLE items (id INT PRIMARY KEY, v TEXT NOT NULL)")
+        db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, v TEXT NOT NULL)")
             .unwrap();
         db.execute("INSERT INTO items VALUES (1, 'a'), (2, 'b')")
             .unwrap();
@@ -2119,7 +2121,7 @@ fn assert_sql_compact_after_multiple_checkpoints_preserves_manifest(
                 ..DatabaseConfig::embedded()
             },
         )?;
-        db.execute("CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)")?;
+        db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)")?;
 
         // Create 5 separate flushed runs across disjoint key bands so L1 holds multiple
         // disjoint runs after draining L0.
@@ -2204,7 +2206,7 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
             ..DatabaseConfig::embedded()
         })
         .unwrap();
-        db.execute("CREATE TABLE docs (id INT PRIMARY KEY, doc JSON NOT NULL)")
+        db.execute("CREATE TABLE docs (id BIGINT PRIMARY KEY, doc JSON NOT NULL)")
             .unwrap();
         db.execute(
             "INSERT INTO docs VALUES \
@@ -2283,7 +2285,7 @@ fn json_dollar_key_single_strip_parity_and_dml_returning_memory_budget_and_conn_
         ..DatabaseConfig::embedded()
     })
     .unwrap();
-    db.execute("CREATE TABLE big_ret (id INT PRIMARY KEY)")
+    db.execute("CREATE TABLE big_ret (id BIGINT PRIMARY KEY)")
         .unwrap();
     let ins_err = db.execute(
         "INSERT INTO big_ret SELECT g FROM generate_series(1, 100) AS g \

@@ -845,8 +845,8 @@ pub fn run_ltm_oracle(opts: &LtmOracleOptions, peak_heap: &dyn Fn() -> u64) -> L
         &engine,
         "CREATE TABLE items (\
             id BIGINT PRIMARY KEY, \
-            category INT NOT NULL, \
-            brand INT NOT NULL, \
+            category BIGINT NOT NULL, \
+            brand BIGINT NOT NULL, \
             price BIGINT NOT NULL, \
             title TEXT NOT NULL, \
             attrs JSON NOT NULL, \
@@ -860,8 +860,8 @@ pub fn run_ltm_oracle(opts: &LtmOracleOptions, peak_heap: &dyn Fn() -> u64) -> L
             order_id BIGINT PRIMARY KEY, \
             item_id BIGINT NOT NULL, \
             customer_id BIGINT NOT NULL, \
-            region INT NOT NULL, \
-            qty INT NOT NULL, \
+            region BIGINT NOT NULL, \
+            qty BIGINT NOT NULL, \
             amount BIGINT NOT NULL, \
             note TEXT NOT NULL\
         ) WITH (storage = 'column')",

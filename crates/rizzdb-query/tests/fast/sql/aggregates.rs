@@ -16,7 +16,7 @@ fn aggregates_without_group_by() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE m (id INT PRIMARY KEY, y INT NOT NULL, x INT, f FLOAT, s TEXT)",
+        "CREATE TABLE m (id BIGINT PRIMARY KEY, y BIGINT NOT NULL, x BIGINT, f FLOAT, s TEXT)",
     )
     .unwrap();
     execute_sql(
@@ -104,7 +104,7 @@ fn aggregates_over_distinct_values() {
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE m (id INT PRIMARY KEY, g TEXT, x INT, f FLOAT, s TEXT)",
+        "CREATE TABLE m (id BIGINT PRIMARY KEY, g TEXT, x BIGINT, f FLOAT, s TEXT)",
     )
     .unwrap();
     execute_sql(
@@ -201,7 +201,7 @@ fn phase45_having_clause() {
 
     execute_sql(
         &engine,
-        "CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, amount INT)",
+        "CREATE TABLE sales (id BIGINT PRIMARY KEY, region TEXT, amount BIGINT)",
     )
     .unwrap();
     execute_sql(
@@ -326,7 +326,7 @@ fn slow_group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, k INT, s TEXT, v INT) \
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, k BIGINT, s TEXT, v BIGINT) \
                  WITH (storage = '{storage}')"
             ),
         )
@@ -334,7 +334,7 @@ fn slow_group_by_several_columns_with_many_groups_equals_the_groups_by_hand() {
         execute_sql(
             &engine,
             &format!(
-                "CREATE TABLE d{table} (id INT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')"
+                "CREATE TABLE d{table} (id BIGINT PRIMARY KEY, name TEXT) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -448,7 +448,7 @@ fn aggregates_over_scalar_expressions() {
     let engine = Engine::create(Arc::new(SimVfs::new(7302)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE order_items (id INT PRIMARY KEY, cat TEXT NOT NULL, qty INT, unit_price INT, discount INT)",
+        "CREATE TABLE order_items (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, qty BIGINT, unit_price BIGINT, discount BIGINT)",
     )
     .unwrap();
 
@@ -594,7 +594,7 @@ fn order_by_aggregates_ordinals_and_expressions() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE sales (id INT PRIMARY KEY, grp TEXT NOT NULL, amount INT NOT NULL) WITH (storage = '{storage}')"
+                "CREATE TABLE sales (id BIGINT PRIMARY KEY, grp TEXT NOT NULL, amount BIGINT NOT NULL) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -676,7 +676,7 @@ fn min_and_max_from_pk_and_ordered_index_ends() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE items (id INT PRIMARY KEY, cat TEXT NOT NULL, a INT, b INT) WITH (storage = '{storage}')"
+                "CREATE TABLE items (id BIGINT PRIMARY KEY, cat TEXT NOT NULL, a BIGINT, b BIGINT) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -818,7 +818,7 @@ fn min_and_max_from_pk_and_ordered_index_ends() {
         execute_sql(
             &e,
             &format!(
-                "CREATE TABLE comp (k1 TEXT NOT NULL, k2 INT NOT NULL, v INT, PRIMARY KEY (k1, k2)) WITH (storage = '{storage}')"
+                "CREATE TABLE comp (k1 TEXT NOT NULL, k2 BIGINT NOT NULL, v BIGINT, PRIMARY KEY (k1, k2)) WITH (storage = '{storage}')"
             ),
         )
         .unwrap();
@@ -873,11 +873,11 @@ fn high_cardinality_text_and_wide_int_group_by_with_nulls_and_repeats() {
     execute_sql(
         &engine,
         "CREATE TABLE agg_src ( \
-            id INT PRIMARY KEY, \
+            id BIGINT PRIMARY KEY, \
             sess TEXT, \
-            uid INT, \
+            uid BIGINT, \
             tag TEXT NOT NULL, \
-            val INT NOT NULL \
+            val BIGINT NOT NULL \
         ) WITH (storage = 'column')",
     )
     .unwrap();
@@ -1030,7 +1030,7 @@ fn two_column_group_by_with_dict_extra_on_both_storages() {
         let engine = Engine::create(vfs, cfg).unwrap();
         execute_sql(
             &engine,
-            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, c TEXT)",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c TEXT)",
         )
         .unwrap();
 
@@ -1145,7 +1145,7 @@ fn nullable_like_at_rank_slots_multiple_on_both_storages() {
                 ..EngineConfig::default()
             };
             let engine = Engine::create(vfs, cfg).unwrap();
-            execute_sql(&engine, "CREATE TABLE p (id INT PRIMARY KEY, c TEXT)").unwrap();
+            execute_sql(&engine, "CREATE TABLE p (id BIGINT PRIMARY KEY, c TEXT)").unwrap();
 
             let mut want_a = 0i64;
             for start in (0..n).step_by(256) {
@@ -1240,7 +1240,7 @@ fn having_names_read_input_columns_before_select_aliases() {
     let vfs = Arc::new(SimVfs::new(0x4a71));
     let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
     for sql in [
-        "CREATE TABLE hv (id INT PRIMARY KEY, a INT, b TEXT)",
+        "CREATE TABLE hv (id BIGINT PRIMARY KEY, a BIGINT, b TEXT)",
         "INSERT INTO hv VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'X'), (4, 10, NULL)",
     ] {
         execute_sql(&engine, sql).unwrap();
@@ -1304,7 +1304,7 @@ fn integer_sums_are_int8_or_overflow() {
     let engine = Engine::create(Arc::new(SimVfs::new(0x5a3)), EngineConfig::default()).unwrap();
     execute_sql(
         &engine,
-        "CREATE TABLE s (id INT PRIMARY KEY, g INT NOT NULL, x BIGINT, d DECIMAL(18, 0))",
+        "CREATE TABLE s (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, x BIGINT, d DECIMAL(18, 0))",
     )
     .unwrap();
     execute_sql(
@@ -1349,7 +1349,7 @@ fn decimal_products_and_quotients_aggregate_at_their_stated_scale() {
         let e = Engine::create(Arc::new(SimVfs::new(8102)), EngineConfig::default()).unwrap();
         execute_sql(
             &e,
-            &format!("CREATE TABLE dm (id INT PRIMARY KEY, d NUMERIC(10,2), g INT){storage}"),
+            &format!("CREATE TABLE dm (id BIGINT PRIMARY KEY, d NUMERIC(10,2), g BIGINT){storage}"),
         )
         .unwrap();
         execute_sql(
@@ -1359,7 +1359,7 @@ fn decimal_products_and_quotients_aggregate_at_their_stated_scale() {
         .unwrap();
         execute_sql(
             &e,
-            "CREATE TABLE pr (id INT PRIMARY KEY, price NUMERIC, qty NUMERIC)",
+            "CREATE TABLE pr (id BIGINT PRIMARY KEY, price NUMERIC, qty NUMERIC)",
         )
         .unwrap();
         execute_sql(&e, "INSERT INTO pr VALUES (1, 19.99, 3), (2, 5.50, 2)").unwrap();

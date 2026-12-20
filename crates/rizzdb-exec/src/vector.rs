@@ -910,8 +910,11 @@ fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
 
 fn null_column(dt: DataType, n: usize) -> Column {
     let data = match dt.physical() {
+        PhysicalType::I16 => ColumnVec::Int16(vec![0; n]),
+        PhysicalType::I32 => ColumnVec::Int32(vec![0; n]),
         PhysicalType::I64 => ColumnVec::Int64(vec![0; n]),
         PhysicalType::I128 => ColumnVec::Int128(vec![0; n]),
+        PhysicalType::F32 => ColumnVec::Float32(vec![rizzdb_core::F32::new(0.0); n]),
         PhysicalType::F64 => ColumnVec::Float64(vec![F64::new(0.0); n]),
         PhysicalType::Bool => ColumnVec::Bool(vec![false; n]),
         PhysicalType::Text => ColumnVec::Text(vec![Arc::from(""); n]),
@@ -1898,7 +1901,10 @@ fn eval_case_simple(
 #[inline]
 fn cols_slot_eq(a: &Column, ai: usize, b: &Column, bi: usize) -> bool {
     match (a.data(), b.data()) {
+        (ColumnVec::Int16(x), ColumnVec::Int16(y)) => x[ai] == y[bi],
+        (ColumnVec::Int32(x), ColumnVec::Int32(y)) => x[ai] == y[bi],
         (ColumnVec::Int64(x), ColumnVec::Int64(y)) => x[ai] == y[bi],
+        (ColumnVec::Float32(x), ColumnVec::Float32(y)) => x[ai] == y[bi],
         (ColumnVec::Float64(x), ColumnVec::Float64(y)) => x[ai] == y[bi],
         (ColumnVec::Bool(x), ColumnVec::Bool(y)) => x[ai] == y[bi],
         (ColumnVec::Text(x), ColumnVec::Text(y)) => x[ai].as_ref() == y[bi].as_ref(),

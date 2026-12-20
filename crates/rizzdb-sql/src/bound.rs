@@ -186,7 +186,14 @@ impl Parsed {
         let mut literals = Vec::new();
         let mut take = |e: &mut SqlExpr| {
             if let SqlExpr::Literal(v) = e
-                && matches!(v, Value::Int64(_) | Value::Text(_) | Value::Bool(_))
+                && matches!(
+                    v,
+                    Value::Int16(_)
+                        | Value::Int32(_)
+                        | Value::Int64(_)
+                        | Value::Text(_)
+                        | Value::Bool(_)
+                )
             {
                 literals.push(std::mem::replace(v, Value::Null));
                 *e = SqlExpr::Param(first + literals.len());

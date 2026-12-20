@@ -548,6 +548,8 @@ impl KeyBuf {
 #[inline]
 fn encoded_component_len(t: DataType, v: &Value) -> usize {
     match v.physical_for(t) {
+        Physical::I16(_) => 2,
+        Physical::I32(_) | Physical::F32(_) => 4,
         Physical::I64(_) | Physical::F64(_) => 8,
         Physical::I128(_) => 16,
         Physical::Bool(_) => 1,
@@ -560,13 +562,24 @@ fn encoded_component_len(t: DataType, v: &Value) -> usize {
     }
 }
 
+/// The sign-bit flip of the `I16` encoding.
+const SIGN16: u16 = 1 << 15;
+/// The sign-bit flip of the `I32` / `F32` encoding.
+const SIGN32: u32 = 1 << 31;
+
 /// Appends the encoding of one key component of type `t`.
 ///
 /// # Panics
 ///
-/// Panics for a value that cannot be a key component (`NULL`, `Float64`, `Json`).
+/// Panics for a value that cannot be a key component (`NULL`, `Float32`, `Float64`, `Json`).
 fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
     match v.physical_for(t) {
+        Physical::I16(n) => {
+            out.extend_from_slice(&(u16::from_ne_bytes(n.to_ne_bytes()) ^ SIGN16).to_be_bytes());
+        }
+        Physical::I32(n) => {
+            out.extend_from_slice(&(u32::from_ne_bytes(n.to_ne_bytes()) ^ SIGN32).to_be_bytes());
+        }
         Physical::I64(n) => {
             out.extend_from_slice(&(u64::from_ne_bytes(n.to_ne_bytes()) ^ SIGN).to_be_bytes());
         }
@@ -585,7 +598,11 @@ fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
             out.extend_from_slice(rest);
             out.extend_from_slice(&[0, TERMINATOR]);
         }
-        Physical::Null | Physical::F64(_) | Physical::Json(_) | Physical::Bytes(_) => {
+        Physical::Null
+        | Physical::F32(_)
+        | Physical::F64(_)
+        | Physical::Json(_)
+        | Physical::Bytes(_) => {
             panic!("{v:?} cannot be a key component (ADR-0025)")
         }
     }
@@ -613,6 +630,7 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
             out.push(PRESENT);
         }
         match v.physical_for(c.data_type) {
+            Physical::F32(f) => out.extend_from_slice(&float32_bits(f.get()).to_be_bytes()),
             Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
             _ => push_component(out, c.data_type, v),
         }
@@ -621,6 +639,17 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
         }
     }
     Ok(())
+}
+
+/// The order-preserving bits of a canonical `f32`: the sign bit flipped for a non-negative
+/// value, every bit flipped for a negative one.
+fn float32_bits(f: f32) -> u32 {
+    let bits = f.to_bits();
+    if bits & SIGN32 == 0 {
+        bits ^ SIGN32
+    } else {
+        !bits
+    }
 }
 
 /// The order-preserving bits of a canonical float: the sign bit flipped for a non-negative
@@ -643,6 +672,21 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
     } else {
         bytes
     };
+    if c.data_type.physical() == PhysicalType::F32 {
+        let (head, rest) = bytes.split_first_chunk::<4>()?;
+        let raw_enc = u32::from_be_bytes(*head);
+        let enc = if c.desc { !raw_enc } else { raw_enc };
+        let bits = if enc & SIGN32 == 0 {
+            !enc
+        } else {
+            enc ^ SIGN32
+        };
+        let f = crate::value::F32::new(f32::from_bits(bits));
+        if f.get().to_bits() != bits {
+            return None;
+        }
+        return Some((Value::from_physical(c.data_type, Physical::F32(f)), rest));
+    }
     if c.data_type.physical() == PhysicalType::F64 {
         let (head, rest) = bytes.split_first_chunk::<8>()?;
         let raw_enc = u64::from_be_bytes(*head);
@@ -670,6 +714,22 @@ fn decode_component(bytes: &[u8], t: DataType) -> Option<(Value, &[u8])> {
 /// `0xFF` for DESC).
 fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &[u8])> {
     match t.physical() {
+        PhysicalType::I16 => {
+            let (head, rest) = bytes.split_first_chunk::<2>()?;
+            let mask = if flip != 0 { u16::MAX } else { 0 };
+            let raw = (u16::from_be_bytes(*head) ^ mask) ^ SIGN16;
+            let v =
+                Value::try_from_physical(t, Physical::I16(i16::from_ne_bytes(raw.to_ne_bytes())))?;
+            Some((v, rest))
+        }
+        PhysicalType::I32 => {
+            let (head, rest) = bytes.split_first_chunk::<4>()?;
+            let mask = if flip != 0 { u32::MAX } else { 0 };
+            let raw = (u32::from_be_bytes(*head) ^ mask) ^ SIGN32;
+            let v =
+                Value::try_from_physical(t, Physical::I32(i32::from_ne_bytes(raw.to_ne_bytes())))?;
+            Some((v, rest))
+        }
         PhysicalType::I64 => {
             let (head, rest) = bytes.split_first_chunk::<8>()?;
             let mask = if flip != 0 { u64::MAX } else { 0 };
@@ -714,7 +774,7 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
             let s = std::str::from_utf8(&text).ok()?;
             Some((Value::text(s), &bytes[i + 2..]))
         }
-        PhysicalType::F64 | PhysicalType::Json | PhysicalType::Bytes => None,
+        PhysicalType::F32 | PhysicalType::F64 | PhysicalType::Json | PhysicalType::Bytes => None,
     }
 }
 
@@ -730,6 +790,8 @@ pub(crate) mod tests {
     /// The key types, two decimal scales among them.
     pub(crate) fn key_type() -> impl Strategy<Value = DataType> {
         prop_oneof![
+            Just(DataType::Int16),
+            Just(DataType::Int32),
             Just(DataType::Int64),
             Just(DataType::Bool),
             Just(DataType::Text),
@@ -747,6 +809,12 @@ pub(crate) mod tests {
     /// prefixes and the empty string.
     pub(crate) fn key_value(t: DataType) -> BoxedStrategy<Value> {
         match t {
+            DataType::Int16 => prop_oneof![Just(i16::MIN), Just(i16::MAX), -2i16..=2, any::<i16>()]
+                .prop_map(Value::Int16)
+                .boxed(),
+            DataType::Int32 => prop_oneof![Just(i32::MIN), Just(i32::MAX), -2i32..=2, any::<i32>()]
+                .prop_map(Value::Int32)
+                .boxed(),
             DataType::Int64 => prop_oneof![Just(i64::MIN), Just(i64::MAX), -2i64..=2, any::<i64>()]
                 .prop_map(Value::Int64)
                 .boxed(),

@@ -44,7 +44,7 @@ fn mixed_scale_decimal_and_limit_zero_type_regressions() {
     execute_sql(
         &engine,
         "CREATE TABLE dec_t (\
-            id INT PRIMARY KEY, \
+            id BIGINT PRIMARY KEY, \
             grp TEXT NOT NULL, \
             p2 DECIMAL(10, 2), \
             t4 DECIMAL(14, 4)\

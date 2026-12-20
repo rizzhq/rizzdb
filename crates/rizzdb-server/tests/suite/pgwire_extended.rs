@@ -505,11 +505,11 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     let (msgs, status) = c.read_until_ready();
     assert_eq!(status, b'I');
     assert_eq!(msgs[0].tag, b'1');
-    assert_eq!(parse_param_desc(&msgs[1].body), vec![20]); // inferred INT8OID
+    assert_eq!(parse_param_desc(&msgs[1].body), vec![23]); // inferred INT4OID
     assert_eq!(
         parse_row_desc(&msgs[2].body),
         vec![
-            ("id".to_owned(), 20, 0),
+            ("id".to_owned(), 23, 0),
             ("name".to_owned(), 25, 0),
             ("score".to_owned(), 701, 0),
             ("active".to_owned(), 16, 0),
@@ -517,7 +517,7 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     );
 
     // Execute "get_user" with BINARY param and BINARY result columns (like tokio-postgres/sqlx).
-    let id1 = 1_i64.to_be_bytes();
+    let id1 = 1_i32.to_be_bytes();
     c.send_bind("", "get_user", &[1], &[Some(&id1)], &[1]);
     c.send_describe(b'P', "");
     c.send_execute("", 0);
@@ -528,7 +528,7 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     assert_eq!(
         parse_row_desc(&msgs[1].body),
         vec![
-            ("id".to_owned(), 20, 1),
+            ("id".to_owned(), 23, 1),
             ("name".to_owned(), 25, 1),
             ("score".to_owned(), 701, 1),
             ("active".to_owned(), 16, 1),
@@ -536,7 +536,7 @@ fn extended_query_parse_bind_describe_execute_text_binary_and_suspension() {
     );
     assert_eq!(msgs[2].tag, b'D');
     let row = parse_data_row(&msgs[2].body);
-    assert_eq!(row[0].as_deref(), Some(1_i64.to_be_bytes().as_slice()));
+    assert_eq!(row[0].as_deref(), Some(1_i32.to_be_bytes().as_slice()));
     assert_eq!(row[1].as_deref(), Some(b"Alice".as_slice()));
     assert_eq!(row[2].as_deref(), Some(9.5_f64.to_be_bytes().as_slice()));
     assert_eq!(row[3].as_deref(), Some([1u8].as_slice()));
@@ -1032,7 +1032,9 @@ fn prepared_in_list_and_statement_cache_invalidation_on_ddl() {
         assert_eq!(rows.len(), 20);
         if fmt == 1 {
             let first = parse_data_row(&rows[0].body);
-            let id = i64::from_be_bytes(first[0].as_deref().unwrap().try_into().unwrap());
+            let id = i64::from(i32::from_be_bytes(
+                first[0].as_deref().unwrap().try_into().unwrap(),
+            ));
             assert!((base..base + 20).contains(&id));
         }
     }
@@ -2955,4 +2957,147 @@ fn streaming_statement_timeout_and_cancel_return_57014_and_keep_connection_usabl
     assert!(!msgs.iter().any(|m| m.tag == b'E'));
     assert!(msgs.iter().any(|m| m.tag == b'D'));
     handle2.shutdown().expect("shutdown2");
+}
+
+#[test]
+fn pgwire_narrow_numeric_oids_binary_pg_typeof_and_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).expect("create");
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                allow_maintenance: true,
+                ..Default::default()
+            },
+        )
+        .expect("server");
+        let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("connect");
+
+        let (msgs, status) = c.simple_query(
+            "CREATE TABLE narrow_nums ( \
+                 id SMALLINT PRIMARY KEY, \
+                 i2 SMALLINT, \
+                 i4 INT, \
+                 i8 BIGINT, \
+                 r4 REAL, \
+                 r8 DOUBLE PRECISION \
+             ) WITH (storage = 'column')",
+        );
+        assert_eq!(status, b'I');
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+
+        let (msgs, status) = c.simple_query(
+            "INSERT INTO narrow_nums VALUES \
+             (1, -32768, -2147483648, -9223372036854775808, -1.5, -2.25), \
+             (2, 32767, 2147483647, 9223372036854775807, 123.5, 456.75), \
+             (3, 10, 20, 30, 0.5, 1.5)",
+        );
+        assert_eq!(status, b'I');
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+
+        // Extended Parse/Describe/Bind/Execute with binary params (2B/4B/8B/4B/8B) and binary results.
+        c.send_parse(
+            "q_narrow",
+            "SELECT id, i2, i4, i8, r4, r8 FROM narrow_nums WHERE id = $1 AND i4 = $2 AND r4 = $3",
+            &[],
+        );
+        c.send_describe(b'S', "q_narrow");
+        c.send_sync();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert_eq!(parse_param_desc(&msgs[1].body), vec![21, 23, 700]);
+        assert_eq!(
+            parse_row_desc(&msgs[2].body),
+            vec![
+                ("id".to_owned(), 21, 0),
+                ("i2".to_owned(), 21, 0),
+                ("i4".to_owned(), 23, 0),
+                ("i8".to_owned(), 20, 0),
+                ("r4".to_owned(), 700, 0),
+                ("r8".to_owned(), 701, 0),
+            ]
+        );
+
+        let p1 = 2_i16.to_be_bytes();
+        let p2 = 2_147_483_647_i32.to_be_bytes();
+        let p3 = 123.5_f32.to_be_bytes();
+        c.send_bind(
+            "",
+            "q_narrow",
+            &[1, 1, 1],
+            &[Some(&p1), Some(&p2), Some(&p3)],
+            &[1],
+        );
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let data = msgs
+            .iter()
+            .find(|m| m.tag == b'D')
+            .expect("binary data row");
+        let row = parse_data_row(&data.body);
+        assert_eq!(row[0].as_deref(), Some(2_i16.to_be_bytes().as_slice()));
+        assert_eq!(row[1].as_deref(), Some(32767_i16.to_be_bytes().as_slice()));
+        assert_eq!(
+            row[2].as_deref(),
+            Some(2_147_483_647_i32.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            row[3].as_deref(),
+            Some(9_223_372_036_854_775_807_i64.to_be_bytes().as_slice())
+        );
+        assert_eq!(row[4].as_deref(), Some(123.5_f32.to_be_bytes().as_slice()));
+        assert_eq!(row[5].as_deref(), Some(456.75_f64.to_be_bytes().as_slice()));
+
+        // pg_typeof(1/0) must evaluate its argument and raise 22012.
+        let (msgs, status) = c.simple_query("SELECT pg_typeof(1 / 0)");
+        assert_eq!(status, b'I');
+        let err = msgs.iter().find(|m| m.tag == b'E').expect("22012 error");
+        assert!(err.body.windows(6).any(|w| w == b"C22012"));
+
+        // Force flush to LSM column blocks before shutdown and reopen.
+        let (msgs, status) = c.simple_query("CHECKPOINT");
+        assert_eq!(status, b'I');
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+        handle.shutdown().expect("shutdown");
+    }
+
+    // Reopen from disk (WAL + LSM column blocks) and verify exact types, aggregates, and values.
+    let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).expect("reopen");
+    let rs_types = db
+        .query(
+            "SELECT pg_typeof(i2) AS t2, pg_typeof(i4) AS t4, pg_typeof(i8) AS t8, pg_typeof(r4) AS tr4 \
+             FROM narrow_nums WHERE id = 2",
+        )
+        .expect("types query after reopen");
+    let rt = rs_types.row(0);
+    assert_eq!(rt.get("t2").unwrap(), &rizzdb_core::Value::text("smallint"));
+    assert_eq!(rt.get("t4").unwrap(), &rizzdb_core::Value::text("integer"));
+    assert_eq!(rt.get("t8").unwrap(), &rizzdb_core::Value::text("bigint"));
+    assert_eq!(rt.get("tr4").unwrap(), &rizzdb_core::Value::text("real"));
+
+    let rs = db
+        .query(
+            "SELECT SUM(i2) AS si2, pg_typeof(SUM(i2)) AS tsi2, SUM(r4) AS sr4, pg_typeof(SUM(r4)) AS tsr4, \
+                    AVG(r4) AS ar4, pg_typeof(AVG(r4)) AS tar4 \
+             FROM narrow_nums WHERE id IN (2, 3)",
+        )
+        .expect("agg query after reopen");
+    let row = rs.row(0);
+    assert_eq!(row.get("si2").unwrap(), &rizzdb_core::Value::Int64(32_777));
+    assert_eq!(
+        row.get("tsi2").unwrap(),
+        &rizzdb_core::Value::text("bigint")
+    );
+    assert_eq!(row.get("sr4").unwrap(), &rizzdb_core::Value::float32(124.0));
+    assert_eq!(row.get("tsr4").unwrap(), &rizzdb_core::Value::text("real"));
+    assert_eq!(row.get("ar4").unwrap(), &rizzdb_core::Value::float(62.0));
+    assert_eq!(
+        row.get("tar4").unwrap(),
+        &rizzdb_core::Value::text("double precision")
+    );
+    db.close().expect("close");
 }

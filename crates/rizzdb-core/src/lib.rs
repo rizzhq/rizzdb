@@ -66,4 +66,4 @@ pub use semantics::{
 pub use types::{
     AvgAcc, DataType, Date, Decimal, NumericOp, Physical, PhysicalType, TimestampMicros, TypeKind,
 };
-pub use value::{F64, Json, Value};
+pub use value::{F32, F64, Json, Value};

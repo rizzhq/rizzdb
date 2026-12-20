@@ -30,7 +30,7 @@ fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 97] = [
+pub const SCALAR_FUNCTIONS: [&str; 98] = [
     "ABS",
     "ARRAY_TO_STRING",
     "ARRAY_UPPER",
@@ -108,6 +108,7 @@ pub const SCALAR_FUNCTIONS: [&str; 97] = [
     "PG_REGEX_MATCH",
     "PG_RELATION_IS_PUBLISHABLE",
     "PG_TABLE_IS_VISIBLE",
+    "PG_TYPEOF",
     "PG_TYPE_IS_VISIBLE",
     "POSITION",
     "POW",
@@ -175,10 +176,19 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             match eval(&args[0])? {
                 Value::Null => Ok(Value::Null),
+                Value::Int16(x) => x
+                    .checked_abs()
+                    .map(Value::Int16)
+                    .ok_or(Error::NumericOverflow),
+                Value::Int32(x) => x
+                    .checked_abs()
+                    .map(Value::Int32)
+                    .ok_or(Error::NumericOverflow),
                 Value::Int64(x) => x
                     .checked_abs()
                     .map(Value::Int64)
                     .ok_or(Error::NumericOverflow),
+                Value::Float32(f) => Ok(Value::float32(f.get().abs())),
                 Value::Float64(f) => Ok(Value::float(f.get().abs())),
                 other => {
                     if let Some(res) = other.try_abs_decimal() {
@@ -515,7 +525,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             if s == Value::Null || n == Value::Null {
                 return Ok(Value::Null);
             }
-            let (Value::Text(s), Value::Int64(n)) = (s, n) else {
+            let (Value::Text(s), Some(n)) = (s, n.as_i64()) else {
                 return Err(invalid("REPEAT requires (Text, Int) arguments"));
             };
             if n <= 0 || s.is_empty() {
@@ -539,7 +549,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             if s == Value::Null || n == Value::Null {
                 return Ok(Value::Null);
             }
-            let (Value::Text(s), Value::Int64(n)) = (s, n) else {
+            let (Value::Text(s), Some(n)) = (s, n.as_i64()) else {
                 return Err(invalid(format!("{name} requires (Text, Int) arguments")));
             };
             let _guard = reserve_scalar_bytes(rc, s.len())?;
@@ -687,8 +697,8 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let Value::Text(text) = s else {
                 return Err(invalid(format!("{name} first argument must be Text")));
             };
-            let Value::Int64(start_i) = start else {
-                return Err(invalid(format!("{name} start argument must be Int64")));
+            let Some(start_i) = start.as_i64() else {
+                return Err(invalid(format!("{name} start argument must be integer")));
             };
             // 1-based SQL indexing (PostgreSQL/SQLite): start <= 0 begins before character 1, so
             // any explicit length consumes positions [start, start + len - 1] intersected with
@@ -697,7 +707,8 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let (begin_char, end_char_opt): (usize, Option<usize>) = if start_i <= 0 {
                 match len {
                     None => (0, None),
-                    Some(Value::Int64(n)) => {
+                    Some(v) if v.as_i64().is_some() => {
+                        let n = v.as_i64().expect("checked integer");
                         let end_1based = i128::from(start_i) + i128::from(n) - 1;
                         if end_1based <= 0 {
                             return Ok(Value::text(""));
@@ -705,7 +716,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                         (0, usize::try_from(end_1based).ok())
                     }
                     Some(_) => {
-                        return Err(invalid(format!("{name} length argument must be Int64")));
+                        return Err(invalid(format!("{name} length argument must be integer")));
                     }
                 }
             } else {
@@ -714,15 +725,18 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 };
                 match len {
                     None => (begin, None),
-                    Some(Value::Int64(n)) if n <= 0 => return Ok(Value::text("")),
-                    Some(Value::Int64(n)) => {
+                    Some(v) if v.as_i64().is_some() => {
+                        let n = v.as_i64().expect("checked integer");
+                        if n <= 0 {
+                            return Ok(Value::text(""));
+                        }
                         let end = usize::try_from(n)
                             .ok()
                             .and_then(|take| begin.checked_add(take));
                         (begin, end)
                     }
                     Some(_) => {
-                        return Err(invalid(format!("{name} length argument must be Int64")));
+                        return Err(invalid(format!("{name} length argument must be integer")));
                     }
                 }
             };
@@ -778,16 +792,19 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                     "JSON_BOOL" => json_extract_bool(&j, &p),
                     _ => unreachable!(),
                 },
-                Value::Int64(idx) => match name {
-                    "JSON_EXTRACT" | "JSON_FIELD" => json_extract_index_raw(&j, idx),
-                    "JSON_TEXT" | "JSON_FIELD_TEXT" => json_extract_index_text(&j, idx),
-                    "JSON_INT" => json_extract_index_i64(&j, idx),
-                    "JSON_FLOAT" => json_extract_index_f64(&j, idx),
-                    "JSON_BOOL" => json_extract_index_bool(&j, idx),
-                    _ => unreachable!(),
-                },
+                v if v.as_i64().is_some() => {
+                    let idx = v.as_i64().expect("checked integer");
+                    match name {
+                        "JSON_EXTRACT" | "JSON_FIELD" => json_extract_index_raw(&j, idx),
+                        "JSON_TEXT" | "JSON_FIELD_TEXT" => json_extract_index_text(&j, idx),
+                        "JSON_INT" => json_extract_index_i64(&j, idx),
+                        "JSON_FLOAT" => json_extract_index_f64(&j, idx),
+                        "JSON_BOOL" => json_extract_index_bool(&j, idx),
+                        _ => unreachable!(),
+                    }
+                }
                 other => Err(invalid(format!(
-                    "{name} path argument must be Text or Int64, found {:?}",
+                    "{name} path argument must be Text or integer, found {:?}",
                     value_data_type(&other)
                 ))),
             }
@@ -867,10 +884,10 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let digits = if args.len() == 2 {
                 match eval(&args[1])? {
                     Value::Null => return Ok(Value::Null),
-                    Value::Int64(d) => d,
+                    d if d.as_i64().is_some() => d.as_i64().expect("checked integer"),
                     other => {
                         return Err(invalid(format!(
-                            "ROUND second argument must be Int64, found {:?}",
+                            "ROUND second argument must be integer, found {:?}",
                             value_data_type(&other)
                         )));
                     }
@@ -968,7 +985,9 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             let mut micros = rc.statement_micros();
             if let Some(arg) = args.first() {
                 let prec = match eval(arg)? {
-                    Value::Int64(p) if (0..=6).contains(&p) => p as u32,
+                    v if v.as_i64().is_some_and(|p| (0..=6).contains(&p)) => {
+                        v.as_i64().expect("checked integer") as u32
+                    }
                     other => {
                         return Err(invalid(format!(
                             "CURRENT_TIMESTAMP precision must be integer 0..=6, found {other:?}"
@@ -1102,7 +1121,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let oid = match eval(&args[0])? {
                 Value::Null => return Ok(Value::Null),
-                Value::Int64(n) => n,
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
                 Value::Text(s) => s
                     .parse::<i64>()
                     .map_err(|_| invalid(format!("invalid type oid {s:?}")))?,
@@ -1115,7 +1134,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             };
             let typmod = match eval(&args[1])? {
                 Value::Null => -1,
-                Value::Int64(n) => n,
+                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
                 Value::Text(s) => s.parse::<i64>().unwrap_or(-1),
                 other => {
                     return Err(invalid(format!(
@@ -1125,6 +1144,15 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
                 }
             };
             Ok(Value::text(&DataType::format_pg_type_oid(oid, typmod)))
+        }
+        "PG_TYPEOF" => {
+            if args.len() != 2 {
+                return Err(invalid("pg_typeof requires exactly 1 argument"));
+            }
+            // Evaluate the operand so runtime errors such as 1/0 are still raised,
+            // matching PostgreSQL's strict evaluation of pg_typeof(expr).
+            let _ = eval(&args[0])?;
+            eval(&args[1])
         }
         "PG_GET_EXPR" => {
             if !(2..=3).contains(&args.len()) {
@@ -1571,7 +1599,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let arr = eval(&args[0])?;
             let dim = eval(&args[1])?;
-            let (Value::Text(raw), Value::Int64(d)) = (arr, dim) else {
+            let (Value::Text(raw), Some(d)) = (arr, dim.as_i64()) else {
                 return Ok(Value::Null);
             };
             if d != 1 {
@@ -1590,7 +1618,7 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
             }
             let arr = eval(&args[0])?;
             let idx = eval(&args[1])?;
-            let (Value::Text(raw), Value::Int64(i)) = (arr, idx) else {
+            let (Value::Text(raw), Some(i)) = (arr, idx.as_i64()) else {
                 return Ok(Value::Null);
             };
             if i < 1 {
