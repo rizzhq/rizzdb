@@ -1,7 +1,7 @@
 ---
 id: MS-0034
 title: "PostgreSQL compatibility review: document every difference and decide whether it is a good choice"
-status: active
+status: in-review
 created: 2026-12-14
 ---
 
@@ -76,3 +76,84 @@ and `EXPLAIN` compatibility gaps queued for this review:
 
 Out of scope: building missing SQL features (`MS-0023` and later), unless a difference is cheap and
 clearly worth closing inside the review.
+
+## Outcome
+
+All 14 `MS-0034` issues (`ISS-mqxj`, `ISS-33jz`, `ISS-8dq7`, `ISS-07x4`, `ISS-neax`, `ISS-9qex`,
+`ISS-cajm`, `ISS-tvpm`, `ISS-hn93`, `ISS-g946`, `ISS-yryk`, `ISS-vper`, `ISS-y4y6`, `ISS-208r`)
+are `done`. Hosted `nightly.yml` run
+[50644490996](https://github.com/rizzhq/rizzdb/actions/runs/50644490996) on `e3095b1` passed 17/17
+executed jobs (0 failures, `macos-smoke-retry` skipped).
+
+### Exit criteria verdicts
+
+1. **8-area difference catalogue in `docs/postgresql-compatibility.md` — `MET`.**
+   Section 7 of [docs/postgresql-compatibility.md](../postgresql-compatibility.md) catalogues all 41
+   behavioural differences (`DIFF-01` through `DIFF-41`) across all 8 required areas: Types &
+   Literals (`DIFF-01`–`DIFF-10`), Expression & Aggregate Result Types (`DIFF-11`–`DIFF-20`), NULL
+   & Comparison Semantics (`DIFF-21`–`DIFF-23`), Casts (`DIFF-24`–`DIFF-25`), DDL & Constraints
+   (`DIFF-26`–`DIFF-30`), Transactions & Isolation (`DIFF-31`–`DIFF-33`), Catalog Introspection
+   (`DIFF-34`–`DIFF-35`), and Wire Protocol (`DIFF-36`–`DIFF-41`). Zero `Pending` entries remain.
+2. **Minimal repro, live PG 19 vs. RizzDB output, client-visible effect, and explicit decision per
+   entry — `MET`.**
+   Every one of the 41 entries (`DIFF-01`–`DIFF-41`) records its minimal reproducing SQL or wire
+   sequence, verified live PostgreSQL 19.0 vs. RizzDB output, client-visible effect, and an explicit
+   decision: **23 `close`** resolved in `MS-0034`, **1 `close`** deferred with a tracked issue
+   (`DIFF-08` -> `ISS-bkqg`, `MS-0023` native SQL `ARRAY` columns), and **17 `keep`** with explicit
+   rationale.
+3. **Accepted or amended `ADR-NNNN` for every architectural `keep` decision — `MET`.**
+   All 17 `keep` decisions are backed by accepted or amended ADRs:
+   - [ADR-0026](../adr/0026-decimal-date-timestamp-and-one-type-dispatch.md) amended for native
+     `Int16`/`Int32`/`Float32` storage & dispatch (`DIFF-01`, `DIFF-03`, `DIFF-04`, `DIFF-12`);
+   - [ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md) amended for `SUM`
+     fixed-width `int8` (`DIFF-11`), strict assignment/limit/zero rules (`DIFF-05`, `DIFF-16`,
+     `DIFF-24`), and retained dialect/type/isolation/GUC choices (`DIFF-06`, `DIFF-07`, `DIFF-22`,
+     `DIFF-26`, `DIFF-31`, `DIFF-32`, plus closures `DIFF-10`, `DIFF-18`, `DIFF-23`, `DIFF-28`,
+     `DIFF-30`, `DIFF-34`);
+   - [ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md) amended for untyped
+     string literal coercion (`DIFF-02`) and exact `Int64`/`Float64` mixed comparison above 2^53
+     (`DIFF-21`);
+   - Existing [ADR-0005](../adr/0005-p0-foundation-and-durability.md) (`DIFF-27` immutable PKs,
+     `DIFF-33` Snapshot Isolation FCW) and
+     [ADR-0057](../adr/0057-virtual-pg-catalog-and-sql-introspection.md) (`DIFF-35` virtual
+     catalog core OIDs).
+4. **Automated pinning test for every catalogued difference — `MET`.**
+   Every `DIFF-01`–`DIFF-41` entry cites and is pinned by an automated test in CI:
+   `crates/rizzdb-server/tests/suite/pg_compat_diffs.rs` (live `pgwire` pins for all `keep`
+   decisions and `ISS-208r` closures), `pgwire_extended.rs` / `pgwire_basic.rs`,
+   `sqlstate_doc_parity.rs`, `crates/rizzdb-query/tests/fast/sql/{ddl_dml,scope_table,explain}.rs`,
+   `crates/rizzdb-exec/src/tests.rs`, and 36 `tests/pg_regress/*.sql` + 8 `tests/pg_isolation/*.spec`
+   suites verified against live PostgreSQL 19.0.
+5. **All queued issues closed and hosted `nightly.yml` 100% green — `MET`.**
+   All 12 queued issues plus both catalogue/decision issues (14/14 total) are `done`. Hosted
+   `nightly.yml` run [50644490996](https://github.com/rizzhq/rizzdb/actions/runs/50644490996) on
+   `e3095b1` passed 17/17 jobs:
+   - `pg-compat`: **3,800 passed, 0 failed** (`pg-regress` 3,226/0 across 36 files in row + column
+     layouts, `tlp-4way` 330/0, `isolation` 129/0 across 8 specs, `pgwire` 35/0, `sqlsmith` 80/0;
+     111 categorized `@skip` tags; PCI 81.5%) against live PostgreSQL 19.0.
+   - `orm-compat`: **322 passed, 51 skipped, 0 failed** (`sqlalchemy-upstream` 284/48/0,
+     `sqlalchemy-orm` 9/3/0, `drizzle` 9/0/0, `sqlx` 6/0/0, `psql` 9/0/0, `psycopg` 5/0/0).
+   - `full`, `storage-column`, `lsm-tiny`, `differentials`, `sim`, `sanitizers-asan`,
+     `sanitizers-tsan`, `miri`, `fuzz-smoke`, `ltm-oracle`, `blackbox`, `real-fs-crash`,
+     `pg-drivers`, and `macos-smoke`: all green.
+
+## Retrospective
+
+- **What went well:** Auditing all 8 areas upfront in `ISS-mqxj` and signing off once with the user
+  on architectural trade-offs (native `int2`/`int4`/`float4` Level-2 typing, fixed-width `int8`
+  `SUM`, strict assignment/limit/zero rules, exact `Int64`/`Float64` comparison, untyped string
+  coercion without catalog OID hacks) let all 12 implementation issues execute cleanly in one
+  continuous run without mid-milestone churn.
+- **What hurt / took extra round-trips:** Hosted `nightly.yml` closeout caught four issues that
+  `--pre-push` did not exercise: (1) `scripts/test-pg-drivers.py` Rust `tokio-postgres`/`sqlx`
+  assertions expecting `i64` for `INT` columns after `ISS-hn93`, (2) `rizzdb-txn::diff`
+  `schema_evolution::rejected_ddl_changes_nothing` expecting `InvalidSchema` instead of
+  `NullViolation` after `ISS-208r`, (3) a genuine engine performance and memory regression in
+  `crates/rizzdb-exec/src/vector.rs` where `Int16`/`Int32`/`Float32` expressions and `IN` lists fell
+  back to row-by-row evaluation and cloned `TypedExpr` trees (caught by `rizzdb-bench::resource`
+  `DeepExpressions` and `Conjunctions`), and (4) two pre-existing flakes (`scripts/real-fs-crash.py`
+  hitting LazyFS's `strcasestr("-o")` bug ~1 in 37 runs, and `facade_and_server.rs` racing
+  background FTS workers against `db.close().unwrap()` on an intentionally corrupted segment). All
+  five friction observations from the milestone are recorded in
+  [docs/suggestions.md](../suggestions.md) for triage at sign-off.
+
