@@ -2745,6 +2745,21 @@ impl DataType {
         }
     }
 
+    /// Parses an untyped SQL string literal (`'...'`, PostgreSQL `unknown`) being compared with a
+    /// typed operand of this type (`ADR-0058`, `ADR-0062`).
+    ///
+    /// Unlike [`Self::parse_assignment_value`], `Decimal` preserves the literal's exact natural
+    /// scale via [`Decimal::parse_untyped`] so `numeric(10, 2) = '1.234'` evaluates `false` rather
+    /// than rounding `'1.234'` to `1.23`. All other types validate syntax (`22P02`) and range
+    /// (`22003`) strictly against `self`.
+    pub fn parse_untyped_cmp_literal(self, text: &str) -> Result<Value> {
+        match self {
+            DataType::Text => Ok(Value::text(text)),
+            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            other => other.parse_assignment_value(text),
+        }
+    }
+
     /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),
     /// preserving full untyped decimal scale for numeric comparisons and falling back to
     /// `Decimal` / `Float64` when an integer or `Decimal` LHS meets a wider numeric element

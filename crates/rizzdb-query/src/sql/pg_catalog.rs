@@ -2255,37 +2255,3 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             .fts_rank_scored_with_ties(index, query, within, limit)
     }
 }
-
-pub(super) fn is_catalog_oid_col(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "oid"
-            | "attrelid"
-            | "atttypid"
-            | "conrelid"
-            | "confrelid"
-            | "conindid"
-            | "conparentid"
-            | "indrelid"
-            | "indexrelid"
-            | "adrelid"
-            | "relnamespace"
-            | "reloftype"
-            | "relowner"
-            | "relam"
-            | "reltablespace"
-            | "reltoastrelid"
-            | "polrelid"
-            | "stxrelid"
-            | "stxnamespace"
-            | "prrelid"
-            | "prpubid"
-            | "pnpubid"
-            | "pnnspid"
-            | "tgrelid"
-            | "tgparentid"
-            | "inhrelid"
-            | "inhparent"
-            | "typnamespace"
-    )
-}

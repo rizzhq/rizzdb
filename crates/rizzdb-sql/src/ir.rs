@@ -1185,8 +1185,6 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     scope_stack: Vec<BindScope>,
     cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
-    /// The base-table slots holding object identifiers ([`CatalogLookup::oid_column`]).
-    oid_slots: std::collections::HashSet<(ScopeId, SlotId)>,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -1200,30 +1198,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             scope_stack: Vec::new(),
             cte_schemas: HashMap::new(),
             outer_ref_stack: Vec::new(),
-            oid_slots: std::collections::HashSet::new(),
-        }
-    }
-
-    /// Notes the object-identifier columns of `from`, bound at `slots` of `scope`.
-    fn note_oid_slots(&mut self, scope: ScopeId, from: &BoundFrom, slots: std::ops::Range<usize>) {
-        let BoundFrom::Table { table_id, def, .. } = from else {
-            return;
-        };
-        for (slot, (_, col)) in slots.zip(def.live_columns()) {
-            if self.catalog.oid_column(*table_id, &col.name) {
-                self.oid_slots.insert((scope, SlotId(slot)));
-            }
-        }
-    }
-
-    /// A quoted integer literal compared with an object-identifier column becomes an integer,
-    /// as PostgreSQL reads it as an `oid`.
-    fn coerce_oid_literal(&self, lit: &mut TypedExpr, other: &TypedExpr) {
-        if let (TypedExpr::Literal(Value::Text(s), _), TypedExpr::Column(b)) = (&*lit, other)
-            && self.oid_slots.contains(&(b.scope, b.slot))
-            && let Ok(n) = s.trim().parse::<i64>()
-        {
-            *lit = TypedExpr::Literal(Value::Int64(n), ExprType::Known(DataType::Int64));
         }
     }
 
@@ -1388,8 +1362,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 Some(tr) => {
                     let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
                     seen_quals.push(qual.clone());
-                    let slots = scope.push_item(Some(qual), cols)?;
-                    self.note_oid_slots(scope_id, &bf, slots);
+                    let _ = scope.push_item(Some(qual), cols)?;
                     Some(bf)
                 }
                 None => None,
@@ -1412,7 +1385,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     seen_quals.push(qual.clone());
                 }
                 let joined = scope.push_join(Some(qual), cols, join.natural)?;
-                self.note_oid_slots(scope_id, &right, joined.slots.clone());
                 let bound_on = match &join.on {
                     Some(on_expr) => {
                         if let Some(top) = self.scope_stack.last_mut() {
@@ -2043,8 +2015,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut lhs = self.bind_expr_inner(a, params)?;
                 let mut rhs = self.bind_expr_inner(b, params)?;
                 propagate_binary_param_types(&mut lhs, &mut rhs, params);
-                self.coerce_oid_literal(&mut lhs, &rhs);
-                self.coerce_oid_literal(&mut rhs, &lhs);
+                coerce_untyped_cmp_pair(&mut lhs, &mut rhs)?;
                 TypedExpr::Cmp {
                     op: *op,
                     lhs: Box::new(lhs),
@@ -2139,17 +2110,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         else_expr: Option<&SqlExpr>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        let bound_op = operand
+        let mut bound_op = operand
             .map(|e| self.bind_expr_inner(e, params))
             .transpose()?;
         let mut bound_branches = Vec::with_capacity(branches.len());
         for (w, t) in branches {
             let mut bw = self.bind_expr_inner(w, params)?;
-            match &bound_op {
+            match &mut bound_op {
                 Some(op) => {
-                    if let Some(op_dt) = op.data_type() {
-                        param_as(&mut bw, op_dt, params);
-                    }
+                    propagate_binary_param_types(op, &mut bw, params);
+                    coerce_untyped_cmp_pair(op, &mut bw)?;
                 }
                 None => param_as(&mut bw, DataType::Bool, params),
             }
@@ -2200,6 +2170,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             .map(|a| self.bind_expr_inner(a, params))
             .collect::<Result<_>>()?;
         infer_func_params(name, &mut bound_args, params);
+        coerce_untyped_func_cmp_literals(name, &mut bound_args)?;
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
             check_branch_types(name, &bound_args)?;
         }
@@ -2274,12 +2245,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<TypedExpr> {
         let mut lhs = self.bind_expr_inner(expr, params)?;
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
-        if let (TypedExpr::Param { index, ty }, Some((_, sub_dt))) =
-            (&mut lhs, bound_sub.output_schema.first())
-        {
-            set_param(params, *index, *sub_dt);
-            if *ty == ExprType::Unknown {
-                *ty = ExprType::Known(*sub_dt);
+        if let Some((_, sub_dt)) = bound_sub.output_schema.first() {
+            if let TypedExpr::Param { index, ty } = &mut lhs {
+                set_param(params, *index, *sub_dt);
+                if *ty == ExprType::Unknown {
+                    *ty = ExprType::Known(*sub_dt);
+                }
+            } else {
+                coerce_untyped_literal_to(&mut lhs, *sub_dt)?;
             }
         }
         Ok(TypedExpr::InSubquery {
@@ -2468,7 +2441,12 @@ fn param_as(expr: &mut TypedExpr, dt: DataType, params: &mut [Option<DataType>])
 
 /// The parameter types a scalar function's signature implies for its bare `$n` arguments.
 fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<DataType>]) {
-    let first_known = |args: &[TypedExpr]| args.iter().find_map(TypedExpr::data_type);
+    let first_known = |args: &[TypedExpr]| {
+        args.iter()
+            .filter(|a| !is_untyped_text_literal(a))
+            .find_map(TypedExpr::data_type)
+            .or_else(|| args.iter().find_map(TypedExpr::data_type))
+    };
     match name {
         "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "LENGTH" | "CHAR_LENGTH"
         | "POSITION" | "FTS_MATCH" | "BM25" => {
@@ -2519,6 +2497,82 @@ fn infer_func_params(name: &str, args: &mut [TypedExpr], params: &mut [Option<Da
         }
         _ => {}
     }
+}
+
+/// Whether `e` is an untyped SQL string literal (`'...'`, PostgreSQL `unknown`), as distinct from
+/// a typed `TEXT` column, parameter, or explicit `::text` / `TEXT '...'` cast.
+fn is_untyped_text_literal(e: &TypedExpr) -> bool {
+    matches!(e, TypedExpr::Literal(Value::Text(_), _))
+}
+
+/// Parses an untyped string literal `lit` into `target` for a comparison (`ADR-0058`, `ADR-0062`),
+/// raising PostgreSQL-matching input syntax (`22P02`) or range (`22003`) errors at bind time.
+fn coerce_untyped_literal_to(lit: &mut TypedExpr, target: DataType) -> Result<()> {
+    if target == DataType::Text {
+        return Ok(());
+    }
+    let TypedExpr::Literal(Value::Text(s), _) = lit else {
+        return Ok(());
+    };
+    let parsed = target.parse_untyped_cmp_literal(s)?;
+    let ty = ExprType::of_value(&parsed);
+    *lit = TypedExpr::Literal(parsed, ty);
+    Ok(())
+}
+
+/// When one side of a binary comparison is an untyped string literal and the other has a concrete
+/// non-text type, parses the literal into that type.
+fn coerce_untyped_cmp_pair(lhs: &mut TypedExpr, rhs: &mut TypedExpr) -> Result<()> {
+    if is_untyped_text_literal(lhs)
+        && !is_untyped_text_literal(rhs)
+        && let Some(dt) = rhs.data_type()
+    {
+        coerce_untyped_literal_to(lhs, dt)?;
+    } else if is_untyped_text_literal(rhs)
+        && !is_untyped_text_literal(lhs)
+        && let Some(dt) = lhs.data_type()
+    {
+        coerce_untyped_literal_to(rhs, dt)?;
+    }
+    Ok(())
+}
+
+/// Parses untyped string literals in a multi-operand comparison (`IN`, `BETWEEN`, `ANY`/`ALL`)
+/// into the common type of the typed operands.
+fn coerce_untyped_cmp_list(exprs: &mut [TypedExpr]) -> Result<()> {
+    let common = rizzdb_core::select_common_type_opt(
+        exprs
+            .iter()
+            .filter(|e| !is_untyped_text_literal(e))
+            .filter_map(TypedExpr::data_type)
+            .map(Some),
+    );
+    if let Some(dt) = common
+        && dt != DataType::Text
+    {
+        for e in exprs {
+            coerce_untyped_literal_to(e, dt)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies untyped string literal coercion to comparison-shaped scalar functions.
+fn coerce_untyped_func_cmp_literals(name: &str, args: &mut [TypedExpr]) -> Result<()> {
+    match name {
+        "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" | "NULLIF" if args.len() == 2 => {
+            let (l, r) = args.split_at_mut(1);
+            coerce_untyped_cmp_pair(&mut l[0], &mut r[0])?;
+        }
+        "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
+            coerce_untyped_cmp_list(args)?;
+        }
+        "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" if args.len() >= 3 => {
+            coerce_untyped_cmp_list(&mut args[1..])?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Fails, as PostgreSQL does, when two typed result branches of `CASE`, `COALESCE`, `GREATEST`

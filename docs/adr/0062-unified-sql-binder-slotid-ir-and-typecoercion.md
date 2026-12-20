@@ -3,7 +3,7 @@ id: ADR-0062
 title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
 status: accepted
 created: 2026-12-14
-issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc, ISS-jazp]
+issues: [ISS-17np, ISS-eacx, ISS-xyhn, ISS-a7xc, ISS-jazp, ISS-g946]
 ---
 
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
@@ -114,3 +114,23 @@ returning the text under an `int8` description.
   type. They were described as `int8` and returned whichever branch's value ran.
 - **`NULLIF` with an untyped string literal** casts the literal to the other operand's type
   (`NULLIF(price, '2.125')` compares decimals; `NULLIF(1, 'a')` fails as an invalid integer).
+
+### 2026-12-20, ISS-g946
+
+Untyped SQL string literals (`'...'`, PostgreSQL `unknown`) now take the other operand's concrete
+type across all comparison contexts in `SqlBinder` (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT]
+DISTINCT FROM`, `IN (...)`, `BETWEEN ... AND ...`, `ANY`/`ALL` lists, `NULLIF`, simple `CASE expr
+WHEN ...`, and `expr IN (SELECT ...)`):
+
+- **Bind-time parsing (`DataType::parse_untyped_cmp_literal`):** Valid literals fold directly into
+  typed `TypedExpr::Literal` values so primary-key, ordered-index, and bitmap pushdowns work
+  transparently (`WHERE id = '5'`). Invalid syntax (`22P02`) and out-of-range values (`22003`)
+  fail at bind time even on empty tables or short-circuited branches (`WHERE false AND id = 'x'`),
+  matching PostgreSQL. For `Decimal`, natural scale is preserved (`Decimal::parse_untyped`) without
+  assignment rounding so `numeric(10, 2) = '1.234'` evaluates `false`.
+- **Strict typed comparisons preserved:** Typed `TEXT` columns, parameters, and explicit `'...'::text`
+  / `TEXT '...'` literals remain strictly typed and are not implicitly cast in comparisons.
+- **Catalog special case deleted:** The `pg_catalog`-only OID literal rewrite (`oid_slots`,
+  `CatalogLookup::oid_column`, `is_catalog_oid_col`) is removed; `pg_catalog` OID comparisons now
+  work through the same general rule.
+

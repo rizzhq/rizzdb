@@ -75,4 +75,24 @@ SELECT id
   WHERE a IS DISTINCT FROM 0 AND flag IS NOT FALSE
   ORDER BY id;
 
+-- Untyped string literals take the other operand's type in comparisons, IN, BETWEEN,
+-- IS [NOT] DISTINCT FROM, CASE WHEN, and NULLIF (while typed TEXT stays strict).
+SELECT id FROM pg_expr_tbl WHERE id = '1';
+SELECT id FROM pg_expr_tbl WHERE '10' = a;
+SELECT id FROM pg_expr_tbl WHERE a IN ('10', '-5') ORDER BY id;
+SELECT id FROM pg_expr_tbl WHERE a BETWEEN '-5' AND '0' ORDER BY id;
+SELECT id FROM pg_expr_tbl WHERE a IS NOT DISTINCT FROM '10';
+SELECT id FROM pg_expr_tbl WHERE n = '12.50' AND n <> '12.501' AND n < '12.501';
+SELECT id FROM pg_expr_tbl WHERE flag = 'true' ORDER BY id;
+SELECT CASE a WHEN '10' THEN 'ten' ELSE 'other' END FROM pg_expr_tbl ORDER BY id;
+SELECT NULLIF(10, '10'), NULLIF(10, '11');
+SELECT id FROM pg_expr_tbl WHERE '10' IN (SELECT a FROM pg_expr_tbl) ORDER BY id;
+SELECT '10' = '10', '5' BETWEEN 1 AND 10, '10' IN (5, 10);
+-- @sqlstate
+SELECT id FROM pg_expr_tbl WHERE a = 'not_a_number';
+-- @sqlstate
+SELECT id FROM pg_expr_tbl WHERE false AND a = 'not_a_number';
+SELECT id FROM pg_expr_tbl WHERE a = s;
+SELECT id FROM pg_expr_tbl WHERE a = '10'::text;
+
 DROP TABLE pg_expr_tbl;

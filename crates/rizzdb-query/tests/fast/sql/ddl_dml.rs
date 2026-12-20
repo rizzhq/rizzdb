@@ -293,10 +293,17 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
         "unexpected error: {err:?}"
     );
 
-    // Strict typing across non-numeric types (no implicit Int64 <-> Text comparison);
-    // numeric comparison Int64 <-> Float64 coerces losslessly.
-    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = '1'").unwrap_err();
+    // Untyped string literals coerce to the other operand's type (`'1'` -> `1`, `'x'` -> 22P02),
+    // while typed TEXT values (`::text` or a TEXT column) stay strictly typed; numeric comparison
+    // Int64 <-> Float64 coerces losslessly.
+    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = '1'::text").unwrap_err();
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    let err = execute_sql(&engine, "SELECT id FROM t WHERE id = 'x'").unwrap_err();
+    assert!(matches!(err, Error::InvalidValue { .. }), "{err:?}");
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM t WHERE id = '1'"),
+        vec![vec![Value::Int64(1)]]
+    );
     let coerced = execute_sql(&engine, "SELECT id FROM t WHERE id = 1.0").unwrap();
     let SqlResult::Query(rs) = coerced else {
         panic!("expected query result");
@@ -4990,11 +4997,20 @@ fn catalog_oid_columns_take_quoted_integers_and_catalog_functions_read_the_snaps
         query_rows(&engine, "SELECT to_regclass('oid_t')"),
         vec![vec![Value::Int64(oid)]]
     );
-    // A user table's integer column keeps strict typing.
+    // Untyped string literals coerce against user integer columns too (`'5'` -> `5`, `'x'` -> 22P02),
+    // while explicit `::text` keeps strict typing.
     execute_sql(&engine, "INSERT INTO oid_t VALUES (1, 5)").expect("insert");
+    assert_eq!(
+        query_rows(&engine, "SELECT id FROM oid_t WHERE n = '5'"),
+        vec![vec![Value::Int64(1)]]
+    );
+    assert!(matches!(
+        execute_sql(&engine, "SELECT id FROM oid_t WHERE n = 'x'"),
+        Err(Error::InvalidValue { .. })
+    ));
     assert!(
-        execute_sql(&engine, "SELECT id FROM oid_t WHERE n = '5'").is_err(),
-        "a quoted integer against a user column must not coerce"
+        execute_sql(&engine, "SELECT id FROM oid_t WHERE n = '5'::text").is_err(),
+        "an explicitly typed text value against an integer column must not coerce"
     );
 }
 
@@ -5038,11 +5054,11 @@ fn writes_that_differ_only_in_literals_read_each_literal_as_its_own_statement_wo
         ]
     );
     // Literals of another type than their column: an integer into a float column, a float
-    // column compared with an integer, a quoted integer assigned to an integer column (compared
-    // with one, it is an error), then a flag.
+    // column compared with an integer, a quoted integer assigned to or compared with an integer
+    // column (explicit `::text` comparison stays an error), then a flag.
     execute_sql(&engine, "UPDATE lit_t SET f = 7 WHERE f > 3").expect("int into float");
-    execute_sql(&engine, "UPDATE lit_t SET n = '40' WHERE id = 4").expect("quoted int");
-    assert!(execute_sql(&engine, "UPDATE lit_t SET n = 41 WHERE id = '4'").is_err());
+    execute_sql(&engine, "UPDATE lit_t SET n = '40' WHERE id = '4'").expect("quoted int");
+    assert!(execute_sql(&engine, "UPDATE lit_t SET n = 41 WHERE id = '4'::text").is_err());
     execute_sql(
         &engine,
         "UPDATE lit_t SET b = false WHERE n = 40 AND b = true",
