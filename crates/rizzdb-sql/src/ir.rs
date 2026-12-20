@@ -2416,19 +2416,11 @@ fn table_func_columns(
 ) -> Vec<(String, DataType)> {
     let mut cols = match name {
         "GENERATE_SERIES" => {
-            let mut dt: Option<DataType> = None;
-            for arg in args {
-                if let Some(adt) = arg.data_type() {
-                    dt = Some(match (dt, adt) {
-                        (None, DataType::Int16) => DataType::Int32,
-                        (None, t) => t,
-                        (Some(DataType::Int64), _) | (_, DataType::Int64) => DataType::Int64,
-                        (Some(a), b) if a.is_integer() && b.is_integer() => DataType::Int32,
-                        (Some(a), _) => a,
-                    });
-                }
-            }
-            vec![("generate_series".to_owned(), dt.unwrap_or(DataType::Int64))]
+            let arg_types: Vec<Option<DataType>> = args.iter().map(TypedExpr::data_type).collect();
+            vec![(
+                "generate_series".to_owned(),
+                DataType::generate_series_type(&arg_types),
+            )]
         }
         "UNNEST" => vec![("unnest".to_owned(), DataType::Text)],
         "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int64)],

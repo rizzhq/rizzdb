@@ -328,42 +328,48 @@ fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
 /// The clause restrictions: what the binder alone would accept but the clause does not.
 fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
     match expr {
-        SqlExpr::Column(c) => {
-            let table = match scope {
-                RowScope::Constant => {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "column reference {:?} is not allowed {}",
-                            c.column, clause.place
-                        ),
-                    });
+        SqlExpr::Column(c) => match scope {
+            RowScope::Constant => Err(Error::InvalidQuery {
+                message: format!(
+                    "column reference {:?} is not allowed {}",
+                    c.column, clause.place
+                ),
+            }),
+            RowScope::Table(def) => {
+                if let Some(t) = &c.table
+                    && t != &def.name
+                    && !def
+                        .live_columns()
+                        .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
+                {
+                    return Err(qualifier_mismatch(t, &def.name, "", clause));
                 }
-                RowScope::Table(def) => {
-                    if let Some(t) = &c.table
-                        && t != &def.name
-                    {
-                        return Err(qualifier_mismatch(t, &def.name, "", clause));
-                    }
-                    return Ok(());
-                }
-                RowScope::Columns { table, .. } => table,
-                RowScope::Conflict(def) => {
-                    if let Some(t) = &c.table
-                        && t != &def.name
-                        && t != "excluded"
-                    {
-                        return Err(qualifier_mismatch(t, &def.name, " or EXCLUDED", clause));
-                    }
-                    return Ok(());
-                }
-            };
-            if let Some(t) = &c.table
-                && t != table
-            {
-                return Err(qualifier_mismatch(t, table, "", clause));
+                Ok(())
             }
-            Ok(())
-        }
+            RowScope::Columns { table, columns } => {
+                if let Some(t) = &c.table
+                    && t != table
+                    && !columns
+                        .iter()
+                        .any(|col| col.name == *t && col.data_type == DataType::Json)
+                {
+                    return Err(qualifier_mismatch(t, table, "", clause));
+                }
+                Ok(())
+            }
+            RowScope::Conflict(def) => {
+                if let Some(t) = &c.table
+                    && t != &def.name
+                    && t != "excluded"
+                    && !def
+                        .live_columns()
+                        .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
+                {
+                    return Err(qualifier_mismatch(t, &def.name, " or EXCLUDED", clause));
+                }
+                Ok(())
+            }
+        },
         SqlExpr::Param(_) if !clause.params => Err(not_allowed("parameters are", clause)),
         SqlExpr::Agg { .. } => Err(not_allowed("aggregate functions are", clause)),
         SqlExpr::InSubquery { expr, .. } => {

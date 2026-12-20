@@ -102,21 +102,132 @@ fn map_in_place(e: &mut TypedExpr, f: &dyn Fn(usize) -> usize) {
     e.for_each_child_mut(|c| map_in_place(c, f));
 }
 
-/// The equality `a = b` of two columns of one type: their slots.
-fn column_eq(e: &TypedExpr) -> Option<(usize, usize)> {
-    if let TypedExpr::Cmp {
+/// One side of an equi-join key, over a batch's carried columns.
+#[derive(Clone)]
+enum JoinKey {
+    Slot(usize),
+    Expr(CompiledExpr),
+}
+
+/// Build-side equi-join key before mapping bare column slots through `Leaf::carried_pos`.
+#[derive(Clone)]
+enum BuildKey {
+    /// Raw leaf slot (used for primary-key / index lookup checks).
+    Slot(usize),
+    /// Compiled expression already mapped to the build leaf's carried column positions.
+    Expr(CompiledExpr),
+}
+
+impl BuildKey {
+    fn to_join_key(&self, leaf: &Leaf) -> JoinKey {
+        match self {
+            Self::Slot(s) => JoinKey::Slot(leaf.carried_pos(*s)),
+            Self::Expr(e) => JoinKey::Expr(e.clone()),
+        }
+    }
+}
+
+enum KeyCol<'a> {
+    Borrow(&'a Column),
+    Owned(Column),
+}
+
+impl KeyCol<'_> {
+    fn as_ref(&self) -> &Column {
+        match self {
+            Self::Borrow(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+fn eval_join_keys<'a>(
+    keys: &[JoinKey],
+    batch: &'a ResultBatch,
+    env: &Env<'_>,
+) -> Result<Vec<KeyCol<'a>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        match k {
+            JoinKey::Slot(p) => out.push(KeyCol::Borrow(&batch.columns()[*p])),
+            JoinKey::Expr(e) => out.push(KeyCol::Owned(eval_column(e, batch, env)?)),
+        }
+    }
+    Ok(out)
+}
+
+fn equi_key_types_compat(lhs: &TypedExpr, rhs: &TypedExpr) -> bool {
+    let (Some(lt), Some(rt)) = (lhs.data_type(), rhs.data_type()) else {
+        return false;
+    };
+    (lt == rt || (lt.is_integer() && rt.is_integer()))
+        && select::covered(lhs)
+        && select::covered(rhs)
+}
+
+/// If `e` is an equality `lhs = rhs` whose sides each reference a single distinct leaf, returns
+/// those two leaf indices for join-order edge discovery.
+fn expr_eq_leaves(e: &TypedExpr, owner: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let TypedExpr::Cmp {
         op: CmpOp::Eq,
         lhs,
         rhs,
     } = e
-        && let (TypedExpr::Column(a), TypedExpr::Column(b)) = (&**lhs, &**rhs)
-        && a.depth == 0
-        && b.depth == 0
-        && (a.data_type == b.data_type || (a.data_type.is_integer() && b.data_type.is_integer()))
-    {
-        return Some((a.slot.0, b.slot.0));
+    else {
+        return None;
+    };
+    if !equi_key_types_compat(lhs, rhs) {
+        return None;
     }
-    None
+    let single_leaf = |expr: &TypedExpr| -> Option<usize> {
+        let mut s = Vec::new();
+        slots(expr, &mut s);
+        let first = owner[*s.first()?].0;
+        s.iter().all(|&x| owner[x].0 == first).then_some(first)
+    };
+    let (la, lb) = (single_leaf(lhs)?, single_leaf(rhs)?);
+    (la != lb).then_some((la, lb))
+}
+
+/// If `e` is an equality `lhs = rhs` where one side depends only on `leaf` and the other side
+/// depends only on already-placed leaves `!= leaf`, returns `Some((probe_expr, build_expr))`.
+fn equi_join_pair<'a>(
+    e: &'a TypedExpr,
+    owner: &[(usize, usize)],
+    placed: &[bool],
+    leaf: usize,
+) -> Option<(&'a TypedExpr, &'a TypedExpr)> {
+    let TypedExpr::Cmp {
+        op: CmpOp::Eq,
+        lhs,
+        rhs,
+    } = e
+    else {
+        return None;
+    };
+    if !equi_key_types_compat(lhs, rhs) {
+        return None;
+    }
+    let (mut ls, mut rs) = (Vec::new(), Vec::new());
+    slots(lhs, &mut ls);
+    slots(rhs, &mut rs);
+    if ls.is_empty() || rs.is_empty() {
+        return None;
+    }
+    let only_leaf = |s: &[usize]| s.iter().all(|&x| owner[x].0 == leaf);
+    let only_probe = |s: &[usize]| {
+        s.iter().all(|&x| {
+            let l = owner[x].0;
+            l != leaf && placed[l]
+        })
+    };
+    if only_probe(&ls) && only_leaf(&rs) {
+        Some((lhs, rhs))
+    } else if only_leaf(&ls) && only_probe(&rs) {
+        Some((rhs, lhs))
+    } else {
+        None
+    }
 }
 
 /// One input of the `FROM` clause: a table or a derived table.
@@ -664,17 +775,41 @@ struct Build {
 }
 
 impl Build {
+    fn build_table(
+        env: &Env<'_>,
+        cols: Vec<Column>,
+        len: usize,
+        keys: &[JoinKey],
+    ) -> Result<(Vec<Column>, KeyTable)> {
+        if keys.iter().all(|k| matches!(k, JoinKey::Slot(_))) {
+            let key_cols: Vec<&Column> = keys
+                .iter()
+                .map(|k| match k {
+                    JoinKey::Slot(p) => &cols[*p],
+                    JoinKey::Expr(_) => unreachable!(),
+                })
+                .collect();
+            let table = KeyTable::new(env, &key_cols, len)?;
+            return Ok((cols, table));
+        }
+        let rb = ResultBatch::new(cols);
+        let key_cols = eval_join_keys(keys, &rb, env)?;
+        let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
+        let table = KeyTable::new(env, &key_refs, len)?;
+        drop(key_cols);
+        Ok((rb.into_columns(), table))
+    }
+
     fn new(
         env: &Env<'_>,
         cols: Vec<Column>,
         len: usize,
-        keys: &[usize],
+        keys: &[JoinKey],
         held: &mut Reservation<'_>,
     ) -> Result<Self> {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
-        let key_cols: Vec<&Column> = keys.iter().map(|&k| &cols[k]).collect();
-        let table = KeyTable::new(env, &key_cols, len)?;
+        let (cols, table) = Self::build_table(env, cols, len, keys)?;
         held.grow(table.bytes())?;
         Ok(Self { cols, len, table })
     }
@@ -683,13 +818,12 @@ impl Build {
         env: &Env<'_>,
         cols: Vec<Column>,
         len: usize,
-        keys: &[usize],
+        keys: &[JoinKey],
         held: &mut Reservation<'_>,
     ) -> Result<Option<Self>> {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
-        let key_cols: Vec<&Column> = keys.iter().map(|&k| &cols[k]).collect();
-        let table = KeyTable::new(env, &key_cols, len)?;
+        let (cols, table) = Self::build_table(env, cols, len, keys)?;
         if !held.try_grow(table.bytes())? {
             return Ok(None);
         }
@@ -700,10 +834,10 @@ impl Build {
 /// One join of the chain, as it runs.
 struct Step {
     kind: JoinKind,
-    /// The key columns of a probe batch.
-    probe_keys: Vec<usize>,
-    /// The key slots of the joined table.
-    build_keys: Vec<usize>,
+    /// The key columns or expressions of a probe batch.
+    probe_keys: Vec<JoinKey>,
+    /// The key slots or expressions of the joined table.
+    build_keys: Vec<BuildKey>,
     /// The rest of `ON`, over the joined batch.
     residual: Option<CompiledExpr>,
     /// `WHERE` conjuncts that run after this join, over the joined batch.
@@ -817,11 +951,8 @@ fn probe_chunk(
 ) -> Result<Option<ResultBatch>> {
     let _t = profile::timer(Phase::JoinProbe);
     let n = batch.len();
-    let keys: Vec<&Column> = step
-        .probe_keys
-        .iter()
-        .map(|&p| &batch.columns()[p])
-        .collect();
+    let key_cols = eval_join_keys(&step.probe_keys, batch, env)?;
+    let keys: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
     let mut prober = Prober::new(&h.build.table, keys);
     let mut pi: Vec<usize> = Vec::new();
     let mut bi: Vec<usize> = Vec::new();
@@ -1113,14 +1244,11 @@ impl JoinPlan {
         }
         let est: Vec<(Option<u64>, f64)> = self.leaves.iter().map(|l| l.rows(storage)).collect();
         let distinct = |l: usize| est[l].0.map_or(ASSUMED_ROWS, |r| r as f64).max(1.0);
-        // The equality keys between two leaves.
+        // The equality keys (columns or expressions) between two leaves.
         let mut edges: Vec<(usize, usize)> = Vec::new();
         for e in self.joins.iter().flat_map(|j| &j.on) {
-            if let Some((a, b)) = column_eq(e) {
-                let (la, lb) = (self.owner[a].0, self.owner[b].0);
-                if la != lb {
-                    edges.push((la, lb));
-                }
+            if let Some((la, lb)) = expr_eq_leaves(e, &self.owner) {
+                edges.push((la, lb));
             }
         }
         let mut order = Vec::with_capacity(n);
@@ -1209,14 +1337,23 @@ impl JoinPlan {
             let mut build_keys = Vec::new();
             let mut residual = Vec::new();
             for e in on {
-                if let Some((a, b)) = column_eq(e) {
-                    let (la, lb) = (self.owner[a].0, self.owner[b].0);
-                    if (la == l) != (lb == l) {
-                        let (p, r) = if lb == l { (a, b) } else { (b, a) };
-                        probe_keys.push(pos(p));
-                        build_keys.push(self.owner[r].1);
-                        continue;
-                    }
+                if let Some((p_expr, b_expr)) = equi_join_pair(e, &self.owner, &placed, l) {
+                    let pk = match p_expr {
+                        TypedExpr::Column(c) if c.depth == 0 => JoinKey::Slot(pos(c.slot.0)),
+                        _ => JoinKey::Expr(compile(&map_slots(p_expr, &pos), Some(params))?),
+                    };
+                    let bk = match b_expr {
+                        TypedExpr::Column(c) if c.depth == 0 => {
+                            BuildKey::Slot(self.owner[c.slot.0].1)
+                        }
+                        _ => {
+                            let build_pos = |s: usize| self.leaves[l].carried_pos(self.owner[s].1);
+                            BuildKey::Expr(compile(&map_slots(b_expr, &build_pos), Some(params))?)
+                        }
+                    };
+                    probe_keys.push(pk);
+                    build_keys.push(bk);
+                    continue;
                 }
                 residual.push(map_slots(e, &pos));
             }
@@ -1357,14 +1494,19 @@ impl JoinPlan {
                 swapped,
             });
             for (j, st) in steps.iter().enumerate().skip(1) {
+                let bkeys: Vec<JoinKey> = st
+                    .build_keys
+                    .iter()
+                    .map(|k| k.to_join_key(leaves[j + 1]))
+                    .collect();
                 let maybe = if can_spill {
-                    try_build_leaf(env, storage, leaves[j + 1], &st.build_keys, None, &mut held)?
+                    try_build_leaf(env, storage, leaves[j + 1], &bkeys, None, &mut held)?
                 } else {
                     Some(build_leaf(
                         env,
                         storage,
                         leaves[j + 1],
-                        &st.build_keys,
+                        &bkeys,
                         None,
                         &mut held,
                     )?)
@@ -1414,10 +1556,10 @@ impl JoinPlan {
             for (j, step) in steps.into_iter().enumerate() {
                 let build_leaf_ref = leaves[j + 1];
                 let build_types = build_leaf_ref.carried_types();
-                let build_key_pos: Vec<usize> = step
+                let build_key_pos: Vec<JoinKey> = step
                     .build_keys
                     .iter()
-                    .map(|&k| build_leaf_ref.carried_pos(k))
+                    .map(|k| k.to_join_key(build_leaf_ref))
                     .collect();
                 let next_probe_types: Vec<DataType> = probe_types
                     .iter()
@@ -1451,10 +1593,11 @@ impl JoinPlan {
     fn window_keys(&self, steps: &[Step]) -> bool {
         steps.iter().enumerate().all(|(j, st)| {
             let leaf = &self.leaves[j + 1];
-            match st.build_keys.as_slice() {
-                [r] => leaf.primary_key(*r),
-                _ => false,
-            }
+            matches!(st.probe_keys.as_slice(), [JoinKey::Slot(_)])
+                && match st.build_keys.as_slice() {
+                    [BuildKey::Slot(r)] => leaf.primary_key(*r),
+                    _ => false,
+                }
         })
     }
 }
@@ -1476,29 +1619,28 @@ fn compile(e: &TypedExpr, params: Option<&[Value]>) -> Result<CompiledExpr> {
     })
 }
 
-/// `leaf`'s rows (read by `keys` of build slot `keys_of[0]` when given) hashed on `keys_of`.
+/// `leaf`'s rows (optionally read by keyed lookup `(raw_slot, probe_key_cols)`) hashed on `keys_of`.
 fn build_leaf(
     env: Env<'_>,
     storage: &dyn Storage,
     leaf: &Leaf,
-    keys_of: &[usize],
-    keys: Option<&[&Column]>,
+    keys_of: &[JoinKey],
+    lookup: Option<(usize, &[&Column])>,
     held: &mut Reservation<'_>,
 ) -> Result<Build> {
-    let pos: Vec<usize> = keys_of.iter().map(|&k| leaf.carried_pos(k)).collect();
-    let batches = match keys {
-        Some(cols) => {
+    let batches = match lookup {
+        Some((raw_slot, cols)) => {
             let values = key_values(cols);
             if values.is_empty() {
                 Vec::new()
             } else {
-                leaf.collect(env, storage, Some((keys_of[0], values)), held)?
+                leaf.collect(env, storage, Some((raw_slot, values)), held)?
             }
         }
         None => leaf.collect(env, storage, None, held)?,
     };
     let (cols, len) = concat(batches, &leaf.carried_types());
-    Build::new(&env, cols, len, &pos, held)
+    Build::new(&env, cols, len, keys_of, held)
 }
 
 /// Like [`build_leaf`], returning `Ok(None)` without latching `MemoryBudgetExceeded` if the
@@ -1507,18 +1649,17 @@ fn try_build_leaf(
     env: Env<'_>,
     storage: &dyn Storage,
     leaf: &Leaf,
-    keys_of: &[usize],
-    keys: Option<&[&Column]>,
+    keys_of: &[JoinKey],
+    lookup: Option<(usize, &[&Column])>,
     held: &mut Reservation<'_>,
 ) -> Result<Option<Build>> {
-    let pos: Vec<usize> = keys_of.iter().map(|&k| leaf.carried_pos(k)).collect();
-    let batches = match keys {
-        Some(cols) => {
+    let batches = match lookup {
+        Some((raw_slot, cols)) => {
             let values = key_values(cols);
             if values.is_empty() {
                 Vec::new()
             } else {
-                match leaf.try_collect(env, storage, Some((keys_of[0], values)), held)? {
+                match leaf.try_collect(env, storage, Some((raw_slot, values)), held)? {
                     Some(b) => b,
                     None => return Ok(None),
                 }
@@ -1530,7 +1671,7 @@ fn try_build_leaf(
         },
     };
     let (cols, len) = concat(batches, &leaf.carried_types());
-    Build::try_new(&env, cols, len, &pos, held)
+    Build::try_new(&env, cols, len, keys_of, held)
 }
 
 /// How the first join reads its sides.
@@ -1560,28 +1701,32 @@ fn first_join<'a>(
 ) -> Result<Option<(SourceRows<'a>, Build, bool)>> {
     let kind = step.kind;
     let (leaf0, leaf1) = (leaves[0], leaves[1]);
-    let right_keys = step.build_keys.clone();
-    // The first leaf's slot of each probe key.
-    let left_keys: Vec<usize> = step.probe_keys.iter().map(|&p| leaf0.carried[p]).collect();
+    let probe_left = step.probe_keys.clone();
+    let probe_right: Vec<JoinKey> = step
+        .build_keys
+        .iter()
+        .map(|k| k.to_join_key(leaf1))
+        .collect();
     let (rows0, rows1) = (leaf0.rows(storage).0, leaf1.rows(storage).0);
     let small = |leaf: &Leaf, rows: Option<u64>| {
         !leaf.pushed.is_empty() || rows.is_some_and(|r| r <= KEY_LOOKUP_MAX_KEYS as u64)
     };
-    let first = match (left_keys.as_slice(), right_keys.as_slice()) {
-        ([l], [r]) => {
-            let (lk, rk) = (leaf0.keyed(storage, *l), leaf1.keyed(storage, *r));
+    let (first, drive_slots) = match (step.probe_keys.as_slice(), step.build_keys.as_slice()) {
+        ([JoinKey::Slot(p0)], [BuildKey::Slot(r0)]) => {
+            let l0 = leaf0.carried[*p0];
+            let (lk, rk) = (leaf0.keyed(storage, l0), leaf1.keyed(storage, *r0));
             let (lf, rf) = (!leaf0.pushed.is_empty(), !leaf1.pushed.is_empty());
             // A derived table has no estimate: its first rows tell whether it is small.
             let small0 = small(leaf0, rows0) || leaf0.table.is_none();
             if rk && (!lk || (!rf && lf)) && small0 {
-                First::DriveLeft
+                (First::DriveLeft, Some((*p0, l0, *r0)))
             } else if kind == JoinKind::Inner && lk && (!rk || (!lf && rf)) && small(leaf1, rows1) {
-                First::DriveRight
+                (First::DriveRight, Some((*p0, l0, *r0)))
             } else {
-                First::Normal
+                (First::Normal, None)
             }
         }
-        _ => First::Normal,
+        _ => (First::Normal, None),
     };
     let larger = matches!((rows1, rows0), (Some(x), Some(y)) if x > y);
     let first = if first == First::Normal && kind == JoinKind::Inner && larger {
@@ -1589,36 +1734,35 @@ fn first_join<'a>(
     } else {
         first
     };
-    let probe_left = step.probe_keys.clone();
-    let probe_right: Vec<usize> = right_keys.iter().map(|&r| leaf1.carried_pos(r)).collect();
     let stream = |leaf: &'a Leaf| -> Result<SourceRows<'a>> {
         Ok(SourceRows::Rows(Box::new(leaf.plan().rows(env, storage)?)))
     };
     let build_one = |leaf: &Leaf,
-                     keys_of: &[usize],
-                     keys: Option<&[&Column]>,
+                     keys_of: &[JoinKey],
+                     lookup: Option<(usize, &[&Column])>,
                      held: &mut Reservation<'_>|
      -> Result<Option<Build>> {
         if soft {
-            try_build_leaf(env, storage, leaf, keys_of, keys, held)
+            try_build_leaf(env, storage, leaf, keys_of, lookup, held)
         } else {
-            build_leaf(env, storage, leaf, keys_of, keys, held).map(Some)
+            build_leaf(env, storage, leaf, keys_of, lookup, held).map(Some)
         }
     };
     let (source, build, swapped) = match first {
         First::Normal => {
-            let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+            let Some(b) = build_one(leaf1, &probe_right, None, held)? else {
                 return Ok(None);
             };
             (stream(leaf0)?, b, false)
         }
         First::Swapped => {
-            let Some(b) = build_one(leaf0, &left_keys, None, held)? else {
+            let Some(b) = build_one(leaf0, &probe_left, None, held)? else {
                 return Ok(None);
             };
             (stream(leaf1)?, b, true)
         }
         First::DriveLeft if leaf0.table.is_none() => {
+            let (p0, _, r0) = drive_slots.expect("DriveLeft has slot keys");
             let Some(collected) =
                 collect_upto(leaf0, env, storage, KEY_LOOKUP_MAX_KEYS, held, soft)?
             else {
@@ -1626,15 +1770,15 @@ fn first_join<'a>(
             };
             match collected {
                 (buf, None) => {
-                    let key_cols: Vec<&Column> =
-                        buf.iter().map(|b| &b.columns()[probe_left[0]]).collect();
-                    let Some(b) = build_one(leaf1, &right_keys, Some(&key_cols), held)? else {
+                    let key_cols: Vec<&Column> = buf.iter().map(|b| &b.columns()[p0]).collect();
+                    let Some(b) = build_one(leaf1, &probe_right, Some((r0, &key_cols)), held)?
+                    else {
                         return Ok(None);
                     };
                     (SourceRows::Batches(buf.into_iter()), b, false)
                 }
                 (buf, Some(rest)) => {
-                    let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                    let Some(b) = build_one(leaf1, &probe_right, None, held)? else {
                         return Ok(None);
                     };
                     (
@@ -1646,6 +1790,7 @@ fn first_join<'a>(
             }
         }
         First::DriveLeft => {
+            let (p0, _, r0) = drive_slots.expect("DriveLeft has slot keys");
             let buf = if soft {
                 let Some(b) = leaf0.try_collect(env, storage, None, held)? else {
                     return Ok(None);
@@ -1656,9 +1801,8 @@ fn first_join<'a>(
             };
             let rows: usize = buf.iter().map(ResultBatch::len).sum();
             if rows <= KEY_LOOKUP_MAX_KEYS {
-                let key_cols: Vec<&Column> =
-                    buf.iter().map(|b| &b.columns()[probe_left[0]]).collect();
-                let Some(b) = build_one(leaf1, &right_keys, Some(&key_cols), held)? else {
+                let key_cols: Vec<&Column> = buf.iter().map(|b| &b.columns()[p0]).collect();
+                let Some(b) = build_one(leaf1, &probe_right, Some((r0, &key_cols)), held)? else {
                     return Ok(None);
                 };
                 (SourceRows::Batches(buf.into_iter()), b, false)
@@ -1674,25 +1818,25 @@ fn first_join<'a>(
                 };
                 (stream(leaf1)?, b, true)
             } else {
-                let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+                let Some(b) = build_one(leaf1, &probe_right, None, held)? else {
                     return Ok(None);
                 };
                 (SourceRows::Batches(buf.into_iter()), b, false)
             }
         }
         First::DriveRight => {
-            let Some(b) = build_one(leaf1, &right_keys, None, held)? else {
+            let (_, l0, r0) = drive_slots.expect("DriveRight has slot keys");
+            let r_pos = leaf1.carried_pos(r0);
+            let Some(b) = build_one(leaf1, &probe_right, None, held)? else {
                 return Ok(None);
             };
             if b.len <= KEY_LOOKUP_MAX_KEYS {
-                let values = key_values(&[&b.cols[probe_right[0]]]);
+                let values = key_values(&[&b.cols[r_pos]]);
                 if values.is_empty() {
                     // An inner join: no key, no row.
                     (SourceRows::Empty, b, false)
                 } else {
-                    let rows = leaf0
-                        .plan()
-                        .rows_keyed(env, storage, left_keys[0], values)?;
+                    let rows = leaf0.plan().rows_keyed(env, storage, l0, values)?;
                     (SourceRows::Rows(Box::new(rows)), b, false)
                 }
             } else {
@@ -1879,16 +2023,24 @@ impl Joined<'_> {
             let (cols, _) = concat(read_batches, &leaves[0].carried_types());
             let mut batches = vec![ResultBatch::new(cols)];
             for (j, step) in self.steps.iter().enumerate() {
-                let keys: Vec<&Column> = batches
+                let JoinKey::Slot(p0) = step.probe_keys[0] else {
+                    unreachable!("window_keys requires slot probe key");
+                };
+                let BuildKey::Slot(b0) = step.build_keys[0] else {
+                    unreachable!("window_keys requires slot build key");
+                };
+                let keys: Vec<&Column> = batches.iter().map(|b| &b.columns()[p0]).collect();
+                let build_keys: Vec<JoinKey> = step
+                    .build_keys
                     .iter()
-                    .map(|b| &b.columns()[step.probe_keys[0]])
+                    .map(|k| k.to_join_key(&leaves[j + 1]))
                     .collect();
                 let build = build_leaf(
                     env,
                     storage,
                     &leaves[j + 1],
-                    &step.build_keys,
-                    Some(&keys),
+                    &build_keys,
+                    Some((b0, &keys)),
                     &mut held,
                 )?;
                 let h = Hashed {
@@ -1951,14 +2103,14 @@ fn null_build_batch(probe: ResultBatch, build_types: &[DataType]) -> ResultBatch
     ResultBatch::new(cols)
 }
 
-fn extract_key_non_null(row: &[Value], key_pos: &[usize], out: &mut Vec<Value>) -> bool {
+fn extract_batch_key_non_null(key_cols: &[&Column], row: usize, out: &mut Vec<Value>) -> bool {
     out.clear();
-    for &p in key_pos {
-        let v = &row[p];
-        if *v == Value::Null {
+    for col in key_cols {
+        let v = col.get(row);
+        if v == Value::Null {
             return false;
         }
-        out.push(v.clone());
+        out.push(v);
     }
     true
 }
@@ -2046,7 +2198,7 @@ struct SpilledJoinState<'a> {
     step: Step,
     probe_types: Vec<DataType>,
     build_types: Vec<DataType>,
-    build_key_pos: Vec<usize>,
+    build_key_pos: Vec<JoinKey>,
     /// `(build_sf, probe_sf, depth)` — `build_sf == None` means emit `probe_sf` unmatched
     /// (for `LEFT`/`ANTI` null-key probe rows or empty-build partitions).
     pending: Vec<(Option<rizzdb_txn::SpillFile>, rizzdb_txn::SpillFile, usize)>,
@@ -2106,7 +2258,7 @@ impl<'a> GraceJoinStep<'a> {
         probe_types: Vec<DataType>,
         build_leaf_ref: &'a Leaf,
         build_types: Vec<DataType>,
-        build_key_pos: Vec<usize>,
+        build_key_pos: Vec<JoinKey>,
         step: Step,
     ) -> Result<Self> {
         // First try keeping this step's build side in memory (e.g. a small dimension table
@@ -2116,7 +2268,7 @@ impl<'a> GraceJoinStep<'a> {
             env,
             storage,
             build_leaf_ref,
-            &step.build_keys,
+            &build_key_pos,
             None,
             &mut held,
         )? {
@@ -2210,11 +2362,13 @@ impl<'a> GraceJoinStep<'a> {
             for batch in build_leaf_ref.plan().rows(env, storage)? {
                 env.rc.check_cancel()?;
                 let batch = batch?;
+                let key_cols = eval_join_keys(&build_key_pos, &batch, &env)?;
+                let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
                 for i in 0..batch.len() {
-                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                    if !extract_key_non_null(&row, &build_key_pos, &mut key_buf) {
+                    if !extract_batch_key_non_null(&key_refs, i, &mut key_buf) {
                         continue;
                     }
+                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
                     let p = crate::spill::partition_of(&key_buf, 0, pcount);
                     build_parts[p].append_row(&row)?;
                 }
@@ -2228,9 +2382,11 @@ impl<'a> GraceJoinStep<'a> {
             for batch in &mut probe_iter {
                 env.rc.check_cancel()?;
                 let batch = batch?;
+                let key_cols = eval_join_keys(&step.probe_keys, &batch, &env)?;
+                let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
                 for i in 0..batch.len() {
                     let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                    if !extract_key_non_null(&row, &step.probe_keys, &mut key_buf) {
+                    if !extract_batch_key_non_null(&key_refs, i, &mut key_buf) {
                         if keep_unmatched {
                             null_probe.append_row(&row)?;
                         }
@@ -2379,11 +2535,19 @@ impl<'a> SpilledJoinState<'a> {
                 let mut key_buf = Vec::with_capacity(self.build_key_pos.len());
                 {
                     let mut br = bsf.into_reader()?;
-                    while let Some(row) = br.next_row()? {
+                    while let Some(batch) =
+                        read_owned_spill_batch(&mut br, &self.build_types, select::OUT_BATCH_ROWS)?
+                    {
                         self.env.rc.check_cancel()?;
-                        if extract_key_non_null(&row, &self.build_key_pos, &mut key_buf) {
-                            let p = crate::spill::partition_of(&key_buf, seed, pcount);
-                            bparts[p].append_row(&row)?;
+                        let key_cols = eval_join_keys(&self.build_key_pos, &batch, &self.env)?;
+                        let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
+                        for i in 0..batch.len() {
+                            if extract_batch_key_non_null(&key_refs, i, &mut key_buf) {
+                                let row: Vec<Value> =
+                                    batch.columns().iter().map(|c| c.get(i)).collect();
+                                let p = crate::spill::partition_of(&key_buf, seed, pcount);
+                                bparts[p].append_row(&row)?;
+                            }
                         }
                     }
                 }
@@ -2392,11 +2556,19 @@ impl<'a> SpilledJoinState<'a> {
                 }
                 {
                     let mut pr = psf.into_reader()?;
-                    while let Some(row) = pr.next_row()? {
+                    while let Some(batch) =
+                        read_owned_spill_batch(&mut pr, &self.probe_types, select::OUT_BATCH_ROWS)?
+                    {
                         self.env.rc.check_cancel()?;
-                        if extract_key_non_null(&row, &self.step.probe_keys, &mut key_buf) {
-                            let p = crate::spill::partition_of(&key_buf, seed, pcount);
-                            pparts[p].append_row(&row)?;
+                        let key_cols = eval_join_keys(&self.step.probe_keys, &batch, &self.env)?;
+                        let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
+                        for i in 0..batch.len() {
+                            if extract_batch_key_non_null(&key_refs, i, &mut key_buf) {
+                                let row: Vec<Value> =
+                                    batch.columns().iter().map(|c| c.get(i)).collect();
+                                let p = crate::spill::partition_of(&key_buf, seed, pcount);
+                                pparts[p].append_row(&row)?;
+                            }
                         }
                     }
                 }
@@ -2542,7 +2714,7 @@ impl<'a> SpilledJoinState<'a> {
 fn load_next_bnl_chunk<'a>(
     env: &Env<'a>,
     build_types: &[DataType],
-    build_key_pos: &[usize],
+    build_key_pos: &[JoinKey],
     bnl: &mut ChunkedBnlPart<'a>,
 ) -> Result<bool> {
     bnl.chunk = None;
@@ -2608,7 +2780,7 @@ fn next_bnl_batch<'a>(
     step: &Step,
     probe_types: &[DataType],
     build_types: &[DataType],
-    build_key_pos: &[usize],
+    build_key_pos: &[JoinKey],
     bnl: &mut ChunkedBnlPart<'a>,
 ) -> Result<Option<ResultBatch>> {
     loop {
@@ -2691,7 +2863,8 @@ fn next_bnl_batch<'a>(
         // `LEFT`, `SEMI`, `ANTI` across multiple build chunks: find matching pairs for this
         // sub-range of `pb`, filter by `step.residual`, update `bnl.matched`, and emit matched
         // pairs (`LEFT`) or first-time matching probe rows (`SEMI`).
-        let keys: Vec<&Column> = step.probe_keys.iter().map(|&p| &pb.columns()[p]).collect();
+        let key_cols = eval_join_keys(&step.probe_keys, pb, env)?;
+        let keys: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
         let mut prober = Prober::new(&hashed.build.table, keys);
         let mut pi: Vec<usize> = Vec::new();
         let mut bi: Vec<usize> = Vec::new();
