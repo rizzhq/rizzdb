@@ -1331,7 +1331,99 @@ impl Statement {
     }
 }
 
-/// Evaluates `ctes` to fixpoint under PostgreSQL `WITH RECURSIVE` semantics, charging working and
+const RECURSIVE_CTE_COALESCE_ROWS: usize = 1024;
+
+fn cte_batch_overhead(cols: &[Column]) -> usize {
+    std::mem::size_of::<ResultBatch>()
+        + cols
+            .len()
+            .saturating_mul(std::mem::size_of::<Column>() + 64)
+}
+
+/// Coalesces small recursive-CTE batches into `RECURSIVE_CTE_COALESCE_ROWS`-row chunks so
+/// single-row recursive steps do not accumulate hundreds of thousands of `ResultBatch` headers.
+struct CoalescedBatches {
+    batches: Vec<ResultBatch>,
+    pending: Option<Vec<Column>>,
+    pending_len: usize,
+}
+
+impl CoalescedBatches {
+    fn new() -> Self {
+        Self {
+            batches: Vec::new(),
+            pending: None,
+            pending_len: 0,
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if let Some(cols) = self.pending.take()
+            && self.pending_len > 0
+        {
+            self.batches.push(ResultBatch::new(cols));
+        }
+        self.pending_len = 0;
+    }
+
+    fn push(
+        &mut self,
+        b: &ResultBatch,
+        held: &mut rizzdb_core::ctx::Reservation<'_>,
+    ) -> Result<()> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        let data_bytes = rizzdb_core::query_memory::columns_bytes(b.columns(), b.len());
+        if b.len() >= RECURSIVE_CTE_COALESCE_ROWS {
+            self.flush_pending();
+            held.grow(data_bytes.saturating_add(cte_batch_overhead(b.columns())))?;
+            self.batches.push(b.clone());
+            return Ok(());
+        }
+        let schema_matches = self.pending.as_ref().is_some_and(|cols| {
+            cols.len() == b.columns().len()
+                && cols
+                    .iter()
+                    .zip(b.columns())
+                    .all(|(a, x)| a.data_type() == x.data_type())
+        });
+        if !schema_matches
+            || (self.pending_len > 0
+                && self.pending_len.saturating_add(b.len()) > RECURSIVE_CTE_COALESCE_ROWS)
+        {
+            self.flush_pending();
+        }
+        if self.pending.is_none() {
+            held.grow(data_bytes.saturating_add(cte_batch_overhead(b.columns())))?;
+            self.pending = Some(
+                b.columns()
+                    .iter()
+                    .map(|c| Column::empty(c.data_type()))
+                    .collect(),
+            );
+        } else {
+            held.grow(data_bytes)?;
+        }
+        if let Some(cols) = self.pending.as_mut() {
+            for (dst, src) in cols.iter_mut().zip(b.columns()) {
+                dst.append(src, 0..b.len());
+            }
+            self.pending_len += b.len();
+        }
+        if self.pending_len >= RECURSIVE_CTE_COALESCE_ROWS {
+            self.flush_pending();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<ResultBatch> {
+        self.flush_pending();
+        self.batches
+    }
+}
+
+/// Evaluates a list of recursive CTEs in declaration order via semi-naive fixpoint, charging
 /// total table memory to `env.rc` and checking cancellation on every iteration/batch.
 #[allow(clippy::type_complexity)]
 fn eval_recursive_ctes<'a>(
@@ -1351,7 +1443,8 @@ fn eval_recursive_ctes<'a>(
         let collect_step = |stmt: &Statement,
                             step_env: Env<'_>,
                             seen: &mut std::collections::HashSet<Vec<rizzdb_core::SqlSetKey>>,
-                            held: &mut rizzdb_core::ctx::Reservation<'_>|
+                            seen_held: &mut rizzdb_core::ctx::Reservation<'_>,
+                            step_held: &mut rizzdb_core::ctx::Reservation<'_>|
          -> Result<Vec<ResultBatch>> {
             let mut out = Vec::new();
             stmt.for_each(step_env, storage, &mut |b| {
@@ -1375,7 +1468,7 @@ fn eval_recursive_ctes<'a>(
                                 .map(|k| rizzdb_core::query_memory::value_bytes(&k.0))
                                 .sum::<usize>()
                                 .saturating_add(64);
-                            held.grow(bytes)?;
+                            seen_held.grow(bytes)?;
                             seen.insert(key);
                             keep.push(r);
                         }
@@ -1386,22 +1479,32 @@ fn eval_recursive_ctes<'a>(
                     let cols: Vec<Column> = b.columns().iter().map(|c| c.gather(&keep)).collect();
                     ResultBatch::new(cols)
                 };
-                held.grow(rizzdb_core::query_memory::columns_bytes(
-                    kept.columns(),
-                    kept.len(),
-                ))?;
+                step_held.grow(
+                    rizzdb_core::query_memory::columns_bytes(kept.columns(), kept.len())
+                        .saturating_add(cte_batch_overhead(kept.columns())),
+                )?;
                 out.push(kept);
                 Ok(true)
             })?;
             Ok(out)
         };
 
+        let mut total = CoalescedBatches::new();
         let anchor_env = Env {
             cte_tables: Some(&tables),
             ..env
         };
-        let mut working = collect_step(&rc.anchor, anchor_env, &mut seen, &mut held)?;
-        let mut total = working.clone();
+        let mut working_held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let mut working = collect_step(
+            &rc.anchor,
+            anchor_env,
+            &mut seen,
+            &mut held,
+            &mut working_held,
+        )?;
+        for b in &working {
+            total.push(b, &mut held)?;
+        }
         while working.iter().any(|b| !b.is_empty()) {
             env.rc.check_cancel()?;
             tables.insert(rc.name.clone(), std::sync::Arc::new(working));
@@ -1409,11 +1512,18 @@ fn eval_recursive_ctes<'a>(
                 cte_tables: Some(&tables),
                 ..env
             };
-            let next_working = collect_step(&rc.step, step_env, &mut seen, &mut held)?;
-            total.extend(next_working.iter().cloned());
+            let mut next_held = rizzdb_core::ctx::Reservation::new(env.rc);
+            let next_working =
+                collect_step(&rc.step, step_env, &mut seen, &mut held, &mut next_held)?;
+            for b in &next_working {
+                total.push(b, &mut held)?;
+            }
             working = next_working;
+            working_held = next_held;
         }
-        tables.insert(rc.name.clone(), std::sync::Arc::new(total));
+        drop(working);
+        drop(working_held);
+        tables.insert(rc.name.clone(), std::sync::Arc::new(total.finish()));
     }
     Ok((tables, held))
 }
