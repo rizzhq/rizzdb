@@ -4301,7 +4301,14 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
         .unwrap();
         db.checkpoint().unwrap();
 
-        let handle = Server::start(db, ServerConfig::default()).unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap();
         let mut c = PgClient::connect(handle.local_addr(), false);
         let denied = c.query("VERIFY DATABASE");
         assert!(
@@ -4323,6 +4330,7 @@ fn pgwire_verify_and_cli_and_scrub_metrics() {
         assert!(metrics.to_json().contains("\"scrub\":{"));
 
         let cfg = ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
             allow_maintenance: true,
             ..ServerConfig::default()
         };
@@ -4409,6 +4417,7 @@ fn pgwire_sequences_schemas_uuid_timestamptz_copy_and_reopen_durability() {
     {
         let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
         let cfg = ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
             allow_maintenance: true,
             ..ServerConfig::default()
         };
@@ -4556,7 +4565,14 @@ fn pgwire_sequences_schemas_uuid_timestamptz_copy_and_reopen_durability() {
     // and sequence last_value all survived restart cleanly.
     {
         let db = Database::open_with(dir.path(), DatabaseConfig::embedded()).unwrap();
-        let handle = Server::start(db, ServerConfig::default()).unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap();
         let mut c = PgClient::connect(handle.local_addr(), false);
 
         assert_eq!(
