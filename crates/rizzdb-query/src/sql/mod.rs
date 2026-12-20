@@ -282,6 +282,8 @@ impl PreparedSql {
                     | Utility::DropTable { .. }
                     | Utility::DropIndex { .. }
                     | Utility::AlterTable { .. }
+                    | Utility::CreateView(_)
+                    | Utility::DropView { .. }
             )
         )
     }
@@ -300,6 +302,8 @@ impl PreparedSql {
                 Utility::DropTable { .. } => "DROP TABLE",
                 Utility::DropIndex { .. } => "DROP INDEX",
                 Utility::AlterTable { .. } => "ALTER TABLE",
+                Utility::CreateView(_) => "CREATE VIEW",
+                Utility::DropView { .. } => "DROP VIEW",
                 Utility::Truncate { .. } => "TRUNCATE TABLE",
                 Utility::Checkpoint => "CHECKPOINT",
                 Utility::CompactTable { .. } => "COMPACT TABLE",

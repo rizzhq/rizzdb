@@ -2,7 +2,6 @@
 -- Verifies multi-way joins, correlated subqueries, GROUP BY, HAVING, ORDER BY, CASE, and
 -- DECIMAL(12,2) precision across both row and column storage against live PostgreSQL.
 
--- @skip[planned:ISS-hxbe]: TPC-H queries requiring CREATE VIEW (Q15)
 -- @skip[planned:ISS-bkqg]: TPC-H date INTERVAL arithmetic (DATE '1998-12-01' - INTERVAL '90' DAY rewritten to exact literal date bounds)
 
 DROP TABLE IF EXISTS tpch_lineitem;
@@ -277,6 +276,29 @@ FROM tpch_lineitem l
 INNER JOIN tpch_part p ON l.l_partkey = p.p_partkey
 WHERE l.l_shipdate >= DATE '1995-03-01'
   AND l.l_shipdate < DATE '1995-04-01';
+
+-- TPC-H Q15: Top Supplier (CREATE VIEW, scalar MAX subquery over view, DROP VIEW)
+CREATE VIEW tpch_revenue0 (supplier_no, total_revenue) AS
+    SELECT
+        l_suppkey,
+        SUM(l_extendedprice * (1 - l_discount))
+    FROM tpch_lineitem
+    WHERE l_shipdate >= DATE '1995-01-01'
+      AND l_shipdate < DATE '1996-01-01'
+    GROUP BY l_suppkey;
+
+SELECT
+    s.s_suppkey,
+    s.s_name,
+    r.total_revenue
+FROM tpch_supplier s
+INNER JOIN tpch_revenue0 r ON s.s_suppkey = r.supplier_no
+WHERE r.total_revenue = (
+    SELECT MAX(total_revenue) FROM tpch_revenue0
+)
+ORDER BY s.s_suppkey;
+
+DROP VIEW tpch_revenue0;
 
 -- TPC-H Q17: Small-Quantity-Order Revenue (correlated scalar AVG subquery in WHERE)
 SELECT

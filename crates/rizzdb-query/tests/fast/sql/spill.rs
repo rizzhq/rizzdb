@@ -601,3 +601,40 @@ fn wide_row_sort_and_join_stream_bounded_batches_under_tight_pool() {
     );
     assert_no_query_spill_files(&vfs, join_sql);
 }
+
+#[test]
+fn recursive_cte_respects_memory_budget_and_cancellation() {
+    let vfs = Arc::new(SimVfs::new(0x9ec7));
+    let engine = Engine::create(vfs, EngineConfig::default()).expect("create engine");
+
+    // Unbounded recursive CTE hits the MemoryManager budget cleanly without leaking reservations.
+    let pool = Arc::new(QueryMemoryPool::new(64 * 1024));
+    let prep = prepare_sql(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r",
+    )
+    .unwrap();
+    let st = Arc::new(Statement::new().metered(Some(&pool)));
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("unbounded recursive CTE should hit memory limit");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded, got {err:?}"
+    );
+    assert_eq!(pool.used(), 0, "recursive CTE leaked memory reservation");
+
+    // Pre-cancelled statement aborts immediately inside the fixpoint loop.
+    let cancel = Arc::new(AtomicBool::new(true));
+    let st_cancel = Arc::new(Statement::new().with_cancel_flag(cancel));
+    let ro = engine.begin_read_only();
+    let err = st_cancel
+        .run(&ro, || prep.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("cancelled recursive CTE should abort");
+    drop(ro);
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+}

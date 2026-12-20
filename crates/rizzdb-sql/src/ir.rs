@@ -49,6 +49,27 @@ impl std::fmt::Display for JoinKind {
     }
 }
 
+/// Set-operation kind combining two `SELECT` branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    /// `UNION [ALL]`.
+    Union,
+    /// `INTERSECT [ALL]`.
+    Intersect,
+    /// `EXCEPT [ALL]`.
+    Except,
+}
+
+impl std::fmt::Display for SetOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Union => f.write_str("UNION"),
+            Self::Intersect => f.write_str("INTERSECT"),
+            Self::Except => f.write_str("EXCEPT"),
+        }
+    }
+}
+
 /// Logical scope identifier allocated monotonically by [`SqlBinder`] within a bound query tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ScopeId(pub u32);
@@ -1155,13 +1176,30 @@ pub struct BoundOrderItem {
     pub order: Order,
 }
 
-/// One bound `UNION [ALL]` branch.
+/// One bound `UNION | INTERSECT | EXCEPT [ALL]` branch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundUnionBranch {
-    /// `true` for `UNION ALL`, `false` for `UNION`.
+    /// Set operator (`Union`, `Intersect`, or `Except`).
+    pub op: SetOp,
+    /// `true` for `ALL`, `false` for `DISTINCT`.
     pub all: bool,
     /// Bound branch query.
     pub select: BoundSelect,
+}
+
+/// One bound `WITH [RECURSIVE]` Common Table Expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundCte {
+    /// CTE name in scope.
+    pub name: String,
+    /// `true` when this CTE is self-referencing under `WITH RECURSIVE`.
+    pub recursive: bool,
+    /// For recursive CTEs: `true` for `UNION ALL`, `false` for `UNION`.
+    pub union_all: bool,
+    /// CTE query (or non-recursive anchor term when `recursive == true`).
+    pub query: BoundSelect,
+    /// Recursive step term (present iff `recursive == true`).
+    pub recursive_term: Option<BoundSelect>,
 }
 
 /// A bound row-locking target on a [`BoundSelect`] (`ADR-0082`).
@@ -1183,8 +1221,8 @@ pub struct BoundRowLock {
 pub struct BoundSelect {
     /// Scope frame for this query's `FROM` / `JOIN` input columns (`SlotId(0..N)`).
     pub input_scope: BindScope,
-    /// Bound `WITH` CTEs in definition order (`(name, bound_select)`).
-    pub ctes: Vec<(String, BoundSelect)>,
+    /// Bound `WITH` CTEs in definition order.
+    pub ctes: Vec<BoundCte>,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
     /// Optional base `FROM` relation (`None` for `SELECT` without `FROM`).
@@ -1242,6 +1280,7 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     scope_stack: Vec<BindScope>,
     cte_schemas: HashMap<String, std::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
+    view_stack: Vec<String>,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -1255,6 +1294,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             scope_stack: Vec::new(),
             cte_schemas: HashMap::new(),
             outer_ref_stack: Vec::new(),
+            view_stack: Vec::new(),
         }
     }
 
@@ -1439,17 +1479,135 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let result = (|| -> Result<BoundSelect> {
             let mut bound_ctes = Vec::with_capacity(select.ctes.len());
             for cte in &select.ctes {
-                let bound_cte = self.bind_select(&cte.query, params)?;
-                let mut cols = bound_cte.output_schema.clone();
-                if let Some(rename) = &cte.columns {
-                    check_alias_count(&cte.name, cols.len(), rename.len())?;
-                    for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
-                        dst.0 = new_name.clone();
+                if select.recursive && select_references_table(&cte.query, &cte.name) {
+                    let Some(rec_idx) = cte
+                        .query
+                        .unions
+                        .iter()
+                        .position(|(_, _, b)| select_references_table(b, &cte.name))
+                    else {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                                cte.name
+                            ),
+                        });
+                    };
+                    let (rec_op, union_all, _) = &cte.query.unions[rec_idx];
+                    if *rec_op != SetOp::Union {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                                cte.name
+                            ),
+                        });
                     }
+                    let mut anchor = cte.query.clone();
+                    let mut tail = anchor.unions.split_off(rec_idx);
+                    anchor.order_by.clear();
+                    anchor.limit = None;
+                    anchor.offset = None;
+                    anchor.limit_expr = None;
+                    anchor.offset_expr = None;
+                    if select_references_table(&anchor, &cte.name) {
+                        return Err(Error::InvalidQuery {
+                            message: format!(
+                                "recursive reference to query \"{}\" must not appear within its non-recursive term",
+                                cte.name
+                            ),
+                        });
+                    }
+                    let (_, _, mut rec_step) = tail.remove(0);
+                    if !tail.is_empty() {
+                        if tail.iter().any(|(op, _, _)| *op != SetOp::Union) {
+                            return Err(Error::InvalidQuery {
+                                message: format!(
+                                    "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                                    cte.name
+                                ),
+                            });
+                        }
+                        rec_step.unions.extend(tail);
+                    }
+                    let mut bound_anchor = self.bind_select(&anchor, params)?;
+                    let mut cols = bound_anchor.output_schema.clone();
+                    if let Some(rename) = &cte.columns {
+                        check_alias_count(&cte.name, cols.len(), rename.len())?;
+                        for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                            dst.0 = new_name.clone();
+                        }
+                    }
+                    self.cte_schemas
+                        .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                    let mut bound_step = self.bind_select(&rec_step, params)?;
+                    if bound_step.output_schema.len() != cols.len() {
+                        return Err(Error::InvalidQuery {
+                            message: "each UNION query must have the same number of columns".into(),
+                        });
+                    }
+                    let mut widened = false;
+                    for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
+                        let a_dt = bound_select_typed_col_type(&bound_anchor, col_idx);
+                        let r_dt = bound_select_typed_col_type(&bound_step, col_idx);
+                        let common = match (a_dt, r_dt) {
+                            (Some(a), Some(r)) => {
+                                Some(a.common_type(r).ok_or_else(|| Error::InvalidQuery {
+                                    message: format!(
+                                        "recursive query \"{}\" column {} types {a:?} and {r:?} cannot be matched",
+                                        cte.name,
+                                        col_idx + 1
+                                    ),
+                                })?)
+                            }
+                            (Some(a), None) => Some(a),
+                            (None, Some(r)) => Some(r),
+                            (None, None) => None,
+                        };
+                        if let Some(common) = common {
+                            if *col_dt != common {
+                                *col_dt = common;
+                                widened = true;
+                            }
+                            propagate_union_col_type(&mut bound_anchor, col_idx, common, params)?;
+                            propagate_union_col_type(&mut bound_step, col_idx, common, params)?;
+                        }
+                    }
+                    if widened {
+                        self.cte_schemas
+                            .insert(cte.name.clone(), std::sync::Arc::from(cols.clone()));
+                        bound_step = self.bind_select(&rec_step, params)?;
+                        for (col_idx, (_, col_dt)) in cols.iter().enumerate() {
+                            propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
+                        }
+                    }
+                    bound_anchor.output_schema = cols.clone();
+                    bound_step.output_schema = cols;
+                    bound_ctes.push(BoundCte {
+                        name: cte.name.clone(),
+                        recursive: true,
+                        union_all: *union_all,
+                        query: bound_anchor,
+                        recursive_term: Some(bound_step),
+                    });
+                } else {
+                    let bound_cte = self.bind_select(&cte.query, params)?;
+                    let mut cols = bound_cte.output_schema.clone();
+                    if let Some(rename) = &cte.columns {
+                        check_alias_count(&cte.name, cols.len(), rename.len())?;
+                        for (dst, new_name) in cols.iter_mut().zip(rename.iter()) {
+                            dst.0 = new_name.clone();
+                        }
+                    }
+                    self.cte_schemas
+                        .insert(cte.name.clone(), std::sync::Arc::from(cols));
+                    bound_ctes.push(BoundCte {
+                        name: cte.name.clone(),
+                        recursive: false,
+                        union_all: false,
+                        query: bound_cte,
+                        recursive_term: None,
+                    });
                 }
-                self.cte_schemas
-                    .insert(cte.name.clone(), std::sync::Arc::from(cols));
-                bound_ctes.push((cte.name.clone(), bound_cte));
             }
 
             let check_col_limit = |count: usize| -> Result<()> {
@@ -1754,16 +1912,18 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let limit_expr = bind_count(&select.limit_expr)?;
             let offset_expr = bind_count(&select.offset_expr)?;
 
-            // Bind UNION [ALL] branches outside the left arm's FROM scope (but with same CTEs).
+            // Bind UNION / INTERSECT / EXCEPT [ALL] branches outside the left arm's FROM scope
+            // (but with same CTEs).
             let mut unions = Vec::with_capacity(select.unions.len());
             if !select.unions.is_empty() {
                 let saved_scope = self.scope_stack.pop();
                 let saved_outer = self.outer_ref_stack.pop();
                 let mut branch_res: Result<()> = Ok(());
-                for (all, branch) in &select.unions {
+                for (op, all, branch) in &select.unions {
                     match self.bind_select(branch, params) {
                         Ok(bound_branch) => {
                             unions.push(BoundUnionBranch {
+                                op: *op,
                                 all: *all,
                                 select: bound_branch,
                             });
@@ -2049,6 +2209,51 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         table_id: tid,
                         def,
                         qualifier: qualifier.clone(),
+                    },
+                    cols,
+                    qualifier,
+                ))
+            }
+            Err(Error::UnknownTableName { .. })
+                if let Some(view) = self.catalog.view_def(&tr.name) =>
+            {
+                let key = view.name.to_ascii_lowercase();
+                if self.view_stack.contains(&key) {
+                    return Err(invalid(format!(
+                        "infinite recursion detected in rules for relation {:?}",
+                        view.name
+                    )));
+                }
+                if self.view_stack.len() >= 16 {
+                    return Err(invalid("view nesting depth limit exceeded"));
+                }
+                let view_stmt = crate::parser::parse_select_only(&view.sql)?;
+                // Views bind in an isolated lexical scope: outer CTEs and outer query
+                // columns must never leak into a persisted view definition.
+                let saved_ctes = std::mem::take(&mut self.cte_schemas);
+                let saved_scopes = std::mem::take(&mut self.scope_stack);
+                self.view_stack.push(key);
+                let bound_res = self.bind_select(&view_stmt, &mut []);
+                self.view_stack.pop();
+                self.scope_stack = saved_scopes;
+                self.cte_schemas = saved_ctes;
+                let mut bound = bound_res?;
+                let mut cols = bound.output_schema.clone();
+                if !view.columns.is_empty() && view.columns.len() == cols.len() {
+                    for (dst, (vname, _)) in cols.iter_mut().zip(&view.columns) {
+                        dst.0.clone_from(vname);
+                    }
+                    bound.output_schema = cols.clone();
+                    for (proj, (vname, _)) in bound.projections.iter_mut().zip(&view.columns) {
+                        proj.name.clone_from(vname);
+                    }
+                }
+                apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+                Ok((
+                    BoundFrom::Subquery {
+                        query: Box::new(bound),
+                        qualifier: qualifier.clone(),
+                        columns: cols.clone(),
                     },
                     cols,
                     qualifier,
@@ -3002,5 +3207,117 @@ fn cast_target_col_name(target: &CastTarget) -> &'static str {
             Some(rizzdb_core::ColumnTypeBound::Char(_)) => "bpchar",
             None => data_type.pg_short_name(),
         },
+    }
+}
+
+/// Whether `select` references a table or CTE named `target` anywhere inside its `FROM`, `JOIN`,
+/// set-operation branches, nested CTEs, or expression subqueries.
+fn select_references_table(select: &SelectStmt, target: &str) -> bool {
+    // A nested CTE with the same name shadows `target` inside this query.
+    if select
+        .ctes
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(target))
+    {
+        return false;
+    }
+    if select
+        .ctes
+        .iter()
+        .any(|c| select_references_table(&c.query, target))
+    {
+        return true;
+    }
+    if select
+        .from
+        .as_ref()
+        .is_some_and(|tr| table_ref_references_table(tr, target))
+    {
+        return true;
+    }
+    if select
+        .joins
+        .iter()
+        .any(|j| table_ref_references_table(&j.table, target))
+    {
+        return true;
+    }
+    if select
+        .joins
+        .iter()
+        .filter_map(|j| j.on.as_ref())
+        .any(|e| expr_references_table(e, target))
+    {
+        return true;
+    }
+    if select.items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_references_table(expr, target),
+        SelectItem::Wildcard
+        | SelectItem::QualifiedWildcard(_)
+        | SelectItem::Column { .. }
+        | SelectItem::Agg { .. } => false,
+    }) {
+        return true;
+    }
+    if select
+        .filter
+        .as_ref()
+        .is_some_and(|e| expr_references_table(e, target))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, target))
+        || select
+            .group_by
+            .iter()
+            .any(|e| expr_references_table(e, target))
+        || select
+            .limit_expr
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, target))
+        || select
+            .offset_expr
+            .as_ref()
+            .is_some_and(|e| expr_references_table(e, target))
+        || select.order_by.iter().any(|o| match &o.target {
+            OrderTarget::Expr(e) => expr_references_table(e, target),
+            OrderTarget::Col(_) | OrderTarget::Ordinal(_) | OrderTarget::Agg { .. } => false,
+        })
+    {
+        return true;
+    }
+    select
+        .unions
+        .iter()
+        .any(|(_, _, b)| select_references_table(b, target))
+}
+
+fn table_ref_references_table(tr: &TableRef, target: &str) -> bool {
+    if let Some(sub) = &tr.subquery {
+        return select_references_table(sub, target);
+    }
+    if let Some((_, args)) = &tr.table_func {
+        return args.iter().any(|a| expr_references_table(a, target));
+    }
+    tr.name.eq_ignore_ascii_case(target)
+}
+
+fn expr_references_table(e: &SqlExpr, target: &str) -> bool {
+    match e {
+        SqlExpr::InSubquery { expr, subquery, .. } => {
+            expr_references_table(expr, target) || select_references_table(subquery, target)
+        }
+        SqlExpr::Exists { subquery, .. }
+        | SqlExpr::ScalarSubquery(subquery)
+        | SqlExpr::ArraySubquery(subquery) => select_references_table(subquery, target),
+        _ => {
+            let mut found = false;
+            e.for_each_child(|c| {
+                if !found && expr_references_table(c, target) {
+                    found = true;
+                }
+            });
+            found
+        }
     }
 }

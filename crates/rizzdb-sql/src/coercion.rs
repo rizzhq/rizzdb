@@ -28,7 +28,28 @@ impl TypeCoercer {
         select.ctes = select
             .ctes
             .into_iter()
-            .map(|(name, cte)| (name, Self::coerce_select(cte)))
+            .map(|mut cte| {
+                cte.query = Self::coerce_select(cte.query);
+                cte.recursive_term = cte.recursive_term.map(Self::coerce_select);
+                if cte.recursive
+                    && let Some(rec) = &mut cte.recursive_term
+                {
+                    let col_common: Vec<Option<DataType>> = cte
+                        .query
+                        .output_schema
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, dt))| {
+                            let a = crate::ir::bound_select_col_type(&cte.query, i).or(Some(*dt));
+                            let r = crate::ir::bound_select_col_type(rec, i);
+                            rizzdb_core::select_common_type_opt([a, r])
+                        })
+                        .collect();
+                    apply_union_target_types(&mut cte.query, &col_common);
+                    apply_union_target_types(rec, &col_common);
+                }
+                cte
+            })
             .collect();
         select.from = select.from.map(Self::coerce_from);
         select.joins = select
@@ -65,6 +86,7 @@ impl TypeCoercer {
             .unions
             .into_iter()
             .map(|ub| BoundUnionBranch {
+                op: ub.op,
                 all: ub.all,
                 select: Self::coerce_select(ub.select),
             })

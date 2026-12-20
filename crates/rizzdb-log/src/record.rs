@@ -54,6 +54,8 @@ impl Record {
                     CatalogChange::IndexFailed { index, reason } => {
                         format!("index {index} failed: {reason}")
                     }
+                    CatalogChange::CreateView(v) => format!("create view {:?}", v.name),
+                    CatalogChange::DropView { name } => format!("drop view {name:?}"),
                     CatalogChange::Batch(ops) => {
                         format!("catalog batch ({} op(s))", ops.len())
                     }
@@ -218,6 +220,13 @@ pub enum CatalogChange {
         table: TableId,
         /// The change.
         change: rizzdb_core::SchemaChange,
+    },
+    /// Create or replace a persisted SQL view (change tag 14, catalog record version 9).
+    CreateView(rizzdb_core::ViewDef),
+    /// Drop a persisted SQL view by name (change tag 15, catalog record version 9).
+    DropView {
+        /// The view name (matched ASCII case-insensitively).
+        name: String,
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL
     /// frame at one `commit_ts` and one `catalog_version` (change tag 12, catalog record version

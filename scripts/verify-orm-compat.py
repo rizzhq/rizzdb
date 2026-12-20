@@ -184,9 +184,6 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         )
         # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:ISS-XXXX`).
         deselect_reasons: dict[str, str] = {
-            "test_limit_offset_in_unions_from_alias": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
-            "test_limit_offset_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch LIMIT/OFFSET)",
-            "test_order_by_selectable_in_unions": "planned:ISS-2e9h (parenthesized UNION branch ORDER BY)",
             "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
             "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
         }

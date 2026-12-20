@@ -36,6 +36,17 @@ pub enum Utility {
         /// The table.
         table: String,
     },
+    /// `CREATE [OR REPLACE] VIEW name [(cols)] AS <select>`.
+    CreateView(CreateView),
+    /// `DROP VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`.
+    DropView {
+        /// View names to drop, in statement order.
+        names: Vec<String>,
+        /// Whether missing views are silently ignored.
+        if_exists: bool,
+        /// Whether dependent views should also be dropped (`CASCADE`).
+        cascade: bool,
+    },
     /// `CHECKPOINT`.
     Checkpoint,
     /// `COMPACT [TABLE] table`.
@@ -43,6 +54,19 @@ pub enum Utility {
         /// The table.
         table: String,
     },
+}
+
+/// `CREATE [OR REPLACE] VIEW`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateView {
+    /// The view name.
+    pub name: String,
+    /// Whether `OR REPLACE` was specified.
+    pub or_replace: bool,
+    /// Optional explicit output column names.
+    pub columns: Option<Vec<String>>,
+    /// The verbatim SQL `SELECT` definition after `AS`.
+    pub query_sql: String,
 }
 
 /// `CREATE TABLE`.

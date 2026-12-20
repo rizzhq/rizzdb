@@ -40,6 +40,8 @@ pub struct DurableMeta {
     pub tables: BTreeMap<TableId, TableMeta>,
     /// Index definitions with their creation timestamps.
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
+    /// Live SQL view definitions keyed by ASCII-lowercased view name.
+    pub views: BTreeMap<String, rizzdb_core::ViewDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -295,6 +297,13 @@ impl DurableMeta {
             CatalogChange::AlterTable { table, change } => {
                 let t = self.tables.get_mut(table).expect("validated table");
                 t.def = altered(&t.def, change, ts, catalog_version);
+            }
+            CatalogChange::CreateView(def) => {
+                self.views
+                    .insert(def.name.to_ascii_lowercase(), def.clone());
+            }
+            CatalogChange::DropView { name } => {
+                self.views.remove(&name.to_ascii_lowercase());
             }
             CatalogChange::Batch(_) => {
                 unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -651,6 +660,18 @@ pub(crate) fn validate_lifecycle(
             }
             if view.lifecycle().index_failed.contains_key(index) {
                 return Err(format!("index {index} build already failed"));
+            }
+            Ok(())
+        }
+        CatalogChange::CreateView(def) => {
+            if def.name.is_empty() || def.sql.trim().is_empty() {
+                return Err("view name and SQL must be non-empty".to_owned());
+            }
+            Ok(())
+        }
+        CatalogChange::DropView { name } => {
+            if name.is_empty() {
+                return Err("view name must be non-empty".to_owned());
             }
             Ok(())
         }

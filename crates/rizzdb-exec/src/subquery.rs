@@ -112,18 +112,38 @@ fn reads_subquery(e: &TypedExpr) -> bool {
 }
 
 /// A `WITH` item in scope: its name, statement and the nesting level of the statement that
-/// defines it.
-type CteScope = Vec<(String, BoundSelect, u16)>;
+/// A `WITH` item in scope: its name, `Some(statement)` when non-recursive (inlined) or `None`
+/// when recursive (kept as `BoundFrom::CteRef`), and the nesting level of the defining statement.
+type CteScope = Vec<(String, Option<BoundSelect>, u16)>;
 
-/// Inlines the `WITH` items of `s`, which sits `level` statements below the top.
+/// Inlines the non-recursive `WITH` items of `s`, which sits `level` statements below the top,
+/// while retaining recursive `WITH RECURSIVE` items on `s.ctes` for fixpoint execution.
 fn inline(s: &mut BoundSelect, scope: &mut CteScope, level: u16) -> bool {
     let depth = scope.len();
-    for (name, mut cte) in std::mem::take(&mut s.ctes) {
-        if !inline(&mut cte, scope, level + 1) {
-            return false;
+    let mut kept_recursive = Vec::new();
+    for mut cte in std::mem::take(&mut s.ctes) {
+        if cte.recursive {
+            if !inline(&mut cte.query, scope, level + 1) {
+                scope.truncate(depth);
+                return false;
+            }
+            scope.push((cte.name.clone(), None, level));
+            if let Some(rec) = &mut cte.recursive_term
+                && !inline(rec, scope, level + 1)
+            {
+                scope.truncate(depth);
+                return false;
+            }
+            kept_recursive.push(cte);
+        } else {
+            if !inline(&mut cte.query, scope, level + 1) {
+                scope.truncate(depth);
+                return false;
+            }
+            scope.push((cte.name, Some(cte.query), level));
         }
-        scope.push((name, cte, level));
     }
+    s.ctes = kept_recursive;
     let mut ok = relation(s.from.as_mut(), scope, level);
     for j in &mut s.joins {
         ok &= relation(Some(&mut j.right), scope, level);
@@ -143,8 +163,12 @@ fn relation(f: Option<&mut BoundFrom>, scope: &mut CteScope, level: u16) -> bool
             qualifier,
             columns,
         }) => {
-            let Some((_, cte, defined)) = scope.iter().rev().find(|(n, _, _)| n == cte_name) else {
+            let Some((_, opt_cte, defined)) = scope.iter().rev().find(|(n, _, _)| n == cte_name)
+            else {
                 return false;
+            };
+            let Some(cte) = opt_cte else {
+                return true;
             };
             let mut query = cte.clone();
             // Read from a statement nested below the one that defines it, the item's reads of
@@ -411,6 +435,15 @@ pub(crate) struct Sub {
     column: DataType,
 }
 
+/// A planned recursive CTE (`WITH RECURSIVE name AS (anchor UNION [ALL] step)`).
+#[derive(Clone, Debug)]
+pub(crate) struct RecursiveCte {
+    name: String,
+    union_all: bool,
+    anchor: Statement,
+    step: Statement,
+}
+
 /// A planned `SELECT`: directly, or once its subqueries' values are known.
 #[derive(Clone, Debug)]
 pub(crate) enum Statement {
@@ -430,6 +463,15 @@ pub(crate) enum Statement {
     CorrelatedLeftJoin(Box<CorrelatedLeftJoin>),
     /// The rows of a table function.
     TableFunc(Box<TableFunc>),
+    /// Reads the current working or materialized table of a recursive CTE from [`Env::cte_tables`].
+    CteScan {
+        name: String,
+    },
+    /// Evaluates one or more `WITH RECURSIVE` CTEs to fixpoint, then executes `body`.
+    WithRecursive {
+        ctes: Vec<RecursiveCte>,
+        body: Box<Statement>,
+    },
 }
 
 /// A table function of the `FROM` list.
@@ -694,6 +736,30 @@ pub(crate) fn check_grouping(s: &BoundSelect) -> Result<()> {
 
 /// Plans `s` (its `WITH` items inlined), or `None` when a shape is not covered.
 pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<Statement> {
+    if !s.ctes.is_empty() {
+        let mut planned_ctes = Vec::with_capacity(s.ctes.len());
+        for cte in &s.ctes {
+            if !cte.recursive {
+                return None;
+            }
+            let anchor = plan(&cte.query, &cte.query.output_schema)?;
+            let rec = cte.recursive_term.as_ref()?;
+            let step = plan(rec, &rec.output_schema)?;
+            planned_ctes.push(RecursiveCte {
+                name: cte.name.clone(),
+                union_all: cte.union_all,
+                anchor,
+                step,
+            });
+        }
+        let mut body = s.clone();
+        body.ctes.clear();
+        let body = plan(&body, columns)?;
+        return Some(Statement::WithRecursive {
+            ctes: planned_ctes,
+            body: Box::new(body),
+        });
+    }
     if plain(s) && !correlated_in(s) {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
@@ -900,6 +966,12 @@ impl Statement {
                     || j.subs.iter().any(|c| c.sub.plan.calls(names))
             }
             Self::TableFunc(f) => f.args.iter().any(|e| crate::select::calls_expr(e, names)),
+            Self::CteScan { .. } => false,
+            Self::WithRecursive { ctes, body } => {
+                ctes.iter()
+                    .any(|c| c.anchor.calls(names) || c.step.calls(names))
+                    || body.calls(names)
+            }
         }
     }
 
@@ -924,7 +996,14 @@ impl Statement {
                     .iter_mut()
                     .for_each(|c| c.sub.plan.number_scans(next));
             }
-            Self::TableFunc(_) => {}
+            Self::TableFunc(_) | Self::CteScan { .. } => {}
+            Self::WithRecursive { ctes, body } => {
+                for c in ctes {
+                    c.anchor.number_scans(next);
+                    c.step.number_scans(next);
+                }
+                body.number_scans(next);
+            }
         }
     }
 
@@ -936,7 +1015,8 @@ impl Statement {
             Self::CorrelatedLeftJoin(j) => {
                 j.left.limit_without_order() || j.right.limit_without_order()
             }
-            Self::TableFunc(_) => false,
+            Self::TableFunc(_) | Self::CteScan { .. } => false,
+            Self::WithRecursive { body, .. } => body.limit_without_order(),
         }
     }
 
@@ -959,7 +1039,12 @@ impl Statement {
                     .chain(j.right.tables())
                     .chain(j.subs.iter().flat_map(|c| c.sub.plan.tables())),
             ),
-            Self::TableFunc(_) => Box::new(std::iter::empty()),
+            Self::TableFunc(_) | Self::CteScan { .. } => Box::new(std::iter::empty()),
+            Self::WithRecursive { ctes, body } => Box::new(
+                ctes.iter()
+                    .flat_map(|c| c.anchor.tables().chain(c.step.tables()))
+                    .chain(body.tables()),
+            ),
         }
     }
 
@@ -979,10 +1064,19 @@ impl Statement {
                 }
                 Ok(())
             }
+            Self::WithRecursive { ctes, body } => {
+                let (tables, _held) = eval_recursive_ctes(ctes, env, storage)?;
+                let body_env = Env {
+                    cte_tables: Some(&tables),
+                    ..env
+                };
+                body.for_each(body_env, storage, f)
+            }
             Self::WithSubqueries { .. }
             | Self::Apply(_)
             | Self::CorrelatedLeftJoin(_)
-            | Self::TableFunc(_) => {
+            | Self::TableFunc(_)
+            | Self::CteScan { .. } => {
                 for b in self.run(env, storage)? {
                     if !f(b?)? {
                         break;
@@ -1009,6 +1103,24 @@ impl Statement {
             Self::TableFunc(f) => {
                 out.push(format!("TableFunction {}", f.name.to_lowercase()));
                 Ok(())
+            }
+            Self::CteScan { name } => {
+                out.push(format!("CTE Scan {name}"));
+                Ok(())
+            }
+            Self::WithRecursive { ctes, body } => {
+                for c in ctes {
+                    out.push(format!(
+                        "RecursiveCTE {} ({})",
+                        c.name,
+                        if c.union_all { "UNION ALL" } else { "UNION" }
+                    ));
+                    out.nest(|out| {
+                        c.anchor.explain(env, storage, None, out)?;
+                        c.step.explain(env, storage, None, out)
+                    })?;
+                }
+                body.explain(env, storage, names, out)
             }
             Self::Apply(a) => {
                 a.input.explain(env, storage, names, out)?;
@@ -1068,6 +1180,37 @@ impl Statement {
             Self::Apply(a) => return a.run(env, storage),
             Self::CorrelatedLeftJoin(j) => return j.run(env, storage),
             Self::TableFunc(f) => return f.run(env),
+            Self::CteScan { name } => {
+                let Some(batches) = env.cte_tables.and_then(|m| m.get(name)).cloned() else {
+                    return Ok(Box::new(std::iter::empty()));
+                };
+                let mut idx = 0usize;
+                return Ok(Box::new(std::iter::from_fn(move || {
+                    let b = batches.get(idx)?.clone();
+                    idx += 1;
+                    Some(Ok(b))
+                })));
+            }
+            Self::WithRecursive { ctes, body } => {
+                let (tables, _cte_held) = eval_recursive_ctes(ctes, env, storage)?;
+                let body_env = Env {
+                    cte_tables: Some(&tables),
+                    ..env
+                };
+                let mut out_held = rizzdb_core::ctx::Reservation::new(env.rc);
+                let mut out = Vec::new();
+                body.for_each(body_env, storage, &mut |b| {
+                    env.rc.check_cancel()?;
+                    out_held.grow(rizzdb_core::query_memory::columns_bytes(
+                        b.columns(),
+                        b.len(),
+                    ))?;
+                    out.push(b);
+                    Ok(true)
+                })?;
+                drop(out_held);
+                return Ok(Box::new(out.into_iter().map(Ok)));
+            }
             Self::WithSubqueries {
                 select,
                 columns,
@@ -1102,6 +1245,93 @@ impl Statement {
         drop(held);
         Ok(Box::new(out.into_iter().map(Ok)))
     }
+}
+
+/// Evaluates `ctes` to fixpoint under PostgreSQL `WITH RECURSIVE` semantics, charging working and
+/// total table memory to `env.rc` and checking cancellation on every iteration/batch.
+#[allow(clippy::type_complexity)]
+fn eval_recursive_ctes<'a>(
+    ctes: &[RecursiveCte],
+    env: Env<'a>,
+    storage: &dyn Storage,
+) -> Result<(
+    HashMap<String, std::sync::Arc<Vec<ResultBatch>>>,
+    rizzdb_core::ctx::Reservation<'a>,
+)> {
+    let mut tables: HashMap<String, std::sync::Arc<Vec<ResultBatch>>> =
+        env.cte_tables.cloned().unwrap_or_default();
+    let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+    for rc in ctes {
+        let mut seen: std::collections::HashSet<Vec<rizzdb_core::SqlSetKey>> =
+            std::collections::HashSet::new();
+        let collect_step = |stmt: &Statement,
+                            step_env: Env<'_>,
+                            seen: &mut std::collections::HashSet<Vec<rizzdb_core::SqlSetKey>>,
+                            held: &mut rizzdb_core::ctx::Reservation<'_>|
+         -> Result<Vec<ResultBatch>> {
+            let mut out = Vec::new();
+            stmt.for_each(step_env, storage, &mut |b| {
+                env.rc.check_cancel()?;
+                if b.is_empty() {
+                    return Ok(true);
+                }
+                let kept = if rc.union_all {
+                    b
+                } else {
+                    let mut keep = Vec::new();
+                    for r in 0..b.len() {
+                        let key: Vec<rizzdb_core::SqlSetKey> = b
+                            .columns()
+                            .iter()
+                            .map(|c| rizzdb_core::SqlSetKey(c.get(r)))
+                            .collect();
+                        if !seen.contains(&key) {
+                            let bytes = key
+                                .iter()
+                                .map(|k| rizzdb_core::query_memory::value_bytes(&k.0))
+                                .sum::<usize>()
+                                .saturating_add(64);
+                            held.grow(bytes)?;
+                            seen.insert(key);
+                            keep.push(r);
+                        }
+                    }
+                    if keep.is_empty() {
+                        return Ok(true);
+                    }
+                    let cols: Vec<Column> = b.columns().iter().map(|c| c.gather(&keep)).collect();
+                    ResultBatch::new(cols)
+                };
+                held.grow(rizzdb_core::query_memory::columns_bytes(
+                    kept.columns(),
+                    kept.len(),
+                ))?;
+                out.push(kept);
+                Ok(true)
+            })?;
+            Ok(out)
+        };
+
+        let anchor_env = Env {
+            cte_tables: Some(&tables),
+            ..env
+        };
+        let mut working = collect_step(&rc.anchor, anchor_env, &mut seen, &mut held)?;
+        let mut total = working.clone();
+        while working.iter().any(|b| !b.is_empty()) {
+            env.rc.check_cancel()?;
+            tables.insert(rc.name.clone(), std::sync::Arc::new(working));
+            let step_env = Env {
+                cte_tables: Some(&tables),
+                ..env
+            };
+            let next_working = collect_step(&rc.step, step_env, &mut seen, &mut held)?;
+            total.extend(next_working.iter().cloned());
+            working = next_working;
+        }
+        tables.insert(rc.name.clone(), std::sync::Arc::new(total));
+    }
+    Ok((tables, held))
 }
 
 /// Whether a clause of `s` holds a subquery that reads `s`'s row.

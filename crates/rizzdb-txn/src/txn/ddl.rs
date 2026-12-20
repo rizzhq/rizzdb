@@ -1095,6 +1095,87 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
+    /// Stages `CREATE [OR REPLACE] VIEW` inside this transaction (`ADR-0060`).
+    pub fn create_view(&mut self, def: rizzdb_core::ViewDef, or_replace: bool) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        if def.name.is_empty() || def.sql.trim().is_empty() {
+            return Err(Error::InvalidQuery {
+                message: "view name and SQL definition must be non-empty".to_owned(),
+            });
+        }
+        if self.table_unguarded(&def.name).is_ok() {
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        if !or_replace && self.view(&def.name).is_some() {
+            return Err(Error::TableExists {
+                name: def.name.clone(),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_view(crate::catalog::ViewEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(def.name.to_ascii_lowercase()),
+            def: Some(Arc::new(def.clone())),
+        });
+        s.ops.push(CatalogChange::CreateView(def));
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Stages `DROP VIEW [IF EXISTS]` inside this transaction (`ADR-0060`).
+    /// Returns `true` if a view was dropped, `false` if `if_exists` was set and no view existed.
+    pub fn drop_view(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+        self.writable()?;
+        self.enter()?;
+        if self.view(name).is_none() {
+            if self.table_unguarded(name).is_ok() {
+                return Err(Error::InvalidQuery {
+                    message: format!("\"{name}\" is not a view"),
+                });
+            }
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(Error::UnknownTableName {
+                name: name.to_owned(),
+            });
+        }
+        let record_undo = !self.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl();
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self.staged_ddl.as_deref_mut().expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_view(crate::catalog::ViewEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            key: Arc::from(name.to_ascii_lowercase()),
+            def: None,
+        });
+        s.ops.push(CatalogChange::DropView {
+            name: name.to_owned(),
+        });
+        if let Some(m) = mark {
+            self.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(true)
+    }
+
     /// Stages metadata-level `TRUNCATE TABLE` inside this transaction (`ADR-0060`): atomically
     /// drops `table` and its live indexes, then creates an empty replacement table with compacted
     /// live columns, preserved constraints/defaults/self-FKs, and recreated non-failed indexes.
@@ -2354,6 +2435,22 @@ impl<'e> Txn<'e> {
                         commit_ts: cat_ts,
                         version: cat_version,
                         def: std::sync::Arc::new(evolved),
+                    });
+                }
+                CatalogChange::CreateView(def) => {
+                    next_snap.catalog.add_view(crate::catalog::ViewEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                        def: Some(std::sync::Arc::new(def.clone())),
+                    });
+                }
+                CatalogChange::DropView { name } => {
+                    next_snap.catalog.add_view(crate::catalog::ViewEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        def: None,
                     });
                 }
                 _ => {}

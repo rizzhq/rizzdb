@@ -33,9 +33,10 @@ pub use decorrelate::{
 pub use describe::{PreparedDescription, agg_output_type};
 pub use grouping::{AggregatePlan, PlanAgg};
 pub use ir::{
-    BindMode, BindScope, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget, BoundProjection,
-    BoundRowLock, BoundSelect, BoundUnionBranch, ColumnBinding, ExprType, JoinKind, JoinedItem,
-    ScopeEntry, ScopeId, SlotId, SqlBinder, TypedExpr, resolve_flat, resolve_named,
+    BindMode, BindScope, BoundCte, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget,
+    BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, ColumnBinding, ExprType,
+    JoinKind, JoinedItem, ScopeEntry, ScopeId, SetOp, SlotId, SqlBinder, TypedExpr, resolve_flat,
+    resolve_named,
 };
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].
@@ -52,6 +53,10 @@ pub trait CatalogLookup {
     fn table_id(&self, name: &str) -> Result<TableId>;
     /// Returns the snapshot's [`TableDef`] for `table`.
     fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>>;
+    /// Returns the snapshot's [`rizzdb_core::ViewDef`] for `name`, if one exists.
+    fn view_def(&self, _name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        None
+    }
 }
 
 /// Folds a list of boolean conjuncts into one `AND` expression (`None` if empty), as a balanced

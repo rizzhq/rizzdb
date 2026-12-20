@@ -80,7 +80,9 @@ fn from_types(f: &BoundFrom) -> Option<Vec<DataType>> {
         BoundFrom::Subquery { query, columns, .. } if query.outer_refs.is_empty() => {
             Some(columns.iter().map(|c| c.1).collect())
         }
-        BoundFrom::TableFunc { columns, .. } => Some(columns.iter().map(|c| c.1).collect()),
+        BoundFrom::TableFunc { columns, .. } | BoundFrom::CteRef { columns, .. } => {
+            Some(columns.iter().map(|c| c.1).collect())
+        }
         _ => None,
     }
 }

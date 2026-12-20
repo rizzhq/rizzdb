@@ -61,6 +61,10 @@ pub const CATALOG_KIND_VERSION_7: u8 = 7;
 /// (`SchemaChange::AddColumnBounded`). Written only when a record carries column type bounds,
 /// keeping v1–v7 records byte-identical.
 pub const CATALOG_KIND_VERSION_8: u8 = 8;
+/// Version 9 of the catalog record kind: adds change tags 14 (`CatalogChange::CreateView`) and
+/// 15 (`CatalogChange::DropView`) to persist SQL views in the WAL and catalog history. Written
+/// only when a record carries view DDL, keeping v1–v8 records byte-identical.
+pub const CATALOG_KIND_VERSION_9: u8 = 9;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -92,6 +96,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_6
                     | CATALOG_KIND_VERSION_7
                     | CATALOG_KIND_VERSION_8
+                    | CATALOG_KIND_VERSION_9
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }
@@ -1655,6 +1660,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            let has_views = catalog_change_has_views(&c.change);
             let has_type_bounds = catalog_change_has_type_bounds(&c.change);
             let is_batch = matches!(&c.change, CatalogChange::Batch(_));
             let with_indexes = matches!(&c.change, CatalogChange::CreateTableWithIndexes { .. });
@@ -1669,7 +1675,9 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            let kind_version = if has_type_bounds {
+            let kind_version = if has_views {
+                CATALOG_KIND_VERSION_9
+            } else if has_type_bounds {
                 CATALOG_KIND_VERSION_8
             } else if is_batch {
                 CATALOG_KIND_VERSION_7
@@ -1702,6 +1710,14 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
     }
     w.into_bytes()
+}
+
+fn catalog_change_has_views(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateView(_) | CatalogChange::DropView { .. } => true,
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_views),
+        _ => false,
+    }
 }
 
 fn catalog_change_has_type_bounds(change: &CatalogChange) -> bool {
@@ -1833,6 +1849,20 @@ fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, kind_versio
             w.u8(10);
             w.u32(index.get());
             w.str(reason);
+        }
+        CatalogChange::CreateView(def) => {
+            w.u8(14);
+            w.str(&def.name);
+            w.str(&def.sql);
+            w.len(def.columns.len());
+            for (col_name, dt) in &def.columns {
+                w.str(col_name);
+                put_data_type(w, *dt);
+            }
+        }
+        CatalogChange::DropView { name } => {
+            w.u8(15);
+            w.str(name);
         }
         CatalogChange::Batch(_) => {
             unreachable!("nested CatalogChange::Batch is not encodable")
@@ -1987,6 +2017,36 @@ fn get_single_catalog_change(
                     type_bound,
                 },
             })
+        }
+        14 => {
+            if kind_version < CATALOG_KIND_VERSION_9 {
+                return Err(format!(
+                    "CreateView requires catalog record version {CATALOG_KIND_VERSION_9}"
+                ));
+            }
+            let name = r.str()?;
+            let sql = r.str()?;
+            let n_cols = r.count(5)?;
+            let mut columns = Vec::with_capacity(n_cols);
+            for _ in 0..n_cols {
+                let col_name = r.str()?;
+                let dt = get_data_type(r)?;
+                columns.push((col_name, dt));
+            }
+            Ok(CatalogChange::CreateView(rizzdb_core::ViewDef {
+                name,
+                sql,
+                columns,
+            }))
+        }
+        15 => {
+            if kind_version < CATALOG_KIND_VERSION_9 {
+                return Err(format!(
+                    "DropView requires catalog record version {CATALOG_KIND_VERSION_9}"
+                ));
+            }
+            let name = r.str()?;
+            Ok(CatalogChange::DropView { name })
         }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
@@ -3302,12 +3362,12 @@ mod tests {
         expected.extend_from_slice(&[3, 0, 0, 0, b'b', b'a', b'd']);
         assert_eq!(encode_record(&idx_failed), expected);
         assert_eq!(decode_record(&expected), Ok(idx_failed));
-        let mut unknown = head(14);
+        let mut unknown = head(16);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
-                .contains("invalid catalog change tag 14")
+                .contains("invalid catalog change tag 16")
         );
     }
 
@@ -4224,6 +4284,64 @@ mod tests {
         let mut truncated = alter_bytes;
         truncated.pop();
         assert!(decode_record(&truncated).is_err());
+    }
+
+    #[test]
+    fn catalog_v9_views_round_trip_and_version_gate() {
+        let create_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(20),
+            catalog_version: CatalogVersion::new(7),
+            change: CatalogChange::CreateView(rizzdb_core::ViewDef {
+                name: "v_sales".to_owned(),
+                sql: "SELECT id, amount FROM orders".to_owned(),
+                columns: vec![
+                    ("id".to_owned(), DataType::Int64),
+                    (
+                        "amount".to_owned(),
+                        DataType::Decimal {
+                            precision: 10,
+                            scale: 2,
+                        },
+                    ),
+                ],
+            }),
+        });
+        let create_bytes = encode_record(&create_rec);
+        assert_eq!(create_bytes[2], CATALOG_KIND_VERSION_9);
+        assert_eq!(decode_record(&create_bytes), Ok(create_rec.clone()));
+
+        let mut downgraded = create_bytes.clone();
+        downgraded[2] = CATALOG_KIND_VERSION_8;
+        assert!(decode_record(&downgraded).is_err());
+
+        let drop_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(21),
+            catalog_version: CatalogVersion::new(8),
+            change: CatalogChange::DropView {
+                name: "v_sales".to_owned(),
+            },
+        });
+        let drop_bytes = encode_record(&drop_rec);
+        assert_eq!(drop_bytes[2], CATALOG_KIND_VERSION_9);
+        assert_eq!(decode_record(&drop_bytes), Ok(drop_rec));
+
+        let batch_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(22),
+            catalog_version: CatalogVersion::new(9),
+            change: CatalogChange::Batch(vec![
+                CatalogChange::CreateView(rizzdb_core::ViewDef {
+                    name: "v_b".to_owned(),
+                    sql: "SELECT 1 AS x".to_owned(),
+                    columns: vec![("x".to_owned(), DataType::Int64)],
+                }),
+                CatalogChange::DropView {
+                    name: "v_b".to_owned(),
+                },
+            ]),
+        });
+        let batch_bytes = encode_record(&batch_rec);
+        assert_eq!(batch_bytes[2], CATALOG_KIND_VERSION_9);
+        assert_eq!(decode_record(&batch_bytes), Ok(batch_rec));
     }
 
     #[test]
