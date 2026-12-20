@@ -55,7 +55,7 @@ pub enum CompiledExpr {
     },
     /// `col = lit1 OR col = lit2 ...` (from `IN (...)` or explicit `OR` chains) on a `Text` column.
     InTextLits { col: usize, lits: Vec<Arc<str>> },
-    /// `col = lit1 OR col = lit2 ...` on an `Int64` column.
+    /// `col = lit1 OR col = lit2 ...` on an integer (`Int16`/`Int32`/`Int64`) column (sorted, deduplicated).
     InIntLits { col: usize, lits: Vec<i64> },
     /// Three-valued SQL `AND`.
     And(Box<CompiledExpr>, Box<CompiledExpr>),
@@ -226,7 +226,9 @@ fn try_compile_in_or_chain(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr>
         }
         match (dt, lit_val) {
             (DataType::Text, Value::Text(s)) => text_lits.push(Arc::clone(s)),
-            (DataType::Int64, Value::Int64(n)) => int_lits.push(*n),
+            (DataType::Int16 | DataType::Int32 | DataType::Int64, v) if v.as_i64().is_some() => {
+                int_lits.push(v.as_i64().expect("checked integer"));
+            }
             _ => return None,
         }
     }
@@ -236,10 +238,15 @@ fn try_compile_in_or_chain(expr: &rizzdb_sql::TypedExpr) -> Option<CompiledExpr>
             col,
             lits: text_lits,
         }),
-        DataType::Int64 => Some(CompiledExpr::InIntLits {
-            col,
-            lits: int_lits,
-        }),
+        DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            int_lits.sort_unstable();
+            int_lits.dedup();
+            int_lits.shrink_to_fit();
+            Some(CompiledExpr::InIntLits {
+                col,
+                lits: int_lits,
+            })
+        }
         _ => None,
     }
 }
@@ -1301,10 +1308,19 @@ fn eval_in_text_lits(col: &Column, lits: &[Arc<str>]) -> Column {
 
 fn eval_in_int_lits(col: &Column, lits: &[i64]) -> Column {
     let validity = col.validity();
-    let ColumnVec::Int64(v) = col.data() else {
-        unreachable!("InIntLits requires Int64 column");
+    let contains = |x: i64| {
+        if lits.len() <= 16 {
+            lits.contains(&x)
+        } else {
+            lits.binary_search(&x).is_ok()
+        }
     };
-    let out: Vec<bool> = v.iter().map(|x| lits.contains(x)).collect();
+    let out: Vec<bool> = match col.data() {
+        ColumnVec::Int16(v) => v.iter().map(|&x| contains(i64::from(x))).collect(),
+        ColumnVec::Int32(v) => v.iter().map(|&x| contains(i64::from(x))).collect(),
+        ColumnVec::Int64(v) => v.iter().map(|&x| contains(x)).collect(),
+        _ => unreachable!("InIntLits requires integer column"),
+    };
     Column::typed(DataType::Bool, ColumnVec::Bool(out), validity.to_vec())
 }
 
@@ -1961,4 +1977,97 @@ fn all_valid(validity: &[bool]) -> bool {
     validity
         .chunks(64)
         .all(|c| c.iter().fold(true, |a, &b| a & b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QueryCtx;
+    use rizzdb_sql::{ColumnBinding, ExprType, ScopeId, SlotId, TypedExpr};
+
+    fn or_eq_chain(dt: DataType, lits: &[Value]) -> TypedExpr {
+        let col = ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(0),
+            depth: 0,
+            data_type: dt,
+        };
+        let mut iter = lits.iter().map(|v| {
+            let ty = DataType::of_literal(v).map_or(ExprType::Null, ExprType::Known);
+            TypedExpr::Cmp {
+                op: CmpOp::Eq,
+                lhs: Box::new(TypedExpr::Column(col)),
+                rhs: Box::new(TypedExpr::Literal(v.clone(), ty)),
+            }
+        });
+        let first = iter.next().expect("non-empty");
+        iter.fold(first, |a, b| TypedExpr::Or(Box::new(a), Box::new(b)))
+    }
+
+    #[test]
+    fn in_int_lits_covers_int16_int32_int64_and_preserves_nulls() {
+        let ctx = QueryCtx::new(0, 0);
+        let env = Env {
+            params: &[],
+            rc: &ctx,
+            catalog_funcs: None,
+            scans: &[],
+        };
+        // >16 literals exercise the sorted binary-search branch; duplicates and out-of-range
+        // i64 values are handled cleanly without narrowing overflow.
+        let mut lits: Vec<Value> = (0..25).map(|i| Value::Int32(i * 2)).collect();
+        lits.push(Value::Int32(4));
+        lits.push(Value::Int64(i64::from(i32::MAX) + 1));
+
+        for (dt, col) in [
+            (
+                DataType::Int16,
+                Column::typed(
+                    DataType::Int16,
+                    ColumnVec::Int16(vec![0, 3, 4, 48, 0]),
+                    vec![true, true, true, true, false],
+                ),
+            ),
+            (
+                DataType::Int32,
+                Column::typed(
+                    DataType::Int32,
+                    ColumnVec::Int32(vec![0, 3, 4, 48, 0]),
+                    vec![true, true, true, true, false],
+                ),
+            ),
+            (
+                DataType::Int64,
+                Column::typed(
+                    DataType::Int64,
+                    ColumnVec::Int64(vec![0, 3, 4, 48, 0]),
+                    vec![true, true, true, true, false],
+                ),
+            ),
+        ] {
+            let expr = or_eq_chain(dt, &lits);
+            let compiled = compile_typed_expr(&expr).expect("compile");
+            assert!(
+                matches!(compiled, CompiledExpr::InIntLits { col: 0, ref lits } if lits.len() == 26),
+                "expected InIntLits for {dt:?}, got {compiled:?}"
+            );
+            let batch = ResultBatch::new(vec![col]);
+            let out = eval_column(&compiled, &batch, &env).expect("eval");
+            let got: Vec<Value> = (0..5).map(|i| out.get(i)).collect();
+            assert_eq!(
+                got,
+                vec![
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Null,
+                ]
+            );
+        }
+
+        // Presence of NULL in the IN list must not lower to InIntLits (preserves 3VL).
+        let with_null = or_eq_chain(DataType::Int32, &[Value::Int32(1), Value::Null]);
+        assert!(try_compile_in_or_chain(&with_null).is_none());
+    }
 }
