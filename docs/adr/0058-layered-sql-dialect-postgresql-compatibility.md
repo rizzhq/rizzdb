@@ -3,7 +3,7 @@ id: ADR-0058
 title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
 status: accepted
 created: 2026-12-11
-issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p, ISS-hn93, ISS-vper]
+issues: [ISS-b5rm, ISS-fdw8, ISS-6v2t, ISS-gann, ISS-062p, ISS-hn93, ISS-vper, ISS-208r]
 ---
 
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
@@ -181,4 +181,38 @@ single coherent SQL dialect:
 - **`ARRAY(SELECT ...)` (`DIFF-08`, tracked in `ISS-bkqg`):** continues to serialize as PostgreSQL
   `{...}` text (`OID 25`) until native typed SQL `ARRAY` columns and wire OIDs (`_int4`, `_text`,
   etc.) land in `ISS-bkqg`.
+
+### 2026-12-20, ISS-208r
+
+Completed the MS-0034 behavioural difference review (`DIFF-01`–`DIFF-41` in
+`docs/postgresql-compatibility.md`) within the single coherent SQL dialect (no split "modern vs.
+PostgreSQL quirks" mode):
+
+- **Intentional `keep` decisions recorded:**
+  - **`CHAR(n)` padding semantics (`DIFF-06`):** `CHAR(n)` pads to `n` characters on write and is
+    stored, compared, and measured (`length()`) as `Text` (`OID 25`) rather than PostgreSQL's
+    blank-ignoring `bpchar` (`OID 1042`), avoiding a duplicate string type whose equality ignores
+    trailing whitespace.
+  - **Unified canonical `JSON` / `JSONB` (`DIFF-07`):** `JSON` and `JSONB` share one canonical
+    storage representation (sorted object keys, last key wins, arbitrary-precision numbers) and
+    support `=`, avoiding unindexed raw-text `JSON` parsing overhead on every query.
+  - **C-locale UTF-8 byte order (`DIFF-22`):** String ordering and indexes always use deterministic
+    UTF-8 byte order (matching PostgreSQL's `C` locale), avoiding OS/ICU collation drift across
+    hosts and index corruption on libc upgrades.
+  - **Core wire OIDs for `VARCHAR(n)` and virtual `pg_catalog` (`DIFF-26`, `DIFF-35`):** `VARCHAR(n)`
+    enforces length bounds and truncation on write/cast while reporting `text` (`OID 25`) on the
+    wire; virtual `pg_catalog` views emit core wire OIDs (`text`/`int8`/`int4`/`bool`) rather than
+    PostgreSQL-internal `name`/`"char"`/`oid` types while preserving standard ORM reflection values.
+  - **Unsupported `SET` GUCs (`DIFF-32`):** Session GUCs required by poolers and drivers are
+    supported or accepted via the pooler allowlist; unsupported or unknown `SET` parameters fail
+    with `0A000` (`feature_not_supported`) rather than maintaining PostgreSQL's 350+ GUC registry.
+- **Small `close` items completed:**
+  - **`DIFF-10`:** Added PostgreSQL 16+ radix integer literals (`0x`/`0o`/`0b`), `_` digit
+    separators, trailing-junk rejection, and `E'...'`/`e'...'` escape string literals in
+    `rizzdb-sql/src/lexer.rs`.
+  - **`DIFF-23`:** Mapped operator/type/grouping errors in `rizzdb-server/src/wire.rs` to standard
+    PostgreSQL SQLSTATEs (`42883`, `42804`, `42803`) alongside `42P10`, `42702`, and `42712`.
+  - **`DIFF-28`:** Allowed `ALTER TABLE t ADD COLUMN c <type> NOT NULL` (without `DEFAULT`) when
+    `t` has zero visible rows (with FCW commit validation against concurrent inserts), and raised
+    `Error::NullViolation` (`23502`) when `t` is non-empty.
 

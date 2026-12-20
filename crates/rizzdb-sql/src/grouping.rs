@@ -122,6 +122,9 @@ pub(crate) fn expand_group_by_aliases(
                     _ => {}
                 }
             }
+            if contains_agg(g) {
+                return Err(invalid("aggregate functions are not allowed in GROUP BY"));
+            }
             Ok(g.clone())
         })
         .collect()

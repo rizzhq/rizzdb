@@ -2,8 +2,8 @@
 -- Covers INNER JOIN, LEFT [OUTER] JOIN, CROSS JOIN, comma joins, self-joins, multi-way joins,
 -- ON vs WHERE filter placement for LEFT JOIN, NULL key non-matching, and join + GROUP BY/ORDER BY.
 
--- @skip[planned:ISS-xwph]: RIGHT JOIN, FULL OUTER JOIN, LATERAL joins, correlated EXISTS/scalar subqueries in JOIN ON
--- @skip[non-goal:natural-using-join]: NATURAL JOIN and JOIN ... USING (...)
+-- @skip[planned:ISS-xwph]: RIGHT JOIN, FULL OUTER JOIN, LATERAL joins
+-- @skip[non-goal:natural-using-join]: JOIN ... USING (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) join-order and pushdown plan checks
 
 -- @include _test_setup.sql

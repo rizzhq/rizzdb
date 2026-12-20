@@ -522,9 +522,6 @@ impl TableDef {
                     return invalid(format!("invalid type {:?}", column.data_type));
                 }
                 match default {
-                    Value::Null if !column.nullable => {
-                        return invalid("NOT NULL column added with a NULL default".into());
-                    }
                     Value::Null => {}
                     v if !column.data_type.admits(v) => {
                         return invalid("default of another type".into());
@@ -557,9 +554,6 @@ impl TableDef {
                     ));
                 }
                 let normalized_default = match default {
-                    Value::Null if !column.nullable => {
-                        return invalid("NOT NULL column added with a NULL default".into());
-                    }
                     Value::Null => Value::Null,
                     v if !column.data_type.admits(v) => {
                         return invalid("default of another type".into());
@@ -2436,10 +2430,6 @@ mod tests {
             SchemaChange::RenameColumn {
                 column: ColumnId::new(2),
                 name: "id".to_owned(),
-            },
-            SchemaChange::AddColumn {
-                column: col("x", DataType::Int64, false),
-                default: Value::Null,
             },
             SchemaChange::AddColumn {
                 column: col("x", DataType::Int64, true),

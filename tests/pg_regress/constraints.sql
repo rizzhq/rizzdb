@@ -147,6 +147,18 @@ CREATE TABLE "PgMixedCase" ("Col" INT PRIMARY KEY, col INT);
 INSERT INTO "PgMixedCase" ("Col", col) VALUES (10, 20);
 SELECT "Col", col, COL FROM "PgMixedCase";
 
+-- ALTER TABLE ADD COLUMN ... NOT NULL without DEFAULT: allowed on empty table, 23502 on non-empty
+DROP TABLE IF EXISTS pg_alter_nn;
+CREATE TABLE pg_alter_nn (id INT PRIMARY KEY);
+ALTER TABLE pg_alter_nn ADD COLUMN req INT NOT NULL;
+-- @sqlstate
+INSERT INTO pg_alter_nn (id, req) VALUES (1, NULL);
+INSERT INTO pg_alter_nn (id, req) VALUES (1, 42);
+-- @sqlstate
+ALTER TABLE pg_alter_nn ADD COLUMN req2 INT NOT NULL;
+SELECT id, req FROM pg_alter_nn ORDER BY id;
+DROP TABLE pg_alter_nn;
+
 DROP TABLE "PgMixedCase";
 DROP TABLE pg_case_tbl;
 DROP TABLE pg_bounds_tbl;

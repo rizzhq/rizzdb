@@ -302,55 +302,9 @@ pub(crate) fn tokenize_spanned_with_limit(
                 }
                 Token::QuotedIdent(s)
             }
-            b'0'..=b'9' => {
-                let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                let mut has_dot = false;
-                let mut has_exp = false;
-                if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    has_dot = true;
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if matches!(bytes.get(i), Some(b'e' | b'E')) {
-                    has_exp = true;
-                    i += 1;
-                    if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                        i += 1;
-                    }
-                    let exp_start = i;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i == exp_start {
-                        return Err(lex_err("invalid float exponent"));
-                    }
-                }
-                let text = &sql[start..i];
-                if has_exp {
-                    if rizzdb_core::Value::parse_decimal_untyped(text).is_ok() {
-                        Token::Decimal(text.to_owned())
-                    } else {
-                        let f: f64 = text
-                            .parse()
-                            .map_err(|_| lex_err(format!("invalid float literal {text:?}")))?;
-                        if !f.is_finite() {
-                            return Err(lex_err(format!("float literal {text:?} out of range")));
-                        }
-                        Token::Float(f)
-                    }
-                } else if has_dot {
-                    Token::Decimal(text.to_owned())
-                } else {
-                    match text.parse::<u64>() {
-                        Ok(n) => Token::Int(n),
-                        Err(_) => Token::Decimal(text.to_owned()),
-                    }
-                }
+            b'0'..=b'9' => lex_number(sql, bytes, &mut i)?,
+            b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
+                lex_escape_string(sql, bytes, &mut i)?
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
@@ -387,4 +341,238 @@ pub(crate) fn tokenize_spanned_with_limit(
     }
 
     Ok(out)
+}
+
+fn scan_digits_with_sep(
+    bytes: &[u8],
+    i: &mut usize,
+    is_digit: fn(u8) -> bool,
+    out: &mut String,
+) -> Result<usize> {
+    let mut count = 0usize;
+    while *i < bytes.len() {
+        if is_digit(bytes[*i]) {
+            out.push(bytes[*i] as char);
+            *i += 1;
+            count += 1;
+        } else if bytes[*i] == b'_' {
+            if count > 0 && bytes.get(*i + 1).is_some_and(|&c| is_digit(c)) {
+                *i += 1;
+            } else {
+                return Err(lex_err("trailing junk after numeric literal"));
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+fn lex_number(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    let _ = sql;
+    // PostgreSQL 16+ radix integer literals (`0x`/`0o`/`0b`, optional `_` separators).
+    if bytes[*i] == b'0'
+        && let Some(&prefix @ (b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) = bytes.get(*i + 1)
+    {
+        let (radix, label, is_digit): (u32, &str, fn(u8) -> bool) = match prefix {
+            b'x' | b'X' => (16, "hexadecimal", |c| c.is_ascii_hexdigit()),
+            b'o' | b'O' => (8, "octal", |c| matches!(c, b'0'..=b'7')),
+            _ => (2, "binary", |c| matches!(c, b'0' | b'1')),
+        };
+        *i += 2;
+        if bytes.get(*i) == Some(&b'_') && bytes.get(*i + 1).is_some_and(|&c| is_digit(c)) {
+            *i += 1;
+        }
+        let mut digits = String::new();
+        let count = scan_digits_with_sep(bytes, i, is_digit, &mut digits)?;
+        if count == 0 {
+            return Err(lex_err(format!("invalid {label} integer")));
+        }
+        if bytes
+            .get(*i)
+            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(lex_err("trailing junk after numeric literal"));
+        }
+        return match u64::from_str_radix(&digits, radix) {
+            Ok(n) => Ok(Token::Int(n)),
+            Err(_) => match u128::from_str_radix(&digits, radix) {
+                Ok(n) => Ok(Token::Decimal(n.to_string())),
+                Err(_) => Err(lex_err(format!("{label} integer literal out of range"))),
+            },
+        };
+    }
+
+    let mut clean = String::new();
+    let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+    let mut has_dot = false;
+    let mut has_exp = false;
+    if bytes.get(*i) == Some(&b'.') && bytes.get(*i + 1).is_some_and(u8::is_ascii_digit) {
+        has_dot = true;
+        clean.push('.');
+        *i += 1;
+        let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        has_exp = true;
+        clean.push('e');
+        *i += 1;
+        if let Some(&sign @ (b'+' | b'-')) = bytes.get(*i) {
+            clean.push(sign as char);
+            *i += 1;
+        }
+        let exp_digits = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+        if exp_digits == 0 {
+            return Err(lex_err("invalid float exponent"));
+        }
+    }
+    if bytes
+        .get(*i)
+        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(lex_err("trailing junk after numeric literal"));
+    }
+    if has_exp {
+        if rizzdb_core::Value::parse_decimal_untyped(&clean).is_ok() {
+            Ok(Token::Decimal(clean))
+        } else {
+            let f: f64 = clean
+                .parse()
+                .map_err(|_| lex_err(format!("invalid float literal {clean:?}")))?;
+            if !f.is_finite() {
+                return Err(lex_err(format!("float literal {clean:?} out of range")));
+            }
+            Ok(Token::Float(f))
+        }
+    } else if has_dot {
+        Ok(Token::Decimal(clean))
+    } else {
+        match clean.parse::<u64>() {
+            Ok(n) => Ok(Token::Int(n)),
+            Err(_) => Ok(Token::Decimal(clean)),
+        }
+    }
+}
+
+fn lex_escape_string(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    *i += 2; // consume `E'` / `e'`
+    let mut s = String::new();
+    let mut closed = false;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\'' => {
+                if bytes.get(*i + 1) == Some(&b'\'') {
+                    s.push('\'');
+                    *i += 2;
+                } else {
+                    *i += 1;
+                    closed = true;
+                    break;
+                }
+            }
+            b'\\' => {
+                *i += 1;
+                if *i >= bytes.len() {
+                    return Err(lex_err("unterminated escape string literal"));
+                }
+                match bytes[*i] {
+                    b'b' => {
+                        s.push('\u{0008}');
+                        *i += 1;
+                    }
+                    b'f' => {
+                        s.push('\u{000C}');
+                        *i += 1;
+                    }
+                    b'n' => {
+                        s.push('\n');
+                        *i += 1;
+                    }
+                    b'r' => {
+                        s.push('\r');
+                        *i += 1;
+                    }
+                    b't' => {
+                        s.push('\t');
+                        *i += 1;
+                    }
+                    b'\\' => {
+                        s.push('\\');
+                        *i += 1;
+                    }
+                    b'\'' => {
+                        s.push('\'');
+                        *i += 1;
+                    }
+                    b'x' => {
+                        *i += 1;
+                        let start = *i;
+                        while *i < bytes.len() && *i - start < 2 && bytes[*i].is_ascii_hexdigit() {
+                            *i += 1;
+                        }
+                        if *i == start {
+                            return Err(lex_err("invalid hexadecimal escape in escape string"));
+                        }
+                        let val = u8::from_str_radix(&sql[start..*i], 16)
+                            .map_err(|_| lex_err("invalid hexadecimal escape in escape string"))?;
+                        if val == 0 || val >= 0x80 {
+                            return Err(lex_err(
+                                "invalid byte sequence for encoding UTF8 in escape string",
+                            ));
+                        }
+                        s.push(val as char);
+                    }
+                    b'0'..=b'7' => {
+                        let start = *i;
+                        while *i < bytes.len() && *i - start < 3 && matches!(bytes[*i], b'0'..=b'7')
+                        {
+                            *i += 1;
+                        }
+                        let val = u16::from_str_radix(&sql[start..*i], 8)
+                            .map_err(|_| lex_err("invalid octal escape in escape string"))?;
+                        if val == 0 || val >= 0x80 {
+                            return Err(lex_err(
+                                "invalid byte sequence for encoding UTF8 in escape string",
+                            ));
+                        }
+                        s.push((val as u8) as char);
+                    }
+                    b'u' | b'U' => {
+                        let want = if bytes[*i] == b'u' { 4 } else { 8 };
+                        *i += 1;
+                        let start = *i;
+                        while *i < bytes.len() && *i - start < want && bytes[*i].is_ascii_hexdigit()
+                        {
+                            *i += 1;
+                        }
+                        if *i - start != want {
+                            return Err(lex_err("invalid Unicode escape in escape string"));
+                        }
+                        let code = u32::from_str_radix(&sql[start..*i], 16)
+                            .map_err(|_| lex_err("invalid Unicode escape in escape string"))?;
+                        if code == 0 {
+                            return Err(lex_err("invalid Unicode escape value: \\u0000"));
+                        }
+                        let ch = char::from_u32(code)
+                            .ok_or_else(|| lex_err("invalid Unicode scalar in escape string"))?;
+                        s.push(ch);
+                    }
+                    _ => {
+                        let ch = sql[*i..].chars().next().expect("valid utf8");
+                        s.push(ch);
+                        *i += ch.len_utf8();
+                    }
+                }
+            }
+            _ => {
+                let ch = sql[*i..].chars().next().expect("valid utf8");
+                s.push(ch);
+                *i += ch.len_utf8();
+            }
+        }
+    }
+    if !closed {
+        return Err(lex_err("unterminated escape string literal"));
+    }
+    Ok(Token::Str(s))
 }

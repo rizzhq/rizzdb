@@ -1164,8 +1164,22 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
                 || message.contains("ORDER BY position")
             {
                 "42P10"
-            } else if message.contains("aggregate functions are not allowed in GROUP BY") {
+            } else if message.contains("aggregate functions are not allowed")
+                || message.contains("must appear in GROUP BY")
+            {
                 "42803"
+            } else if message.contains("comparison of ")
+                || message.contains("unknown function")
+                || message.contains("operator does not exist")
+                || message.contains("not supported for types")
+            {
+                "42883"
+            } else if message.contains("cannot be matched")
+                || message.contains("must be boolean")
+                || message.contains("must evaluate to")
+                || message.contains("cannot cast ")
+            {
+                "42804"
             } else if message.starts_with("prepared statement ")
                 && message.ends_with(" already exists")
             {
