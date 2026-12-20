@@ -136,18 +136,20 @@ pub(crate) fn describe_stmt_with_hints(
             *dst = hint;
         }
     }
+    let initial_param_types = param_types.clone();
     let first = describe_typed(reader, stmt, param_types)?;
-    if first.param_types.iter().all(Option::is_some) {
+    if first.param_types == initial_param_types && first.param_types.iter().all(Option::is_some) {
         return Ok(first);
     }
-    // A `$n` whose type nothing implies is `text`, as in PostgreSQL: the server sends its value
-    // as text, so the description is made again with that type to match what then runs.
-    let text: Vec<Option<DataType>> = first
+    // A `$n` whose type was inferred by a later occurrence (or defaulted to `text`, as in
+    // PostgreSQL) was bound untyped at its earlier occurrences: describe again with every
+    // parameter's resolved type so `RowDescription` matches what execution produces.
+    let resolved: Vec<Option<DataType>> = first
         .param_types
         .iter()
         .map(|t| Some(t.unwrap_or(DataType::Text)))
         .collect();
-    describe_typed(reader, stmt, text)
+    describe_typed(reader, stmt, resolved)
 }
 
 /// The description of `stmt` with the parameter types known so far in `param_types`.

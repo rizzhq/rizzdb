@@ -6196,11 +6196,27 @@ fn json_null_math_union_types_in_subquery_decimal_float_date_ts_and_branch_infer
             vec![vec![Value::text("a")], vec![Value::Null]],
             "{storage:?}: untyped NULL UNION TEXT must adopt TEXT"
         );
-        for bad_union in [
-            "SELECT 10 UNION SELECT '2'",
+        assert_eq!(
+            query_rows(&engine, "SELECT 10 UNION SELECT '2' ORDER BY 1"),
+            vec![vec![Value::Int32(2)], vec![Value::Int32(10)]],
+            "{storage:?}: untyped string literal in UNION adopts sibling integer type"
+        );
+        for bad_lit_union in [
             "SELECT 'a' UNION SELECT 1",
             "SELECT CAST(NULL AS INT) UNION SELECT 'x'",
             "SELECT id FROM jdocs WHERE 1 = 0 UNION SELECT 'x'",
+        ] {
+            let err = execute_sql(&engine, bad_lit_union).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidValue { .. }),
+                "{storage:?}: `{bad_lit_union}` must reject invalid untyped literal (22P02), got {err:?}"
+            );
+        }
+        for bad_union in [
+            "SELECT 10 UNION SELECT '2'::text",
+            "SELECT 'a'::text UNION SELECT 1",
+            "SELECT CAST(NULL AS INT) UNION SELECT 'x'::text",
+            "SELECT id FROM jdocs WHERE 1 = 0 UNION SELECT 'x'::text",
         ] {
             let err = execute_sql(&engine, bad_union).unwrap_err();
             assert!(

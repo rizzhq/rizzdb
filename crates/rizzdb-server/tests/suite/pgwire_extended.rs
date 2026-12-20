@@ -3101,3 +3101,205 @@ fn pgwire_narrow_numeric_oids_binary_pg_typeof_and_reopen() {
     );
     db.close().expect("close");
 }
+
+#[test]
+fn pgwire_param_inference_union_coalesce_datetime_and_regclass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).expect("create");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("connect");
+
+    let (_, status) =
+        c.simple_query("CREATE TABLE p_inf (id INT PRIMARY KEY, b BIGINT, ts TIMESTAMP)");
+    assert_eq!(status, b'I');
+    let (_, status) =
+        c.simple_query("INSERT INTO p_inf VALUES (10, 100, TIMESTAMP '2025-06-15 12:34:56')");
+    assert_eq!(status, b'I');
+
+    // Helper: Parse + Describe (unspecified param OIDs unless given) and assert param + column OIDs.
+    let mut check_desc =
+        |name: &str, sql: &str, hints: &[i32], exp_params: &[i32], exp_cols: &[i32]| {
+            c.send_parse(name, sql, hints);
+            c.send_describe(b'S', name);
+            c.send_sync();
+            let (msgs, status) = c.read_until_ready();
+            assert_eq!(status, b'I', "status for {sql}: {msgs:?}");
+            assert!(
+                !msgs.iter().any(|m| m.tag == b'E'),
+                "unexpected error for {sql}: {msgs:?}"
+            );
+            let pdesc = msgs
+                .iter()
+                .find(|m| m.tag == b't')
+                .map(|m| parse_param_desc(&m.body))
+                .expect("ParameterDescription");
+            assert_eq!(pdesc, exp_params, "param OIDs for {sql}");
+            let rdesc: Vec<i32> = msgs
+                .iter()
+                .find(|m| m.tag == b'T')
+                .map(|m| {
+                    parse_row_desc(&m.body)
+                        .into_iter()
+                        .map(|(_, oid, _)| oid)
+                        .collect()
+                })
+                .expect("RowDescription");
+            assert_eq!(rdesc, exp_cols, "col OIDs for {sql}");
+        };
+
+    check_desc(
+        "p_coal",
+        "SELECT COALESCE(id, $1) FROM p_inf",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_great",
+        "SELECT GREATEST(b, $1) FROM p_inf",
+        &[],
+        &[20],
+        &[20],
+    );
+    check_desc(
+        "p_least",
+        "SELECT LEAST(id, $1) FROM p_inf",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_nullif",
+        "SELECT NULLIF(id, $1) FROM p_inf",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_coal_lit",
+        "SELECT COALESCE('1', $1, id) FROM p_inf",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_union_r",
+        "SELECT 1 UNION ALL SELECT $1",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_union_l",
+        "SELECT $1 UNION ALL SELECT b FROM p_inf",
+        &[],
+        &[20],
+        &[20],
+    );
+    check_desc(
+        "p_union_3",
+        "SELECT $1 UNION ALL SELECT $2 UNION ALL SELECT b FROM p_inf",
+        &[],
+        &[20, 20],
+        &[20],
+    );
+    check_desc(
+        "p_reuse",
+        "SELECT $1 FROM p_inf WHERE id = $1",
+        &[],
+        &[23],
+        &[23],
+    );
+    check_desc(
+        "p_dtrunc",
+        "SELECT DATE_TRUNC('day', $1)",
+        &[],
+        &[1114],
+        &[1114],
+    );
+    check_desc(
+        "p_extr",
+        "SELECT EXTRACT(YEAR FROM $1)",
+        &[],
+        &[1114],
+        &[701],
+    );
+    check_desc(
+        "p_dpart",
+        "SELECT DATE_PART($1, $2)",
+        &[],
+        &[25, 1114],
+        &[701],
+    );
+    // ::regclass with unspecified $1 infers text -> Int64 (OID 20) consistently across Describe and Execute.
+    check_desc("p_reg_txt", "SELECT $1::regclass", &[], &[25], &[20]);
+    // ::regclass with explicit int8 $1 formats OID -> relation name Text (OID 25) consistently.
+    check_desc("p_reg_oid", "SELECT $1::regclass", &[20], &[20], &[25]);
+
+    // Execute p_union_r with binary int4 param and binary result format to prove wire agreement.
+    c.send_bind("", "p_union_r", &[1], &[Some(&42_i32.to_be_bytes())], &[1]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let union_vals: Vec<i32> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| {
+            let row = parse_data_row(&m.body);
+            i32::from_be_bytes(row[0].as_deref().unwrap().try_into().unwrap())
+        })
+        .collect();
+    assert_eq!(union_vals, vec![1, 42]);
+
+    // Execute p_reg_txt with binary result format: must return an 8-byte int8 OID matching pg_class.
+    c.send_bind("", "p_reg_txt", &[0], &[Some(b"p_inf")], &[1]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+    let oid_bytes = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body)[0].clone().expect("non-null oid"))
+        .expect("regclass row");
+    let oid = i64::from_be_bytes(oid_bytes.as_slice().try_into().expect("8-byte int8 OID"));
+    assert!(oid > 0);
+
+    // Execute p_reg_oid with that OID: must return Text `"p_inf"`.
+    c.send_bind("", "p_reg_oid", &[1], &[Some(&oid.to_be_bytes())], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let name_bytes = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body)[0].clone().expect("non-null name"))
+        .expect("regclass name row");
+    assert_eq!(name_bytes, b"p_inf");
+
+    // Execute p_dtrunc with a timestamp text param.
+    c.send_bind("", "p_dtrunc", &[0], &[Some(b"2025-06-15 12:34:56")], &[0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let trunc_row = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body)[0].clone().expect("ts"))
+        .expect("date_trunc row");
+    assert_eq!(trunc_row, b"2025-06-15 00:00:00");
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}
