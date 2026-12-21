@@ -13,11 +13,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- [MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md):
-  `RIGHT` / `FULL` outer joins & correlated scalar/`EXISTS` subqueries (`ISS-xwph`), `VIEW` /
-  `UNION` / `INTERSECT` / `EXCEPT` / `WITH RECURSIVE` (`ISS-hxbe`), window functions (`ISS-tqcm`),
-  `array_agg(... ORDER BY ...)` & `unnest`/`generate_subscripts` SRFs (`ISS-bkqg`), and
-  `SEQUENCE`/`SERIAL`, `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, and `CREATE SCHEMA` (`ISS-6bgk`).
+- No active milestone — `MS-0023` closed; choose the next milestone from `## Next` below.
 
 ## Next
 
@@ -282,3 +278,15 @@ The next milestones run in this order:
   `NATURAL JOIN` / `FigureColname` / `EXPLAIN` / extended-protocol / streaming `57014` parity;
   17/17 green `nightly.yml` `50644490996` with `pg-compat` 3,800/0, `orm-compat` 322/51/0, PCI
   81.5%; all 5 suggestions resolved in the closing commit).
+- [MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md):
+  closed on 2026-12-21; all 6/6 criteria met (5/5 issues done: `RIGHT`/`FULL`/`NATURAL` outer joins
+  with spill & correlated scalar/`EXISTS` subqueries `ISS-xwph`; persisted `VIEW`s, `INTERSECT`/
+  `EXCEPT`, and memory-coalesced `WITH RECURSIVE` `ISS-hxbe` / `ADR-0093`; window functions
+  (`OVER`, `ROWS`/`RANGE`/`GROUPS`, named `WINDOW`) & aggregate `FILTER` `ISS-tqcm` / `ADR-0094`;
+  native 1D SQL `ARRAY`s + binary/text `pgwire` codecs, `array_agg`/`string_agg ORDER BY`,
+  `unnest`/`generate_subscripts` `LATERAL` SRFs, standalone `VALUES`, closing `DIFF-08` and
+  unskipping all 3 SQLAlchemy reflection checks `ISS-bkqg` / `ADR-0095`; and WAL v10 `SEQUENCE`/
+  `SERIAL`/`IDENTITY`, `UUID`, `TIMESTAMPTZ`, streaming `COPY TO STDOUT`, and `CREATE SCHEMA` +
+  `search_path` `ISS-6bgk` / `ADR-0096`; 17/17 green `nightly.yml` `50682135657`, live PG 19
+  `pg-compat` 42 files / 3,831/0, `orm-compat` 50 upstream SQLAlchemy classes / 416 passed +
+  `sqlalchemy-orm` 12/0/0, PCI **87.1%**; all 4 suggestions resolved in the closing commit).

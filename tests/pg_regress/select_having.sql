@@ -2,7 +2,6 @@
 -- Covers GROUP BY + HAVING with aggregates, ungrouped HAVING, NULL groups, WHERE + HAVING, and ORDER BY.
 
 -- @skip[non-goal:grouping-sets]: GROUPING SETS / ROLLUP / CUBE clauses
--- @skip[planned:ISS-bkqg]: HAVING with array/string_agg ORDER BY
 
 -- @include _test_setup.sql
 

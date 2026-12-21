@@ -52,14 +52,15 @@ const FAT_BYTES: usize = 1024 * 1024;
 /// Rows of the narrow table.
 const T_ROWS: usize = 2_000;
 
-/// Fast push-CI smoke sizing for pinned `WideRows` cases (`SMOKE_FAT_ROWS * SMOKE_FAT_BYTES`
-/// = 12 MiB, strictly above the `CAP_MULTIPLE * SMOKE_POOL_BYTES` = 9 MiB hard allocator cap so
-/// any un-streamed full-table materialization trips the cap in `< 5 s` on debug builds).
+/// Fast push-CI smoke sizing for pinned `WideRows`, `DeepExpressions`, and `WITH RECURSIVE`
+/// (`LargeInputs`) cases (`SMOKE_FAT_ROWS * SMOKE_FAT_BYTES` = 12 MiB, strictly above the
+/// `CAP_MULTIPLE * SMOKE_POOL_BYTES` = 9 MiB hard allocator cap so any un-streamed full-table
+/// materialization or recursive CTE memory leak trips the cap in `< 5 s` on debug builds).
 const SMOKE_POOL_BYTES: usize = 1536 * 1024;
 const SMOKE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const SMOKE_FAT_ROWS: usize = 24;
 const SMOKE_FAT_BYTES: usize = 512 * 1024;
-const SMOKE_WIDE_CASES: &str = "0,1,2,6";
+const SMOKE_WIDE_CASES: &str = "0,1,2,6,7";
 
 const CHILD_VAR: &str = "RIZZDB_RESOURCE_CHILD";
 const CASE_VAR: &str = "RIZZDB_RESOURCE_CASE";
@@ -163,6 +164,12 @@ fn pinned(idx: usize) -> Option<Case> {
                 dml: false,
             }
         }
+        7 => Case {
+            class: Class::LargeInputs,
+            sql: "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2097152) SELECT count(*) FROM r"
+                .to_owned(),
+            dml: false,
+        },
         _ => return None,
     };
     Some(case)

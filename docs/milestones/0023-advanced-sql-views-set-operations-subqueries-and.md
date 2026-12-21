@@ -1,8 +1,9 @@
 ---
 id: MS-0023
 title: "Advanced SQL: views, set operations, subqueries, and window functions"
-status: in-review
+status: done
 created: 2026-12-11
+closed: 2026-12-21
 ---
 
 # MS-0023 — Advanced SQL: views, set operations, subqueries, and window functions

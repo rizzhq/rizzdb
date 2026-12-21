@@ -2,7 +2,7 @@
 -- Covers 64-bit integer arithmetic, comparisons, overflow bounds, casts, and aggregates.
 
 -- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, to_char formatting, gcd, lcm
--- @skip[planned:ISS-bkqg]: generate_series SRF and bit/bitwise operators (~, &, |, #, <<, >>)
+-- @skip[non-goal:bitwise-ops]: bit/bitwise operators (~, &, |, #, <<, >>)
 -- @skip[non-goal:pg-int-radix-literals]: hex/octal/binary/underscore integer literal prefixes (0x, 0o, 0b, 1_000)
 
 DROP TABLE IF EXISTS pg_int8_tbl;

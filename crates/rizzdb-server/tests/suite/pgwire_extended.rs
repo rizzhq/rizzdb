@@ -1484,6 +1484,67 @@ fn server_config_defaults_enforce_safe_resource_bounds() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // static test-hygiene check over tests/*.rs source files
+fn server_tests_always_bind_ephemeral_ports() {
+    // Every `Server::start` / `ServerConfig` literal across `crates/rizzdb-server/tests/` must
+    // set an explicit `listen_addr` (ephemeral `127.0.0.1:0`), never relying on
+    // `ServerConfig::default()`'s hardcoded port 5432 (which causes parallel CI port collisions).
+    let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut stack = vec![tests_dir];
+    let mut violations = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read tests dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read test file");
+            let mut rest = src.as_str();
+            let mut offset = 0usize;
+            let cfg_pat = concat!("ServerConfig", " {");
+            while let Some(pos) = rest.find(cfg_pat) {
+                let start = offset + pos;
+                let after = &src[start + cfg_pat.len()..];
+                if let Some(end) = after.find('}') {
+                    let body = &after[..end];
+                    if !body.contains("listen_addr") {
+                        let line = src[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                        violations.push(format!(
+                            "{}:{line}: ServerConfig literal omits explicit listen_addr",
+                            path.display()
+                        ));
+                    }
+                }
+                let advance = pos + cfg_pat.len();
+                rest = &rest[advance..];
+                offset += advance;
+            }
+            for needle in [
+                concat!("Server::start(db, ", "ServerConfig::default())"),
+                concat!("Server::start(db, ", "Default::default())"),
+            ] {
+                if let Some(pos) = src.find(needle) {
+                    let line = src[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+                    violations.push(format!(
+                        "{}:{line}: `{needle}` binds default port 5432 instead of 127.0.0.1:0",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "rizzdb-server integration tests must bind ephemeral ports:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn pgwire_exact_decimal_literals_wire_oids_and_params() {
     let db = Database::in_memory().expect("db");
     let handle = Server::start(

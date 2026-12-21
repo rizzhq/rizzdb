@@ -1,7 +1,7 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/text.sql
 -- Covers text comparisons, concatenation, CONCAT/CONCAT_WS, REVERSE, LEFT, RIGHT, and length checks.
 
--- @skip[planned:ISS-bkqg]: VARIADIC ARRAY[...] arguments, generate_series, array_agg
+-- @skip[non-goal:variadic-functions]: VARIADIC ARRAY[...] function call syntax
 -- @skip[non-goal:pg-format-funcs]: format(), quote_literal(), to_date()
 
 SELECT text 'this is a text string' = text 'this is a text string' AS is_eq;

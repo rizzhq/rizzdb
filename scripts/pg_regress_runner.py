@@ -65,20 +65,31 @@ class FileOutcome:
 
 
 def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
-    """Validate that every `planned:ISS-XXXX` skip tag points to an existing issue file."""
+    """Validate that every `planned:ISS-XXXX` skip tag points to an existing open issue file."""
     issues_dir = repo_root / "docs" / "issues"
-    known_ids: set[str] = set()
+    issue_status: dict[str, str] = {}
     if issues_dir.is_dir():
         for p in issues_dir.glob("*.md"):
             prefix = p.name.split("-", 1)[0]
             if len(prefix) == 4:
-                known_ids.add(f"ISS-{prefix}")
+                status = "unknown"
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("status:"):
+                        status = line.split(":", 1)[1].strip()
+                        break
+                issue_status[f"ISS-{prefix}"] = status
     for tag in tags:
         if tag.category.startswith("planned:"):
             issue_id = tag.category.split(":", 1)[1]
-            if issue_id not in known_ids:
+            status = issue_status.get(issue_id)
+            if status is None:
                 raise ValueError(
                     f"{tag.file}:{tag.line}: unknown planned issue {issue_id!r} in @skip tag"
+                )
+            if status in ("done", "dropped"):
+                raise ValueError(
+                    f"{tag.file}:{tag.line}: stale @skip tag points to {status} issue "
+                    f"{issue_id!r} (remove resolved skip or re-tag to an open issue / non-goal)"
                 )
 
 
