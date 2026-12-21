@@ -3,7 +3,7 @@
 -- nested expressions, and cast chains.
 
 -- @skip[non-goal:pg-internal-funcs]: CURRENT_CATALOG/CURRENT_ROLE/SESSION_USER/CURRENT_USER
--- @skip[planned:ISS-bkqg]: ARRAY[...] constructors, ANY(ARRAY[...]), row constructors (a, b) = (c, d)
+-- @skip[non-goal:row-constructor]: row constructors (a, b) = (c, d)
 
 -- Operator precedence & parenthesization
 SELECT 1 + 2 * 3, (1 + 2) * 3, -2 * 3 + 4, 10 - 3 - 2;

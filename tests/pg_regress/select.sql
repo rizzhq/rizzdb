@@ -5,7 +5,6 @@
 -- @skip[non-goal:cursor]: DECLARE CURSOR / FETCH / MOVE / SCROLL cursors
 -- @skip[non-goal:inherits]: SELECT FROM ONLY parent inheritance scans
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) plan text assertions
--- @skip[planned:ISS-bkqg]: VALUES(...) as standalone FROM source and lateral functions
 
 -- @include _test_setup.sql
 

@@ -3,7 +3,7 @@
 
 -- @skip[non-goal:distinct-on]: PostgreSQL proprietary SELECT DISTINCT ON (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) hash/sort distinct plan-choice tests
--- @skip[planned:ISS-bkqg]: DISTINCT over array/composite types
+-- @skip[non-goal:composite-types]: DISTINCT over composite types
 
 -- @include _test_setup.sql
 

@@ -3,7 +3,7 @@
 -- correlated & uncorrelated EXISTS / NOT EXISTS / scalar subqueries in SELECT, WHERE, and HAVING,
 -- derived tables in FROM, and nested subqueries.
 
--- @skip[planned:ISS-bkqg]: LATERAL subqueries, ARRAY(SELECT ...) subqueries, and ANY/ALL with arbitrary comparison operators
+-- @skip[planned:ISS-0023]: arbitrary LATERAL (SELECT ...) subqueries and ANY/ALL with arbitrary comparison operators
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) subplan / initplan plan checks
 
 -- @include _test_setup.sql

@@ -109,8 +109,8 @@ PostgreSQL ORMs on the same database:
 - **PostgreSQL Compatibility Index (PCI) Scorecard (`scripts/pg_pci_scorecard.py`):** **87.1%**
   across 12 categories (`50` full, `8` partial, `4` unsupported / planned / non-goal out of 62
   evaluated items), synced with the machine-checked `@skip[non-goal:* | planned:ISS-XXXX]`
-  manifest (**104** structured annotations across 42 `pg_regress` files and 8 `pg_isolation`
-  specs: `82` `non-goal:*`, `22` `planned:ISS-XXXX`, 0 untagged).
+  manifest (**101** structured annotations across 42 `pg_regress` files and 8 `pg_isolation`
+  specs: `89` `non-goal:*`, `12` `planned:ISS-XXXX`, 0 untagged).
 
 ---
 

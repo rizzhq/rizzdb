@@ -327,8 +327,14 @@ class PgRegressRunnerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.validate_skip_tags(rf_unknown.skip_tags, REPO_ROOT)
 
+        rf_closed = runner.parse_pg_regress_text(
+            "-- @skip[planned:ISS-bkqg]: already closed issue\nSELECT 1;", "closed.sql"
+        )
+        with self.assertRaises(ValueError):
+            runner.validate_skip_tags(rf_closed.skip_tags, REPO_ROOT)
+
         rf_valid = runner.parse_pg_regress_text(
-            "-- @skip[planned:ISS-bkqg]: real issue\nSELECT 1;", "valid.sql"
+            "-- @skip[planned:ISS-0023]: open backlog issue\nSELECT 1;", "valid.sql"
         )
         runner.validate_skip_tags(rf_valid.skip_tags, REPO_ROOT)
 

@@ -4,7 +4,7 @@
 -- @skip[non-goal:trigger]: BEFORE/AFTER triggers modifying RETURNING tuples
 -- @skip[non-goal:inherits]: RETURNING over table inheritance hierarchies
 -- @skip[non-goal:rules]: DO ALSO / DO INSTEAD rewrite rules with RETURNING
--- @skip[planned:ISS-hxbe]: RETURNING inside writable CTEs (WITH ... AS (INSERT ... RETURNING *))
+-- @skip[non-goal:writable-cte]: RETURNING inside writable CTEs (WITH ... AS (INSERT ... RETURNING *))
 
 DROP TABLE IF EXISTS pg_ret_tbl;
 CREATE TABLE pg_ret_tbl (

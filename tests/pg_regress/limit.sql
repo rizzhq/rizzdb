@@ -4,7 +4,6 @@
 
 -- @skip[non-goal:fetch-with-ties]: FETCH FIRST ... WITH TIES and SQL:2008 FETCH NEXT ROW ONLY
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) top-N sort plan checks
--- @skip[planned:ISS-bkqg]: LIMIT/OFFSET with generate_series SRF
 
 -- @include _test_setup.sql
 

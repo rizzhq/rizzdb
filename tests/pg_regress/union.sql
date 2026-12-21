@@ -3,7 +3,7 @@
 -- ORDER BY / LIMIT over UNION results, and UNION with table queries & aggregates.
 
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) append / merge-append plan tests
--- @skip[planned:ISS-bkqg]: UNION across heterogeneous composite/array/domain types
+-- @skip[non-goal:composite-domain-types]: UNION across heterogeneous composite/domain types
 
 -- @include _test_setup.sql
 
