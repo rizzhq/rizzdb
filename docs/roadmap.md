@@ -14,7 +14,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- No active milestone — `MS-0023` closed; choose the next milestone from `## Next` below.
+- No active milestone — [MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md) closed; choose the next milestone from `## Next` below.
 
 ## Next
 
@@ -38,16 +38,16 @@ Upcoming milestones in priority order (high-level scope; refined at activation):
 
 ## Later
 
-Unscheduled post-v1 backlog (`P3`): single-node table partitioning (`ISS-0020`), vector ANN and
-geospatial index families (`ISS-0022`), serializable snapshot isolation (SSI) and optional
-extension framework (`ISS-0023`), larger-than-memory / LTO benchmarks (`ISS-0018`), embedded
-range-scan cache (`ISS-0029`), long `IN`-list parser/range optimizations (`ISS-0108`, `ISS-p2qz`),
-and stateful property-test pilot (`ISS-hktr`).
+Unscheduled post-v1 backlog (`P3`): single-node table partitioning ([ISS-0020](issues/0020-single-node-partitions.md)), vector ANN and
+geospatial index families ([ISS-0022](issues/0022-future-index-families.md)), serializable snapshot isolation (SSI) and optional
+extension framework ([ISS-0023](issues/0023-extension-framework-isolation.md)), larger-than-memory / LTO benchmarks ([ISS-0018](issues/0018-query-scale-benchmarks-build-tuning.md)), embedded
+range-scan cache ([ISS-0029](issues/0029-pk-clustered-range-scan-cache-large-memtable.md)), long `IN`-list parser/range optimizations ([ISS-0108](issues/0108-a-statement-with-a-very-long-list-of-values.md), [ISS-p2qz](issues/p2qz-an-ordered-read-of-an-in-list-sorted-by-the.md)),
+and stateful property-test pilot ([ISS-hktr](issues/hktr-pilot-hegel-for-stateful-property-tests-against.md)).
 
 ## Done
 
 Each milestone record holds its full exit-criterion verdicts, measurements, and retrospective.
-Early foundation plans (`MS-0001`–`MS-0005`, P0–P4) live in [archive/](archive/).
+Early foundation plans ([MS-0001](milestones/0001-p0-storage-correctness-prototype.md)–[MS-0005](milestones/0005-p4-query-engine-and-server.md), P0–P4) live in [archive/](archive/).
 
 | Milestone | Closed | Highlights |
 | --- | --- | --- |
@@ -60,11 +60,11 @@ Early foundation plans (`MS-0001`–`MS-0005`, P0–P4) live in [archive/](archi
 | [MS-0039](milestones/0039-commit-path-prepared-index-deltas-chunked.md) | 2026-12-17 | Prepared index deltas outside commit lock, chunked WAL & write-set spill, `SELECT ... FOR UPDATE`/`SHARE` row locks + deadlock detection. |
 | [MS-0038](milestones/0038-one-query-engine-plan-algebra-optimizer-operator.md) | 2026-12-17 | Unified `rizzdb-exec` plan algebra, optimizer, and vectorized operator tree replacing legacy query routes. |
 | [MS-0037](milestones/0037-oracles-first-type-agreement-resource-bounds.md) | 2026-12-15 | Type/value agreement oracle, resource-cap/deadline oracle, deterministic executor, release A/B `bench-smoke`. |
-| [MS-0036](milestones/0036-target-architecture-decisions-and-prototypes.md) | 2026-12-15 | Target architecture ADRs (`ADR-0077`–`ADR-0083`) and push-pipeline / segmented-bitmap prototypes. |
+| [MS-0036](milestones/0036-target-architecture-decisions-and-prototypes.md) | 2026-12-15 | Target architecture ADRs ([ADR-0077](adr/0077-target-architecture-one-plan-and-executor.md)–[ADR-0083](adr/0083-derived-indexes-are-manifest-registered-segments.md)) and push-pipeline / segmented-bitmap prototypes. |
 | [MS-0032](milestones/0032-structural-convergence-single-binder-streaming.md) | 2026-12-15 | Single binder (`SlotId` IR), streaming `Txn` cursors, unified execution pipeline, and central `QueryLimits`. |
 | [MS-0029](milestones/0029-structural-consolidation-unified-sql-ir-sidecar.md) | 2026-12-14 | Structural consolidation across decoders, DDL/CommitFence, binder/coercion, sidecar stores, and `rizzdb-sync`. |
 | [MS-0030](milestones/0030-test-architecture-deterministic-reproduction-and.md) | 2026-12-13 | Structural `nextest` test tiers, `RIZZDB_SEED=` reproduction, shared nightly test archive, and `docs/testing.md`. |
-| [MS-0028](milestones/0028-architectural-hardening-resource-bounds-and-zero.md) | 2026-12-13 | Transactional DDL (`ADR-0060`), linear-time regex, undo-log savepoints, parser/server/COPY bounds, and multi-round red-team hardening. |
+| [MS-0028](milestones/0028-architectural-hardening-resource-bounds-and-zero.md) | 2026-12-13 | Transactional DDL ([ADR-0060](adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)), linear-time regex, undo-log savepoints, parser/server/COPY bounds, and multi-round red-team hardening. |
 | [MS-0022](milestones/0022-production-hosted-server-demo-on-gcp-kubernetes.md) | 2026-12-12 | Head-to-head search & HTAP parity vs. PostgreSQL + ParadeDB/`pg_duckdb`/`pg_mooncake` (NDCG@10 `1.0000`, `JsonOrderedTopNScan`). |
 | [MS-0027](milestones/0027-deep-postgresql-compatibility-upstream.md) | 2026-12-12 | Adapted `pg_regress` & `pg_isolation` suites, SQLancer NoREC/DQE/TLP + SQLsmith, Hermitage + Elle SI checks, external SLT corpora, PCI scorecard. |
 | [MS-0026](milestones/0026-postgresql-correctness-isolation-and.md) | 2026-12-12 | 38-digit `DECIMAL`, PG `ORDER BY NULL` semantics, concurrent FK integrity, binary `NUMERIC` wire codec, live PG differential harness. |
@@ -74,7 +74,7 @@ Early foundation plans (`MS-0001`–`MS-0005`, P0–P4) live in [archive/](archi
 | [MS-0019](milestones/0019-production-hardening-correctness-resource-bounds.md) | 2026-12-10 | Direct `bulk_load`, `JsonShredded`, 18-crate enforced DAG, `rizzdb-server` extraction, Format-4 CRC-32C. |
 | [MS-0016](milestones/0016-observability-otel-rollups-ingest-and-time.md) | 2026-12-09 | OTel rollups, adaptive WAL preallocation, `Delta2`/`FloatXor` time-series compression. |
 | [MS-0015](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md) | 2026-12-09 | Lazy disk-backed BM25 full-text search (Block-Max WAND, phrases, typos) and SQL `fts_match`/`bm25()`. |
-| [MS-0018](milestones/0018-cooldown-stability-dependency-audit-architecture.md) | 2026-12-09 | Cooldown: flake elimination, dependency slimming (`ADR-0050`), test binary consolidation, monolith splits. |
+| [MS-0018](milestones/0018-cooldown-stability-dependency-audit-architecture.md) | 2026-12-09 | Cooldown: flake elimination, dependency slimming ([ADR-0050](adr/0050-minimal-runtime-dependency-surface-and-optional.md)), test binary consolidation, monolith splits. |
 | [MS-0014](milestones/0014-performance-quick-wins-storage-compression-and.md) | 2026-12-08 | FSST/RLE/LZ4 column compression (3.4× smaller), `DESC` ordered indexes, `MIN`/`MAX` & CTE pushdowns. |
 | [MS-0017](milestones/0017-demo-polish-engine-top-n-lookup-join-and-preact.md) | 2026-12-08 | Streaming Top-N PK lookup join, Preact/Vite UI, DB-backed FTS suggest & Telemetry Dock. |
 | [MS-0013](milestones/0013-complete-e-shop-with-administration-and-cross-db.md) | 2026-12-06 | Complete 1M-product demo e-shop + `/admin` console and 3-way cross-DB benchmark. |

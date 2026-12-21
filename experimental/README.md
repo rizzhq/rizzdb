@@ -8,9 +8,9 @@ production `rizzdb` library or `rizzdb-server` binary**:
 - **`rizzdb-otel`** — Self-contained OpenTelemetry (OTLP/HTTP JSON) observability backend and
   Monitoring UI built on column-primary RizzDB tables.
 - **`rizzdb-pipeline-proto`** — Prototype of the pull and push operator interfaces (scan, filter,
-  hash aggregate, hash join) and the benchmark that chose between them (ADR-0078).
+  hash aggregate, hash join) and the benchmark that chose between them ([ADR-0078](../docs/adr/0078-physical-execution-is-push-pipelines-of-sources.md)).
 - **`rizzdb-bitmap-proto`** — Prototype of a bitmap index made of immutable pieces (segments, or one
-  per data run) and the benchmark against the resident index (ADR-0083).
+  per data run) and the benchmark against the resident index ([ADR-0083](../docs/adr/0083-derived-indexes-are-manifest-registered-segments.md)).
 - **`rizzdb-http`** — Minimal zero-dependency HTTP/1.1 transport shared by the experimental
   services and legacy embedded demo.
 

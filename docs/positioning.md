@@ -107,7 +107,7 @@ Because **PostgreSQL + extensions** (not vanilla PostgreSQL alone) is the most r
 a cloud engineering team would adopt today, we benchmarked RizzDB head-to-head against PostgreSQL 16,
 **ParadeDB (`pg_search 0.28.0`)**, **`pg_duckdb 1.2.2`**, and **`pg_mooncake 0.3.0`** on a 400k-row
 e-shop / SaaS HTAP + Search + JSON workload — see the full results and analysis in
-[docs/experiments/pg-extensions-eval.md](experiments/pg-extensions-eval.md) (`ISS-pntd`).
+[docs/experiments/pg-extensions-eval.md](experiments/pg-extensions-eval.md) ([ISS-pntd](issues/pntd-benchmark-and-evaluate-rizzdb-vs-postgresql-with.md)).
 
 Key dimensions tracked in ongoing evaluations against PostgreSQL + extensions:
   1. **Transactional OLTP latency & throughput** under concurrent writers (hot-SKU checkout,

@@ -42,11 +42,11 @@ deploys every commit of `main` that passed `CI`:
    and deploys it with `gcloud run deploy` (the revision is labelled with the commit), then checks
    `/api/health` on the live URL. The run shows the URL as the `demo` environment.
 
-### Measuring the deployed demo (MS-0006's protocol)
+### Measuring the deployed demo ([MS-0006](milestones/0006-demo-fast-and-robust.md)'s protocol)
 
 The same workflow started by hand with `measure` deploys nothing: it runs
 `scripts/demo-measure.py run --target cloudrun` on the runner and measures the live service by
-MS-0006's protocol (each fresh start is a new revision; about an hour for E1–E5). It uses the
+[MS-0006](milestones/0006-demo-fast-and-robust.md)'s protocol (each fresh start is a new revision; about an hour for E1–E5). It uses the
 deploy's identity (which may update the service) and its concurrency group (no deploy replaces
 the service meanwhile). The tables are in the run's summary; the readings are the artifact
 `demo-measure-<run id>`:

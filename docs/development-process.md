@@ -270,4 +270,6 @@ Documents and commits are in English. A commit subject says what changed and end
 issue (`(ISS-XXXX)`) when it belongs to one. Living docs (`AGENTS.md`, process/testing/reference
 guides, operational docs, READMEs) state current rules and behavior only — no dates,
 decision-log provenance, or milestone/phase history; history belongs in ADRs, issues,
-milestones, and `git log`.
+milestones, and `git log`. In user-facing docs (`README.md`, `docs/*.md`, `experimental/README.md`),
+always format `ADR-NNNN`, `MS-NNNN`, and `ISS-XXXX` references as clickable relative Markdown links
+rather than bare IDs.
