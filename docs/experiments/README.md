@@ -1,7 +1,7 @@
 # Experiments & Benchmarks
 
 This directory holds comparative benchmark reports, standing comparison tables, and measurement
-host records. Historical early-stage reports live in [../archive/experiments/](../archive/experiments/).
+host records. Historical early-stage reports live in the [archived experiments](../archive/experiments/).
 
 ## Key Public Reports
 
@@ -17,7 +17,7 @@ host records. Historical early-stage reports live in [../archive/experiments/](.
 ## Raw Benchmark Output & Run Manifest
 
 Raw benchmark output files are stored outside git in the benchmark results bucket
-(`gs://jsedlacek-nexdb-bench-results/runs/<run>/<file>`; see [../bench-gcp.md](../bench-gcp.md)):
+(`gs://jsedlacek-nexdb-bench-results/runs/<run>/<file>`; see [Measurement Host on Google Cloud](../bench-gcp.md)):
 
 - **Fetch a run:** [`scripts/bench/fetch-run.py`](../../scripts/bench/fetch-run.py) `<run> [DEST]` downloads raw files through the bench
   gateway (defaults to git-ignored `docs/experiments/raw/<run>/`).

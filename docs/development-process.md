@@ -32,7 +32,7 @@ verdict for every exit criterion — never softening an unmet criterion) and a b
 `## Retrospective` in the milestone file (what worked, friction & lessons learned,
 DX/CI/monolith/ADR check, and recommendation: next feature milestone, 1–2 hygiene issues, or a
 short cooldown), logs any unrecorded closeout/CI/test/tooling friction (retries, slow-test budget
-notes, broken reproducers, timeouts) to [suggestions.md](suggestions.md), and then proposes triage
+notes, broken reproducers, timeouts) to the [suggestion box](suggestions.md), and then proposes triage
 for all open suggestions. The user reviews and closes the milestone
 (`scripts/records.py milestone close MS-NNNN`). Each new milestone is activated and started in a
 fresh session so it begins with clean context.
@@ -146,8 +146,8 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
-- **Tests ([docs/testing.md](testing.md)):** new behaviour has a test; a defect's fix has a test in
-  the same commit. Follow [docs/testing.md](testing.md) for verification layers, deterministic
+- **Tests ([Testing & Verification Guide](testing.md)):** new behaviour has a test; a defect's fix has a test in
+  the same commit. Follow the [Testing & Verification Guide](testing.md) for verification layers, deterministic
   seeding (`RIZZDB_SEED=`), `SimVfs`/`SimClock`, and grouped integration binaries.
 - **Review:** once per issue, by a fresh agent that has not seen the author's reasoning, and
   only over code that touches concurrency, durability or recovery. An issue without such code
@@ -181,7 +181,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 ## Definition of done
 
 - **Before every push:** run `scripts/check-closeout.py --pre-push` (1:1 parity with push
-  [`ci.yml`](../.github/workflows/ci.yml); see [docs/testing.md](testing.md)), chained with `&&` so a failing check stops the
+  [`ci.yml`](../.github/workflows/ci.yml); see the [Testing & Verification Guide](testing.md)), chained with `&&` so a failing check stops the
   push: `scripts/check-closeout.py --pre-push && git push origin HEAD:main`. Never chain with `;`.
 - **At issue close, once:** run `scripts/check-closeout.py --pre-push` plus any relevant deep
   checks (`--differentials`, [`scripts/check-closeout.py`](../scripts/check-closeout.py), or `gh workflow run nightly.yml`), and a
@@ -240,7 +240,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   approval is needed for it; a deployed check follows only when the decision depends on it.
 - **The production demo is not a measurement host.** Experiments, comparisons and repeated
   fresh-instance measurements run on a service or VM of their own (the bench project,
-  [bench-gcp.md](bench-gcp.md)); the production service is measured only for a milestone's
+  [Measurement Host on Google Cloud](bench-gcp.md)); the production service is measured only for a milestone's
   final figures.
 
 ## Tooling
@@ -272,4 +272,6 @@ guides, operational docs, READMEs) state current rules and behavior only — no 
 decision-log provenance, or milestone/phase history; history belongs in ADRs, issues,
 milestones, and `git log`. In user-facing docs ([`README.md`](../README.md), `docs/*.md`, [`experimental/README.md`](../experimental/README.md)),
 always format `ADR-NNNN`, `MS-NNNN`, `ISS-XXXX`, and tracked repository file/directory path
-references as clickable relative Markdown links rather than bare IDs or unlinked paths.
+references as clickable relative Markdown links rather than bare IDs or unlinked paths, and use
+human-readable titles (rather than raw filenames or relative paths) as the link text when linking
+to documentation pages.

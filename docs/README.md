@@ -64,7 +64,7 @@ For maintainers and coding agents coordinating work:
 - **[Roadmap](roadmap.md)** — active milestone, upcoming high-level milestones, backlog, and
   completed milestones.
 - **[Development Process](development-process.md)** — delegation, checkpoints, record lifecycle,
-  measurements, and tooling conventions (see also [AGENTS.md](../AGENTS.md)).
+  measurements, and tooling conventions (see also the [Agent Guide](../AGENTS.md)).
 - **Records:** [Milestones](milestones/README.md) (`MS-NNNN`), [Issues](issues/README.md)
   (`ISS-XXXX`), [Independent Reviews](reviews/README.md), and the
   [Suggestion Box](suggestions.md).

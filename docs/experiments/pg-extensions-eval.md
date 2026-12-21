@@ -12,7 +12,7 @@ post-commit cross-session freshness, active compaction & online backup, and mixe
   Docker container with identical limits)
 - **Host:** DevBox Linux `6.18.65` (`x86_64`), 2 vCPU (`Intel Xeon @ 2.30 GHz`), 7.8 GiB RAM,
   Docker Engine `29.10.0` (diagnostic local 2-vCPU comparison; decision-grade NVMe / 4-vCPU
-  numbers remain on GCE `c3-standard-4-lssd` per [bench-gcp.md](../bench-gcp.md))
+  numbers remain on GCE `c3-standard-4-lssd` per [Measurement Host on Google Cloud](../bench-gcp.md))
 - **Protocol & script:** [scripts/bench/pg_extensions_bench.py](../../scripts/bench/pg_extensions_bench.py)
   — one engine running at a time inside identically constrained Docker containers (`--memory 2g
   --memory-swap 2g --cpus 2`), identical `250 ms` container memory sampling across every phase

@@ -11,7 +11,7 @@ The GCP resources below were created before the project was renamed and keep the
 
 - **Also hosts** the Demo E-shop (Cloud Run `rizzdb-demo-shop` in `europe-west1`, Artifact
   Registry `rizzdb-demo`, service accounts `rizzdb-demo-*`, WIF provider `rizzdb-demo`):
-  [deploy-demo-shop.md](deploy-demo-shop.md).
+  [Demo E-shop Deployment](deploy-demo-shop.md).
 - **Project:** `jsedlacek-nexdb-bench`, separate from the user's other projects. Its billing
   account is linked by the user.
 - **APIs:** Compute, Storage, Logging, Secret Manager.
@@ -201,7 +201,7 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
 ## Raw output and the run manifest
 
 Raw output stays in the bucket; the repository holds the results documents and
-[`docs/experiments/runs.tsv`](experiments/runs.tsv) ([docs/experiments/README.md](experiments/README.md)). Three
+[`docs/experiments/runs.tsv`](experiments/runs.tsv) ([Experiments & Benchmarks](experiments/README.md)). Three
 scripts reach it through the gateway, with sequential requests and one retry:
 
 - `scripts/bench/fetch-run.py RUN [DEST]`: downloads one run's files (default

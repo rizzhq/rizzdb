@@ -51,7 +51,7 @@
   RizzDB had a SQL layer, its driver calls the Rust transaction API directly (a read is a point
   read by primary key returning the whole row; an update reads by key, writes `balance + 1`, and
   commits; an insert writes one row in one transaction). SQL/pgwire benchmarks are reported
-  separately (e.g. [eshop-crossdb-results.md](eshop-crossdb-results.md)).
+  separately (e.g. [Cross-DB E-shop Benchmark](eshop-crossdb-results.md)).
 - **Clients:** 4 threads, closed loop; each operation is its own transaction, durable before
   the call returns. 30 s warm-up, then a 120 s measured window.
 - **Conflicts.** A RizzDB `WriteConflict` is retried at once with the same id; the

@@ -61,23 +61,23 @@ extensions**:
 3. **Predictable single-node efficiency:** Safe Rust (`#![deny(unsafe_code)]`), LSM compaction
    without PostgreSQL `VACUUM` bloat cliffs, group-commit WAL, explicit query memory pools, and
    tight RAM footprints (e.g., 1M-product e-shop + live OTel + events running inside a 512 MiB
-   Cloud Run container; [deploy-demo-shop.md](deploy-demo-shop.md)).
+   Cloud Run container; [Demo E-shop Deployment](deploy-demo-shop.md)).
 4. **PostgreSQL wire protocol + in-process Rust API:** Language-agnostic server access in
    production paired with container-free in-process testing and experimentation.
 
 ### Existing Measured Evidence (Snapshots, Not Final Verdicts)
 
 - **OLTP & live HTAP over TCP `pgwire` vs. PostgreSQL 16**
-  ([eshop-crossdb-results.md](experiments/eshop-crossdb-results.md),
-  [perf-audit-2026-12.md](experiments/perf-audit-2026-12.md)): RizzDB outperformed PostgreSQL 16 on
+  ([Cross-DB E-shop Benchmark](experiments/eshop-crossdb-results.md),
+  [Multi-Domain Performance Audit](experiments/perf-audit-2026-12.md)): RizzDB outperformed PostgreSQL 16 on
   6 of 7 e-shop scenarios (1.3–1.9× lower p50 on transactional workflows, 1.5× higher 16-client
   hot-SKU checkout throughput, and 3.7× faster live HTAP dashboard queries without ETL).
-- **Full-text search & facets** ([perf-audit-2026-12.md](experiments/perf-audit-2026-12.md),
+- **Full-text search & facets** ([Multi-Domain Performance Audit](experiments/perf-audit-2026-12.md),
   [MS-0015](milestones/0015-full-text-search-and-facets-at-tantivy-scale.md)): Tens to hundreds of
   times faster than PostgreSQL GIN and SQLite FTS5, and competitive with or faster than Tantivy on
   multi-term BM25 + disjunctive facet counts.
-- **Analytic scans & writes** ([engine-comparison.md](experiments/engine-comparison.md),
-  [issue-13-results.md](experiments/issue-13-results.md)): Column-primary scans land within
+- **Analytic scans & writes** ([Engine Read Comparison](experiments/engine-comparison.md),
+  [GCE Standing Comparison Run](experiments/issue-13-results.md)): Column-primary scans land within
   1.0–2.1× of single-threaded DuckDB (10–250× ahead of SQLite) while multi-writer group commit
   sustains 37k–45k durable single-row commits/s at ~2 ms p99.
 
@@ -107,7 +107,7 @@ Because **PostgreSQL + extensions** (not vanilla PostgreSQL alone) is the most r
 a cloud engineering team would adopt today, we benchmarked RizzDB head-to-head against PostgreSQL 16,
 **ParadeDB (`pg_search 0.28.0`)**, **`pg_duckdb 1.2.2`**, and **`pg_mooncake 0.3.0`** on a 400k-row
 e-shop / SaaS HTAP + Search + JSON workload — see the full results and analysis in
-[docs/experiments/pg-extensions-eval.md](experiments/pg-extensions-eval.md) ([ISS-pntd](issues/pntd-benchmark-and-evaluate-rizzdb-vs-postgresql-with.md)).
+[RizzDB vs. PostgreSQL + Extensions](experiments/pg-extensions-eval.md) ([ISS-pntd](issues/pntd-benchmark-and-evaluate-rizzdb-vs-postgresql-with.md)).
 
 Key dimensions tracked in ongoing evaluations against PostgreSQL + extensions:
   1. **Transactional OLTP latency & throughput** under concurrent writers (hot-SKU checkout,
