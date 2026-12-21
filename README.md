@@ -5,9 +5,13 @@
 One MVCC core, per-table row or column storage, built-in BM25 search and faceted bitmaps — no
 Elasticsearch, no ClickHouse, no CDC lag.
 
-> **Status: experimental, not production-ready.** There is no stable on-disk format or API yet
-> (older database directories are refused at open). See [docs/roadmap.md](docs/roadmap.md) for
-> current status and planned work.
+> **Status: Alpha (pre-1.0).** The transactional core, PostgreSQL wire protocol, and
+> SQL/analytics/search stack are continuously verified (deterministic simulation, crash/fault
+> testing, live PostgreSQL 19 differentials, and ORM suites), but **the on-disk format is not yet
+> frozen** (upgrades may require export/re-import) and **HA/replication, PITR, and server lifecycle
+> operations are still in progress**. Suitable for evaluation, local development, testing, and
+> non-critical workloads — not yet for mission-critical production. See
+> [docs/roadmap.md](docs/roadmap.md) for what remains before v1.0.
 >
 > **Live demo:** [demo.rizzdb.com](https://demo.rizzdb.com) — 1M-product e-shop with faceted
 > search, event/cohort analytics, and live OpenTelemetry monitoring inside a 512 MiB Cloud Run
@@ -129,18 +133,20 @@ See [docs/testing.md](docs/testing.md) for test tiers, commands, and verificatio
 
 ## Documentation
 
-- **Architecture:** [docs/architecture.md](docs/architecture.md)
-- **Positioning & alternatives:** [docs/positioning.md](docs/positioning.md)
-- **PostgreSQL compatibility & SQL matrix:** [docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)
-- **Roadmap, issues & decisions:** [docs/roadmap.md](docs/roadmap.md),
-  [docs/issues/](docs/issues/README.md), [docs/adr/](docs/adr/README.md) (history in
-  [docs/archive/](docs/archive/))
-- **Benchmarks & comparisons:** [docs/experiments/comparison-table.md](docs/experiments/comparison-table.md),
-  [docs/experiments/eshop-crossdb-results.md](docs/experiments/eshop-crossdb-results.md),
-  [docs/bench-gcp.md](docs/bench-gcp.md)
-- **Live demo deployment:** [docs/deploy-demo-shop.md](docs/deploy-demo-shop.md)
-- **Development process & testing:** [docs/development-process.md](docs/development-process.md),
-  [docs/testing.md](docs/testing.md), [AGENTS.md](AGENTS.md)
+Full audience-organized index: **[docs/README.md](docs/README.md)**.
+
+- **Using RizzDB:** [User Guide](docs/user-guide.md) (server CLI, auth/TLS, indexes/search/JSON,
+  backup/verify, embedded Rust API), [PostgreSQL compatibility & SQL matrix](docs/postgresql-compatibility.md),
+  and [live demo deployment](docs/deploy-demo-shop.md).
+- **Evaluating RizzDB:** [Positioning & alternatives](docs/positioning.md),
+  [standing comparison table](docs/experiments/comparison-table.md),
+  [PostgreSQL + extensions evaluation](docs/experiments/pg-extensions-eval.md), and
+  [e-shop cross-DB benchmark](docs/experiments/eshop-crossdb-results.md).
+- **Engine internals & verification:** [Architecture](docs/architecture.md),
+  [Testing & verification guide](docs/testing.md), [ADRs](docs/adr/README.md), and
+  [cloud benchmark host](docs/bench-gcp.md).
+- **Roadmap & process:** [Roadmap](docs/roadmap.md), [Development process](docs/development-process.md),
+  [Issues](docs/issues/README.md), and [AGENTS.md](AGENTS.md).
 
 ## License
 
