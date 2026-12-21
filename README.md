@@ -124,12 +124,12 @@ See [docs/testing.md](docs/testing.md) for test tiers, commands, and verificatio
 
 | Path | Role |
 | --- | --- |
-| `crates/rizzdb-server` | Standalone PostgreSQL v3.0 wire-protocol server (`SCRAM-SHA-256`, optional TLS, `/metrics`). |
-| `crates/rizzdb` | Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`). |
-| `crates/rizzdb-{core,log,sync,lsm,store,index,txn,sql,query,exec}` | Core engine: types, durability, concurrency/sync, LSM formats, table storage authorities, indexes, MVCC, SQL frontend, query entry points, and vectorized execution. |
-| `crates/rizzdb-demo-shop`, `crates/rizzdb-bench`, `web/` | 1M-product demo e-shop (Preact UI) and benchmark harness. |
-| `experimental/rizzdb-{events,otel,http}` | Exploratory cohort-events, OpenTelemetry, and HTTP crates isolated from production builds ([experimental/README.md](experimental/README.md)). |
-| `tests/`, `fuzz/`, `tools/xtask` | Reference model, fuzz targets, and workspace lints. |
+| [`crates/rizzdb-server`](crates/rizzdb-server) | Standalone PostgreSQL v3.0 wire-protocol server (`SCRAM-SHA-256`, optional TLS, `/metrics`). |
+| [`crates/rizzdb`](crates/rizzdb) | Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`). |
+| [`crates/rizzdb-core`](crates/rizzdb-core), [`log`](crates/rizzdb-log), [`sync`](crates/rizzdb-sync), [`lsm`](crates/rizzdb-lsm), [`store`](crates/rizzdb-store), [`index`](crates/rizzdb-index), [`txn`](crates/rizzdb-txn), [`sql`](crates/rizzdb-sql), [`query`](crates/rizzdb-query), [`exec`](crates/rizzdb-exec) | Core engine: types, durability, concurrency/sync, LSM formats, table storage authorities, indexes, MVCC, SQL frontend, query entry points, and vectorized execution. |
+| [`crates/rizzdb-demo-shop`](crates/rizzdb-demo-shop), [`crates/rizzdb-bench`](crates/rizzdb-bench), [`web/`](web/) | 1M-product demo e-shop (Preact UI) and benchmark harness. |
+| [`experimental/rizzdb-events`](experimental/rizzdb-events), [`otel`](experimental/rizzdb-otel), [`http`](experimental/rizzdb-http) | Exploratory cohort-events, OpenTelemetry, and HTTP crates isolated from production builds ([experimental/README.md](experimental/README.md)). |
+| [`tests/`](tests/), [`fuzz/`](fuzz/), [`tools/xtask`](tools/xtask) | Reference model, fuzz targets, and workspace lints. |
 
 ## Documentation
 
