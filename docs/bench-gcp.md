@@ -54,7 +54,7 @@ Sessions reach GCP only through the gateway, so neither gcloud nor its MCP tool 
 nothing has to be approved.
 
 - **Service:** `https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app`, the Cloud Run service
-  `nexdb-bench-gw`. Its source is `scripts/bench/gateway/`; it is deployed with Cloud Build from
+  `nexdb-bench-gw`. Its source is [`scripts/bench/gateway/`](../scripts/bench/gateway/); it is deployed with Cloud Build from
   `cloudbuild.yaml`, which reads the sources of a pushed commit from GitHub: `gcloud builds
   submit --no-source --config=cloudbuild.yaml --substitutions=_COMMIT=<40 hex>` (the one step
   that needs the gcloud MCP tool).
@@ -86,15 +86,15 @@ nothing has to be approved.
   | `GET /jobs/<run>` | Returns the build status, the execution's task counts, `done` and the result lines |
 
 - **What the VM runs:** it clones the commit and runs that commit's own
-  `scripts/bench/gce-startup.sh`, a shim that starts `scripts/bench/gce_startup.py` (Python 3,
+  [`scripts/bench/gce-startup.sh`](../scripts/bench/gce-startup.sh), a shim that starts [`scripts/bench/gce_startup.py`](../scripts/bench/gce_startup.py) (Python 3,
   standard library only; the `debian-12` image has `python3`). A new suite therefore only needs
   a commit that adds it to `SUITES` in that program (a tuple of steps) and its commands to
-  `scripts/tests/fixtures/gce_startup_suites.json`, recorded with
+  [`scripts/tests/fixtures/gce_startup_suites.json`](../scripts/tests/fixtures/gce_startup_suites.json), recorded with
   `python3 scripts/tests/gce_startup_suites_test.py record <suite>` (also after changing a
   suite). `RIZZDB_SUITE_DRY=1 python3 scripts/bench/gce_startup.py <suite>` prints a suite's
   commands (`list`: the suite names); without `RIZZDB_SUITE_DRY` the program refuses to run
   anywhere but a Compute Engine VM. The self-test is `python3 scripts/tests/gce_startup_test.py`.
-- **Engine suites:** `engine-ab` runs `scripts/bench-smoke.py` with this commit against itself
+- **Engine suites:** `engine-ab` runs [`scripts/bench-smoke.py`](../scripts/bench-smoke.py) with this commit against itself
   (A/A), then against `ENGINE_BASE` (A/B), and judges each A/B metric past its own A/A delta
   (`--noise`; a metric whose A/A delta exceeds 10% is marked `NOISY`). `engine-profile` runs
   the same script once on the profiling build (frame pointers, line tables) under
@@ -116,7 +116,7 @@ curl -s $G/runs/p18-baseline-1
 First requests on a fresh Cloud Run instance are measured by a job of its own, not on the
 production demo ([process, "Measurements"](development-process.md#measurements)). Each task of
 the job is a fresh instance (1 vCPU, 512 MiB, gen2, `europe-west1`, as the demo's service) and
-runs one mode of `scripts/bench/cloudrun-job/bench.py`:
+runs one mode of [`scripts/bench/cloudrun-job/bench.py`](../scripts/bench/cloudrun-job/bench.py):
 
 - `rizz-*`: the demo server's first request (engine ms from the query profile, file reads);
 - `duck-*`: the same query on DuckDB, over the same products exported at the image build;
@@ -131,7 +131,7 @@ scripts/bench/cloudrun_job.py launch --run e2-1 --commit "$(git rev-parse HEAD)"
 scripts/bench/cloudrun_job.py results --run e2-1          # again later; --json for the lines
 ```
 
-`launch` sends the job's sources (`scripts/bench/cloudrun-job/`, as they are in the working
+`launch` sends the job's sources ([`scripts/bench/cloudrun-job/`](../scripts/bench/cloudrun-job/), as they are in the working
 tree) and the commit; the commit's demo image must exist (a deploy of that commit, or an
 earlier one whose engine is the one to measure). The gateway builds the job's image with Cloud
 Build, deploys the job `rizzdb-bench-job` and executes it: 30 tasks by default (10 modes, 3
@@ -139,11 +139,11 @@ times each), one at a time, about 10 minutes and a few cents. Each task prints o
 with its run id; `results` reads them from Cloud Logging and prints the median per mode.
 
 **The engine comparison** runs as the same job with other sources (`--job compare`,
-`scripts/bench/compare/`): synthetic data (1M rows) and the databases of RizzDB (row-primary
+[`scripts/bench/compare/`](../scripts/bench/compare/)): synthetic data (1M rows) and the databases of RizzDB (row-primary
 and column-primary tables), DuckDB, SQLite and ClickHouse are built at image build; a task runs
 one engine and one class of queries (`scan`, `serving`, `cold`) in a fresh instance, 45 tasks
 (5 engines, 3 classes, 3 times each). The demo image of the commit must hold
-`rizzdb-sqlbench` (every image since ISS-0085).
+`rizzdb-sqlbench` (every image since [ISS-0085](issues/0085-a-synthetic-benchmark-compares-rizzdb-with.md)).
 
 ```bash
 scripts/bench/cloudrun_job.py launch --run cmp-1 --commit "$(git rev-parse HEAD)" --job compare --wait
@@ -171,7 +171,7 @@ The job costs nothing between executions.
 
 ## Launch through GitHub Actions
 
-The workflow `Bench` (`.github/workflows/bench.yml`, started by hand) runs one measurement and
+The workflow `Bench` ([`.github/workflows/bench.yml`](../.github/workflows/bench.yml), started by hand) runs one measurement and
 waits for it, so a run needs neither a session on the `rizzdb` environment nor gcloud:
 
 ```bash
@@ -181,7 +181,7 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
 
 - **Inputs:** `suite` (required), `commit` (40 hex, pushed; empty means the head of `main`),
   `run` (empty means `<suite>-<date>-<commit7>-<attempt>`).
-- **What it does:** `scripts/bench/gh-run.py` launches the run (`POST /runs`) and polls
+- **What it does:** [`scripts/bench/gh-run.py`](../scripts/bench/gh-run.py) launches the run (`POST /runs`) and polls
   `GET /runs/<run>` each minute until the VM writes `status`; the job fails unless it is `ok`,
   or if the VM is gone with no status. Meanwhile the job log streams the startup script's output from
   the VM's serial console (`GET /runs/<run>/serial?start=`, every 15 s; boot and kernel lines
@@ -192,21 +192,21 @@ gh api -X POST repos/rizzhq/rizzdb/actions/workflows/bench.yml/dispatches -f ref
 - **Access to GCP:** Workload Identity Federation, no key in GitHub. Pool `github`, provider
   `rizzdb-bench` (project `jsedlacek-nexdb-bench`); its condition admits only a token of this
   repository (by id, so a re-created repository of the same name does not match), from
-  `.github/workflows/bench.yml` on `refs/heads/main`, started by `workflow_dispatch` (which
+  [`.github/workflows/bench.yml`](../.github/workflows/bench.yml) on `refs/heads/main`, started by `workflow_dispatch` (which
   only users with write access can start). That identity may read the secret `bench-gw-key`
   and nothing else; the workflow passes the key to the gateway, whose limits stay as they are.
-- **Results:** as for any run, the results document and `docs/experiments/runs.tsv`
+- **Results:** as for any run, the results document and [`docs/experiments/runs.tsv`](experiments/runs.tsv)
   (`manifest.py`) are written by a session afterwards; the artifact is a convenience copy.
 
 ## Raw output and the run manifest
 
 Raw output stays in the bucket; the repository holds the results documents and
-`docs/experiments/runs.tsv` ([docs/experiments/README.md](experiments/README.md)). Three
+[`docs/experiments/runs.tsv`](experiments/runs.tsv) ([docs/experiments/README.md](experiments/README.md)). Three
 scripts reach it through the gateway, with sequential requests and one retry:
 
 - `scripts/bench/fetch-run.py RUN [DEST]`: downloads one run's files (default
   `docs/experiments/raw/<run>/`, ignored by git).
-- `scripts/bench/manifest.py`: rewrites `docs/experiments/runs.tsv`, one line per file of every
+- [`scripts/bench/manifest.py`](../scripts/bench/manifest.py): rewrites [`docs/experiments/runs.tsv`](experiments/runs.tsv), one line per file of every
   finished run the gateway lists (`run`, `file`, bytes, SHA-256); it skips and names a run that
   an active VM is writing, and writes nothing if a fetch fails or a VM starts writing a fetched
   run. Re-run after every launch, in the commit that adds the results document.
@@ -217,7 +217,7 @@ scripts reach it through the gateway, with sequential requests and one retry:
 
 The MCP tool asks for approval on every call; use this path only when the gateway is down.
 
-`scripts/bench/gce_startup.py` is the startup script (not the shim `gce-startup.sh`, which
+[`scripts/bench/gce_startup.py`](../scripts/bench/gce_startup.py) is the startup script (not the shim `gce-startup.sh`, which
 needs the clone beside it: the program clones the commit itself when the gateway's bootstrap
 has not). The job is in the instance metadata:
 

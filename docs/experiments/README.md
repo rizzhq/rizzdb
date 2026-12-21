@@ -19,10 +19,10 @@ host records. Historical early-stage reports live in [../archive/experiments/](.
 Raw benchmark output files are stored outside git in the benchmark results bucket
 (`gs://jsedlacek-nexdb-bench-results/runs/<run>/<file>`; see [../bench-gcp.md](../bench-gcp.md)):
 
-- **Fetch a run:** `scripts/bench/fetch-run.py <run> [DEST]` downloads raw files through the bench
+- **Fetch a run:** [`scripts/bench/fetch-run.py`](../../scripts/bench/fetch-run.py) `<run> [DEST]` downloads raw files through the bench
   gateway (defaults to git-ignored `docs/experiments/raw/<run>/`).
 - **Run manifest:** [`runs.tsv`](runs.tsv) records every archived file (`run`, `file`, `bytes`,
-  `sha256`). Regenerate it with `scripts/bench/manifest.py` after launching a measurement run, and
-  verify a local download with `scripts/bench/verify-raw.py`.
+  `sha256`). Regenerate it with [`scripts/bench/manifest.py`](../../scripts/bench/manifest.py) after launching a measurement run, and
+  verify a local download with [`scripts/bench/verify-raw.py`](../../scripts/bench/verify-raw.py).
 - **Historical links:** Older results documents may contain relative `raw/...` links from before
   raw output moved out of git (last snapshot with `raw/` in git: `e6cafb53`).

@@ -7,7 +7,7 @@ risky once, and tell the user what happened.
 
 An agent (the coordinator) plans, implements, reviews and closes issues without waiting for
 the user. Once a milestone is active, implement all of its issues sequentially in one continuous
-run without stopping between issues (close and push each issue, start `scripts/watch-ci.py` in the
+run without stopping between issues (close and push each issue, start [`scripts/watch-ci.py`](../scripts/watch-ci.py) in the
 background, and move straight to the next issue), stopping only for a fundamental blocker, a
 checkpoint listed below, or final milestone closeout review.
 
@@ -26,7 +26,7 @@ verdicts, what was cut or missed, anything the user should know, and a 1-line
 disposition for each open entry (an issue, a process or tooling change, a merge, or a drop with its
 reason), the user decides, and one commit applies them. **A milestone close waits for the user:** once all milestone issues are `done`, the coordinator
 moves the milestone to `in-review` (`scripts/records.py milestone review MS-NNNN`) to run the
-closeout gate (including a green full `nightly.yml` run on the milestone-closing commit) and
+closeout gate (including a green full [`nightly.yml`](../.github/workflows/nightly.yml) run on the milestone-closing commit) and
 measure exit criteria by its protocol, writes `## Outcome` (with an explicit `MET` or `NOT MET`
 verdict for every exit criterion — never softening an unmet criterion) and a brief
 `## Retrospective` in the milestone file (what worked, friction & lessons learned,
@@ -41,24 +41,24 @@ fresh session so it begins with clean context.
 
 | Kind | Location | When |
 | --- | --- | --- |
-| Docs index | `docs/README.md` | Audience-based index across product evaluation, application usage, engine internals, and process |
-| User guide | `docs/user-guide.md` | Running `rizzdb-server`, client/ORM setup, storage/index/search/JSON recipes, and embedded Rust API |
-| Positioning | `docs/positioning.md` | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
-| Compatibility | `docs/postgresql-compatibility.md` | PostgreSQL SQL/wire compatibility matrix, PCI scorecard, and behavioural difference catalogue |
-| Architecture | `docs/architecture.md` | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
-| Roadmap | `docs/roadmap.md` | The direction: active milestone, high-level upcoming milestones, later backlog, and completed summary |
+| Docs index | [`docs/README.md`](README.md) | Audience-based index across product evaluation, application usage, engine internals, and process |
+| User guide | [`docs/user-guide.md`](user-guide.md) | Running `rizzdb-server`, client/ORM setup, storage/index/search/JSON recipes, and embedded Rust API |
+| Positioning | [`docs/positioning.md`](positioning.md) | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
+| Compatibility | [`docs/postgresql-compatibility.md`](postgresql-compatibility.md) | PostgreSQL SQL/wire compatibility matrix, PCI scorecard, and behavioural difference catalogue |
+| Architecture | [`docs/architecture.md`](architecture.md) | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
+| Roadmap | [`docs/roadmap.md`](roadmap.md) | The direction: active milestone, high-level upcoming milestones, later backlog, and completed summary |
 | Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: high-level design while `planned` (issues optional), then exit criteria/protocol at activation, then outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
-| Testing guide | `docs/testing.md` | Full testing architecture, rationale for each verification layer, CI workflows, reproduction, and test-writing checklist |
-| Suggestion box | `docs/suggestions.md` | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close. An engine defect or idea is an issue instead |
+| Testing guide | [`docs/testing.md`](testing.md) | Full testing architecture, rationale for each verification layer, CI workflows, reproduction, and test-writing checklist |
+| Suggestion box | [`docs/suggestions.md`](suggestions.md) | Friction in the process, tooling, tests or instructions, and small code nits: one dated entry each (`scripts/records.py suggest`), triaged at milestone close. An engine defect or idea is an issue instead |
 | Independent review | `docs/reviews/YYYY-MM-DD-<reviewer>.md` | Periodic fresh-agent project assessment; triaged once via an appended `## Triage` section (`scripts/records.py review list`, [rules](reviews/README.md)) |
-| Archive | `docs/archive/` | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
+| Archive | [`docs/archive/`](archive/) | Historical, not kept up to date: milestone plans and decision logs (P0–P4), phase specs and logs (Phases 0–71, `phases/`), experiment results, the storage RFC, past reviews |
 
 Milestones, issues and ADRs are records of the same shape: one file each, named `<id>-<slug>.md`,
-its state in a front matter, its heading `# <ID> — <title>`. `scripts/records.py` lists, filters,
+its state in a front matter, its heading `# <ID> — <title>`. [`scripts/records.py`](../scripts/records.py) lists, filters,
 creates and checks them (`scripts/records.py check` runs before every push); the `records` skill
-(`.claude/skills/records/`) and `AGENTS.md` say how to work with them.
+([`.claude/skills/records/`](../.claude/skills/records/)) and [`AGENTS.md`](../AGENTS.md) say how to work with them.
 
 ### Identifiers
 
@@ -80,7 +80,7 @@ number.
 A code comment says why the code is so and cites a decision (`ADR-NNNN`) or a rule, not the
 issue or phase that wrote it: that history is in `git blame` and the commit's issue.
 `cargo xtask check-disallowed` fails on any `Phase N` or `ISS-XXXX` reference in Rust under
-`crates/` or `tests/`, on a reference to a record or phase that does not exist, and on the old
+[`crates/`](../crates/) or [`tests/`](../tests/), on a reference to a record or phase that does not exist, and on the old
 forms (an ADR number after a space, an issue as a hash and its number).
 
 ### Issue workflow
@@ -108,7 +108,7 @@ a blocker of the work; [issues](issues/README.md) defines each class.
    ambiguity, or mismatch via `scripts/records.py suggest ISS-XXXX "..."`, write `## Outcome`
    (delivered as specified or what differed, measurements with their protocol, the gate the claim
    rests on), write or amend an ADR if a significant decision was made or changed, file each
-   follow-up as a new issue (`scripts/records.py issue new`), update `README.md` if architecture,
+   follow-up as a new issue (`scripts/records.py issue new`), update [`README.md`](../README.md) if architecture,
    crates or public capabilities changed, run `scripts/records.py issue close ISS-XXXX` (sets
    `status: done` and `closed: <date>` and prints closeout reminders) and `scripts/records.py
    check`, and include `Friction / suggestions:` in the close report (`none` only if nothing
@@ -168,7 +168,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **Scoped blind Red-Team as a source of oracle cases:** on milestones that change storage,
   transactions, SQL semantics, or server/pgwire, one round of fresh read-only agents split
   across the affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics,
-  Server/pgwire) with no access to `docs/reviews/`, `docs/issues/`, `docs/milestones/`, or
+  Server/pgwire) with no access to [`docs/reviews/`](reviews/), [`docs/issues/`](issues/), [`docs/milestones/`](milestones/), or
   `git log`, asked to report only verifiable P0/P1 defects with a concrete trigger path. Each
   confirmed finding is fixed as a class and turned into an oracle case or generator rule; a
   milestone does not use "an audit round with zero findings" as an exit criterion, and rounds
@@ -181,19 +181,19 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 ## Definition of done
 
 - **Before every push:** run `scripts/check-closeout.py --pre-push` (1:1 parity with push
-  `ci.yml`; see [docs/testing.md](testing.md)), chained with `&&` so a failing check stops the
+  [`ci.yml`](../.github/workflows/ci.yml); see [docs/testing.md](testing.md)), chained with `&&` so a failing check stops the
   push: `scripts/check-closeout.py --pre-push && git push origin HEAD:main`. Never chain with `;`.
 - **At issue close, once:** run `scripts/check-closeout.py --pre-push` plus any relevant deep
-  checks (`--differentials`, `scripts/check-closeout.py`, or `gh workflow run nightly.yml`), and a
-  crash campaign (`scripts/crash-campaign.py`) when touching durability or recovery.
-- **At milestone close:** a green full `nightly.yml` run on the milestone-closing commit (covering
+  checks (`--differentials`, [`scripts/check-closeout.py`](../scripts/check-closeout.py), or `gh workflow run nightly.yml`), and a
+  crash campaign ([`scripts/crash-campaign.py`](../scripts/crash-campaign.py)) when touching durability or recovery.
+- **At milestone close:** a green full [`nightly.yml`](../.github/workflows/nightly.yml) run on the milestone-closing commit (covering
   `build-artifacts`, `full`, `lsm-tiny`, `differentials`, `storage-column`, `fuzz-smoke`,
   `pg-drivers`, `blackbox`, `pg-compat`, `orm-compat`, and `macos-smoke`) before closing the milestone
   (`scripts/records.py milestone close MS-NNNN`).
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.
-- `README.md`, `docs/architecture.md`, and ADRs agree with the code.
+- [`README.md`](../README.md), [`docs/architecture.md`](architecture.md), and ADRs agree with the code.
 
 ## Measurements
 
@@ -210,11 +210,11 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
   fix cites the parent and the fix ("on `a1b2c3d`, the parent of the fix `e4f5a6b`"), never a bare
   hash beside an issue id, which reads as the fix.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
-- **Release A/B (`scripts/bench-smoke.py`):** a milestone or hot-path issue that sets "no
+- **Release A/B ([`scripts/bench-smoke.py`](../scripts/bench-smoke.py)):** a milestone or hot-path issue that sets "no
   performance regression" measures it with this script on one host: `--baseline-bin-dir B
   --bin-dir C` runs both release builds with their rounds interleaved (or `--save-baseline` with
   one build and `--compare` with the other). It runs `oltp-embedded`, `fts-probe`,
-  `eshop-analytics` and the `items` suite of `rizzdb-sqlbench` (`crates/rizzdb-bench/suites/items/`;
+  `eshop-analytics` and the `items` suite of `rizzdb-sqlbench` ([`crates/rizzdb-bench/suites/items/`](../crates/rizzdb-bench/suites/items/);
   DML on a fresh copy of the loaded database each round), takes the median per metric, and fails
   on a metric more than 10% slower, a changed `explain_*` plan or changed query rows. A flagged
   sub-millisecond query is confirmed with instruction counts (next rule) before it counts. On the
@@ -245,18 +245,18 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 
 ## Tooling
 
-- **No new shell scripts, and no awk, sed or grep over source code.** `scripts/check-scripts.py`
+- **No new shell scripts, and no awk, sed or grep over source code.** [`scripts/check-scripts.py`](../scripts/check-scripts.py)
   fails on a tracked `*.sh` file that is not a listed entry shim.
-- **A check that reads Rust sources is Rust:** a rule in `tools/xtask`, over tokens
+- **A check that reads Rust sources is Rust:** a rule in [`tools/xtask`](../tools/xtask), over tokens
   (`cargo xtask ...`), with a fixture whose marked lines it must report exactly and a unit test.
-- **Everything else is Python:** standard library only, a unit test under `scripts/tests/` for
+- **Everything else is Python:** standard library only, a unit test under [`scripts/tests/`](../scripts/tests/) for
   its logic, external commands through `subprocess` with their exit status checked. Formatting and
-  lint rules live in `ruff.toml` (`line-length = 100`), enforced by `scripts/check-scripts.py`
+  lint rules live in [`ruff.toml`](../ruff.toml) (`line-length = 100`), enforced by [`scripts/check-scripts.py`](../scripts/check-scripts.py)
   (`ruff check` + `ruff format --check`, matching `cargo fmt --check` for Rust).
 - **Shell only as an entry shim:** when something outside the repository executes a path, that
   file starts the real program and does nothing else (at most 40 lines). One older exception
-  is listed beside the shim in `scripts/check-scripts.py`: the permission hook under
-  `.claude/hooks/`, which an agent does not rewrite on its own.
+  is listed beside the shim in [`scripts/check-scripts.py`](../scripts/check-scripts.py): the permission hook under
+  [`.claude/hooks/`](../.claude/hooks/), which an agent does not rewrite on its own.
 - **Before adding a tool or a rule, ask whether it is needed.** A check nobody would miss is
   deleted, not ported.
 - **Uncommitted work stays recoverable.** Set work aside with `git stash -u` (plain
@@ -267,9 +267,9 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 ## Conventions
 
 Documents and commits are in English. A commit subject says what changed and ends with its
-issue (`(ISS-XXXX)`) when it belongs to one. Living docs (`AGENTS.md`, process/testing/reference
+issue (`(ISS-XXXX)`) when it belongs to one. Living docs ([`AGENTS.md`](../AGENTS.md), process/testing/reference
 guides, operational docs, READMEs) state current rules and behavior only — no dates,
 decision-log provenance, or milestone/phase history; history belongs in ADRs, issues,
-milestones, and `git log`. In user-facing docs (`README.md`, `docs/*.md`, `experimental/README.md`),
-always format `ADR-NNNN`, `MS-NNNN`, and `ISS-XXXX` references as clickable relative Markdown links
-rather than bare IDs.
+milestones, and `git log`. In user-facing docs ([`README.md`](../README.md), `docs/*.md`, [`experimental/README.md`](../experimental/README.md)),
+always format `ADR-NNNN`, `MS-NNNN`, `ISS-XXXX`, and tracked repository file/directory path
+references as clickable relative Markdown links rather than bare IDs or unlinked paths.

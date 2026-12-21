@@ -1,6 +1,6 @@
 # Deploying RizzDB Demo E-shop to Google Cloud Run (Scale-to-Zero)
 
-`crates/rizzdb-demo-shop` is a self-contained Rust web app over embedded `rizzdb` + `rizzdb-events`
+[`crates/rizzdb-demo-shop`](../crates/rizzdb-demo-shop) is a self-contained Rust web app over embedded `rizzdb` + `rizzdb-events`
 (1M products, 20k users, 50k orders, ~125k order items, ~155k behavioral events; ~399 MiB on disk).
 
 **Live:** <https://demo.rizzdb.com> (also <https://rizzdb-demo-shop-nayc2yyo6a-ew.a.run.app>)
@@ -73,7 +73,7 @@ All in the project `jsedlacek-nexdb-bench` (shared with the [bench host](bench-g
 | Cloud Run service `rizzdb-demo-shop` | The demo; 1 vCPU, 512 MiB, 0–1 instances, gen2, instance-based billing, public (`allUsers` invoker) |
 | Service account `rizzdb-demo-run` | Runtime identity of the service; holds only `telemetry.tracesWriter` on the project (span export, see [Observability](#observability)) |
 | Service account `rizzdb-demo-deploy` | Used by the workflow: `artifactregistry.writer` on `rizzdb-demo`, `run.developer` on the service `rizzdb-demo-shop` only, `iam.serviceAccountUser` on `rizzdb-demo-run` only |
-| WIF provider `rizzdb-demo` (pool `github`) | Admits only `deploy-demo.yml` on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
+| WIF provider `rizzdb-demo` (pool `github`) | Admits only [`deploy-demo.yml`](../.github/workflows/deploy-demo.yml) on `refs/heads/main` of this repository (by id), started by `workflow_run` or `workflow_dispatch`; only that workflow may impersonate `rizzdb-demo-deploy`. No key is stored in GitHub |
 
 ### One-time setup (project owner)
 
