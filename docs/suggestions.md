@@ -29,3 +29,6 @@ entries up to the first triage are in [archive/suggestions-2026-11.md](archive/s
 
 ## Open
 
+- 2026-12-21 (review 2026-12-21): Six P0 defects (ISS-0yxa, ISS-4vcv, ISS-9h31, ISS-p1va, ISS-20c3, ISS-3h51) and the 16 MiB DML cap were invisible to milestone evidence because user-visible exit criteria (MS-0039 criterion 2, COPY, BACKUP) were measured through the embedded API or a single path; require that a criterion about SQL-visible behaviour is measured through rizzdb-server over pgwire and on both the normal and the chunked commit path.
+- 2026-12-21 (review 2026-12-21): The cloud review session had no PostgreSQL server, so six sub-reviewers used PostgreSQL knowledge plus SQLite as the oracle and could not run scripts/verify-pg-compat.py; provide a reference PostgreSQL in the cloud environment setup (or a documented one-command install) so independent reviews can use the live differential.
+- 2026-12-21 (review 2026-12-21): docs/reviews/README.md limits companion artifacts to py/sql plus compact JSON/text, but a multi-area review naturally produces per-area markdown write-ups (kept here as AREA-*.md) and review scripts are outside scripts/check-scripts.py (ruff reports 221 findings in this directory, 11+ in earlier ones); state whether per-area markdown is allowed and whether reproducers are lint-exempt frozen evidence.

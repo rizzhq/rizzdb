@@ -1,0 +1,73 @@
+-- SQL: UNION / INTERSECT / EXCEPT branches with different column counts are not rejected.
+-- PostgreSQL: ERROR 42601 "each UNION query must have the same number of columns" for all of these.
+DROP TABLE IF EXISTS so1; DROP TABLE IF EXISTS so2;
+DROP TABLE
+DROP TABLE
+CREATE TABLE so1 (id int primary key, a int);
+CREATE TABLE
+CREATE TABLE so2 (id int primary key, a int, secret text);
+CREATE TABLE
+INSERT INTO so1 VALUES (1, 10), (2, 20);
+INSERT 0 2
+INSERT INTO so2 VALUES (1, 10, 's1'), (3, 30, 's3');
+INSERT 0 2
+-- (1) right branch wider: extra columns silently dropped, query "succeeds"
+SELECT 1 UNION SELECT 2, 3;
+ ?column? 
+----------
+        1
+        2
+(2 rows)
+SELECT id, a FROM so1 UNION ALL SELECT id, a, secret FROM so2 ORDER BY 1;
+ id | a  
+----+----
+  1 | 10
+  1 | 10
+  2 | 20
+  3 | 30
+(4 rows)
+-- (2) INTERSECT / EXCEPT compare only the left arm's prefix -> wrong set results instead of an error
+SELECT id, a FROM so1 INTERSECT SELECT id, a, secret FROM so2;
+ id | a  
+----+----
+  1 | 10
+(1 row)
+SELECT id, a FROM so1 EXCEPT SELECT * FROM so2 ORDER BY 1;
+ id | a  
+----+----
+  2 | 20
+(1 row)
+SELECT 1, 2 EXCEPT ALL SELECT 1, 2, 3;
+ ?column? | ?column? 
+----------+----------
+(0 rows)
+-- (3) left branch wider: executor panic (rizzdb-exec/src/select.rs:479, slice index out of range),
+--     reported to the client as XX000 "internal error during statement execution"
+SELECT 1 AS a, 'x' AS b UNION SELECT 2;
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/SQL-setop-arity.sql:17: ERROR:  internal error during statement execution
+SELECT 1, 2 INTERSECT SELECT 1;
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/SQL-setop-arity.sql:18: ERROR:  internal error during statement execution
+SELECT * FROM (SELECT id, a FROM so1 UNION ALL SELECT id FROM so2) s;
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/SQL-setop-arity.sql:19: ERROR:  internal error during statement execution
+WITH c AS (SELECT 1, 2 UNION SELECT 3) SELECT * FROM c;
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/SQL-setop-arity.sql:20: ERROR:  internal error during statement execution
+-- (4) VALUES rows of different lengths are accepted (PG: "VALUES lists must all be the same length")
+INSERT INTO so1 VALUES (5, 50), (6);
+INSERT 0 2
+SELECT * FROM so1 ORDER BY id;
+ id | a  
+----+----
+  1 | 10
+  2 | 20
+  5 | 50
+  6 |   
+(4 rows)
+SELECT 1;  -- connection still usable
+ ?column? 
+----------
+        1
+(1 row)
+range start index 2 out of range for slice of length 1
+
+thread 'rizzdb-conn-19' (20313) panicked at crates/rizzdb-exec/src/select.rs:479:25:
+range start index 2 out of range for slice of length 1

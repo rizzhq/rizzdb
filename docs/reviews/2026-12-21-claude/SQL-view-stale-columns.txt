@@ -1,0 +1,76 @@
+-- SQL: a persisted view silently mislabels / mis-types columns after ALTER TABLE on its base table.
+-- PostgreSQL refuses the DROP COLUMN / DROP TABLE (2BP01) because the view depends on it, and a
+-- `SELECT *` view keeps exactly the columns it had when created.
+DROP VIEW IF EXISTS v1; DROP VIEW IF EXISTS v3; DROP TABLE IF EXISTS vt;
+DROP VIEW
+DROP VIEW
+DROP TABLE
+CREATE TABLE vt (id int primary key, a int, b text);
+CREATE TABLE
+INSERT INTO vt VALUES (1, 10, 'x'), (2, 20, 'y');
+INSERT 0 2
+CREATE VIEW v1 AS SELECT * FROM vt;
+CREATE VIEW
+CREATE VIEW v3 (k, amount, label) AS SELECT id, a, b FROM vt;
+CREATE VIEW
+ALTER TABLE vt ADD COLUMN c int DEFAULT 5;
+ALTER TABLE
+SELECT * FROM v1 ORDER BY id;          -- PG: 3 columns (id, a, b); RizzDB: 4
+ id | a  | b | c 
+----+----+---+---
+  1 | 10 | x | 5
+  2 | 20 | y | 5
+(2 rows)
+ALTER TABLE vt DROP COLUMN a;          -- PG: ERROR 2BP01 (view v1/v3 depend on column a)
+ALTER TABLE
+SELECT * FROM v1 ORDER BY id;          -- RizzDB: header (id, a, b) over data of (id, b, c)
+ id | a | b 
+----+---+---
+  1 | x | 5
+  2 | y | 5
+(2 rows)
+SELECT a, pg_typeof(a), b, pg_typeof(b) FROM v1 ORDER BY id;
+ a | pg_typeof | b | pg_typeof 
+---+-----------+---+-----------
+ x | text      | 5 | integer
+ y | text      | 5 | integer
+(2 rows)
+SELECT sum(b) FROM v1;                 -- "b" was text at CREATE VIEW time, now sums column c
+ sum 
+-----
+  10
+(1 row)
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'v1' ORDER BY ordinal_position;
+ column_name | data_type 
+-------------+-----------
+ id          | integer
+ a           | integer
+ b           | text
+(3 rows)
+SELECT * FROM v3;                      -- broken view: runtime error
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/SQL-view-stale-columns.sql:16: ERROR:  unknown column "a"
+ALTER TABLE vt ADD COLUMN a text DEFAULT 'new-a';
+ALTER TABLE
+SELECT * FROM v3 ORDER BY k;           -- v3.amount (int at creation) silently becomes text 'new-a'
+ k | amount | label 
+---+--------+-------
+ 1 | new-a  | x
+ 2 | new-a  | y
+(2 rows)
+SELECT * FROM v1 ORDER BY id;
+ id | b | c |   a   
+----+---+---+-------
+  1 | x | 5 | new-a
+  2 | y | 5 | new-a
+(2 rows)
+DROP TABLE vt;                         -- PG: ERROR 2BP01
+DROP TABLE
+CREATE TABLE vt (id text primary key, a bool, b float8);
+CREATE TABLE
+INSERT INTO vt VALUES ('k', true, 1.5);
+INSERT 0 1
+SELECT * FROM v3;                      -- view silently re-binds to the unrelated new table
+ k | amount | label 
+---+--------+-------
+ k | t      |   1.5
+(1 row)

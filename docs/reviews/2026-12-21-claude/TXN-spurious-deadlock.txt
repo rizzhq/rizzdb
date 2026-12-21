@@ -1,0 +1,6 @@
+BEGIN; UPDATE; COMMIT                      sessions=2 attempts=200 committed=200 final_n=200 errors={}
+BEGIN; UPDATE; COMMIT                      sessions=3 attempts=300 committed=272 final_n=272 errors={'40P01': 28}
+BEGIN; UPDATE; COMMIT                      sessions=4 attempts=400 committed=246 final_n=246 errors={'40P01': 154}
+BEGIN; UPDATE; COMMIT                      sessions=8 attempts=800 committed=187 final_n=187 errors={'40P01': 613}
+BEGIN; SELECT FOR UPDATE; UPDATE; COMMIT   sessions=8 attempts=800 committed=171 final_n=171 errors={'40P01': 629}
+autocommit UPDATE (simple protocol)        sessions=8 attempts=800 committed=800 final_n=800 errors={}

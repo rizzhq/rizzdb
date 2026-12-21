@@ -1,0 +1,6 @@
+int 1 vs float 1.0 (type differs): PASS (difference invisible)
+numeric 150.0000000000000000 vs float 150.0 (AVG(int) class, DIFF-12): PASS (difference invisible)
+float 1e-10 vs float 4e-10 (absolute rounding to 9 digits): PASS (difference invisible)
+DML: both succeed, affected-row counts never compared (UPDATE 3 vs UPDATE 0): PASS (difference invisible)
+both fail, different SQLSTATE (23505 vs 0A000 unsupported), default check_sqlstate=False: PASS (difference invisible)
+both fail: PG semantic error vs RizzDB parse error: PASS (difference invisible)

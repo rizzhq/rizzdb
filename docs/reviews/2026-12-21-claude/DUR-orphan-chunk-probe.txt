@@ -1,0 +1,283 @@
+DUR finding F1 evidence: orphan KIND_TXN_CHUNK frames + transaction-id reuse => database unopenable after an acknowledged commit
+
+Throwaway test crates/rizzdb-txn/tests/dur_review_probe.rs (deleted after the run; full source below).
+Command: cargo test -p rizzdb-txn --test dur_review_probe -- --nocapture
+Tree: 77ade1a1c20c58c99731e6479ec0d4a95ef03fb8
+
+===== output =====
+     Running tests/dur_review_probe.rs (target/debug/deps/dur_review_probe-fc5d2e382c052263)
+
+running 1 test
+dry run: A commit = 448 vfs ops, 5 TXN_CHUNK frames, commits [("wal-00000000000000000003.log", 2, 5)]
+  k=0: 0 chunks, 0 commits, [("wal-00000000000000000001.log", 224)]
+  k=63: 1 chunks, 0 commits, [("wal-00000000000000000001.log", 3143406)]
+  k=110: 2 chunks, 0 commits, [("wal-00000000000000000001.log", 6286588)]
+  k=159: 2 chunks, 0 commits, [("wal-00000000000000000001.log", 6286588), ("wal-00000000000000000003.log", 0)]
+  k=160: 2 chunks, 0 commits, [("wal-00000000000000000001.log", 6286588), ("wal-00000000000000000003.log", 28)]
+halt point k = 160: 2 chunk frames, 0 commit frames, segments [("wal-00000000000000000001.log", 6286588), ("wal-00000000000000000003.log", 28)]
+after kill #1: 2 orphan chunks of txn 2 in {"wal-00000000000000000001.log"}, commit frames [], aborts 0
+after recovery #1: 2 orphan chunk frames still on disk; wal files ["wal-00000000000000000001.log", "wal-00000000000000000003.log"]
+B committed (acknowledged, Durability::Sync) at Some(Timestamp(3))
+WAL now: chunk frames [("wal-00000000000000000001.log", 2, 0), ("wal-00000000000000000001.log", 2, 1), ("wal-00000000000000000003.log", 2, 0)]
+WAL now: TXN_COMMIT frames (segment, txn_id, chunk_count) [("wal-00000000000000000003.log", 2, 1)], aborts 0
+
+thread 'dur_review_orphan_chunks_and_txn_id_reuse' (29933) panicked at crates/rizzdb-txn/tests/dur_review_probe.rs:240:21:
+REPRODUCED: after the acknowledged commit B the database no longer opens: WAL corrupted in wal-00000000000000000003.log at offset 1212463: chunked commit 3 (txn 2) expected 1 chunks, found 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test dur_review_orphan_chunks_and_txn_id_reuse ... FAILED
+
+failures:
+
+failures:
+    dur_review_orphan_chunks_and_txn_id_reuse
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.33s
+
+error: test failed, to rerun pass `-p rizzdb-txn --test dur_review_probe`
+exit=101
+
+===== source (crates/rizzdb-txn/tests/dur_review_probe.rs) =====
+//! THROWAWAY review probe (2026-12-21 durability review) -- deleted after the run.
+//!
+//! Orphan `KIND_TXN_CHUNK` frames of a chunked transaction that died mid-commit + transaction
+//! id reuse after a quiet reopen.
+
+use std::sync::Arc;
+
+use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
+use rizzdb_log::{SimVfs, Vfs};
+use rizzdb_txn::{Engine, EngineConfig, RowStorage};
+
+fn kv_table(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "val".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: vec![ColumnId::new(0)],
+    }
+}
+
+fn cfg() -> EngineConfig {
+    let mut cfg = EngineConfig::default();
+    cfg.write_set_spill_bytes = 256 * 1024;
+    cfg.row_storage = RowStorage::Lsm;
+    cfg.durable.preallocate = false;
+    cfg.durable.segment_size = 8 * 1024 * 1024;
+    cfg
+}
+
+/// `(chunk frames as (segment, txn_id, chunk_no), TXN_COMMIT frames as (segment, txn_id, chunk_count), TXN_ABORT count)`
+/// by a length walk of every `wal-*.log` (current content).
+#[allow(clippy::type_complexity)]
+fn wal_frames(vfs: &SimVfs) -> (Vec<(String, u64, u32)>, Vec<(String, u64, u32)>, usize) {
+    let mut chunks = Vec::new();
+    let mut commits = Vec::new();
+    let mut aborts = 0;
+    for name in vfs.list().unwrap() {
+        if !(name.starts_with("wal-") && name.ends_with(".log")) {
+            continue;
+        }
+        let data = vfs.open_read(&name).unwrap().read_all().unwrap();
+        let mut pos = 28usize;
+        if std::env::var("DUR_DUMP").is_ok() {
+            let mut q = 28usize;
+            let mut kinds = Vec::new();
+            while q + 16 <= data.len() {
+                let len = u32::from_le_bytes(data[q..q + 4].try_into().unwrap()) as usize;
+                if len == 0 || q + 16 + len > data.len() { kinds.push((255u8, len)); break; }
+                kinds.push((data[q + 16 + 1], len));
+
+                q += 16 + len;
+            }
+            eprintln!("  dump {name}: len {} frames {:?}", data.len(), kinds);
+        }
+        while pos + 16 <= data.len() {
+            let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            if len == 0 || pos + 16 + len > data.len() {
+                break;
+            }
+            let p = &data[pos + 16..pos + 16 + len];
+            match p[1] {
+                4 => chunks.push((
+                    name.clone(),
+                    u64::from_le_bytes(p[3..11].try_into().unwrap()),
+                    u32::from_le_bytes(p[11..15].try_into().unwrap()),
+                )),
+                5 => commits.push((
+                    name.clone(),
+                    u64::from_le_bytes(p[11..19].try_into().unwrap()),
+                    u32::from_le_bytes(p[27..31].try_into().unwrap()),
+                )),
+                6 => aborts += 1,
+                _ => {}
+            }
+            pos += 16 + len;
+        }
+    }
+    (chunks, commits, aborts)
+}
+
+/// Incompressible text (row encodings compress repetitive text, which would keep the write set
+/// below the spill threshold).
+fn noise(seed: u64, len: usize) -> String {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(ALPHA[(x >> 32) as usize % 64] as char);
+    }
+    out
+}
+
+fn setup(vfs: &Arc<SimVfs>) -> (Engine, TableId) {
+    let e = Engine::create(vfs.clone(), cfg()).unwrap();
+    let (tid, _) = e.create_table(kv_table("t")).unwrap();
+    let mut s = e.begin();
+    s.insert(tid, Row::new(vec![Value::Int64(-1), Value::text("seed")]))
+        .unwrap();
+    s.commit().unwrap();
+    // Everything committed so far is covered by the checkpoint: the next reopen replays nothing.
+    e.checkpoint().unwrap();
+    (e, tid)
+}
+
+/// Runs the large transaction A (`rows` x 10 KiB) with the file system halting `halt` operations
+/// into its commit. Returns the commit's ops (when not halted) and whether it committed.
+fn run_a(vfs: &Arc<SimVfs>, rows: i64, halt: Option<u64>) -> (u64, bool) {
+    let (e, tid) = setup(vfs);
+    let mut tx = e.begin();
+    for i in 0..rows {
+        let payload = noise(i as u64 + 1, 3000);
+        tx.insert(tid, Row::new(vec![Value::Int64(i), Value::text(&payload)]))
+            .unwrap();
+    }
+    let before = vfs.ops();
+    if let Some(k) = halt {
+        vfs.halt_after(k);
+    }
+    let res = tx.commit();
+    if std::env::var("DUR_DUMP").is_ok() {
+        eprintln!("commit result {res:?}; files {:?}", vfs.list());
+        let _ = wal_frames(vfs);
+        eprintln!("--- after drop:");
+    }
+    let ok = res.is_ok();
+    let ops = vfs.ops() - before;
+    drop(e);
+    (ops, ok)
+}
+
+#[test]
+fn dur_review_orphan_chunks_and_txn_id_reuse() {
+    const SEED: u64 = 0xD0_2026_1221;
+    const A_ROWS: i64 = 4400; // ~13 MiB -> 5 chunks of <= 3 MiB
+    const B_ROWS: i64 = 400; //  ~1.2 MiB: spilled (chunked), one chunk
+
+    // 1. Dry run: how many operations A's commit takes and how many chunks it writes.
+    let dry = Arc::new(SimVfs::new(SEED));
+    let (commit_ops, ok) = run_a(&dry, A_ROWS, None);
+    assert!(ok);
+    let (chunks, commits, _) = wal_frames(&dry);
+    let total_chunks = chunks.len();
+    eprintln!(
+        "dry run: A commit = {commit_ops} vfs ops, {total_chunks} TXN_CHUNK frames, commits {commits:?}"
+    );
+    assert!(total_chunks >= 3 && commits.len() == 1);
+
+    // 2. A halt point at which A's chunks so far sit in a segment that has just been rolled
+    //    (size rollover inside the chunk stream) and the fresh active segment is still empty:
+    //    the process dies between the rollover and the next chunk append.
+    let wal_names = |v: &SimVfs| -> Vec<String> {
+        v.list().unwrap().into_iter().filter(|n| n.starts_with("wal-") && n.ends_with(".log")).collect()
+    };
+    let state = |k: u64| -> (usize, usize, Vec<(String, u64)>) {
+        let v = Arc::new(SimVfs::new(SEED));
+        let _ = run_a(&v, A_ROWS, Some(k));
+        v.halt_after(u64::MAX / 4); // un-halt to read
+        let (c, m, _) = wal_frames(&v);
+        let sizes = wal_names(&v).into_iter().map(|n| { let l = v.open_read(&n).unwrap().len().unwrap(); (n, l) }).collect();
+        (c.len(), m.len(), sizes)
+    };
+    let mut k = None;
+    let mut last = String::new();
+    for cand in 0..commit_ops {
+        let (c, m, sizes) = state(cand);
+        let now = format!("{c} chunks, {m} commits, {sizes:?}");
+        if now != last {
+            eprintln!("  k={cand}: {now}");
+            last = now;
+        }
+        if c >= 2 && m == 0 && sizes.len() >= 2 && sizes.last().unwrap().1 == 28 {
+            eprintln!("halt point k = {cand}: {c} chunk frames, {m} commit frames, segments {sizes:?}");
+            k = Some(cand);
+            break;
+        }
+    }
+    let k = k.expect("no halt point between a rollover and the next chunk");
+    let total_chunks = state(k).0;
+
+    // 3. The real run: the process is killed at k (OS survives: every write is visible).
+    let vfs = Arc::new(SimVfs::new(SEED));
+    let (_, ok) = run_a(&vfs, A_ROWS, Some(k));
+    assert!(!ok, "A must not have committed");
+    vfs.halt_after(u64::MAX / 4);
+    let (chunks, commits, aborts) = wal_frames(&vfs);
+    let orphan_txn = chunks[0].1;
+    eprintln!(
+        "after kill #1: {} orphan chunks of txn {orphan_txn} in {:?}, commit frames {commits:?}, aborts {aborts}",
+        chunks.len(),
+        chunks.iter().map(|c| c.0.clone()).collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!((chunks.len(), commits.len(), aborts), (total_chunks, 0, 0));
+
+    // 4. Restart #1: recovery discards the orphan chunks (A never committed).
+    let e = Engine::open(vfs.clone(), cfg()).expect("recovery #1");
+    let tid = e.begin_read_only().table("t").unwrap();
+    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 1);
+    let (chunks, _, _) = wal_frames(&vfs);
+    eprintln!(
+        "after recovery #1: {} orphan chunk frames still on disk; wal files {:?}",
+        chunks.len(),
+        vfs.list().unwrap().into_iter().filter(|n| n.starts_with("wal-")).collect::<Vec<_>>()
+    );
+
+    // 5. Transaction B: the next read-write transaction; chunked, fewer chunks; acknowledged.
+    let mut tx = e.begin();
+    for i in 0..B_ROWS {
+        let payload = noise(77_000 + i as u64, 3000);
+        tx.insert(tid, Row::new(vec![Value::Int64(1_000_000 + i), Value::text(&payload)]))
+            .unwrap();
+    }
+    let ts = tx.commit().expect("B commits");
+    eprintln!("B committed (acknowledged, Durability::Sync) at {ts:?}");
+    assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 1 + B_ROWS as usize);
+    let (chunks, commits, aborts) = wal_frames(&vfs);
+    eprintln!("WAL now: chunk frames {:?}", chunks.iter().map(|c| (c.0.as_str(), c.1, c.2)).collect::<Vec<_>>());
+    eprintln!("WAL now: TXN_COMMIT frames (segment, txn_id, chunk_count) {commits:?}, aborts {aborts}");
+
+    // 6. Kill #2 (again only the process) and restart #2.
+    drop(e);
+    match Engine::open(vfs.clone(), cfg()) {
+        Ok(e) => {
+            let n = e.begin_read_only().scan(tid).unwrap().len();
+            eprintln!("recovery #2 OK, rows = {n}");
+            assert_eq!(n, 1 + B_ROWS as usize, "acknowledged commit B lost");
+        }
+        Err(err) => panic!(
+            "REPRODUCED: after the acknowledged commit B the database no longer opens: {err}"
+        ),
+    }
+}

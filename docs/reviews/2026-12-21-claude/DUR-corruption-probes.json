@@ -1,0 +1,272 @@
+{
+ "layout": [
+  [
+   "00000000000000000002.sys",
+   164
+  ],
+  [
+   "00000000000000000003.run",
+   4881
+  ],
+  [
+   "00000000000000000004.run",
+   1691
+  ],
+  [
+   "LOCK",
+   0
+  ],
+  [
+   "MANIFEST-00000000000000000001",
+   629
+  ],
+  [
+   "wal-00000000000000000001.log",
+   1048576
+  ],
+  [
+   "wal-spare-00000000000000000000.spare",
+   1048576
+  ]
+ ],
+ "tail_segment": "wal-00000000000000000001.log",
+ "tail_frames": 601,
+ "probes": {
+  "control": {
+   "damage": "no damage",
+   "verify_rc": 0,
+   "verify_tail": [
+    "VERIFY OK: manifest=2 files=5 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=13904"
+   ],
+   "server_started": true,
+   "select": [
+    600,
+    179700,
+    599
+   ],
+   "point_250": "row-0250",
+   "verify_after_start_rc": 0,
+   "lost_files": [],
+   "class": "OK"
+  },
+  "wal_flip_mid": {
+   "damage": "flip 1 bit in the payload of frame 300/601 of wal-00000000000000000001.log",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/wal_flip_mid.v\": WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "class": "LOUD"
+  },
+  "wal_flip_len_mid": {
+   "damage": "flip 1 bit in the length field of frame 300/601",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/wal_flip_len_mid.v\": WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "class": "LOUD"
+  },
+  "wal_zero_mid_frame": {
+   "damage": "zero-fill frame 300/601 (valid frames follow)",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/wal_zero_mid_frame.v\": WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: WAL corrupted in wal-00000000000000000001.log at offset 54857: invalid frame"
+   ],
+   "class": "LOUD"
+  },
+  "wal_header_flip": {
+   "damage": "flip 1 bit in the header of wal-00000000000000000001.log",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/wal_header_flip.v\": WAL corrupted in wal-00000000000000000001.log at offset 0: invalid segment header"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: WAL corrupted in wal-00000000000000000001.log at offset 0: invalid segment header"
+   ],
+   "class": "LOUD"
+  },
+  "wal_flip_last": {
+   "damage": "flip 1 bit in the payload of the LAST frame of wal-00000000000000000001.log",
+   "verify_rc": 0,
+   "verify_tail": [
+    "VERIFY OK: manifest=2 files=5 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=13891"
+   ],
+   "server_started": true,
+   "select": [
+    599,
+    179101,
+    598
+   ],
+   "point_250": "row-0250",
+   "server_log_tail": [
+    "rizzdb-server listening on 127.0.0.1:55110"
+   ],
+   "verify_after_start_rc": 0,
+   "lost_files": [],
+   "class": "SILENT-LOSS"
+  },
+  "wal_truncate_mid": {
+   "damage": "truncate wal-00000000000000000001.log inside frame 300/601",
+   "verify_rc": 0,
+   "verify_tail": [
+    "VERIFY OK: manifest=2 files=3 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=7123"
+   ],
+   "server_started": true,
+   "select": [
+    300,
+    44850,
+    299
+   ],
+   "point_250": "row-0250",
+   "server_log_tail": [
+    "rizzdb-server listening on 127.0.0.1:55110"
+   ],
+   "verify_after_start_rc": 0,
+   "lost_files": [],
+   "class": "SILENT-LOSS"
+  },
+  "wal_zero_from_mid": {
+   "damage": "zero-fill from frame 300/601 to the end (half the acknowledged tail)",
+   "verify_rc": 0,
+   "verify_tail": [
+    "VERIFY OK: manifest=2 files=3 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=7065"
+   ],
+   "server_started": true,
+   "select": [
+    300,
+    44850,
+    299
+   ],
+   "point_250": "row-0250",
+   "server_log_tail": [
+    "rizzdb-server listening on 127.0.0.1:55110"
+   ],
+   "verify_after_start_rc": 0,
+   "lost_files": [],
+   "class": "SILENT-LOSS"
+  },
+  "wal_delete_tail_segment": {
+   "damage": "delete wal-00000000000000000001.log (the whole acknowledged post-checkpoint tail)",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/wal_delete_tail_segment.v\": WAL corrupted in  at offset 0: no WAL segments found"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: WAL corrupted in  at offset 0: no WAL segments found"
+   ],
+   "class": "LOUD"
+  },
+  "manifest_truncate": {
+   "damage": "truncate MANIFEST-00000000000000000001 to half",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/manifest_truncate.v\": checkpoint 00000000000000000001.sys corrupted: file missing"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: checkpoint 00000000000000000001.sys corrupted: file missing"
+   ],
+   "class": "LOUD"
+  },
+  "manifest_flip": {
+   "damage": "flip 1 bit in the middle of MANIFEST-00000000000000000001",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/manifest_flip.v\": checkpoint MANIFEST-00000000000000000001 corrupted: a CRC-valid edit frame (seq 2, offset 357) after the tear at offset 82 (a hole after edit 0)"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: checkpoint MANIFEST-00000000000000000001 corrupted: a CRC-valid edit frame (seq 2, offset 357) after the tear at offset 82 (a hole after edit 0)"
+   ],
+   "class": "LOUD"
+  },
+  "manifest_delete": {
+   "damage": "delete every MANIFEST-*",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/manifest_delete.v\": no valid manifest, but the WAL holds records"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: no valid manifest, but the WAL holds records"
+   ],
+   "class": "LOUD"
+  },
+  "run_delete": {
+   "damage": "delete 00000000000000000003.run",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/run_delete.v\": I/O error in open_read on \"00000000000000000003.run\": No such file or directory (os error 2)"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: I/O error in open_read on \"00000000000000000003.run\": No such file or directory (os error 2)"
+   ],
+   "class": "LOUD"
+  },
+  "run_flip": {
+   "damage": "flip 1 bit in the middle of 00000000000000000003.run (4881 B)",
+   "verify_rc": 1,
+   "verify_tail": [
+    "VERIFY FAILED (2 finding(s)): manifest=2 files=5 wal_segments=1 tables=1 indexes=0 blobs=0 bytes=9023",
+    "  - [file_corrupted] 00000000000000000003.run: storage corrupted in 00000000000000000003.run at offset 1568: block CRC",
+    "  - [file_corrupted] t: table scan failed: storage corrupted in 00000000000000000003.run at offset 1568: block CRC"
+   ],
+   "server_started": true,
+   "select": "ERROR InternalError_: storage corrupted in 00000000000000000003.run at offset 1568: block CRC",
+   "server_log_tail": [
+    "rizzdb-server listening on 127.0.0.1:55110"
+   ],
+   "class": "LOUD"
+  },
+  "run_truncate": {
+   "damage": "truncate 00000000000000000003.run to half",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/run_truncate.v\": storage corrupted in 00000000000000000003.run at offset 0: length 2440, manifest 4881"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: storage corrupted in 00000000000000000003.run at offset 0: length 2440, manifest 4881"
+   ],
+   "class": "LOUD"
+  },
+  "sys_flip": {
+   "damage": "flip 1 bit in the middle of 00000000000000000002.sys",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/sys_flip.v\": checkpoint 00000000000000000002.sys corrupted: body CRC"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: checkpoint 00000000000000000002.sys corrupted: body CRC"
+   ],
+   "class": "LOUD"
+  },
+  "sys_delete": {
+   "damage": "delete 00000000000000000002.sys",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/corr/sys_delete.v\": checkpoint 00000000000000000002.sys corrupted: file missing"
+   ],
+   "server_started": false,
+   "server_log_tail": [
+    "failed to open database: checkpoint 00000000000000000002.sys corrupted: file missing"
+   ],
+   "class": "LOUD"
+  }
+ }
+}

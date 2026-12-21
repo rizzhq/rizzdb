@@ -1,0 +1,2 @@
+copy rows=10: parent-delete COMMIT failed 40001: write conflict in table 38 on key 80000001; parents=[(1,), (2,)] children=10 orphans=0 -> PASS
+copy rows=12000: parent-delete COMMIT ok; parents=[(2,)] children=12000 orphans=12000 -> FAIL (FK violated: orphan children committed)

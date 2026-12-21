@@ -1,0 +1,6 @@
+nightly.yml last 100 runs (event, conclusion): {"push/failure": 1, "schedule/failure": 10, "schedule/success": 2, "workflow_dispatch/cancelled": 8, "workflow_dispatch/failure": 44, "workflow_dispatch/success": 35}
+fuzz-weekly.yml total runs: 0
+test-strength-weekly.yml runs: 1 (cancelled 2026-12-20)
+bench.yml: last 8 runs failure (2026-12-17..18)
+last 1000 runs 2026-12-13..21: CI push 242 success / 4 failure / 7 cancelled; Deploy demo 240 success
+nightly 50771456998 lines: sim: seeds=10 total_ops=1000000 commits=54337 conflicts=27255 crashes=18 backups=19 fault_errors=3092 bit_rot_probes=17 elapsed=20.51s | real-fs-crash kill9 row cycles=800 ack_commits=2402 elapsed=25.07s; column cycles=200 ack_commits=576 elapsed=8.87s; lazyfs cycles=100 ack_commits=300 elapsed=6.30s | verify-pg-compat TOTAL passed=4370 failed=0 in 18.0s (tlp-4way 330, isolation 129, pgwire 35, sqlsmith 80) | orm: sqlalchemy-upstream 416 passed 63 skipped

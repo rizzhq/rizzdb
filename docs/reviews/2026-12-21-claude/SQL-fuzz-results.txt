@@ -1,0 +1,16 @@
+SQL: differential fuzz results against target/release/rizzdb-server (commit under review), 2026-12-21.
+
+SQL-diff-harness.py (optimizer equivalence: row/column x no-index/ordered+bitmap index, 4 variants compared pairwise)
+  --seed 1 --queries 1500 --rows 600                      -> 0 mismatches, 0 errors
+  --seed 2 --queries 3000 --rows 1500 --checkpoint        -> 0 mismatches, 0 errors
+  --seed 3 --queries 3000 --rows 1500 --checkpoint        -> 0 mismatches, 0 errors
+
+SQL-sqlite-oracle-fuzz.py (multi-table joins/subqueries/aggregates/set ops vs SQLite oracle, row + column/indexed copies)
+  --seed 1 --queries 2000 -> compared=3998 mismatches=0 (2 "statement shape is not supported" errors)
+  --seed 2 --queries 3000 -> compared=5998 mismatches=0 (2 errors, same message)
+  --seed 3 --queries 3000 -> compared=5996 mismatches=0 (4 errors, same message)
+
+SQL-spill-join-check.py (server with --query-memory-limit-mb 24, 1.2M rows per table, row and column layouts)
+  inner/left/right/full hash joins, EXISTS / NOT EXISTS, GROUP BY, DISTINCT, sort + LIMIT/OFFSET, group-over-join:
+  all equal to Python-computed expectations. Uncorrelated IN / NOT IN (subquery) over 1.2M rows: clean 53200
+  "memory budget exceeded" (cannot spill).

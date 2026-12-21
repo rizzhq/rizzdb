@@ -1,0 +1,8 @@
+SET -> SET
+ParameterStatus TimeZone: Europe/Prague
+SHOW timezone           : Europe/Prague
+current_setting         : UTC
+(1, datetime.datetime(2024, 7, 1, 14, 0, tzinfo=zoneinfo.ZoneInfo(key='Europe/Prague')), '2024-07-01 12:00:00+00', 12.0, datetime.date(2024, 7, 1), '2024-07-01 00:00:00+00')
+(2, datetime.datetime(2024, 7, 1, 14, 0, tzinfo=zoneinfo.ZoneInfo(key='Europe/Prague')), '2024-07-01 12:00:00+00', 12.0, datetime.date(2024, 7, 1), '2024-07-01 00:00:00+00')
+PostgreSQL: at = 2024-07-01 12:00:00+02:00, text '2024-07-01 12:00:00+02', hour 12
+23:30Z ::date, hour -> (datetime.date(2024, 7, 1), 23.0)  PostgreSQL (Europe/Prague): 2024-07-02, 1

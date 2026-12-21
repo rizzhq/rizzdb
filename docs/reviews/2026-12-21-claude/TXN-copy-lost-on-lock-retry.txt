@@ -1,0 +1,6 @@
+B: COPY status           -> COPY 3
+B: rows visible in own txn -> (not read, so the snapshot stays 'unused')
+B: UPDATE after lock wait -> ('ok', 1)
+B: COMMIT                -> ok
+after commit: cl_acct = [(1, 91)]  cl_audit = []
+FAIL: transaction committed the UPDATE but lost its 3 COPY rows (atomicity violated)

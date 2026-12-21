@@ -1,0 +1,13 @@
+rows=20000
+   13.444 ms  INT key, Python int 77 (sent as int2)      Project [v] | Filter (id = $1) | TableColumnsScan pt
+    0.076 ms  INT key, Int4(77)                          Project [v] | RowPointLookup pt key=77
+   12.235 ms  INT key, Int8(77)                          Project [v] | Filter (id = $1) | TableColumnsScan pt
+   14.015 ms  INT key, $1::int                           Project [v] | Filter (id = CAST($1 AS Scalar { data_type: Int32, bound: None })) | TableColumnsScan pt
+    0.074 ms  INT key, literal 77                        Project [v] | RowPointLookup pt key=77
+   14.303 ms  INT key, literal 77::bigint                Project [v] | Filter (id = CAST(77 AS Scalar { data_type: Int64, bound: None })) | TableColumnsScan pt
+   12.246 ms  BIGINT key, Python int 77 (sent as int2)   Project [v] | Filter (id = $1) | TableColumnsScan ptb
+    0.083 ms  BIGINT key, Int8(77)                       Project [v] | RowPointLookup ptb key=77
+    4.176 ms  INT key, IN (Python ints)                  Project [v] | Filter ((id = $1) OR (id = $2)) | TableColumnsScan pt
+   11.713 ms  UPDATE INT key, Python int                 
+    0.178 ms  UPDATE INT key, Int4                       
+FAIL: 6 point queries planned a full table scan

@@ -1,0 +1,16 @@
+CREATE TABLE
+CREATE INDEX
+INSERT 0 3
+fts oled ids|1
+fts oled ids|3
+scan oled ids|1
+scan oled ids|3
+FAILED|1|1|1|1|2|0|1048785|1|[index_mismatch] vf.vf_ft: FTS hit count for term "oled" is 2, expected 1
+CREATE TABLE
+CREATE INDEX
+INSERT 0 3
+json n=2 ids|1
+json n=2 ids|2
+FAILED|1|1|1|2|4|0|1048848|2|[index_mismatch] vf.vf_ft: FTS hit count for term "oled" is 2, expected 1
+[index_mismatch] vj.vj_jb: JSON bitmap count for n=Text("2") is 2, expected 1
+psql:/home/user/rizzdb/docs/reviews/2026-12-21-claude/STO_verify_false_positive.sql:18: ERROR:  invalid query: expected RParen, found Some(Dot)

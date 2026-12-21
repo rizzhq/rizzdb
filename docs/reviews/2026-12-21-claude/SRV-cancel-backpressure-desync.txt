@@ -1,0 +1,20 @@
+query: select * from big a, big b   (every row must satisfy s = 'row ' || id on both sides)
+control: CancelRequest while the client reads without pause (expect clean 57014 + ReadyForQuery):
+    bytes=16582230 rows_ok=389286 framing=OK parsed E57014/Z=True/True raw-57014-bytes-present=True server-answers-next-query=True
+bug: client pauses 0.8s, CancelRequest arrives 0.3s into the pause (5 trials):
+  0: bytes=22543306 rows_ok=523967 framing=BROKEN parsed E57014/Z=False/False raw-57014-bytes-present=True server-answers-next-query=True
+      offset 22543154: malformed DataRow (len 44): b'\x00\x04\x00\x00\x00\x03175\x00\x00\x00\x07row\x00\x04\x00\x00\x00\x03175\x00\x00\x00\x07row 175\x00\x00\x00\x04'
+  1: bytes=26145213 rows_ok=605338 framing=BROKEN parsed E57014/Z=False/False raw-57014-bytes-present=True server-answers-next-query=True
+      offset 26145071: malformed DataRow (len 44): b'\x00\x04\x00\x00\x00\x03\x00\x04\x00\x00\x00\x03202\x00\x00\x00\x07row 202\x00\x00\x00\x042491\x00\x00\x00\x08ro'
+  2: bytes=26390628 rows_ok=610890 framing=BROKEN parsed E57014/Z=False/False raw-57014-bytes-present=True server-answers-next-query=True
+      offset 26390483: malformed DataRow (len 44): b'\x00\x04\x00\x00\x00\x03204\x00\x04\x00\x00\x00\x03204\x00\x00\x00\x07row 204\x00\x00\x00\x042049\x00\x00\x00'
+  3: bytes=22182414 rows_ok=515800 framing=BROKEN parsed E57014/Z=False/False raw-57014-bytes-present=True server-answers-next-query=True
+      offset 22182281: frame b'D' len 1024 runs past end of stream
+  4: bytes=27045898 rows_ok=625697 framing=BROKEN parsed E57014/Z=False/False raw-57014-bytes-present=True server-answers-next-query=True
+      offset 27045728: well-framed DataRow with WRONG CONTENT [b'209', b'row 209', b'1698', b'ro\x00\x04\x00\x00\x00\x03']
+libpq/psycopg, cur.stream() + conn.cancel() from a timer thread while the app is busy:
+  0: CLIENT HUNG: still blocked inside libpq after 25s (server idle, waiting for the next query)
+  1: rows=120253 wrong_rows_delivered=0 -> DatabaseError: message contents do not agree with length in message type "D" | lost synchronization with server: got message type " sqlstate=None; connection afterwards NOT usable: OperationalError: the connection is closed
+  2: rows=123433 wrong_rows_delivered=0 -> DatabaseError: insufficient data in "D" message | lost synchronization with server: got message type "w", length 540488248 sqlstate=None; connection afterwards NOT usable: OperationalError: the connection is closed
+  3: rows=122741 wrong_rows_delivered=0 -> DatabaseError: insufficient data in "D" message | lost synchronization with server: got message type "o", length 1998598713 sqlstate=None; connection afterwards NOT usable: OperationalError: the connection is closed
+server log: ['rizzdb-server listening on 127.0.0.1:55531']

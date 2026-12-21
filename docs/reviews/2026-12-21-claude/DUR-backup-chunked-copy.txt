@@ -1,0 +1,51 @@
+Command: python3 DUR-backup-chunked-copy.py --server target/release/rizzdb-server --dir <tmp>/bkc --port 55120 --seconds 60
+(stopped after 2 COPYs / 8 backups: backup b7 was acknowledged by BACKUP TO and does not open)
+
+{
+ "stats": {
+  "copies": 2,
+  "small": 708,
+  "checkpoints": 31,
+  "backups": 8,
+  "backups_with_chunked_commit": 1,
+  "backups_with_incomplete_chunk_set": 1,
+  "errors": []
+ },
+ "unrestorable_backups": [
+  {
+   "backup": "b7",
+   "verify_rc": 1,
+   "verify_tail": [
+    "verify failed to open database at \"/tmp/claude-0/s/716011106813/scratchpad/agents/dur/bkc/bk/b7\": WAL corrupted in wal-00000000000000000607.log at offset 5197964: chunked commit 610 (txn 312) expected 10 chunks, found 2"
+   ],
+   "wal_segments_in_backup": [
+    "wal-00000000000000000607.log"
+   ],
+   "txn_commit_frames(ts, txn, chunk_count, chunks_present)": [
+    [
+     610,
+     312,
+     10,
+     2
+    ]
+   ],
+   "files": [
+    "00000000000000000085.sys",
+    "LOCK",
+    "MANIFEST-00000000000000000001",
+    "MANIFEST-00000000000000000002",
+    "wal-00000000000000000607.log",
+    "... 30 .run files"
+   ]
+  }
+ ],
+ "result": "FAIL"
+}
+
+Variants (90 s each):
+  --no-small  (CHECKPOINT loop + COPY + BACKUP, no small commits): FAIL after 3 COPYs / 27 backups:
+      b26: WAL corrupted in wal-00000000000000000007.log at offset 27215047: chunked commit 7 (txn 6) expected 10 chunks, found 9
+  --no-checkpoints / --no-checkpoints --no-small: the first 30 MiB COPY panics the engine before any chunked backup is taken
+      (thread 'rizzdb-conn-3' panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49: engine bug: a flush breaks L0 order ...)
+      -> separate finding, see DUR-copy-midcommit-spill-brick.py/.txt
+Source directory after the failing run: `rizzdb-server verify --data <tmp>/bkc/data` -> VERIFY OK (only the backup is damaged).

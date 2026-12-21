@@ -1,0 +1,7 @@
+server: --statement-timeout-secs 2; query: select * from big a, big b (9M rows)
+A reader never pauses              :  2.02s rows=1682944  end=ErrorResponse 57014 query cancelled: canceling statement due to statement timeout + ReadyForQuery  session usable after: yes
+B reader pauses 0.5s before t=2s    :  2.32s rows=1342423  end=EOF  session usable after: NO (connection closed by server)
+C reader pauses 0.5s at t=0.5s only :  2.02s rows=1308512  end=ErrorResponse 57014 query cancelled: canceling statement due to statement timeout + ReadyForQuery  session usable after: yes
+D CancelRequest at 0.5s, no pause   :  0.53s rows=376765   end=ErrorResponse 57014 query cancelled: canceling statement due to user request + ReadyForQuery  session usable after: yes
+E CancelRequest in a 0.8s read pause: 11.13s rows=275101   end=TimeoutError  session usable after: NO (connection closed by server)
+server log: ['rizzdb-server listening on 127.0.0.1:55530']

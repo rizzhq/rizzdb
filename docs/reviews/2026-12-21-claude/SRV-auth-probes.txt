@@ -1,0 +1,35 @@
+== A: empty --password-file
+   raw SCRAM login with empty password: ok=True (SCRAM ok)
+   server output: rizzdb-server listening on 127.0.0.1:55540
+== B: RIZZDB_PASSWORD='' and --listen 0.0.0.0
+   login without credentials: ok=True (AuthenticationOk without any challenge)
+   server output: WARNING: rizzdb-server is bound to non-loopback address 0.0.0.0:55540 without authentication; configure AuthConfig / RIZZDB_PASSWORD and TLS before exposing to a network | rizzdb-server listening on 0.0.0.0:55540
+== C: SCRAM behaviour (--user admin, password 'correct horse')
+   user='admin'   pw='correct horse'  ok=True 'SCRAM ok' salt=DxCamVrMx1jihbu4J9TBzw== i=4096
+   user='admin'   pw='wrong'          ok=False '28P01 password authentication failed for user "admin"' salt=cVCuJ87NPUICkQaU/VSJpw== i=4096
+   user='nobody'  pw='correct horse'  ok=False '28P01 password authentication failed for user "nobody"' salt=ytW0QZBI9yJVwK03m6n3Xw== i=4096
+   user='nobody'  pw='wrong'          ok=False '28P01 password authentication failed for user "nobody"' salt=63/8f2TSiKqMLy1kfCL4vA== i=4096
+   verify time median: wrong-password 3.42 ms, wrong-user 4.07 ms (n=40 each)
+   same client nonce twice -> identical server-first? False
+   replay of an old client-final on a new connection: rejected 28P01 password authentication failed for user "admin"
+   channel-binding flag tampered in client-final: ok=False (28P01 password authentication failed for user "admin")
+   184 failed SCRAM attempts in 2 s from one client thread (no back-off, no lockout)
+   server output: rizzdb-server listening on 127.0.0.1:55540
+== D: --require-tls
+   plaintext startup: ok=False (unexpected b'E' 28000 TLS connection is required)
+   SSLRequest -> b'S', TLS TLSv1.3 login ok=True
+/home/user/rizzdb/docs/reviews/2026-12-21-claude/SRV-auth-probes.py:162: DeprecationWarning: ssl.TLSVersion.TLSv1_1 is deprecated
+  if minv: ctx.minimum_version = minv
+/home/user/rizzdb/docs/reviews/2026-12-21-claude/SRV-auth-probes.py:163: DeprecationWarning: ssl.TLSVersion.TLSv1_1 is deprecated
+  if maxv: ctx.maximum_version = maxv
+   TLS1.1: refused (SSLError)
+/home/user/rizzdb/docs/reviews/2026-12-21-claude/SRV-auth-probes.py:162: DeprecationWarning: ssl.TLSVersion.TLSv1 is deprecated
+  if minv: ctx.minimum_version = minv
+/home/user/rizzdb/docs/reviews/2026-12-21-claude/SRV-auth-probes.py:163: DeprecationWarning: ssl.TLSVersion.TLSv1 is deprecated
+  if maxv: ctx.maximum_version = maxv
+   TLS1.0: refused (SSLError)
+   SSLRequest + pipelined plaintext startup: after handshake server sent None (None = nothing: plaintext was dropped)
+   server output: rizzdb-server listening on 127.0.0.1:55540
+== E: --auth-method cleartext without TLS
+   cleartext password over plain TCP: ok=True (cleartext accepted)
+   server output: rizzdb-server listening on 127.0.0.1:55540

@@ -1,0 +1,25 @@
+STO probe results (release binary, 2026-12-21). Scripts: STO_*.py in this directory.
+
+## STO_concurrent_invariants.py row, 240 s
+stats: {'commits': 55541, 'conflicts': 89, 'reads': 206787, 'maint': 894, 'errors': {'writ
+server alive: True
+final: (2000, 2000000) expected (2000, 2000000)
+VERIFY: [('OK', 2, 118, 1, 1, 5, 103, 5685602, 0, '')]
+VIOLATIONS: 0
+
+## STO_concurrent_invariants.py column, 240 s
+stats: {'commits': 46921, 'conflicts': 54, 'reads': 149313, 'maint': 883, 'errors': {'writ
+server alive: True
+final: (2000, 2000000) expected (2000, 2000000)
+VERIFY: [('OK', 2, 114, 1, 1, 5, 102, 5584256, 0, '')]
+VIOLATIONS: 0
+
+## STO_diff_storage.py seed 3, 14 rounds (VERIFY FAILED lines are the false positives of STO_verify_false_positive.sql)
+round 13: rows=8289 act=restart divergences so far=0
+VERIFY DATABASE: ('ok', [('FAILED', 6, 505, 1, 4, 24, 428, 528159779, 34, '[index_mismatch] t_rowi.t_rowi_jb: JSON bitmap count for n=Text("2") is 938, expected 463\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "alpha" is 1051, expected 1047\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "angstrom" is 92
+TOTAL DIVERGENCES: 0
+
+## STO_ordered_bounds.py seeds 1-3: DIVERGENCES: 0 of 2500 each, VERIFY OK
+## STO_old_snapshot.py column 8 rounds / row 6 rounds: 0 changed answers, VERIFY OK
+## STO_online_index_build.py column, 10 cycles: 0 mismatches of 480 checks, VERIFY OK
+## STO_fts_metamorphic.py row seed 1: 0 diffs, VERIFY OK

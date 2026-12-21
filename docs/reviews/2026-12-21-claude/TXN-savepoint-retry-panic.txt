@@ -1,0 +1,8 @@
+B: UPDATE after lock wait      -> ('ok', 1)
+B: UPDATE spr id=2             -> ('ok', 1)
+B: ROLLBACK TO SAVEPOINT s     -> ('err', 'XX000', 'internal error during statement execution')
+B: SELECT * (in txn)           -> ('err', '25P02', 'invalid query: current transaction is aborted, commands ignored until end of transaction block')
+B: COMMIT                      -> ('ok', -1)
+fresh session: SELECT *        -> ('ok', [(1, 10), (2, 0)])
+fresh session: UPDATE id=1     -> ('ok', 1)
+fresh session: UPDATE id=2     -> ('ok', 1)

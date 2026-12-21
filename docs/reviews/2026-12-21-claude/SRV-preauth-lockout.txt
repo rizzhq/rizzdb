@@ -1,0 +1,10 @@
+baseline: LOGIN OK
+t=  0.3s round 0 probe 0 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t=  2.5s round 0 probe 1 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t=  4.7s round 0 probe 2 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t=  6.9s round 0 probe 3 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t=  9.4s round 1 probe 0 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t= 11.6s round 1 probe 1 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t= 13.8s round 1 probe 2 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+t= 16.0s round 1 probe 3 with 32 silent sockets held: REJECTED: SFATAL VFATAL C53300 Mtoo many connections
+after release: LOGIN OK

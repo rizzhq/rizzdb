@@ -1,0 +1,15 @@
+userguide.sql:25: ERROR:  invalid query: expected RParen, found Some(Dot)
+userguide.sql:45: ERROR:  invalid query: no FULLTEXT index on table "products" matches the specified columns
+userguide.sql:53: ERROR:  invalid query: expected identifier, found None
+userguide.sql:56: ERROR:  invalid value: BACKUP destination must not contain '..' components
+userguide.sql:57: ERROR:  unknown table "t1"
+userguide.sql:59: ERROR:  invalid query: unexpected trailing token Some(Ident("UPDATE"))
+--- second batch ---
+ug2.sql:1: ERROR:  invalid query: unexpected trailing token Some(Ident("UPDATE"))
+ug2.sql:2: ERROR:  invalid query: unexpected trailing token Some(Ident("UPDATE"))
+COMPACT TABLE
+COMPACT TABLE
+ug2.sql:9: ERROR:  invalid query: expected RParen, found Some(Arrow)
+ug2.sql:10: ERROR:  invalid query: expected RParen, found Some(ArrowText)
+CREATE INDEX
+NOTE: QA_userguide_probe.sql is the two batches concatenated (userguide.sql = lines 1-64, ug2.sql = the last 12 statements); line numbers above are per batch. Server flags: --user app --allow-maintenance --backup-root <dir> --metrics-listen --scrub-interval-secs 5; expected errors are lines 56 ('..' rejected) and 57 (table rolled back).

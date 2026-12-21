@@ -1,0 +1,26 @@
+4: ERROR:  invalid query: unexpected trailing token Some(LParen)
+6: ERROR:  invalid query: unexpected trailing token Some(Ident("FROM"))
+7: ERROR:  invalid query: unexpected trailing token Some(Ident("USING"))
+8: ERROR:  update of row RowId(1) in table 2 changes its primary key
+9: ERROR:  invalid query: could not determine the type of function SPLIT_PART
+10: ERROR:  invalid query: could not determine the type of function TO_CHAR
+11: ERROR:  invalid query: unexpected trailing token Some(Str("1 day"))
+12: ERROR:  invalid query: could not determine the type of function FORMAT
+13: ERROR:  invalid query: expected RParen, found Some(Comma)
+14: ERROR:  unknown column "a"
+15: ERROR:  invalid query: could not determine the type of function REGEXP_REPLACE
+19: ERROR:  invalid query: expected keyword SELECT, found Some(Ident("DELETE"))
+20: ERROR:  invalid query: unexpected trailing token Some(Ident("SIMILAR"))
+21: ERROR:  invalid query: could not determine the type of function ROLLUP
+22: ERROR:  unknown column "a.id"
+23: ERROR:  invalid query: could not determine the type of function AGE
+24: ERROR:  invalid query: could not determine the type of function ASCII
+25: ERROR:  invalid query: only = ANY(subquery) and <> ALL(subquery) are supported
+26: ERROR:  invalid query: unknown data type "u"
+26: ERROR:  invalid query: expected ADD, DROP, or RENAME after ALTER TABLE "e", found Some(Ident("ALTER"))
+26: ERROR:  invalid query: expected ADD, DROP, or RENAME after ALTER TABLE "e", found Some(Ident("ALTER"))
+26: ERROR:  invalid query: expected keyword TO, found Some(Ident("e2"))
+27: ERROR:  invalid query: expected keyword ON, found Some(Ident("e2"))
+27: ERROR:  invalid query: expected RParen, found Some(LParen)
+27: ERROR:  invalid query: unexpected trailing token Some(Ident("WHERE"))
+29: ERROR:  invalid query: expected keyword BY, found Some(LParen)

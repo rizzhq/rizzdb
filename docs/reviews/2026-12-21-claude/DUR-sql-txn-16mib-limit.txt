@@ -1,0 +1,19 @@
+Command: python3 DUR-sql-txn-16mib-limit.py --server target/release/rizzdb-server --dir <tmp>/big16 --port 55111
+{
+ "load src: 12 autocommit INSERTs of ~3 MiB": "OK",
+ "src rows": 12000,
+ "INSERT INTO dst SELECT * FROM src (~36 MiB, autocommit)": "54000 transaction too large: 16778692 bytes",
+ "BEGIN; 12 x 3 MiB INSERT; COMMIT": "54000 transaction too large: 16778692 bytes",
+ "COPY dst FROM STDIN (~36 MiB)": "OK",
+ "UPDATE src SET v = v || 'x' (~36 MiB)": "54000 transaction too large: 16778587 bytes",
+ "dst rows": 12000,
+ "wal frame kinds": {
+  "CATALOG": 2,
+  "COMMIT": 12,
+  "TXN_CHUNK": 12,
+  "TXN_COMMIT": 1
+ },
+ "largest wal frame bytes": 3145072
+}
+(The 36 MiB COPY into the *empty* `dst` succeeds here; into a table with an unflushed earlier row the same COPY
+panics the engine -- see DUR-copy-midcommit-spill-brick.py.)

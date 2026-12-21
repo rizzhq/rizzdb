@@ -1,0 +1,16 @@
+round 0: rows=0 act=restart divergences so far=0
+round 1: rows=55 act=compact divergences so far=0
+round 2: rows=55 act=compact divergences so far=0
+round 3: rows=25 act=both divergences so far=0
+round 4: rows=29 act=compact divergences so far=0
+round 5: rows=54 act=kill divergences so far=0
+round 6: rows=114 act=checkpoint divergences so far=0
+round 7: rows=130 act=kill divergences so far=0
+round 8: rows=1630 act=kill divergences so far=0
+round 9: rows=1680 act=checkpoint divergences so far=0
+round 10: rows=1567 act=both divergences so far=0
+round 11: rows=3087 act=checkpoint divergences so far=0
+round 12: rows=4538 act=checkpoint divergences so far=0
+round 13: rows=4508 act=checkpoint divergences so far=0
+VERIFY DATABASE: ('ok', [('FAILED', 5, 261, 1, 4, 24, 220, 276453051, 34, '[index_mismatch] t_rowi.t_rowi_jb: JSON bitmap count for n=Text("2") is 389, expected 198\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "alpha" is 506, expected 502\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "angstrom" is 497, expected 493\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "beta" is 674, expected 670\n[index_mismatch] t_rowi.t_rowi_ft: FTS hit count for term "brown" is 521, expected 51
+TOTAL DIVERGENCES: 0

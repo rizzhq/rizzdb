@@ -1,0 +1,16 @@
+`rizzdb-server verify --data <dir>` rewrites the directory it checks (it opens the database = full recovery).
+
+Directory: 300 acked commits, CHECKPOINT, 300 acked commits, SIGKILL (the "base" of DUR-corruption-probes.py).
+  before verify                                  after `rizzdb-server verify --data <copy>` (VERIFY OK)
+  164      00000000000000000002.sys              (deleted)
+  4881     00000000000000000003.run              4881     00000000000000000003.run
+  1691     00000000000000000004.run              1691     00000000000000000004.run
+                                                 164      00000000000000001025.sys
+                                                 4883     00000000000000001026.run
+                                                 1691     00000000000000001027.run
+  629      MANIFEST-00000000000000000001         566      MANIFEST-00000000000000000002
+  1048576  wal-00000000000000000001.log (601 frames)   28 wal-00000000000000000602.log (empty)
+  1048576  wal-spare-00000000000000000000.spare  (deleted)
+
+With a damaged tail (DUR-corruption-probes.py: wal_flip_last, wal_truncate_mid, wal_zero_from_mid) verify prints
+VERIFY OK, exits 0, and the damaged WAL segment -- the only evidence of the lost acknowledged commits -- is gone.

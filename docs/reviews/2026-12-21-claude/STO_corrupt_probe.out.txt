@@ -1,0 +1,37 @@
+baseline VERIFY: [('OK', 2, 33, 1, 2, 12, 12, 3984725, 0, '')]
+baseline errors: []
+files: {'run': 14, 'seg': 6, 'blb': 12, 'tbl': 0, 'sys': 1} bytes: 2933553
+trial 14: file=00000000000000000171.seg size=89470 off=1 bit=4 -> UNDETECTED(verify OK)
+trial 32: file=00000000000000000086.seg size=89470 off=89394 bit=128 -> UNDETECTED(verify OK)
+trial 60: file=00000000000000000083.seg size=43449 off=20713 bit=16 -> UNDETECTED(verify OK)
+trial 77: file=00000000000000000169.seg size=161030 off=160958 bit=8 -> UNDETECTED(verify OK)
+trial 80: file=00000000000000000083.seg size=43449 off=17906 bit=128 -> UNDETECTED(verify OK)
+trial 91: file=00000000000000000083.seg size=43449 off=43430 bit=1 -> UNDETECTED(verify OK)
+trial 110: file=00000000000000000171.seg size=89470 off=89403 bit=32 -> UNDETECTED(verify OK)
+trial 118: file=00000000000000000086.seg size=89470 off=89401 bit=16 -> UNDETECTED(verify OK)
+trial 143: file=00000000000000000169.seg size=161030 off=160906 bit=2 -> UNDETECTED(verify OK)
+trial 150: file=00000000000000000168.seg size=43449 off=43425 bit=2 -> UNDETECTED(verify OK)
+trial 173: file=00000000000000000083.seg size=43449 off=33026 bit=8 -> UNDETECTED(verify OK)
+trial 195: file=00000000000000000169.seg size=161030 off=160925 bit=64 -> UNDETECTED(verify OK)
+trial 206: file=00000000000000000169.seg size=161030 off=160905 bit=16 -> UNDETECTED(verify OK)
+trial 209: file=00000000000000000083.seg size=43449 off=34380 bit=1 -> UNDETECTED(verify OK)
+trial 210: file=00000000000000000171.seg size=89470 off=89369 bit=1 -> UNDETECTED(verify OK)
+trial 233: file=00000000000000000086.seg size=89470 off=89410 bit=16 -> UNDETECTED(verify OK)
+trial 235: file=00000000000000000168.seg size=43449 off=43423 bit=4 -> UNDETECTED(verify OK)
+trial 238: file=00000000000000000169.seg size=161030 off=160981 bit=64 -> UNDETECTED(verify OK)
+trial 264: file=00000000000000000169.seg size=161030 off=160905 bit=1 -> UNDETECTED(verify OK)
+trial 266: file=00000000000000000168.seg size=43449 off=33700 bit=128 -> UNDETECTED(verify OK)
+trial 274: file=00000000000000000168.seg size=43449 off=6 bit=32 -> UNDETECTED(verify OK)
+trial 276: file=00000000000000000086.seg size=89470 off=89408 bit=8 -> UNDETECTED(verify OK)
+trial 279: file=00000000000000000083.seg size=43449 off=24298 bit=128 -> UNDETECTED(verify OK)
+trial 293: file=00000000000000000086.seg size=89470 off=87132 bit=1 -> UNDETECTED(verify OK)
+TALLY:
+   ('blb', 'error') 85
+   ('blb', 'nostart') 10
+   ('blb', 'same+verify-detected') 10
+   ('run', 'error') 26
+   ('run', 'nostart') 70
+   ('run', 'same+verify-detected') 44
+   ('seg', 'UNDETECTED(verify OK)') 24
+   ('seg', 'same+verify-detected') 25
+   ('sys', 'nostart') 6

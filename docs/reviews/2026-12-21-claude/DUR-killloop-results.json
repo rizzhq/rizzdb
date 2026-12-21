@@ -1,0 +1,118 @@
+{
+ "no COPY worker, --storage row, seed 11, 60 rounds": {
+  "rounds": 60,
+  "violations": [],
+  "verify_fail": [],
+  "recovery_fail": [],
+  "kills_in_recovery": 23,
+  "worker_errors": [],
+  "final": {
+   "xfer": {
+    "2": 10040,
+    "0": 9956,
+    "1": 10031
+   },
+   "big_acked": 136,
+   "ddl_tables": 565,
+   "txddl": 655
+  },
+  "result": "PASS",
+  "server_log_panic_lines": []
+ },
+ "no COPY worker, --storage column, seed 12, 60 rounds": {
+  "rounds": 60,
+  "violations": [],
+  "verify_fail": [],
+  "recovery_fail": [],
+  "kills_in_recovery": 19,
+  "worker_errors": [],
+  "final": {
+   "xfer": {
+    "1": 9348,
+    "0": 9361,
+    "2": 9424
+   },
+   "big_acked": 137,
+   "ddl_tables": 545,
+   "txddl": 637
+  },
+  "result": "PASS",
+  "server_log_panic_lines": []
+ },
+ "with COPY worker, --storage row, seed 21, 50 rounds requested": {
+  "rounds": 45,
+  "violations": [],
+  "verify_fail": [],
+  "recovery_fail": [
+   {
+    "round": 45,
+    "note": "server did not come up; see server log"
+   }
+  ],
+  "kills_in_recovery": 10,
+  "worker_errors": [],
+  "wal_frames_at_kill": {
+   "CATALOG": 417,
+   "COMMIT": 10069,
+   "CATALOG+COMMIT": 188,
+   "TXN_CHUNK": 111,
+   "TXN_COMMIT": 46
+  },
+  "final": {
+   "xfer": {
+    "0": 14449,
+    "2": 14396,
+    "1": 14395
+   },
+   "big_acked": 176,
+   "copy_acked": 193,
+   "copy_unacked_lost": 57,
+   "copy_40001": 37,
+   "ddl_tables": 555,
+   "txddl": 667
+  },
+  "result": "FAIL",
+  "server_log_panic_lines": [
+   "thread 'main' (3178) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000077613.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }"
+  ]
+ },
+ "with COPY worker, --storage column, seed 22, 50 rounds requested": {
+  "rounds": 45,
+  "violations": [],
+  "verify_fail": [],
+  "recovery_fail": [
+   {
+    "round": 45,
+    "note": "server did not come up; see server log"
+   }
+  ],
+  "kills_in_recovery": 15,
+  "worker_errors": [],
+  "wal_frames_at_kill": {
+   "CATALOG": 367,
+   "COMMIT": 12545,
+   "CATALOG+COMMIT": 170,
+   "TXN_CHUNK": 120,
+   "TXN_COMMIT": 48
+  },
+  "final": {
+   "xfer": {
+    "2": 13261,
+    "0": 13070,
+    "1": 13122
+   },
+   "big_acked": 156,
+   "copy_acked": 148,
+   "copy_unacked_lost": 42,
+   "copy_40001": 10,
+   "ddl_tables": 432,
+   "txddl": 499
+  },
+  "result": "FAIL",
+  "server_log_panic_lines": [
+   "thread 'main' (2950) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000079753.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }"
+  ]
+ }
+}

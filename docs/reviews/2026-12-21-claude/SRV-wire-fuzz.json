@@ -1,0 +1,442 @@
+{
+ "crashes": [],
+ "not_closed_nor_answered": [
+  "post:frame_len_truncated_body",
+  "post:copy_in_no_done_then_eof"
+ ],
+ "notes": {
+  "pre:len_zero": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:len_huge": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:len_neg": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:len_7": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:bad_proto": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:len_64k_plus": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:garbage_http": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:proto_3_2": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:cancel_bogus": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:cancel_short": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:ssl_then_garbage": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:no_terminator": {
+   "tags": "RSSSSSSSSSKZ",
+   "closed": false,
+   "secs": 13.0
+  },
+  "pre:gssenc": {
+   "tags": "",
+   "closed": true,
+   "secs": 0.0
+  },
+  "pre:ssl_x50": {
+   "tags": "",
+   "closed": true,
+   "secs": 10.0
+  },
+  "pre:startup_no_user": {
+   "tags": "RSSSSSSSSSKZ",
+   "closed": false,
+   "secs": 13.0
+  },
+  "pre:startup_64k_params": {
+   "tags": "RSSSSSSSSSKZ",
+   "closed": false,
+   "secs": 13.0
+  },
+  "pre:startup_nul_user": {
+   "tags": "RSSSSSSSSSKZ",
+   "closed": false,
+   "secs": 13.0
+  },
+  "pre:startup_many_params": {
+   "tags": "RSSSSSSSSSKZ",
+   "closed": false,
+   "secs": 13.0
+  },
+  "pre:slowloris_closed_after_s": 10.1,
+  "post:frame_len_3": {
+   "tags": "",
+   "closed": true,
+   "usable_after": null,
+   "secs": 0.0
+  },
+  "post:frame_len_neg": {
+   "tags": "",
+   "closed": true,
+   "usable_after": null,
+   "secs": 0.0
+  },
+  "post:frame_len_over_cap": {
+   "tags": "",
+   "closed": true,
+   "usable_after": null,
+   "secs": 0.0
+  },
+  "post:q_no_nul": {
+   "tags": "TDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:q_empty_body": {
+   "tags": "IZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:unknown_tags": {
+   "tags": "EZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZEZZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:q_only_nul": {
+   "tags": "IZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:frame_len_truncated_body": {
+   "tags": "E",
+   "closed": false,
+   "usable_after": false,
+   "secs": 30.0
+  },
+  "post:q_invalid_utf8": {
+   "tags": "TDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:q_embedded_nul": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_param_len_maxint": {
+   "tags": "1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:parse_neg_oids": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_truncated": {
+   "tags": "1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_neg_counts": {
+   "tags": "1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:parse_truncated": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:parse_32767_oids_short": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_fmt_7": {
+   "tags": "1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_bin_each_oid": {
+   "tags": "EZ1EZ1EZ1EZ1EZ1EZ1EZ1EZ12DCZ1EZ1EZ1EZ1EZ1EZ1EZ1EZ1EZ1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:bind_bin_wrong_len": {
+   "tags": "1EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:execute_neg_rows": {
+   "tags": "12DCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:describe_empty": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:execute_unknown_portal": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:describe_bad_kind": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:execute_truncated": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:close_empty": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:pipeline_no_sync": {
+   "tags": "12DCZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:sync_storm": {
+   "tags": "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_in_then_query": {
+   "tags": "GEZTDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:error_then_msgs_then_sync": {
+   "tags": "EZTDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_in_fail": {
+   "tags": "GEZTDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_data_outside_copy": {
+   "tags": "EZEZTDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:flush_storm": {
+   "tags": "ZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:terminate_mid_txn": {
+   "tags": "CCZ",
+   "closed": true,
+   "usable_after": null,
+   "secs": 0.0
+  },
+  "post:many_statements": {
+   "tags": "11111111111111111111111111111111111111111111111111111EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:multi_4097": {
+   "tags": "EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:many_portals": {
+   "tags": "22222222222222222222222222222222222222222222222222222EZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_ext_protocol": {
+   "tags": "12GCZCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_in_split_rows": {
+   "tags": "GCZCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_in_bad_row_then_more": {
+   "tags": "GEZTDCZZTDCZ",
+   "closed": false,
+   "usable_after": true,
+   "secs": 9.0
+  },
+  "post:copy_in_no_done_then_eof": {
+   "tags": "GE",
+   "closed": false,
+   "usable_after": false,
+   "secs": 13.1
+  },
+  "ghost_row_tags": "TDCZ"
+ },
+ "rss_kb": [
+  18400,
+  18460,
+  18464,
+  18468,
+  18468,
+  18476,
+  18488,
+  18516,
+  18532,
+  18536,
+  18540,
+  18540,
+  18548,
+  18548,
+  18548,
+  18556,
+  18560,
+  18568,
+  18568,
+  18568,
+  18568,
+  18568,
+  18572,
+  18572,
+  18572,
+  18572,
+  18576,
+  18576,
+  18592,
+  18596,
+  18604,
+  18608,
+  18608,
+  18608,
+  18608,
+  18608,
+  18616,
+  18616,
+  18620,
+  18620,
+  18620
+ ],
+ "threads": [
+  4,
+  5,
+  4,
+  4,
+  5,
+  4,
+  4,
+  5,
+  4,
+  4,
+  4,
+  4,
+  4,
+  4,
+  4,
+  4,
+  5,
+  4,
+  5,
+  4,
+  4,
+  4,
+  4,
+  4,
+  4,
+  5,
+  5,
+  4,
+  5,
+  4,
+  4,
+  4,
+  4,
+  4,
+  5,
+  4,
+  4,
+  5,
+  4,
+  4,
+  5
+ ],
+ "rss_kb_start_end": [
+  15764,
+  18620
+ ],
+ "threads_start_end": [
+  4,
+  4
+ ],
+ "server_log_panics": 0,
+ "server_log_tail": [
+  "rizzdb-server listening on 127.0.0.1:55510"
+ ],
+ "verify": [
+  "VERIFY OK: manifest=2 files=3 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=1918"
+ ]
+}

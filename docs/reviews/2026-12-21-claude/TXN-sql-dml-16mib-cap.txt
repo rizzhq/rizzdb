@@ -1,0 +1,5 @@
+autocommit INSERT..SELECT 10000 x 1KiB (~10 MiB): ok rows=10000
+autocommit INSERT..SELECT 30000 x 1KiB (~30 MiB): ERR 54000 transaction too large: 16778130 bytes
+BEGIN; 30 x INSERT..SELECT 1000 x 1KiB; COMMIT: ERR 54000 transaction too large: 16778130 bytes
+1M-row table: UPDATE upd16 SET v = v + 1 WHERE id <= 100000: ok rows=100000
+1M-row table: UPDATE upd16 SET v = v + 1: ERR 54000 transaction too large: 16777247 bytes

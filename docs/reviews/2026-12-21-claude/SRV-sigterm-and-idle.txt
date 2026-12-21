@@ -1,0 +1,6 @@
+SIGTERM -> exit status -15 after 1 ms (negative = killed by the signal, no handler)
+server output: rizzdb-server listening on 127.0.0.1:55550
+client errors: ['OperationalError: consuming input failed: server closed the connection unexpectedly']
+acked commits: 8341, rows after restart: 8341, acked-but-missing: 0, unacked-but-present: 0
+verify: VERIFY OK: manifest=3 files=3 wal_segments=1 tables=1 indexes=1 blobs=0 bytes=171929
+idle-in-txn: terminated as configured: terminating connection due to idle-in-transaction timeout

@@ -1,0 +1,25 @@
+1 invalid UTF-8 literal:
+   insert -> C(INSERT 0 1) Z(I)
+   stored -> D[b'bad\xef\xbf\xbd\xef\xbf\xbdutf', b'8', b'12'] C(SELECT 1) Z(I)
+2 NUL inside bound text param:
+   -> 1 2 C(INSERT 0 1) Z(I)
+   stored -> D[b'a\x00b', b'3'] C(SELECT 1) Z(I)
+3 E'..' with \' followed by ';':
+   -> E[42601 invalid query: unterminated escape string literal] Z(I)
+   control (no ';') -> D[b"it's ok"] C(SELECT 1) Z(I)
+4 dollar quoting:
+   -> E[42601 invalid query: expected parameter index after '$'] Z(I)
+5 COPY sub-protocol messages outside COPY (PG ignores them silently):
+   -> E[0A000 unsupported PostgreSQL wire message 'd'] Z(I) E[0A000 unsupported PostgreSQL wire message 'c'] Z(I) E[0A000 unsupported PostgreSQL wire message 'f'] Z(I) D[b'after'] C(SELECT 1) Z(I)
+6 FunctionCall ('F') in the middle of a pipeline (PG: one error, skip to Sync, ONE ReadyForQuery):
+   -> 1 2 C(INSERT 0 1) E[0A000 unsupported PostgreSQL wire message 'F'] Z(I) 1 2 C(INSERT 0 1) Z(I)
+   rows -> D[b'11', b'after-error'] C(SELECT 1) Z(I)
+7 timeouts are not session-settable:
+   SET statement_timeout -> E[0A000 unsupported: unsupported SET/RESET parameter "statement_timeout"] Z(I)
+   SET lock_timeout      -> C(SET) Z(I)
+   startup options=-c default_transaction_read_only=on, then CREATE TABLE -> C(CREATE TABLE) Z(I)
+8 bind parameter count:
+   Parse with $32768 -> E[42601 invalid query: parameter index $32768 exceeds maximum parameter index ] Z(I)
+9 connect latency (TCP connect + startup + ReadyForQuery), 40 samples:
+   min 9.2 ms  median 10.1 ms  max 10.6 ms
+server log: ['rizzdb-server listening on 127.0.0.1:55532']

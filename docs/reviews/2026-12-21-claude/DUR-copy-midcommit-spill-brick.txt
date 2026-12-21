@@ -1,0 +1,86 @@
+{
+ "A: seed row + COPY 30 MiB": {
+  "copies": [
+   10000
+  ],
+  "checkpoint_before_copy": false,
+  "steps": [
+   "COPY #0 (10000 rows, 28 MiB): ERROR XX000 internal error during statement execution",
+   "SELECT count(*) FROM t: OK (1,)",
+   "INSERT INTO other VALUES (2, 'after'): ERROR XX000 database poisoned by an earlier I/O failure; restart required"
+  ],
+  "server_log_panics": [
+   "thread 'rizzdb-conn-2' (3381) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000000004.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }",
+   "thread 'rizzdb-maintenance-1' (3378) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000000006.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }"
+  ],
+  "restart_server_up": false,
+  "restart_exit_code": 101,
+  "restart_log_tail": [
+   "thread 'main' (3384) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000001028.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }",
+   "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+  ],
+  "verify_rc": 101,
+  "verify_tail": [
+   "thread 'main' (3385) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000002084.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }",
+   "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+  ],
+  "bricked": true
+ },
+ "B: seed row + 2 x COPY 13.5 MiB": {
+  "copies": [
+   4500,
+   4500
+  ],
+  "checkpoint_before_copy": false,
+  "steps": [
+   "COPY #0 (4500 rows, 12 MiB): OK",
+   "COPY #1 (4500 rows, 12 MiB): ERROR XX000 internal error during statement execution",
+   "SELECT count(*) FROM t: OK (4501,)",
+   "INSERT INTO other VALUES (2, 'after'): ERROR XX000 database poisoned by an earlier I/O failure; restart required"
+  ],
+  "server_log_panics": [
+   "thread 'rizzdb-conn-2' (3391) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000000004.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }"
+  ],
+  "restart_server_up": false,
+  "restart_exit_code": 101,
+  "restart_log_tail": [
+   "thread 'main' (3394) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000001028.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }",
+   "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+  ],
+  "verify_rc": 101,
+  "verify_tail": [
+   "thread 'main' (3395) panicked at crates/rizzdb-store/src/lsm/durable.rs:417:49:",
+   "engine bug: a flush breaks L0 order: StorageCorrupted { file: \"00000000000000002080.run\", offset: 0, reason: \"level 0: timestamps not newer than the next run's (source order)\" }",
+   "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+  ],
+  "bricked": true
+ },
+ "C: control, CHECKPOINT before the 30 MiB COPY": {
+  "copies": [
+   10000
+  ],
+  "checkpoint_before_copy": true,
+  "steps": [
+   "COPY #0 (10000 rows, 28 MiB): OK",
+   "SELECT count(*) FROM t: OK (10001,)",
+   "INSERT INTO other VALUES (2, 'after'): OK "
+  ],
+  "server_log_panics": [],
+  "restart_server_up": true,
+  "after_restart": "(10001, 2)",
+  "restart_log_tail": [
+   "rizzdb-server listening on 127.0.0.1:55130"
+  ],
+  "verify_rc": 0,
+  "verify_tail": [
+   "VERIFY OK: manifest=3 files=11 wal_segments=1 tables=2 indexes=2 blobs=0 bytes=29819690"
+  ],
+  "bricked": false
+ }
+}

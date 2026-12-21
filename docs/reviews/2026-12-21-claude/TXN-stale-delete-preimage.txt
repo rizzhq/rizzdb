@@ -1,0 +1,15 @@
+W3 UPDATE tag='b' WHERE id=1 -> ('ok', 1)
+W3 COMMIT -> ('ok', -1)
+T  DELETE WHERE tag='a' -> ('ok', 1) (expected: 1 row = id 2 after two retries)
+T  UPDATE id=1 -> ('ok', 1)
+T  DELETE id=1 -> ('ok', 1)
+T  COMMIT -> ('ok', -1)
+plan: Project [id] | Filter (tag = 'b') | BitmapScan sdp sdp_bm[0] in ('b')
+bitmap path  SELECT id WHERE tag='b'      : ('err', 'XX000', 'internal error during statement execution')
+bitmap path  SELECT count(*) WHERE tag='b': ('err', 'XX000', 'internal error during statement execution')
+bitmap path  GROUP BY tag IN ('a','b')    : ('err', 'XX000', 'internal error during statement execution')
+full scan    tag || '' = 'b'              : ('ok', [(3,)])
+FAIL: bitmap index path diverges from the table after commit (see server log for the engine-bug panic)
+
+thread 'rizzdb-conn-251' (28683) panicked at crates/rizzdb-txn/src/txn/mod.rs:1452:9:
+engine bug: index row RowId(19901) is not visible at 42405
