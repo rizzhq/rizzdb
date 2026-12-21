@@ -41,11 +41,13 @@ fresh session so it begins with clean context.
 
 | Kind | Location | When |
 | --- | --- | --- |
-| Architecture | `docs/architecture.md` | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
+| Docs index | `docs/README.md` | Audience-based index across product evaluation, application usage, engine internals, and process |
+| User guide | `docs/user-guide.md` | Running `rizzdb-server`, client/ORM setup, storage/index/search/JSON recipes, and embedded Rust API |
 | Positioning | `docs/positioning.md` | Target market, deployment model, competitive landscape, differentiation, and evaluation agenda |
-| Target architecture | `docs/target-architecture.md` | The design the engine is being restructured towards (ADR-0077): product envelope, principles, query engine, commit path, index segments, exit gates |
-| Roadmap | `docs/roadmap.md` | The direction: the milestone now, the next ones, later ones. Changed when the user moves the work to another milestone |
-| Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: its exit criteria and their protocol, then its outcome ([rules](milestones/README.md)) |
+| Compatibility | `docs/postgresql-compatibility.md` | PostgreSQL SQL/wire compatibility matrix, PCI scorecard, and behavioural difference catalogue |
+| Architecture | `docs/architecture.md` | Living high-level overview of crate layering, MVCC, storage, indexes, on-disk formats, SQL/query execution, and server/embedded interfaces |
+| Roadmap | `docs/roadmap.md` | The direction: active milestone, high-level upcoming milestones, later backlog, and completed summary |
+| Milestone | `docs/milestones/NNNN-<slug>.md` | One goal for one area: high-level design while `planned` (issues optional), then exit criteria/protocol at activation, then outcome ([rules](milestones/README.md)) |
 | Issue | `docs/issues/XXXX-<slug>.md` | One deliverable: its goal, then its behaviour and tests while it is worked on (the spec), then its outcome ([rules](issues/README.md)) |
 | ADR | `docs/adr/NNNN-<slug>.md` | Any significant architectural, design, contract, or stack decision ([rules](adr/README.md)) |
 | Testing guide | `docs/testing.md` | Full testing architecture, rationale for each verification layer, CI workflows, reproduction, and test-writing checklist |
@@ -82,6 +84,13 @@ issue or phase that wrote it: that history is in `git blame` and the commit's is
 forms (an ADR number after a space, an issue as a hash and its number).
 
 ### Issue workflow
+
+**Planned milestones stay high-level (issues optional):** a `planned` milestone keeps only its
+high-level goal, rough design, and scope; do not pre-split a full issue queue before activation,
+since detailed specs go stale as the engine evolves. Attaching individual `ISS-XXXX` issues to a
+`planned` milestone is optional (for concrete follow-ups or known defects that clearly belong
+there). Full issue decomposition, `## Exit criteria`, and `## Protocol` are written and verified
+against the live codebase when the milestone is activated.
 
 The next issue is the one in progress, else a P0 issue of any milestone or none, else the
 highest priority (then oldest created, then lowest id) planned issue of the active milestone;
@@ -155,7 +164,7 @@ milestone awaits sign-off (or gained open issues), or a planned milestone has al
 - **Oracles are the gate, audits feed them:** a milestone's correctness gate is a set of
   permanent automatic oracles (differentials, type/value agreement, resource-bound fuzzing,
   index-versus-scan agreement, crash recovery) that run in CI, not a count of audit findings
-  ([target architecture](target-architecture.md#7-verification-and-exit-gates), ADR-0077).
+  ([ADR-0077](adr/0077-target-architecture-one-plan-and-executor.md)).
 - **Scoped blind Red-Team as a source of oracle cases:** on milestones that change storage,
   transactions, SQL semantics, or server/pgwire, one round of fresh read-only agents split
   across the affected domains (Storage/Durability, Txn/Concurrency/Indexes, SQL/Semantics,

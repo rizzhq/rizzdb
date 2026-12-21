@@ -4,10 +4,13 @@
   resources in `docs/bench-gcp.md` still use `nexdb`). High-level architecture:
   [docs/architecture.md](docs/architecture.md). Overview & status: [README.md](README.md).
 - **Process (single source of truth):** [docs/development-process.md](docs/development-process.md).
-  Testing architecture & commands: [docs/testing.md](docs/testing.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
+  Docs index by audience: [docs/README.md](docs/README.md). Testing architecture & commands:
+  [docs/testing.md](docs/testing.md). Strategy: [docs/roadmap.md](docs/roadmap.md).
   History (P0–P4, Phases 0–71, old reviews): `docs/archive/`.
 - **Records (`scripts/records.py`):** Milestones `MS-NNNN` (`docs/milestones/`), issues `ISS-XXXX`
-  (`docs/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN` (`docs/adr/`). Run
+  (`docs/issues/`, no GitHub Issues; Base32 IDs), decisions `ADR-NNNN` (`docs/adr/`). `planned`
+  milestones keep high-level design only (attaching issues before activation is optional; full
+  issue breakdown, exit criteria, and protocol are finalized at activation). Run
   `scripts/records.py issue next` to pick work, `issue start ISS-XXXX` before the first commit,
   and end commit subjects with `(ISS-XXXX)`.
 - **ADRs (`ADR-NNNN`):** In the same commit as any lasting architectural, format, contract, API,

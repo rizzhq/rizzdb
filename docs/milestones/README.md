@@ -52,7 +52,14 @@ Rules (`scripts/records.py check`):
 
 - **At most one milestone is `active` or `in-review`**: the live milestone the work or closeout
   review is on. Both `active` and `in-review` milestones require `## Exit criteria` and
-  `## Protocol`; a planned one may have only its `## Goal`.
+  `## Protocol`; a `planned` milestone keeps only its high-level `## Goal` and rough direction /
+  `## Scope`.
+- **Planned milestones stay high-level (issues optional)**: do not pre-split a full list of
+  detailed `ISS-XXXX` issues for a `planned` milestone before it is activated, because detailed
+  specs go stale as the engine evolves. Attaching individual `ISS-XXXX` issues to a `planned`
+  milestone is optional (for concrete follow-ups or known defects that clearly belong there). Full
+  issue decomposition, `## Exit criteria`, and `## Protocol` are written and verified against the
+  current codebase at milestone activation.
 - **The next issue** is the one in progress, else a P0 issue (of any milestone or none), else
   the highest priority (then oldest created, then lowest id) planned issue of the `active`
   milestone; only one whose dependencies are done: `scripts/records.py issue next`. While a

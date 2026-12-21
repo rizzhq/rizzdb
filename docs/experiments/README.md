@@ -1,32 +1,28 @@
-# Experiments
+# Experiments & Benchmarks
 
-Results documents (`issue-N-results.md`), host notes (`hosts/`) and the standing comparison
-table ([comparison-table.md](comparison-table.md)) live here; the results of Phases 7–30b
-(`phase-N-results.md`, `pN-findings.md`) are in [archive/experiments/](../archive/experiments/). Raw benchmark
-output does not (Phase 28; the process document's "Measurements").
+This directory holds comparative benchmark reports, standing comparison tables, and measurement
+host records. Historical early-stage reports live in [../archive/experiments/](../archive/experiments/).
 
-## Raw output
+## Key Public Reports
 
-- **Where it is.** Every file a bench run produced is in the results bucket at
-  `gs://jsedlacek-nexdb-bench-results/runs/<run>/<file>` ([bench-gcp.md](../bench-gcp.md)).
-- **Old paths.** A path `docs/experiments/raw/<run>/<file>`, or a relative link `raw/…`, in any
-  document written before Phase 28 names that object. Those links in the older results
-  documents no longer resolve on GitHub; this is accepted, and the documents are not rewritten.
-- **The last commit that contains `docs/experiments/raw/`** is
-  `e6cafb53876f61f8a6ddd6226b78ccd61dc049a3`
-  (`git show e6cafb53876f61f8a6ddd6226b78ccd61dc049a3:docs/experiments/raw/<run>/<file>`). Its
-  1 126 files were verified byte-equal (SHA-256) to the bucket's copies before the deletion.
-- **How to fetch.** `scripts/bench/fetch-run.py <run> [DEST]` downloads a run through the
-  gateway (default `docs/experiments/raw/<run>/`, which git ignores); a session needs the
-  `rizzdb` environment, whose proxy carries the gateway's key.
-- **`local/`** holds the files that were in `raw/` but not in the bucket, so they could not be
-  deleted: `local/p22-post-4/status` (129 bytes, written in the repository when the run was
-  lost, never uploaded).
+- **[Standing comparison table](comparison-table.md)** — head-to-head scans, OLTP, group commit,
+  and mixed workloads against PostgreSQL, SQLite, DuckDB, and ClickHouse.
+- **[RizzDB vs. PostgreSQL + extensions](pg-extensions-eval.md)** — containerized HTAP + Search +
+  JSON comparison against PostgreSQL 16, ParadeDB (`pg_search`), `pg_duckdb`, and `pg_mooncake`.
+- **[Cross-DB e-shop benchmark](eshop-crossdb-results.md)** — live e-shop OLTP + HTAP scenarios
+  over TCP `pgwire` vs. PostgreSQL and SQLite WAL.
+- **[Engine read comparison](engine-comparison.md)** — detailed single-vCPU read breakdown across
+  RizzDB, DuckDB, SQLite, and ClickHouse.
 
-## Run manifest
+## Raw Benchmark Output & Run Manifest
 
-[`runs.tsv`](runs.tsv) lists every file of every run the gateway lists, one line each:
-`run<TAB>file<TAB>bytes<TAB>sha256`, sorted (no header). It is written by
-`scripts/bench/manifest.py`, which downloads each file and writes nothing if any fetch fails.
-The coordinator re-runs it after every launch, in the commit that adds the results document.
-`scripts/bench/verify-raw.py` compares a local `raw/` tree with the bucket the same way.
+Raw benchmark output files are stored outside git in the benchmark results bucket
+(`gs://jsedlacek-nexdb-bench-results/runs/<run>/<file>`; see [../bench-gcp.md](../bench-gcp.md)):
+
+- **Fetch a run:** `scripts/bench/fetch-run.py <run> [DEST]` downloads raw files through the bench
+  gateway (defaults to git-ignored `docs/experiments/raw/<run>/`).
+- **Run manifest:** [`runs.tsv`](runs.tsv) records every archived file (`run`, `file`, `bytes`,
+  `sha256`). Regenerate it with `scripts/bench/manifest.py` after launching a measurement run, and
+  verify a local download with `scripts/bench/verify-raw.py`.
+- **Historical links:** Older results documents may contain relative `raw/...` links from before
+  raw output moved out of git (last snapshot with `raw/` in git: `e6cafb53`).

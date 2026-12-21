@@ -87,11 +87,11 @@ flowchart TB
 | `crates/rizzdb-store` | Table storage authorities (`LsmAuthority`, `LsmEnv`, `BlobCatalog`, `CheckedVfs`, `StorageCounters`, `LsmStats`), narrowed 11-method `TableReader` and write/GC/durability traits (`ADR-0024`, `ADR-0091`), and the test-only in-memory `RefAuthority` oracle (`feature = "testing"`). | Sits directly below `rizzdb-txn`; depends on `rizzdb-sync`, `rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`. |
 | `crates/rizzdb-index` | Secondary index data structures: persistent roaring-bitmap maps (`pmap`/`pbitmap`), facet set algebra, ordered-index key encoding, and manifest-registered `.seg` segment formats, bounded signed deltas, merges, and block-cached evaluators for bitmap/facet, dynamic JSON path bitmap, and 64-bit full-text indexes (`ADR-0083`). | No dependency on `rizzdb-lsm` or engine types; depended on only by `rizzdb-txn`. |
 | `crates/rizzdb-txn` | Transactional engine (`Engine`, `Session`, `Txn`, `ReadTxn`), MVCC `SnapshotRegistry`, `ConflictTable`, group-commit pipeline, transactional DDL staging, thin `Table` / `LsmStorage` facade, background maintenance & `Executor`, online backup, direct-run bulk load, and manifest-registered segment stores for bitmap, JSON path, and full-text indexes. | Owns publication, locks, pins, and horizons across storage and index crates. |
-| `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser, `CatalogLookup` seam, metadata describer (statement descriptions read the bound plan), the one binder (`SqlBinder`) and type coercer to the typed IR (`BoundSelect`, `TypedExpr`), the `BindScope` namespace that alone implements the `FROM` clause's scoping rules (ADR-0068), the grouping rules and the `AggregatePlan` every grouped `SELECT` runs from (ADR-0069), the row binder every DML expression (`DEFAULT`, `CHECK`, `SET`, `RETURNING`, `ON CONFLICT`) binds through (`row_bind`, ADR-0062), and the `Limit` table every frontend bound is checked through (ADR-0066). Its entry is `parse(sql) -> Parsed` and `bind(&Parsed, catalog, param types) -> BoundStatement`: a query binds once with parameters as `Param` nodes and every node of a final type (`check_final_types`, ADR-0079). DDL and maintenance statements come out of `Parsed::utility()` as plain data (`utility::Utility`). The syntax tree is private to the crate, so names are resolved here only. | Depends solely on `rizzdb-core`. |
-| `crates/rizzdb-exec` | The query engine (ADR-0079): the scalar functions and regex engine (`funcs`, taking `rizzdb_core::ctx::Resources`, ADR-0080) and the access-path cost model (`cost`); `prepare(&BoundStatement)` turns a bound statement into a `Prepared` plan executed with parameter values, a `QueryCtx` (ADR-0080) and a `Storage`, streaming result batches, never re-parsing or re-binding. A table scan's access path (primary-key points and ranges, ordered-index ranges and `IN` sets, index extremes for `ORDER BY key LIMIT n`, bitmap and JSON-path bitmap candidates, full-text matches and top-K pages, and table scans with pushed value ranges) is chosen at execution from the parameter values and the snapshot's indexes and estimates; grouped and ungrouped aggregates fold on the column kernels (`aggregator`, `distinct`, `kernels`), inner, left, semi and anti joins of tables, derived tables and table functions run as hash and lookup joins over each input's plan, in an order chosen at execution from row estimates; `WITH` items are planned where they are read, `UNION` arms as one source, subqueries that read no outer row once per execution with their values substituted into the plan, correlated `[NOT] EXISTS` and `IN` conjuncts as semi- and anti-joins (`decorrelate`), and the other correlated subqueries (including `IN`, those under `CASE`, `AND` and `OR`, which run only where their branch is taken, and those in aggregate arguments and `UNION` arms) once per distinct outer value with the outer columns as parameters (`subquery`); `prepare_write` plans `INSERT`, `UPDATE` and `DELETE` as write nodes over a child plan (`dml`) that write through the `Writer` trait, completing rows with defaults, type bounds and `CHECK`s, resolving `ON CONFLICT` by the primary key or a unique index, projecting `RETURNING`, and enforcing foreign keys and their `ON DELETE`/`ON UPDATE` actions (`fk`); `cache` holds prepared plans by statement text, parameter types and catalog version, an unprepared `UPDATE` or `DELETE` shares one plan with every write that differs from it only in the literals it compares columns with or assigns (those become parameters when binding types them as the literals' own types), a write's target rows carry the row ids its single-table read found, `Prepared::explain` prints the plan with the read the parameter values choose (ADR-0086), which `EXPLAIN`, `EXPLAIN ANALYZE` and the query stats of a routed statement report, and its reads count the profile's scan, point-read and ordered-read phases and counters. Every `SELECT`, `EXPLAIN`, `INSERT`, `UPDATE` and `DELETE` runs on it. | Depends on `rizzdb-core`, `rizzdb-sql` and `rizzdb-txn` (its `Storage` and `Writer` traits are implemented for `Txn`); `rizzdb-query` routes statements to it. |
-| `crates/rizzdb-query` | The SQL entry points (`execute_sql*`, `prepare_sql`, `PreparedSql`: parse, bind, and run on `rizzdb-exec` through its plan cache; ADR-0087), DDL and transaction statements, the facet API (`facets`, `facet_rows*`), `QueryMemoryPool` and query control, the row-constraint checks of bulk loads and `COPY`, and the virtual `pg_catalog` / `information_schema` as `Storage` sources. | Bridges `rizzdb-sql`, `rizzdb-exec` and `rizzdb-txn`. |
-| `crates/rizzdb` | Public embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`, metrics). | Minimal runtime dependencies; zero TLS/HTTP/experimental deps. |
-| `crates/rizzdb-server` | Standalone PostgreSQL v3.0 wire-protocol server (`Simple` & `Extended` query, `COPY FROM STDIN`, `SCRAM-SHA-256`, optional `rustls` TLS feature, connection/timeout/memory caps, `/metrics`). | Production server binary built over `rizzdb`. |
+| `crates/rizzdb-sql` | Pure SQL frontend: lexer, parser (bounded by the `Limit` table, `ADR-0066`), `CatalogLookup` seam, metadata describer, unified `SqlBinder` + `TypeCoercer` (`ADR-0062`), `BindScope` (`ADR-0068`), `AggregatePlan` (`ADR-0069`), row binder (`DEFAULT`/`CHECK`/`SET`/`RETURNING`/`ON CONFLICT`), and `Parsed::utility()` for DDL/maintenance. Binds once to concrete final types with `Param` nodes (`ADR-0079`); the AST stays private to this crate. | Depends solely on `rizzdb-core`. |
+| `crates/rizzdb-exec` | Unified query planner and vectorized executor (`ADR-0079`, `ADR-0080`): scalar functions, linear-time regex, cost-based access-path selection (PK/ordered/bitmap/JSON-bitmap/FTS pushdowns), joins (`INNER`/`LEFT`/`RIGHT`/`FULL`/semi/anti + Grace hash-join spill), aggregates (`FILTER`, ordered-set `array_agg`/`string_agg`), window functions (`ADR-0094`), set ops (`UNION`/`INTERSECT`/`EXCEPT`), `WITH RECURSIVE` (`ADR-0093`), correlated subqueries, SRFs (`unnest`/`generate_subscripts`/`generate_series`, `ADR-0095`), DML writes (`INSERT`/`UPDATE`/`DELETE`/`ON CONFLICT`/`RETURNING`/FKs), plan cache, and `EXPLAIN [ANALYZE]` (`ADR-0086`). | Depends on `rizzdb-core`, `rizzdb-sql`, and `rizzdb-txn`. |
+| `crates/rizzdb-query` | SQL entry points (`execute_sql*`, `prepare_sql`, `PreparedSql`; `ADR-0087`), DDL and transaction control (tables, views, schemas, sequences), facet API, `QueryMemoryPool` and query control, bulk-load/`COPY` row validation, and virtual `pg_catalog` / `information_schema` sources. | Bridges `rizzdb-sql`, `rizzdb-exec`, and `rizzdb-txn`. |
+| `crates/rizzdb` | Public embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`, `verify`, metrics). | Minimal runtime dependencies; zero TLS/HTTP/experimental deps. |
+| `crates/rizzdb-server` | Standalone PostgreSQL v3.0 wire-protocol server (`Simple` & `Extended` query, `COPY FROM STDIN` / `COPY TO STDOUT`, `SCRAM-SHA-256`, optional `rustls` TLS, connection/timeout/memory caps, `/metrics`, `verify` CLI). | Production server binary built over `rizzdb`. |
 | `crates/rizzdb-demo-shop`, `crates/rizzdb-bench` | 1M-product demo e-shop (with `web/` Preact frontend) and benchmark/memory harness. | Non-core applications. |
 | `experimental/rizzdb-{events,otel,http}` | Exploratory roaring-bitmap cohort events, OTel observability backend, and minimal HTTP/1.1 server. | Excluded from production builds; core crates never depend on `experimental/`. |
 | `tests/model`, `tests/seed`, `fuzz/`, `tools/xtask` | MVCC reference model, shared seed helpers, `cargo-fuzz` targets, and Rust-based workspace lints (`check-disallowed`, `count-lines`). | Verification and tooling. |
@@ -100,17 +100,26 @@ flowchart TB
 
 `rizzdb-core` separates logical SQL types from their physical storage representation so storage
 codecs, comparison kernels, and index encoders dispatch on a compact set of physical types whose
-order matches logical order ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md)):
+order matches logical order ([ADR-0026](adr/0026-decimal-date-timestamp-and-one-type-dispatch.md),
+[ADR-0095](adr/0095-native-sql-arrays-ordered-set-aggregates-and-set.md),
+[ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)):
 
 - **Logical types:** `Int16`, `Int32`, `Int64`, `Float32`, `Float64` (canonicalized NaN/signed
   zero), `Bool`, `Text` (UTF-8), `Json` (normalized), `Decimal { precision: 1..=38, scale }`,
-  `Date` (Gregorian day), `Timestamp` (microseconds without time zone), and `Bytes`.
+  `Date` (Gregorian day), `Timestamp` (microseconds without time zone), `TimestampTz`
+  (timezone-aware UTC microseconds), `Uuid` (16-byte RFC 4122), `Bytes`, and 1D native SQL
+  `Array(T)` over every scalar element type.
 - **Physical types:** `I16`, `I32`, `I64` (`Int64`, narrow `Decimal` with `p ≤ 18`, `Date`,
-  `Timestamp`), `I128` (wide `Decimal` with `19 ≤ p ≤ 38`), `F32`, `F64`, `Bool`, `Text`, `Json`,
-  and `Bytes`.
-- **Schema evolution ([ADR-0020](adr/0020-stable-column-ids-and-schema-evolution.md)):**
-  Columns carry stable `ColumnId`s independent of positional display order. Adding, dropping, or
-  renaming columns records a catalog version change without rewriting existing run files.
+  `Timestamp`, `TimestampTz`), `I128` (wide `Decimal` with `19 ≤ p ≤ 38`), `F32`, `F64`, `Bool`,
+  `Text`, `Json`, `Bytes` (also backing `Uuid` and encoded `Array(T)` values).
+- **Catalog objects & schema evolution ([ADR-0020](adr/0020-stable-column-ids-and-schema-evolution.md),
+  [ADR-0093](adr/0093-persisted-sql-views-set-operations-and-recursive.md),
+  [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)):**
+  The versioned catalog persists tables, user namespaces (`CREATE`/`DROP SCHEMA` + `search_path`),
+  views (`CREATE [OR REPLACE] VIEW`), and non-transactional sequences (`SEQUENCE`/`SERIAL`/
+  `IDENTITY`). Table columns carry stable `ColumnId`s independent of positional display order so
+  adding, dropping, or renaming columns records a catalog version change without rewriting existing
+  run files.
 - **Keys and row identity ([ADR-0025](adr/0025-encoded-keys-and-composite-primary-keys.md),
   [ADR-0059](adr/0059-tables-without-a-primary-key-via-optional-tree.md),
   [ADR-0090](adr/0090-consolidate-primary-key-onto-ordered-unique.md)):**
@@ -445,22 +454,24 @@ flowchart TD
 ## 9. Deployment Modes & Client Interfaces
 
 - **Hosted Server (`rizzdb-server`, [ADR-0055](adr/0055-server-scram-sha-256-auth-and-safe-default.md),
-  [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md)):**
+  [ADR-0058](adr/0058-layered-sql-dialect-postgresql-compatibility.md),
+  [ADR-0096](adr/0096-native-uuid-and-timestamptz-copy-to-stdout.md)):**
   - Implements PostgreSQL v3.0 wire protocol: `Simple` and `Extended` query (`Parse`/`Bind`/
-    `Describe`/`Execute`/`Close`/`Flush`/`Sync`), streaming `DataRow`, `COPY FROM STDIN`
-    (`text`/`csv`), and pooler session commands (`SET`/`SHOW`/`RESET ALL`/`DISCARD ALL`/
-    `DEALLOCATE`).
+    `Describe`/`Execute`/`Close`/`Flush`/`Sync`), streaming `DataRow`, `COPY FROM STDIN` and
+    streaming `COPY TO STDOUT` (`text`/`csv`), and pooler session commands (`SET`/`SHOW`/
+    `RESET ALL`/`DISCARD ALL`/`DISCARD SEQUENCES`/`DEALLOCATE`).
   - Defaults to `SCRAM-SHA-256` authentication, optional `rustls` TLS (`tls` feature, enabled by
     default via `SSLRequest`), bounded connection and pre-auth caps (`128` / `32`),
     auth/connection/idle-in-transaction/statement timeouts (`10 s` / `1 h` / `5 m` / `30 s`), and a
     `256 MiB` shared `QueryMemoryPool`.
   - Each client connection owns a `rizzdb_txn::Session` so disconnects or idle-in-transaction
     timeouts immediately roll back open transactions and release MVCC snapshot pins.
-  - Exposes an HTTP `/metrics` endpoint and gated online `BACKUP`.
+  - Exposes an HTTP `/metrics` endpoint, gated online `BACKUP` / `CHECKPOINT` / `COMPACT` /
+    `VERIFY DATABASE`, and offline `rizzdb-server verify --data <dir>` ([ADR-0092](adr/0092-online-consistency-checker-and-background.md)).
 - **Embedded Rust Library (`rizzdb`, [ADR-0050](adr/0050-minimal-runtime-dependency-surface-and-optional.md)):**
-  - Exposes `Database`, `Connection`, `PreparedStatement`, `bulk_load`, `backup`, and metrics with
-    minimal runtime dependencies (zero TLS, HTTP, or experimental dependencies), suited for
-    container-free local testing and self-contained Rust services.
+  - Exposes `Database`, `Connection`, `PreparedStatement`, `bulk_load`, `backup`, `verify`, and
+    metrics with minimal runtime dependencies (zero TLS, HTTP, or experimental dependencies),
+    suited for container-free local testing and self-contained Rust services.
 
 ## 10. Verification Architecture
 

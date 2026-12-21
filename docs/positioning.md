@@ -83,33 +83,23 @@ extensions**:
 
 ## Gaps to Close for Production Positioning
 
-To credibly compete with PostgreSQL (and PostgreSQL + extensions) in real cloud deployments,
-RizzDB still needs:
+To move from **Alpha (pre-1.0)** to production-ready v1.0 deployments against PostgreSQL (and
+PostgreSQL + extensions), RizzDB still needs:
 
-- **PostgreSQL compatibility review ([MS-0034](milestones/0034-postgresql-compatibility-review-document-every.md)):**
-  Catalogue and decide every behavioural difference from PostgreSQL in supported SQL, `EXPLAIN`,
-  and wire-protocol surfaces (`ISS-mqxj`, `ISS-208r`, `ISS-neax`, `ISS-tvpm`, `ISS-yryk`,
-  `ISS-hn93`, `ISS-g946`, `ISS-cajm`).
-- **Advanced PostgreSQL SQL ([MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md)):**
-  `VIEW`, `INTERSECT`/`EXCEPT`, `WITH RECURSIVE` (`ISS-hxbe`), window functions (`ISS-tqcm`),
-  `RIGHT`/`FULL` outer joins & general correlated subqueries (`ISS-xwph`), `ARRAY`/`unnest` SRFs
-  (`ISS-bkqg`), and sequences (`SERIAL`), `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, and
-  `CREATE SCHEMA` (`ISS-6bgk`).
 - **Analytical scaling ([MS-0010](milestones/0010-scaling-on-one-node-and-beyond.md)):**
-  Multi-core parallel scans (`ISS-0016`), pipelined multi-way joins & join reordering (`ISS-0019`,
-  `ISS-0105`), whole-buffer SIMD `LIKE` / zero-copy high-cardinality text `GROUP BY` (`ISS-0146`),
-  and idle row-group regrouping (`ISS-0075`).
+  Multi-core parallel morsel execution, SIMD/packed scan filters, multi-way join reordering, and
+  idle row-group regrouping.
 - **Hosted server operations & decoupled cloud demo ([MS-0024](milestones/0024-production-hosted-server-ops-and-decoupled-cloud.md)):**
-  Kubernetes `/healthz`/`/readyz` probes, graceful `SIGTERM` shutdown, GCS backup/restore
-  (`ISS-g798`), and decoupling the cloud demo onto standalone `rizzdb-server` over `pgwire`
-  (`ISS-gax7`, `ISS-c30j`).
+  Kubernetes `/healthz`/`/readyz` probes, graceful `SIGTERM` shutdown, production container image,
+  cloud backup/restore integration, and running the cloud demo against standalone `rizzdb-server`
+  over `pgwire`.
 - **Real-world application benchmarks ([MS-0035](milestones/0035-real-world-application-workloads-analytics-and.md)):**
   End-to-end schema and query validation against reference PostgreSQL + ClickHouse / OpenSearch
   stacks (Plausible, PostHog, Langfuse, Mastodon, ClickBench).
 - **Format stability & cloud durability ([MS-0025](milestones/0025-production-durability-ha-and-replication.md)):**
-  Stable, versioned on-disk format with upgrade paths (`ISS-t5ag`), primary-follower replication /
-  HA (`ISS-0021`), and continuous WAL archiving / point-in-time recovery (`ISS-8ytk`) on top of
-  existing online backup.
+  Frozen, versioned on-disk format with cross-version upgrade paths, primary-follower replication /
+  HA, and continuous WAL archiving with point-in-time recovery (PITR) on top of existing online
+  backup.
 
 ## Evaluation Agenda: RizzDB vs. PostgreSQL + Extensions
 

@@ -40,7 +40,9 @@ scripts/records.py check                           # before every push (validate
 3. **Close:** Write `## Outcome`, run `issue close ISS-XXXX` (act on its closeout reminders),
    file follow-ups with `issue new --split-from`, update `README.md` if architecture/crates/API
    changed, run closeout checks (`AGENTS.md`), and include `Friction / suggestions:` in the report.
-4. **Milestones:** At most one `active` or `in-review` milestone at a time. When all issues of an
-   `active` milestone are `done`, run `milestone review MS-NNNN` to enter the closeout gate & user
-   review phase (`issue next` stops pulling planned milestone work); closing (`milestone close
-   MS-NNNN`) waits for the user, and the next milestone starts in a fresh session.
+4. **Milestones:** At most one `active` or `in-review` milestone at a time. Keep `planned`
+   milestones high-level (goal, rough design, scope); attaching issues ahead of time is optional
+   and full issue breakdown + `## Exit criteria` + `## Protocol` happen at activation. When all
+   issues of an `active` milestone are `done`, run `milestone review MS-NNNN` to enter the closeout
+   gate & user review phase (`issue next` stops pulling planned milestone work); closing
+   (`milestone close MS-NNNN`) waits for the user, and the next milestone starts in a fresh session.

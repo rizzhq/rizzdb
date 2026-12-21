@@ -1,10 +1,10 @@
-# RizzDB Target Architecture
+# RizzDB Target Architecture (Historical)
 
-The design the restructuring milestones (`MS-0036` to `MS-0041`) build toward
-([ADR-0077](adr/0077-target-architecture-one-plan-and-executor.md)).
-[architecture.md](architecture.md) describes what the code does; this page describes what it
-must become. A section here is deleted when its content has landed and moved to
-`architecture.md`.
+> **Status: superseded historical design note.** All restructuring milestones described here
+> (`MS-0036`–`MS-0041`) have landed. See [docs/architecture.md](architecture.md) for the current
+> system architecture; this document is retained in place only so links from accepted
+> [ADR-0077](adr/0077-target-architecture-one-plan-and-executor.md) and closed milestone/issue
+> records remain valid.
 
 The lower layers stay: `Vfs`, WAL, manifest, LSM run formats, compaction, MVCC snapshots, group
 commit, parser, binder and the verification stack. Two layers are designed anew: everything
