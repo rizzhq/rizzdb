@@ -5,9 +5,9 @@ safe Rust. It unifies transactional workloads, per-table row or column storage, 
 filtering, BM25 full-text search, and semi-structured JSON inside one MVCC engine without dual-copy
 pipelines or CDC lag.
 
-For product positioning see [docs/positioning.md](positioning.md); for SQL dialect boundaries see
-[docs/postgresql-compatibility.md](postgresql-compatibility.md); for individual design rationales
-see [docs/adr/](adr/README.md).
+For product positioning see [Positioning & Competitive Landscape](positioning.md); for SQL dialect
+boundaries see [PostgreSQL Compatibility & SQL Matrix](postgresql-compatibility.md); for individual
+design rationales see the [Architecture Decision Records (ADRs)](adr/README.md).
 
 ## 1. Core Thesis & Invariants
 
@@ -488,4 +488,4 @@ under:
   `SimExecutor` that schedules all background tasks, drivers and simulated time from one seed).
 - **Fuzzing** via `cargo-fuzz` over SQL, `pgwire`, HTTP, and all on-disk binary decoders.
 
-See [docs/testing.md](testing.md) for test tier placement, commands, and closeout budgets.
+See the [Testing & Verification Guide](testing.md) for test tier placement, commands, and closeout budgets.

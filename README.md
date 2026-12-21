@@ -10,8 +10,8 @@ Elasticsearch, no ClickHouse, no CDC lag.
 > testing, live PostgreSQL 19 differentials, and ORM suites), but **the on-disk format is not yet
 > frozen** (upgrades may require export/re-import) and **HA/replication, PITR, and server lifecycle
 > operations are still in progress**. Suitable for evaluation, local development, testing, and
-> non-critical workloads — not yet for mission-critical production. See
-> [docs/roadmap.md](docs/roadmap.md) for what remains before v1.0.
+> non-critical workloads — not yet for mission-critical production. See the
+> [Roadmap](docs/roadmap.md) for what remains before v1.0.
 >
 > **Live demo:** [demo.rizzdb.com](https://demo.rizzdb.com) — 1M-product e-shop with faceted
 > search, event/cohort analytics, and live OpenTelemetry monitoring inside a 512 MiB Cloud Run
@@ -33,7 +33,7 @@ RizzDB collapses that stack into **one transactional engine**:
   (`psql`, `psycopg`, `tokio-postgres`, `sqlx`, Drizzle, SQLAlchemy), or embed `rizzdb` in-process
   for fast, container-free Rust tests and single-binary services.
 
-See [docs/positioning.md](docs/positioning.md) for the competitive landscape, tradeoffs against
+See [Positioning & Competitive Landscape](docs/positioning.md) for the competitive landscape, tradeoffs against
 PostgreSQL + extensions, and remaining gaps for production readiness.
 
 ## Quick Start
@@ -73,8 +73,8 @@ LIMIT 20;
 
 ## Capabilities
 
-**Transactions commit logical changes; physical storage materializes them** (see
-[docs/architecture.md](docs/architecture.md) for the full system overview):
+**Transactions commit logical changes; physical storage materializes them** (see the
+[Architecture overview](docs/architecture.md) for the full system design):
 
 - **Single MVCC core:** Snapshot isolation with first-committer-wins, logical WAL with group
   commit, transactional DDL, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, online backup, and strict
@@ -88,7 +88,7 @@ LIMIT 20;
   `search_path`, `UNION`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE` CTEs, correlated subqueries,
   window functions (`OVER`, `FILTER`), `COPY FROM STDIN` / `COPY TO STDOUT`, pooler session
   commands, and transactional `pg_catalog` / `information_schema` introspection
-  ([docs/postgresql-compatibility.md](docs/postgresql-compatibility.md)).
+  ([PostgreSQL Compatibility & SQL Matrix](docs/postgresql-compatibility.md)).
 - **Built-in search, facets, and JSON:**
   - **Ordered indexes** (`ASC`/`DESC`, `UNIQUE`, online background builds, `ORDER BY ... LIMIT`
     pushdown).
@@ -118,7 +118,7 @@ LIMIT 20;
   `rizzdb_scrub_*` metrics.
 - **Memory safety:** Pure safe Rust across the engine (`#![deny(unsafe_code)]`).
 
-See [docs/testing.md](docs/testing.md) for test tiers, commands, and verification suites.
+See the [Testing & Verification Guide](docs/testing.md) for test tiers, commands, and verification suites.
 
 ## Project Layout
 
@@ -128,12 +128,12 @@ See [docs/testing.md](docs/testing.md) for test tiers, commands, and verificatio
 | [`crates/rizzdb`](crates/rizzdb) | Embedded Rust facade (`Database`, `Connection`, `PreparedStatement`, `bulk_load`). |
 | [`crates/rizzdb-core`](crates/rizzdb-core), [`log`](crates/rizzdb-log), [`sync`](crates/rizzdb-sync), [`lsm`](crates/rizzdb-lsm), [`store`](crates/rizzdb-store), [`index`](crates/rizzdb-index), [`txn`](crates/rizzdb-txn), [`sql`](crates/rizzdb-sql), [`query`](crates/rizzdb-query), [`exec`](crates/rizzdb-exec) | Core engine: types, durability, concurrency/sync, LSM formats, table storage authorities, indexes, MVCC, SQL frontend, query entry points, and vectorized execution. |
 | [`crates/rizzdb-demo-shop`](crates/rizzdb-demo-shop), [`crates/rizzdb-bench`](crates/rizzdb-bench), [`web/`](web/) | 1M-product demo e-shop (Preact UI) and benchmark harness. |
-| [`experimental/rizzdb-events`](experimental/rizzdb-events), [`otel`](experimental/rizzdb-otel), [`http`](experimental/rizzdb-http) | Exploratory cohort-events, OpenTelemetry, and HTTP crates isolated from production builds ([experimental/README.md](experimental/README.md)). |
+| [`experimental/rizzdb-events`](experimental/rizzdb-events), [`otel`](experimental/rizzdb-otel), [`http`](experimental/rizzdb-http) | Exploratory cohort-events, OpenTelemetry, and HTTP crates isolated from production builds ([Experimental Crates](experimental/README.md)). |
 | [`tests/`](tests/), [`fuzz/`](fuzz/), [`tools/xtask`](tools/xtask) | Reference model, fuzz targets, and workspace lints. |
 
 ## Documentation
 
-Full audience-organized index: **[docs/README.md](docs/README.md)**.
+Full audience-organized index: **[RizzDB Documentation Index](docs/README.md)**.
 
 - **Using RizzDB:** [User Guide](docs/user-guide.md) (server CLI, auth/TLS, indexes/search/JSON,
   backup/verify, embedded Rust API), [PostgreSQL compatibility & SQL matrix](docs/postgresql-compatibility.md),
@@ -146,7 +146,7 @@ Full audience-organized index: **[docs/README.md](docs/README.md)**.
   [Testing & verification guide](docs/testing.md), [ADRs](docs/adr/README.md), and
   [cloud benchmark host](docs/bench-gcp.md).
 - **Roadmap & process:** [Roadmap](docs/roadmap.md), [Development process](docs/development-process.md),
-  [Issues](docs/issues/README.md), and [AGENTS.md](AGENTS.md).
+  [Issues](docs/issues/README.md), and [Agent Guide](AGENTS.md).
 
 ## License
 

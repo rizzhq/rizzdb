@@ -5,7 +5,7 @@ schemas with RizzDB's storage layouts and indexes, operating backups and integri
 and embedding `rizzdb` directly in Rust.
 
 For the exact SQL and PostgreSQL v3.0 wire compatibility matrix (including documented behavioural
-differences), see [docs/postgresql-compatibility.md](postgresql-compatibility.md).
+differences), see the [PostgreSQL Compatibility & SQL Matrix](postgresql-compatibility.md).
 
 ---
 
