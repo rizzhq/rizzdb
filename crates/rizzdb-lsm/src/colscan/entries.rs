@@ -193,8 +193,15 @@ impl LsmColumnScan {
                         e.ahead.pop_front();
                     }
                     let seqs = (0..block.len())
-                        .map(|k| crate::key::row_sequence(block.key(k)).expect("row keys"))
-                        .collect();
+                        .map(|k| {
+                            crate::key::row_sequence(block.key(k)).ok_or_else(|| {
+                                handle.corrupt_block(
+                                    b,
+                                    format!("row key length {} != 8", block.key(k).len()),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     let len = block.encoded_len();
                     e.current = Some(EntriesCurrent::Cached(seqs, block));
                     len
@@ -222,8 +229,15 @@ impl LsmColumnScan {
                         Some((_, range)) => {
                             let block = handle.block_from(b, e.span[range].to_vec(), true)?;
                             let seqs = (0..block.len())
-                                .map(|k| crate::key::row_sequence(block.key(k)).expect("row keys"))
-                                .collect();
+                                .map(|k| {
+                                    crate::key::row_sequence(block.key(k)).ok_or_else(|| {
+                                        handle.corrupt_block(
+                                            b,
+                                            format!("row key length {} != 8", block.key(k).len()),
+                                        )
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?;
                             let len = block.encoded_len();
                             e.current = Some(EntriesCurrent::Cached(seqs, block));
                             len
@@ -231,8 +245,15 @@ impl LsmColumnScan {
                         None => {
                             let block = handle.block(b)?;
                             let seqs = (0..block.len())
-                                .map(|k| crate::key::row_sequence(block.key(k)).expect("row keys"))
-                                .collect();
+                                .map(|k| {
+                                    crate::key::row_sequence(block.key(k)).ok_or_else(|| {
+                                        handle.corrupt_block(
+                                            b,
+                                            format!("row key length {} != 8", block.key(k).len()),
+                                        )
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?;
                             let len = block.encoded_len();
                             e.current = Some(EntriesCurrent::Cached(seqs, block));
                             len

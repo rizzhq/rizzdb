@@ -1,11 +1,13 @@
 ---
 id: ISS-0qh3
 title: "Read-only offline verify, index verification accuracy, and release overflow and panic hardening"
-status: planned
+status: done
 priority: P1
 milestone: MS-0042
 depends: []
 created: 2026-12-22
+adrs: [ADR-0101]
+closed: 2026-12-22
 ---
 
 # ISS-0qh3 — Read-only offline verify, index verification accuracy, and release overflow and panic hardening
@@ -64,3 +66,70 @@ When this closes: `STO_verify_false_positive.sql` passes with `VERIFY OK`, `rizz
 passes on a `chmod -R a-w` directory and catches every injected corruption class in a negative
 test matrix, `overflow-checks = true` is enabled and A/B measured, and disk/SQL-reachable panics
 return structured errors.
+
+## Outcome
+
+Implemented strictly read-only offline verification (`ADR-0101`), fixed all six `verify.rs`
+accuracy bugs, surfaced structured recovery telemetry, enabled `[profile.release] overflow-checks = true`
+(A/B measured), and converted disk/SQL-reachable panic sites to structured errors:
+
+1. **Strictly read-only offline `verify` (`ADR-0101`):**
+   - Added `StdVfs::open_read_only` and `ReadOnlyOverlayVfs` in `crates/rizzdb-log/src/vfs.rs`
+     (routing all mutating VFS calls into an in-memory copy-on-write overlay while serving unchanged
+     reads directly from the backing VFS).
+   - Added `Engine::verify_offline`, `Database::verify_offline`, `Database::verify_offline_vfs`,
+     and switched `rizzdb-server verify --data <dir>` to use `verify_offline`: Step 1 validates the
+     raw on-disk `MANIFEST-*`, manifest-referenced files, and all WAL segments with
+     `require_clean_tail = true` directly on `ro_vfs`; Step 2 opens a temporary `Engine` on
+     `ReadOnlyOverlayVfs` (`Maintenance::Manual`) to simulate WAL replay in memory, attach its
+     `RecoveryReport` to `VerifyReport::recovery`, check uncheckpointed `.blb` files and orphans,
+     and run cross-structure verification without mutating disk.
+   - Added `discarded_tail_bytes: u64` (excluding trailing preallocated zero padding) to
+     `WalSegment`/`WalReader`/`RecoveryReport`, exposed `Database::recovery_report()`, and emitted
+     `discarded_tail_bytes` and `derived_rebuilt` in `rizzdb-server`'s `event=startup_recovery` log
+     and `verify` output.
+2. **All 6 `verify.rs` accuracy fixes:**
+   - Unified the online read-only snapshot under `FileHold` + `_blob_gc_hold`, switched table scans
+     to `Txn::scan_chunks_raw` to validate unresolved `.blb` references before resolution and
+     enforce `TableDef::check_row` on every live row.
+   - Filtered bitmap, JSON bitmap, and FTS indexes for snapshot readiness/coverage (and ignored
+     concurrent `DROP INDEX` `Error::NotCovered`), aligned FTS verification with
+     `extract_title_body_into` + `tokenize(..., true)` + exact quoted `IndexId` counts
+     (`Txn::fts_exact_term_count_by_id`), aligned JSON bitmap verification with
+     `match_json_values_row` coercion in a projected pass (`Txn::scan_projected_chunks`), and
+     bounded online WAL/scrub checks to pinned segments with `allow_torn_tail = true` on the live
+     tail.
+3. **Release `overflow-checks = true` & panic hardening:**
+   - Enabled `[profile.release] overflow-checks = true` in `Cargo.toml` with
+     `[profile.release.package.roaring] overflow-checks = false` preserving third-party SIMD
+     bitmap popcount loops, and eliminated redundant per-row overflow checks on provably-bounded
+     lane indexing and `u64` counts in `crates/rizzdb-exec/src/kernels.rs` (`grouped_one`,
+     `grouped_any`).
+   - Interleaved A/B benchmark (`scripts/bench-smoke.py --scale full --rounds 3`, 2-vCPU devbox):
+     - Pure `overflow-checks = true` vs baseline: OLTP/SQL mostly `-11.9%..+5.0%`; regressions in
+       `fts/pure_bitmap_facets` (`+51.9%`, 0.0312 → 0.0475 ms), `fts/fts_plus_facets_counts`
+       (`+39.6%`, 0.0735 → 0.1027 ms), `eshop/Q2` (`+33.0%`, 1.8509 → 2.4608 ms), and `eshop/Q3`
+       (`+31.6%`, 1.4870 → 1.9573 ms).
+     - After `[profile.release.package.roaring]` + `kernels.rs` tightening vs baseline:
+       `fts/pure_bitmap_facets` **`+0.9%`** (0.0296 → 0.0299 ms), `fts/fts_plus_facets_counts`
+       `+13.7%` (0.0647 → 0.0735 ms), `sql/*` `-7.1%..+7.9%`, `oltp/*` `+2.1%..+10.3%`,
+       `eshop/Q1` `+14.2%` (0.90 → 1.03 ms), `eshop/Q2` `+22.0%` (1.77 → 2.16 ms), `eshop/Q3`
+       `+44.7%` (1.34 → 1.94 ms, residual FOR bitpack decode checks in `rizzdb-lsm`).
+   - Replaced disk/input-reachable `.expect()` / panicking map indexing in `rizzdb-log` (`wal.rs`,
+     `recovery.rs`), `rizzdb-lsm` (`iter.rs`, `colscan/*`, `run/*`), `rizzdb-store` (`lsm/read.rs`),
+     `rizzdb-txn` (`recovery.rs`, `json_bitmap.rs`, `fts.rs`, `CREATE INDEX` `u16::MAX` guard), and
+     `rizzdb-server` (`wire.rs` `write_param_description` pre-allocation check) with structured
+     errors.
+4. **Verification:**
+   - Live release `rizzdb-server` + `psql` ran `STO_verify_false_positive.sql` parts (a) and (b)
+     with `VERIFY OK` (`0` findings); `rizzdb-server verify --data <dir> --json` on a `chmod -R
+     a-w` snapshot exited `0` with byte- and mtime-identical files.
+   - Added unit/integration regressions covering `ReadOnlyOverlayVfs` on `chmod -R a-w`,
+     `verify_offline` on `wal_flip_last` / `wal_truncate_mid` / `wal_zero_from_mid` / corrupt
+     `.seg` / 1 MiB preallocated WAL `discarded_tail_bytes`, FTS JSON + hyphenated tokens, JSON
+     bitmap mixed numeric/text types, and malformed `row_sequence` keys.
+   - Independent review caught 6 edge cases (preallocated zero exclusion in `discarded_tail_bytes`,
+     WAL finding dedup, derived rebuild reason prefixes, Step B error preservation, `tokenize(..., false)`
+     FTS sampling, `NotCovered` handling, `write_param_description` check order, and `OverlayFile`
+     `checked_add`); all fixed and re-verified before close.
+

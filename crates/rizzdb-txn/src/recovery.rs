@@ -1285,16 +1285,29 @@ impl ReplayTarget for EngineReplay<'_> {
                     .is_some();
             if chunked_lsm {
                 let cp = self.checkpointer;
-                let builder = self.chunked_builders.entry(table).or_insert_with(|| {
-                    self.tables[&table]
-                        .table
-                        .storage()
-                        .expect("checked LSM")
-                        .begin_chunked_l0(ts, true)
-                });
+                let builder = match self.chunked_builders.entry(table) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let Some(lsm) = self.tables.get(&table).and_then(|t| t.table.storage())
+                        else {
+                            return Err(Error::WalCorrupted {
+                                file: "wal".to_owned(),
+                                offset: 0,
+                                reason: format!("chunked commit table {table} missing LSM storage"),
+                            });
+                        };
+                        e.insert(lsm.begin_chunked_l0(ts, true))
+                    }
+                };
                 builder.push(&applied, cp)?;
             } else {
-                let t = self.table(table);
+                let Some(t) = self.tables.get(&table) else {
+                    return Err(Error::WalCorrupted {
+                        file: "wal".to_owned(),
+                        offset: 0,
+                        reason: format!("commit references missing table {table}"),
+                    });
+                };
                 t.table.sink.apply(ts, &applied);
                 // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
                 // memory only (named by the re-persist; no manifest mid-replay), while the
@@ -1339,7 +1352,10 @@ impl ReplayTarget for EngineReplay<'_> {
                 // `multi_get` over the union of bitmap-indexed columns.
                 let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
                 for &idx_id in &target_ids {
-                    for p in self.bitmap_segs[&idx_id].def.bitmap_positions() {
+                    let Some(seg) = self.bitmap_segs.get(&idx_id) else {
+                        continue;
+                    };
+                    for p in seg.def.bitmap_positions() {
                         col_set.insert(p.column);
                     }
                 }
@@ -1362,7 +1378,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                     crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
-                                .expect("projected read");
+                                .ok_or_else(|| Error::CheckpointCorrupted {
+                                    file: format!("table {table_id}"),
+                                    reason: "projected multi_get did not return column batch"
+                                        .to_owned(),
+                                })?;
                             for (j, &rid) in batch.row_ids.iter().enumerate() {
                                 old_by_row
                                     .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1386,7 +1406,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                 crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
-                            .expect("projected read");
+                            .ok_or_else(|| Error::CheckpointCorrupted {
+                                file: format!("table {table_id}"),
+                                reason: "projected multi_get did not return column batch"
+                                    .to_owned(),
+                            })?;
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
                             after_patch_by_row
                                 .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1395,19 +1419,23 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
 
                 for idx_id in target_ids {
-                    let seg = self
-                        .bitmap_segs
-                        .get_mut(&idx_id)
-                        .expect("target bitmap seg exists");
+                    let Some(seg) = self.bitmap_segs.get_mut(&idx_id) else {
+                        continue;
+                    };
                     let positions = seg.def.bitmap_positions();
-                    let pos_proj_idx: Vec<usize> = positions
-                        .iter()
-                        .map(|p| {
-                            proj_cols
-                                .binary_search(&p.column)
-                                .expect("bitmap column in projection")
-                        })
-                        .collect();
+                    let mut pos_proj_idx = Vec::with_capacity(positions.len());
+                    for p in positions {
+                        let idx = proj_cols.binary_search(&p.column).map_err(|_| {
+                            Error::CheckpointCorrupted {
+                                file: format!("index {idx_id}"),
+                                reason: format!(
+                                    "bitmap column {} missing from projection",
+                                    p.column
+                                ),
+                            }
+                        })?;
+                        pos_proj_idx.push(idx);
+                    }
                     let mut changes = Vec::with_capacity(run.len());
                     for (i, m) in run.iter().enumerate() {
                         let old_codes = if table_replayed {
@@ -1587,7 +1615,9 @@ impl ReplayTarget for EngineReplay<'_> {
 
                 let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
                 for &idx_id in &target_ids {
-                    col_set.insert(self.json_bitmap_segs[&idx_id].column);
+                    if let Some(seg) = self.json_bitmap_segs.get(&idx_id) {
+                        col_set.insert(seg.column);
+                    }
                 }
                 let proj_cols: Vec<ColumnId> = col_set.into_iter().collect();
                 let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
@@ -1608,7 +1638,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                     crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
-                                .expect("projected read");
+                                .ok_or_else(|| Error::CheckpointCorrupted {
+                                    file: format!("table {table_id}"),
+                                    reason: "projected multi_get did not return column batch"
+                                        .to_owned(),
+                                })?;
                             for (j, &rid) in batch.row_ids.iter().enumerate() {
                                 old_by_row
                                     .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1632,7 +1666,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                 crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
-                            .expect("projected read");
+                            .ok_or_else(|| Error::CheckpointCorrupted {
+                                file: format!("table {table_id}"),
+                                reason: "projected multi_get did not return column batch"
+                                    .to_owned(),
+                            })?;
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
                             after_patch_by_row
                                 .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1641,14 +1679,17 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
 
                 for idx_id in target_ids {
-                    let seg = self
-                        .json_bitmap_segs
-                        .get_mut(&idx_id)
-                        .expect("target json bitmap seg exists");
+                    let Some(seg) = self.json_bitmap_segs.get_mut(&idx_id) else {
+                        continue;
+                    };
                     let col = seg.column;
-                    let col_proj_idx = proj_cols
-                        .binary_search(&col)
-                        .expect("json bitmap column in projection");
+                    let col_proj_idx =
+                        proj_cols
+                            .binary_search(&col)
+                            .map_err(|_| Error::CheckpointCorrupted {
+                                file: format!("index {idx_id}"),
+                                reason: format!("json bitmap column {col} missing from projection"),
+                            })?;
                     let mut changes = Vec::with_capacity(run.len());
                     for (i, m) in run.iter().enumerate() {
                         let old_val = if table_replayed {
@@ -1815,7 +1856,10 @@ impl ReplayTarget for EngineReplay<'_> {
 
                 let mut col_set: BTreeSet<ColumnId> = BTreeSet::new();
                 for &idx_id in &target_ids {
-                    for &c in &self.fts_segs[&idx_id].columns {
+                    let Some(seg) = self.fts_segs.get(&idx_id) else {
+                        continue;
+                    };
+                    for &c in &seg.columns {
                         col_set.insert(c);
                     }
                 }
@@ -1838,7 +1882,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                     crate::table::ReadCache::Fill,
                                 )?
                                 .into_batch()
-                                .expect("projected read");
+                                .ok_or_else(|| Error::CheckpointCorrupted {
+                                    file: format!("table {table_id}"),
+                                    reason: "projected multi_get did not return column batch"
+                                        .to_owned(),
+                                })?;
                             for (j, &rid) in batch.row_ids.iter().enumerate() {
                                 old_by_row
                                     .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1862,7 +1910,11 @@ impl ReplayTarget for EngineReplay<'_> {
                                 crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
-                            .expect("projected read");
+                            .ok_or_else(|| Error::CheckpointCorrupted {
+                                file: format!("table {table_id}"),
+                                reason: "projected multi_get did not return column batch"
+                                    .to_owned(),
+                            })?;
                         for (j, &rid) in batch.row_ids.iter().enumerate() {
                             after_patch_by_row
                                 .insert(rid, batch.columns.iter().map(|c| c.get(j)).collect());
@@ -1871,19 +1923,20 @@ impl ReplayTarget for EngineReplay<'_> {
                 }
 
                 for idx_id in target_ids {
-                    let seg = self
-                        .fts_segs
-                        .get_mut(&idx_id)
-                        .expect("target fts seg exists");
-                    let col_proj_indices: Vec<usize> = seg
-                        .columns
-                        .iter()
-                        .map(|c| {
+                    let Some(seg) = self.fts_segs.get_mut(&idx_id) else {
+                        continue;
+                    };
+                    let mut col_proj_indices = Vec::with_capacity(seg.columns.len());
+                    for c in &seg.columns {
+                        let idx =
                             proj_cols
                                 .binary_search(c)
-                                .expect("fts column in projection")
-                        })
-                        .collect();
+                                .map_err(|_| Error::CheckpointCorrupted {
+                                    file: format!("index {idx_id}"),
+                                    reason: format!("fts column {c} missing from projection"),
+                                })?;
+                        col_proj_indices.push(idx);
+                    }
                     let mut changes = Vec::with_capacity(run.len());
                     for (i, m) in run.iter().enumerate() {
                         let old_exists = if table_replayed {
@@ -2425,12 +2478,25 @@ pub(crate) fn open(
                 };
                 derived.rebuilt.push((key, reason.to_owned()));
             }
-            let table_def = &table_defs[&def.table];
+            let Some(table_def) = table_defs.get(&def.table) else {
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!("bitmap index references missing table def {}", def.table),
+                });
+            };
+            let Some(tbl) = tables.get(&def.table) else {
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!("bitmap index references missing table {}", def.table),
+                });
+            };
             let positions = PositionHeader::positions_of(&def, table_def);
             let base_reader = match build_base_segment_with_cache(
                 &def,
                 table_def,
-                tables[&def.table].reader.as_ref(),
+                tbl.reader.as_ref(),
                 visible_ts,
                 vfs.as_ref(),
                 &manifest,
@@ -2621,8 +2687,23 @@ pub(crate) fn open(
                 };
                 derived.rebuilt.push((key, reason.to_owned()));
             }
-            let table_def = &table_defs[&def.table];
-            let tbl = &tables[&def.table];
+            let Some(table_def) = table_defs.get(&def.table) else {
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!(
+                        "json bitmap index references missing table def {}",
+                        def.table
+                    ),
+                });
+            };
+            let Some(tbl) = tables.get(&def.table) else {
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!("json bitmap index references missing table {}", def.table),
+                });
+            };
             let base_reader = match build_json_base_segment_with_cache(
                 &def,
                 col,
@@ -2844,8 +2925,24 @@ pub(crate) fn open(
                 };
                 derived.rebuilt.push((key, reason.to_owned()));
             }
-            let table_def = &table_defs[&def.table];
-            let tbl = &tables[&def.table];
+            let Some(table_def) = table_defs.get(&def.table) else {
+                drop(fts_segs);
+                drop(recovered_fts);
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!("fts index references missing table def {}", def.table),
+                });
+            };
+            let Some(tbl) = tables.get(&def.table) else {
+                drop(fts_segs);
+                drop(recovered_fts);
+                cleanup_staged(vfs.as_ref(), &staged_seg_files);
+                return Err(Error::CheckpointCorrupted {
+                    file: format!("index {}", def.id),
+                    reason: format!("fts index references missing table {}", def.table),
+                });
+            };
             let base_reader = match build_fts_base_segment_with_cache(
                 &def,
                 &columns,

@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
@@ -14,10 +15,12 @@ use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, OnceLock};
 
 use rizzdb_core::{Error, Result};
 
@@ -478,6 +481,26 @@ impl StdVfs {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         create_dir_durable(&dir, &|parent| File::open(parent)?.sync_all())?;
+        Ok(Self { dir })
+    }
+
+    /// Opens an existing directory strictly for read-only inspection without creating directories,
+    /// opening `LOCK`, or syncing any parent directory (`ADR-0101`).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if `dir` does not exist or is not a directory.
+    pub fn open_read_only(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let meta = fs::metadata(&dir)
+            .map_err(|e| io_error("open_read_only", &dir.display().to_string(), e))?;
+        if !meta.is_dir() {
+            return Err(io_error(
+                "open_read_only",
+                &dir.display().to_string(),
+                "path is not a directory",
+            ));
+        }
         Ok(Self { dir })
     }
 
@@ -1062,6 +1085,320 @@ impl VfsReadFile for StdFile {
     }
 }
 
+enum OverlayEntry {
+    File(Arc<Mutex<Vec<u8>>>),
+    Deleted,
+}
+
+/// Copy-on-write in-memory [`Vfs`] overlay over a read-only backing [`Vfs`] (`ADR-0101`).
+///
+/// Unmodified files are read directly through the backing [`Vfs::open_read`] without copying.
+/// Every mutating operation (`create`, `create_preallocated`, `open`, `rename`, `remove`,
+/// `sync_dir`, `lock`) stays strictly in memory so zero writes, locks, or directory syncs can
+/// reach the backing store by construction.
+pub struct ReadOnlyOverlayVfs {
+    base: Arc<dyn Vfs>,
+    entries: Mutex<BTreeMap<String, OverlayEntry>>,
+    locked: Arc<AtomicBool>,
+}
+
+impl ReadOnlyOverlayVfs {
+    /// Wraps `base` in a strictly non-mutating copy-on-write overlay.
+    pub fn new(base: Arc<dyn Vfs>) -> Self {
+        Self {
+            base,
+            // lock: leaf (ReadOnlyOverlayVfs overlay table)
+            entries: Mutex::new(BTreeMap::new()),
+            locked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, OverlayEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct OverlayLock(Arc<AtomicBool>);
+
+impl VfsLock for OverlayLock {}
+
+impl Drop for OverlayLock {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct OverlayFile {
+    buf: Arc<Mutex<Vec<u8>>>,
+    at: Option<usize>,
+}
+
+struct OverlaySyncHandle;
+
+impl SyncHandle for OverlaySyncHandle {
+    fn sync_data(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn read_slice(buf: &[u8], offset: u64, len: usize) -> Vec<u8> {
+    let Ok(start) = usize::try_from(offset) else {
+        return Vec::new();
+    };
+    if start >= buf.len() || len == 0 {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len).min(buf.len());
+    buf[start..end].to_vec()
+}
+
+impl VfsFile for OverlayFile {
+    fn len(&self) -> Result<u64> {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(buf.len() as u64)
+    }
+
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(buf.clone())
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(read_slice(&buf, offset, len))
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        let mut buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = self.at.as_mut() {
+            let end = (*at)
+                .checked_add(data.len())
+                .ok_or_else(|| io_error("append", "overlay", "file offset overflow"))?;
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[*at..end].copy_from_slice(data);
+            *at = end;
+        } else {
+            buf.extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn sync_data(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        Ok(Box::new(OverlaySyncHandle))
+    }
+}
+
+struct OverlayReadFile {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl VfsReadFile for OverlayReadFile {
+    fn len(&self) -> Result<u64> {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(buf.len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(read_slice(&buf, offset, len))
+    }
+}
+
+impl Vfs for ReadOnlyOverlayVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let mut entries = self.entries();
+        let exists = match entries.get(name) {
+            Some(OverlayEntry::File(_)) => true,
+            Some(OverlayEntry::Deleted) => false,
+            None => self.base.exists(name)?,
+        };
+        if exists {
+            return Err(io_error("create", name, "file already exists"));
+        }
+        // lock: leaf (ReadOnlyOverlayVfs file buffer)
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
+        Ok(Box::new(OverlayFile { buf, at: None }))
+    }
+
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let mut entries = self.entries();
+        let exists = match entries.get(name) {
+            Some(OverlayEntry::File(_)) => true,
+            Some(OverlayEntry::Deleted) => false,
+            None => self.base.exists(name)?,
+        };
+        if exists {
+            return Err(io_error("create", name, "file already exists"));
+        }
+        let alloc_len = usize::try_from(len)
+            .map_err(|_| io_error("preallocate", name, "preallocation size overflows usize"))?;
+        // lock: leaf (ReadOnlyOverlayVfs file buffer)
+        let buf = Arc::new(Mutex::new(vec![0u8; alloc_len]));
+        entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
+        Ok(Box::new(OverlayFile { buf, at: Some(0) }))
+    }
+
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let mut entries = self.entries();
+        match entries.get(name) {
+            Some(OverlayEntry::File(buf)) => Ok(Box::new(OverlayFile {
+                buf: Arc::clone(buf),
+                at: None,
+            })),
+            Some(OverlayEntry::Deleted) => Err(io_error("open", name, "not found")),
+            None => {
+                let data = self.base.open_read(name)?.read_all()?;
+                // lock: leaf (ReadOnlyOverlayVfs file buffer)
+                let buf = Arc::new(Mutex::new(data));
+                entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
+                Ok(Box::new(OverlayFile { buf, at: None }))
+            }
+        }
+    }
+
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        let entries = self.entries();
+        match entries.get(name) {
+            Some(OverlayEntry::File(buf)) => Ok(Box::new(OverlayReadFile {
+                buf: Arc::clone(buf),
+            })),
+            Some(OverlayEntry::Deleted) => Err(io_error("open_read", name, "not found")),
+            None => {
+                drop(entries);
+                self.base.open_read(name)
+            }
+        }
+    }
+
+    fn list(&self) -> Result<Vec<String>> {
+        let entries = self.entries();
+        let mut names: BTreeSet<String> = self.base.list()?.into_iter().collect();
+        for (name, entry) in &*entries {
+            match entry {
+                OverlayEntry::File(_) => {
+                    names.insert(name.clone());
+                }
+                OverlayEntry::Deleted => {
+                    names.remove(name);
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn list_other(&self) -> Result<Vec<String>> {
+        self.base.list_other()
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let mut entries = self.entries();
+        let buf = match entries.get(from) {
+            Some(OverlayEntry::File(buf)) => Arc::clone(buf),
+            Some(OverlayEntry::Deleted) => return Err(io_error("rename", from, "not found")),
+            None => {
+                let data = self.base.open_read(from)?.read_all()?;
+                // lock: leaf (ReadOnlyOverlayVfs file buffer)
+                Arc::new(Mutex::new(data))
+            }
+        };
+        if from == to {
+            entries.insert(from.to_owned(), OverlayEntry::File(buf));
+            return Ok(());
+        }
+        entries.insert(from.to_owned(), OverlayEntry::Deleted);
+        entries.insert(to.to_owned(), OverlayEntry::File(buf));
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        let mut entries = self.entries();
+        match entries.get(name) {
+            Some(OverlayEntry::File(_)) => {
+                entries.insert(name.to_owned(), OverlayEntry::Deleted);
+                Ok(())
+            }
+            Some(OverlayEntry::Deleted) => Err(io_error("remove", name, "not found")),
+            None => {
+                if self.base.exists(name)? {
+                    entries.insert(name.to_owned(), OverlayEntry::Deleted);
+                    Ok(())
+                } else {
+                    Err(io_error("remove", name, "not found"))
+                }
+            }
+        }
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn prefers_preallocation(&self) -> bool {
+        false
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.base.random_u64()
+    }
+
+    fn lock(&self) -> Result<Box<dyn VfsLock>> {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::DatabaseLocked {
+                message: "read-only overlay already locked".to_owned(),
+            });
+        }
+        Ok(Box::new(OverlayLock(Arc::clone(&self.locked))))
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        let entries = self.entries();
+        match entries.get(name) {
+            Some(OverlayEntry::File(_)) => Ok(true),
+            Some(OverlayEntry::Deleted) => Ok(false),
+            None => self.base.exists(name),
+        }
+    }
+
+    fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+        copy_export(self, name, len, dest, to)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1478,6 +1815,82 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_overlay_vfs_never_mutates_chmod_a_w_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fresh_root("ro-overlay");
+        {
+            let vfs = StdVfs::new(&dir).unwrap();
+            let mut f = vfs.create("base.dat").unwrap();
+            f.append(b"hello-world").unwrap();
+            f.sync().unwrap();
+            vfs.sync_dir().unwrap();
+        }
+
+        // Remove all write bits from file and directory.
+        let file_path = dir.join("base.dat");
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let before_bytes = fs::read(&file_path).unwrap();
+        let before_mtime = fs::metadata(&file_path).unwrap().modified().unwrap();
+
+        let base: Arc<dyn Vfs> = Arc::new(StdVfs::open_read_only(&dir).unwrap());
+        let overlay = ReadOnlyOverlayVfs::new(base);
+
+        // Exclusive lock stays strictly in memory (never touches LOCK on disk).
+        let lock = overlay.lock().unwrap();
+        assert!(matches!(overlay.lock(), Err(Error::DatabaseLocked { .. })));
+
+        // Unmodified read forwards straight to backing VFS.
+        assert_eq!(
+            overlay.open_read("base.dat").unwrap().read_all().unwrap(),
+            b"hello-world"
+        );
+
+        // Copy-on-write open + append stays in memory.
+        let mut ow = overlay.open("base.dat").unwrap();
+        ow.append(b"-overlay").unwrap();
+        ow.sync().unwrap();
+        assert_eq!(
+            overlay.open_read("base.dat").unwrap().read_all().unwrap(),
+            b"hello-world-overlay"
+        );
+
+        // Create, preallocate, rename, remove, and sync_dir all stay in memory.
+        let mut pre = overlay.create_preallocated("pre.wal", 16).unwrap();
+        pre.append(b"abc").unwrap();
+        assert_eq!(pre.len().unwrap(), 16);
+        assert_eq!(&pre.read_at(0, 5).unwrap(), b"abc\0\0");
+        overlay.rename("pre.wal", "renamed.wal").unwrap();
+        assert!(!overlay.exists("pre.wal").unwrap());
+        assert!(overlay.exists("renamed.wal").unwrap());
+        overlay.remove("base.dat").unwrap();
+        assert!(!overlay.exists("base.dat").unwrap());
+        assert_eq!(overlay.list().unwrap(), vec!["renamed.wal".to_owned()]);
+        overlay.sync_dir().unwrap();
+        drop(lock);
+
+        // Backing directory is byte-for-byte unchanged and contains no LOCK or overlay files.
+        let mut disk_entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        disk_entries.sort();
+        assert_eq!(disk_entries, vec!["base.dat".to_owned()]);
+        assert_eq!(fs::read(&file_path).unwrap(), before_bytes);
+        assert_eq!(
+            fs::metadata(&file_path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+
+        // Restore write permissions before cleanup.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

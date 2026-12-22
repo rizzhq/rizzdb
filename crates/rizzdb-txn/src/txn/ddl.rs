@@ -693,16 +693,40 @@ impl<'e> Txn<'e> {
                     name: name.to_owned(),
                 });
             }
-            if idx_def.is_ordered()
-                && store.catalog.ordered_indexes_of(ver, table).len() >= usize::from(u16::MAX)
-            {
-                return Err(Error::InvalidSchema {
-                    message: format!(
-                        "table {:?} already has the maximum number of ordered indexes ({})",
-                        table_def.name,
-                        u16::MAX
-                    ),
+            if idx_def.is_ordered() {
+                let staged_ordered: usize = self.state.staged_ddl.as_ref().map_or(0, |s| {
+                    s.ops
+                        .iter()
+                        .map(|op| match op {
+                            CatalogChange::CreateIndex(d) if d.table == table && d.is_ordered() => {
+                                1
+                            }
+                            CatalogChange::CreateTableWithIndexes { table: t, indexes }
+                                if t.id == table =>
+                            {
+                                indexes.iter().filter(|d| d.is_ordered()).count()
+                            }
+                            _ => 0,
+                        })
+                        .sum()
                 });
+                let committed_ordered = store.catalog.ordered_indexes_of(ver, table).len();
+                let attached_trees = store
+                    .tables
+                    .get(&table)
+                    .and_then(|h| h.storage())
+                    .map_or(0, |lsm| lsm.index_tree_count());
+                if committed_ordered.saturating_add(staged_ordered) >= usize::from(u16::MAX)
+                    || attached_trees.saturating_add(staged_ordered) >= usize::from(u16::MAX)
+                {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "table {:?} already has the maximum number of ordered indexes ({})",
+                            table_def.name,
+                            u16::MAX
+                        ),
+                    });
+                }
             }
             let is_created = self
                 .state

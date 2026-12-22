@@ -81,8 +81,20 @@ fn format_verify_json(report: &VerifyReport) -> String {
         );
     }
     findings_json.push(']');
+    let recovery_json = match &report.recovery {
+        Some(rec) => format!(
+            "{{\"replayed\":{},\"torn_tail\":{},\"discarded_tail_bytes\":{},\"lost_after_tear\":{},\"orphans_deleted\":{},\"derived_rebuilt\":{}}}",
+            rec.replayed,
+            rec.torn_tail,
+            rec.discarded_tail_bytes,
+            rec.lost_after_tear,
+            rec.orphans_deleted.len(),
+            rec.derived_rebuilt.len(),
+        ),
+        None => "null".to_owned(),
+    };
     format!(
-        "{{\"ok\":{},\"manifest_n\":{},\"files_checked\":{},\"wal_segments_checked\":{},\"tables_checked\":{},\"indexes_checked\":{},\"blobs_checked\":{},\"bytes_checked\":{},\"findings\":{}}}",
+        "{{\"ok\":{},\"manifest_n\":{},\"files_checked\":{},\"wal_segments_checked\":{},\"tables_checked\":{},\"indexes_checked\":{},\"blobs_checked\":{},\"bytes_checked\":{},\"recovery\":{},\"findings\":{}}}",
         report.is_ok(),
         report.manifest_n,
         report.files_checked,
@@ -91,6 +103,7 @@ fn format_verify_json(report: &VerifyReport) -> String {
         report.indexes_checked,
         report.blobs_checked,
         report.bytes_checked,
+        recovery_json,
         findings_json,
     )
 }
@@ -132,65 +145,61 @@ fn run_verify_subcommand(mut args: impl Iterator<Item = String>) {
         workers: 0,
         ..Default::default()
     };
-    let db = match Database::open_with(&dir, cfg) {
-        Ok(db) => db,
-        Err(e) => {
-            if json {
-                println!(
-                    "{{\"ok\":false,\"error\":\"{}\",\"findings\":[]}}",
-                    json_escape(&format!("failed to open database: {e}"))
-                );
-            } else {
-                eprintln!("verify failed to open database at {dir:?}: {e}");
-            }
-            process::exit(1);
-        }
-    };
-    let report = match db.verify(VerifyOptions::default()) {
+    let report = match Database::verify_offline(&dir, cfg, VerifyOptions::default()) {
         Ok(r) => r,
         Err(e) => {
-            let _ = db.close();
             if json {
                 println!(
                     "{{\"ok\":false,\"error\":\"{}\",\"findings\":[]}}",
                     json_escape(&format!("verify failed: {e}"))
                 );
             } else {
-                eprintln!("verify failed: {e}");
+                eprintln!("verify failed at {dir:?}: {e}");
             }
             process::exit(1);
         }
     };
-    if let Err(e) = db.close() {
-        eprintln!("warning: database close after verify failed: {e}");
-    }
     if json {
         println!("{}", format_verify_json(&report));
-    } else if report.is_ok() {
-        println!(
-            "VERIFY OK: manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}",
-            report.manifest_n,
-            report.files_checked,
-            report.wal_segments_checked,
-            report.tables_checked,
-            report.indexes_checked,
-            report.blobs_checked,
-            report.bytes_checked,
-        );
     } else {
-        eprintln!(
-            "VERIFY FAILED ({} finding(s)): manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}",
-            report.findings.len(),
-            report.manifest_n,
-            report.files_checked,
-            report.wal_segments_checked,
-            report.tables_checked,
-            report.indexes_checked,
-            report.blobs_checked,
-            report.bytes_checked,
-        );
-        for f in &report.findings {
-            eprintln!("  - {f}");
+        let rec_summary = match &report.recovery {
+            Some(rec) => format!(
+                " replay_preview=(replayed={} torn_tail={} discarded_tail_bytes={} derived_rebuilt={})",
+                rec.replayed,
+                rec.torn_tail,
+                rec.discarded_tail_bytes,
+                rec.derived_rebuilt.len(),
+            ),
+            None => String::new(),
+        };
+        if report.is_ok() {
+            println!(
+                "VERIFY OK: manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}{}",
+                report.manifest_n,
+                report.files_checked,
+                report.wal_segments_checked,
+                report.tables_checked,
+                report.indexes_checked,
+                report.blobs_checked,
+                report.bytes_checked,
+                rec_summary,
+            );
+        } else {
+            eprintln!(
+                "VERIFY FAILED ({} finding(s)): manifest={} files={} wal_segments={} tables={} indexes={} blobs={} bytes={}{}",
+                report.findings.len(),
+                report.manifest_n,
+                report.files_checked,
+                report.wal_segments_checked,
+                report.tables_checked,
+                report.indexes_checked,
+                report.blobs_checked,
+                report.bytes_checked,
+                rec_summary,
+            );
+            for f in &report.findings {
+                eprintln!("  - {f}");
+            }
         }
     }
     if !report.is_ok() {

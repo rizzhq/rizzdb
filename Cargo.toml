@@ -104,6 +104,16 @@ debug = false
 opt-level = 2
 debug = false
 
+# Release builds check integer arithmetic overflow across all RizzDB crates (ADR-0101).
+[profile.release]
+overflow-checks = true
+
+# Third-party `roaring` bitmap intersection loops rely on LLVM auto-vectorization over 64-bit word
+# slices (`pure_bitmap_facets` / `fts_plus_facets_counts` measured +40-52% slower with overflow
+# branches in `roaring`).
+[profile.release.package.roaring]
+overflow-checks = false
+
 # Phase 7 correctness run: optimized, with debug assertions.
 [profile.release-checked]
 inherits = "release"

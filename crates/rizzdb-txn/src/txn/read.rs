@@ -761,6 +761,111 @@ impl<'e> Txn<'e> {
         })
     }
 
+    /// Streams raw conformed rows of table `t` in bounded chunks **before** resolving out-of-row
+    /// `.blb` references, allowing `verify` to inspect raw [`Row::blobs`] references before
+    /// resolution (`ADR-0101`).
+    pub(crate) fn scan_chunks_raw<F>(&self, t: TableId, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
+    {
+        self.guarded(Some(t), || {
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+            let mut own_touched = std::collections::HashSet::new();
+            let mut own_live = Vec::new();
+            for ((_, id), op) in self
+                .state
+                .writes
+                .range((t, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == t)
+            {
+                own_touched.insert(*id);
+                match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        own_live.push((*id, row.clone()));
+                    }
+                    WriteOp::Delete(..) | WriteOp::Cancelled => {}
+                }
+            }
+            let work_batch = self.engine.work_batch().max(1);
+            let mut ask = 64usize.min(work_batch);
+            let mut cursor = authority.reader.scan(
+                self.snapshot.read_ts,
+                crate::table::ScanRequest::rows(crate::table::RowIdRange::all()),
+            )?;
+            loop {
+                self.check_cancel()?;
+                let chunk = cursor.next_chunk(ask)?;
+                self.pin.check_live()?;
+                let raw_rows = chunk.fetched.into_rows();
+                let mut rows = Vec::with_capacity(raw_rows.len());
+                for (id, _, raw) in raw_rows {
+                    if own_touched.contains(&id) {
+                        continue;
+                    }
+                    rows.push((id, conform.row(raw)));
+                }
+                if !rows.is_empty() && !on_chunk(rows)? {
+                    return Ok(());
+                }
+                if !chunk.more {
+                    break;
+                }
+                ask = ask.saturating_mul(2).min(work_batch);
+            }
+            drop(cursor);
+            for part in own_live.chunks(work_batch) {
+                self.pin.check_live()?;
+                if !on_chunk(part.to_vec())? {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Streams projected columns of table `t` in bounded chunks at the transaction's snapshot
+    /// (used by `verify` to evaluate JSON bitmap sample predicates with `match_json_values_row`).
+    pub(crate) fn scan_projected_chunks<F>(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        mut on_batch: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&rizzdb_core::Batch) -> Result<bool>,
+    {
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |d| Ok(d.clone()))?;
+            let work_batch = self.engine.work_batch().max(1);
+            let mut ask = 64usize.min(work_batch);
+            let mut cursor = authority.reader.scan(
+                self.snapshot.read_ts,
+                crate::table::ScanRequest::columns(
+                    crate::table::RowIdRange::all(),
+                    &def,
+                    columns,
+                    &[],
+                ),
+            )?;
+            loop {
+                self.check_cancel()?;
+                let chunk = cursor.next_chunk(ask)?;
+                self.pin.check_live()?;
+                if let Some(batch) = chunk.fetched.into_batch()
+                    && !batch.row_ids.is_empty()
+                    && !on_batch(&batch)?
+                {
+                    return Ok(());
+                }
+                if !chunk.more {
+                    break;
+                }
+                ask = ask.saturating_mul(2).min(work_batch);
+            }
+            Ok(())
+        })
+    }
+
     /// The overlaid rows with key in `range`, in key order (ADR-0025: `range` is a
     /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
     /// [`KeyRange::prefix`], which check its bounds).

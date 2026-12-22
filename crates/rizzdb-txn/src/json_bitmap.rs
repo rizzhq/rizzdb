@@ -2352,7 +2352,7 @@ fn eval_json_scalar(val: &Value, path: &str) -> Option<Value> {
     json_extract_scalar(j, path).ok().flatten()
 }
 
-fn match_json_values_row(val: &Value, path: &str, values: &[Value]) -> bool {
+pub(crate) fn match_json_values_row(val: &Value, path: &str, values: &[Value]) -> bool {
     let Value::Json(j) = val else {
         return false;
     };
@@ -2568,7 +2568,12 @@ impl crate::Txn<'_> {
                                 crate::table::ReadCache::Fill,
                             )?
                             .into_batch()
-                            .expect("projected multi_get");
+                            .ok_or_else(|| Error::StorageCorrupted {
+                                file: format!("table {table}"),
+                                offset: 0,
+                                reason: "projected multi_get did not return column batch"
+                                    .to_owned(),
+                            })?;
                         for (r, row_id) in batch.row_ids.iter().enumerate() {
                             let val = batch.columns[0].get(r);
                             let ok = preds.iter().all(|p| match p {

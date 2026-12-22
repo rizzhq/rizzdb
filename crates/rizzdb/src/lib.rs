@@ -41,11 +41,13 @@ pub use rizzdb_core::profile;
 /// ([`vfs::VfsReadFile::will_need`]) for its disk.
 pub mod vfs {
     pub use rizzdb_log::{
-        LOCK_FILE, StdVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,
+        LOCK_FILE, ReadOnlyOverlayVfs, StdVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile,
+        copy_export,
     };
 }
 pub use metrics::DatabaseMetrics;
 pub use rizzdb_core::{DataType, Error, Json, JsonScalarRef, Result, Timestamp, Value};
+pub use rizzdb_log::RecoveryReport;
 pub use rizzdb_query::{
     Expr, FacetBy, FacetPath, FacetQuery, JsonFacetRange, Order, QueryMemoryPool, ResultSet,
     SqlQueryStats, SqlResult, col, lit,
@@ -824,6 +826,32 @@ impl Database {
     /// checksums, retained WAL segments, orphan files, and cross-structure invariants.
     pub fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
         self.engine.verify(options)
+    }
+
+    /// Runs a strictly read-only offline consistency check against the directory at `path`
+    /// without creating, locking, deleting, or syncing any file on disk (`ADR-0101`).
+    pub fn verify_offline(
+        path: impl AsRef<Path>,
+        config: DatabaseConfig,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::open_read_only(path)?);
+        Engine::verify_offline(vfs, config.to_engine_config(), options)
+    }
+
+    /// Runs a strictly read-only offline consistency check against `vfs` (`ADR-0101`).
+    pub fn verify_offline_vfs(
+        vfs: Arc<dyn Vfs>,
+        config: DatabaseConfig,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        Engine::verify_offline(vfs, config.to_engine_config(), options)
+    }
+
+    /// Returns what recovery found when this database was opened (default for a freshly created
+    /// database).
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        self.engine.recovery_report()
     }
 
     /// Runs one incremental, rate-limited background checksum scrub step and returns its report.

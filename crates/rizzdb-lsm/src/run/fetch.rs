@@ -1625,7 +1625,12 @@ impl RunHandle {
             None => None,
             Some(g) if self.grouped() => {
                 let dir = self.load_dir_with_index(true, Some(&index))?;
-                let s = row_sequence(key).expect("row keys are 8 bytes");
+                let s = row_sequence(key).ok_or_else(|| {
+                    self.corrupt_at(
+                        index.entry(g).offset,
+                        format!("row key length {} != 8", key.len()),
+                    )
+                })?;
                 let mut t = Touched::new(self, &index, &dir, g, 1, true);
                 match t.find(s, at, need_ts)? {
                     Some((i, ts)) => Some((ts, t.value(i, slots)?)),
@@ -1962,7 +1967,8 @@ impl RunHandle {
             return Ok(out);
         }
         let index = self.load_index()?;
-        let s = row_sequence(key).expect("row keys are 8 bytes");
+        let s = row_sequence(key)
+            .ok_or_else(|| self.corrupt_at(0, format!("row key length {} != 8", key.len())))?;
         let seek = Seek::At(key, Timestamp::new(u64::MAX));
         let Some(mut g) = index.search(&seek.before()) else {
             return Ok(out);
@@ -2623,7 +2629,12 @@ impl RunHandle {
                         touched = Some(Touched::new(self, idx_ref, dir_ref, g, k_g, fill_cache));
                     }
                     let t = touched.as_mut().expect("set above");
-                    let s = row_sequence(key).expect("row keys are 8 bytes");
+                    let s = row_sequence(key).ok_or_else(|| {
+                        self.corrupt_at(
+                            idx_ref.entry(g).offset,
+                            format!("row key length {} != 8", key.len()),
+                        )
+                    })?;
                     match t.find(s, at, slots.is_none())? {
                         Some((i, ts)) => Some((ts, t.value(i, slots)?)),
                         None => None,

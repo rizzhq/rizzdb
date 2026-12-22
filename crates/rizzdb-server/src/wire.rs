@@ -1218,8 +1218,13 @@ fn write_error_severity(
 }
 
 pub(crate) fn write_param_description(stream: &mut impl Write, oids: &[i32]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(2 + 4 * oids.len());
-    let count = i16::try_from(oids.len()).expect("param count fits in i16");
+    let count = i16::try_from(oids.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("parameter count {} exceeds pgwire i16 limit", oids.len()),
+        )
+    })?;
+    let mut buf = Vec::with_capacity(2 + 4 * usize::from(count as u16));
     buf.extend_from_slice(&count.to_be_bytes());
     for &oid in oids {
         buf.extend_from_slice(&oid.to_be_bytes());

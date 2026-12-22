@@ -2959,7 +2959,11 @@ impl crate::Txn<'_> {
                         crate::table::ReadCache::Fill,
                     )?
                     .into_batch()
-                    .expect("projected multi_get");
+                    .ok_or_else(|| Error::StorageCorrupted {
+                        file: format!("table {table}"),
+                        offset: 0,
+                        reason: "projected multi_get did not return column batch".to_owned(),
+                    })?;
                 for (j, &row_id) in batch.row_ids.iter().enumerate() {
                     if (j & 0x3f) == 0 {
                         self.check_cancel()?;
@@ -3021,9 +3025,42 @@ impl crate::Txn<'_> {
         }
     }
 
-    /// Searches the `FULLTEXT` index `index_name` from a transaction: returns the exact match
-    /// set and up to `limit` BM25-ranked rows visible at the snapshot (with uncommitted own
-    /// writes overlaid and rows conformed to the snapshot's schema).
+    /// Returns the exact number of live documents matching `term` in fulltext index `idx_id`
+    /// using a quoted single-term exact query (no prefix or typo fallback).
+    pub(crate) fn fts_exact_term_count_by_id(&self, idx_id: IndexId, term: &str) -> Result<u64> {
+        let version = self.effective_catalog_version();
+        let def = self
+            .catalog_view()
+            .catalog
+            .index_def(version, idx_id)?
+            .clone();
+        if !def.is_fulltext() {
+            return Err(Error::Unsupported {
+                message: format!("index {} is not a fulltext index", def.name),
+            });
+        }
+        let table = def.table;
+        let columns = def.fulltext_columns().to_vec();
+        let quoted = format!("\"{term}\"");
+        self.guarded(Some(table), || {
+            let table_def = self.table_def_unguarded(table)?;
+            let (total_hits, _, _, used_typo_fallback) = self.fts_exec_snapshot(
+                idx_id, table, &table_def, &columns, &quoted, None, 1, false, false,
+            )?;
+            if used_typo_fallback {
+                return Err(Error::StorageCorrupted {
+                    file: format!("index {}", def.name),
+                    offset: 0,
+                    reason: format!("quoted exact FTS query {quoted:?} triggered typo fallback"),
+                });
+            }
+            Ok(total_hits)
+        })
+    }
+
+    /// Executes a full-text search against `index_name`, returning the exact total hit count,
+    /// matched document set and up to `limit` BM25-ranked rows visible at the snapshot (with
+    /// uncommitted own writes overlaid and rows conformed to the snapshot's schema).
     ///
     /// # Errors
     ///
