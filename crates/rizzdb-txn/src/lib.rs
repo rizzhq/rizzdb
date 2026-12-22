@@ -32,8 +32,9 @@
 //!    `Active -> Frozen -> Flushing -> Installed` coordinated with `Manifest` (rank 6) and
 //!    `SnapshotRegistry` horizons.
 //! 9. **Row lock table (`crate::lock_table::RowLockTable`):**
-//!    Sharded per-row `Shared`/`Exclusive` locks with FIFO waiters, wait-for-graph deadlock
-//!    detection, timeout/cancel wakeup, and per-table lock escalation (`ADR-0082`).
+//!    Sharded multi-granularity lock table (`IS`/`IX`/`S`/`X` table locks and `Shared`/`Exclusive`
+//!    row locks) with FIFO waiters, on-demand live deadlock DFS, timeout/cancel wakeup, and
+//!    upgrade-safe cancellation (`ADR-0082`).
 //! 10. **Background settle tracker (`crate::settle::SettleState`):**
 //!     Tracks maintenance task convergence for `Engine::settle`.
 
@@ -401,6 +402,12 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
+    /// Returns whether the engine's row-lock table has zero active locks or waiters (Shuttle tests).
+    #[cfg(all(test, shuttle))]
+    pub(crate) fn inner_row_locks_is_empty(&self) -> bool {
+        self.inner.row_locks.is_empty()
+    }
+
     /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
     /// and spawns one maintenance task per existing representation.
     fn start(

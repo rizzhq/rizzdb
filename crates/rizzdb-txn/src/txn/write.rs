@@ -78,10 +78,12 @@ impl<'e> Txn<'e> {
             });
         }
         let next_mem = self
+            .state
             .writes_bytes
             .saturating_sub(old_op)
             .saturating_add(new_op);
         let next_total = self
+            .state
             .total_write_bytes
             .saturating_sub(old_op as u64)
             .saturating_add(new_op as u64);
@@ -99,54 +101,60 @@ impl<'e> Txn<'e> {
         Ok((next_mem, next_total))
     }
 
-    /// Checks write-set bounds, then stores `op` in `self.writes` and updates `self.writes_bytes`.
+    /// Checks write-set bounds, then stores `op` in `self.state.writes` and updates `self.state.writes_bytes`.
     /// Returns `true` if `(t, id)` already had an uncommitted write (in memory or spilled).
     pub(super) fn insert_write(&mut self, t: TableId, id: RowId, op: WriteOp) -> Result<bool> {
         let new_op = estimate_write_op_bytes(&op);
-        let old_op = self.writes.get(&(t, id)).map_or(0, estimate_write_op_bytes);
+        let old_op = self
+            .state
+            .writes
+            .get(&(t, id))
+            .map_or(0, estimate_write_op_bytes);
         let (next_bytes, next_total) = self.check_write_budget(new_op, old_op)?;
-        if !self.savepoints.is_empty()
+        if !self.state.savepoints.is_empty()
             && old_op > 0
-            && self.undo_bytes.saturating_add(old_op) > MAX_UNDO_BYTES
+            && self.state.undo_bytes.saturating_add(old_op) > MAX_UNDO_BYTES
         {
             self.compact_top_undo();
-            let next_undo = self.undo_bytes.saturating_add(old_op);
+            let next_undo = self.state.undo_bytes.saturating_add(old_op);
             if next_undo > MAX_UNDO_BYTES {
                 return Err(Error::TransactionTooLarge { size: next_undo });
             }
         }
-        let had_spilled = !self.writes.contains_key(&(t, id))
-            && self.spilled.as_ref().is_some_and(|s| {
+        let had_spilled = !self.state.writes.contains_key(&(t, id))
+            && self.state.spilled.as_ref().is_some_and(|s| {
                 s.has_table(t)
                     && matches!(s.get_write(t, id), Ok(Some(o)) if !matches!(o, WriteOp::Cancelled))
             });
-        self.writes_bytes = next_bytes;
-        self.total_write_bytes = next_total;
-        let prev = self.writes.insert((t, id), op);
+        self.state.writes_bytes = next_bytes;
+        self.state.total_write_bytes = next_total;
+        let prev = self.state.writes.insert((t, id), op);
         let had_prev = prev
             .as_ref()
             .is_some_and(|o| !matches!(o, WriteOp::Cancelled))
             || had_spilled;
-        if !self.savepoints.is_empty() {
-            self.undo_bytes = self.undo_bytes.saturating_add(old_op);
-            self.undo.push(UndoEntry::Write { table: t, id, prev });
+        if !self.state.savepoints.is_empty() {
+            self.state.undo_bytes = self.state.undo_bytes.saturating_add(old_op);
+            self.state
+                .undo
+                .push(UndoEntry::Write { table: t, id, prev });
         }
         Ok(had_prev)
     }
 
-    /// Removes `(t, id)` from `self.writes` (or inserts `WriteOp::Cancelled` if spilled) and
-    /// refunds its estimated bytes from `self.writes_bytes`. Returns `Ok(true)` if `(t, id)` was
+    /// Removes `(t, id)` from `self.state.writes` (or inserts `WriteOp::Cancelled` if spilled) and
+    /// refunds its estimated bytes from `self.state.writes_bytes`. Returns `Ok(true)` if `(t, id)` was
     /// present.
     pub(super) fn remove_write(&mut self, t: TableId, id: RowId) -> Result<bool> {
-        let in_spilled = self.spilled.as_ref().is_some_and(|s| {
+        let in_spilled = self.state.spilled.as_ref().is_some_and(|s| {
             s.has_table(t)
                 && matches!(s.get_write(t, id), Ok(Some(o)) if !matches!(o, WriteOp::Cancelled))
         });
-        let Some(existing) = self.writes.get(&(t, id)) else {
+        let Some(existing) = self.state.writes.get(&(t, id)) else {
             if in_spilled {
-                self.writes.insert((t, id), WriteOp::Cancelled);
-                if !self.savepoints.is_empty() {
-                    self.undo.push(UndoEntry::Write {
+                self.state.writes.insert((t, id), WriteOp::Cancelled);
+                if !self.state.savepoints.is_empty() {
+                    self.state.undo.push(UndoEntry::Write {
                         table: t,
                         id,
                         prev: None,
@@ -160,41 +168,46 @@ impl<'e> Txn<'e> {
             return Ok(false);
         }
         let removed_bytes = estimate_write_op_bytes(existing);
-        if !self.savepoints.is_empty()
-            && self.undo_bytes.saturating_add(removed_bytes) > MAX_UNDO_BYTES
+        if !self.state.savepoints.is_empty()
+            && self.state.undo_bytes.saturating_add(removed_bytes) > MAX_UNDO_BYTES
         {
             self.compact_top_undo();
-            let next_undo = self.undo_bytes.saturating_add(removed_bytes);
+            let next_undo = self.state.undo_bytes.saturating_add(removed_bytes);
             if next_undo > MAX_UNDO_BYTES {
                 return Err(Error::TransactionTooLarge { size: next_undo });
             }
         }
         let removed = if in_spilled {
-            self.writes
+            self.state
+                .writes
                 .insert((t, id), WriteOp::Cancelled)
                 .expect("key verified present above")
         } else {
-            self.writes
+            self.state
+                .writes
                 .remove(&(t, id))
                 .expect("key verified present above")
         };
-        self.writes_bytes = self.writes_bytes.saturating_sub(removed_bytes);
-        self.total_write_bytes = self.total_write_bytes.saturating_sub(removed_bytes as u64);
-        if !self.savepoints.is_empty() {
-            self.undo_bytes = self.undo_bytes.saturating_add(removed_bytes);
-            self.undo.push(UndoEntry::Write {
+        self.state.writes_bytes = self.state.writes_bytes.saturating_sub(removed_bytes);
+        self.state.total_write_bytes = self
+            .state
+            .total_write_bytes
+            .saturating_sub(removed_bytes as u64);
+        if !self.state.savepoints.is_empty() {
+            self.state.undo_bytes = self.state.undo_bytes.saturating_add(removed_bytes);
+            self.state.undo.push(UndoEntry::Write {
                 table: t,
                 id,
                 prev: Some(removed),
             });
-            if self.undo_bytes > rizzdb_log::wal::MAX_RECORD {
+            if self.state.undo_bytes > rizzdb_log::wal::MAX_RECORD {
                 self.compact_top_undo();
             }
         }
         Ok(true)
     }
 
-    /// Buffers a freshly allocated `Insert` write (which never has a prior entry in `self.writes`).
+    /// Buffers a freshly allocated `Insert` write (which never has a prior entry in `self.state.writes`).
     fn record_fresh_insert_write(
         &mut self,
         t: TableId,
@@ -203,11 +216,11 @@ impl<'e> Txn<'e> {
         next_bytes: usize,
         next_total: u64,
     ) {
-        self.writes_bytes = next_bytes;
-        self.total_write_bytes = next_total;
-        self.writes.insert((t, id), op);
-        if !self.savepoints.is_empty() {
-            self.undo.push(UndoEntry::Write {
+        self.state.writes_bytes = next_bytes;
+        self.state.total_write_bytes = next_total;
+        self.state.writes.insert((t, id), op);
+        if !self.state.savepoints.is_empty() {
+            self.state.undo.push(UndoEntry::Write {
                 table: t,
                 id,
                 prev: None,
@@ -242,8 +255,9 @@ impl<'e> Txn<'e> {
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.indexes
-            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+        self.state
+            .indexes
+            .record_with_undo(t, id, indexed, !self.state.savepoints.is_empty());
         Ok(id)
     }
 
@@ -320,8 +334,12 @@ impl<'e> Txn<'e> {
                 if let Some(key) = key {
                     self.add_own_key(t, key, id);
                 }
-                self.indexes
-                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+                self.state.indexes.record_with_undo(
+                    t,
+                    id,
+                    indexed,
+                    !self.state.savepoints.is_empty(),
+                );
             } else {
                 if let Some(key) = &key
                     && self.get_own_key(t, key)?.is_some()
@@ -347,10 +365,10 @@ impl<'e> Txn<'e> {
                 if let Some(key) = key {
                     self.pin.check_live()?;
                     let id = RowId::new(authority.sink.allocate_sequence());
-                    let own_table = self.own_keys.entry(t).or_default();
-                    if !self.savepoints.is_empty() {
+                    let own_table = self.state.own_keys.entry(t).or_default();
+                    if !self.state.savepoints.is_empty() {
                         let prev = own_table.get(&key).copied();
-                        self.undo.push(UndoEntry::OwnKey {
+                        self.state.undo.push(UndoEntry::OwnKey {
                             table: t,
                             key: key.clone(),
                             prev,
@@ -372,11 +390,11 @@ impl<'e> Txn<'e> {
     /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
     /// or `Patch` of a committed row).
     fn add_own_key(&mut self, t: TableId, key: Key, id: RowId) {
-        let record_undo = !self.savepoints.is_empty();
-        let keys = self.own_keys.entry(t).or_default();
+        let record_undo = !self.state.savepoints.is_empty();
+        let keys = self.state.own_keys.entry(t).or_default();
         if record_undo {
             let prev = keys.get(&key).copied();
-            self.undo.push(UndoEntry::OwnKey {
+            self.state.undo.push(UndoEntry::OwnKey {
                 table: t,
                 key: key.clone(),
                 prev,
@@ -396,6 +414,7 @@ impl<'e> Txn<'e> {
     /// Called after `writes` changed: row `id` is no longer among the rows counted.
     pub(super) fn remove_own_key(&mut self, t: TableId, key: &Key, id: RowId) {
         let in_mem = self
+            .state
             .own_keys
             .get(&t)
             .and_then(|keys| keys.get(key))
@@ -406,36 +425,39 @@ impl<'e> Txn<'e> {
                 // Key was spilled to disk: look up its count and insert a decremented entry
                 // (count 0 = tombstone masking the spilled key).
                 let spilled = self
+                    .state
                     .spilled
                     .as_ref()
                     .and_then(|s| s.get_own_key(t, key).ok().flatten())
                     .expect("engine bug: a write without its key");
-                if !self.savepoints.is_empty() {
-                    self.undo.push(UndoEntry::OwnKey {
+                if !self.state.savepoints.is_empty() {
+                    self.state.undo.push(UndoEntry::OwnKey {
                         table: t,
                         key: key.clone(),
                         prev: None,
                     });
                 }
                 let new_cnt = spilled.0.saturating_sub(1);
-                self.own_keys
+                self.state
+                    .own_keys
                     .entry(t)
                     .or_default()
                     .insert(key.clone(), (new_cnt, spilled.1));
                 return;
             }
         };
-        if !self.savepoints.is_empty() {
-            self.undo.push(UndoEntry::OwnKey {
+        if !self.state.savepoints.is_empty() {
+            self.state.undo.push(UndoEntry::OwnKey {
                 table: t,
                 key: key.clone(),
                 prev: Some(prev),
             });
         }
-        let has_spilled_key = self.spilled.as_ref().is_some_and(|s| {
+        let has_spilled_key = self.state.spilled.as_ref().is_some_and(|s| {
             s.has_table(t) && matches!(s.get_own_key(t, key), Ok(Some((c, _))) if c > 0)
         });
         let keys = self
+            .state
             .own_keys
             .get_mut(&t)
             .expect("engine bug: a write without its key");
@@ -459,6 +481,7 @@ impl<'e> Txn<'e> {
                 .table_def(self.effective_catalog_version(), t)
                 .expect("engine bug: a write to a table outside the snapshot");
             let next_lowest = self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
@@ -471,7 +494,8 @@ impl<'e> Txn<'e> {
                     _ => None,
                 })
                 .expect("engine bug: a counted key without its row");
-            self.own_keys
+            self.state
+                .own_keys
                 .get_mut(&t)
                 .expect("engine bug: a write without its key")
                 .get_mut(key)
@@ -549,8 +573,9 @@ impl<'e> Txn<'e> {
         if !had_existing && let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.indexes
-            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+        self.state
+            .indexes
+            .record_with_undo(t, id, indexed, !self.state.savepoints.is_empty());
         Ok(())
     }
 
@@ -625,8 +650,9 @@ impl<'e> Txn<'e> {
         if let Some(key) = key {
             self.add_own_key(t, key, id);
         }
-        self.indexes
-            .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+        self.state
+            .indexes
+            .record_with_undo(t, id, indexed, !self.state.savepoints.is_empty());
         Ok(())
     }
 
@@ -783,8 +809,8 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// Validates, index-checks, and buffers one row's partial-column update into `self.writes`
-    /// and `self.indexes` (shared by [`Txn::update_batch_with`] and [`Txn::update_rows_where`]).
+    /// Validates, index-checks, and buffers one row's partial-column update into `self.state.writes`
+    /// and `self.state.indexes` (shared by [`Txn::update_batch_with`] and [`Txn::update_rows_where`]).
     #[allow(clippy::too_many_arguments)]
     fn apply_row_column_update<F>(
         &mut self,
@@ -924,13 +950,17 @@ impl<'e> Txn<'e> {
             self.add_own_key(plan.t, key, id);
         }
         if !skip_index || prev_len.is_none() {
-            self.indexes
-                .record_with_undo(plan.t, id, indexed, !self.savepoints.is_empty());
+            self.state.indexes.record_with_undo(
+                plan.t,
+                id,
+                indexed,
+                !self.state.savepoints.is_empty(),
+            );
         }
         Ok(())
     }
 
-    /// Buffers one row's deletion into `self.writes`, `self.own_keys`, and `self.indexes`
+    /// Buffers one row's deletion into `self.state.writes`, `self.state.own_keys`, and `self.state.indexes`
     /// (shared by [`Txn::delete_batch`] and [`Txn::delete_rows_where`]).
     fn apply_row_delete(
         &mut self,
@@ -950,8 +980,9 @@ impl<'e> Txn<'e> {
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes
-                    .forget_with_undo(t, id, !self.savepoints.is_empty());
+                self.state
+                    .indexes
+                    .forget_with_undo(t, id, !self.state.savepoints.is_empty());
             }
             Some(len) => {
                 if !self.engine.config.test_skip_dml_row_locks() {
@@ -962,7 +993,7 @@ impl<'e> Txn<'e> {
                         rizzdb_core::LockWait::Wait,
                     )?;
                 }
-                let indexed = if !ixs.is_empty() && !self.indexes.has_old(t, id) {
+                let indexed = if !ixs.is_empty() && !self.state.indexes.has_old(t, id) {
                     let ix_cols: Vec<ColumnId> = ixs
                         .iter()
                         .flat_map(|ix| ix.columns().iter().copied())
@@ -990,8 +1021,12 @@ impl<'e> Txn<'e> {
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes
-                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+                self.state.indexes.record_with_undo(
+                    t,
+                    id,
+                    indexed,
+                    !self.state.savepoints.is_empty(),
+                );
             }
         }
         Ok(())
@@ -1046,7 +1081,7 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let cache = if self.spilled.is_some() || self.writes.len() >= 4096 {
+                let cache = if self.state.spilled.is_some() || self.state.writes.len() >= 4096 {
                     crate::table::ReadCache::NoFill
                 } else {
                     crate::table::ReadCache::Fill
@@ -1115,7 +1150,7 @@ impl<'e> Txn<'e> {
         let ids = sorted_ids(ids);
         let ixs = self.ordered_of(t)?;
         let cache_preimages =
-            self.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t);
+            self.state.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t);
         let conform = Conformer::of(&def);
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
@@ -1135,7 +1170,7 @@ impl<'e> Txn<'e> {
             let fetched = if committed_ids.is_empty() {
                 Vec::new()
             } else {
-                let cache = if self.spilled.is_some() || self.writes.len() >= 4096 {
+                let cache = if self.state.spilled.is_some() || self.state.writes.len() >= 4096 {
                     crate::table::ReadCache::NoFill
                 } else {
                     crate::table::ReadCache::Fill
@@ -1170,8 +1205,8 @@ impl<'e> Txn<'e> {
                     }
                 };
                 self.apply_row_delete(t, id, &current, prev_len, &def, &ixs)?;
-                if from_committed && cache_preimages && self.spilled.is_none() {
-                    self.delete_preimages.insert((t, id), current);
+                if from_committed && cache_preimages && self.state.spilled.is_none() {
+                    self.state.delete_preimages.insert((t, id), current);
                 }
                 affected += 1;
             }
@@ -1203,15 +1238,16 @@ impl<'e> Txn<'e> {
         let conform = Conformer::of(&plan.def);
         let had_own: BTreeSet<RowId> = {
             let mut set: BTreeSet<RowId> = self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
                 .map(|((_, id), _)| *id)
                 .collect();
-            if let Some(spilled) = &self.spilled
+            if let Some(spilled) = &self.state.spilled
                 && spilled.has_table(t)
             {
-                let mut iter = spilled.merged_iter(&self.writes)?;
+                let mut iter = spilled.merged_iter(&self.state.writes)?;
                 while let Some((wt, id, op)) = iter.next_entry()? {
                     if wt < t {
                         continue;
@@ -1332,15 +1368,16 @@ impl<'e> Txn<'e> {
         let conform = Conformer::of(&def);
         let had_own: BTreeSet<RowId> = {
             let mut set: BTreeSet<RowId> = self
+                .state
                 .writes
                 .range((t, RowId::new(0))..)
                 .take_while(|((wt, _), _)| *wt == t)
                 .map(|((_, id), _)| *id)
                 .collect();
-            if let Some(spilled) = &self.spilled
+            if let Some(spilled) = &self.state.spilled
                 && spilled.has_table(t)
             {
-                let mut iter = spilled.merged_iter(&self.writes)?;
+                let mut iter = spilled.merged_iter(&self.state.writes)?;
                 while let Some((wt, id, op)) = iter.next_entry()? {
                     if wt < t {
                         continue;
@@ -1386,8 +1423,9 @@ impl<'e> Txn<'e> {
                     write_checked = true;
                 }
                 self.apply_row_delete(t, id, &current, Some(raw_len), &def, &ixs)?;
-                if self.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t) {
-                    self.delete_preimages.insert((t, id), current);
+                if self.state.spilled.is_none() && self.engine.bitmap_segments.has_table_indexes(t)
+                {
+                    self.state.delete_preimages.insert((t, id), current);
                 }
                 affected += 1;
             }
@@ -1471,8 +1509,9 @@ impl<'e> Txn<'e> {
                 {
                     self.remove_own_key(t, key, id);
                 }
-                self.indexes
-                    .forget_with_undo(t, id, !self.savepoints.is_empty());
+                self.state
+                    .indexes
+                    .forget_with_undo(t, id, !self.state.savepoints.is_empty());
             }
             (key, Some(len), indexed, preimage) => {
                 if !self.engine.config.test_skip_dml_row_locks() {
@@ -1491,10 +1530,14 @@ impl<'e> Txn<'e> {
                     self.remove_own_key(t, key, id);
                 }
                 if let Some(row) = preimage {
-                    self.delete_preimages.insert((t, id), row);
+                    self.state.delete_preimages.insert((t, id), row);
                 }
-                self.indexes
-                    .record_with_undo(t, id, indexed, !self.savepoints.is_empty());
+                self.state.indexes.record_with_undo(
+                    t,
+                    id,
+                    indexed,
+                    !self.state.savepoints.is_empty(),
+                );
             }
         }
         Ok(())
@@ -1611,7 +1654,7 @@ impl<'e> Txn<'e> {
         let mut w = IndexWrite::default();
         if let (Some(id), Some(current)) = (id, current)
             && committed
-            && !self.indexes.has_old(t, id)
+            && !self.state.indexes.has_old(t, id)
         {
             if !self.has_write(t, id)? {
                 w.old = Some(rizzdb_index::ordered::old_entries(ixs, def, current, id));
@@ -1673,7 +1716,7 @@ impl<'e> Txn<'e> {
                     Some(owner) if !self.has_write(t, owner)? => Some(owner),
                     _ => None,
                 };
-                let own = self.indexes.own_holder(t, ix.id, &prefix, id);
+                let own = self.state.indexes.own_holder(t, ix.id, &prefix, id);
                 if committed_owner.is_some() || own.is_some() {
                     return Err(Error::UniqueViolation {
                         table: t,
@@ -1681,7 +1724,8 @@ impl<'e> Txn<'e> {
                     });
                 }
                 w.probes.push((ix.id, complete));
-            } else if let Some(flag) = id.and_then(|id| self.indexes.probe_flag(t, id, ix.id)) {
+            } else if let Some(flag) = id.and_then(|id| self.state.indexes.probe_flag(t, id, ix.id))
+            {
                 // An own row keeping its tuple keeps the probe that took it.
                 w.probes.push((ix.id, flag));
             }

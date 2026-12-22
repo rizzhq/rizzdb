@@ -1,18 +1,33 @@
-//! In-memory sharded row-lock table with FIFO waiters, wait-for deadlock detection,
-//! `lock_timeout` on the [`Clock`] seam, and per-table escalation (`ADR-0082`).
+//! In-memory sharded multi-granularity lock table with `IS`/`IX`/`S`/`X` table intent &
+//! escalation locks, FIFO waiters, on-demand live deadlock DFS, `lock_timeout` on the [`Clock`]
+//! seam, and upgrade-safe cancel/timeout handling (`ADR-0082`).
+//!
+//! Lock order inside `RowLockTable`:
+//! `table_shards[0..T]` < `row_shards[0..R]` < `WaiterNode::state`.
+//! Every single-key acquire/release/cancel holds at most one shard lock at a time; only
+//! on-demand deadlock detection acquires all table shards and then all row shards in ascending
+//! index order, guaranteeing strict acyclicity.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use rizzdb_core::ctx::SharedResources;
 use rizzdb_core::{Error, LockMode, LockWait, Result, RowId, TableId, TxnId};
-use rizzdb_sync::sync::{AtomicBool, AtomicU64, EngineCondvar, EngineMutex, Ordering, engine_lock};
+use rizzdb_sync::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering, lock};
 
 use crate::Clock;
 
+/// Number of table-lock shards (power of two).
+#[cfg(not(loom))]
+const TABLE_SHARDS: usize = 16;
+#[cfg(loom)]
+const TABLE_SHARDS: usize = 2;
+
 /// Number of row-lock shards (power of two).
-const SHARDS: usize = 64;
+#[cfg(not(loom))]
+const ROW_SHARDS: usize = 64;
+#[cfg(loom)]
+const ROW_SHARDS: usize = 2;
 
 /// Approximate memory charged to the transaction's memory account per held row lock (`ADR-0082`).
 pub(crate) const ROW_LOCK_ENTRY_BYTES: usize = 64;
@@ -32,6 +47,116 @@ pub(crate) enum AcquireResult {
     Skipped,
 }
 
+/// Multi-granularity table-level lock mode (`ADR-0082`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TableLockMode {
+    /// Intent Shared: transaction holds (or is acquiring) `Shared` row locks on this table.
+    IntentShared,
+    /// Intent Exclusive: transaction holds (or is acquiring) `Exclusive` row locks on this table.
+    IntentExclusive,
+    /// Escalated table-level `Shared` lock covering every row of the table.
+    Shared,
+    /// Escalated table-level `Exclusive` lock covering every row of the table.
+    Exclusive,
+}
+
+impl TableLockMode {
+    /// Table intent mode required before acquiring a row lock of `mode`.
+    #[inline]
+    pub(crate) const fn from_row_intent(mode: LockMode) -> Self {
+        match mode {
+            LockMode::Shared => Self::IntentShared,
+            LockMode::Exclusive => Self::IntentExclusive,
+        }
+    }
+
+    /// Whether this table lock is an escalated table-wide lock (`Shared` or `Exclusive`),
+    /// rather than an intent lock.
+    #[inline]
+    pub(crate) const fn is_escalated(self) -> bool {
+        matches!(self, Self::Shared | Self::Exclusive)
+    }
+
+    /// Whether this escalated table lock covers a row lock of `mode`.
+    #[inline]
+    pub(crate) const fn covers_row(self, mode: LockMode) -> bool {
+        matches!(
+            (self, mode),
+            (Self::Exclusive, _) | (Self::Shared, LockMode::Shared)
+        )
+    }
+}
+
+/// Mode algebra shared by row-level ([`LockMode`]) and table-level ([`TableLockMode`]) entries.
+pub(crate) trait LockModeOps: Copy + Eq + std::fmt::Debug {
+    /// Whether `self` and `other` can be held simultaneously by distinct transactions.
+    fn compatible(self, other: Self) -> bool;
+    /// Whether holding `self` already satisfies a request for `req`.
+    fn covers(self, req: Self) -> bool;
+    /// Least upper bound covering both `self` and `other` for a single transaction.
+    fn join(self, other: Self) -> Self;
+}
+
+impl LockModeOps for LockMode {
+    #[inline]
+    fn compatible(self, other: Self) -> bool {
+        LockMode::compatible(self, other)
+    }
+
+    #[inline]
+    fn covers(self, req: Self) -> bool {
+        self >= req
+    }
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        self.max_mode(other)
+    }
+}
+
+impl LockModeOps for TableLockMode {
+    #[inline]
+    fn compatible(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (
+                Self::IntentShared,
+                Self::IntentShared | Self::IntentExclusive | Self::Shared
+            ) | (
+                Self::IntentExclusive,
+                Self::IntentShared | Self::IntentExclusive
+            ) | (Self::Shared, Self::IntentShared | Self::Shared)
+        )
+    }
+
+    #[inline]
+    fn covers(self, req: Self) -> bool {
+        matches!(
+            (self, req),
+            (Self::Exclusive, _)
+                | (Self::Shared, Self::IntentShared | Self::Shared)
+                | (
+                    Self::IntentExclusive,
+                    Self::IntentShared | Self::IntentExclusive
+                )
+                | (Self::IntentShared, Self::IntentShared)
+        )
+    }
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        if self.covers(other) {
+            self
+        } else if other.covers(self) {
+            other
+        } else {
+            // `IntentExclusive` + `Shared` upgrades to `Exclusive` so neither row exclusivity nor
+            // table-wide coverage is ever lost.
+            Self::Exclusive
+        }
+    }
+}
+
 #[derive(Debug)]
 struct WaiterState {
     granted: bool,
@@ -40,213 +165,219 @@ struct WaiterState {
 
 #[derive(Debug)]
 struct WaiterNode {
-    state: EngineMutex<WaiterState>,
-    cv: EngineCondvar,
+    state: Mutex<WaiterState>,
+    cv: Condvar,
 }
 
 impl WaiterNode {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: EngineMutex::new(WaiterState {
+            state: Mutex::new(WaiterState {
                 granted: false,
                 closed: false,
             }),
-            cv: EngineCondvar::new(),
+            cv: Condvar::new(),
         })
     }
 
     fn mark_granted(&self) {
-        let mut s = engine_lock(&self.state);
+        let mut s = lock(&self.state);
         s.granted = true;
         self.cv.notify_one();
     }
 
     fn mark_closed(&self) {
-        let mut s = engine_lock(&self.state);
+        let mut s = lock(&self.state);
         s.closed = true;
         self.cv.notify_one();
     }
 
     fn notify(&self) {
-        let _g = engine_lock(&self.state);
+        let _g = lock(&self.state);
         self.cv.notify_one();
     }
 }
 
 #[derive(Debug)]
-struct Waiter {
+struct Waiter<M> {
     txn: TxnId,
-    mode: LockMode,
-    /// `true` when `txn` already holds `Shared` on this entry and is upgrading to `Exclusive`.
+    mode: M,
+    /// `true` when `txn` already holds a weaker mode in `holders` and is upgrading to `mode`.
     upgrade: bool,
-    /// `true` for a row-level requester waiting behind a table-level lock on the same table
-    /// (woken without being added to `table_locks` holders so it retries its row lock).
-    row_waiter: bool,
     node: Arc<WaiterNode>,
 }
 
-#[derive(Debug, Default)]
-struct LockEntry {
-    holders: HashMap<TxnId, LockMode>,
-    waiters: VecDeque<Waiter>,
+#[derive(Debug)]
+struct LockEntry<M> {
+    holders: HashMap<TxnId, M>,
+    waiters: VecDeque<Waiter<M>>,
 }
 
-impl LockEntry {
+impl<M> Default for LockEntry<M> {
+    fn default() -> Self {
+        Self {
+            holders: HashMap::new(),
+            waiters: VecDeque::new(),
+        }
+    }
+}
+
+impl<M: LockModeOps> LockEntry<M> {
     fn is_empty(&self) -> bool {
         self.holders.is_empty() && self.waiters.is_empty()
     }
 
     /// Whether `txn` requesting `mode` conflicts with any OTHER holder on this entry.
-    fn conflicts_with_holders(&self, txn: TxnId, mode: LockMode) -> bool {
+    fn conflicts_with_holders(&self, txn: TxnId, mode: M) -> bool {
         self.holders
             .iter()
             .any(|(&h, &m)| h != txn && !m.compatible(mode))
     }
 
-    /// Whether `txn` requesting `mode` must wait behind an existing queued waiter (FIFO).
-    /// An existing holder upgrading does not queue behind non-upgrade waiters, and a `Shared`
-    /// requester queues behind any waiting `Exclusive` (or upgrade) waiter to prevent starvation.
-    fn blocked_by_waiters(&self, txn: TxnId, mode: LockMode) -> bool {
+    /// Whether a non-upgrade `txn` requesting `mode` must wait behind an incompatible queued
+    /// waiter (FIFO fairness preventing starvation of stronger requests).
+    fn blocked_by_waiters(&self, txn: TxnId, mode: M) -> bool {
         if self.holders.contains_key(&txn) {
             return false;
         }
-        match mode {
-            LockMode::Exclusive => !self.waiters.is_empty(),
-            LockMode::Shared => self
-                .waiters
-                .iter()
-                .any(|w| w.mode == LockMode::Exclusive || w.upgrade),
-        }
+        self.waiters
+            .iter()
+            .any(|w| w.txn != txn && !w.mode.compatible(mode))
     }
 
-    /// Collects all distinct transactions that `txn` would wait on (conflicting holders plus
-    /// blocking waiters ahead in the queue).
-    fn blockers(&self, txn: TxnId, mode: LockMode) -> Vec<TxnId> {
-        let mut out = Vec::new();
-        for (&h, &m) in &self.holders {
-            if h != txn && !m.compatible(mode) && !out.contains(&h) {
-                out.push(h);
-            }
-        }
-        if !self.holders.contains_key(&txn) {
-            for w in &self.waiters {
-                if w.txn != txn
-                    && (mode == LockMode::Exclusive || w.mode == LockMode::Exclusive || w.upgrade)
-                    && !out.contains(&w.txn)
-                {
-                    out.push(w.txn);
-                }
-            }
-        }
-        out
-    }
-
-    /// Grants compatible waiters from the front of `self.waiters` (FIFO), returning the granted
-    /// waiter transaction IDs and their wake nodes.
-    fn grant_ready(&mut self, wait_graph: &WaitGraph) -> Vec<Arc<WaiterNode>> {
-        let mut woken = Vec::new();
-        // First check if an upgrade waiter can be granted (sole holder is that waiter).
-        if self.holders.len() == 1
-            && let Some(pos) = self
-                .waiters
-                .iter()
-                .position(|w| w.upgrade && self.holders.contains_key(&w.txn))
-        {
-            let w = self.waiters.remove(pos).expect("position valid");
-            self.holders.insert(w.txn, w.mode);
-            wait_graph.clear_waiter(w.txn);
-            w.node.mark_granted();
-            woken.push(w.node);
-            return woken;
-        }
-
-        while let Some(front) = self.waiters.front() {
-            if front.upgrade {
-                if !self.conflicts_with_holders(front.txn, front.mode) {
-                    let w = self.waiters.pop_front().expect("front exists");
-                    self.holders.insert(w.txn, w.mode);
-                    wait_graph.clear_waiter(w.txn);
-                    w.node.mark_granted();
-                    woken.push(w.node);
-                    // Exclusive upgrade granted: no further waiter can be compatible.
-                    break;
-                }
-                break;
-            }
-            if self.conflicts_with_holders(front.txn, front.mode) {
-                break;
-            }
-            let w = self.waiters.pop_front().expect("front exists");
-            if !w.row_waiter {
+    /// Grants every waiter whose grant precondition holds:
+    /// 1. Upgrade waiters (`w.upgrade`) are checked first and granted whenever
+    ///    `!conflicts_with_holders(w.txn, w.mode)`.
+    /// 2. Remaining waiters are scanned in FIFO order and granted whenever
+    ///    `!conflicts_with_holders(w.txn, w.mode)` and every earlier still-queued waiter has a
+    ///    mode compatible with `w.mode`.
+    ///
+    /// This predicate is the exact dual of the wait-for edges collected by
+    /// [`LockEntry::collect_wait_edges`], guaranteeing zero stranded waiters and exact deadlock
+    /// detection.
+    fn grant_ready(&mut self) {
+        // Pass 1: upgrade waiters (never blocked by non-upgrade waiters).
+        let mut i = 0;
+        while i < self.waiters.len() {
+            let can_grant = {
+                let w = &self.waiters[i];
+                w.upgrade && !self.conflicts_with_holders(w.txn, w.mode)
+            };
+            if can_grant {
+                let w = self.waiters.remove(i).expect("index valid");
                 self.holders
                     .entry(w.txn)
-                    .and_modify(|m| *m = m.max_mode(w.mode))
+                    .and_modify(|m| *m = m.join(w.mode))
                     .or_insert(w.mode);
-            }
-            wait_graph.clear_waiter(w.txn);
-            w.node.mark_granted();
-            woken.push(w.node);
-            if !w.row_waiter && w.mode == LockMode::Exclusive {
-                break;
+                w.node.mark_granted();
+            } else {
+                i += 1;
             }
         }
-        woken
-    }
-}
 
-/// Wait-for graph for immediate cycle detection (`ADR-0082`).
-///
-/// Lock rank: strictly below `table_locks` and `shards[0..SHARDS]`.
-#[derive(Debug, Default)]
-struct WaitGraph {
-    edges: EngineMutex<HashMap<TxnId, Vec<TxnId>>>,
-}
-
-impl WaitGraph {
-    /// Checks whether adding `waiter -> blockers` closes a cycle back to `waiter`.
-    /// If acyclic, records the edges and returns `Ok(())`; otherwise returns
-    /// `Err(Error::DeadlockDetected)` without modifying the graph.
-    fn try_add_wait(&self, waiter: TxnId, blockers: Vec<TxnId>) -> Result<()> {
-        let mut edges = engine_lock(&self.edges);
-        if Self::reaches(&edges, &blockers, waiter) {
-            return Err(Error::DeadlockDetected);
+        // Pass 2: FIFO non-upgrade waiters compatible with holders and all earlier queued waiters.
+        let mut i = 0;
+        while i < self.waiters.len() {
+            let can_grant = {
+                let w = &self.waiters[i];
+                if w.upgrade || self.conflicts_with_holders(w.txn, w.mode) {
+                    false
+                } else {
+                    self.waiters
+                        .iter()
+                        .take(i)
+                        .all(|earlier| earlier.txn == w.txn || earlier.mode.compatible(w.mode))
+                }
+            };
+            if can_grant {
+                let w = self.waiters.remove(i).expect("index valid");
+                self.holders
+                    .entry(w.txn)
+                    .and_modify(|m| *m = m.join(w.mode))
+                    .or_insert(w.mode);
+                w.node.mark_granted();
+            } else {
+                i += 1;
+            }
         }
-        edges.insert(waiter, blockers);
-        Ok(())
     }
 
-    fn clear_waiter(&self, waiter: TxnId) {
-        let mut edges = engine_lock(&self.edges);
-        edges.remove(&waiter);
-    }
-
-    fn reaches(edges: &HashMap<TxnId, Vec<TxnId>>, starts: &[TxnId], target: TxnId) -> bool {
-        let mut visited: HashSet<TxnId> = HashSet::new();
-        let mut stack: Vec<TxnId> = starts.to_vec();
-        while let Some(cur) = stack.pop() {
-            if cur == target {
-                return true;
+    /// Collects live wait-for edges (`waiter -> blocker`) from this entry into `adj`.
+    fn collect_wait_edges(&self, adj: &mut HashMap<TxnId, Vec<TxnId>>) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        for (i, w) in self.waiters.iter().enumerate() {
+            let out = adj.entry(w.txn).or_default();
+            for (&h, &hm) in &self.holders {
+                if h != w.txn && !hm.compatible(w.mode) && !out.contains(&h) {
+                    out.push(h);
+                }
             }
-            if !visited.insert(cur) {
-                continue;
-            }
-            if let Some(nexts) = edges.get(&cur) {
-                for &n in nexts {
-                    if n == target {
-                        return true;
-                    }
-                    if !visited.contains(&n) {
-                        stack.push(n);
+            if !w.upgrade {
+                for earlier in self.waiters.iter().take(i) {
+                    if earlier.txn != w.txn
+                        && !earlier.mode.compatible(w.mode)
+                        && !out.contains(&earlier.txn)
+                    {
+                        out.push(earlier.txn);
                     }
                 }
             }
         }
-        false
     }
+
+    /// Enqueues `waiter` (upgrades ahead of non-upgrade waiters, preserving FIFO within each).
+    fn enqueue(&mut self, waiter: Waiter<M>) {
+        if waiter.upgrade {
+            let pos = self
+                .waiters
+                .iter()
+                .position(|w| !w.upgrade)
+                .unwrap_or(self.waiters.len());
+            self.waiters.insert(pos, waiter);
+        } else {
+            self.waiters.push_back(waiter);
+        }
+    }
+
+    /// Cancels `node` on timeout/cancel/close. If `node` was concurrently granted before the
+    /// shard lock was acquired, restores `txn` to `prev_mode` (`Some(old)` -> downgrade back to
+    /// `old`; `None` -> remove `txn` from `holders`), preserving any pre-existing weaker lock.
+    fn cancel_waiter(&mut self, txn: TxnId, node: &Arc<WaiterNode>, prev_mode: Option<M>) {
+        if let Some(pos) = self.waiters.iter().position(|w| Arc::ptr_eq(&w.node, node)) {
+            self.waiters.remove(pos);
+        } else if lock(&node.state).granted {
+            match prev_mode {
+                Some(old) => {
+                    self.holders.insert(txn, old);
+                }
+                None => {
+                    self.holders.remove(&txn);
+                }
+            }
+        }
+        self.grant_ready();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EntryTarget {
+    Table(TableId),
+    Row(TableId, RowId),
 }
 
 #[inline]
-fn shard_index(table: TableId, row: RowId) -> usize {
+fn table_shard_index(table: TableId, shard_count: usize) -> usize {
+    let mut x = table.get() as u64;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x045d_9f3b);
+    x ^= x >> 16;
+    (x as usize) % shard_count
+}
+
+#[inline]
+fn row_shard_index(table: TableId, row: RowId, shard_count: usize) -> usize {
     // Mix table and row bits (SplitMix64 finalizer).
     let mut x = ((table.get() as u64) << 32) ^ row.sequence;
     x ^= x >> 30;
@@ -254,23 +385,19 @@ fn shard_index(table: TableId, row: RowId) -> usize {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
-    (x as usize) & (SHARDS - 1)
+    (x as usize) % shard_count
 }
 
-type ShardMap = HashMap<(TableId, RowId), LockEntry>;
+type TableShardMap = HashMap<TableId, LockEntry<TableLockMode>>;
+type RowShardMap = HashMap<(TableId, RowId), LockEntry<LockMode>>;
 
-/// Engine-wide sharded row-lock table (`ADR-0082`).
+/// Engine-wide sharded multi-granularity lock table (`ADR-0082`).
 #[derive(Debug)]
 pub(crate) struct RowLockTable {
-    /// Number of currently active table-level lock entries (holders or waiters).
-    /// When `0`, row-lock acquire/release skips `table_locks` with a single `Acquire` load.
-    active_table_locks: AtomicU64,
-    /// Table-level locks (created by escalation past `max_row_locks_per_transaction`).
-    table_locks: EngineMutex<HashMap<TableId, LockEntry>>,
-    /// Sharded row-level locks keyed by `(TableId, RowId)`.
-    shards: Box<[EngineMutex<ShardMap>]>,
-    /// Wait-for graph for immediate deadlock detection.
-    wait_graph: WaitGraph,
+    /// Sharded table-level locks (`IS`, `IX`, `S`, `X`).
+    table_shards: Box<[Mutex<TableShardMap>]>,
+    /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(TableId, RowId)`.
+    row_shards: Box<[Mutex<RowShardMap>]>,
     /// Set on engine close to wake all blocked waiters with `Error::Closed`.
     closed: AtomicBool,
 }
@@ -283,36 +410,51 @@ impl Default for RowLockTable {
 
 impl RowLockTable {
     pub(crate) fn new() -> Self {
-        let mut shards = Vec::with_capacity(SHARDS);
-        for _ in 0..SHARDS {
-            shards.push(EngineMutex::new(HashMap::new()));
+        Self::with_shards(TABLE_SHARDS, ROW_SHARDS)
+    }
+
+    pub(crate) fn with_shards(table_shard_count: usize, row_shard_count: usize) -> Self {
+        debug_assert!(table_shard_count > 0 && row_shard_count > 0);
+        let mut table_shards = Vec::with_capacity(table_shard_count);
+        for _ in 0..table_shard_count {
+            table_shards.push(Mutex::new(HashMap::new()));
+        }
+        let mut row_shards = Vec::with_capacity(row_shard_count);
+        for _ in 0..row_shard_count {
+            row_shards.push(Mutex::new(HashMap::new()));
         }
         Self {
-            active_table_locks: AtomicU64::new(0),
-            table_locks: EngineMutex::new(HashMap::new()),
-            shards: shards.into_boxed_slice(),
-            wait_graph: WaitGraph::default(),
+            table_shards: table_shards.into_boxed_slice(),
+            row_shards: row_shards.into_boxed_slice(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` when no table or row locks/waiters remain in any shard (for models/tests).
+    #[cfg(all(test, any(loom, shuttle)))]
+    pub(crate) fn is_empty(&self) -> bool {
+        let table_guards: Vec<_> = self.table_shards.iter().map(lock).collect();
+        let row_guards: Vec<_> = self.row_shards.iter().map(lock).collect();
+        table_guards.iter().all(|g| g.is_empty()) && row_guards.iter().all(|g| g.is_empty())
     }
 
     /// Marks the lock table closed and wakes every blocked waiter so they fail with `Error::Closed`.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        {
-            let tl = engine_lock(&self.table_locks);
-            let mut keys: Vec<TableId> = tl.keys().copied().collect();
+        for shard in self.table_shards.iter() {
+            let map = lock(shard);
+            let mut keys: Vec<TableId> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
-                if let Some(entry) = tl.get(&k) {
+                if let Some(entry) = map.get(&k) {
                     for w in &entry.waiters {
                         w.node.mark_closed();
                     }
                 }
             }
         }
-        for shard in self.shards.iter() {
-            let map = engine_lock(shard);
+        for shard in self.row_shards.iter() {
+            let map = lock(shard);
             let mut keys: Vec<(TableId, RowId)> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
@@ -325,7 +467,100 @@ impl RowLockTable {
         }
     }
 
-    /// Acquires a row lock on `(table, row)` for `txn` in `mode`.
+    /// Acquires a table-level lock (`IS`, `IX`, `S`, or `X`) on `table` for `txn`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn acquire_table_mode(
+        &self,
+        txn: TxnId,
+        table: TableId,
+        mode: TableLockMode,
+        wait: LockWait,
+        timeout: Option<Duration>,
+        stmt: &SharedResources,
+        clock: &dyn Clock,
+    ) -> Result<AcquireResult> {
+        let deadline = timeout.map(|d| clock.now().saturating_add(d));
+        self.acquire_table_mode_until(txn, table, mode, wait, deadline, stmt, clock)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_table_mode_until(
+        &self,
+        txn: TxnId,
+        table: TableId,
+        mode: TableLockMode,
+        wait: LockWait,
+        deadline: Option<crate::MonoTime>,
+        stmt: &SharedResources,
+        clock: &dyn Clock,
+    ) -> Result<AcquireResult> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        stmt.check_cancel()?;
+
+        let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
+        let (node, prev_mode): (Arc<WaiterNode>, Option<TableLockMode>) = {
+            let mut map = lock(shard);
+            let entry = map.entry(table).or_default();
+            let existing = entry.holders.get(&txn).copied();
+            if let Some(held) = existing
+                && held.covers(mode)
+            {
+                return Ok(AcquireResult::Immediate);
+            }
+            let target_mode = existing.map_or(mode, |h| h.join(mode));
+            let conflict = entry.conflicts_with_holders(txn, target_mode)
+                || entry.blocked_by_waiters(txn, target_mode);
+            if !conflict {
+                entry.holders.insert(txn, target_mode);
+                return Ok(AcquireResult::Immediate);
+            }
+
+            match wait {
+                LockWait::NoWait => {
+                    if entry.is_empty() {
+                        map.remove(&table);
+                    }
+                    return Err(Error::LockNotAvailable { table });
+                }
+                LockWait::SkipLocked => {
+                    if entry.is_empty() {
+                        map.remove(&table);
+                    }
+                    return Ok(AcquireResult::Skipped);
+                }
+                LockWait::Wait => {
+                    let node = WaiterNode::new();
+                    entry.enqueue(Waiter {
+                        txn,
+                        mode: target_mode,
+                        upgrade: existing.is_some(),
+                        node: Arc::clone(&node),
+                    });
+                    (node, existing)
+                }
+            }
+        };
+
+        // Check for deadlock over live lock-table state; cancels `node` atomically on cycle.
+        self.detect_deadlock_and_cancel(txn, EntryTarget::Table(table), &node)?;
+
+        match self.wait_on_node(&node, table, deadline, stmt, clock) {
+            Ok(()) => Ok(AcquireResult::AfterWait),
+            Err(e) => {
+                self.cancel_table_waiter(table, txn, &node, prev_mode);
+                Err(e)
+            }
+        }
+    }
+
+    /// Acquires a row lock on `(table, row)` in `mode` for `txn`, first ensuring `txn` holds the
+    /// covering table intent lock (`IS` for `Shared`, `IX` for `Exclusive`).
+    ///
+    /// `prev_table_mode` is the table lock mode `txn` already holds on `table` (if any). If a
+    /// table intent is newly acquired or upgraded for this call and the row lock subsequently
+    /// fails, deadlocks, times out, or skips, the table entry is restored to `prev_table_mode`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire_row(
         &self,
@@ -333,439 +568,336 @@ impl RowLockTable {
         table: TableId,
         row: RowId,
         mode: LockMode,
+        prev_table_mode: Option<TableLockMode>,
         wait: LockWait,
         timeout: Option<Duration>,
         stmt: &SharedResources,
         clock: &dyn Clock,
     ) -> Result<AcquireResult> {
         let deadline = timeout.map(|d| clock.now().saturating_add(d));
+        let intent = TableLockMode::from_row_intent(mode);
+        let need_table_intent = !prev_table_mode.is_some_and(|m| m.covers(intent));
         let mut waited = false;
 
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(Error::Closed);
+        // 1. Acquire covering table intent lock before touching the row shard so table escalation
+        //    (`S`/`X`) conflicts directly on `table_shards` with zero TOCTOU race.
+        if need_table_intent {
+            match self.acquire_table_mode_until(txn, table, intent, wait, deadline, stmt, clock)? {
+                AcquireResult::Immediate => {}
+                AcquireResult::AfterWait => waited = true,
+                AcquireResult::Skipped => return Ok(AcquireResult::Skipped),
             }
-            stmt.check_cancel()?;
+        }
 
-            // 1. If any table-level lock is active, check `table_locks[table]` first.
-            if self.active_table_locks.load(Ordering::Acquire) > 0 {
-                let table_wait_node: Option<Arc<WaiterNode>> = {
-                    let mut tl = engine_lock(&self.table_locks);
-                    if let Some(entry) = tl.get_mut(&table) {
-                        if entry.holders.get(&txn).is_some_and(|&m| m >= mode) {
-                            // Already hold table-level lock at >= mode.
-                            return Ok(if waited {
-                                AcquireResult::AfterWait
-                            } else {
-                                AcquireResult::Immediate
-                            });
-                        }
-                        if entry.conflicts_with_holders(txn, mode)
-                            || entry.blocked_by_waiters(txn, mode)
-                        {
-                            match wait {
-                                LockWait::NoWait => {
-                                    return Err(Error::LockNotAvailable { table });
-                                }
-                                LockWait::SkipLocked => {
-                                    return Ok(AcquireResult::Skipped);
-                                }
-                                LockWait::Wait => {
-                                    let blockers = entry.blockers(txn, mode);
-                                    self.wait_graph.try_add_wait(txn, blockers)?;
-                                    let node = WaiterNode::new();
-                                    entry.waiters.push_back(Waiter {
-                                        txn,
-                                        mode,
-                                        upgrade: false,
-                                        row_waiter: true,
-                                        node: Arc::clone(&node),
-                                    });
-                                    Some(node)
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(node) = table_wait_node {
-                    waited = true;
-                    match self.wait_on_node(&node, table, deadline, stmt, clock) {
-                        Ok(()) => {
-                            // Re-check from the top (another table lock may have arrived or we can
-                            // now acquire the row lock).
-                            continue;
-                        }
-                        Err(e) => {
-                            self.cancel_table_waiter(table, txn, &node);
-                            return Err(e);
-                        }
-                    }
+        // 2. Acquire the row lock in its shard.
+        let row_res =
+            self.acquire_row_only_until(txn, table, row, mode, wait, deadline, stmt, clock);
+        match row_res {
+            Ok(AcquireResult::Immediate) => Ok(if waited {
+                AcquireResult::AfterWait
+            } else {
+                AcquireResult::Immediate
+            }),
+            Ok(AcquireResult::AfterWait) => Ok(AcquireResult::AfterWait),
+            Ok(AcquireResult::Skipped) => {
+                if need_table_intent {
+                    self.restore_table_mode(txn, table, prev_table_mode);
                 }
+                Ok(AcquireResult::Skipped)
             }
-
-            // 2. Acquire the row lock in its shard.
-            let shard = &self.shards[shard_index(table, row)];
-            let row_wait_node: Option<Arc<WaiterNode>> = {
-                let mut map = engine_lock(shard);
-                let entry = map.entry((table, row)).or_default();
-                let existing = entry.holders.get(&txn).copied();
-                if let Some(held) = existing
-                    && held >= mode
-                {
-                    return Ok(if waited {
-                        AcquireResult::AfterWait
-                    } else {
-                        AcquireResult::Immediate
-                    });
+            Err(e) => {
+                if need_table_intent {
+                    self.restore_table_mode(txn, table, prev_table_mode);
                 }
-
-                let conflict =
-                    entry.conflicts_with_holders(txn, mode) || entry.blocked_by_waiters(txn, mode);
-                if !conflict {
-                    entry.holders.insert(txn, mode);
-                    return Ok(if waited {
-                        AcquireResult::AfterWait
-                    } else {
-                        AcquireResult::Immediate
-                    });
-                }
-
-                match wait {
-                    LockWait::NoWait => return Err(Error::LockNotAvailable { table }),
-                    LockWait::SkipLocked => return Ok(AcquireResult::Skipped),
-                    LockWait::Wait => {
-                        let blockers = entry.blockers(txn, mode);
-                        self.wait_graph.try_add_wait(txn, blockers)?;
-                        let node = WaiterNode::new();
-                        let upgrade = existing.is_some();
-                        let waiter = Waiter {
-                            txn,
-                            mode,
-                            upgrade,
-                            row_waiter: false,
-                            node: Arc::clone(&node),
-                        };
-                        if upgrade {
-                            entry.waiters.push_front(waiter);
-                        } else {
-                            entry.waiters.push_back(waiter);
-                        }
-                        Some(node)
-                    }
-                }
-            };
-
-            if let Some(node) = row_wait_node {
-                match self.wait_on_node(&node, table, deadline, stmt, clock) {
-                    Ok(()) => {
-                        // Granted! The releaser already moved `txn` into `entry.holders`.
-                        return Ok(AcquireResult::AfterWait);
-                    }
-                    Err(e) => {
-                        // Remove waiter if not yet granted; if it WAS granted concurrently,
-                        // release it cleanly before returning the timeout/cancel error.
-                        self.cancel_row_waiter(table, row, txn, &node);
-                        return Err(e);
-                    }
-                }
+                Err(e)
             }
         }
     }
 
-    /// Acquires a table-level lock on `table` in `mode` (used when escalating past
-    /// `max_row_locks_per_transaction`, `ADR-0082`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn acquire_table(
+    fn acquire_row_only_until(
         &self,
         txn: TxnId,
         table: TableId,
+        row: RowId,
         mode: LockMode,
         wait: LockWait,
-        timeout: Option<Duration>,
+        deadline: Option<crate::MonoTime>,
         stmt: &SharedResources,
         clock: &dyn Clock,
     ) -> Result<AcquireResult> {
-        let deadline = timeout.map(|d| clock.now().saturating_add(d));
-        let mut waited = false;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        stmt.check_cancel()?;
 
-        // Ensure concurrent row-lock requests observe this table lock / waiter.
-        self.active_table_locks.fetch_add(1, Ordering::AcqRel);
-        let result = loop {
-            if self.closed.load(Ordering::Acquire) {
-                break Err(Error::Closed);
+        let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
+        let (node, prev_mode): (Arc<WaiterNode>, Option<LockMode>) = {
+            let mut map = lock(shard);
+            let entry = map.entry((table, row)).or_default();
+            let existing = entry.holders.get(&txn).copied();
+            if let Some(held) = existing
+                && held.covers(mode)
+            {
+                return Ok(AcquireResult::Immediate);
             }
-            if let Err(e) = stmt.check_cancel() {
-                break Err(e);
+            let target_mode = existing.map_or(mode, |h| h.join(mode));
+            let conflict = entry.conflicts_with_holders(txn, target_mode)
+                || entry.blocked_by_waiters(txn, target_mode);
+            if !conflict {
+                entry.holders.insert(txn, target_mode);
+                return Ok(AcquireResult::Immediate);
             }
 
-            let wait_node: Option<Arc<WaiterNode>> = {
-                let mut tl = engine_lock(&self.table_locks);
-                let entry = tl.entry(table).or_default();
-                let existing = entry.holders.get(&txn).copied();
-                if let Some(held) = existing
-                    && held >= mode
-                {
-                    break Ok(if waited {
-                        AcquireResult::AfterWait
-                    } else {
-                        AcquireResult::Immediate
+            match wait {
+                LockWait::NoWait => {
+                    if entry.is_empty() {
+                        map.remove(&(table, row));
+                    }
+                    return Err(Error::LockNotAvailable { table });
+                }
+                LockWait::SkipLocked => {
+                    if entry.is_empty() {
+                        map.remove(&(table, row));
+                    }
+                    return Ok(AcquireResult::Skipped);
+                }
+                LockWait::Wait => {
+                    let node = WaiterNode::new();
+                    entry.enqueue(Waiter {
+                        txn,
+                        mode: target_mode,
+                        upgrade: existing.is_some(),
+                        node: Arc::clone(&node),
                     });
-                }
-
-                // Check conflicting table holders/waiters AND conflicting row holders across shards.
-                let mut blockers = entry.blockers(txn, mode);
-                let mut row_conflict = false;
-                for shard in self.shards.iter() {
-                    let map = engine_lock(shard);
-                    for (&(t, _), row_entry) in map.iter() {
-                        if t != table {
-                            continue;
-                        }
-                        for (&h, &m) in &row_entry.holders {
-                            if h != txn && !m.compatible(mode) {
-                                row_conflict = true;
-                                if !blockers.contains(&h) {
-                                    blockers.push(h);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let table_conflict =
-                    entry.conflicts_with_holders(txn, mode) || entry.blocked_by_waiters(txn, mode);
-                if !table_conflict && !row_conflict {
-                    entry.holders.insert(txn, mode);
-                    break Ok(if waited {
-                        AcquireResult::AfterWait
-                    } else {
-                        AcquireResult::Immediate
-                    });
-                }
-
-                match wait {
-                    LockWait::NoWait => break Err(Error::LockNotAvailable { table }),
-                    LockWait::SkipLocked => break Ok(AcquireResult::Skipped),
-                    LockWait::Wait => {
-                        if let Err(e) = self.wait_graph.try_add_wait(txn, blockers) {
-                            break Err(e);
-                        }
-                        let node = WaiterNode::new();
-                        let upgrade = existing.is_some();
-                        let waiter = Waiter {
-                            txn,
-                            mode,
-                            upgrade,
-                            // If blocked by row holders, wake as a retryable waiter when row
-                            // holders release so we re-verify across shards.
-                            row_waiter: row_conflict,
-                            node: Arc::clone(&node),
-                        };
-                        if upgrade {
-                            entry.waiters.push_front(waiter);
-                        } else {
-                            entry.waiters.push_back(waiter);
-                        }
-                        Some(node)
-                    }
-                }
-            };
-
-            if let Some(node) = wait_node {
-                waited = true;
-                match self.wait_on_node(&node, table, deadline, stmt, clock) {
-                    Ok(()) => {
-                        // Re-check whether we were granted into `holders` or woken to re-verify
-                        // row holders.
-                        let tl = engine_lock(&self.table_locks);
-                        if tl
-                            .get(&table)
-                            .and_then(|e| e.holders.get(&txn))
-                            .is_some_and(|&m| m >= mode)
-                        {
-                            break Ok(AcquireResult::AfterWait);
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        self.cancel_table_waiter(table, txn, &node);
-                        break Err(e);
-                    }
+                    (node, existing)
                 }
             }
         };
 
-        if !matches!(
-            result,
-            Ok(AcquireResult::Immediate | AcquireResult::AfterWait)
-        ) {
-            self.active_table_locks.fetch_sub(1, Ordering::AcqRel);
-        }
-        result
-    }
+        // Check for deadlock over live lock-table state; cancels `node` atomically on cycle.
+        self.detect_deadlock_and_cancel(txn, EntryTarget::Row(table, row), &node)?;
 
-    /// Releases a single row lock held by `txn` (used when `SKIP LOCKED` detects a newer version
-    /// after acquiring a lock, or when releasing individual row locks after table escalation).
-    pub(crate) fn release_row(&self, txn: TxnId, table: TableId, row: RowId) {
-        {
-            let shard = &self.shards[shard_index(table, row)];
-            let mut map = engine_lock(shard);
-            if let Some(entry) = map.get_mut(&(table, row)) {
-                entry.holders.remove(&txn);
-                entry.grant_ready(&self.wait_graph);
-                if entry.is_empty() {
-                    map.remove(&(table, row));
-                }
-            }
-        }
-        if self.active_table_locks.load(Ordering::Acquire) > 0 {
-            self.wake_table_row_waiters(table);
-        }
-    }
-
-    /// Releases all row locks on `table` held by `txn` (used right after `txn` escalates to a
-    /// table-level lock on `table`).
-    pub(crate) fn release_rows(&self, txn: TxnId, table: TableId, rows: &[RowId]) {
-        for &row in rows {
-            let shard = &self.shards[shard_index(table, row)];
-            let mut map = engine_lock(shard);
-            if let Some(entry) = map.get_mut(&(table, row)) {
-                entry.holders.remove(&txn);
-                entry.grant_ready(&self.wait_graph);
-                if entry.is_empty() {
-                    map.remove(&(table, row));
-                }
-            }
-            if map.is_empty() && map.capacity() > 64 {
-                map.shrink_to(0);
-            }
-        }
-        if self.active_table_locks.load(Ordering::Acquire) > 0 {
-            self.wake_table_row_waiters(table);
-        }
-    }
-
-    /// Releases all row locks and table locks held by `txn` at transaction end (after publish or
-    /// rollback; `ADR-0082`).
-    pub(crate) fn release_all(&self, txn: TxnId, rows: &[(TableId, RowId)], tables: &[TableId]) {
-        self.wait_graph.clear_waiter(txn);
-
-        let mut touched_tables: BTreeSet<TableId> = BTreeSet::new();
-        for &(table, row) in rows {
-            let shard = &self.shards[shard_index(table, row)];
-            let mut map = engine_lock(shard);
-            if let Some(entry) = map.get_mut(&(table, row)) {
-                entry.holders.remove(&txn);
-                entry.grant_ready(&self.wait_graph);
-                if entry.is_empty() {
-                    map.remove(&(table, row));
-                }
-            }
-            if map.is_empty() && map.capacity() > 64 {
-                map.shrink_to(0);
-            }
-            if self.active_table_locks.load(Ordering::Acquire) > 0 {
-                touched_tables.insert(table);
-            }
-        }
-
-        if !tables.is_empty() {
-            let mut tl = engine_lock(&self.table_locks);
-            for &table in tables {
-                if let Some(entry) = tl.get_mut(&table) {
-                    if entry.holders.remove(&txn).is_some() {
-                        self.active_table_locks.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    entry.grant_ready(&self.wait_graph);
-                    if entry.is_empty() {
-                        tl.remove(&table);
-                    }
-                }
-            }
-        }
-
-        for table in touched_tables {
-            self.wake_table_row_waiters(table);
-        }
-    }
-
-    fn wake_table_row_waiters(&self, table: TableId) {
-        let mut tl = engine_lock(&self.table_locks);
-        if let Some(entry) = tl.get_mut(&table) {
-            // Wake any table-escalation waiter that was blocked on row holders so it can re-check.
-            let mut i = 0;
-            while i < entry.waiters.len() {
-                if entry.waiters[i].row_waiter {
-                    let w = entry.waiters.remove(i).expect("index valid");
-                    self.wait_graph.clear_waiter(w.txn);
-                    w.node.mark_granted();
-                } else {
-                    i += 1;
-                }
-            }
-            if entry.is_empty() {
-                tl.remove(&table);
+        match self.wait_on_node(&node, table, deadline, stmt, clock) {
+            Ok(()) => Ok(AcquireResult::AfterWait),
+            Err(e) => {
+                self.cancel_row_waiter(table, row, txn, &node, prev_mode);
+                Err(e)
             }
         }
     }
 
-    fn cancel_row_waiter(&self, table: TableId, row: RowId, txn: TxnId, node: &Arc<WaiterNode>) {
-        let shard = &self.shards[shard_index(table, row)];
-        let mut map = engine_lock(shard);
-        self.wait_graph.clear_waiter(txn);
-        if let Some(entry) = map.get_mut(&(table, row)) {
-            let was_queued = if let Some(pos) = entry
-                .waiters
-                .iter()
-                .position(|w| Arc::ptr_eq(&w.node, node))
-            {
-                entry.waiters.remove(pos);
-                true
-            } else {
-                false
-            };
-            if !was_queued {
-                // Concurrently granted just as we timed out / cancelled: release the lock we got.
-                // (If it was an upgrade, downgrade back to Shared? Only if it was an upgrade;
-                // for simplicity, if caller fails the statement, the transaction either aborts or
-                // releases on rollback — removing only if not previously held.)
-                let granted = engine_lock(&node.state).granted;
-                if granted {
+    /// Restores `txn`'s table lock on `table` to `mode` (`None` removes `txn` from `holders`),
+    /// waking any waiters now unblocked.
+    pub(crate) fn restore_table_mode(
+        &self,
+        txn: TxnId,
+        table: TableId,
+        mode: Option<TableLockMode>,
+    ) {
+        let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
+        let mut map = lock(shard);
+        if let Some(entry) = map.get_mut(&table) {
+            match mode {
+                Some(m) => {
+                    entry.holders.insert(txn, m);
+                }
+                None => {
                     entry.holders.remove(&txn);
                 }
             }
-            entry.grant_ready(&self.wait_graph);
+            entry.grant_ready();
+            if entry.is_empty() {
+                map.remove(&table);
+            }
+        }
+    }
+
+    /// Releases a single row lock held by `txn` (used when `SKIP LOCKED` detects a newer version
+    /// after acquiring a lock or on reservation failure).
+    pub(crate) fn release_row(&self, txn: TxnId, table: TableId, row: RowId) {
+        let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
+        let mut map = lock(shard);
+        if let Some(entry) = map.get_mut(&(table, row)) {
+            entry.holders.remove(&txn);
+            entry.grant_ready();
             if entry.is_empty() {
                 map.remove(&(table, row));
             }
         }
     }
 
-    fn cancel_table_waiter(&self, table: TableId, txn: TxnId, node: &Arc<WaiterNode>) {
-        let mut tl = engine_lock(&self.table_locks);
-        self.wait_graph.clear_waiter(txn);
-        if let Some(entry) = tl.get_mut(&table) {
-            let was_queued = if let Some(pos) = entry
-                .waiters
-                .iter()
-                .position(|w| Arc::ptr_eq(&w.node, node))
-            {
-                entry.waiters.remove(pos);
-                true
-            } else {
-                false
-            };
-            if !was_queued && engine_lock(&node.state).granted {
+    /// Releases all individual row locks on `table` held by `txn` (used right after `txn`
+    /// escalates to a table-level `S`/`X` lock on `table`).
+    pub(crate) fn release_rows(&self, txn: TxnId, table: TableId, rows: &[RowId]) {
+        for &row in rows {
+            let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
+            let mut map = lock(shard);
+            if let Some(entry) = map.get_mut(&(table, row)) {
                 entry.holders.remove(&txn);
+                entry.grant_ready();
+                if entry.is_empty() {
+                    map.remove(&(table, row));
+                }
             }
-            entry.grant_ready(&self.wait_graph);
+            if map.is_empty() && map.capacity() > 64 {
+                map.shrink_to(0);
+            }
+        }
+    }
+
+    /// Releases all row locks and table locks (intent and escalated) held by `txn` at
+    /// transaction end (after publish or rollback; `ADR-0082`).
+    pub(crate) fn release_all(&self, txn: TxnId, rows: &[(TableId, RowId)], tables: &[TableId]) {
+        for &(table, row) in rows {
+            let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
+            let mut map = lock(shard);
+            if let Some(entry) = map.get_mut(&(table, row)) {
+                entry.holders.remove(&txn);
+                entry.grant_ready();
+                if entry.is_empty() {
+                    map.remove(&(table, row));
+                }
+            }
+            if map.is_empty() && map.capacity() > 64 {
+                map.shrink_to(0);
+            }
+        }
+
+        for &table in tables {
+            let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
+            let mut map = lock(shard);
+            if let Some(entry) = map.get_mut(&table) {
+                entry.holders.remove(&txn);
+                entry.grant_ready();
+                if entry.is_empty() {
+                    map.remove(&table);
+                }
+            }
+            if map.is_empty() && map.capacity() > 64 {
+                map.shrink_to(0);
+            }
+        }
+    }
+
+    /// On-demand deadlock DFS directly over live `(holders, waiters)` across all shards.
+    ///
+    /// Locks `table_shards[0..T]` then `row_shards[0..R]` in strict ascending order. If `node`
+    /// is still queued and `txn` lies on a wait-for cycle, removes `node` and runs `grant_ready()`
+    /// *before* releasing the shard locks so at most one transaction aborts per cycle.
+    fn detect_deadlock_and_cancel(
+        &self,
+        txn: TxnId,
+        target: EntryTarget,
+        node: &Arc<WaiterNode>,
+    ) -> Result<()> {
+        let mut table_guards: Vec<_> = self.table_shards.iter().map(lock).collect();
+        let mut row_guards: Vec<_> = self.row_shards.iter().map(lock).collect();
+
+        // Confirm our waiter is still queued (another thread may have granted it concurrently).
+        let still_queued = match target {
+            EntryTarget::Table(t) => {
+                let idx = table_shard_index(t, self.table_shards.len());
+                table_guards[idx]
+                    .get(&t)
+                    .is_some_and(|e| e.waiters.iter().any(|w| Arc::ptr_eq(&w.node, node)))
+            }
+            EntryTarget::Row(t, r) => {
+                let idx = row_shard_index(t, r, self.row_shards.len());
+                row_guards[idx]
+                    .get(&(t, r))
+                    .is_some_and(|e| e.waiters.iter().any(|w| Arc::ptr_eq(&w.node, node)))
+            }
+        };
+        if !still_queued {
+            return Ok(());
+        }
+
+        let mut adj: HashMap<TxnId, Vec<TxnId>> = HashMap::new();
+        for g in &table_guards {
+            for entry in g.values() {
+                entry.collect_wait_edges(&mut adj);
+            }
+        }
+        for g in &row_guards {
+            for entry in g.values() {
+                entry.collect_wait_edges(&mut adj);
+            }
+        }
+
+        if !has_cycle_to(&adj, txn) {
+            return Ok(());
+        }
+
+        // Remove our waiter atomically under the shard locks before returning DeadlockDetected.
+        match target {
+            EntryTarget::Table(t) => {
+                let idx = table_shard_index(t, self.table_shards.len());
+                if let Some(entry) = table_guards[idx].get_mut(&t) {
+                    if let Some(pos) = entry
+                        .waiters
+                        .iter()
+                        .position(|w| Arc::ptr_eq(&w.node, node))
+                    {
+                        entry.waiters.remove(pos);
+                    }
+                    entry.grant_ready();
+                    if entry.is_empty() {
+                        table_guards[idx].remove(&t);
+                    }
+                }
+            }
+            EntryTarget::Row(t, r) => {
+                let idx = row_shard_index(t, r, self.row_shards.len());
+                if let Some(entry) = row_guards[idx].get_mut(&(t, r)) {
+                    if let Some(pos) = entry
+                        .waiters
+                        .iter()
+                        .position(|w| Arc::ptr_eq(&w.node, node))
+                    {
+                        entry.waiters.remove(pos);
+                    }
+                    entry.grant_ready();
+                    if entry.is_empty() {
+                        row_guards[idx].remove(&(t, r));
+                    }
+                }
+            }
+        }
+        Err(Error::DeadlockDetected)
+    }
+
+    fn cancel_row_waiter(
+        &self,
+        table: TableId,
+        row: RowId,
+        txn: TxnId,
+        node: &Arc<WaiterNode>,
+        prev_mode: Option<LockMode>,
+    ) {
+        let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
+        let mut map = lock(shard);
+        if let Some(entry) = map.get_mut(&(table, row)) {
+            entry.cancel_waiter(txn, node, prev_mode);
             if entry.is_empty() {
-                tl.remove(&table);
+                map.remove(&(table, row));
+            }
+        }
+    }
+
+    fn cancel_table_waiter(
+        &self,
+        table: TableId,
+        txn: TxnId,
+        node: &Arc<WaiterNode>,
+        prev_mode: Option<TableLockMode>,
+    ) {
+        let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
+        let mut map = lock(shard);
+        if let Some(entry) = map.get_mut(&table) {
+            entry.cancel_waiter(txn, node, prev_mode);
+            if entry.is_empty() {
+                map.remove(&table);
             }
         }
     }
@@ -781,12 +913,12 @@ impl RowLockTable {
     ) -> Result<()> {
         // Register a wake hook on the clock so `SimClock::advance` wakes this waiter immediately.
         let wake_node = Arc::clone(node);
-        let clock_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let clock_wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
             wake_node.notify();
         });
-        clock.on_advance(Arc::downgrade(&clock_wake));
+        clock.on_advance(std::sync::Arc::downgrade(&clock_wake));
 
-        let mut guard = engine_lock(&node.state);
+        let mut guard = lock(&node.state);
         loop {
             if guard.granted {
                 return Ok(());
@@ -808,7 +940,7 @@ impl RowLockTable {
             // (`WaiterNode::notify`), which locks `node.state`; release `guard` across the call.
             drop(guard);
             let wait_slice = clock.before_wait(slice);
-            guard = engine_lock(&node.state);
+            guard = lock(&node.state);
             if wait_slice.is_zero()
                 || guard.granted
                 || guard.closed
@@ -817,13 +949,53 @@ impl RowLockTable {
             {
                 continue;
             }
-            let (next_guard, _) = node
-                .cv
-                .wait_timeout(guard, wait_slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
+            #[cfg(loom)]
+            {
+                // Under Loom, block cleanly on `wait` (woken by `mark_granted`, `mark_closed`,
+                // or `clock_wake`) instead of polling `wait_timeout`.
+                guard = node
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            #[cfg(not(loom))]
+            {
+                let (next_guard, _) = node
+                    .cv
+                    .wait_timeout(guard, wait_slice)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
         }
     }
+}
+
+/// Iterative DFS checking whether `target` can reach itself via >= 1 directed edges in `adj`.
+fn has_cycle_to(adj: &HashMap<TxnId, Vec<TxnId>>, target: TxnId) -> bool {
+    let Some(starts) = adj.get(&target) else {
+        return false;
+    };
+    let mut visited: HashSet<TxnId> = HashSet::new();
+    let mut stack: Vec<TxnId> = starts.clone();
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(nexts) = adj.get(&cur) {
+            for &n in nexts {
+                if n == target {
+                    return true;
+                }
+                if !visited.contains(&n) {
+                    stack.push(n);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Per-transaction row and table lock tracking (`ADR-0082`).
@@ -833,13 +1005,16 @@ impl RowLockTable {
 #[derive(Debug)]
 pub(crate) struct TxnLocks {
     txn: TxnId,
-    lock_table: Arc<RowLockTable>,
+    lock_table: std::sync::Arc<RowLockTable>,
     /// Row locks held by this transaction: `(table, row) -> mode`.
     rows: HashMap<(TableId, RowId), LockMode>,
     /// Per-table list of row IDs locked by this transaction (for O(k) escalation cleanup).
     per_table: HashMap<TableId, Vec<RowId>>,
-    /// Escalated table-level locks held by this transaction.
-    tables: HashMap<TableId, LockMode>,
+    /// Per-table count of `Exclusive` row locks held by this transaction (so escalating to table
+    /// lock or removing a skipped row knows in O(1) whether `IntentExclusive` is still needed).
+    exclusive_rows: HashMap<TableId, usize>,
+    /// Table-level locks held by this transaction (`IS`, `IX`, `S`, or `X`).
+    tables: HashMap<TableId, TableLockMode>,
     /// Memory reservations charged for row locks against statements' `SharedResources`,
     /// released on escalation or transaction end.
     reserved: Vec<(SharedResources, usize)>,
@@ -852,12 +1027,13 @@ impl Drop for TxnLocks {
 }
 
 impl TxnLocks {
-    pub(crate) fn new(txn: TxnId, lock_table: Arc<RowLockTable>) -> Self {
+    pub(crate) fn new(txn: TxnId, lock_table: std::sync::Arc<RowLockTable>) -> Self {
         Self {
             txn,
             lock_table,
             rows: HashMap::new(),
             per_table: HashMap::new(),
+            exclusive_rows: HashMap::new(),
             tables: HashMap::new(),
             reserved: Vec::new(),
         }
@@ -867,7 +1043,7 @@ impl TxnLocks {
         self.rows.is_empty() && self.tables.is_empty()
     }
 
-    pub(crate) fn table_mode(&self, table: TableId) -> Option<LockMode> {
+    pub(crate) fn table_mode(&self, table: TableId) -> Option<TableLockMode> {
         self.tables.get(&table).copied()
     }
 
@@ -879,6 +1055,10 @@ impl TxnLocks {
         self.per_table.get(&table).map_or(0, Vec::len)
     }
 
+    pub(crate) fn has_exclusive_row(&self, table: TableId) -> bool {
+        self.exclusive_rows.get(&table).copied().unwrap_or(0) > 0
+    }
+
     pub(crate) fn record_row(
         &mut self,
         table: TableId,
@@ -886,13 +1066,30 @@ impl TxnLocks {
         mode: LockMode,
         stmt: &SharedResources,
     ) -> Result<()> {
+        let intent = TableLockMode::from_row_intent(mode);
         if let Some(prev) = self.rows.get_mut(&(table, row)) {
-            *prev = prev.max_mode(mode);
+            let old = *prev;
+            let new = old.max_mode(mode);
+            *prev = new;
+            if old == LockMode::Shared && new == LockMode::Exclusive {
+                *self.exclusive_rows.entry(table).or_insert(0) += 1;
+            }
+            self.tables
+                .entry(table)
+                .and_modify(|m| *m = m.join(intent))
+                .or_insert(intent);
             return Ok(());
         }
         stmt.reserve(ROW_LOCK_ENTRY_BYTES)?;
         self.rows.insert((table, row), mode);
         self.per_table.entry(table).or_default().push(row);
+        if mode == LockMode::Exclusive {
+            *self.exclusive_rows.entry(table).or_insert(0) += 1;
+        }
+        self.tables
+            .entry(table)
+            .and_modify(|m| *m = m.join(intent))
+            .or_insert(intent);
         if let Some(last) = self.reserved.last_mut()
             && last.0.same_as(stmt)
         {
@@ -903,29 +1100,71 @@ impl TxnLocks {
         Ok(())
     }
 
-    pub(crate) fn remove_row(&mut self, table: TableId, row: RowId) {
-        if self.rows.remove(&(table, row)).is_some() {
-            if let Some(list) = self.per_table.get_mut(&table)
-                && let Some(pos) = list.iter().rposition(|&r| r == row)
-            {
-                list.swap_remove(pos);
-            }
-            if let Some(last) = self.reserved.last_mut()
-                && last.1 >= ROW_LOCK_ENTRY_BYTES
-            {
-                last.0.release(ROW_LOCK_ENTRY_BYTES);
-                last.1 -= ROW_LOCK_ENTRY_BYTES;
+    /// Removes a newly acquired row lock from local tracking and returns `Some(new_table_mode)`
+    /// if the table's intent lock in `RowLockTable` should be updated/released accordingly.
+    pub(crate) fn remove_row(
+        &mut self,
+        table: TableId,
+        row: RowId,
+    ) -> Option<Option<TableLockMode>> {
+        let old = self.rows.remove(&(table, row))?;
+        if old == LockMode::Exclusive
+            && let Some(cnt) = self.exclusive_rows.get_mut(&table)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.exclusive_rows.remove(&table);
             }
         }
+        if let Some(list) = self.per_table.get_mut(&table) {
+            if let Some(pos) = list.iter().rposition(|&r| r == row) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.per_table.remove(&table);
+            }
+        }
+        self.release_reserved_bytes(ROW_LOCK_ENTRY_BYTES);
+        // Only adjust non-escalated intent locks (`IS`/`IX`); escalated `S`/`X` stay intact.
+        let cur_table = self.tables.get(&table).copied();
+        if let Some(tm) = cur_table
+            && !tm.is_escalated()
+        {
+            let desired = if self.table_row_count(table) == 0 {
+                None
+            } else if self.has_exclusive_row(table) {
+                Some(TableLockMode::IntentExclusive)
+            } else {
+                Some(TableLockMode::IntentShared)
+            };
+            if desired != Some(tm) {
+                match desired {
+                    Some(m) => {
+                        self.tables.insert(table, m);
+                    }
+                    None => {
+                        self.tables.remove(&table);
+                    }
+                }
+                return Some(desired);
+            }
+        }
+        None
     }
 
-    /// Records an escalated table lock and returns the individual row IDs on `table` to release
-    /// from the global lock table.
-    pub(crate) fn record_table_escalation(&mut self, table: TableId, mode: LockMode) -> Vec<RowId> {
+    /// Records an escalated table lock (`Shared` or `Exclusive`) and returns the individual row
+    /// IDs on `table` to release from the global lock table.
+    pub(crate) fn record_table_escalation(
+        &mut self,
+        table: TableId,
+        mode: TableLockMode,
+    ) -> Vec<RowId> {
+        debug_assert!(mode.is_escalated());
         self.tables
             .entry(table)
-            .and_modify(|m| *m = m.max_mode(mode))
+            .and_modify(|m| *m = m.join(mode))
             .or_insert(mode);
+        self.exclusive_rows.remove(&table);
         let rows = self.per_table.remove(&table).unwrap_or_default();
         let freed_bytes = rows.len().saturating_mul(ROW_LOCK_ENTRY_BYTES);
         for &r in &rows {
@@ -963,6 +1202,7 @@ impl TxnLocks {
             self.lock_table.release_all(self.txn, &rows, &tables);
             self.rows.clear();
             self.per_table.clear();
+            self.exclusive_rows.clear();
             self.tables.clear();
         }
         for (stmt, bytes) in self.reserved.drain(..) {
@@ -972,3 +1212,7 @@ impl TxnLocks {
         }
     }
 }
+
+#[cfg(all(test, loom))]
+#[path = "lock_table_loom.rs"]
+mod loom_tests;

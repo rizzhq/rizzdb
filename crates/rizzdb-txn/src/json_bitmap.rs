@@ -2436,10 +2436,10 @@ impl crate::Txn<'_> {
             map.insert(id.sequence, val);
             Ok(())
         };
-        if let Some(spilled) = &self.spilled
+        if let Some(spilled) = &self.state.spilled
             && spilled.has_table(table)
         {
-            let mut iter = spilled.merged_iter(&self.writes)?;
+            let mut iter = spilled.merged_iter(&self.state.writes)?;
             while let Some((wt, id, op)) = iter.next_entry()? {
                 if wt < table {
                     continue;
@@ -2451,6 +2451,7 @@ impl crate::Txn<'_> {
             }
         } else {
             for ((_, id), op) in self
+                .state
                 .writes
                 .range((table, RowId::new(0))..)
                 .take_while(|((t, _), _)| *t == table)

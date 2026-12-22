@@ -80,13 +80,14 @@ impl<'e> Txn<'e> {
         keys: &[Option<Key>],
         read_ts: Timestamp,
     ) -> Option<(TableId, ConflictTarget)> {
-        for ((t, id), op) in &self.writes {
+        for ((t, id), op) in &self.state.writes {
             let rewrites = op.rewrites();
             if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
                 return Some((*t, ConflictTarget::Row(*id)));
             }
         }
         let inserted: BTreeSet<(TableId, &Key)> = self
+            .state
             .writes
             .iter()
             .zip(keys)
@@ -116,6 +117,7 @@ impl<'e> Txn<'e> {
         let _cross_check = rizzdb_sync::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
         let authorities: BTreeMap<TableId, Arc<Table>> = self
+            .state
             .writes
             .keys()
             .map(|(t, _)| (*t, self.authority_of(*t)))
@@ -124,7 +126,7 @@ impl<'e> Txn<'e> {
             p0: Some(None),
             reclaimed: None,
         };
-        for ((t, id), op) in &self.writes {
+        for ((t, id), op) in &self.state.writes {
             if op.rewrites() {
                 // A read error cannot answer the reclaimed check (the commit itself does not
                 // depend on it).
@@ -148,6 +150,7 @@ impl<'e> Txn<'e> {
             }
         }
         let inserted: BTreeSet<(TableId, &Key)> = self
+            .state
             .writes
             .iter()
             .zip(keys)
@@ -202,7 +205,7 @@ impl<'e> Txn<'e> {
             return (Err(e), None);
         }
         if self.kind == TxnKind::ReadOnly {
-            debug_assert!(self.writes.is_empty());
+            debug_assert!(self.state.writes.is_empty());
             return (Ok(None), None);
         }
         if self.has_staged_ddl() {
@@ -212,7 +215,7 @@ impl<'e> Txn<'e> {
             // ADR-0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
         }
-        if self.spilled.is_some() || self.writes_bytes > rizzdb_log::wal::MAX_RECORD {
+        if self.state.spilled.is_some() || self.state.writes_bytes > rizzdb_log::wal::MAX_RECORD {
             return self.commit_chunked();
         }
         if let Err(e) = self.finish_staged_blobs() {
@@ -246,7 +249,7 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let mut staged_blobs = self.staged_blobs.take();
+        let mut staged_blobs = self.state.staged_blobs.take();
         let mut section = loop {
             let section = match crate::commit_fence::CommitFence::enter_txn(&self.engine) {
                 Ok(section) => section,
@@ -366,7 +369,7 @@ impl<'e> Txn<'e> {
     /// with a new transaction.
     fn prepare(&self) -> Result<Prepared> {
         self.enter()?;
-        let ids: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+        let ids: BTreeSet<TableId> = self.state.writes.keys().map(|(t, _)| *t).collect();
         let mut tables = Vec::with_capacity(ids.len());
         for t in ids {
             let table = self.authority_of(t);
@@ -378,7 +381,8 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let keys: Vec<Option<Key>> = {
             let store = &*self.catalog;
-            self.writes
+            self.state
+                .writes
                 .iter()
                 .map(|((t, _), op)| match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
@@ -394,6 +398,7 @@ impl<'e> Txn<'e> {
                 .collect()
         };
         let mutations: Vec<RowMutation> = self
+            .state
             .writes
             .iter()
             .map(|((t, id), op)| RowMutation {
@@ -415,6 +420,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         let prevs = self
+            .state
             .writes
             .values()
             .zip(&keys)
@@ -431,6 +437,7 @@ impl<'e> Txn<'e> {
         // A patch's after-image goes to the publish step (`Applied::row`), built
         // here, outside the commit section.
         let images: Vec<Option<Row>> = self
+            .state
             .writes
             .values()
             .map(|op| match op {
@@ -442,9 +449,9 @@ impl<'e> Txn<'e> {
         // secondary ordered indexes), from recorded old entries and its after-image; no read.
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
-        let mut deltas = Vec::with_capacity(self.writes.len());
+        let mut deltas = Vec::with_capacity(self.state.writes.len());
         let skip_tombstones = self.engine.config.test_skip_index_tombstones();
-        for ((t, id), op) in &self.writes {
+        for ((t, id), op) in &self.state.writes {
             let def = self.def_of(*t)?;
             if !ordered.contains_key(t) {
                 ordered.insert(*t, self.ordered_of(*t)?);
@@ -456,7 +463,7 @@ impl<'e> Txn<'e> {
                 op,
                 def,
                 ixs,
-                &self.indexes,
+                &self.state.indexes,
                 Some(self.engine.blob_reader.as_ref()),
                 Some(&mut tuples),
                 skip_tombstones,
@@ -490,12 +497,12 @@ impl<'e> Txn<'e> {
         let mut bitmap_deltas = crate::bitmap_segments::PreparedBitmapCommit::default();
         let mut fts_deltas = crate::fts::PreparedFtsCommit::default();
         let mut jbm_deltas = crate::json_bitmap::PreparedJsonCommit::default();
-        if self.writes.is_empty() {
+        if self.state.writes.is_empty() {
             return Ok((bitmap_deltas, fts_deltas, jbm_deltas));
         }
 
-        // `self.writes` is keyed by `(TableId, RowId)`, so entries for each table are contiguous.
-        let mut iter = self.writes.iter().peekable();
+        // `self.state.writes` is keyed by `(TableId, RowId)`, so entries for each table are contiguous.
+        let mut iter = self.state.writes.iter().peekable();
         while let Some(&(&(table_id, _), _)) = iter.peek() {
             let bm_ixs = self.engine.bitmap_segments.indexes_of_table(table_id);
             let fts_ixs = self.engine.fts.indexes_of(table_id);
@@ -574,7 +581,7 @@ impl<'e> Txn<'e> {
                         WriteOp::Insert(_) | WriteOp::Cancelled => {}
                         WriteOp::Update(..) => need_old.push(rid),
                         WriteOp::Delete(..) => {
-                            if let Some(row) = self.delete_preimages.get(&(table_id, rid)) {
+                            if let Some(row) = self.state.delete_preimages.get(&(table_id, rid)) {
                                 let mut vals = Vec::with_capacity(proj_cols.len());
                                 for &c in &proj_cols {
                                     vals.push(
@@ -733,7 +740,7 @@ impl<'e> Txn<'e> {
             keys.len(),
             tuples.taken.len(),
             tuples.freed.len(),
-            self.key_refs.len(),
+            self.state.key_refs.len(),
         );
         let budget = pressure_scaled_prune_budget(engine, recorded);
         let live_res = prune_then_check_liveness(
@@ -762,7 +769,7 @@ impl<'e> Txn<'e> {
             if self
                 .find_conflict(&section.conflicts, keys, trace.visible)
                 .is_some()
-                || self.writes.keys().any(|(t, _)| {
+                || self.state.writes.keys().any(|(t, _)| {
                     section
                         .conflicts
                         .table_bulk_loaded_after(*t, self.snapshot.read_ts)
@@ -799,7 +806,7 @@ impl<'e> Txn<'e> {
         }
         // ADR-0017 & ADR-0090: symmetric cross-table key-existence coordination.
         // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
-        for (table, index, key) in &self.key_refs {
+        for (table, index, key) in &self.state.key_refs {
             if section
                 .conflicts
                 .index_freed_after(*table, *index, key, self.snapshot.read_ts)
@@ -848,13 +855,14 @@ impl<'e> Txn<'e> {
                 // Every written table — including delete-only transactions — must still exist in
                 // the latest catalog, and puts must match its shape before checking ordered index
                 // versions (matching the normative model order; ADR-0020, ADR-0029 decision 5).
-                let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+                let written: BTreeSet<TableId> =
+                    self.state.writes.keys().map(|(t, _)| *t).collect();
                 for &t in &written {
                     let _ = store.catalog.table_def(latest, t)?;
                 }
                 let mut last = None;
                 // Deletes carry no row, so only puts are exposed to a slot-count change.
-                for (&(t, _), op) in &self.writes {
+                for (&(t, _), op) in &self.state.writes {
                     if last == Some(t) || matches!(op, WriteOp::Delete(..)) {
                         continue;
                     }
@@ -875,7 +883,7 @@ impl<'e> Txn<'e> {
                 }
                 // Referenced parent tables must also remain live (catching concurrent DROP or
                 // TRUNCATE of a parent table, or DROP INDEX of a referenced unique index).
-                for (t, index, _) in &self.key_refs {
+                for (t, index, _) in &self.state.key_refs {
                     let def = store.catalog.table_def(latest, *t)?;
                     if def.primary_key_index != Some(*index)
                         && store.catalog.index_version(latest, *t)
@@ -888,7 +896,7 @@ impl<'e> Txn<'e> {
                 }
             }
             if !section.staged_unique_building.is_empty() {
-                for &(t, _) in self.writes.keys() {
+                for &(t, _) in self.state.writes.keys() {
                     if section.staged_unique_building.contains_key(&t) {
                         return Err(Error::SchemaChanged { table: t });
                     }
@@ -908,7 +916,7 @@ impl<'e> Txn<'e> {
                 .find(|h| h.id == t.table)
                 .expect("a written table has a handle");
             if table.sink.index_complete(t.index)
-                && !self.indexes.probed_complete(t.table, t.row, t.index)
+                && !self.state.indexes.probed_complete(t.table, t.row, t.index)
             {
                 return Err(Error::SchemaChanged { table: t.table });
             }
@@ -989,13 +997,13 @@ impl<'e> Txn<'e> {
         section.mark_wal();
         section.conflicts.record_with_refs(
             commit_ts,
-            self.writes.keys().copied(),
+            self.state.writes.keys().copied(),
             tuples
                 .taken
                 .into_iter()
                 .map(|t| (t.table, t.index, t.prefix)),
             tuples.freed,
-            self.key_refs.iter().cloned(),
+            self.state.key_refs.iter().cloned(),
         );
         engine
             .lsm_env
@@ -1058,8 +1066,8 @@ impl<'e> Txn<'e> {
         }
 
         // Collect touched tables from both in-memory and spilled write sets.
-        let mut ids: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
-        if let Some(spilled) = &self.spilled {
+        let mut ids: BTreeSet<TableId> = self.state.writes.keys().map(|(t, _)| *t).collect();
+        if let Some(spilled) = &self.state.spilled {
             ids.extend(spilled.tables().iter().copied());
         }
 
@@ -1162,7 +1170,7 @@ impl<'e> Txn<'e> {
                 &op,
                 def,
                 ixs,
-                &self.indexes,
+                &self.state.indexes,
                 engine.blob_reader.as_ref(),
             ) {
                 append_err = Some(e);
@@ -1194,15 +1202,15 @@ impl<'e> Txn<'e> {
                 .and_modify(|s| *s = (*s).max(next_seq))
                 .or_insert(next_seq);
             let (m, _, _, _) =
-                build_chunk_mutation(t, id, op, def, &[], &self.indexes, None, false)
+                build_chunk_mutation(t, id, op, def, &[], &self.state.indexes, None, false)
                     .expect("build_deltas=false never reads blobs");
             chunk_mutations.push(m);
             chunk_bytes = chunk_bytes.saturating_add(est);
             true
         };
 
-        if let Some(spilled) = &self.spilled {
-            match spilled.merged_iter(&self.writes) {
+        if let Some(spilled) = &self.state.spilled {
+            match spilled.merged_iter(&self.state.writes) {
                 Ok(mut iter) => loop {
                     match iter.next_entry() {
                         Ok(Some((t, id, op))) => {
@@ -1220,7 +1228,7 @@ impl<'e> Txn<'e> {
                 Err(e) => append_err = Some(e),
             }
         } else {
-            for (&(t, id), op) in &self.writes {
+            for (&(t, id), op) in &self.state.writes {
                 if !feed_entry(t, id, op.clone()) {
                     break;
                 }
@@ -1263,11 +1271,11 @@ impl<'e> Txn<'e> {
             Vec::new()
         };
 
-        for (t, idx, k) in &self.key_refs {
+        for (t, idx, k) in &self.state.key_refs {
             conflict_summary.note_key_ref(*t, *idx, k.clone());
         }
         conflict_summary.finalize_bytes();
-        let unprobed_unique = self.indexes.unprobed_unique_indexes();
+        let unprobed_unique = self.state.indexes.unprobed_unique_indexes();
         let prepared_at = now();
 
         // Sequence step: enter commit section, validate, append `KIND_TXN_COMMIT`, and queue.
@@ -1296,7 +1304,7 @@ impl<'e> Txn<'e> {
             (Err(err), Some(trace))
         };
 
-        let budget = pressure_scaled_prune_budget(engine, self.key_refs.len());
+        let budget = pressure_scaled_prune_budget(engine, self.state.key_refs.len());
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
@@ -1318,7 +1326,7 @@ impl<'e> Txn<'e> {
             return abort_and_return(section, wal_hold, Error::WriteConflict { table, target });
         }
 
-        for (table, index, key) in &self.key_refs {
+        for (table, index, key) in &self.state.key_refs {
             if section
                 .conflicts
                 .index_freed_after(*table, *index, key, self.snapshot.read_ts)
@@ -1381,7 +1389,7 @@ impl<'e> Txn<'e> {
                 }
                 // Referenced parent tables must remain live and keep their referenced unique
                 // index version (matching `validate_and_assign`).
-                for (t, index, _) in &self.key_refs {
+                for (t, index, _) in &self.state.key_refs {
                     let def = match store.catalog.table_def(latest, *t) {
                         Ok(d) => d,
                         Err(e) => return abort_and_return(section, wal_hold, e),
@@ -1449,7 +1457,7 @@ impl<'e> Txn<'e> {
             .append_txn_commit(&txn_commit, &max_seqs_slice)
         {
             Ok(()) => {
-                if let Some(staged) = self.staged_blobs.as_mut() {
+                if let Some(staged) = self.state.staged_blobs.as_mut() {
                     staged.mark_handed_off();
                     engine.blobs.record_committed(staged.entries_at(commit_ts));
                 }
@@ -1464,7 +1472,7 @@ impl<'e> Txn<'e> {
                 return (Err(Error::Poisoned), Some(trace));
             }
             Err(Error::CommitOutcomeUnknown) => {
-                if let Some(staged) = self.staged_blobs.as_mut() {
+                if let Some(staged) = self.state.staged_blobs.as_mut() {
                     staged.mark_handed_off();
                 }
                 engine.poison();
@@ -1524,9 +1532,9 @@ impl<'e> Txn<'e> {
                 commit_ts,
                 txn_id: self.txn_id,
                 catalog_version,
-                spilled: self.spilled.take(),
-                writes: std::mem::take(&mut self.writes),
-                indexes: std::mem::take(&mut self.indexes),
+                spilled: self.state.spilled.take(),
+                writes: std::mem::take(&mut self.state.writes),
+                indexes: std::mem::take(&mut self.state.indexes),
                 defs,
                 ordered_ixs,
                 wal_hold: Some(wal_hold),
@@ -1556,7 +1564,7 @@ impl<'e> Txn<'e> {
                 });
         }
         self.release_row_locks();
-        self.write_mem_guard.clear();
+        self.state.write_mem_guard.clear();
         drop(self.pin);
         if visible {
             engine.reconcile_memory_budget();

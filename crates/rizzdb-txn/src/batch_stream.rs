@@ -217,6 +217,7 @@ impl<'t> BatchStream<'t> {
         cursor: Box<dyn ChunkedRead + 't>,
     ) -> Self {
         let own = txn
+            .state
             .writes
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
