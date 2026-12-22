@@ -436,6 +436,20 @@ impl TxnIndexes {
         self.probe_flag(table, row, index).unwrap_or(false)
     }
 
+    /// Returns all `(table, index)` pairs for which at least one buffered write took a
+    /// secondary unique-index tuple without a complete probe (`ADR-0030` decision 4).
+    pub fn unprobed_unique_indexes(&self) -> std::collections::BTreeSet<(TableId, IndexId)> {
+        let mut out = std::collections::BTreeSet::new();
+        for (&(table, _row), probes) in &self.probes {
+            for &(index, complete) in probes {
+                if !complete {
+                    out.insert((table, index));
+                }
+            }
+        }
+        out
+    }
+
     /// The recorded probe of `(table, row)`'s write on `index`, if one ran.
     pub fn probe_flag(&self, table: TableId, row: RowId, index: IndexId) -> Option<bool> {
         self.probes

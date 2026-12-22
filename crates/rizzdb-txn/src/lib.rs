@@ -1278,8 +1278,54 @@ impl EngineInner {
         // 3. Re-acquire the commit section (without `bulk_gate` so a concurrent
         //    `commit_section_under_bulk_gate` waiting on `chunked_publish` cannot deadlock) to
         //    update sync representations, subscriptions, and atomically publish `visible_ts`.
-        let Some(mut section) = self.lock_section_mode(false) else {
-            return;
+        //    Re-check `has_unprepared_indexes` under `CommitGuard` (matching `commit_traced`):
+        //    if a background derived-index build attached an index after Step 0, drop the section
+        //    and re-prepare against `commit_ts - 1` before publishing.
+        let written_ids: std::collections::BTreeSet<TableId> =
+            tables.iter().map(|t| t.id).collect();
+        let (mut section, bitmap_deltas, jbm_deltas, fts_deltas) = {
+            let mut bitmap_deltas = bitmap_deltas;
+            let mut jbm_deltas = jbm_deltas;
+            let mut fts_deltas = fts_deltas;
+            loop {
+                let Some(section) = self.lock_section_mode(false) else {
+                    return;
+                };
+                let need_derived_retry = self
+                    .bitmap_segments
+                    .has_unprepared_indexes(&written_ids, &bitmap_deltas)
+                    || self
+                        .json_bitmaps
+                        .has_unprepared_indexes(&written_ids, &jbm_deltas.prepared_indexes)
+                    || self
+                        .fts
+                        .has_unprepared_indexes(&written_ids, &fts_deltas.prepared_indexes);
+                if !need_derived_retry {
+                    break (section, bitmap_deltas, jbm_deltas, fts_deltas);
+                }
+                drop(section);
+                bitmap_deltas = match self.prepare_chunked_bitmap_deltas(&tables, &ch) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        self.poison();
+                        return;
+                    }
+                };
+                jbm_deltas = match self.prepare_chunked_json_bitmap_deltas(&tables, &ch) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        self.poison();
+                        return;
+                    }
+                };
+                fts_deltas = match self.prepare_chunked_fts_deltas(&tables, &ch) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        self.poison();
+                        return;
+                    }
+                };
+            }
         };
         section.set_kind(anatomy::SectionKind::Commit);
         let needs_maint = self.finish_chunked_publish(
@@ -1315,7 +1361,15 @@ impl EngineInner {
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
         let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
-        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
+            .iter()
+            .flat_map(|t| {
+                self.bitmap_segments
+                    .indexes_of_table(t.id)
+                    .into_iter()
+                    .map(|live| live.def.id)
+            })
+            .collect();
         let mut combined: std::collections::BTreeMap<
             rizzdb_core::IndexId,
             (
@@ -1462,7 +1516,15 @@ impl EngineInner {
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
         let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
-        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
+            .iter()
+            .flat_map(|t| {
+                self.json_bitmaps
+                    .indexes_of(t.id)
+                    .into_iter()
+                    .map(|ix| ix.def.id)
+            })
+            .collect();
         let mut combined: std::collections::BTreeMap<
             rizzdb_core::IndexId,
             rizzdb_index::segment::json_bitmap::JsonBitmapDelta,
@@ -1577,7 +1639,10 @@ impl EngineInner {
         let prev_ts = Timestamp::new(ch.commit_ts.get().saturating_sub(1));
         let table_map: std::collections::HashMap<TableId, &std::sync::Arc<Table>> =
             tables.iter().map(|t| (t.id, t)).collect();
-        let mut prepared_indexes = std::collections::BTreeSet::new();
+        let mut prepared_indexes: std::collections::BTreeSet<rizzdb_core::IndexId> = tables
+            .iter()
+            .flat_map(|t| self.fts.indexes_of(t.id).into_iter().map(|ix| ix.def.id))
+            .collect();
         let mut combined: std::collections::BTreeMap<
             rizzdb_core::IndexId,
             rizzdb_index::segment::fulltext::FtsDelta,

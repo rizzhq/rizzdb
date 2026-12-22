@@ -877,6 +877,69 @@ impl SpilledWriteSet {
         Ok(None)
     }
 
+    /// Materializes all live spilled writes and `own_keys` back into `writes` and `own_keys`
+    /// (filtering out `WriteOp::Cancelled` and count-0 key tombstones) and returns the recomputed
+    /// `writes_bytes` estimate. If the materialized size exceeds `max_bytes`, returns
+    /// `Error::TransactionTooLarge` without mutating `writes` or `own_keys`.
+    pub(crate) fn materialize_into(
+        &self,
+        writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
+        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        max_bytes: usize,
+    ) -> Result<usize> {
+        let mut merged_writes = BTreeMap::new();
+        let mut writes_bytes: usize = 31;
+        {
+            let mut iter = self.merged_iter(writes)?;
+            while let Some((t, id, op)) = iter.next_entry()? {
+                if !matches!(op, WriteOp::Cancelled) {
+                    writes_bytes =
+                        writes_bytes.saturating_add(super::write::estimate_write_op_bytes(&op));
+                    if writes_bytes > max_bytes {
+                        return Err(Error::TransactionTooLarge { size: writes_bytes });
+                    }
+                    merged_writes.insert((t, id), op);
+                }
+            }
+        }
+        let mut merged_keys: HashMap<TableId, HashMap<Key, (u32, RowId)>> = HashMap::new();
+        for run in &self.key_runs {
+            let mut cursor = run.cursor(self.vfs.as_ref())?;
+            while let Some((t, key, cnt, rid)) = cursor.next_item()? {
+                if cnt == 0 {
+                    if let Some(map) = merged_keys.get_mut(&t) {
+                        map.remove(&key);
+                        if map.is_empty() {
+                            merged_keys.remove(&t);
+                        }
+                    }
+                } else {
+                    merged_keys.entry(t).or_default().insert(key, (cnt, rid));
+                }
+            }
+        }
+        for (t, map) in own_keys.iter() {
+            for (key, &(cnt, rid)) in map {
+                if cnt == 0 {
+                    if let Some(m) = merged_keys.get_mut(t) {
+                        m.remove(key);
+                        if m.is_empty() {
+                            merged_keys.remove(t);
+                        }
+                    }
+                } else {
+                    merged_keys
+                        .entry(*t)
+                        .or_default()
+                        .insert(key.clone(), (cnt, rid));
+                }
+            }
+        }
+        *writes = merged_writes;
+        *own_keys = merged_keys;
+        Ok(writes_bytes)
+    }
+
     /// Returns a streaming merged iterator over `mem` and all spilled runs in strict ascending
     /// `(TableId, RowId)` order, keeping the newest version of each row.
     pub(crate) fn merged_iter<'a>(

@@ -443,64 +443,24 @@ impl<'e> Txn<'e> {
         let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(self.writes.len());
+        let skip_tombstones = self.engine.config.test_skip_index_tombstones();
         for ((t, id), op) in &self.writes {
             let def = self.def_of(*t)?;
-            let pk_delta = pk_index_delta(def, *id, op, Some(&mut tuples));
             if !ordered.contains_key(t) {
                 ordered.insert(*t, self.ordered_of(*t)?);
             }
             let ixs = &ordered[t];
-            if ixs.is_empty() {
-                deltas.push(pk_delta.into_iter().collect());
-                continue;
-            }
-            if let WriteOp::Patch(_, changed, ..) = op
-                && !self.indexes.has_old(*t, *id)
-                && ixs
-                    .iter()
-                    .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
-            {
-                deltas.push(pk_delta.into_iter().collect());
-                continue;
-            }
-            let after = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    Some(row)
-                }
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
-            };
-            let resolved_after = match after {
-                Some(row) if row.has_blobs() => {
-                    let ix_cols: Vec<rizzdb_core::ColumnId> = ixs
-                        .iter()
-                        .flat_map(|ix| ix.columns().iter().copied())
-                        .collect();
-                    Some(crate::blobs::resolve_row_slots(
-                        row,
-                        &ix_cols,
-                        self.engine.blob_reader.as_ref(),
-                    )?)
-                }
-                _ => None,
-            };
-            let after_ref = resolved_after.as_deref().or(after);
-            let mut row_deltas = self.indexes.deltas(ixs, def, *id, after_ref, &mut tuples);
-            if let Some(d) = pk_delta {
-                row_deltas.insert(0, d);
-            }
-            for d in &row_deltas {
-                if let Some(new) = &d.new {
-                    rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
-                }
-            }
-            if self.engine.config.test_skip_index_tombstones() {
-                for d in &mut row_deltas {
-                    if d.new.is_some() {
-                        d.old = None;
-                    }
-                }
-            }
-            deltas.push(row_deltas);
+            deltas.push(row_ordered_index_deltas(
+                *t,
+                *id,
+                op,
+                def,
+                ixs,
+                &self.indexes,
+                Some(self.engine.blob_reader.as_ref()),
+                Some(&mut tuples),
+                skip_tombstones,
+            )?);
         }
         let (bitmap_deltas, fts_deltas, jbm_deltas) = self.prepare_derived_indexes()?;
         Ok(Prepared {
@@ -775,25 +735,7 @@ impl<'e> Txn<'e> {
             tuples.freed.len(),
             self.key_refs.len(),
         );
-        let base_batch = engine.config.test_conflict_prune_batch();
-        let resident_share = engine
-            .lsm_env
-            .memory
-            .share(rizzdb_core::MemoryClass::ResidentMeta);
-        let conflict_bytes = engine.lsm_env.counters.conflict_bytes();
-        let batch = if conflict_bytes > resident_share {
-            base_batch.saturating_mul(16)
-        } else if conflict_bytes > resident_share / 2
-            || engine
-                .lsm_env
-                .memory
-                .is_over_share(rizzdb_core::MemoryClass::ResidentMeta)
-        {
-            base_batch.saturating_mul(4)
-        } else {
-            base_batch
-        };
-        let budget = crate::conflict::ConflictTable::prune_budget(batch, recorded);
+        let budget = pressure_scaled_prune_budget(engine, recorded);
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
@@ -1107,6 +1049,10 @@ impl<'e> Txn<'e> {
             return (Err(e), None);
         }
         let engine = &*self.engine;
+        let locks_enabled = engine.locks.enabled();
+        #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
+        let now = || locks_enabled.then(std::time::Instant::now);
+        let started = now();
         if let Err(e) = self.enter() {
             return (Err(e), None);
         }
@@ -1135,19 +1081,17 @@ impl<'e> Txn<'e> {
         }
 
         for table in &tables {
-            if let Err(e) = table.sink.admit_write() {
+            if let Err(e) = table
+                .sink
+                .admit_write()
+                .and_then(|()| engine.admit_storage(table))
+            {
                 return (Err(e), None);
             }
         }
         if let Err(e) = self.enter() {
             return (Err(e), None);
         }
-
-        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
-            tables.iter().filter_map(|t| t.storage().cloned()).collect()
-        } else {
-            Vec::new()
-        };
 
         // Pin WAL segments before appending the first chunk so checkpoint cleanup cannot delete
         // segments holding chunks of this transaction (`ADR-0081`).
@@ -1205,6 +1149,20 @@ impl<'e> Txn<'e> {
             if matches!(op, WriteOp::Cancelled) {
                 return true;
             }
+            let def = &defs[&t];
+            let ixs = ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
+            if let Err(e) = check_write_encoded_key_lens(
+                t,
+                id,
+                &op,
+                def,
+                ixs,
+                &self.indexes,
+                engine.blob_reader.as_ref(),
+            ) {
+                append_err = Some(e);
+                return false;
+            }
             let est = super::write::estimate_write_op_bytes(&op);
             if !chunk_mutations.is_empty()
                 && chunk_bytes.saturating_add(est) > CHUNK_TARGET_BYTES
@@ -1218,8 +1176,6 @@ impl<'e> Txn<'e> {
                 append_err = Some(e);
                 return false;
             }
-            let def = &defs[&t];
-            let ixs = ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
             if !matches!(op, WriteOp::Delete(..)) {
                 has_puts.insert(t);
             }
@@ -1290,7 +1246,24 @@ impl<'e> Txn<'e> {
             return (self.enter().map(|()| None), None);
         }
 
+        // Drop tables whose buffered/spilled writes all cancelled out so post-chunk schema checks
+        // and derived-index preparation only inspect tables with live mutations.
+        ids.retain(|t| max_seqs.contains_key(t));
+        tables.retain(|t| max_seqs.contains_key(&t.id));
+        defs.retain(|t, _| max_seqs.contains_key(t));
+        ordered_ixs.retain(|t, _| max_seqs.contains_key(t));
+        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
+            tables.iter().filter_map(|t| t.storage().cloned()).collect()
+        } else {
+            Vec::new()
+        };
+
+        for (t, idx, k) in &self.key_refs {
+            conflict_summary.note_key_ref(*t, *idx, k.clone());
+        }
         conflict_summary.finalize_bytes();
+        let unprobed_unique = self.indexes.unprobed_unique_indexes();
+        let prepared_at = now();
 
         // Sequence step: enter commit section, validate, append `KIND_TXN_COMMIT`, and queue.
         let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
@@ -1301,26 +1274,28 @@ impl<'e> Txn<'e> {
                 return (Err(e), None);
             }
         };
+        let entered_at = now();
         let trace = CommitTrace {
             assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
             visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
         };
 
-        let abort_and_return = |section: crate::CommitGuard<'_>,
+        let abort_and_return = |mut section: crate::CommitGuard<'_>,
                                 wal_hold: rizzdb_log::checkpoint::WalHold,
                                 err: Error|
          -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+            section.mark(crate::anatomy::CommitPhase::Validate);
             drop(section);
             append_wal_abort();
             drop(wal_hold);
             (Err(err), Some(trace))
         };
 
-        let base_batch = engine.config.test_conflict_prune_batch();
+        let budget = pressure_scaled_prune_budget(engine, self.key_refs.len());
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
-            base_batch,
+            budget,
             || self.enter(),
         );
         engine
@@ -1335,7 +1310,6 @@ impl<'e> Txn<'e> {
             .conflicts
             .find_chunked_conflict(&conflict_summary, self.snapshot.read_ts)
         {
-            section.mark(crate::anatomy::CommitPhase::Validate);
             return abort_and_return(section, wal_hold, Error::WriteConflict { table, target });
         }
 
@@ -1353,7 +1327,6 @@ impl<'e> Txn<'e> {
                             key: key.clone(),
                         }
                     };
-                section.mark(crate::anatomy::CommitPhase::Validate);
                 return abort_and_return(
                     section,
                     wal_hold,
@@ -1365,7 +1338,7 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // Schema checks against latest catalog.
+        // Schema checks against latest catalog (written tables and referenced FK parents).
         let catalog_version = {
             let store = &*section.catalog;
             let latest = store.catalog.latest_catalog_version();
@@ -1401,6 +1374,26 @@ impl<'e> Txn<'e> {
                         );
                     }
                 }
+                // Referenced parent tables must remain live and keep their referenced unique
+                // index version (matching `validate_and_assign`).
+                for (t, index, _) in &self.key_refs {
+                    let def = match store.catalog.table_def(latest, *t) {
+                        Ok(d) => d,
+                        Err(e) => return abort_and_return(section, wal_hold, e),
+                    };
+                    if def.primary_key_index != Some(*index)
+                        && store.catalog.index_version(latest, *t)
+                            != store
+                                .catalog
+                                .index_version(self.snapshot.catalog_version, *t)
+                    {
+                        return abort_and_return(
+                            section,
+                            wal_hold,
+                            Error::SchemaChanged { table: *t },
+                        );
+                    }
+                }
             }
             if !section.staged_unique_building.is_empty() {
                 for &t in &ids {
@@ -1415,6 +1408,19 @@ impl<'e> Txn<'e> {
             }
             latest
         };
+
+        // ADR-0030 decision 4: reject if any secondary unique index that was not complete when
+        // probed has completed by commit time.
+        for &(t, idx) in &unprobed_unique {
+            if defs.get(&t).and_then(|d| d.primary_key_index) == Some(idx) {
+                continue;
+            }
+            if let Some(table) = tables.iter().find(|h| h.id == t)
+                && table.sink.index_complete(idx)
+            {
+                return abort_and_return(section, wal_hold, Error::SchemaChanged { table: t });
+            }
+        }
 
         section.mark(crate::anatomy::CommitPhase::Validate);
         let commit_ts = section.durable.meta().visible_ts.next();
@@ -1524,8 +1530,26 @@ impl<'e> Txn<'e> {
         crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
         section.mark(crate::anatomy::CommitPhase::Sequence);
         drop(section);
+        let sequenced_at = now();
 
-        let visible = engine.await_visible(commit_ts, None);
+        let times = std::cell::Cell::new(Default::default());
+        let visible = engine.await_visible(commit_ts, started.map(|_| &times));
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
+            (started, prepared_at, entered_at, sequenced_at)
+        {
+            engine
+                .commit
+                .commit_times
+                .record(&crate::anatomy::CommitBreakdown {
+                    total: t0.elapsed(),
+                    prepare: t1 - t0,
+                    section_wait: t2 - t1,
+                    sequence: t3 - t2,
+                    visible_wait: t3.elapsed(),
+                    publish: times.get().0,
+                    own_sync: times.get().1,
+                });
+        }
         self.release_row_locks();
         self.write_mem_guard.clear();
         drop(self.pin);
@@ -1594,7 +1618,174 @@ pub(super) fn pk_index_delta(
     }
 }
 
-/// Converts one `(TableId, RowId, WriteOp)` into its WAL `RowMutation`, optional `OwnedPrev`,
+/// Computes the `ConflictTable` prune budget scaled up under `ResidentMeta` memory pressure
+/// (`ADR-0019`, `ADR-0014`), shared across normal, chunked, and DDL commits.
+pub(super) fn pressure_scaled_prune_budget(engine: &crate::EngineInner, recorded: usize) -> usize {
+    let base_batch = engine.config.test_conflict_prune_batch();
+    let resident_share = engine
+        .lsm_env
+        .memory
+        .share(rizzdb_core::MemoryClass::ResidentMeta);
+    let conflict_bytes = engine.lsm_env.counters.conflict_bytes();
+    let batch = if conflict_bytes > resident_share {
+        base_batch.saturating_mul(16)
+    } else if conflict_bytes > resident_share / 2
+        || engine
+            .lsm_env
+            .memory
+            .is_over_share(rizzdb_core::MemoryClass::ResidentMeta)
+    {
+        base_batch.saturating_mul(4)
+    } else {
+        base_batch
+    };
+    crate::conflict::ConflictTable::prune_budget(batch, recorded)
+}
+
+/// Validates encoded primary-key and secondary ordered-index key lengths for one write operation
+/// before appending a chunked WAL frame (`ADR-0025`, `ADR-0081`).
+fn check_write_encoded_key_lens(
+    t: TableId,
+    id: RowId,
+    op: &WriteOp,
+    def: &rizzdb_core::TableDef,
+    ixs: &[OrderedIx],
+    indexes: &rizzdb_index::ordered::TxnIndexes,
+    blob_reader: &dyn rizzdb_core::BlobReader,
+) -> Result<()> {
+    if let WriteOp::Insert(row) = op
+        && def.primary_key_index.is_some()
+        && let Some(pk) = def.key_of(row)
+    {
+        rizzdb_core::check_encoded_key_len(
+            pk.as_bytes()
+                .len()
+                .saturating_add(rizzdb_core::key::ROW_SUFFIX),
+        )?;
+    }
+    if ixs.is_empty() || !ixs.iter().any(OrderedIx::has_variable_key_column) {
+        return Ok(());
+    }
+    if let WriteOp::Patch(_, changed, ..) = op
+        && !indexes.has_old(t, id)
+        && ixs
+            .iter()
+            .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
+    {
+        return Ok(());
+    }
+    let after = match op {
+        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
+        WriteOp::Delete(..) | WriteOp::Cancelled => return Ok(()),
+    };
+    let resolved = if after.has_blobs() {
+        let mut ix_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
+        for ix in ixs {
+            if ix.has_variable_key_column() {
+                for &c in ix.columns() {
+                    if !ix_cols.contains(&c) {
+                        ix_cols.push(c);
+                    }
+                }
+            }
+        }
+        Some(crate::blobs::resolve_row_slots(
+            after,
+            &ix_cols,
+            blob_reader,
+        )?)
+    } else {
+        None
+    };
+    let row = resolved.as_deref().unwrap_or(after);
+    for ix in ixs {
+        if ix.has_variable_key_column() {
+            ix.check_row_key_len(def, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds primary-key and secondary ordered-index deltas for one row mutation, enforcing the
+/// non-indexed `Patch` skip guard, blob slot resolution, and encoded key-length checks
+/// (`ADR-0029`, `ADR-0090`). Shared across normal, chunked, and DDL commits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_ordered_index_deltas(
+    t: TableId,
+    id: RowId,
+    op: &WriteOp,
+    def: &rizzdb_core::TableDef,
+    ixs: &[OrderedIx],
+    indexes: &rizzdb_index::ordered::TxnIndexes,
+    blob_reader: Option<&dyn rizzdb_core::BlobReader>,
+    mut tuples: Option<&mut rizzdb_index::ordered::WriteIndexes>,
+    skip_tombstones_for_test: bool,
+) -> Result<Vec<crate::authority::IndexDelta>> {
+    let pk_delta = pk_index_delta(def, id, op, tuples.as_deref_mut());
+    if let Some(d) = &pk_delta
+        && let Some(new) = &d.new
+    {
+        rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
+    }
+    if ixs.is_empty() {
+        return Ok(pk_delta.into_iter().collect());
+    }
+    // A non-indexed patch took the `skip_index` fast path (no pre-image recorded in
+    // `indexes`): emit zero secondary index deltas rather than synthesizing spurious adds.
+    if let WriteOp::Patch(_, changed, ..) = op
+        && !indexes.has_old(t, id)
+        && ixs
+            .iter()
+            .all(|ix| !ix.unique && !ix.columns().iter().any(|c| changed.contains(c)))
+    {
+        return Ok(pk_delta.into_iter().collect());
+    }
+    let after = match op {
+        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => Some(row),
+        WriteOp::Delete(..) | WriteOp::Cancelled => None,
+    };
+    let resolved_after = match (after, blob_reader) {
+        (Some(row), Some(reader)) if row.has_blobs() => {
+            let mut ix_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
+            for ix in ixs {
+                for &c in ix.columns() {
+                    if !ix_cols.contains(&c) {
+                        ix_cols.push(c);
+                    }
+                }
+            }
+            Some(crate::blobs::resolve_row_slots(row, &ix_cols, reader)?)
+        }
+        _ => None,
+    };
+    let after_ref = resolved_after.as_deref().or(after);
+    let mut local_tuples;
+    let tuples_ref = match tuples {
+        Some(t) => t,
+        None => {
+            local_tuples = rizzdb_index::ordered::WriteIndexes::default();
+            &mut local_tuples
+        }
+    };
+    let mut row_deltas = indexes.deltas(ixs, def, id, after_ref, tuples_ref);
+    if let Some(d) = pk_delta {
+        row_deltas.insert(0, d);
+    }
+    for d in &row_deltas {
+        if let Some(new) = &d.new {
+            rizzdb_core::check_encoded_key_len(new.as_bytes().len())?;
+        }
+    }
+    if skip_tombstones_for_test {
+        for d in &mut row_deltas {
+            if d.new.is_some() {
+                d.old = None;
+            }
+        }
+    }
+    Ok(row_deltas)
+}
+
 /// Built mutation tuple returned by [`build_chunk_mutation`].
 pub(crate) type BuiltChunkMutation = (
     RowMutation,
@@ -1620,36 +1811,7 @@ pub(crate) fn build_chunk_mutation(
     let deltas = if !build_deltas {
         Vec::new()
     } else {
-        let pk_delta = pk_index_delta(def, id, &op, None);
-        if ixs.is_empty() {
-            pk_delta.into_iter().collect()
-        } else {
-            let new_row = match &op {
-                WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => Some(r),
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
-            };
-            let resolved = match (new_row, blob_reader) {
-                (Some(r), Some(reader)) if r.has_blobs() => {
-                    let mut cols = Vec::new();
-                    for ix in ixs {
-                        for &c in ix.columns() {
-                            if !cols.contains(&c) {
-                                cols.push(c);
-                            }
-                        }
-                    }
-                    Some(crate::blobs::resolve_row_slots(r, &cols, reader)?)
-                }
-                (Some(r), _) => Some(std::borrow::Cow::Borrowed(r)),
-                (None, _) => None,
-            };
-            let mut tuples = rizzdb_index::ordered::WriteIndexes::default();
-            let mut row_deltas = indexes.deltas(ixs, def, id, resolved.as_deref(), &mut tuples);
-            if let Some(d) = pk_delta {
-                row_deltas.insert(0, d);
-            }
-            row_deltas
-        }
+        row_ordered_index_deltas(t, id, &op, def, ixs, indexes, blob_reader, None, false)?
     };
     let prev = op.prev_len().map(|len| {
         let key = match &op {

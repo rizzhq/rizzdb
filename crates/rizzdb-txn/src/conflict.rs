@@ -32,6 +32,10 @@ enum Entry {
     BulkLoad(TableId),
 }
 
+/// Maximum exact FK `key_refs` retained per `(TableId, IndexId)` in one `ChunkedCommitConflict`
+/// before promoting that parent index to conservative index-level tracking (`ref_indexes`).
+const MAX_CHUNKED_KEY_REFS_PER_INDEX: usize = 4_096;
+
 /// Compact conflict summary recorded for one chunked transaction (`ADR-0081`).
 #[derive(Debug)]
 pub(crate) struct ChunkedCommitConflict {
@@ -43,6 +47,13 @@ pub(crate) struct ChunkedCommitConflict {
     /// Tables where primary keys or unique-index tuples were touched (conservative key-conflict
     /// filter; false positives are safe under FCW).
     pub key_tables: std::collections::HashSet<TableId>,
+    /// Exact referenced parent keys per `(parent_table, parent_index)` asserted by foreign-key
+    /// child writes in this chunked commit (`ADR-0017`, `ADR-0090`), up to
+    /// [`MAX_CHUNKED_KEY_REFS_PER_INDEX`] per index.
+    pub key_refs: HashMap<(TableId, IndexId), std::collections::HashSet<Key>>,
+    /// Parent `(table, index)` pairs whose `key_refs` exceeded [`MAX_CHUNKED_KEY_REFS_PER_INDEX`]
+    /// (conservative index-level FK conflict fallback; false positives are safe under FCW).
+    pub ref_indexes: std::collections::HashSet<(TableId, IndexId)>,
     /// Approximate heap bytes for O(1) `ConflictTable::heap_bytes` accounting.
     pub approx_bytes: usize,
 }
@@ -54,6 +65,8 @@ impl ChunkedCommitConflict {
             rows: HashMap::new(),
             overflow_tables: std::collections::HashSet::new(),
             key_tables: std::collections::HashSet::new(),
+            key_refs: HashMap::new(),
+            ref_indexes: std::collections::HashSet::new(),
             approx_bytes: 0,
         }
     }
@@ -70,13 +83,48 @@ impl ChunkedCommitConflict {
         self.key_tables.insert(table);
     }
 
+    pub(crate) fn note_key_ref(&mut self, table: TableId, index: IndexId, key: Key) {
+        let pair = (table, index);
+        if self.ref_indexes.contains(&pair) {
+            return;
+        }
+        let set = self.key_refs.entry(pair).or_default();
+        set.insert(key);
+        if set.len() > MAX_CHUNKED_KEY_REFS_PER_INDEX {
+            self.key_refs.remove(&pair);
+            self.ref_indexes.insert(pair);
+        }
+    }
+
+    pub(crate) fn references_index_key(&self, table: TableId, index: IndexId, key: &Key) -> bool {
+        let pair = (table, index);
+        self.ref_indexes.contains(&pair)
+            || self
+                .key_refs
+                .get(&pair)
+                .is_some_and(|keys| keys.contains(key))
+    }
+
+    pub(crate) fn references_table(&self, table: TableId) -> bool {
+        self.ref_indexes.iter().any(|(t, _)| *t == table)
+            || self.key_refs.keys().any(|(t, _)| *t == table)
+    }
+
     pub(crate) fn finalize_bytes(&mut self) {
         let mut bytes = std::mem::size_of::<Self>()
             + self.rows.len() * 64
             + self.overflow_tables.len() * 16
-            + self.key_tables.len() * 16;
+            + self.key_tables.len() * 16
+            + self.ref_indexes.len() * 24
+            + self.key_refs.len() * 64;
         for bm in self.rows.values() {
             bytes = bytes.saturating_add(bm.serialized_size());
+        }
+        for set in self.key_refs.values() {
+            bytes = bytes.saturating_add(set.len() * (std::mem::size_of::<Key>() + 8));
+            for k in set {
+                bytes = bytes.saturating_add(shared_key_heap(k));
+            }
         }
         self.approx_bytes = bytes;
     }
@@ -312,6 +360,11 @@ impl ConflictTable {
                 }
             }
             for &t in &summary.key_tables {
+                if earlier.key_tables.contains(&t) || earlier.references_table(t) {
+                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                }
+            }
+            for &(t, _) in summary.ref_indexes.iter().chain(summary.key_refs.keys()) {
                 if earlier.key_tables.contains(&t) {
                     return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
                 }
@@ -334,6 +387,20 @@ impl ConflictTable {
             .rev()
             .take_while(|c| c.commit_ts > read_ts)
             .any(|c| c.key_tables.contains(&table))
+    }
+
+    fn chunked_index_referenced_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.chunked
+            .iter()
+            .rev()
+            .take_while(|c| c.commit_ts > read_ts)
+            .any(|c| c.references_index_key(table, index, key))
     }
 
     /// Whether `table` had a direct-run `bulk_load` after `read_ts`.
@@ -405,6 +472,7 @@ impl ConflictTable {
         read_ts: Timestamp,
     ) -> bool {
         self.space_changed_after((table, KeySpace::IndexRef(index)), key, read_ts)
+            || self.chunked_index_referenced_after(table, index, key, read_ts)
     }
 
     fn space_changed_after(
@@ -716,5 +784,64 @@ mod tests {
         assert_eq!(c.owed, 0);
         assert_eq!(c.key_entries, 0);
         assert_eq!(c.key_payload_bytes, 0);
+    }
+
+    #[test]
+    fn chunked_key_refs_exact_overflow_and_symmetric_conflicts() {
+        let _section = rizzdb_sync::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let parent = TableId::new(1);
+        let other_parent = TableId::new(2);
+        let child = TableId::new(3);
+        let uniq_idx = IndexId::new(5);
+
+        // 1. Exact chunked key_refs detected by `index_referenced_after` only for the referenced key.
+        let mut ch_child = ChunkedCommitConflict::new(ts(3));
+        ch_child.note_row(child, r(1));
+        ch_child.note_key_table(child);
+        ch_child.note_key_ref(parent, PK, key(10));
+        ch_child.note_key_ref(parent, uniq_idx, key(20));
+        c.record_chunked(ch_child);
+
+        assert!(c.index_referenced_after(parent, PK, &key(10), ts(2)));
+        assert!(!c.index_referenced_after(parent, PK, &key(10), ts(3)));
+        assert!(!c.index_referenced_after(parent, PK, &key(11), ts(2)));
+        assert!(c.index_referenced_after(parent, uniq_idx, &key(20), ts(2)));
+        assert!(!c.index_referenced_after(other_parent, PK, &key(10), ts(2)));
+
+        // 2. Chunked parent delete vs earlier chunked child reference conflicts via `find_chunked_conflict`.
+        let mut ch_parent = ChunkedCommitConflict::new(Timestamp::ZERO);
+        ch_parent.note_row(parent, r(0));
+        ch_parent.note_key_table(parent);
+        assert!(c.find_chunked_conflict(&ch_parent, ts(2)).is_some());
+        assert!(c.find_chunked_conflict(&ch_parent, ts(3)).is_none());
+
+        // 3. Overflowing > MAX_CHUNKED_KEY_REFS_PER_INDEX promotes to index-level `ref_indexes`.
+        let mut ch_many = ChunkedCommitConflict::new(ts(5));
+        for i in 0..=(MAX_CHUNKED_KEY_REFS_PER_INDEX as i64) {
+            ch_many.note_key_ref(other_parent, PK, key(i));
+        }
+        assert!(ch_many.key_refs.is_empty());
+        assert!(ch_many.ref_indexes.contains(&(other_parent, PK)));
+        c.record_chunked(ch_many);
+        assert!(c.index_referenced_after(other_parent, PK, &key(999_999), ts(4)));
+        assert!(!c.index_referenced_after(other_parent, uniq_idx, &key(999_999), ts(4)));
+
+        // 4. Chunked child vs earlier chunked parent delete conflicts symmetrically.
+        let mut ch_parent_committed = ChunkedCommitConflict::new(ts(6));
+        ch_parent_committed.note_row(parent, r(9));
+        ch_parent_committed.note_key_table(parent);
+        c.record_chunked(ch_parent_committed);
+
+        let mut ch_child2 = ChunkedCommitConflict::new(Timestamp::ZERO);
+        ch_child2.note_row(child, r(2));
+        ch_child2.note_key_ref(parent, PK, key(42));
+        assert!(c.find_chunked_conflict(&ch_child2, ts(5)).is_some());
+        assert!(c.find_chunked_conflict(&ch_child2, ts(6)).is_none());
+
+        // Pruning past ts(6) clears all chunked summaries and accounts chunked_bytes back to 0.
+        c.prune(ts(6), PRUNE_BATCH);
+        assert!(c.chunked.is_empty());
+        assert_eq!(c.chunked_bytes, 0);
     }
 }

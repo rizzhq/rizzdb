@@ -1374,9 +1374,9 @@ impl<'e> Txn<'e> {
 }
 
 impl<'e> Txn<'e> {
-    /// Whether the transaction has buffered writes (its reads are overlaid).
+    /// Whether the transaction has buffered or spilled writes (its reads are overlaid).
     pub fn has_writes(&self) -> bool {
-        !self.writes.is_empty()
+        self.has_any_writes()
     }
 
     /// Resolves an index name in the transaction's effective catalog.
