@@ -27,9 +27,9 @@ pub use authority::{
 #[cfg(feature = "testing")]
 pub use authority::{FullStateDurability, write_full_state};
 pub use lsm::{
-    BulkEncoderPool, BulkLoadRuns, CompactStep, FlushStep, LsmAuthority, LsmConfig, LsmEnv,
-    LsmEnvConfig, LsmStatus, MemMerge, MemtableOverride, RowCache, RowStorage, STORAGE_VAR,
-    StorageView, lsm_tiny, retry_after,
+    BulkEncoderPool, BulkLoadRuns, ChunkedL0Builder, CompactStep, FlushStep, LsmAuthority,
+    LsmConfig, LsmEnv, LsmEnvConfig, LsmStatus, MemMerge, MemtableOverride, RowCache, RowStorage,
+    STORAGE_VAR, StorageView, lsm_tiny, retry_after,
 };
 #[cfg(feature = "testing")]
 pub use lsm::{InstallHook, with_merge_all_scan};

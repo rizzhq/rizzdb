@@ -141,6 +141,8 @@ struct SpillRun {
     blocks: Vec<((TableId, RowId), u64, u32)>,
     /// Largest `(TableId, RowId)` in this run (`None` iff empty).
     last_key: Option<(TableId, RowId)>,
+    /// Distinct tables present in this run (for exact recomputation on savepoint truncate).
+    tables: std::collections::BTreeSet<TableId>,
     /// Total file size in bytes.
     bytes: u64,
 }
@@ -158,6 +160,7 @@ impl SpillRun {
             let mut block = Writer::with_capacity(SPILL_BLOCK_BYTES);
             let mut block_first: Option<(TableId, RowId)> = None;
             let mut last_key: Option<(TableId, RowId)> = None;
+            let mut tables = std::collections::BTreeSet::new();
 
             let flush_block = |f: &mut Box<dyn rizzdb_log::VfsFile>,
                                block: &mut Writer,
@@ -182,6 +185,7 @@ impl SpillRun {
                     block_first = Some((t, id));
                 }
                 last_key = Some((t, id));
+                tables.insert(t);
                 encode_write_entry(&mut block, t, id, op.borrow());
                 if block.byte_len() >= SPILL_BLOCK_BYTES {
                     flush_block(
@@ -204,6 +208,7 @@ impl SpillRun {
                 file: file.clone(),
                 blocks,
                 last_key,
+                tables,
                 bytes: offset,
             })
         })();
@@ -631,6 +636,52 @@ impl SpilledWriteSet {
         spill_filename(self.txn_id, seq)
     }
 
+    pub(crate) fn write_run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub(crate) fn key_run_count(&self) -> usize {
+        self.key_runs.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.key_runs.is_empty()
+    }
+
+    /// Drops and removes all runs at or above `write_runs` / `key_runs` (used on
+    /// `ROLLBACK TO SAVEPOINT` and rollback of partial multi-level pinning).
+    pub(crate) fn truncate_to(&mut self, write_runs: usize, key_runs: usize) {
+        if write_runs < self.runs.len() {
+            for r in self.runs.drain(write_runs..) {
+                let _ = self.vfs.remove(&r.file);
+            }
+            self.tables.clear();
+            for r in &self.runs {
+                self.tables.extend(r.tables.iter().copied());
+            }
+        }
+        if key_runs < self.key_runs.len() {
+            for r in self.key_runs.drain(key_runs..) {
+                let _ = self.vfs.remove(&r.file);
+            }
+        }
+    }
+
+    /// Best-effort compaction of runs above `(min_write_merge, min_key_merge)` when run count
+    /// exceeds [`MAX_SPILL_RUNS`] (called after spilling or releasing a savepoint).
+    pub(crate) fn compact_above(&mut self, min_write_merge: usize, min_key_merge: usize) {
+        while self.runs.len().saturating_sub(min_write_merge) > MAX_SPILL_RUNS {
+            if self.merge_write_runs_above(min_write_merge).is_err() {
+                break;
+            }
+        }
+        while self.key_runs.len().saturating_sub(min_key_merge) > MAX_SPILL_RUNS {
+            if self.merge_key_runs_above(min_key_merge).is_err() {
+                break;
+            }
+        }
+    }
+
     /// Spills `writes` and `own_keys` to private sorted runs on disk and clears both maps.
     ///
     /// Both runs are written by reference before either map is cleared: if writing either spill
@@ -638,6 +689,33 @@ impl SpilledWriteSet {
     /// `writes` / `own_keys` remain completely intact. Merges runs whenever the run count exceeds
     /// [`MAX_SPILL_RUNS`] (best-effort after the new runs are safely installed).
     pub(crate) fn spill(
+        &mut self,
+        writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
+        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+    ) -> Result<()> {
+        self.spill_above(writes, own_keys, 0, 0)
+    }
+
+    /// Like [`Self::spill`], but only merges adjacent runs at index `>= min_write_merge` /
+    /// `>= min_key_merge` so open savepoint boundaries remain intact for O(1) rollback truncation.
+    pub(crate) fn spill_above(
+        &mut self,
+        writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
+        own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
+        min_write_merge: usize,
+        min_key_merge: usize,
+    ) -> Result<()> {
+        self.spill_no_compact(writes, own_keys)?;
+        // Compaction of old runs is an optimization after the new runs are safely persisted;
+        // ignore transient I/O errors during merge rather than failing after writes were cleared.
+        self.compact_above(min_write_merge, min_key_merge);
+        Ok(())
+    }
+
+    /// Spills `writes` and `own_keys` to private sorted runs on disk without compacting any
+    /// existing runs, so a caller spilling multiple savepoint levels can safely `truncate_to` on
+    /// error without having modified runs below the original watermark.
+    pub(crate) fn spill_no_compact(
         &mut self,
         writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
         own_keys: &mut HashMap<TableId, HashMap<Key, (u32, RowId)>>,
@@ -684,9 +762,7 @@ impl SpilledWriteSet {
         };
 
         if let Some(run) = write_run {
-            for &(t, _) in writes.keys() {
-                self.tables.insert(t);
-            }
+            self.tables.extend(run.tables.iter().copied());
             writes.clear();
             self.runs.push(run);
         }
@@ -696,27 +772,18 @@ impl SpilledWriteSet {
         } else if !own_keys.is_empty() {
             own_keys.clear();
         }
-
-        // Compaction of old runs is an optimization after the new runs are safely persisted;
-        // ignore transient I/O errors during merge rather than failing after writes were cleared.
-        if self.runs.len() > MAX_SPILL_RUNS {
-            let _ = self.merge_write_runs();
-        }
-        if self.key_runs.len() > MAX_SPILL_RUNS {
-            let _ = self.merge_key_runs();
-        }
         Ok(())
     }
 
-    fn merge_write_runs(&mut self) -> Result<()> {
-        if self.runs.len() < 2 {
+    fn merge_write_runs_above(&mut self, min_idx: usize) -> Result<()> {
+        if self.runs.len().saturating_sub(min_idx) < 2 {
             return Ok(());
         }
         // Pick the adjacent pair with smallest combined size so recency order is preserved and
         // total compaction I/O stays O(N log N) instead of O(N^2).
-        let idx = (0..self.runs.len() - 1)
+        let idx = (min_idx..self.runs.len() - 1)
             .min_by_key(|&i| self.runs[i].bytes.saturating_add(self.runs[i + 1].bytes))
-            .expect("at least two runs");
+            .expect("at least two runs above min_idx");
         let empty = BTreeMap::new();
         let file = self.alloc_name();
         let merged = {
@@ -732,17 +799,17 @@ impl SpilledWriteSet {
         Ok(())
     }
 
-    fn merge_key_runs(&mut self) -> Result<()> {
-        if self.key_runs.len() < 2 {
+    fn merge_key_runs_above(&mut self, min_idx: usize) -> Result<()> {
+        if self.key_runs.len().saturating_sub(min_idx) < 2 {
             return Ok(());
         }
-        let pair_idx = (0..self.key_runs.len() - 1)
+        let pair_idx = (min_idx..self.key_runs.len() - 1)
             .min_by_key(|&i| {
                 self.key_runs[i]
                     .bytes
                     .saturating_add(self.key_runs[i + 1].bytes)
             })
-            .expect("at least two key runs");
+            .expect("at least two key runs above min_idx");
         let file = self.alloc_name();
         let merged = {
             let pair = &self.key_runs[pair_idx..=pair_idx + 1];

@@ -63,6 +63,8 @@ pub mod publish;
 use publish::{Publisher, Sources, Tokened};
 
 mod apply;
+mod chunked;
+pub use chunked::ChunkedL0Builder;
 mod compact;
 mod config;
 mod durable;

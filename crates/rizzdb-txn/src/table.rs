@@ -204,19 +204,13 @@ impl LsmStorage {
         self.0.table()
     }
 
-    /// Applies one batch of a chunked commit (`ADR-0081`).
-    pub(crate) fn apply_chunk(
+    /// Begins building direct sorted L0 runs for a chunked commit (`ADR-0081`).
+    pub(crate) fn begin_chunked_l0(
         &self,
         commit_ts: Timestamp,
-        mutations: &[Applied<'_>],
-        is_final: bool,
-    ) {
-        self.0.apply_chunk(commit_ts, mutations, is_final);
-    }
-
-    /// Whether this LSM table has any frozen memtables awaiting flush.
-    pub(crate) fn has_frozen(&self) -> bool {
-        self.0.has_frozen()
+        stage_only: bool,
+    ) -> rizzdb_store::ChunkedL0Builder {
+        self.0.begin_chunked_l0(commit_ts, stage_only)
     }
 
     /// The table's LSM configuration.

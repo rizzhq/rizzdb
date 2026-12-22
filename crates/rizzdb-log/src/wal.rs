@@ -787,6 +787,14 @@ fn torn_group_window(
 ) -> Result<Option<u64>> {
     let file_len = win.file_len;
     let torn = last_ts.next();
+    let torn_is_chunk_or_abort = if pos + (FRAME_HEADER as u64) + 2 <= file_len {
+        let head = win.slice_at(pos + FRAME_HEADER as u64, 2)?;
+        head.len() == 2
+            && head[0] == crate::codec::FORMAT_VERSION
+            && matches!(head[1], KIND_TXN_CHUNK | KIND_TXN_ABORT)
+    } else {
+        false
+    };
     let mut lost = 0u64;
     let mut at = pos + 1;
     while at + (MIN_PLAUSIBLE_FRAME as u64) <= file_len {
@@ -822,7 +830,17 @@ fn torn_group_window(
         let Ok(frame) = decode_wal_frame(payload) else {
             return Ok(None);
         };
-        if synced >= torn || frame.first_ts().is_some_and(|ts| ts <= torn) {
+        // A valid frame after a tear proves corruption if its `synced` watermark already covered
+        // `torn`, or if its timestamp is not newer than `torn`. Equality `ts == torn` with
+        // `synced < torn` is valid when the torn frame was a non-timestamped `KIND_TXN_CHUNK` or
+        // `KIND_TXN_ABORT` in the same unsynced group (or when the following frame is a
+        // `TxnCommit` whose preceding chunk tore, `ADR-0081`).
+        let bad_ts = match &frame {
+            WalFrame::TxnCommit(tc) => tc.commit_ts < torn,
+            _ if torn_is_chunk_or_abort => frame.first_ts().is_some_and(|ts| ts < torn),
+            _ => frame.first_ts().is_some_and(|ts| ts <= torn),
+        };
+        if synced >= torn || bad_ts {
             return Ok(None);
         }
         lost += 1;
@@ -1134,6 +1152,9 @@ pub struct WalReader<'a> {
     last_segment: Option<(Timestamp, String)>,
     /// Indexed `KIND_TXN_CHUNK` locations by `(txn_id, chunk_no)` for in-flight chunked txns.
     chunk_index: HashMap<TxnId, BTreeMap<u32, ChunkLoc>>,
+    /// Highest `TxnId` observed in any valid WAL frame (including uncommitted chunks and aborts,
+    /// `ADR-0081`), so recovery never reuses a transaction id whose orphan chunks remain on disk.
+    max_seen_txn_id: Option<TxnId>,
 }
 
 impl<'a> WalReader<'a> {
@@ -1175,7 +1196,22 @@ impl<'a> WalReader<'a> {
             lost_after_tear: 0,
             last_segment: None,
             chunk_index: HashMap::new(),
+            max_seen_txn_id: None,
         })
+    }
+
+    fn record_txn_id(slot: &mut Option<TxnId>, txn_id: TxnId) {
+        *slot = Some(slot.map_or(txn_id, |prev| prev.max(txn_id)));
+    }
+
+    fn note_txn_id(&mut self, txn_id: TxnId) {
+        Self::record_txn_id(&mut self.max_seen_txn_id, txn_id);
+    }
+
+    /// Highest `TxnId` seen across every valid WAL frame scanned so far (including uncommitted
+    /// `KIND_TXN_CHUNK` and `KIND_TXN_ABORT` frames in covered and active segments, `ADR-0081`).
+    pub fn max_seen_txn_id(&self) -> Option<TxnId> {
+        self.max_seen_txn_id
     }
 
     /// Whether at least one WAL segment exists in the directory.
@@ -1458,6 +1494,7 @@ impl<'a> WalReader<'a> {
                     loc,
                     frame_len,
                 } => {
+                    self.note_txn_id(txn_id);
                     self.chunk_index
                         .entry(txn_id)
                         .or_default()
@@ -1466,6 +1503,7 @@ impl<'a> WalReader<'a> {
                 }
                 CoveredFrame::Abort { txn_id, frame_len }
                 | CoveredFrame::CommitDone { txn_id, frame_len } => {
+                    self.note_txn_id(txn_id);
                     self.chunk_index.remove(&txn_id);
                     pos += frame_len;
                 }
@@ -1693,6 +1731,7 @@ impl<'a> WalReader<'a> {
                     WalFrame::TxnChunk(chunk) => {
                         // Outside the dense-timestamp rule (ADR-0081): index by `(txn_id, chunk_no)`
                         // and advance file position without advancing `seg.seg_next`.
+                        Self::record_txn_id(&mut self.max_seen_txn_id, chunk.txn_id);
                         let loc = ChunkLoc {
                             file: name,
                             payload_offset: pos + FRAME_HEADER as u64,
@@ -1707,10 +1746,12 @@ impl<'a> WalReader<'a> {
                     }
                     WalFrame::TxnAbort(abort) => {
                         // Outside the dense-timestamp rule (ADR-0081): discard buffered chunks.
+                        Self::record_txn_id(&mut self.max_seen_txn_id, abort.txn_id);
                         self.chunk_index.remove(&abort.txn_id);
                         seg.pos = pos + frame_len;
                     }
                     WalFrame::TxnCommit(tc) => {
+                        Self::record_txn_id(&mut self.max_seen_txn_id, tc.txn_id);
                         let ts = tc.commit_ts;
                         if ts != seg.seg_next {
                             return Err(corrupted_at(
@@ -1821,7 +1862,9 @@ impl<'a> WalReader<'a> {
             seg.win.with(|w| {
                 while let Some((n, ts, len)) = frame_ts_at_window(w, pos, &header)? {
                     count += n;
-                    last = last.max(Some(ts));
+                    if let Some(ts) = ts {
+                        last = last.max(Some(ts));
+                    }
                     pos += len;
                 }
                 Ok(())
@@ -1839,7 +1882,9 @@ impl<'a> WalReader<'a> {
             let mut pos = HEADER_LEN as u64;
             while let Some((n, ts, len)) = frame_ts_at_window(&mut win, pos, &header)? {
                 count += n;
-                last = last.max(Some(ts));
+                if let Some(ts) = ts {
+                    last = last.max(Some(ts));
+                }
                 pos += len;
             }
         }
@@ -1847,17 +1892,26 @@ impl<'a> WalReader<'a> {
     }
 }
 
-/// The record count, last record timestamp, and total length of a CRC-valid frame at `pos`,
-/// without decoding the record beyond its kind byte (offset 1) and timestamp (offset 3).
+/// The record count, last record timestamp (if timestamped), and total length of a CRC-valid frame
+/// at `pos`, without decoding the record beyond its kind byte (offset 1) and timestamp (offset 3).
 fn frame_ts_at_window(
     win: &mut SegmentWindow<'_>,
     pos: u64,
     header: &SegmentHeader,
-) -> Result<Option<(u64, Timestamp, u64)>> {
+) -> Result<Option<(u64, Option<Timestamp>, u64)>> {
     let Some((plen, _)) = win.checked_frame_at(pos, header)? else {
         return Ok(None);
     };
     let payload = win.frame_payload(pos, plen);
+    let frame_len = (FRAME_HEADER + plen) as u64;
+    if matches!(
+        payload.get(1).copied(),
+        Some(KIND_TXN_CHUNK | KIND_TXN_ABORT)
+    ) {
+        // Non-timestamped chunk/abort frames (ADR-0081) carry `txn_id`, not a commit timestamp,
+        // and are not committed records.
+        return Ok(Some((0, None, frame_len)));
+    }
     let Some(ts_bytes) = payload.get(3..11) else {
         return Ok(None);
     };
@@ -1866,9 +1920,9 @@ fn frame_ts_at_window(
         let Some(next_ts) = ts.checked_next() else {
             return Ok(None);
         };
-        return Ok(Some((2, next_ts, (FRAME_HEADER + plen) as u64)));
+        return Ok(Some((2, Some(next_ts), frame_len)));
     }
-    Ok(Some((1, ts, (FRAME_HEADER + plen) as u64)))
+    Ok(Some((1, Some(ts), frame_len)))
 }
 
 /// Sub-buckets per power of two of [`SyncStats`]'s histogram.
@@ -4722,6 +4776,114 @@ mod tests {
                 segment_name(Timestamp::new(7)),
             ]
         );
+    }
+
+    #[test]
+    fn orphan_chunk_advances_max_seen_txn_id_and_frame_ts_skips_chunks() {
+        let vfs = SimVfs::new(8111);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.append_chunk(&crate::record::TxnChunkRecord {
+            txn_id: TxnId::new(42),
+            chunk_no: 0,
+            mutations: vec![RowMutation {
+                table: TableId::new(0),
+                row_id: RowId::new(1),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(1)])),
+            }],
+        })
+        .unwrap();
+        w.append_abort(TxnId::new(55)).unwrap();
+        w.append(&rec(2, 10)).unwrap();
+        w.sync_point().unwrap().sync().unwrap();
+        drop(w);
+
+        let mut reader = WalReader::new(&vfs, Timestamp::ZERO).unwrap();
+        let mut seen_ts = Vec::new();
+        while let Some(entry) = reader.next_entry().unwrap() {
+            seen_ts.push(entry.record.commit_ts().get());
+        }
+        assert_eq!(seen_ts, vec![1, 2]);
+        assert_eq!(reader.max_seen_txn_id(), Some(TxnId::new(55)));
+
+        // Even when `after >= 2` skips all commits, covered/active chunk/abort frames still
+        // report `max_seen_txn_id` and `count_remaining_frames` does not misread `txn_id` as a ts.
+        let mut reader2 = WalReader::new(&vfs, Timestamp::new(2)).unwrap();
+        assert!(reader2.next_entry().unwrap().is_none());
+        assert_eq!(reader2.max_seen_txn_id(), Some(TxnId::new(55)));
+    }
+
+    #[test]
+    fn torn_chunk_preceding_unsynced_txn_commit_recovers_as_torn_tail() {
+        let vfs = SimVfs::new(8112);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.sync_point().unwrap().sync().unwrap();
+        drop(w);
+
+        let (name, mut data) = last_segment(&vfs);
+        let h = SegmentHeader::parse(&data).unwrap();
+        // Append a torn (corrupted) TxnChunk followed by a valid unsynced TxnCommit at ts=2
+        // (synced_through = 1 < 2) in the same unsynced group.
+        let mut torn_chunk = h.frame(
+            &encode_txn_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(7),
+                chunk_no: 0,
+                mutations: vec![],
+            }),
+            Timestamp::new(1),
+        );
+        let last = torn_chunk.len() - 1;
+        torn_chunk[last] ^= 0xff;
+        data.extend_from_slice(&torn_chunk);
+        data.extend_from_slice(&h.frame(
+            &encode_txn_commit(&crate::record::TxnCommitRecord {
+                commit_ts: Timestamp::new(2),
+                txn_id: TxnId::new(7),
+                catalog_version: CatalogVersion::ZERO,
+                chunk_count: 1,
+                chunks_crc: 0,
+                mutations: vec![],
+            }),
+            Timestamp::new(1),
+        ));
+        vfs.overwrite(&name, data);
+
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan), vec![1]);
+        assert!(scan.torn_tail);
+        assert_eq!(scan.lost_after_tear, 1);
+
+        // Also verify a torn KIND_TXN_CHUNK followed by an unsynced Single(Commit) at ts == torn
+        // (concurrent normal commit interleaved with chunked commit before sync).
+        let vfs2 = SimVfs::new(8113);
+        let mut w2 = WalWriter::create(Arc::new(vfs2.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w2.append(&rec(1, 10)).unwrap();
+        w2.sync_point().unwrap().sync().unwrap();
+        drop(w2);
+        let (name2, mut data2) = last_segment(&vfs2);
+        let h2 = SegmentHeader::parse(&data2).unwrap();
+        let mut torn_chunk2 = h2.frame(
+            &encode_txn_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(8),
+                chunk_no: 0,
+                mutations: vec![RowMutation {
+                    table: TableId::new(0),
+                    row_id: RowId::new(1),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(1)])),
+                }],
+            }),
+            Timestamp::new(1),
+        );
+        let last2 = torn_chunk2.len() - 1;
+        torn_chunk2[last2] ^= 0xff;
+        data2.extend_from_slice(&torn_chunk2);
+        data2.extend_from_slice(&h2.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
+        vfs2.overwrite(&name2, data2);
+        let scan2 = read_wal(&vfs2, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan2), vec![1]);
+        assert!(scan2.torn_tail);
+        assert_eq!(scan2.lost_after_tear, 1);
     }
 }
 
