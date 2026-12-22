@@ -473,6 +473,14 @@ impl Server {
     // deterministic engine core (ADR-0011).
     #[allow(clippy::disallowed_methods)]
     pub fn start(db: Database, config: ServerConfig) -> Result<ServerHandle> {
+        if let Some(auth) = &config.auth
+            && auth.password.is_empty()
+        {
+            return Err(Error::InvalidValue {
+                message: "AuthConfig password must not be empty; set auth: None to disable authentication"
+                    .to_owned(),
+            });
+        }
         #[cfg(feature = "tls")]
         let tls_config = config
             .tls
@@ -486,18 +494,36 @@ impl Server {
             });
         }
         let require_tls = config.tls.as_ref().is_some_and(|t| t.require_tls);
+        if let Some(auth) = &config.auth
+            && auth.method == AuthMethod::Cleartext
+            && !require_tls
+        {
+            eprintln!(
+                "rizzdb-server event=auth_warning detail=\"cleartext auth enabled without require_tls\""
+            );
+        }
 
         let listener = TcpListener::bind(&config.listen_addr).map_err(|e| io_err("tcp_bind", e))?;
         let local_addr = listener.local_addr().map_err(|e| io_err("tcp_addr", e))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| io_err("tcp_nonblocking", e))?;
 
         if !local_addr.ip().is_loopback() && config.auth.is_none() {
             eprintln!(
-                "WARNING: rizzdb-server is bound to non-loopback address {local_addr} without authentication; configure AuthConfig / RIZZDB_PASSWORD and TLS before exposing to a network"
+                "rizzdb-server event=auth_warning listen={local_addr} detail=\"bound to non-loopback address without authentication; configure AuthConfig / RIZZDB_PASSWORD and TLS\""
             );
         }
+
+        let engine_arc = db.engine_arc();
+        let rec = engine_arc.recovery_report();
+        eprintln!(
+            "rizzdb-server event=startup_recovery listen={local_addr} replayed={} torn_tail={} lost_after_tear={} checkpointed={} components={} orphans_deleted={} orphans_kept={}",
+            rec.replayed,
+            rec.torn_tail,
+            rec.lost_after_tear,
+            rec.checkpointed,
+            rec.components,
+            rec.orphans_deleted.len(),
+            rec.orphans_kept.len(),
+        );
 
         let query_pool = db.query_memory_pool().cloned().or_else(|| {
             config
@@ -537,9 +563,6 @@ impl Server {
             let maddr = mlistener
                 .local_addr()
                 .map_err(|e| io_err("metrics_addr", e))?;
-            mlistener
-                .set_nonblocking(true)
-                .map_err(|e| io_err("metrics_nonblocking", e))?;
             let mruntime = Arc::clone(&runtime);
             let mthread = thread::Builder::new()
                 .name("rizzdb-metrics".to_owned())
@@ -572,7 +595,7 @@ impl Server {
                             clients.retain(|h| !h.is_finished());
                             return;
                         };
-                        if clients.len() > 256 {
+                        if clients.len() > 64 {
                             clients.retain(|h| !h.is_finished());
                         }
                         // Reject immediately if authenticated connection cap is already full
@@ -590,6 +613,12 @@ impl Server {
                             accept_runtime.try_acquire_pre_auth()
                         };
                         let Some(pre_auth_guard) = pre_auth_guard else {
+                            eprintln!(
+                                "rizzdb-server event=connection_saturated reason={} active={} pre_auth={}",
+                                if active_full { "max_connections" } else { "max_pre_auth_connections" },
+                                accept_runtime.metrics.connections_active.load(Ordering::Acquire),
+                                accept_runtime.metrics.pre_auth_active.load(Ordering::Acquire),
+                            );
                             if rejecting.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_REJECTORS
                             {
                                 let rej_count = Arc::clone(&rejecting);
@@ -629,12 +658,20 @@ impl Server {
                             .spawn(move || {
                                 let _ =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        let _ = protocol::handle_client(
+                                        if let Err(err) = protocol::handle_client(
                                             stream,
                                             Arc::clone(&client_rt),
                                             pid,
                                             Some(pre_auth_guard),
-                                        );
+                                        ) && !matches!(
+                                            err.kind(),
+                                            io::ErrorKind::UnexpectedEof
+                                                | io::ErrorKind::ConnectionReset
+                                        ) {
+                                            eprintln!(
+                                                "rizzdb-server event=client_disconnect pid={pid} error={err:?}"
+                                            );
+                                        }
                                     }));
                             })
                         {
@@ -649,6 +686,9 @@ impl Server {
             Ok(handle) => handle,
             Err(e) => {
                 shutdown.store(true, Ordering::Release);
+                if let Some(maddr) = metrics_addr {
+                    wake_listener(maddr);
+                }
                 if let Some(m) = metrics_thread.take() {
                     let _ = m.join();
                 }
@@ -666,6 +706,22 @@ impl Server {
             metrics_thread,
         })
     }
+}
+
+/// Wakes a blocking [`TcpListener::accept`] loop immediately during server shutdown via a
+/// short-timeout loopback self-connect (`ADR-0100`).
+#[allow(clippy::disallowed_methods)]
+fn wake_listener(addr: SocketAddr) {
+    let wake_addr = match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+        }
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
 }
 
 /// Answers a client when `max_connections` or the pre-auth pool is saturated:
@@ -767,19 +823,26 @@ impl ServerHandle {
             .map_or_else(ServerMetricsSnapshot::default, |r| r.metrics.snapshot())
     }
 
+    fn stop_threads(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(t) = self.accept_thread.take() {
+            wake_listener(self.local_addr);
+            let _ = t.join();
+        }
+        if let Some(t) = self.metrics_thread.take() {
+            if let Some(maddr) = self.metrics_addr {
+                wake_listener(maddr);
+            }
+            let _ = t.join();
+        }
+        let _ = self.runtime.take();
+    }
+
     /// Stops accepting new connections, joins all client and metrics threads (rolling back any
     /// uncommitted transactions and releasing their session pins), drops the shared runtime, and
     /// closes the underlying [`Database`] so `LOCK` is released immediately.
     pub fn shutdown(mut self) -> Result<()> {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(t) = self.accept_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.metrics_thread.take() {
-            let _ = t.join();
-        }
-        // Drop the server's Arc<Engine> reference before closing Database so LOCK releases now.
-        let _ = self.runtime.take();
+        self.stop_threads();
         if let Some(db) = self.db.take() {
             db.close()?;
         }
@@ -789,20 +852,14 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(t) = self.accept_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.metrics_thread.take() {
-            let _ = t.join();
-        }
-        let _ = self.runtime.take();
+        self.stop_threads();
     }
 }
 
-/// Drives a non-blocking accept loop that retries transient errors (`EMFILE`, `ENFILE`,
-/// `ECONNABORTED`, `ECONNRESET`, `Interrupted`, etc.) with bounded exponential backoff
-/// (`5 ms` -> `100 ms`) and throttled error logging. Only setting `shutdown` terminates the loop.
+/// Drives an accept loop that retries transient errors (`EMFILE`, `ENFILE`, `ECONNABORTED`,
+/// `ECONNRESET`, `Interrupted`, etc.) with bounded exponential backoff (`5 ms` -> `100 ms`) and
+/// throttled error logging. Blocking listeners wake on shutdown via [`wake_listener`]; only
+/// setting `shutdown` terminates the loop (`ADR-0100`).
 #[allow(clippy::disallowed_methods)]
 fn run_resilient_accept_loop<T>(
     shutdown: &AtomicBool,
@@ -819,6 +876,10 @@ fn run_resilient_accept_loop<T>(
     while !shutdown.load(Ordering::Acquire) {
         match accept_fn() {
             Ok(item) => {
+                if shutdown.load(Ordering::Acquire) {
+                    drop(item);
+                    break;
+                }
                 backoff = MIN_BACKOFF;
                 on_event(Some(item));
             }

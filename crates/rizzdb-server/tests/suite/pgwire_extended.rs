@@ -3718,3 +3718,424 @@ fn pgwire_catalog_dependency_and_binder_sqlstates() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn pgwire_strict_utf8_nul_unknown_tag_stray_copy_and_search_path_cache() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+
+    // 1. Invalid UTF-8 in startup packet returns FATAL 22021.
+    {
+        let mut raw = TcpStream::connect(addr).expect("connect");
+        raw.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0bad\xff\xfe\0\0");
+        let len = (body.len() + 4) as i32;
+        raw.write_all(&len.to_be_bytes()).expect("w");
+        raw.write_all(&body).expect("w");
+        raw.flush().expect("flush");
+        let mut buf = [0u8; 512];
+        let n = raw.read(&mut buf).expect("read");
+        assert!(n > 5 && buf[0] == b'E', "expected FATAL ErrorResponse");
+        let err = parse_error_code_and_msg(&buf[5..n]);
+        assert!(err.contains("22021"), "expected 22021, got {err}");
+    }
+
+    // 2. Non-UTF8 client_encoding in startup packet returns FATAL 0A000.
+    {
+        let mut raw = TcpStream::connect(addr).expect("connect");
+        raw.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608_i32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0client_encoding\0LATIN1\0\0");
+        let len = (body.len() + 4) as i32;
+        raw.write_all(&len.to_be_bytes()).expect("w");
+        raw.write_all(&body).expect("w");
+        raw.flush().expect("flush");
+        let mut buf = [0u8; 512];
+        let n = raw.read(&mut buf).expect("read");
+        assert!(n > 5 && buf[0] == b'E', "expected FATAL ErrorResponse");
+        let err = parse_error_code_and_msg(&buf[5..n]);
+        assert!(err.contains("0A000"), "expected 0A000, got {err}");
+    }
+
+    let mut c = ExtClient::connect_plain(addr, "postgres", None).expect("connect");
+    let run_q = |client: &mut ExtClient, sql: &str| {
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        client.send_msg(b'Q', &q);
+        client.flush();
+        client.read_until_ready()
+    };
+
+    let (msgs, status) = run_q(&mut c, "CREATE TABLE u8 (id INT PRIMARY KEY, s TEXT)");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    // 3. Invalid UTF-8 and embedded NUL in Simple Query -> 22021.
+    for raw_q in [
+        b"INSERT INTO u8 VALUES (1, 'bad\xff\xfeutf')\0".as_slice(),
+        b"INSERT INTO u8 VALUES (1, 'a\0b')\0".as_slice(),
+    ] {
+        c.send_msg(b'Q', raw_q);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .expect("expected 22021 error");
+        assert!(err.starts_with("22021"), "expected 22021, got {err}");
+    }
+
+    // 4. Embedded NUL and invalid UTF-8 in bound text parameters -> 22021.
+    for bad_param in [b"a\0b".as_slice(), b"\xff\xfe".as_slice()] {
+        c.send_parse("", "INSERT INTO u8 VALUES (2, $1)", &[25]);
+        c.send_bind("", "", &[0], &[Some(bad_param)], &[0]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .expect("expected 22021 error");
+        assert!(err.starts_with("22021"), "expected 22021, got {err}");
+    }
+
+    // 5. Shared SQL scanner: E'it\'s; ok', dollar quoting, BEGIN/*c*/, DEALLOCATE "my stmt",
+    //    and unterminated block comment rejection.
+    let (msgs, status) = run_q(
+        &mut c,
+        r"INSERT INTO u8 VALUES (3, E'it\'s; ok'); INSERT INTO u8 VALUES (4, $$a;b$$)",
+    );
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    let (msgs, status) = run_q(&mut c, "SELECT s FROM u8 ORDER BY id");
+    assert_eq!(status, b'I');
+    let vals: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| String::from_utf8(parse_data_row(&m.body)[0].clone().expect("non-null")).unwrap())
+        .collect();
+    assert_eq!(vals, vec!["it's; ok", "a;b"]);
+
+    let (msgs, status) = run_q(&mut c, "BEGIN/*c*/");
+    assert_eq!(status, b'T');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, status) = run_q(&mut c, "COMMIT/*done*/");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    c.send_parse("my stmt", "SELECT 1", &[]);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, status) = run_q(&mut c, "DEALLOCATE \"my stmt\"");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    let (msgs, status) = run_q(&mut c, "SELECT 1 /* unterminated");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'E'));
+
+    // 6. Stray CopyData / CopyDone / CopyFail outside COPY are silently ignored.
+    c.send_msg(b'd', b"1\tx\n");
+    c.send_msg(b'c', &[]);
+    c.send_msg(b'f', b"oops\0");
+    let mut after_q = b"SELECT 77\0".to_vec();
+    c.send_msg(b'Q', &after_q);
+    c.flush();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    let row = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body)[0].clone().expect("val"))
+        .expect("row");
+    assert_eq!(row, b"77");
+
+    // 7. Unknown wire tags ('F' and 0x00) in an extended pipeline enter skip_until_sync, emit ONE
+    //    ErrorResponse (with no interior NUL in message) and ONE ReadyForQuery at Sync.
+    for bad_tag in [b'F', 0x00u8] {
+        c.send_parse("", "INSERT INTO u8 VALUES (99, 'rolled_back')", &[]);
+        c.send_bind("", "", &[], &[], &[]);
+        c.send_execute("", 0);
+        c.send_msg(bad_tag, &[0, 0, 0, 0]);
+        c.send_parse("", "INSERT INTO u8 VALUES (100, 'skipped')", &[]);
+        c.send_bind("", "", &[], &[], &[]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let errs: Vec<&WireMsg> = msgs.iter().filter(|m| m.tag == b'E').collect();
+        assert_eq!(errs.len(), 1, "expected exactly 1 ErrorResponse: {msgs:?}");
+        let err = parse_error_code_and_msg(&errs[0].body);
+        assert!(err.starts_with("0A000"), "expected 0A000, got {err}");
+        // Verify clean cstring field structure (no stray NUL bytes inside M).
+        assert!(
+            err.contains("0x"),
+            "expected hex tag in ErrorResponse message: {err}"
+        );
+    }
+    after_q.clear();
+    let (msgs, status) = run_q(&mut c, "SELECT COUNT(*) FROM u8 WHERE id >= 99");
+    assert_eq!(status, b'I');
+    let cnt = msgs
+        .iter()
+        .find(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body)[0].clone().expect("cnt"))
+        .expect("cnt row");
+    assert_eq!(cnt, b"0");
+
+    // 8. Prepared statement cached_desc invalidates when SET search_path changes target schema.
+    for setup in [
+        "CREATE SCHEMA sp1",
+        "CREATE SCHEMA sp2",
+        "CREATE TABLE sp1.items (v INT PRIMARY KEY)",
+        "CREATE TABLE sp2.items (v TEXT PRIMARY KEY)",
+        "SET search_path = sp1",
+    ] {
+        let (msgs, status) = run_q(&mut c, setup);
+        assert_eq!(status, b'I');
+        assert!(msgs.iter().all(|m| m.tag != b'E'), "{setup}: {msgs:?}");
+    }
+    c.send_parse("sp_stmt", "SELECT v FROM items", &[]);
+    c.send_describe(b'S', "sp_stmt");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().any(|m| m.tag == b'T'));
+
+    let (msgs, status) = run_q(&mut c, "SET search_path = sp2");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    // Re-describing after SET search_path = sp2 must not return stale sp1 INT4 metadata; because
+    // result column type changed from INT4 to TEXT, it must fail with RESULT_SHAPE_CHANGED.
+    c.send_describe(b'S', "sp_stmt");
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().any(|m| m.tag == b'E'),
+        "expected cached_desc invalidation error on search_path shape change, got {msgs:?}"
+    );
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn pgwire_backpressure_cancel_and_copy_out_never_corrupt_framing() {
+    let db = Database::in_memory().expect("db");
+    db.execute("CREATE TABLE bp_big (id INT PRIMARY KEY, pad TEXT NOT NULL)")
+        .expect("create");
+    let pad = "x".repeat(400);
+    db.bulk_load(
+        "bp_big",
+        (0..2_000_i32).map(|i| vec![rizzdb::Value::Int32(i), rizzdb::Value::text(&pad)]),
+    )
+    .expect("seed");
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+
+    for (label, sql) in [
+        (
+            "select_stream",
+            "SELECT a.id, REPEAT(a.pad, 10) FROM bp_big a, bp_big b",
+        ),
+        (
+            "copy_to_stdout",
+            "COPY (SELECT a.id, REPEAT(a.pad, 10) FROM bp_big a, bp_big b) TO STDOUT",
+        ),
+    ] {
+        let mut c = ExtClient::connect_plain(addr, "postgres", None).expect(label);
+        let (pid, secret) = c.backend_key.expect("backend key");
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        c.send_msg(b'Q', &q);
+        c.flush();
+
+        // Pause reading so TCP send buffers fill, then send CancelRequest while server is blocked.
+        let cancel_addr = addr;
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            if let Ok(mut k) = TcpStream::connect(cancel_addr) {
+                let mut pkt = Vec::with_capacity(16);
+                pkt.extend_from_slice(&16_i32.to_be_bytes());
+                pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+                pkt.extend_from_slice(&pid.to_be_bytes());
+                pkt.extend_from_slice(&secret.to_be_bytes());
+                let _ = k.write_all(&pkt);
+                let _ = k.flush();
+            }
+        });
+        thread::sleep(Duration::from_millis(500));
+        c.stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 65_536];
+        let mut saw_eof = false;
+        loop {
+            match c.stream.read(&mut tmp) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw.ends_with(b"Z\0\0\0\x05I") {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        cancel_thread.join().expect("cancel join");
+
+        // Walk every frame from offset 0: every complete frame MUST have a valid tag and length.
+        // If a frame was truncated at EOF (server poisoned & closed mid-write), no `ReadyForQuery`
+        // may follow and the socket must be closed.
+        let mut pos = 0usize;
+        let mut saw_z = false;
+        let mut saw_e57014 = false;
+        let mut truncated_at_eof = false;
+        while pos + 5 <= raw.len() {
+            let tag = raw[pos];
+            let len = i32::from_be_bytes(raw[pos + 1..pos + 5].try_into().expect("len"));
+            assert!(
+                matches!(tag, b'T' | b'D' | b'H' | b'd' | b'c' | b'C' | b'E' | b'Z')
+                    && (4..=(16 * 1024 * 1024)).contains(&len),
+                "{label}: corrupt pgwire header at offset {pos}: tag=0x{tag:02x} len={len}"
+            );
+            let end = pos + 1 + (len as usize);
+            if end > raw.len() {
+                truncated_at_eof = true;
+                break;
+            }
+            let body = &raw[pos + 5..end];
+            if tag == b'E' && parse_error_code_and_msg(body).starts_with("57014") {
+                saw_e57014 = true;
+            } else if tag == b'Z' {
+                saw_z = true;
+            }
+            pos = end;
+        }
+        if truncated_at_eof {
+            assert!(
+                saw_eof && !saw_z,
+                "{label}: truncated frame must close cleanly without ReadyForQuery (saw_eof={saw_eof}, saw_z={saw_z})"
+            );
+        } else if saw_z {
+            assert!(
+                saw_e57014,
+                "{label}: open ReadyForQuery after cancel must include 57014"
+            );
+            // Connection stayed cleanly synchronized: verify next query works.
+            let mut probe = b"SELECT 4242\0".to_vec();
+            c.send_msg(b'Q', &probe);
+            c.flush();
+            let (msgs, status) = c.read_until_ready();
+            assert_eq!(status, b'I');
+            assert!(msgs.iter().any(|m| m.tag == b'D'));
+            probe.clear();
+        } else {
+            assert!(
+                saw_eof,
+                "{label}: expected either clean 57014+ReadyForQuery or clean EOF close"
+            );
+        }
+    }
+
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn server_fail_closed_empty_password_and_fast_blocking_accept() {
+    // 1. Server::start must reject an empty AuthConfig password rather than accepting empty auth.
+    let db_empty = Database::in_memory().expect("db");
+    let err = Server::start(
+        db_empty,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig {
+                user: Some("admin".to_owned()),
+                password: String::new(),
+                method: AuthMethod::ScramSha256,
+            }),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("empty AuthConfig password must fail closed");
+    assert!(
+        err.to_string().contains("empty"),
+        "expected empty password error, got {err}"
+    );
+
+    // 2. Blocking accept loop wakes immediately (no 10 ms sleep per connection).
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+    let mut samples_us = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = std::time::Instant::now();
+        let c = ExtClient::connect_plain(addr, "postgres", None).expect("connect");
+        samples_us.push(t0.elapsed().as_micros());
+        c.terminate();
+    }
+    samples_us.sort_unstable();
+    let median_ms = samples_us[samples_us.len() / 2] as f64 / 1000.0;
+    assert!(
+        median_ms < 5.0,
+        "expected blocking accept median connect latency < 5 ms (was ~10 ms with sleep), got {median_ms:.2} ms"
+    );
+
+    handle.shutdown().expect("shutdown");
+}

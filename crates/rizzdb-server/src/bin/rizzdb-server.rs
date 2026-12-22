@@ -331,16 +331,46 @@ fn main() {
     }
 
     let resolved_password = if let Some(path) = password_file {
-        Some(read_password_file(&path))
-    } else if password.is_some() {
-        password
+        let pw = read_password_file(&path);
+        if pw.is_empty() {
+            eprintln!(
+                "error: --password-file {path:?} is empty; refusing to start with an empty password"
+            );
+            process::exit(2);
+        }
+        Some(pw)
+    } else if let Some(pw) = password {
+        if pw.is_empty() {
+            eprintln!("error: --password must not be empty");
+            process::exit(2);
+        }
+        Some(pw)
     } else {
-        env::var("RIZZDB_PASSWORD").ok().filter(|s| !s.is_empty())
+        match env::var("RIZZDB_PASSWORD") {
+            Ok(pw) if pw.is_empty() => {
+                eprintln!(
+                    "error: RIZZDB_PASSWORD is set to an empty string; unset it to run without authentication or provide a non-empty password"
+                );
+                process::exit(2);
+            }
+            Ok(pw) => Some(pw),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("error: RIZZDB_PASSWORD is not valid UTF-8");
+                process::exit(2);
+            }
+        }
     };
 
     if user.is_some() && resolved_password.is_none() {
         eprintln!("--user requires --password, --password-file, or RIZZDB_PASSWORD");
         process::exit(2);
+    }
+
+    if resolved_password.is_some() && auth_method == AuthMethod::Cleartext && !require_tls {
+        eprintln!(
+            "WARNING: --auth-method cleartext enabled without --require-tls; passwords will be sent in plaintext"
+        );
     }
 
     server_cfg.auth = resolved_password.map(|pw| AuthConfig {

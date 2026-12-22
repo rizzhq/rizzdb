@@ -328,6 +328,17 @@ fn invalid_value(message: impl Into<String>) -> Error {
     }
 }
 
+fn decode_utf8_no_nul<'a>(bytes: &'a [u8], context: &str) -> Result<&'a str> {
+    if bytes.contains(&0) {
+        return Err(Error::InvalidEncoding {
+            message: format!("invalid byte sequence for encoding \"UTF8\" in {context}: 0x00"),
+        });
+    }
+    std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+        message: format!("invalid byte sequence for encoding \"UTF8\" in {context}: {e}"),
+    })
+}
+
 /// Days from 1970-01-01 to `y-m-d` (Howard Hinnant's `days_from_civil`; any month and day in
 /// range).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -3665,17 +3676,13 @@ impl DataType {
                 .map_err(|_| invalid_value("binary FLOAT8 expects 8 bytes")),
             1700 => Decimal::decode_pg_binary(bytes).map(Value::Decimal),
             17 => Ok(Value::bytes(bytes.to_vec())),
-            19 | 25 | 705 | 1042 | 1043 => std::str::from_utf8(bytes)
-                .map(Value::text)
-                .map_err(|e| invalid_value(format!("invalid UTF-8 binary text: {e}"))),
-            114 => std::str::from_utf8(bytes)
-                .map_err(|e| invalid_value(format!("invalid UTF-8 binary json: {e}")))
-                .and_then(|s| Self::Json.parse_value(s)),
+            19 | 25 | 705 | 1042 | 1043 => {
+                decode_utf8_no_nul(bytes, "binary text").map(Value::text)
+            }
+            114 => decode_utf8_no_nul(bytes, "binary json").and_then(|s| Self::Json.parse_value(s)),
             3802 => {
                 let payload = bytes.strip_prefix(&[1]).unwrap_or(bytes);
-                std::str::from_utf8(payload)
-                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary jsonb: {e}")))
-                    .and_then(|s| Self::Json.parse_value(s))
+                decode_utf8_no_nul(payload, "binary jsonb").and_then(|s| Self::Json.parse_value(s))
             }
             1082 => bytes
                 .try_into()
@@ -3759,15 +3766,10 @@ impl DataType {
                 Ok(Value::Uuid(arr))
             }
             Self::Json => {
-                let s = std::str::from_utf8(bytes)
-                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary json: {e}")))?;
+                let s = decode_utf8_no_nul(bytes, "binary json")?;
                 Self::Json.parse_value(s)
             }
-            Self::Text => {
-                let s = std::str::from_utf8(bytes)
-                    .map_err(|e| invalid_value(format!("invalid UTF-8 binary text: {e}")))?;
-                Ok(Value::text(s))
-            }
+            Self::Text => decode_utf8_no_nul(bytes, "binary text").map(Value::text),
             Self::Array(elem) => {
                 let s = crate::array::decode_pg_binary_array(bytes, Some(elem.to_data_type()))?;
                 Ok(Value::text(&s))

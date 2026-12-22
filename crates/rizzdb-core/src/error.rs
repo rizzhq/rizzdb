@@ -108,6 +108,12 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
+    /// Invalid character encoding or embedded NUL byte in UTF-8 text/wire input (SQLSTATE `22021`,
+    /// `ADR-0100`).
+    InvalidEncoding {
+        /// What is wrong.
+        message: String,
+    },
     /// A table definition is invalid.
     InvalidSchema {
         /// What is wrong.
@@ -421,6 +427,7 @@ impl std::fmt::Display for Error {
             }
             Self::InvalidJson { message } => write!(f, "invalid JSON: {message}"),
             Self::InvalidValue { message } => write!(f, "invalid value: {message}"),
+            Self::InvalidEncoding { message } => f.write_str(message),
             Self::InvalidSchema { message } => write!(f, "invalid schema: {message}"),
             Self::DependentObjectsStillExist { message } => f.write_str(message),
             Self::CommitOutcomeUnknown => f.write_str("commit outcome unknown"),

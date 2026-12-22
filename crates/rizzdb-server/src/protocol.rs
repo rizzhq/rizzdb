@@ -16,14 +16,15 @@ use rizzdb_log::{StdVfs, Vfs};
 use rizzdb_query::{
     BeginOutcome, CommitOutcome, MemoryReservation, PreparedDescription, PreparedSql,
     QueryMemoryPool, SessionGucs, SqlResult, SqlSession, estimate_result_set_bytes,
+    peek_leading_sql_keyword, split_sql_statements, strip_leading_sql_comments, strip_sql_comments,
 };
 use rizzdb_txn::{BackupOptions, Engine, Session, VerifyOptions};
 
 use crate::scram::{ScramChallenge, constant_time_eq, random_cancel_key};
 use crate::wire::{
     ClientStream, MAX_MESSAGE_LEN, MAX_STARTUP_MESSAGE_LEN, StartupPacket, decode_param,
-    effective_result_format, read_cstr, read_i16, read_i32, read_startup_packet, sqlstate,
-    try_read_message, write_auth_cleartext, write_auth_ok, write_auth_sasl,
+    effective_result_format, format_wire_tag, read_cstr, read_i16, read_i32, read_startup_packet,
+    sqlstate, try_read_message, write_auth_cleartext, write_auth_ok, write_auth_sasl,
     write_auth_sasl_continue, write_auth_sasl_final, write_backend_key, write_bind_complete,
     write_close_complete, write_command_complete, write_empty_query, write_error, write_fatal,
     write_no_data, write_notice, write_param_description, write_param_status, write_parse_complete,
@@ -87,8 +88,9 @@ enum StatementKind {
     Sql {
         prepared: Arc<PreparedSql>,
         declared_param_oids: Vec<i32>,
-        /// Cached `(catalog_version, param_types, desc)` to avoid re-binding on every Bind/Describe.
-        cached_desc: Option<(CatalogVersion, Vec<Option<DataType>>, StatementDesc)>,
+        /// Cached `(catalog_version, search_path, param_types, desc)` to avoid re-binding on every
+        /// Bind/Describe while invalidating on DDL or `SET search_path` (`ADR-0100`).
+        cached_desc: Option<(CatalogVersion, String, Vec<Option<DataType>>, StatementDesc)>,
         /// The result column types of the statement's first description: a later description
         /// that differs (DDL changed the result) fails instead of sending rows a client
         /// decodes with the description it already has, as in PostgreSQL.
@@ -347,6 +349,11 @@ pub(crate) fn handle_client(
                 handle_cancel_request(&stream, &runtime, target_pid, target_key);
                 return Ok(());
             }
+            Ok(StartupPacket::InvalidEncoding(msg)) => {
+                let _ = write_fatal(&mut stream, "22021", &msg);
+                let _ = stream.flush();
+                return Ok(());
+            }
             Ok(StartupPacket::Closed) => return Ok(()),
             Ok(StartupPacket::Startup { params }) => break params,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
@@ -396,6 +403,11 @@ pub(crate) fn handle_client_stream(
                 secret_key: target_key,
             }) => {
                 handle_cancel_request(stream, &runtime, target_pid, target_key);
+                return Ok(());
+            }
+            Ok(StartupPacket::InvalidEncoding(msg)) => {
+                let _ = write_fatal(stream, "22021", &msg);
+                let _ = stream.flush();
                 return Ok(());
             }
             Ok(StartupPacket::Closed) => return Ok(()),
@@ -464,6 +476,7 @@ fn handle_post_startup(
 
     // Enforce require_tls if configured.
     if runtime.require_tls && !stream.is_tls() {
+        eprintln!("rizzdb-server event=tls_required_rejected pid={pid}");
         runtime
             .metrics
             .auth_failures
@@ -493,6 +506,7 @@ fn handle_post_startup(
     // Release the pre-auth handshake slot and atomically acquire an authenticated session slot.
     drop(pre_auth_guard);
     let Some(_active_guard) = runtime.try_acquire_active() else {
+        eprintln!("rizzdb-server event=connection_saturated reason=max_connections pid={pid}");
         runtime
             .metrics
             .connections_rejected
@@ -666,21 +680,45 @@ fn handle_post_startup(
 
         let panicked = match tag {
             b'Q' => {
-                let sql = match body.iter().position(|&b| b == 0) {
-                    Some(end) => String::from_utf8_lossy(&body[..end]).into_owned(),
-                    None => String::from_utf8_lossy(&body).into_owned(),
-                };
-                match run_step(propagate_panics, || {
-                    handle_simple_query(stream, &mut state, &runtime, &sql)
-                }) {
-                    Ok(res) => {
-                        res?;
-                        state.cancel_flag.store(false, Ordering::Release);
-                        write_ready(stream, state.ready_status())?;
-                        stream.flush()?;
-                        false
+                let raw_sql = body.strip_suffix(b"\0").unwrap_or(&body);
+                if raw_sql.contains(&0) {
+                    state.mark_error();
+                    state.cancel_flag.store(false, Ordering::Release);
+                    write_error(
+                        stream,
+                        "22021",
+                        "invalid byte sequence for encoding \"UTF8\": 0x00",
+                    )?;
+                    write_ready(stream, state.ready_status())?;
+                    stream.flush()?;
+                    false
+                } else {
+                    match std::str::from_utf8(raw_sql) {
+                        Ok(sql) => match run_step(propagate_panics, || {
+                            handle_simple_query(stream, &mut state, &runtime, sql)
+                        }) {
+                            Ok(res) => {
+                                res?;
+                                state.cancel_flag.store(false, Ordering::Release);
+                                write_ready(stream, state.ready_status())?;
+                                stream.flush()?;
+                                false
+                            }
+                            Err(_) => true,
+                        },
+                        Err(e) => {
+                            state.mark_error();
+                            state.cancel_flag.store(false, Ordering::Release);
+                            write_error(
+                                stream,
+                                "22021",
+                                &format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+                            )?;
+                            write_ready(stream, state.ready_status())?;
+                            stream.flush()?;
+                            false
+                        }
                     }
-                    Err(_) => true,
                 }
             }
             b'P' => match run_step(propagate_panics, || handle_parse(&mut state, &body)) {
@@ -718,13 +756,7 @@ fn handle_post_startup(
             }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
-                    if matches!(
-                        err,
-                        Error::Io {
-                            op: "pgwire_write",
-                            ..
-                        }
-                    ) {
+                    if is_fatal_write_err(&err) || stream.is_broken() {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                     }
                     let code = aborted_sqlstate(&state, &err);
@@ -741,13 +773,14 @@ fn handle_post_startup(
             }) {
                 Ok(Ok(())) => false,
                 Ok(Err(err)) => {
-                    if matches!(
-                        err,
-                        Error::Io {
-                            op: "pgwire_write",
-                            ..
+                    if is_fatal_write_err(&err) || stream.is_broken() {
+                        if let Error::Io { message, .. } = &err
+                            && message.contains("statement timeout")
+                        {
+                            eprintln!(
+                                "rizzdb-server event=statement_timeout pid={pid} reason={message:?}"
+                            );
                         }
-                    ) {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                     }
                     if matches!(
@@ -762,6 +795,7 @@ fn handle_post_startup(
                         let _ = stream.flush();
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                     }
+                    log_statement_timeout(&err);
                     let code = aborted_sqlstate(&state, &err);
                     state.mark_error();
                     state.skip_until_sync = true;
@@ -807,20 +841,31 @@ fn handle_post_startup(
                 }
                 Err(_) => true,
             },
+            // Stray COPY sub-protocol messages outside an active COPY are silently ignored,
+            // matching PostgreSQL (`PostgresMain` in `postgres.c`).
+            b'd' | b'c' | b'f' => false,
             other => {
                 state.mark_error();
-                state.cancel_flag.store(false, Ordering::Release);
+                state.skip_until_sync = true;
                 write_error(
                     stream,
                     "0A000",
-                    &format!("unsupported PostgreSQL wire message '{}'", other as char),
+                    &format!(
+                        "unsupported PostgreSQL wire message {}",
+                        format_wire_tag(other)
+                    ),
                 )?;
-                write_ready(stream, state.ready_status())?;
                 stream.flush()?;
                 false
             }
         };
         if panicked {
+            if stream.is_broken() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "panic after broken client stream",
+                ));
+            }
             state.mark_error();
             write_error(stream, "XX000", "internal error during statement execution")?;
             if tag == b'Q' || tag == b'S' {
@@ -836,6 +881,24 @@ fn handle_post_startup(
 
     // Dropping `state` drops any active `OwnedTxn` (releasing its pin) and any `MemoryReservation`.
     Ok(())
+}
+
+/// Returns `true` when `err` represents an outbound pgwire write failure (including `COPY TO
+/// STDOUT`) that may have left the wire stream mid-frame and must terminate the connection
+/// (`ADR-0100`).
+fn is_fatal_write_err(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io { op, .. } if *op == "pgwire_write" || op.starts_with("copy_out_")
+    )
+}
+
+fn log_statement_timeout(err: &Error) {
+    if let Error::QueryCancelled { reason } = err
+        && reason.contains("timeout")
+    {
+        eprintln!("rizzdb-server event=statement_timeout reason={reason:?}");
+    }
 }
 
 // Network auth deadline sits outside the deterministic engine core (ADR-0011).
@@ -867,6 +930,7 @@ fn read_auth_message(
 }
 
 fn fail_auth(stream: &mut ClientStream, client_user: &str) -> io::Result<bool> {
+    eprintln!("rizzdb-server event=auth_failed user={client_user:?}");
     write_fatal(
         stream,
         "28P01",
@@ -950,123 +1014,74 @@ fn authenticate(
     }
 }
 
-/// Strips leading ASCII whitespace, `-- ...` line comments, and `/* ... */` (including nested)
-/// block comments from `sql` so control-command detection handles commented statements cleanly.
-fn strip_leading_sql_comments(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(rest) = sql.strip_prefix("--") {
-            match rest.find('\n') {
-                Some(idx) => sql = &rest[idx + 1..],
-                None => return "",
-            }
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            let bytes = rest.as_bytes();
-            let mut i = 0;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                return sql;
-            }
-            sql = &rest[i..];
-        } else {
-            return sql;
-        }
-    }
-}
-
 /// Maximum byte length of non-COPY pgwire control commands (`BEGIN`, `SET`, `SHOW`, `SAVEPOINT`,
 /// etc.) accepted by [`parse_control_command`].
 const MAX_CONTROL_CMD_BYTES: usize = 16 * 1024;
 /// Maximum byte length of a `COPY ...` control command header accepted by [`parse_control_command`].
 const MAX_COPY_CONTROL_CMD_BYTES: usize = 256 * 1024;
 
-/// Strips `--` line comments and nested `/* ... */` block comments outside quotes from a short
-/// matched control command so embedded comments (e.g. `BEGIN -- note`) still parse cleanly.
-fn strip_control_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_ident = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\'' {
-                if bytes.get(i) == Some(&b'\'') {
-                    out.push('\'');
-                    i += 1;
-                } else {
-                    in_str = false;
-                }
-            }
-            continue;
-        }
-        if in_ident {
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'"' {
-                if bytes.get(i) == Some(&b'"') {
-                    out.push('"');
-                    i += 1;
-                } else {
-                    in_ident = false;
-                }
-            }
-            continue;
-        }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        if b == b'\'' {
-            in_str = true;
-            out.push('\'');
-            i += 1;
-        } else if b == b'"' {
-            in_ident = true;
-            out.push('"');
-            i += 1;
-        } else {
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+/// Parses `DEALLOCATE [PREPARE] { name | ALL }`, preserving double-quoted identifiers containing
+/// spaces or escaped quotes (`"my stmt"`, `"a""b"`).
+fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
+    let after_kw = clean.get("DEALLOCATE".len()..).unwrap_or("").trim_start();
+    if after_kw.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: "syntax error at end of DEALLOCATE".to_owned(),
+        });
     }
-    out
+    let target = if after_kw.len() >= "PREPARE".len()
+        && after_kw[.."PREPARE".len()].eq_ignore_ascii_case("PREPARE")
+        && after_kw
+            .as_bytes()
+            .get("PREPARE".len())
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'"')
+    {
+        after_kw["PREPARE".len()..].trim()
+    } else {
+        after_kw.trim()
+    };
+    if target.is_empty() {
+        return Err(Error::InvalidQuery {
+            message: "syntax error at end of DEALLOCATE".to_owned(),
+        });
+    }
+    if target.eq_ignore_ascii_case("ALL") {
+        return Ok(ControlCommand::Deallocate(None));
+    }
+    if target.starts_with('"') {
+        let bytes = target.as_bytes();
+        let mut i = 1;
+        let mut out = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    out.push('"');
+                    i += 2;
+                } else {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+            } else {
+                let ch = target[i..].chars().next().expect("valid utf8");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if !closed || !target[i..].trim().is_empty() {
+            return Err(Error::InvalidQuery {
+                message: format!("invalid DEALLOCATE statement name {target:?}"),
+            });
+        }
+        return Ok(ControlCommand::Deallocate(Some(out)));
+    }
+    if target.split_whitespace().count() != 1 {
+        return Err(Error::InvalidQuery {
+            message: format!("invalid DEALLOCATE statement name {target:?}"),
+        });
+    }
+    Ok(ControlCommand::Deallocate(Some(target.to_owned())))
 }
 
 fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
@@ -1077,9 +1092,9 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    // Peek only the first ASCII whitespace-delimited keyword before allocating so multi-megabyte
-    // DML/SELECT statements never trigger `.to_ascii_uppercase()` or `.split_whitespace().collect()`.
-    let first_raw = trimmed.split_whitespace().next().unwrap_or("");
+    // Peek only the leading ASCII keyword (supporting glued comments like `BEGIN/*c*/`) before
+    // allocating so multi-megabyte DML/SELECT statements never trigger full-string copies.
+    let first_raw = peek_leading_sql_keyword(trimmed);
     let is_copy = first_raw.eq_ignore_ascii_case("COPY");
     let is_control = is_copy
         || first_raw.eq_ignore_ascii_case("BEGIN")
@@ -1114,11 +1129,11 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
             message: format!("control command exceeds maximum length ({max_len} bytes)"),
         });
     }
-    let clean_owned = strip_control_comments(trimmed);
+    let clean_owned = strip_sql_comments(trimmed)?;
     let clean = clean_owned.trim().trim_end_matches(';').trim();
     let upper = clean.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
-    let first = words.first().copied().unwrap_or("");
+    let first = peek_leading_sql_keyword(&upper);
     match first {
         "BEGIN" | "START" => parse_begin_command(&words).map(Some),
         "COMMIT" | "END" => parse_commit_command(&words).map(Some),
@@ -1131,26 +1146,7 @@ fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
         "SET" => parse_set_command(&words, clean).map(Some),
         "RESET" => parse_reset_command(&words, clean).map(Some),
         "SHOW" => parse_show_command(&words, clean).map(Some),
-        "DEALLOCATE" => {
-            let rest = clean
-                .split_whitespace()
-                .nth(1)
-                .map(|w| {
-                    if w.eq_ignore_ascii_case("PREPARE") {
-                        clean.split_whitespace().nth(2).unwrap_or("ALL")
-                    } else {
-                        w
-                    }
-                })
-                .unwrap_or("ALL");
-            if rest.eq_ignore_ascii_case("ALL") {
-                Ok(Some(ControlCommand::Deallocate(None)))
-            } else {
-                Ok(Some(ControlCommand::Deallocate(Some(
-                    rest.trim_matches('"').to_owned(),
-                ))))
-            }
-        }
+        "DEALLOCATE" => parse_deallocate_command(clean).map(Some),
         "DISCARD" => parse_discard_command(&words).map(Some),
         "CLOSE" => parse_close_command(&words, clean).map(Some),
         "COPY" => crate::copy::parse_copy_command(clean)
@@ -1664,26 +1660,27 @@ fn handle_simple_query(
             execute_simple_statement(stream, state, runtime, stmt, is_multi)
         };
         if let Err(err) = step_res {
-            if matches!(
-                err,
-                Error::Io {
-                    op: "pgwire_write" | "copy_read" | "copy_desync",
-                    ..
-                }
-            ) {
-                if !matches!(
-                    err,
-                    Error::Io {
-                        op: "pgwire_write",
-                        ..
-                    }
-                ) {
-                    let code = aborted_sqlstate(state, &err);
-                    let _ = write_fatal(stream, code, &err.to_string());
-                    let _ = stream.flush();
+            if is_fatal_write_err(&err) || stream.is_broken() {
+                if let Error::Io { message, .. } = &err
+                    && message.contains("statement timeout")
+                {
+                    eprintln!("rizzdb-server event=statement_timeout reason={message:?}");
                 }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
             }
+            if matches!(
+                err,
+                Error::Io {
+                    op: "copy_read" | "copy_desync",
+                    ..
+                }
+            ) {
+                let code = aborted_sqlstate(state, &err);
+                let _ = write_fatal(stream, code, &err.to_string());
+                let _ = stream.flush();
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+            }
+            log_statement_timeout(&err);
             let code = aborted_sqlstate(state, &err);
             state.mark_error();
             write_error(stream, code, &err.to_string())?;
@@ -2660,9 +2657,9 @@ fn describe_statement_with_params(
             }
             StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
             StatementKind::Sql {
-                cached_desc: Some((v, param_types, desc)),
+                cached_desc: Some((v, sp, param_types, desc)),
                 ..
-            } if !staged_ddl && *v == cat_ver => {
+            } if !staged_ddl && *v == cat_ver && sp == state.sql.gucs().search_path() => {
                 return Ok((desc.clone(), param_types.clone()));
             }
             StatementKind::Sql { .. } => {}
@@ -2747,6 +2744,7 @@ fn describe_statement_with_params(
             None => {}
         }
     }
+    let cur_search_path = state.sql.gucs().search_path().to_owned();
     let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
         cols.iter()
             .map(|(name, _)| {
@@ -2764,7 +2762,8 @@ fn describe_statement_with_params(
                 .len()
                 .saturating_mul(std::mem::size_of::<Option<DataType>>()),
         )
-        .saturating_add(col_bytes);
+        .saturating_add(col_bytes)
+        .saturating_add(cur_search_path.len());
     let _post_desc_mem = match &state.query_pool {
         Some(pool) if desc_bytes > pre_desc_bytes => {
             Some(pool.reserve(desc_bytes - pre_desc_bytes)?)
@@ -2786,7 +2785,12 @@ fn describe_statement_with_params(
                     .as_mut()
                     .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
             if can_cache {
-                *cached_desc = Some((cat_ver, desc.param_types.clone(), result.clone()));
+                *cached_desc = Some((
+                    cat_ver,
+                    cur_search_path,
+                    desc.param_types.clone(),
+                    result.clone(),
+                ));
                 stmt.approx_bytes = new_stmt_bytes;
                 stmt.cached_desc_bytes = desc_bytes;
                 state.statements_bytes = next_total;
@@ -2921,11 +2925,12 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         }
     }
 
-    // A described statement whose catalog changed is described again: a result that differs
-    // from its first description fails the Bind.
+    // A described statement whose catalog or search_path changed is described again: a result
+    // that differs from its first description fails the Bind.
     {
         let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
         let cat_ver = state.current_catalog_version();
+        let cur_search_path = state.sql.gucs().search_path();
         let stale = matches!(
             state.statements.get(&stmt_name),
             Some(StoredStatement {
@@ -2935,7 +2940,8 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
                     ..
                 },
                 ..
-            }) if staged_ddl || !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
+            }) if staged_ddl
+                || !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
         );
         if stale
             && let Err(Error::Unsupported { message }) =
@@ -2950,13 +2956,14 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
     if !raw_params.is_empty() {
         let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
         let cat_ver = state.current_catalog_version();
+        let cur_search_path = state.sql.gucs().search_path();
         let need_describe = staged_ddl
             || matches!(
                 state.statements.get(&stmt_name),
                 Some(StoredStatement {
                     kind: StatementKind::Sql { cached_desc, .. },
                     ..
-                }) if !matches!(cached_desc, Some((v, _, _)) if *v == cat_ver)
+                }) if !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
             );
         let fresh_inferred: Option<Vec<Option<DataType>>> = if need_describe {
             match describe_statement_with_params(state, &stmt_name) {
@@ -2969,13 +2976,14 @@ fn handle_bind(state: &mut SessionState, body: &[u8]) -> Result<()> {
         } else {
             None
         };
+        let cur_search_path = state.sql.gucs().search_path();
         let (declared_oids, inferred_types): (&[i32], &[Option<DataType>]) =
             match &state.statements[&stmt_name].kind {
                 StatementKind::Sql {
                     declared_param_oids,
-                    cached_desc: Some((v, param_types, _)),
+                    cached_desc: Some((v, sp, param_types, _)),
                     ..
-                } if !staged_ddl && *v == cat_ver => {
+                } if !staged_ddl && *v == cat_ver && sp == cur_search_path => {
                     (declared_param_oids.as_slice(), param_types.as_slice())
                 }
                 StatementKind::Sql {
@@ -3111,7 +3119,7 @@ fn handle_describe(stream: &mut ClientStream, state: &mut SessionState, body: &[
             Ok(())
         }
         other => Err(Error::InvalidQuery {
-            message: format!("invalid Describe target '{}'", other as char),
+            message: format!("invalid Describe target {}", format_wire_tag(other)),
         }),
     }
 }
@@ -3360,7 +3368,7 @@ fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
             Ok(())
         }
         other => Err(Error::InvalidQuery {
-            message: format!("invalid Close target '{}'", other as char),
+            message: format!("invalid Close target {}", format_wire_tag(other)),
         }),
     }
 }
@@ -3368,114 +3376,7 @@ fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
 /// Maximum number of semicolon-separated statements allowed in a single Simple Query message.
 const MAX_STATEMENTS_PER_SIMPLE_QUERY: usize = 4_096;
 
-/// Splits a SQL string on top-level `;` (respecting `'...'` string literals, `"..."` quoted
-/// identifiers, and `--` / `/* */` comments), returning borrowed slices without copying the query.
+/// Splits a SQL string on top-level `;` via the shared `rizzdb-sql` scanner (`ADR-0100`).
 fn split_statements(sql: &str) -> Result<Vec<&str>> {
-    let mut out = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut stmt_start = 0;
-    let mut has_code = false;
-    let mut in_str = false;
-    let mut in_ident = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            i += ch.len_utf8();
-            if b == b'\'' {
-                if bytes.get(i) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    in_str = false;
-                }
-            }
-            continue;
-        }
-        if in_ident {
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            i += ch.len_utf8();
-            if b == b'"' {
-                if bytes.get(i) == Some(&b'"') {
-                    i += 1;
-                } else {
-                    in_ident = false;
-                }
-            }
-            continue;
-        }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                // Forward unterminated block comments so the SQL lexer reports a syntax error.
-                has_code = true;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            in_str = true;
-            has_code = true;
-            i += 1;
-        } else if b == b'"' {
-            in_ident = true;
-            has_code = true;
-            i += 1;
-        } else if b == b';' {
-            if has_code {
-                if out.len() >= MAX_STATEMENTS_PER_SIMPLE_QUERY {
-                    return Err(Error::InvalidQuery {
-                        message: format!(
-                            "simple query exceeds maximum statement count ({MAX_STATEMENTS_PER_SIMPLE_QUERY})"
-                        ),
-                    });
-                }
-                let trimmed = sql[stmt_start..i].trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed);
-                }
-            }
-            stmt_start = i + 1;
-            has_code = false;
-            i += 1;
-        } else {
-            if !b.is_ascii_whitespace() {
-                has_code = true;
-            }
-            let ch = sql[i..].chars().next().expect("valid utf8");
-            i += ch.len_utf8();
-        }
-    }
-    if has_code {
-        if out.len() >= MAX_STATEMENTS_PER_SIMPLE_QUERY {
-            return Err(Error::InvalidQuery {
-                message: format!(
-                    "simple query exceeds maximum statement count ({MAX_STATEMENTS_PER_SIMPLE_QUERY})"
-                ),
-            });
-        }
-        let trimmed = sql[stmt_start..].trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed);
-        }
-    }
-    Ok(out)
+    split_sql_statements(sql, MAX_STATEMENTS_PER_SIMPLE_QUERY)
 }

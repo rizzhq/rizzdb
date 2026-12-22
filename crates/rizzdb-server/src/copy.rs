@@ -666,139 +666,9 @@ impl<'a> CopySqlParser<'a> {
 
     fn parse_parenthesized_query(&mut self) -> Result<String> {
         self.skip_ws();
-        if self.peek() != Some(b'(') {
-            return Err(Error::InvalidQuery {
-                message: "expected '(' starting COPY query".to_owned(),
-            });
-        }
-        self.pos += 1;
-        let start = self.pos;
-        let mut depth = 1usize;
-        while let Some(b) = self.peek() {
-            match b {
-                b'\'' => {
-                    self.pos += 1;
-                    while let Some(c) = self.peek() {
-                        self.pos += 1;
-                        if c == b'\'' {
-                            if self.peek() == Some(b'\'') {
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                b'"' => {
-                    self.pos += 1;
-                    while let Some(c) = self.peek() {
-                        self.pos += 1;
-                        if c == b'"' {
-                            if self.peek() == Some(b'"') {
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                b'-' if self.bytes.get(self.pos + 1) == Some(&b'-') => {
-                    self.pos += 2;
-                    while let Some(c) = self.peek() {
-                        self.pos += 1;
-                        if c == b'\n' {
-                            break;
-                        }
-                    }
-                }
-                b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => {
-                    self.pos += 2;
-                    let mut cdepth = 1usize;
-                    while cdepth > 0 && self.pos < self.bytes.len() {
-                        if self.bytes[self.pos] == b'/'
-                            && self.bytes.get(self.pos + 1) == Some(&b'*')
-                        {
-                            cdepth += 1;
-                            self.pos += 2;
-                        } else if self.bytes[self.pos] == b'*'
-                            && self.bytes.get(self.pos + 1) == Some(&b'/')
-                        {
-                            cdepth -= 1;
-                            self.pos += 2;
-                        } else {
-                            self.pos += 1;
-                        }
-                    }
-                }
-                b'$' => {
-                    if let Some(tag_end) = self.match_dollar_tag() {
-                        let tag = &self.bytes[self.pos..tag_end];
-                        self.pos = tag_end;
-                        let mut closed = false;
-                        while self.pos + tag.len() <= self.bytes.len() {
-                            if &self.bytes[self.pos..self.pos + tag.len()] == tag {
-                                self.pos += tag.len();
-                                closed = true;
-                                break;
-                            }
-                            self.pos += 1;
-                        }
-                        if !closed {
-                            return Err(Error::InvalidQuery {
-                                message: "unterminated dollar-quoted string in COPY query"
-                                    .to_owned(),
-                            });
-                        }
-                    } else {
-                        self.pos += 1;
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    self.pos += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = self.src[start..self.pos].trim().to_owned();
-                        self.pos += 1;
-                        if inner.is_empty() {
-                            return Err(Error::InvalidQuery {
-                                message: "COPY query cannot be empty".to_owned(),
-                            });
-                        }
-                        return Ok(inner);
-                    }
-                    self.pos += 1;
-                }
-                _ => self.pos += 1,
-            }
-        }
-        Err(Error::InvalidQuery {
-            message: "unterminated '(' in COPY query".to_owned(),
-        })
-    }
-
-    fn match_dollar_tag(&self) -> Option<usize> {
-        if self.bytes.get(self.pos) != Some(&b'$') {
-            return None;
-        }
-        let mut i = self.pos + 1;
-        while i < self.bytes.len() {
-            let b = self.bytes[i];
-            if b == b'$' {
-                return Some(i + 1);
-            }
-            if i == self.pos + 1 {
-                if !(b.is_ascii_alphabetic() || b == b'_') {
-                    return None;
-                }
-            } else if !(b.is_ascii_alphanumeric() || b == b'_') {
-                return None;
-            }
-            i += 1;
-        }
-        None
+        let (inner, next_pos) = rizzdb_query::scan_parenthesized_sql(self.src, self.pos)?;
+        self.pos = next_pos;
+        Ok(inner)
     }
 }
 
@@ -1678,7 +1548,16 @@ impl Iterator for CopyWireIter<'_> {
                         self.done_on_wire = true;
                         self.emitted_error = true;
                         let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-                        let reason = String::from_utf8_lossy(&body[..end]).into_owned();
+                        let reason = match std::str::from_utf8(&body[..end]) {
+                            Ok(s) => s.to_owned(),
+                            Err(_) => {
+                                return Some(Err(Error::InvalidEncoding {
+                                    message:
+                                        "invalid byte sequence for encoding \"UTF8\" in CopyFail"
+                                            .to_owned(),
+                                }));
+                            }
+                        };
                         return Some(Err(Error::QueryCancelled {
                             reason: if reason.is_empty() {
                                 "COPY from stdin failed".to_owned()
@@ -1692,8 +1571,8 @@ impl Iterator for CopyWireIter<'_> {
                         self.emitted_error = true;
                         return Some(Err(Error::InvalidQuery {
                             message: format!(
-                                "unexpected wire message '{}' during COPY FROM STDIN",
-                                tag as char
+                                "unexpected wire message {} during COPY FROM STDIN",
+                                crate::wire::format_wire_tag(tag)
                             ),
                         }));
                     }
@@ -1964,15 +1843,10 @@ impl CopyRecordParser {
                     self.reserve_scratch(field_len, pool)?;
                     let raw_field = &self.buf[start..end];
                     unescape_pg_text(raw_field, &mut self.scratch)?;
-                    let s =
-                        std::str::from_utf8(&self.scratch).map_err(|e| Error::InvalidValue {
-                            message: format!("COPY line {}: invalid UTF-8: {e}", self.line_num),
-                        })?;
+                    let s = decode_copy_utf8(&self.scratch, self.line_num, "COPY")?;
                     parse_copy_value(dt, s, self.line_num)?
                 } else {
-                    let s = std::str::from_utf8(raw_field).map_err(|e| Error::InvalidValue {
-                        message: format!("COPY line {}: invalid UTF-8: {e}", self.line_num),
-                    })?;
+                    let s = decode_copy_utf8(raw_field, self.line_num, "COPY")?;
                     parse_copy_value(dt, s, self.line_num)?
                 };
                 full[slot.index()] = val;
@@ -2243,9 +2117,7 @@ impl CopyRecordParser {
                 let val = if !was_quoted && bytes == self.null_bytes.as_slice() {
                     Value::Null
                 } else {
-                    let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
-                        message: format!("COPY CSV line {}: invalid UTF-8: {e}", self.line_num),
-                    })?;
+                    let s = decode_copy_utf8(bytes, self.line_num, "COPY CSV")?;
                     parse_copy_value(dt, s, self.line_num)?
                 };
                 full[slot.index()] = val;
@@ -2280,6 +2152,21 @@ impl CopyRecordParser {
             )?));
         }
     }
+}
+
+fn decode_copy_utf8<'a>(bytes: &'a [u8], line_num: usize, label: &str) -> Result<&'a str> {
+    if bytes.contains(&0) {
+        return Err(Error::InvalidEncoding {
+            message: format!(
+                "{label} line {line_num}: invalid byte sequence for encoding \"UTF8\": 0x00"
+            ),
+        });
+    }
+    std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+        message: format!(
+            "{label} line {line_num}: invalid byte sequence for encoding \"UTF8\": {e}"
+        ),
+    })
 }
 
 fn unescape_pg_text(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {

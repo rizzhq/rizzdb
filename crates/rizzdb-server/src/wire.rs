@@ -103,6 +103,7 @@ pub(crate) struct ClientStream {
     cancel: Option<Arc<AtomicBool>>,
     statement_deadline: Option<Instant>,
     write_timeout: Duration,
+    broken: bool,
 }
 
 impl ClientStream {
@@ -117,6 +118,7 @@ impl ClientStream {
             cancel: None,
             statement_deadline: None,
             write_timeout: Duration::from_secs(30),
+            broken: false,
         }
     }
 
@@ -134,7 +136,14 @@ impl ClientStream {
             cancel: None,
             statement_deadline: None,
             write_timeout: Duration::from_secs(30),
+            broken: false,
         }
+    }
+
+    /// Returns `true` once any outbound write or flush has failed, meaning the wire stream may be
+    /// mid-frame and must be closed without emitting further messages (`ADR-0100`).
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Configures cooperative write polling so a stalled/wedged peer cannot block server shutdown
@@ -335,6 +344,7 @@ impl ClientStream {
                     cancel: self.cancel,
                     statement_deadline: self.statement_deadline,
                     write_timeout,
+                    broken: false,
                 })
             }
             Transport::Tls { .. } => Err(io::Error::new(
@@ -365,8 +375,11 @@ impl ClientStream {
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Acquire))
         {
+            // Never return `ErrorKind::Interrupted` here: `std::io::Write::write_all` silently
+            // retries `Interrupted`, which would desynchronize framing after a partial flush
+            // (`ADR-0100`).
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::ConnectionAborted,
                 format!("statement cancelled during {kind_label}"),
             ));
         }
@@ -414,7 +427,19 @@ impl ClientStream {
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn write_all_checked(&mut self, mut buf: &[u8]) -> io::Result<()> {
+    fn write_all_checked(&mut self, buf: &[u8]) -> io::Result<()> {
+        let res = self.write_all_checked_inner(buf);
+        if res.is_err() {
+            // Once a write fails (potentially mid-frame), poison the stream so no subsequent
+            // `ErrorResponse` or `ReadyForQuery` can be stitched onto a half-flushed frame
+            // (`ADR-0100`).
+            self.broken = true;
+        }
+        res
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn write_all_checked_inner(&mut self, mut buf: &[u8]) -> io::Result<()> {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.write_all(buf);
         }
@@ -496,6 +521,15 @@ impl ClientStream {
 
     #[allow(clippy::disallowed_methods)]
     fn flush_inner_checked(&mut self) -> io::Result<()> {
+        let res = self.flush_inner_checked_body();
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn flush_inner_checked_body(&mut self) -> io::Result<()> {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.flush();
         }
@@ -525,7 +559,21 @@ impl ClientStream {
                 #[cfg(feature = "tls")]
                 Transport::Tls { conn, sock } => {
                     if !conn.wants_write() {
-                        return sock.flush();
+                        match sock.flush() {
+                            Ok(()) => return Ok(()),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                self.check_write_abort(abort_deadline, "flush")?;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     match conn.write_tls(sock) {
                         Ok(0) => {
@@ -581,6 +629,12 @@ impl Read for ClientStream {
 
 impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.broken {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection stream poisoned after failed write",
+            ));
+        }
         if self.write_buf.len() + buf.len() > WRITE_BUF_CAP && !self.write_buf.is_empty() {
             let pending = std::mem::take(&mut self.write_buf);
             let res = self.write_all_checked(&pending);
@@ -597,6 +651,12 @@ impl Write for ClientStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection stream poisoned after failed write",
+            ));
+        }
         if !self.write_buf.is_empty() {
             let pending = std::mem::take(&mut self.write_buf);
             let res = self.write_all_checked(&pending);
@@ -613,6 +673,7 @@ pub(crate) enum StartupPacket {
     SslRequest,
     CancelRequest { pid: u32, secret_key: u32 },
     Startup { params: Vec<(String, String)> },
+    InvalidEncoding(String),
     Closed,
 }
 
@@ -658,12 +719,22 @@ pub(crate) fn read_startup_packet(
         let Some(k_end) = rest[i..].iter().position(|&b| b == 0) else {
             break;
         };
-        let key = String::from_utf8_lossy(&rest[i..i + k_end]).into_owned();
+        let Ok(key) = std::str::from_utf8(&rest[i..i + k_end]) else {
+            return Ok(StartupPacket::InvalidEncoding(
+                "invalid byte sequence for encoding \"UTF8\" in startup parameter name".to_owned(),
+            ));
+        };
+        let key = key.to_owned();
         i += k_end + 1;
         let Some(v_end) = rest[i..].iter().position(|&b| b == 0) else {
             break;
         };
-        let val = String::from_utf8_lossy(&rest[i..i + v_end]).into_owned();
+        let Ok(val) = std::str::from_utf8(&rest[i..i + v_end]) else {
+            return Ok(StartupPacket::InvalidEncoding(
+                "invalid byte sequence for encoding \"UTF8\" in startup parameter value".to_owned(),
+            ));
+        };
+        let val = val.to_owned();
         i += v_end + 1;
         params.push((key, val));
     }
@@ -781,6 +852,7 @@ pub(crate) fn try_read_message(
 }
 
 /// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.
+/// Rejects invalid UTF-8 with [`Error::InvalidEncoding`] (SQLSTATE `22021`, `ADR-0100`).
 pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
     let start = *offset;
     let rel = buf
@@ -789,7 +861,11 @@ pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
         .ok_or_else(|| Error::InvalidQuery {
             message: "unterminated wire string".to_owned(),
         })?;
-    let s = String::from_utf8_lossy(&buf[start..start + rel]).into_owned();
+    let s = std::str::from_utf8(&buf[start..start + rel])
+        .map_err(|e| Error::InvalidEncoding {
+            message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+        })?
+        .to_owned();
     *offset = start + rel + 1;
     Ok(s)
 }
@@ -872,12 +948,12 @@ fn decode_binary_param(
         Some(dt) => dt.decode_pg_binary(bytes),
         None => {
             if bytes.contains(&0) {
-                return Err(Error::InvalidValue {
-                    message: "binary parameter with unspecified OID cannot be decoded as text (contains NUL byte); specify a parameter type OID or use text format".to_owned(),
+                return Err(Error::InvalidEncoding {
+                    message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
                 });
             }
-            let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
-                message: format!("invalid UTF-8 binary param: {e}"),
+            let s = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+                message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
             })?;
             Ok(Value::text(s))
         }
@@ -889,8 +965,13 @@ fn decode_text_param(
     declared_oid: i32,
     inferred_ty: Option<DataType>,
 ) -> Result<Value> {
-    let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidValue {
-        message: format!("invalid UTF-8 parameter: {e}"),
+    if bytes.contains(&0) {
+        return Err(Error::InvalidEncoding {
+            message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+        });
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
+        message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
     })?;
     let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
         "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
@@ -920,6 +1001,30 @@ pub(crate) fn effective_result_format(dt: DataType, req: i16) -> i16 {
     }
 }
 
+/// Formats a wire message tag byte safely for diagnostics without ever emitting raw control
+/// characters or NUL bytes (`ADR-0100`).
+pub(crate) fn format_wire_tag(tag: u8) -> String {
+    if tag.is_ascii_graphic() {
+        format!("'{}' (0x{tag:02x})", tag as char)
+    } else {
+        format!("0x{tag:02x}")
+    }
+}
+
+/// Appends `s` as a NUL-terminated wire cstring, replacing any embedded NUL bytes with spaces so
+/// a backend frame can never split a field mid-message (`ADR-0100`).
+fn push_cstr_sanitized(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes.contains(&0) {
+        buf.extend(bytes.iter().map(|&b| if b == 0 { b' ' } else { b }));
+    } else {
+        buf.extend_from_slice(bytes);
+    }
+    buf.push(0);
+}
+
+/// Writes one complete PostgreSQL v3 message (`tag`, 4-byte length, `payload`) in a single
+/// `write_all` call so a transport error cannot split the 5-byte header from the body (`ADR-0100`).
 pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
     let len = payload
         .len()
@@ -931,9 +1036,20 @@ pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io:
                 "wire message payload exceeds pgwire i32 length limit",
             )
         })?;
-    stream.write_all(&[tag])?;
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(payload)
+    let total = 5 + payload.len();
+    if total <= 512 {
+        let mut stack = [0u8; 512];
+        stack[0] = tag;
+        stack[1..5].copy_from_slice(&len.to_be_bytes());
+        stack[5..total].copy_from_slice(payload);
+        stream.write_all(&stack[..total])
+    } else {
+        let mut frame = Vec::with_capacity(total);
+        frame.push(tag);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame)
+    }
 }
 
 pub(crate) fn write_auth_ok(stream: &mut impl Write) -> io::Result<()> {
@@ -948,8 +1064,7 @@ pub(crate) fn write_auth_sasl(stream: &mut impl Write, mechanisms: &[&str]) -> i
     let mut buf = Vec::with_capacity(32);
     buf.extend_from_slice(&10_i32.to_be_bytes());
     for mech in mechanisms {
-        buf.extend_from_slice(mech.as_bytes());
-        buf.push(0);
+        push_cstr_sanitized(&mut buf, mech);
     }
     buf.push(0);
     write_msg(stream, b'R', &buf)
@@ -975,10 +1090,8 @@ pub(crate) fn write_param_status(
     value: &str,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(key.len() + value.len() + 2);
-    buf.extend_from_slice(key.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(value.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, key);
+    push_cstr_sanitized(&mut buf, value);
     write_msg(stream, b'S', &buf)
 }
 
@@ -1059,25 +1172,20 @@ pub(crate) fn write_copy_done(stream: &mut impl Write) -> io::Result<()> {
 
 pub(crate) fn write_command_complete(stream: &mut impl Write, tag: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(tag.len() + 1);
-    buf.extend_from_slice(tag.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, tag);
     write_msg(stream, b'C', &buf)
 }
 
 pub(crate) fn write_notice(stream: &mut impl Write, code: &str, message: &str) -> io::Result<()> {
     let mut buf = Vec::new();
     buf.push(b'S');
-    buf.extend_from_slice(b"WARNING");
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, "WARNING");
     buf.push(b'V');
-    buf.extend_from_slice(b"WARNING");
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, "WARNING");
     buf.push(b'C');
-    buf.extend_from_slice(code.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, code);
     buf.push(b'M');
-    buf.extend_from_slice(message.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, message);
     buf.push(0);
     write_msg(stream, b'N', &buf)
 }
@@ -1098,17 +1206,13 @@ fn write_error_severity(
 ) -> io::Result<()> {
     let mut buf = Vec::new();
     buf.push(b'S');
-    buf.extend_from_slice(severity.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, severity);
     buf.push(b'V');
-    buf.extend_from_slice(severity.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, severity);
     buf.push(b'C');
-    buf.extend_from_slice(code.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, code);
     buf.push(b'M');
-    buf.extend_from_slice(message.as_bytes());
-    buf.push(0);
+    push_cstr_sanitized(&mut buf, message);
     buf.push(0);
     write_msg(stream, b'E', &buf)
 }
@@ -1139,8 +1243,7 @@ pub(crate) fn write_row_description(
     for (idx, (name, dt)) in cols.iter().enumerate() {
         let fmt = formats.get(idx).copied().unwrap_or(0);
         let type_size = dt.pg_type_size();
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
+        push_cstr_sanitized(&mut buf, name);
         buf.extend_from_slice(&0_i32.to_be_bytes()); // table OID
         buf.extend_from_slice(&0_i16.to_be_bytes()); // column attr number
         buf.extend_from_slice(&dt.pg_oid().to_be_bytes()); // type OID
@@ -1267,6 +1370,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::TypeMismatch { .. } => "42804",
         Error::StringDataRightTruncation { .. } => "22001",
         Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
+        Error::InvalidEncoding { .. } => "22021",
         Error::NumericOverflow => "22003",
         Error::InvalidDatetimeFormat { .. } => "22007",
         Error::DatetimeFieldOverflow { .. } => "22008",

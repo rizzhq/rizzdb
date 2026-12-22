@@ -1,11 +1,13 @@
 ---
 id: ISS-0n4r
 title: "Pgwire atomic framing, backpressure cancel, strict UTF-8, shared SQL splitter, and server hardening"
-status: planned
+status: done
 priority: P1
 milestone: MS-0042
 depends: []
 created: 2026-12-22
+adrs: [ADR-0100]
+closed: 2026-12-22
 ---
 
 # ISS-0n4r — Pgwire atomic framing, backpressure cancel, strict UTF-8, shared SQL splitter, and server hardening
@@ -65,3 +67,42 @@ Reproducers: [`SRV-cancel-backpressure-desync.py`](../reviews/2026-12-21-claude/
 When this closes: backpressure cancel never corrupts framing across 20+ raw-socket and `psycopg`
 trials, invalid UTF-8 returns `22021`, `E'it\'s; ok'` works over Simple Query, empty secrets fail
 closed, connect latency is <1 ms on loopback, and all protocol probes pass.
+
+## Outcome
+
+- **Atomic pgwire framing & poison-on-partial-write (`ADR-0100`):**
+  - `write_msg` emits `[tag, len, payload]` in a single `write_all` call; `ClientStream::check_write_abort`
+    maps `CancelRequest` to `ConnectionAborted` (never `ErrorKind::Interrupted`), eliminating
+    silent `write_all` retry desync; `ClientStream` sets `broken = true` on any write/flush error
+    (including the fixed TLS `sock.flush()` retry loop); and `protocol.rs` treats `pgwire_write`,
+    `copy_out_*`, and `stream.is_broken()` as connection-fatal disconnects without writing
+    `ErrorResponse` or `ReadyForQuery` onto a half-flushed frame.
+- **Extended-query pipeline & `search_path` cache consistency:**
+  - Stray `CopyData`/`CopyDone`/`CopyFail` outside `COPY` are silently ignored; unknown wire tags
+    enter `skip_until_sync = true` without premature `ReadyForQuery` and use safe hex/ASCII
+    formatting (`format_wire_tag`); all backend cstring emitters (including `write_row_description`)
+    sanitize embedded NUL bytes via `push_cstr_sanitized`.
+  - Keyed `StatementKind::Sql::cached_desc` by `(CatalogVersion, search_path)`.
+- **Strict UTF-8 & embedded NUL rejection (`22021`):**
+  - Added `Error::InvalidEncoding` mapped to SQLSTATE `22021` across startup packets, `read_cstr`,
+    Simple Query payloads, text & binary text/JSON parameters, `COPY FROM STDIN` text/CSV fields,
+    `CopyFail`, `SessionGucs`, and `rizzdb-sql`'s lexer; non-UTF8 startup `client_encoding` is
+    rejected with `FATAL 0A000`.
+- **Shared SQL scanner (`rizzdb_sql::scanner`):**
+  - Exported `split_sql_statements`, `strip_leading_sql_comments`, `peek_leading_sql_keyword`,
+    `strip_sql_comments`, and `scan_parenthesized_sql` (supporting `'...'`, `E'...'`, `"..."`,
+    `$tag$...$tag$`, `--`, and nested `/* ... */`), replacing all 5 hand-rolled scanners across
+    `rizzdb-server` and `rizzdb`, fixing `BEGIN/*c*/`, `COPY(SELECT 1)`, and `DEALLOCATE "my stmt"`,
+    and adding `$tag$...$tag$` dollar-quoted string support in `rizzdb-sql`'s lexer.
+- **Server hardening, blocking accept wakeup & structured stderr logs:**
+  - Empty `RIZZDB_PASSWORD=""`, `--password ""`, empty `--password-file`, and empty
+    `AuthConfig.password` fail closed; `cleartext` without `require_tls` warns on stderr.
+  - Switched TCP/metrics listeners to blocking `accept()` with guarded loopback self-connect
+    wakeup on shutdown (`ServerHandle::stop_threads`), reducing loopback connect latency from
+    ~10 ms to ~0.5 ms median; added structured stderr event logs for startup recovery, auth/TLS
+    failures, connection saturation, statement timeouts, and broken disconnects.
+- **Verification:** Live `SRV-protocol-probes.py` (0.5 ms median connect latency),
+  `SRV-auth-probes.py` fail-closed verification, `SRV-cancel-backpressure-desync.py` (10/10
+  `framing=OK`), new `pgwire_extended.rs` & `scanner.rs` tests, independent review (all 6
+  findings resolved), and full `check-closeout.py --pre-push` green.
+

@@ -90,12 +90,22 @@ impl SessionGucs {
     }
 
     /// Builds session GUCs from PostgreSQL startup parameters, failing with [`Error::Unsupported`]
-    /// if the client explicitly requests a non-UTC `TimeZone` (directly or via `options=-c
-    /// timezone=...` / `--timezone=...`), while ignoring unknown non-timezone startup keys.
+    /// if the client explicitly requests a non-UTC `TimeZone` or non-UTF8 `client_encoding`
+    /// (directly or via `options=-c ...`), and failing with [`Error::InvalidEncoding`] if any
+    /// parameter contains an embedded NUL byte.
     pub fn try_from_startup(params: &[(String, String)]) -> Result<Self> {
         let mut gucs = Self::default();
         for (k, v) in params {
-            if k.eq_ignore_ascii_case("timezone") || k.eq_ignore_ascii_case("time zone") {
+            if k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
+                return Err(Error::InvalidEncoding {
+                    message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+                });
+            }
+            if k.eq_ignore_ascii_case("timezone")
+                || k.eq_ignore_ascii_case("time zone")
+                || k.eq_ignore_ascii_case("client_encoding")
+                || k.eq_ignore_ascii_case("names")
+            {
                 gucs.set_param(k, Some(v))?;
             } else if k.eq_ignore_ascii_case("options") {
                 for (opt_k, opt_v) in parse_pg_startup_options(v) {
@@ -104,6 +114,10 @@ impl SessionGucs {
                         || opt_k.eq_ignore_ascii_case("time zone")
                     {
                         gucs.set_param("timezone", Some(&opt_v))?;
+                    } else if opt_k.eq_ignore_ascii_case("client_encoding")
+                        || opt_k.eq_ignore_ascii_case("names")
+                    {
+                        gucs.set_param("client_encoding", Some(&opt_v))?;
                     } else {
                         let _ = gucs.set_param(&opt_k, Some(&opt_v));
                     }
@@ -184,6 +198,11 @@ impl SessionGucs {
         raw_param: &str,
         value: Option<&str>,
     ) -> Result<Option<(&'static str, String)>> {
+        if raw_param.as_bytes().contains(&0) || value.is_some_and(|v| v.as_bytes().contains(&0)) {
+            return Err(Error::InvalidEncoding {
+                message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+            });
+        }
         if let Some(v) = value
             && v.len() > MAX_GUC_VALUE_BYTES
         {
