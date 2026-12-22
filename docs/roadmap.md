@@ -14,14 +14,7 @@ scripts/records.py issue next                       # what to work on
 
 ## Now
 
-- **[MS-0042 — Structural hardening: chunked commits, session/lock architecture, type integrity, and server-level oracles](milestones/0042-structural-hardening-chunked-commits-session.md)** (`active`):
-  True [ADR-0081](adr/0081-large-transactions-are-wal-chunks-with-a-commit.md) direct L0 chunked
-  publish & savepoint-compatible spill, unified commit validation & FK conflict recording,
-  chunk-aware verified backups, intent-locked `RowLockTable` + on-demand deadlock DFS + unified
-  `SqlSession`, `Value::Uuid` + strict `CoercionContext` + planner cast/cross-width unwrapping,
-  `pg_depend`-style catalog dependencies + binder arity + PG alias grammar, atomic pgwire framing
-  + strict UTF-8, read-only & accurate `verify` + release `overflow-checks = true`, upgraded
-  `SimVfs`/Loom/Shuttle/server/PG19 oracles, and documentation truthfulness.
+No active milestone — pick the next milestone from `## Next` below.
 
 ## Next
 
@@ -64,6 +57,7 @@ Early foundation plans ([MS-0001](milestones/0001-p0-storage-correctness-prototy
 
 | Milestone | Closed | Highlights |
 | --- | --- | --- |
+| [MS-0042](milestones/0042-structural-hardening-chunked-commits-session.md) | 2026-12-22 | True [ADR-0081](adr/0081-large-transactions-are-wal-chunks-with-a-commit.md) direct L0 chunked publish & recovery, unified commit validation + symmetric FK conflicts, chunk-aware WAL retention & backup, redesigned `RowLockTable` + unified `SqlSession` ([ADR-0097](adr/0097-unified-sqlsession-state-machine-in-rizzdb-query.md)), native `Value::Uuid` + 3-tier coercion ([ADR-0098](adr/0098-native-uuid-values-3-tier-sql-coercion-and.md)), ID-based catalog dependency graph ([ADR-0099](adr/0099-id-based-catalog-dependency-graph-view-expansion.md)), atomic pgwire framing ([ADR-0100](adr/0100-atomic-pgwire-framing-poison-on-partial-write.md)), read-only offline `verify` ([ADR-0101](adr/0101-read-only-offline-verify-via-copy-on-write-vfs.md)) + release `overflow-checks = true`, upgraded `SimVfs`/Vortex/PG19 oracles, and doc truthfulness. |
 | [MS-0023](milestones/0023-advanced-sql-views-set-operations-subqueries-and.md) | 2026-12-21 | `RIGHT`/`FULL` outer joins, correlated subqueries, persisted `VIEW`s, `INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, window functions + `FILTER`, native `ARRAY`s + SRFs (`DIFF-08`), `SEQUENCE`/`SERIAL`/`IDENTITY`, `UUID`, `TIMESTAMPTZ`, `COPY TO STDOUT`, `CREATE SCHEMA` (PCI **87.1%**, 50 SQLAlchemy upstream classes). |
 | [MS-0034](milestones/0034-postgresql-compatibility-review-document-every.md) | 2026-12-20 | 41-entry PostgreSQL 19 behavioural difference catalogue (`DIFF-01`–`DIFF-41`), native `Int16`/`Int32`/`Float32`, untyped literal coercion, DML subqueries, expression hash joins, extended-protocol & `FigureColname` parity. |
 | [MS-0033](milestones/0033-production-grade-verification-deterministic.md) | 2026-12-20 | Whole-engine `SimExecutor` simulator, spill-equivalence & `MemoryManager` oracle, stateful shrinking + metamorphic suites, continuous sharded fuzzing, real-FS `SIGKILL` & LazyFS crash tests, online `VERIFY` + scrub, ASan/TSan nightly jobs. |

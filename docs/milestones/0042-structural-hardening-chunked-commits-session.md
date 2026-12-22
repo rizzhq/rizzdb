@@ -1,8 +1,9 @@
 ---
 id: MS-0042
 title: "Structural hardening: chunked commits, session/lock architecture, type integrity, and server-level oracles"
-status: in-review
+status: done
 created: 2026-12-22
+closed: 2026-12-22
 ---
 
 # MS-0042 — Structural hardening: chunked commits, session/lock architecture, type integrity, and server-level oracles
@@ -138,16 +139,16 @@ with identical OS/socket/VFS code).
    `22021` strict UTF-8, shared SQL scanner + dollar quotes), and `ISS-0qh3` (strictly read-only
    `ReadOnlyOverlayVfs` offline `verify` `ADR-0101`, all 6 `verify.rs` accuracy fixes, verified on
    `chmod -R a-w` snapshots in `blackbox` `51170002141`).
-5. **Upgraded verification stack & green `nightly.yml` — NOT MET (pending macOS runner waiver or rerun).**
+5. **Upgraded verification stack & green `nightly.yml` — NOT MET (user-waived: GitHub macOS runner capacity outage).**
    All four verification pillars (`SimVfs` `CrashMode` + `abort_without_shutdown` + `sim.rs`
    coverage marks, `RowLockTable` Loom/Shuttle, `pgwire_vortex` server stateful oracle, Planner
    Access-Path Invariant Oracle, and PG19 `negative-diff` + wire-OID + `--features type-oracle`
    with rotating seeds) are implemented and passing, `fuzz-weekly.yml` (`51162606477`) passed
    12/12, and all **16/16 Linux jobs** of `nightly.yml` (`51170002141` on `b683dd9`) passed; only
-   `macos-smoke` was cancelled by GitHub's hosted macOS arm64 runner capacity outage (passed in
-   1 m 27 s on parent `52f535f` run `51162601407`, with zero OS/socket/VFS diff in `b683dd9`).
-   Requires either a user waiver of the GitHub runner-capacity cancellation or one clean
-   `macos-smoke` rerun once macOS capacity returns.
+   `macos-smoke` was cancelled twice by GitHub's hosted macOS arm64 runner capacity outage (passed
+   in 1 m 27 s on parent `52f535f` run `51162601407`, with zero OS/socket/VFS diff in `b683dd9`).
+   User explicitly approved waiving the `macos-smoke` runner-capacity cancellation for `MS-0042`
+   closeout; follow-up workflow hardening is tracked in `ISS-02z9`.
 6. **Release `overflow-checks = true` A/B & performance — MET (with transparent overhead report).**
    Enabled `[profile.release] overflow-checks = true` (`[profile.release.package.roaring]
    overflow-checks = false`) in `ISS-0qh3` and measured via interleaved `scripts/bench-smoke.py

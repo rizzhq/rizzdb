@@ -31,11 +31,12 @@ scope: "transactions, recovery, release"
      tree), not to a scratch directory it may not be allowed to write.
    - **Reproduction & artifacts (`YYYY-MM-DD-<reviewer>/`):** Put any self-contained probe or
      reproducer script (`*.py` / `*.sql` — never `*.sh`, which `scripts/check-scripts.py` rejects),
-     compact JSON/text outputs, and inputs in a companion directory matching the report name (e.g.
-     `docs/reviews/2026-12-12-astra/`), and include the exact run command in `## Reproduction`. Keep
-     temporary DB directories and build outputs in `/tmp` (never commit binaries, data dirs, or
-     large logs) and clean up any spawned servers on exit. These artifacts stay as frozen
-     point-in-time evidence; permanent regression tests belong in `crates/*/tests/` or
+     optional per-area markdown write-ups (`AREA-*.md`), compact JSON/text outputs, and inputs in a
+     companion directory matching the report name (e.g. `docs/reviews/2026-12-12-astra/`), and
+     include the exact run command in `## Reproduction`. Keep temporary DB directories and build
+     outputs in `/tmp` (never commit binaries, data dirs, or large logs) and clean up any spawned
+     servers on exit. These artifacts stay as frozen point-in-time evidence (exempt from
+     `scripts/check-scripts.py` lints); permanent regression tests belong in `crates/*/tests/` or
      `scripts/verify-pg-compat.py` once triaged.
    - A `P0` issue (`scripts/records.py issue new ... --priority P0`) for every confirmed
      data-safety, isolation, or liveness defect.
