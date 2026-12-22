@@ -632,7 +632,10 @@ impl CatalogView {
                 ("polrelid", Int64),
                 ("polcmd", Text),
                 ("polpermissive", Bool),
-                ("polroles", Text),
+                (
+                    "polroles",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int64),
+                ),
                 ("polqual", Text),
                 ("polwithcheck", Text),
             ],
@@ -643,8 +646,11 @@ impl CatalogView {
                 ("stxnamespace", Int64),
                 ("stxowner", Int64),
                 ("stxstattarget", Int64),
-                ("stxkeys", Text),
-                ("stxkind", Text),
+                (
+                    "stxkeys",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int16),
+                ),
+                ("stxkind", DataType::Array(rizzdb_core::ArrayElemType::Text)),
                 ("stxexprs", Text),
             ],
             Self::PgPublication => &[
@@ -659,7 +665,10 @@ impl CatalogView {
                 ("prpubid", Int64),
                 ("prrelid", Int64),
                 ("prqual", Text),
-                ("prattrs", Text),
+                (
+                    "prattrs",
+                    DataType::Array(rizzdb_core::ArrayElemType::Int16),
+                ),
                 ("prexcept", Bool),
             ],
             Self::PgPublicationNamespace => {
