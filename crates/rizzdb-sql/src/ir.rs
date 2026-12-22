@@ -3860,6 +3860,7 @@ fn table_func_columns(
             vec![("unnest".to_owned(), elem_ty)]
         }
         "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int32)],
+        "PG_PARTITION_ANCESTORS" => vec![("relid".to_owned(), DataType::Int64)],
         _ => vec![(name.to_ascii_lowercase(), DataType::Text)],
     };
     if with_ordinality {
