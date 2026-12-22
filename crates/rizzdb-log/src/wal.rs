@@ -141,7 +141,7 @@ fn classify(data: &[u8]) -> SegmentClass {
     let Some(head) = data.get(..HEADER_LEN) else {
         return SegmentClass::Invalid;
     };
-    let crc = u32::from_le_bytes(head[24..28].try_into().expect("4 bytes"));
+    let crc = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
     if format == 0 || crate::crc32c(&head[..24]) != crc {
         return SegmentClass::Invalid;
     }
@@ -155,7 +155,18 @@ fn classify(data: &[u8]) -> SegmentClass {
     if format != SEGMENT_FORMAT {
         return SegmentClass::Other(format);
     }
-    let u64_at = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().expect("8 bytes"));
+    let u64_at = |i: usize| {
+        u64::from_le_bytes([
+            head[i],
+            head[i + 1],
+            head[i + 2],
+            head[i + 3],
+            head[i + 4],
+            head[i + 5],
+            head[i + 6],
+            head[i + 7],
+        ])
+    };
     SegmentClass::Current(SegmentHeader {
         format,
         first_commit_ts: Timestamp::new(u64_at(8)),
@@ -396,7 +407,7 @@ fn checked_frame<'d>(
     if header.frame_crc(&frame_header[..4], &frame_header[8..], payload) != crc {
         return None;
     }
-    let synced = u64::from_le_bytes(frame_header[8..16].try_into().expect("8 bytes"));
+    let synced = u64::from_le_bytes(frame_header[8..16].try_into().ok()?);
     Some((payload, FRAME_HEADER + len, Timestamp::new(synced)))
 }
 
@@ -429,7 +440,7 @@ pub fn frames_end(vfs: &dyn Vfs, name: &str) -> Result<u64> {
         let Some(b) = window.get(at..at + 4) else {
             break;
         };
-        let frame = u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
+        let frame = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
         if frame == 0 || frame > MAX_RECORD {
             break;
         }
@@ -685,13 +696,17 @@ impl<'f> SegmentWindow<'f> {
         if header.frame_crc(&frame[..4], &frame[8..16], payload) != crc {
             return Ok(None);
         }
-        let synced = u64::from_le_bytes(frame[8..16].try_into().expect("8 bytes"));
+        let synced = u64::from_le_bytes([
+            frame[8], frame[9], frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
+        ]);
         Ok(Some((len, Timestamp::new(synced))))
     }
 
-    fn frame_payload(&self, pos: u64, payload_len: usize) -> &[u8] {
-        let rel = usize::try_from(pos - self.buf_offset).expect("frame buffered");
-        &self.buf[rel + FRAME_HEADER..rel + FRAME_HEADER + payload_len]
+    fn frame_payload(&self, pos: u64, payload_len: usize) -> Option<&[u8]> {
+        let rel = usize::try_from(pos.checked_sub(self.buf_offset)?).ok()?;
+        let start = rel.checked_add(FRAME_HEADER)?;
+        let end = start.checked_add(payload_len)?;
+        self.buf.get(start..end)
     }
 }
 
@@ -856,16 +871,16 @@ fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &Segm
 }
 
 /// Streaming torn-group rule (ADR-0023 decision 5) for an invalid frame at `pos` of the last
-/// segment, after the valid frames up to `last_ts` (N): returns the number of valid frames after
-/// `pos` if every one holds a record above `N + 1` with `synced_through < N + 1`, or `None` on
-/// corruption.
+/// segment, after the valid frames up to `last_ts` (N): returns `(lost_frames, discarded_bytes)`
+/// (where `discarded_bytes` excludes any trailing preallocated zeros) if every valid frame after
+/// `pos` holds a record above `N + 1` with `synced_through < N + 1`, or `None` on corruption.
 fn torn_group_window(
     name: &str,
     win: &mut SegmentWindow<'_>,
     pos: u64,
     last_ts: Timestamp,
     header: &SegmentHeader,
-) -> Result<Option<u64>> {
+) -> Result<Option<(u64, u64)>> {
     let file_len = win.file_len;
     let torn = last_ts.next();
     let torn_is_chunk_or_abort = if pos + (FRAME_HEADER as u64) + 2 <= file_len {
@@ -875,6 +890,11 @@ fn torn_group_window(
             && matches!(head[1], KIND_TXN_CHUNK | KIND_TXN_ABORT)
     } else {
         false
+    };
+    let mut last_nonzero_end = if win.slice_at(pos, 1)?.first().is_some_and(|&b| b != 0) {
+        pos.saturating_add(1)
+    } else {
+        pos
     };
     let mut lost = 0u64;
     let mut at = pos + 1;
@@ -897,14 +917,22 @@ fn torn_group_window(
             continue;
         }
         if !plausible_frame_head(&h, file_len - at, last_ts) {
+            if h[0] != 0 {
+                last_nonzero_end = last_nonzero_end.max(at.saturating_add(1));
+            }
             at += 1;
             continue;
         }
         let Some((plen, synced)) = win.checked_frame_at(at, header)? else {
+            if h[0] != 0 {
+                last_nonzero_end = last_nonzero_end.max(at.saturating_add(1));
+            }
             at += 1;
             continue;
         };
-        let payload = win.frame_payload(at, plen);
+        let Some(payload) = win.frame_payload(at, plen) else {
+            return Ok(None);
+        };
         if let Some(e) = payload_format_error(name, payload) {
             return Err(e);
         }
@@ -925,9 +953,18 @@ fn torn_group_window(
             return Ok(None);
         }
         lost += 1;
-        at += (FRAME_HEADER + plen) as u64;
+        let frame_end = at.saturating_add((FRAME_HEADER + plen) as u64);
+        last_nonzero_end = last_nonzero_end.max(frame_end);
+        at = frame_end;
     }
-    Ok(Some(lost))
+    if at < file_len {
+        let rem = usize::try_from(file_len - at).unwrap_or(MIN_PLAUSIBLE_FRAME);
+        let tail = win.slice_at(at, rem)?;
+        if let Some(idx) = tail.iter().rposition(|&b| b != 0) {
+            last_nonzero_end = last_nonzero_end.max(at.saturating_add(idx as u64 + 1));
+        }
+    }
+    Ok(Some((lost, last_nonzero_end.saturating_sub(pos))))
 }
 
 #[cfg(test)]
@@ -1179,6 +1216,8 @@ pub struct WalSegment {
     pub entries: Vec<WalEntry>,
     /// The segment is the last one and ended in a torn frame or a torn header.
     pub torn_tail: bool,
+    /// Trailing bytes discarded due to a torn header or torn frame (`ADR-0101`).
+    pub discarded_tail_bytes: u64,
     /// Valid frames after the tear of an accepted torn group (ADR-0023 decision 5): never
     /// known durable, dropped with the torn frame. Zero for a plain torn tail.
     pub lost_after_tear: u64,
@@ -1199,6 +1238,7 @@ enum OpenSegmentOutcome {
     TornHeader {
         name: String,
         first_commit_ts: Timestamp,
+        discarded_tail_bytes: u64,
     },
     End,
 }
@@ -1207,6 +1247,7 @@ enum FrameStep {
     Entry(Box<WalEntry>),
     SegmentDone {
         torn_tail: bool,
+        discarded_tail_bytes: u64,
         lost_after_tear: u64,
     },
 }
@@ -1229,6 +1270,7 @@ pub struct WalReader<'a> {
     active: Option<ActiveSegment>,
     pending: Option<Box<WalEntry>>,
     torn_tail: bool,
+    discarded_tail_bytes: u64,
     lost_after_tear: u64,
     last_segment: Option<(Timestamp, String)>,
     /// Indexed `KIND_TXN_CHUNK` locations by `(txn_id, chunk_no)` for in-flight chunked txns.
@@ -1274,6 +1316,7 @@ impl<'a> WalReader<'a> {
             active: None,
             pending: None,
             torn_tail: false,
+            discarded_tail_bytes: 0,
             lost_after_tear: 0,
             last_segment: None,
             chunk_index: HashMap::new(),
@@ -1303,6 +1346,11 @@ impl<'a> WalReader<'a> {
     /// Whether the last segment ended in a torn frame or a torn header.
     pub fn torn_tail(&self) -> bool {
         self.torn_tail
+    }
+
+    /// Trailing bytes discarded from the last WAL segment due to a torn header or torn frame.
+    pub fn discarded_tail_bytes(&self) -> u64 {
+        self.discarded_tail_bytes
     }
 
     /// Valid frames dropped after an accepted tear (`ADR-0023` decision 5).
@@ -1351,10 +1399,14 @@ impl<'a> WalReader<'a> {
             Ok(FrameStep::Entry(entry)) => Ok(Some(*entry)),
             Ok(FrameStep::SegmentDone {
                 torn_tail,
+                discarded_tail_bytes,
                 lost_after_tear,
             }) => {
                 self.active = None;
                 self.torn_tail |= torn_tail;
+                self.discarded_tail_bytes = self
+                    .discarded_tail_bytes
+                    .saturating_add(discarded_tail_bytes);
                 self.lost_after_tear += lost_after_tear;
                 if torn_tail {
                     self.done = true;
@@ -1380,9 +1432,13 @@ impl<'a> WalReader<'a> {
                     OpenSegmentOutcome::TornHeader {
                         name,
                         first_commit_ts,
+                        discarded_tail_bytes,
                     } => {
                         self.last_segment = Some((first_commit_ts, name));
                         self.torn_tail = true;
+                        self.discarded_tail_bytes = self
+                            .discarded_tail_bytes
+                            .saturating_add(discarded_tail_bytes);
                         self.done = true;
                         return Ok(None);
                     }
@@ -1396,10 +1452,14 @@ impl<'a> WalReader<'a> {
                 FrameStep::Entry(entry) => return Ok(Some(*entry)),
                 FrameStep::SegmentDone {
                     torn_tail,
+                    discarded_tail_bytes,
                     lost_after_tear,
                 } => {
                     self.active = None;
                     self.torn_tail |= torn_tail;
+                    self.discarded_tail_bytes = self
+                        .discarded_tail_bytes
+                        .saturating_add(discarded_tail_bytes);
                     self.lost_after_tear += lost_after_tear;
                     if torn_tail {
                         self.done = true;
@@ -1443,14 +1503,19 @@ impl<'a> WalReader<'a> {
                 OpenSegmentOutcome::TornHeader {
                     name,
                     first_commit_ts,
+                    discarded_tail_bytes,
                 } => {
                     self.last_segment = Some((first_commit_ts, name.clone()));
                     self.torn_tail = true;
+                    self.discarded_tail_bytes = self
+                        .discarded_tail_bytes
+                        .saturating_add(discarded_tail_bytes);
                     return Ok(Some(WalSegment {
                         name,
                         first_commit_ts,
                         entries: Vec::new(),
                         torn_tail: true,
+                        discarded_tail_bytes,
                         lost_after_tear: 0,
                     }));
                 }
@@ -1458,7 +1523,9 @@ impl<'a> WalReader<'a> {
             }
         }
         let (name, first_commit_ts) = {
-            let seg = self.active.as_ref().expect("active segment opened");
+            let Some(seg) = self.active.as_ref() else {
+                return Err(corrupted_at("", 0, "missing active WAL segment"));
+            };
             (seg.name.clone(), seg.name_ts)
         };
         let mut entries = Vec::new();
@@ -1467,16 +1534,21 @@ impl<'a> WalReader<'a> {
                 FrameStep::Entry(entry) => entries.push(*entry),
                 FrameStep::SegmentDone {
                     torn_tail,
+                    discarded_tail_bytes,
                     lost_after_tear,
                 } => {
                     self.active = None;
                     self.torn_tail |= torn_tail;
+                    self.discarded_tail_bytes = self
+                        .discarded_tail_bytes
+                        .saturating_add(discarded_tail_bytes);
                     self.lost_after_tear += lost_after_tear;
                     return Ok(Some(WalSegment {
                         name,
                         first_commit_ts,
                         entries,
                         torn_tail,
+                        discarded_tail_bytes,
                         lost_after_tear,
                     }));
                 }
@@ -1525,7 +1597,9 @@ impl<'a> WalReader<'a> {
                     return Ok(CoveredFrame::Stop);
                 };
                 let frame_len = (FRAME_HEADER + plen) as u64;
-                let payload = w.frame_payload(pos, plen);
+                let Some(payload) = w.frame_payload(pos, plen) else {
+                    return Ok(CoveredFrame::Stop);
+                };
                 if payload.first() != Some(&FORMAT_VERSION) {
                     return Ok(CoveredFrame::Skip { frame_len });
                 }
@@ -1638,9 +1712,14 @@ impl<'a> WalReader<'a> {
             }
             let Some(header) = header else {
                 if last && win.with(|w| torn_header_window(&head, w))? {
+                    let discarded_tail_bytes = head
+                        .iter()
+                        .rposition(|&b| b != 0)
+                        .map_or(0, |idx| (idx + 1) as u64);
                     return Ok(OpenSegmentOutcome::TornHeader {
                         name,
                         first_commit_ts: name_ts,
+                        discarded_tail_bytes,
                     });
                 }
                 return Err(corrupted_at(&name, 0, "invalid segment header"));
@@ -1665,7 +1744,9 @@ impl<'a> WalReader<'a> {
             return Ok(FrameStep::Entry(entry));
         }
         let after = self.after;
-        let seg = self.active.as_mut().expect("active segment");
+        let Some(seg) = self.active.as_mut() else {
+            return Err(corrupted_at("", 0, "missing active WAL segment"));
+        };
         loop {
             if seg.pos >= seg.win.file_len {
                 if !seg.last && seg.seg_next <= after {
@@ -1677,6 +1758,7 @@ impl<'a> WalReader<'a> {
                 }
                 return Ok(FrameStep::SegmentDone {
                     torn_tail: false,
+                    discarded_tail_bytes: 0,
                     lost_after_tear: 0,
                 });
             }
@@ -1701,6 +1783,7 @@ impl<'a> WalReader<'a> {
                 }
                 return Ok(FrameStep::SegmentDone {
                     torn_tail: false,
+                    discarded_tail_bytes: 0,
                     lost_after_tear: 0,
                 });
             }
@@ -1719,7 +1802,9 @@ impl<'a> WalReader<'a> {
                 let Some((plen, _)) = w.checked_frame_at(pos, &header)? else {
                     return Ok(DecodedFrame::Invalid);
                 };
-                let payload = w.frame_payload(pos, plen);
+                let Some(payload) = w.frame_payload(pos, plen) else {
+                    return Ok(DecodedFrame::Invalid);
+                };
                 if let Some(e) = payload_format_error(&name, payload) {
                     return Err(e);
                 }
@@ -1906,12 +1991,13 @@ impl<'a> WalReader<'a> {
                 DecodedFrame::Invalid => {
                     let last_ts = Timestamp::new(seg.seg_next.get().saturating_sub(1));
                     if last
-                        && let Some(lost) = seg
+                        && let Some((lost, discarded_tail_bytes)) = seg
                             .win
                             .with(|w| torn_group_window(&name, w, pos, last_ts, &header))?
                     {
                         return Ok(FrameStep::SegmentDone {
                             torn_tail: true,
+                            discarded_tail_bytes,
                             lost_after_tear: lost,
                         });
                     }
@@ -1983,7 +2069,9 @@ fn frame_ts_at_window(
     let Some((plen, _)) = win.checked_frame_at(pos, header)? else {
         return Ok(None);
     };
-    let payload = win.frame_payload(pos, plen);
+    let Some(payload) = win.frame_payload(pos, plen) else {
+        return Ok(None);
+    };
     let frame_len = (FRAME_HEADER + plen) as u64;
     if matches!(
         payload.get(1).copied(),
@@ -1996,7 +2084,10 @@ fn frame_ts_at_window(
     let Some(ts_bytes) = payload.get(3..11) else {
         return Ok(None);
     };
-    let ts = Timestamp::new(u64::from_le_bytes(ts_bytes.try_into().expect("8 bytes")));
+    let Ok(ts_arr): std::result::Result<[u8; 8], _> = ts_bytes.try_into() else {
+        return Ok(None);
+    };
+    let ts = Timestamp::new(u64::from_le_bytes(ts_arr));
     if payload.get(1) == Some(&crate::codec::KIND_CATALOG_AND_COMMIT) {
         let Some(next_ts) = ts.checked_next() else {
             return Ok(None);

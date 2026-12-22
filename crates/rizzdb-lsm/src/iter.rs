@@ -37,16 +37,34 @@ pub enum Mem<'a> {
 }
 
 /// The row-tree key bound of `from` as a delta-log cursor's `after`.
-///
-/// # Panics
-///
-/// Panics if a bound key is not 8 bytes (row keys are [`row_key`]s).
 fn after_of(from: Bound<&[u8]>) -> Option<u64> {
-    let seq = |k: &[u8]| row_sequence(k).expect("row-tree keys are 8 bytes");
+    fn lex_bound(k: &[u8], included: bool) -> Option<u64> {
+        if let Some(seq) = row_sequence(k) {
+            return if included {
+                seq.checked_sub(1)
+            } else {
+                Some(seq)
+            };
+        }
+        // Non-8-byte key compared lexicographically against 8-byte big-endian row keys.
+        if k.len() < 8 {
+            let mut buf = [0u8; 8];
+            buf[..k.len()].copy_from_slice(k);
+            let seq = u64::from_be_bytes(buf);
+            // Any 8-byte key with prefix `k` is strictly > `k`, so both Included(k) and
+            // Excluded(k) start at `seq`.
+            seq.checked_sub(1)
+        } else {
+            let seq = u64::from_be_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
+            // Any 8-byte key with prefix `k[..8]` is strictly < `k`, so both Included(k) and
+            // Excluded(k) skip `seq` and start strictly after `seq`.
+            Some(seq)
+        }
+    }
     match from {
         Bound::Unbounded => None,
-        Bound::Included(k) => seq(k).checked_sub(1),
-        Bound::Excluded(k) => Some(seq(k)),
+        Bound::Included(k) => lex_bound(k, true),
+        Bound::Excluded(k) => lex_bound(k, false),
     }
 }
 
@@ -65,14 +83,10 @@ impl<'a> Mem<'a> {
 
     /// The newest entry of `key` with `ts ≤ at`: `None` = no entry, `Some((t, None))` = a
     /// tombstone, `Some((t, Some(v)))` = a put.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a row-tree key is not 8 bytes.
     pub fn newest_at(&self, key: &[u8], at: Timestamp) -> Option<(Timestamp, Option<RunValue>)> {
         match self {
             Mem::Rows(root) => {
-                let seq = row_sequence(key).expect("row-tree keys are 8 bytes");
+                let seq = row_sequence(key)?;
                 root.newest_at(seq, at)
                     .map(|(t, e)| (t, row_value(root, e)))
             }
@@ -83,14 +97,12 @@ impl<'a> Mem<'a> {
     }
 
     /// Every entry of `key`, newest first.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a row-tree key is not 8 bytes.
     pub fn versions(&self, key: &[u8]) -> Vec<(Timestamp, Option<RunValue>)> {
         match self {
             Mem::Rows(root) => {
-                let seq = row_sequence(key).expect("row-tree keys are 8 bytes");
+                let Some(seq) = row_sequence(key) else {
+                    return Vec::new();
+                };
                 root.versions_of(seq)
                     .into_iter()
                     .map(|(t, e)| (t, row_value(root, e)))
@@ -1714,5 +1726,20 @@ mod tests {
                 assert_eq!(cmp_row_key(k, s), k[..].cmp(&row_key(s)[..]), "{k:?} {s}");
             }
         }
+    }
+
+    #[test]
+    fn after_of_handles_non_8_byte_keys_without_panicking() {
+        assert_eq!(after_of(Bound::Included(&[])), None);
+        assert_eq!(after_of(Bound::Excluded(&[])), None);
+        assert_eq!(after_of(Bound::Included(&[1u8])), Some((1u64 << 56) - 1));
+        assert_eq!(
+            after_of(Bound::Included(&[0, 0, 0, 0, 0, 0, 0, 5, 0])),
+            Some(5)
+        );
+        assert_eq!(
+            after_of(Bound::Excluded(&[0, 0, 0, 0, 0, 0, 0, 5, 9])),
+            Some(5)
+        );
     }
 }

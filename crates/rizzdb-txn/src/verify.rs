@@ -14,22 +14,25 @@
 //!    bitmap, JSON bitmap, and full-text indexes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rizzdb_core::{
     ColumnId, Error, IndexColumn as KeyIndexColumn, IndexDef, IndexId, IndexKind, Key, KeyRange,
-    MAX_JSON_FLATTEN_DEPTH, Result, Row, RowId, TableId, Timestamp, Value, json_flatten_scalars,
+    MAX_JSON_FLATTEN_DEPTH, Result, Row, RowId, TableDef, TableId, Timestamp, Value,
+    json_flatten_scalars,
 };
 use rizzdb_index::fts::tokenize;
 use rizzdb_index::segment::bitmap::{BitmapSegmentExpect, BitmapSegmentReader, PositionHeader};
 use rizzdb_index::segment::fulltext::{FtsSegmentExpect, FtsSegmentReader};
 use rizzdb_index::segment::json_bitmap::{JsonBitmapSegmentReader, JsonSegmentExpect};
 use rizzdb_log::blob::verify_blob_file_full;
-use rizzdb_log::checkpoint::manifest_name;
+use rizzdb_log::checkpoint::{FileHold, manifest_name};
 use rizzdb_log::files::{FileId, FileKind, FileRef, file_name, open_small_file, parse_file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, MAX_MANIFEST_LEN, ManifestV2, TableComponent};
 use rizzdb_log::wal::{list_segments, verify_wal_segment_file, verify_wal_segments};
+use rizzdb_log::{ReadOnlyOverlayVfs, RecoveryReport, Vfs};
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{RunHandle, Tree};
 
@@ -37,9 +40,12 @@ use crate::authority::lock_manifest;
 use crate::clock::MonoTime;
 use crate::events::Event;
 use crate::stats::ScrubMetrics;
-use crate::{EngineInner, FacetRequest, IndexColumn, JsonBitmapPred, Step, StorageTask, TaskName};
+use crate::{
+    Engine, EngineConfig, EngineInner, FacetRequest, IndexColumn, JsonBitmapPred, Maintenance,
+    Step, StorageTask, TaskName, Txn,
+};
 
-/// Options controlling [`EngineInner::verify`].
+/// Options controlling [`EngineInner::verify`] and [`Engine::verify_offline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyOptions {
     /// Whether to run bounded cross-structure checks comparing live table rows against `.blb`
@@ -59,8 +65,8 @@ impl Default for VerifyOptions {
     }
 }
 
-/// Category of an integrity finding reported by [`EngineInner::verify`] or
-/// [`EngineInner::scrub_step`].
+/// Category of an integrity finding reported by [`EngineInner::verify`],
+/// [`Engine::verify_offline`], or [`EngineInner::scrub_step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerifyFindingKind {
     /// Active manifest file on disk failed decode, CRC, or structural checks.
@@ -99,7 +105,8 @@ impl std::fmt::Display for VerifyFindingKind {
     }
 }
 
-/// One integrity finding discovered by [`EngineInner::verify`] or [`EngineInner::scrub_step`].
+/// One integrity finding discovered by [`EngineInner::verify`], [`Engine::verify_offline`], or
+/// [`EngineInner::scrub_step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyFinding {
     /// Failure category.
@@ -116,7 +123,7 @@ impl std::fmt::Display for VerifyFinding {
     }
 }
 
-/// Summary report returned by [`EngineInner::verify`].
+/// Summary report returned by [`EngineInner::verify`] and [`Engine::verify_offline`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifyReport {
     /// Manifest number verified.
@@ -133,6 +140,9 @@ pub struct VerifyReport {
     pub blobs_checked: u64,
     /// Total on-disk bytes verified across files and WAL segments.
     pub bytes_checked: u64,
+    /// Simulated in-memory recovery diagnostics from [`Engine::verify_offline`] (`None` for
+    /// online [`EngineInner::verify`], `ADR-0101`).
+    pub recovery: Option<RecoveryReport>,
     /// All integrity findings discovered (`empty` means clean).
     pub findings: Vec<VerifyFinding>,
 }
@@ -267,13 +277,19 @@ impl EngineInner {
             (hold, transient)
         };
         let held = hold.manifest();
+        // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
+        // verification and cross-structure verification inspect one consistent snapshot
+        // (`ADR-0101`).
+        let ro = options
+            .check_cross_structures
+            .then(|| self.begin_read_only());
         let mut report = VerifyReport {
             manifest_n: held.n,
             ..VerifyReport::default()
         };
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
-        self.verify_manifest_on_disk(held, &mut report);
+        verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report);
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
         let cat_snap = self.catalog_snapshot();
@@ -287,7 +303,7 @@ impl EngineInner {
         // 2a. System file (.sys).
         if let Some(fref) = held.system.file {
             known_ids.insert(fref.id);
-            self.verify_small_file(FileKind::System, fref, &mut report);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::System, fref, &mut report);
         }
 
         // 2b. Table files (.tbl full-state or LSM .run files).
@@ -296,7 +312,12 @@ impl EngineInner {
                 TableComponent::FullState(fs) => {
                     if let Some(fref) = fs.file {
                         known_ids.insert(fref.id);
-                        self.verify_small_file(FileKind::Table, fref, &mut report);
+                        verify_small_file_on_vfs(
+                            self.vfs.as_ref(),
+                            FileKind::Table,
+                            fref,
+                            &mut report,
+                        );
                     }
                 }
                 TableComponent::Lsm(lsm) => {
@@ -307,12 +328,20 @@ impl EngineInner {
                         .unwrap_or(BlockFormat::Entries);
                     for run in lsm.rows.levels.iter().flatten() {
                         known_ids.insert(run.file.id);
-                        self.verify_run_file(tid, Tree::Rows, run, &row_format, &mut report);
+                        verify_run_file_on_vfs(
+                            self.vfs.as_ref(),
+                            tid,
+                            Tree::Rows,
+                            run,
+                            &row_format,
+                            &mut report,
+                        );
                     }
                     for ix_entry in &lsm.indexes {
                         for run in ix_entry.tree.levels.iter().flatten() {
                             known_ids.insert(run.file.id);
-                            self.verify_run_file(
+                            verify_run_file_on_vfs(
+                                self.vfs.as_ref(),
                                 tid,
                                 Tree::Index(ix_entry.index),
                                 run,
@@ -328,14 +357,26 @@ impl EngineInner {
         // 2c. Legacy persisted derived (.idx).
         for (_, d) in held.persisted_derived() {
             known_ids.insert(d.file.id);
-            self.verify_small_file(FileKind::Index, d.file, &mut report);
+            verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::Index, d.file, &mut report);
         }
 
         // 2d. Manifest-registered derived index segments (.seg: bitmap, JSON bitmap, FTS).
         for (&idx_id, entry) in &held.index_segments {
+            let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
+            let tdef = idx_def
+                .as_ref()
+                .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                .cloned();
             for seg in entry.segments() {
                 known_ids.insert(seg.file.id);
-                self.verify_index_segment(idx_id, entry.family, seg, &mut report);
+                verify_index_segment_on_vfs(
+                    self.vfs.as_ref(),
+                    entry.family,
+                    seg,
+                    idx_def.as_ref(),
+                    tdef.as_ref(),
+                    &mut report,
+                );
             }
         }
 
@@ -347,43 +388,24 @@ impl EngineInner {
         }
         for (fid, fref) in all_blobs {
             known_ids.insert(fid);
-            report.files_checked += 1;
-            report.blobs_checked += 1;
-            let name = file_name(fid, FileKind::Blob);
-            match verify_blob_file_full(self.vfs.as_ref(), fref) {
-                Ok((_, bytes)) => {
-                    report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-                    verified_blobs.insert(fid, fref);
-                }
-                Err(Error::Io { message, .. }) => {
-                    let kind = if !self.vfs.exists(&name).unwrap_or(true) {
-                        VerifyFindingKind::BlobMissing
-                    } else {
-                        VerifyFindingKind::IoError
-                    };
-                    report.findings.push(VerifyFinding {
-                        kind,
-                        target: name,
-                        detail: message,
-                    });
-                }
-                Err(e) => {
-                    let kind = if !self.vfs.exists(&name).unwrap_or(true) {
-                        VerifyFindingKind::BlobMissing
-                    } else {
-                        VerifyFindingKind::BlobCorrupted
-                    };
-                    report.findings.push(VerifyFinding {
-                        kind,
-                        target: name,
-                        detail: e.to_string(),
-                    });
-                }
-            }
+            verify_blob_file_on_vfs(
+                self.vfs.as_ref(),
+                fid,
+                fref,
+                &mut verified_blobs,
+                &mut report,
+            );
         }
 
-        // 3. Verify retained WAL segments after `held.min_replay_from()`.
-        self.verify_wal(held.min_replay_from(), &mut report);
+        // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
+        //    active tail segment during online verification (`ADR-0101`).
+        verify_wal_on_vfs(
+            self.vfs.as_ref(),
+            hold.wal_min_replay_from(),
+            false,
+            false,
+            &mut report,
+        );
 
         // 4. Orphan file check on disk.
         if options.check_orphans {
@@ -393,9 +415,14 @@ impl EngineInner {
         drop(hold);
         drop(_blob_gc_hold);
 
-        // 5. Cross-structure invariants in bounded memory.
-        if options.check_cross_structures {
-            self.verify_cross_structures(&verified_blobs, &mut report);
+        // 5. Cross-structure invariants in bounded memory on the unified snapshot.
+        if let Some(ro) = ro {
+            self.verify_cross_structures_with_vfs(
+                &ro,
+                self.vfs.as_ref(),
+                &verified_blobs,
+                &mut report,
+            );
         }
 
         Ok(report)
@@ -419,9 +446,8 @@ impl EngineInner {
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
-        let held = hold.manifest();
         let max_files = self.config.scrub.max_files_per_step.max(1);
-        let all_targets = self.build_scrub_queue(held);
+        let all_targets = self.build_scrub_queue(&hold);
 
         let batch: Vec<ScrubTarget> = {
             let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
@@ -454,7 +480,7 @@ impl EngineInner {
             let mut tmp = VerifyReport::default();
             match &target {
                 ScrubTarget::Small(kind, fref) => {
-                    self.verify_small_file(*kind, *fref, &mut tmp);
+                    verify_small_file_on_vfs(self.vfs.as_ref(), *kind, *fref, &mut tmp);
                 }
                 ScrubTarget::Run {
                     table,
@@ -471,10 +497,29 @@ impl EngineInner {
                     } else {
                         BlockFormat::Entries
                     };
-                    self.verify_run_file(*table, *tree, run, &format, &mut tmp);
+                    verify_run_file_on_vfs(
+                        self.vfs.as_ref(),
+                        *table,
+                        *tree,
+                        run,
+                        &format,
+                        &mut tmp,
+                    );
                 }
                 ScrubTarget::IndexSeg { index, family, seg } => {
-                    self.verify_index_segment(*index, *family, seg, &mut tmp);
+                    let idx_def = cat_snap.catalog.index_def(latest_ver, *index).ok().cloned();
+                    let tdef = idx_def
+                        .as_ref()
+                        .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                        .cloned();
+                    verify_index_segment_on_vfs(
+                        self.vfs.as_ref(),
+                        *family,
+                        seg,
+                        idx_def.as_ref(),
+                        tdef.as_ref(),
+                        &mut tmp,
+                    );
                 }
                 ScrubTarget::Blob(fref) => {
                     let name = file_name(fref.id, FileKind::Blob);
@@ -619,7 +664,8 @@ impl EngineInner {
         }
     }
 
-    fn build_scrub_queue(&self, held: &ManifestV2) -> Vec<ScrubTarget> {
+    fn build_scrub_queue(&self, hold: &FileHold) -> Vec<ScrubTarget> {
+        let held = hold.manifest();
         let mut q = Vec::new();
         if let Some(fref) = held.system.file {
             q.push(ScrubTarget::Small(FileKind::System, fref));
@@ -676,281 +722,21 @@ impl EngineInner {
                 q.push(ScrubTarget::Blob(e.file));
             }
         }
+        let wal_min = hold.wal_min_replay_from();
         if let Ok(segs) = list_segments(self.vfs.as_ref()) {
-            // Scrub all sealed (non-final) WAL segments.
-            if segs.len() > 1 {
-                for (_, name) in &segs[..segs.len() - 1] {
-                    q.push(ScrubTarget::WalSegment(name.clone()));
+            // Scrub only sealed (non-final) WAL segments that remain pinned by `FileHold`
+            // (never racing with WAL cleanup of already-covered segments, `ADR-0101`).
+            for (i, (_, name)) in segs.iter().enumerate() {
+                if i + 1 == segs.len() {
+                    break;
                 }
+                if segs[i + 1].0 <= wal_min.next() {
+                    continue;
+                }
+                q.push(ScrubTarget::WalSegment(name.clone()));
             }
         }
         q
-    }
-
-    fn verify_manifest_on_disk(&self, held: &ManifestV2, report: &mut VerifyReport) {
-        let name = manifest_name(held.n);
-        let rf = match self.vfs.open_read(&name) {
-            Ok(f) => f,
-            Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::ManifestCorrupted,
-                    target: name,
-                    detail: format!("cannot open active manifest: {e}"),
-                });
-                return;
-            }
-        };
-        let len = match rf.len() {
-            Ok(l) => l,
-            Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IoError,
-                    target: name,
-                    detail: e.to_string(),
-                });
-                return;
-            }
-        };
-        if len > MAX_MANIFEST_LEN as u64 {
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::ManifestCorrupted,
-                target: name,
-                detail: format!("manifest length {len} exceeds MAX_MANIFEST_LEN"),
-            });
-            return;
-        }
-        let bytes = match rf.read_at(0, len as usize) {
-            Ok(b) => b,
-            Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IoError,
-                    target: name,
-                    detail: e.to_string(),
-                });
-                return;
-            }
-        };
-        report.bytes_checked = report.bytes_checked.saturating_add(len);
-        match ManifestV2::decode_checked(&name, &bytes) {
-            Ok(decoded) => {
-                if decoded.n != held.n {
-                    report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::ManifestCorrupted,
-                        target: name,
-                        detail: format!("decoded manifest number {} != {}", decoded.n, held.n),
-                    });
-                }
-            }
-            Err(reason) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::ManifestCorrupted,
-                    target: name,
-                    detail: reason,
-                });
-            }
-        }
-    }
-
-    fn verify_small_file(&self, kind: FileKind, fref: FileRef, report: &mut VerifyReport) {
-        let name = file_name(fref.id, kind);
-        report.files_checked += 1;
-        let res = self.vfs.list().and_then(|mut names| {
-            names.sort();
-            open_small_file(self.vfs.as_ref(), &names, kind, &fref)?.read_body()
-        });
-        match res {
-            Ok(_) => {
-                report.bytes_checked = report.bytes_checked.saturating_add(fref.len);
-            }
-            Err(e) => {
-                let finding_kind = if !self.vfs.exists(&name).unwrap_or(true) {
-                    VerifyFindingKind::FileMissing
-                } else {
-                    VerifyFindingKind::FileCorrupted
-                };
-                report.findings.push(VerifyFinding {
-                    kind: finding_kind,
-                    target: name,
-                    detail: e.to_string(),
-                });
-            }
-        }
-    }
-
-    fn verify_run_file(
-        &self,
-        table: TableId,
-        tree: Tree,
-        run: &rizzdb_log::manifest::RunRef,
-        format: &BlockFormat,
-        report: &mut VerifyReport,
-    ) {
-        let name = file_name(run.file.id, FileKind::Run);
-        report.files_checked += 1;
-        match RunHandle::open_format(self.vfs.as_ref(), run, tree, table, format) {
-            Ok(handle) => match handle.verify_all_blocks() {
-                Ok(bytes) => {
-                    report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-                }
-                Err(e) => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::FileCorrupted,
-                    target: name,
-                    detail: e.to_string(),
-                }),
-            },
-            Err(e) => {
-                let finding_kind = if !self.vfs.exists(&name).unwrap_or(true) {
-                    VerifyFindingKind::FileMissing
-                } else {
-                    VerifyFindingKind::FileCorrupted
-                };
-                report.findings.push(VerifyFinding {
-                    kind: finding_kind,
-                    target: name,
-                    detail: e.to_string(),
-                });
-            }
-        }
-    }
-
-    fn verify_index_segment(
-        &self,
-        index_id: IndexId,
-        family: IndexSegmentFamily,
-        seg: &rizzdb_log::manifest::IndexSegmentRef,
-        report: &mut VerifyReport,
-    ) {
-        let name = file_name(seg.file.id, FileKind::IndexSegment);
-        report.files_checked += 1;
-
-        let cat_snap = self.catalog_snapshot();
-        let ver = cat_snap.catalog.latest_catalog_version();
-        let idx_def = cat_snap.catalog.index_def(ver, index_id).ok().cloned();
-
-        let res: Result<u64> = match (family, idx_def) {
-            (IndexSegmentFamily::Bitmap, Some(def)) => {
-                if let (IndexKind::Bitmap { columns }, Ok(tdef)) =
-                    (&def.kind, cat_snap.catalog.table_def(ver, def.table))
-                {
-                    let positions: Vec<PositionHeader> = columns
-                        .iter()
-                        .map(|c| PositionHeader {
-                            column: c.column,
-                            data_type: tdef.columns[c.column.index()].data_type,
-                            bands: c.bands.clone(),
-                        })
-                        .collect();
-                    let expect = BitmapSegmentExpect { def, positions };
-                    BitmapSegmentReader::open_uncached(self.vfs.as_ref(), seg, &expect)
-                        .and_then(|r| r.verify_all_blocks())
-                } else {
-                    self.verify_seg_envelope_only(seg)
-                }
-            }
-            (IndexSegmentFamily::JsonBitmap, Some(def)) => {
-                if let IndexKind::JsonBitmap { column } = def.kind {
-                    let expect = JsonSegmentExpect {
-                        index: def.id,
-                        table: def.table,
-                        column,
-                        is_base: seg.is_base,
-                    };
-                    JsonBitmapSegmentReader::open_uncached(self.vfs.as_ref(), seg, &expect)
-                        .and_then(|r| r.verify_all_blocks())
-                } else {
-                    self.verify_seg_envelope_only(seg)
-                }
-            }
-            (IndexSegmentFamily::Fulltext, Some(def)) => {
-                if let IndexKind::Fulltext { columns } = &def.kind {
-                    let expect = FtsSegmentExpect {
-                        index: def.id,
-                        table: def.table,
-                        columns: columns.clone(),
-                        is_base: seg.is_base,
-                    };
-                    FtsSegmentReader::open_uncached(self.vfs.as_ref(), seg, &expect)
-                        .and_then(|r| r.verify_all_blocks())
-                } else {
-                    self.verify_seg_envelope_only(seg)
-                }
-            }
-            (_, None) => self.verify_seg_envelope_only(seg),
-        };
-
-        match res {
-            Ok(bytes) => {
-                report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-            }
-            Err(e) => {
-                let finding_kind = if !self.vfs.exists(&name).unwrap_or(true) {
-                    VerifyFindingKind::FileMissing
-                } else {
-                    VerifyFindingKind::FileCorrupted
-                };
-                report.findings.push(VerifyFinding {
-                    kind: finding_kind,
-                    target: name,
-                    detail: e.to_string(),
-                });
-            }
-        }
-    }
-
-    fn verify_seg_envelope_only(&self, seg: &rizzdb_log::manifest::IndexSegmentRef) -> Result<u64> {
-        let name = file_name(seg.file.id, FileKind::IndexSegment);
-        let rf = self.vfs.open_read(&name)?;
-        let len = rf.len()?;
-        if len != seg.file.len || len < 16 {
-            return Err(Error::CheckpointCorrupted {
-                file: name,
-                reason: format!("segment length {len} != manifest {}", seg.file.len),
-            });
-        }
-        let magic = rf.read_at(0, 8)?;
-        if magic != FileKind::IndexSegment.magic() {
-            return Err(Error::CheckpointCorrupted {
-                file: name,
-                reason: "segment magic mismatch".to_owned(),
-            });
-        }
-        Ok(len)
-    }
-
-    fn verify_wal(&self, min_replay_from: Timestamp, report: &mut VerifyReport) {
-        match verify_wal_segments(self.vfs.as_ref(), min_replay_from, true) {
-            Ok((segs, bytes)) => {
-                report.wal_segments_checked += segs;
-                report.bytes_checked = report.bytes_checked.saturating_add(bytes);
-            }
-            Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::WalCorrupted,
-                    target: "wal".to_owned(),
-                    detail: e.to_string(),
-                });
-            }
-        }
-        // Also independently verify every WAL segment file whose header/frames might be skipped
-        // by `after = min_replay_from` (e.g. a segment covering `min_replay_from` itself).
-        if let Ok(all_segs) = list_segments(self.vfs.as_ref()) {
-            for (_, name) in all_segs {
-                if let Err(e) = verify_wal_segment_file(self.vfs.as_ref(), &name, false) {
-                    // Avoid duplicate reporting if already flagged.
-                    if !report
-                        .findings
-                        .iter()
-                        .any(|f| f.kind == VerifyFindingKind::WalCorrupted && f.target == name)
-                    {
-                        report.findings.push(VerifyFinding {
-                            kind: VerifyFindingKind::WalCorrupted,
-                            target: name,
-                            detail: e.to_string(),
-                        });
-                    }
-                }
-            }
-        }
     }
 
     fn verify_no_orphans(
@@ -1011,12 +797,14 @@ impl EngineInner {
         }
     }
 
-    fn verify_cross_structures(
+    fn verify_cross_structures_with_vfs(
         &self,
+        ro: &Txn,
+        blob_vfs: &dyn Vfs,
         verified_blobs: &HashMap<FileId, FileRef>,
         report: &mut VerifyReport,
     ) {
-        let ro = self.begin_read_only();
+        let read_ts = ro.snapshot.read_ts;
         let mut tables = ro.live_tables();
         tables.sort_by_key(|t| t.id);
 
@@ -1055,23 +843,48 @@ impl EngineInner {
                 })
                 .collect();
 
-            // Bounded sample accumulators (<= 32 keys per index) for bitmap/JSON/FTS verification.
+            // Bounded sample accumulators (<= 32 keys per index) for ready bitmap/JSON/FTS indexes.
+            // Filter each derived index family by snapshot readiness/coverage so concurrent online
+            // index builds do not produce false positives (`ADR-0101`).
             const MAX_SAMPLES: usize = 32;
             let bitmap_ixs: Vec<&IndexDef> = indexes
                 .iter()
-                .filter(|ix| matches!(ix.kind, IndexKind::Bitmap { .. }))
+                .filter(|ix| {
+                    matches!(ix.kind, IndexKind::Bitmap { .. })
+                        && self
+                            .bitmap_segments
+                            .get(ix.id)
+                            .and_then(|live| live.load_snapshot())
+                            .is_some_and(|snap| snap.lower <= read_ts)
+                })
                 .collect();
             let json_ixs: Vec<(&IndexDef, ColumnId)> = indexes
                 .iter()
                 .filter_map(|ix| match ix.kind {
-                    IndexKind::JsonBitmap { column } => Some((ix, column)),
+                    IndexKind::JsonBitmap { column }
+                        if self
+                            .json_bitmaps
+                            .get(ix.id)
+                            .and_then(|live| live.load_snapshot())
+                            .is_some_and(|snap| snap.covers(read_ts)) =>
+                    {
+                        Some((ix, column))
+                    }
                     _ => None,
                 })
                 .collect();
             let fts_ixs: Vec<(&IndexDef, &[ColumnId])> = indexes
                 .iter()
                 .filter_map(|ix| match &ix.kind {
-                    IndexKind::Fulltext { columns } => Some((ix, columns.as_slice())),
+                    IndexKind::Fulltext { columns }
+                        if self
+                            .fts
+                            .get(ix.id)
+                            .and_then(|live| live.snapshot())
+                            .is_some_and(|snap| snap.covers(read_ts)) =>
+                    {
+                        Some((ix, columns.as_slice()))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1079,36 +892,43 @@ impl EngineInner {
             // Sample counts per bitmap index (first column value -> row count).
             let mut bitmap_samples: Vec<BTreeMap<Value, usize>> =
                 vec![BTreeMap::new(); bitmap_ixs.len()];
-            // Sample counts per JSON bitmap index ((path, scalar value) -> row count).
-            let mut json_samples: Vec<BTreeMap<(String, Value), usize>> =
-                vec![BTreeMap::new(); json_ixs.len()];
-            // Sample counts per FTS index (term -> matching doc count).
+            // Sample probes per JSON bitmap index (collected in pass 1, then evaluated with
+            // `match_json_values_row` across the full table so numeric/text coercion and
+            // `OverflowPath` match `json_bitmap_eval` identically regardless of row order).
+            let mut json_probe_sets: Vec<HashSet<(String, Value)>> =
+                vec![HashSet::new(); json_ixs.len()];
+            let mut json_probes: Vec<Vec<(String, Value)>> = vec![Vec::new(); json_ixs.len()];
+            // Sample counts per FTS index (stemmed term -> matching doc count).
             let mut fts_samples: Vec<BTreeMap<String, usize>> =
                 vec![BTreeMap::new(); fts_ixs.len()];
+            let mut fts_title_buf = String::new();
+            let mut fts_body_buf = String::new();
 
             let mut table_row_count = 0u64;
-            let scan_res = ro.scan_chunks(table_def.id, |chunk: Vec<(RowId, Row)>| {
-                for (rid, row) in &chunk {
+            let scan_res = ro.scan_chunks_raw(table_def.id, |chunk: Vec<(RowId, Row)>| {
+                for (rid, raw_row) in chunk {
                     table_row_count += 1;
 
-                    // 1. Out-of-row `.blb` reference checks (note: `scan_chunks` resolves blobs
-                    //    transparently via `BlobReader`, so any missing/corrupt blob referenced
-                    //    by a live row already surfaces as a scan error; we also check any raw
-                    //    `BlobRef` still attached on `row`).
-                    for &(_, kind, bref) in row.blobs() {
+                    // 1. Out-of-row `.blb` reference checks BEFORE resolving the row (`ADR-0101`).
+                    let mut raw_blob_failed = false;
+                    for &(_, kind, bref) in raw_row.blobs() {
                         let fid = FileId(bref.file_id);
                         let bname = file_name(fid, FileKind::Blob);
                         match verified_blobs.get(&fid) {
-                            None => report.findings.push(VerifyFinding {
-                                kind: VerifyFindingKind::BlobMissing,
-                                target: bname,
-                                detail: format!(
-                                    "table {} row {:?} references unregistered blob file {}",
-                                    table_def.name, rid, bref.file_id
-                                ),
-                            }),
+                            None => {
+                                raw_blob_failed = true;
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::BlobMissing,
+                                    target: bname,
+                                    detail: format!(
+                                        "table {} row {:?} references unregistered blob file {}",
+                                        table_def.name, rid, bref.file_id
+                                    ),
+                                });
+                            }
                             Some(fref) => {
                                 if bref.offset.saturating_add(u64::from(bref.len)) > fref.len {
+                                    raw_blob_failed = true;
                                     report.findings.push(VerifyFinding {
                                         kind: VerifyFindingKind::BlobCorrupted,
                                         target: bname,
@@ -1118,8 +938,9 @@ impl EngineInner {
                                         ),
                                     });
                                 } else if let Err(e) =
-                                    rizzdb_log::blob::read_blob(self.vfs.as_ref(), kind, bref)
+                                    rizzdb_log::blob::read_blob(blob_vfs, kind, bref)
                                 {
+                                    raw_blob_failed = true;
                                     report.findings.push(VerifyFinding {
                                         kind: VerifyFindingKind::BlobCorrupted,
                                         target: bname,
@@ -1128,6 +949,28 @@ impl EngineInner {
                                 }
                             }
                         }
+                    }
+
+                    let row = match ro.resolve_row(raw_row) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if !raw_blob_failed {
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::BlobCorrupted,
+                                    target: table_def.name.clone(),
+                                    detail: format!("failed to resolve row {:?}: {e}", rid),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+
+                    if let Err(e) = table_def.check_row(&row) {
+                        report.findings.push(VerifyFinding {
+                            kind: VerifyFindingKind::FileCorrupted,
+                            target: table_def.name.clone(),
+                            detail: format!("row {:?} failed schema validation: {e}", rid),
+                        });
                     }
 
                     // 2. Ordered index forward presence & uniqueness check (O(1) RAM per row).
@@ -1139,17 +982,16 @@ impl EngineInner {
                             .iter()
                             .map(|c| row.slot(table_def, *c).clone())
                             .collect();
-                        match Key::encode_index(key_cols, &tuple, *rid) {
+                        match Key::encode_index(key_cols, &tuple, rid) {
                             Ok(exact_key) => {
                                 let exact_range = KeyRange {
                                     lower: std::ops::Bound::Included(exact_key.clone()),
                                     upper: std::ops::Bound::Included(exact_key),
                                 };
-                                match ro.index_entries(ix.id, &exact_range, Some(2))
-                                {
+                                match ro.index_entries(ix.id, &exact_range, Some(2)) {
                                     Ok(entries) => {
                                         if entries.len() != 1
-                                            || entries[0].1 != *rid
+                                            || entries[0].1 != rid
                                             || entries[0].0 != tuple
                                         {
                                             report.findings.push(VerifyFinding {
@@ -1226,38 +1068,53 @@ impl EngineInner {
                         }
                     }
 
-                    // 4. Bounded samples for JSON bitmap indexes.
+                    // 4. Bounded sample probe discovery for JSON bitmap indexes.
                     for (ji, (_, col_id)) in json_ixs.iter().enumerate() {
+                        if json_probes[ji].len() >= MAX_SAMPLES {
+                            continue;
+                        }
                         if let Value::Json(j) = row.slot(table_def, *col_id)
                             && let Ok(scalars) = json_flatten_scalars(j, MAX_JSON_FLATTEN_DEPTH)
                         {
-                            let mut seen_in_row: HashSet<(String, Value)> = HashSet::new();
                             for (path, sv) in scalars {
+                                if json_probes[ji].len() >= MAX_SAMPLES {
+                                    break;
+                                }
                                 let key = (path, sv);
-                                if seen_in_row.insert(key.clone()) {
-                                    if let Some(cnt) = json_samples[ji].get_mut(&key) {
-                                        *cnt += 1;
-                                    } else if json_samples[ji].len() < MAX_SAMPLES {
-                                        json_samples[ji].insert(key, 1);
-                                    }
+                                if json_probe_sets[ji].insert(key.clone()) {
+                                    json_probes[ji].push(key);
                                 }
                             }
                         }
                     }
 
-                    // 5. Bounded samples for FTS indexes.
+                    // 5. Bounded samples for FTS indexes: extract both `Text` and `Json` columns
+                    //    with `extract_title_body_into` and tokenize with `emit_parts = true`
+                    //    matching `PreparedFtsDoc::from_text` (`ADR-0101`).
                     for (fi, (_, cols)) in fts_ixs.iter().enumerate() {
+                        crate::fts::extract_title_body_into(
+                            &row,
+                            table_def,
+                            cols,
+                            &mut fts_title_buf,
+                            &mut fts_body_buf,
+                        );
                         let mut seen_terms: HashSet<String> = HashSet::new();
-                        for &cid in *cols {
-                            if let Value::Text(s) = row.slot(table_def, cid) {
-                                for tok in tokenize(s, false) {
-                                    if seen_terms.insert(tok.clone()) {
-                                        if let Some(cnt) = fts_samples[fi].get_mut(&tok) {
-                                            *cnt += 1;
-                                        } else if fts_samples[fi].len() < MAX_SAMPLES {
-                                            fts_samples[fi].insert(tok, 1);
-                                        }
-                                    }
+                        for tok in tokenize(&fts_title_buf, true)
+                            .into_iter()
+                            .chain(tokenize(&fts_body_buf, true))
+                        {
+                            if seen_terms.insert(tok.clone()) {
+                                // Only sample terms that round-trip unchanged through query
+                                // tokenization (`emit_parts = false`) so a quoted exact query
+                                // parses back to the exact same indexed token.
+                                if tokenize(&tok, false).as_slice() != [tok.as_str()] {
+                                    continue;
+                                }
+                                if let Some(cnt) = fts_samples[fi].get_mut(&tok) {
+                                    *cnt += 1;
+                                } else if fts_samples[fi].len() < MAX_SAMPLES {
+                                    fts_samples[fi].insert(tok, 1);
                                 }
                             }
                         }
@@ -1354,6 +1211,7 @@ impl EngineInner {
                                 }
                             }
                         }
+                        Err(Error::NotCovered { .. }) => {}
                         Err(e) => report.findings.push(VerifyFinding {
                             kind: VerifyFindingKind::IndexMismatch,
                             target: format!("{}.{}", table_def.name, ix.name),
@@ -1363,7 +1221,61 @@ impl EngineInner {
                 }
             }
 
-            // Verify JSON bitmap indexes against table_row_count + sampled scalar predicates.
+            // Compute exact expected counts for sampled JSON bitmap probes using
+            // `match_json_values_row` in one bounded projected column pass (`ADR-0101`).
+            let mut json_expected: Vec<Vec<u64>> = json_probes
+                .iter()
+                .map(|probes| vec![0u64; probes.len()])
+                .collect();
+            let active_json_ixs: Vec<usize> = json_probes
+                .iter()
+                .enumerate()
+                .filter_map(|(ji, probes)| (!probes.is_empty()).then_some(ji))
+                .collect();
+            let mut json_eval_scan_ok = true;
+            if !active_json_ixs.is_empty() {
+                let mut proj_cols: Vec<ColumnId> = Vec::new();
+                let mut ix_proj_pos: Vec<(usize, usize)> =
+                    Vec::with_capacity(active_json_ixs.len());
+                for ji in active_json_ixs {
+                    let col = json_ixs[ji].1;
+                    let pos = match proj_cols.iter().position(|&c| c == col) {
+                        Some(p) => p,
+                        None => {
+                            let p = proj_cols.len();
+                            proj_cols.push(col);
+                            p
+                        }
+                    };
+                    ix_proj_pos.push((ji, pos));
+                }
+                if let Err(e) = ro.scan_projected_chunks(table_def.id, &proj_cols, |batch| {
+                    for row_i in 0..batch.row_ids.len() {
+                        for &(ji, col_pos) in &ix_proj_pos {
+                            let val = batch.columns[col_pos].get(row_i);
+                            for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
+                                if crate::json_bitmap::match_json_values_row(
+                                    &val,
+                                    path,
+                                    std::slice::from_ref(sv),
+                                ) {
+                                    json_expected[ji][pi] += 1;
+                                }
+                            }
+                        }
+                    }
+                    Ok(true)
+                }) {
+                    json_eval_scan_ok = false;
+                    report.findings.push(VerifyFinding {
+                        kind: VerifyFindingKind::IoError,
+                        target: table_def.name.clone(),
+                        detail: format!("JSON bitmap verification projection scan failed: {e}"),
+                    });
+                }
+            }
+
+            // Verify ready JSON bitmap indexes against table_row_count + sampled scalar predicates.
             for (ji, (ix, _)) in json_ixs.iter().enumerate() {
                 report.indexes_checked += 1;
                 match ro.json_bitmap_eval(ix.id, &[]) {
@@ -1379,53 +1291,58 @@ impl EngineInner {
                             });
                         }
                     }
+                    Err(Error::NotCovered { .. }) => continue,
                     Err(e) => report.findings.push(VerifyFinding {
                         kind: VerifyFindingKind::IndexMismatch,
                         target: format!("{}.{}", table_def.name, ix.name),
                         detail: format!("JSON bitmap eval failed: {e}"),
                     }),
                 }
-                for ((path, sv), want_cnt) in &json_samples[ji] {
-                    let pred = [JsonBitmapPred::Values {
-                        path: path.as_str(),
-                        values: std::slice::from_ref(sv),
-                    }];
-                    match ro.json_bitmap_eval(ix.id, &pred) {
-                        Ok(cands) if cands.len() != *want_cnt as u64 => {
-                            report.findings.push(VerifyFinding {
+                if json_eval_scan_ok {
+                    for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
+                        let want_cnt = json_expected[ji][pi];
+                        let pred = [JsonBitmapPred::Values {
+                            path: path.as_str(),
+                            values: std::slice::from_ref(sv),
+                        }];
+                        match ro.json_bitmap_eval(ix.id, &pred) {
+                            Ok(cands) if cands.len() != want_cnt => {
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::IndexMismatch,
+                                    target: format!("{}.{}", table_def.name, ix.name),
+                                    detail: format!(
+                                        "JSON bitmap count for {path}={sv:?} is {}, expected {want_cnt}",
+                                        cands.len()
+                                    ),
+                                });
+                            }
+                            Err(Error::NotCovered { .. }) => break,
+                            Err(e) => report.findings.push(VerifyFinding {
                                 kind: VerifyFindingKind::IndexMismatch,
                                 target: format!("{}.{}", table_def.name, ix.name),
-                                detail: format!(
-                                    "JSON bitmap count for {path}={sv:?} is {}, expected {want_cnt}",
-                                    cands.len()
-                                ),
-                            });
+                                detail: format!("JSON bitmap sample eval failed: {e}"),
+                            }),
+                            Ok(_) => {}
                         }
-                        Err(e) => report.findings.push(VerifyFinding {
-                            kind: VerifyFindingKind::IndexMismatch,
-                            target: format!("{}.{}", table_def.name, ix.name),
-                            detail: format!("JSON bitmap sample eval failed: {e}"),
-                        }),
-                        Ok(_) => {}
                     }
                 }
             }
 
-            // Verify FTS indexes against sampled term document counts.
+            // Verify ready FTS indexes against exact quoted single-term counts by `IndexId`.
             for (fi, (ix, _)) in fts_ixs.iter().enumerate() {
                 report.indexes_checked += 1;
                 for (term, want_cnt) in &fts_samples[fi] {
-                    match ro.fts_search(&ix.name, term, None, want_cnt.saturating_add(4)) {
-                        Ok(hits) if hits.ids.len() != *want_cnt => {
+                    match ro.fts_exact_term_count_by_id(ix.id, term) {
+                        Ok(got_cnt) if got_cnt != *want_cnt as u64 => {
                             report.findings.push(VerifyFinding {
                                 kind: VerifyFindingKind::IndexMismatch,
                                 target: format!("{}.{}", table_def.name, ix.name),
                                 detail: format!(
-                                    "FTS hit count for term {term:?} is {}, expected {want_cnt}",
-                                    hits.ids.len()
+                                    "FTS hit count for term {term:?} is {got_cnt}, expected {want_cnt}"
                                 ),
                             });
                         }
+                        Err(Error::NotCovered { .. }) => break,
                         Err(e) => report.findings.push(VerifyFinding {
                             kind: VerifyFindingKind::IndexMismatch,
                             target: format!("{}.{}", table_def.name, ix.name),
@@ -1435,6 +1352,707 @@ impl EngineInner {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Engine {
+    /// Strictly read-only offline consistency verification over `ro_vfs` (`ADR-0101`).
+    ///
+    /// Performs zero writes, locks, renames, deletions, or directory syncs on `ro_vfs`:
+    /// 1. Validates the raw on-disk `MANIFEST-*`, every manifest-referenced `.sys`, `.tbl`,
+    ///    `.run`, `.idx`, `.seg`, and `.blb` file, and every on-disk WAL segment with strict
+    ///    clean-tail enforcement directly on `ro_vfs` (so torn WAL tails and corrupt derived
+    ///    segments are caught before any replay can mask or rebuild them).
+    /// 2. Opens a temporary `Engine` on an in-memory [`ReadOnlyOverlayVfs`] wrapping `ro_vfs`
+    ///    (`Maintenance::Manual`, zero background workers) to simulate WAL replay in memory,
+    ///    attaches its [`RecoveryReport`] to [`VerifyReport::recovery`], checks any uncheckpointed
+    ///    `.blb` files and deferred runs/segments directly on `ro_vfs`, checks on-disk orphans,
+    ///    and runs cross-structure verification without touching disk.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if `ro_vfs` itself cannot be listed. All database corruption and missing-file issues
+    /// are returned inside [`VerifyReport::findings`].
+    pub fn verify_offline(
+        ro_vfs: Arc<dyn Vfs>,
+        mut config: EngineConfig,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        // Probe directory readability up front so a missing/unreadable path returns `Err(Io)`.
+        let _ = ro_vfs.list()?;
+
+        let mut report = VerifyReport::default();
+
+        // Step A: Raw on-disk plan + manifest/file/WAL checks directly on `ro_vfs`.
+        let plan = match rizzdb_log::recovery::plan(&ro_vfs) {
+            Ok(p) => p,
+            Err(e) => {
+                report.findings.push(finding_from_recovery_error(&e));
+                return Ok(report);
+            }
+        };
+
+        let held = &plan.manifest;
+        report.manifest_n = held.n;
+        verify_manifest_on_vfs(ro_vfs.as_ref(), held, &mut report);
+
+        let plan_meta = plan.history.meta_at(plan.history.last_ts());
+        let mut known_ids: HashSet<FileId> = HashSet::new();
+        let mut verified_blobs: HashMap<FileId, FileRef> = HashMap::new();
+        let mut deferred_lsm_runs: Vec<(TableId, Vec<rizzdb_log::manifest::RunRef>)> = Vec::new();
+        let mut deferred_index_segs: Vec<(
+            IndexId,
+            IndexSegmentFamily,
+            rizzdb_log::manifest::IndexSegmentRef,
+        )> = Vec::new();
+
+        if let Some(fref) = held.system.file {
+            known_ids.insert(fref.id);
+            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::System, fref, &mut report);
+        }
+
+        for (&tid, comp) in &held.tables {
+            match comp {
+                TableComponent::FullState(fs) => {
+                    if let Some(fref) = fs.file {
+                        known_ids.insert(fref.id);
+                        verify_small_file_on_vfs(
+                            ro_vfs.as_ref(),
+                            FileKind::Table,
+                            fref,
+                            &mut report,
+                        );
+                    }
+                }
+                TableComponent::Lsm(lsm) => {
+                    if let Some(tmeta) = plan_meta.tables.get(&tid) {
+                        let row_format = crate::lsm::block_format(&tmeta.def);
+                        for run in lsm.rows.levels.iter().flatten() {
+                            known_ids.insert(run.file.id);
+                            verify_run_file_on_vfs(
+                                ro_vfs.as_ref(),
+                                tid,
+                                Tree::Rows,
+                                run,
+                                &row_format,
+                                &mut report,
+                            );
+                        }
+                    } else {
+                        let runs: Vec<_> = lsm.rows.levels.iter().flatten().cloned().collect();
+                        for run in &runs {
+                            known_ids.insert(run.file.id);
+                        }
+                        if !runs.is_empty() {
+                            deferred_lsm_runs.push((tid, runs));
+                        }
+                    }
+                    for ix_entry in &lsm.indexes {
+                        for run in ix_entry.tree.levels.iter().flatten() {
+                            known_ids.insert(run.file.id);
+                            verify_run_file_on_vfs(
+                                ro_vfs.as_ref(),
+                                tid,
+                                Tree::Index(ix_entry.index),
+                                run,
+                                &BlockFormat::Entries,
+                                &mut report,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for (_, d) in held.persisted_derived() {
+            known_ids.insert(d.file.id);
+            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::Index, d.file, &mut report);
+        }
+
+        for (&idx_id, entry) in &held.index_segments {
+            let idx_def = plan_meta.indexes.get(&idx_id).map(|(d, _)| d);
+            let tdef = idx_def.and_then(|d| plan_meta.tables.get(&d.table).map(|m| &m.def));
+            for seg in entry.segments() {
+                known_ids.insert(seg.file.id);
+                if idx_def.is_some() {
+                    verify_index_segment_on_vfs(
+                        ro_vfs.as_ref(),
+                        entry.family,
+                        seg,
+                        idx_def,
+                        tdef,
+                        &mut report,
+                    );
+                } else {
+                    deferred_index_segs.push((idx_id, entry.family, *seg));
+                }
+            }
+        }
+
+        for (&fid, entry) in &held.blobs {
+            known_ids.insert(fid);
+            verify_blob_file_on_vfs(
+                ro_vfs.as_ref(),
+                fid,
+                entry.file,
+                &mut verified_blobs,
+                &mut report,
+            );
+        }
+
+        // Offline WAL check enforces strict clean-tail on every on-disk segment so torn/damaged
+        // tails are always detected before overlay replay (`ADR-0101`).
+        verify_wal_on_vfs(
+            ro_vfs.as_ref(),
+            held.min_replay_from(),
+            true,
+            true,
+            &mut report,
+        );
+
+        // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
+        config.maintenance = Maintenance::Manual;
+        config.scrub.enabled = false;
+        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::new(Arc::clone(&ro_vfs)));
+        match Engine::open(overlay_vfs, config) {
+            Ok(overlay) => {
+                let rec = overlay.recovery_report().clone();
+                let cat_snap = overlay.inner.catalog_snapshot();
+                let latest_ver = cat_snap.catalog.latest_catalog_version();
+
+                // Complete verification of any table runs or index segments created after `.sys`.
+                for (tid, runs) in deferred_lsm_runs {
+                    let row_format = cat_snap
+                        .catalog
+                        .table_def(latest_ver, tid)
+                        .map(crate::lsm::block_format)
+                        .unwrap_or(BlockFormat::Entries);
+                    for run in &runs {
+                        verify_run_file_on_vfs(
+                            ro_vfs.as_ref(),
+                            tid,
+                            Tree::Rows,
+                            run,
+                            &row_format,
+                            &mut report,
+                        );
+                    }
+                }
+                for (idx_id, family, seg) in deferred_index_segs {
+                    let idx_def = cat_snap.catalog.index_def(latest_ver, idx_id).ok().cloned();
+                    let tdef = idx_def
+                        .as_ref()
+                        .and_then(|d| cat_snap.catalog.table_def(latest_ver, d.table).ok())
+                        .cloned();
+                    verify_index_segment_on_vfs(
+                        ro_vfs.as_ref(),
+                        family,
+                        &seg,
+                        idx_def.as_ref(),
+                        tdef.as_ref(),
+                        &mut report,
+                    );
+                }
+
+                // Verify committed uncheckpointed `.blb` files discovered by WAL replay on disk.
+                for e in overlay.inner.blobs.all_entries() {
+                    let fid = e.file.id;
+                    if known_ids.insert(fid) {
+                        verify_blob_file_on_vfs(
+                            ro_vfs.as_ref(),
+                            fid,
+                            e.file,
+                            &mut verified_blobs,
+                            &mut report,
+                        );
+                    }
+                }
+
+                // Surface any corruption-triggered derived rebuild not already reported above.
+                for (rep_key, reason) in &rec.derived_rebuilt {
+                    let is_corruption_rebuild = matches!(
+                        reason.as_str(),
+                        "file check" | "replay panic" | "settle read error"
+                    ) || reason.starts_with("segment load failed:")
+                        || reason.starts_with("json segment load failed:")
+                        || reason.starts_with("fts segment load failed:");
+                    let target = format!("{rep_key:?}");
+                    if is_corruption_rebuild
+                        && !report.findings.iter().any(|f| {
+                            matches!(
+                                f.kind,
+                                VerifyFindingKind::FileCorrupted | VerifyFindingKind::FileMissing
+                            ) && (f.target == target || f.target.ends_with(".seg"))
+                        })
+                    {
+                        report.findings.push(VerifyFinding {
+                            kind: VerifyFindingKind::FileCorrupted,
+                            target,
+                            detail: format!(
+                                "derived index required rebuild during replay: {reason}"
+                            ),
+                        });
+                    }
+                }
+
+                if options.check_orphans {
+                    verify_no_orphans_on_vfs(ro_vfs.as_ref(), &known_ids, &mut report);
+                }
+
+                if options.check_cross_structures {
+                    let ro = overlay.inner.begin_read_only();
+                    overlay.inner.verify_cross_structures_with_vfs(
+                        &ro,
+                        ro_vfs.as_ref(),
+                        &verified_blobs,
+                        &mut report,
+                    );
+                }
+
+                report.recovery = Some(rec);
+                // Drop `overlay` without `close()` (all writes stay strictly in memory anyway).
+            }
+            Err(e) => {
+                // Verify deferred runs/segments with fallback envelope check so findings are complete.
+                for (tid, runs) in deferred_lsm_runs {
+                    for run in &runs {
+                        verify_run_file_on_vfs(
+                            ro_vfs.as_ref(),
+                            tid,
+                            Tree::Rows,
+                            run,
+                            &BlockFormat::Entries,
+                            &mut report,
+                        );
+                    }
+                }
+                for (_, family, seg) in deferred_index_segs {
+                    verify_index_segment_on_vfs(
+                        ro_vfs.as_ref(),
+                        family,
+                        &seg,
+                        None,
+                        None,
+                        &mut report,
+                    );
+                }
+                let f = finding_from_recovery_error(&e);
+                if !report
+                    .findings
+                    .iter()
+                    .any(|existing| existing.kind == f.kind && existing.target == f.target)
+                {
+                    report.findings.push(f);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn finding_from_recovery_error(err: &Error) -> VerifyFinding {
+    match err {
+        Error::ManifestMissing => VerifyFinding {
+            kind: VerifyFindingKind::ManifestCorrupted,
+            target: "manifest".to_owned(),
+            detail: err.to_string(),
+        },
+        Error::WalCorrupted { file, .. } => VerifyFinding {
+            kind: VerifyFindingKind::WalCorrupted,
+            target: if file.is_empty() {
+                "wal".to_owned()
+            } else {
+                file.clone()
+            },
+            detail: err.to_string(),
+        },
+        Error::CheckpointCorrupted { file, .. } | Error::StorageCorrupted { file, .. } => {
+            let kind = if file.starts_with("MANIFEST-") {
+                VerifyFindingKind::ManifestCorrupted
+            } else if file.ends_with(".blb") {
+                VerifyFindingKind::BlobCorrupted
+            } else {
+                VerifyFindingKind::FileCorrupted
+            };
+            VerifyFinding {
+                kind,
+                target: file.clone(),
+                detail: err.to_string(),
+            }
+        }
+        Error::UnsupportedFormat { file, .. } => VerifyFinding {
+            kind: VerifyFindingKind::FileCorrupted,
+            target: file.clone(),
+            detail: err.to_string(),
+        },
+        Error::Io { file, .. } => VerifyFinding {
+            kind: VerifyFindingKind::IoError,
+            target: file.clone(),
+            detail: err.to_string(),
+        },
+        other => VerifyFinding {
+            kind: VerifyFindingKind::FileCorrupted,
+            target: "recovery".to_owned(),
+            detail: other.to_string(),
+        },
+    }
+}
+
+fn verify_manifest_on_vfs(vfs: &dyn Vfs, held: &ManifestV2, report: &mut VerifyReport) {
+    let name = manifest_name(held.n);
+    let rf = match vfs.open_read(&name) {
+        Ok(f) => f,
+        Err(e) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::ManifestCorrupted,
+                target: name,
+                detail: format!("cannot open active manifest: {e}"),
+            });
+            return;
+        }
+    };
+    let len = match rf.len() {
+        Ok(l) => l,
+        Err(e) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::IoError,
+                target: name,
+                detail: e.to_string(),
+            });
+            return;
+        }
+    };
+    if len > MAX_MANIFEST_LEN as u64 {
+        report.findings.push(VerifyFinding {
+            kind: VerifyFindingKind::ManifestCorrupted,
+            target: name,
+            detail: format!("manifest length {len} exceeds MAX_MANIFEST_LEN"),
+        });
+        return;
+    }
+    let bytes = match rf.read_at(0, len as usize) {
+        Ok(b) => b,
+        Err(e) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::IoError,
+                target: name,
+                detail: e.to_string(),
+            });
+            return;
+        }
+    };
+    report.bytes_checked = report.bytes_checked.saturating_add(len);
+    match ManifestV2::decode_checked(&name, &bytes) {
+        Ok(decoded) => {
+            if decoded.n != held.n {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::ManifestCorrupted,
+                    target: name,
+                    detail: format!("decoded manifest number {} != {}", decoded.n, held.n),
+                });
+            }
+        }
+        Err(reason) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::ManifestCorrupted,
+                target: name,
+                detail: reason,
+            });
+        }
+    }
+}
+
+fn verify_small_file_on_vfs(
+    vfs: &dyn Vfs,
+    kind: FileKind,
+    fref: FileRef,
+    report: &mut VerifyReport,
+) {
+    let name = file_name(fref.id, kind);
+    report.files_checked += 1;
+    let res = vfs.list().and_then(|mut names| {
+        names.sort();
+        open_small_file(vfs, &names, kind, &fref)?.read_body()
+    });
+    match res {
+        Ok(_) => {
+            report.bytes_checked = report.bytes_checked.saturating_add(fref.len);
+        }
+        Err(e) => {
+            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
+                VerifyFindingKind::FileMissing
+            } else {
+                VerifyFindingKind::FileCorrupted
+            };
+            report.findings.push(VerifyFinding {
+                kind: finding_kind,
+                target: name,
+                detail: e.to_string(),
+            });
+        }
+    }
+}
+
+fn verify_run_file_on_vfs(
+    vfs: &dyn Vfs,
+    table: TableId,
+    tree: Tree,
+    run: &rizzdb_log::manifest::RunRef,
+    format: &BlockFormat,
+    report: &mut VerifyReport,
+) {
+    let name = file_name(run.file.id, FileKind::Run);
+    report.files_checked += 1;
+    match RunHandle::open_format(vfs, run, tree, table, format) {
+        Ok(handle) => match handle.verify_all_blocks() {
+            Ok(bytes) => {
+                report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+            }
+            Err(e) => report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::FileCorrupted,
+                target: name,
+                detail: e.to_string(),
+            }),
+        },
+        Err(e) => {
+            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
+                VerifyFindingKind::FileMissing
+            } else {
+                VerifyFindingKind::FileCorrupted
+            };
+            report.findings.push(VerifyFinding {
+                kind: finding_kind,
+                target: name,
+                detail: e.to_string(),
+            });
+        }
+    }
+}
+
+fn verify_index_segment_on_vfs(
+    vfs: &dyn Vfs,
+    family: IndexSegmentFamily,
+    seg: &rizzdb_log::manifest::IndexSegmentRef,
+    idx_def: Option<&IndexDef>,
+    tdef: Option<&TableDef>,
+    report: &mut VerifyReport,
+) {
+    let name = file_name(seg.file.id, FileKind::IndexSegment);
+    report.files_checked += 1;
+
+    let res: Result<u64> = match (family, idx_def) {
+        (IndexSegmentFamily::Bitmap, Some(def)) => {
+            if let (IndexKind::Bitmap { columns }, Some(tdef)) = (&def.kind, tdef) {
+                let positions: Vec<PositionHeader> = columns
+                    .iter()
+                    .map(|c| PositionHeader {
+                        column: c.column,
+                        data_type: tdef.columns[c.column.index()].data_type,
+                        bands: c.bands.clone(),
+                    })
+                    .collect();
+                let expect = BitmapSegmentExpect {
+                    def: def.clone(),
+                    positions,
+                };
+                BitmapSegmentReader::open_uncached(vfs, seg, &expect)
+                    .and_then(|r| r.verify_all_blocks())
+            } else {
+                verify_seg_envelope_only_on_vfs(vfs, seg)
+            }
+        }
+        (IndexSegmentFamily::JsonBitmap, Some(def)) => {
+            if let IndexKind::JsonBitmap { column } = def.kind {
+                let expect = JsonSegmentExpect {
+                    index: def.id,
+                    table: def.table,
+                    column,
+                    is_base: seg.is_base,
+                };
+                JsonBitmapSegmentReader::open_uncached(vfs, seg, &expect)
+                    .and_then(|r| r.verify_all_blocks())
+            } else {
+                verify_seg_envelope_only_on_vfs(vfs, seg)
+            }
+        }
+        (IndexSegmentFamily::Fulltext, Some(def)) => {
+            if let IndexKind::Fulltext { columns } = &def.kind {
+                let expect = FtsSegmentExpect {
+                    index: def.id,
+                    table: def.table,
+                    columns: columns.clone(),
+                    is_base: seg.is_base,
+                };
+                FtsSegmentReader::open_uncached(vfs, seg, &expect)
+                    .and_then(|r| r.verify_all_blocks())
+            } else {
+                verify_seg_envelope_only_on_vfs(vfs, seg)
+            }
+        }
+        (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg),
+    };
+
+    match res {
+        Ok(bytes) => {
+            report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+        }
+        Err(e) => {
+            let finding_kind = if !vfs.exists(&name).unwrap_or(true) {
+                VerifyFindingKind::FileMissing
+            } else {
+                VerifyFindingKind::FileCorrupted
+            };
+            report.findings.push(VerifyFinding {
+                kind: finding_kind,
+                target: name,
+                detail: e.to_string(),
+            });
+        }
+    }
+}
+
+fn verify_seg_envelope_only_on_vfs(
+    vfs: &dyn Vfs,
+    seg: &rizzdb_log::manifest::IndexSegmentRef,
+) -> Result<u64> {
+    let name = file_name(seg.file.id, FileKind::IndexSegment);
+    let rf = vfs.open_read(&name)?;
+    let len = rf.len()?;
+    if len != seg.file.len || len < 16 {
+        return Err(Error::CheckpointCorrupted {
+            file: name,
+            reason: format!("segment length {len} != manifest {}", seg.file.len),
+        });
+    }
+    let magic = rf.read_at(0, 8)?;
+    if magic != FileKind::IndexSegment.magic() {
+        return Err(Error::CheckpointCorrupted {
+            file: name,
+            reason: "segment magic mismatch".to_owned(),
+        });
+    }
+    Ok(len)
+}
+
+fn verify_blob_file_on_vfs(
+    vfs: &dyn Vfs,
+    fid: FileId,
+    fref: FileRef,
+    verified_blobs: &mut HashMap<FileId, FileRef>,
+    report: &mut VerifyReport,
+) {
+    report.files_checked += 1;
+    report.blobs_checked += 1;
+    let name = file_name(fid, FileKind::Blob);
+    match verify_blob_file_full(vfs, fref) {
+        Ok((_, bytes)) => {
+            report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+            verified_blobs.insert(fid, fref);
+        }
+        Err(Error::Io { message, .. }) => {
+            let kind = if !vfs.exists(&name).unwrap_or(true) {
+                VerifyFindingKind::BlobMissing
+            } else {
+                VerifyFindingKind::IoError
+            };
+            report.findings.push(VerifyFinding {
+                kind,
+                target: name,
+                detail: message,
+            });
+        }
+        Err(e) => {
+            let kind = if !vfs.exists(&name).unwrap_or(true) {
+                VerifyFindingKind::BlobMissing
+            } else {
+                VerifyFindingKind::BlobCorrupted
+            };
+            report.findings.push(VerifyFinding {
+                kind,
+                target: name,
+                detail: e.to_string(),
+            });
+        }
+    }
+}
+
+fn verify_wal_on_vfs(
+    vfs: &dyn Vfs,
+    min_replay_from: Timestamp,
+    require_clean_tail: bool,
+    check_all_segments: bool,
+    report: &mut VerifyReport,
+) {
+    match verify_wal_segments(vfs, min_replay_from, require_clean_tail) {
+        Ok((segs, bytes)) => {
+            report.wal_segments_checked += segs;
+            report.bytes_checked = report.bytes_checked.saturating_add(bytes);
+        }
+        Err(e) => {
+            let target = match &e {
+                Error::WalCorrupted { file, .. } if !file.is_empty() => file.clone(),
+                _ => "wal".to_owned(),
+            };
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::WalCorrupted,
+                target,
+                detail: e.to_string(),
+            });
+        }
+    }
+    if let Ok(all_segs) = list_segments(vfs) {
+        for (i, (_, name)) in all_segs.iter().enumerate() {
+            let is_last = i + 1 == all_segs.len();
+            if !check_all_segments && !is_last && all_segs[i + 1].0 <= min_replay_from.next() {
+                // Online verify skips already-covered segments not pinned by `FileHold` so it
+                // never races with concurrent WAL cleanup (`ADR-0101`).
+                continue;
+            }
+            let allow_torn_tail = !require_clean_tail && is_last;
+            if let Err(e) = verify_wal_segment_file(vfs, name, allow_torn_tail)
+                && !report
+                    .findings
+                    .iter()
+                    .any(|f| f.kind == VerifyFindingKind::WalCorrupted && f.target == *name)
+            {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::WalCorrupted,
+                    target: name.clone(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn verify_no_orphans_on_vfs(vfs: &dyn Vfs, known_ids: &HashSet<FileId>, report: &mut VerifyReport) {
+    let names = match vfs.list() {
+        Ok(n) => n,
+        Err(e) => {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::IoError,
+                target: "vfs.list".to_owned(),
+                detail: e.to_string(),
+            });
+            return;
+        }
+    };
+    for name in names {
+        let Some((fid, kind)) = parse_file_name(&name) else {
+            continue;
+        };
+        if !known_ids.contains(&fid) {
+            report.findings.push(VerifyFinding {
+                kind: VerifyFindingKind::OrphanFile,
+                target: name,
+                detail: format!(
+                    "unreferenced {:?} file (id={}) not in manifest or committed blobs",
+                    kind,
+                    fid.get()
+                ),
+            });
         }
     }
 }

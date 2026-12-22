@@ -495,7 +495,9 @@ impl RunWriter {
                 }
             }
         };
-        let sequence = row_sequence(key).expect("row keys are 8 bytes");
+        let Some(sequence) = row_sequence(key) else {
+            return Err(self.poison(format!("row key length {} != 8", key.len())));
+        };
         let width = row
             .map(|r| r.values().len())
             .or(columns.map(|(cols, _, _)| cols.len()));
@@ -754,7 +756,9 @@ impl RunWriter {
             "push_encoded_group requires dense contiguous sequences"
         );
         if let Some((prev_key, _)) = &self.last {
-            let prev_seq = row_sequence(prev_key).expect("row keys are 8 bytes");
+            let Some(prev_seq) = row_sequence(prev_key) else {
+                return Err(self.poison(format!("row key length {} != 8", prev_key.len())));
+            };
             assert!(
                 meta.first_seq > prev_seq,
                 "push_encoded_group sequences must strictly increase"

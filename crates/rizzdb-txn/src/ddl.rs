@@ -428,7 +428,12 @@ impl EngineInner {
                 let store = section.catalog.clone();
                 let latest = store.catalog.latest_catalog_version();
                 let table_def = store.catalog.table_def(latest, table)?.clone();
-                if store.catalog.ordered_indexes_of(latest, table).len() >= usize::from(u16::MAX) {
+                let handle = store.table(table).clone();
+                if store.catalog.ordered_indexes_of(latest, table).len() >= usize::from(u16::MAX)
+                    || handle
+                        .storage()
+                        .is_some_and(|lsm| lsm.index_tree_count() >= usize::from(u16::MAX))
+                {
                     return Err(Error::InvalidSchema {
                         message: format!(
                             "table {:?} already has the maximum number of ordered indexes ({})",
@@ -459,7 +464,6 @@ impl EngineInner {
                 }) {
                     return Err(Error::TableExists { name: def.name });
                 }
-                let handle = store.table(table).clone();
                 if empty && handle.sink.sequence_allocated() {
                     return Err(Error::InvalidSchema {
                         message: format!(

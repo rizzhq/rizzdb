@@ -1196,7 +1196,12 @@ fn walk_rows(
                 None => return Ok(chunk), // the end of the tree: `more` stays false
             },
         };
-        let seq = rizzdb_lsm::key::row_sequence(&kv.key).expect("row keys are 8 bytes");
+        let seq =
+            rizzdb_lsm::key::row_sequence(&kv.key).ok_or_else(|| Error::StorageCorrupted {
+                file: "lsm-row-tree".to_owned(),
+                offset: 0,
+                reason: format!("row key length {} != 8", kv.key.len()),
+            })?;
         if until.is_some_and(|u| seq > u.sequence) {
             return Ok(chunk);
         }
@@ -1337,7 +1342,13 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                     more: false,
                 });
             };
-            let seq = rizzdb_lsm::key::row_sequence(&self.key_buf).expect("row keys are 8 bytes");
+            let seq = rizzdb_lsm::key::row_sequence(&self.key_buf).ok_or_else(|| {
+                Error::StorageCorrupted {
+                    file: format!("table {table_id}"),
+                    offset: 0,
+                    reason: format!("row key length {} != 8", self.key_buf.len()),
+                }
+            })?;
             visited += 1;
             last = Some(row_id(seq));
             if let Some((t, row)) = matched {

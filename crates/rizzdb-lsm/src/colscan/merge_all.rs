@@ -250,8 +250,14 @@ impl MergeAllScan {
                 puts: Vec::with_capacity(n),
             };
             for i in 0..n {
-                keys.sequences
-                    .push(crate::key::row_sequence(block.key(i)).expect("row keys"));
+                let seq = crate::key::row_sequence(block.key(i)).ok_or_else(|| {
+                    corrupt(
+                        handle,
+                        b,
+                        &format!("row key length {} != 8", block.key(i).len()),
+                    )
+                })?;
+                keys.sequences.push(seq);
                 keys.ts.push(block.ts(i));
                 keys.puts.push(block.is_put(i));
             }

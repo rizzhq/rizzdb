@@ -515,14 +515,16 @@ impl Server {
         let engine_arc = db.engine_arc();
         let rec = engine_arc.recovery_report();
         eprintln!(
-            "rizzdb-server event=startup_recovery listen={local_addr} replayed={} torn_tail={} lost_after_tear={} checkpointed={} components={} orphans_deleted={} orphans_kept={}",
+            "rizzdb-server event=startup_recovery listen={local_addr} replayed={} torn_tail={} discarded_tail_bytes={} lost_after_tear={} checkpointed={} components={} orphans_deleted={} orphans_kept={} derived_rebuilt={}",
             rec.replayed,
             rec.torn_tail,
+            rec.discarded_tail_bytes,
             rec.lost_after_tear,
             rec.checkpointed,
             rec.components,
             rec.orphans_deleted.len(),
             rec.orphans_kept.len(),
+            rec.derived_rebuilt.len(),
         );
 
         let query_pool = db.query_memory_pool().cloned().or_else(|| {

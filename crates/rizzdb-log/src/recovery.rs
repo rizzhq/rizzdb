@@ -52,6 +52,9 @@ pub struct RecoveryReport {
     pub replayed: usize,
     /// The last segment ended in a torn frame or header.
     pub torn_tail: bool,
+    /// Trailing bytes discarded from the last WAL segment due to a torn header or torn frame
+    /// (`ADR-0101`).
+    pub discarded_tail_bytes: u64,
     /// Valid WAL frames after an accepted tear (a torn group of never-durable frames, ADR-0023
     /// decision 5), dropped with it. The re-persist installs a manifest at the tear, and the
     /// fresh segment replaces the one after it, before any new commit.
@@ -734,10 +737,15 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
     // A persisted state cannot predate its representation (a manifest-structure
     // violation, not a derived content failure).
     for (key, e) in m.persisted_derived() {
-        if e.replay_from < reps[&key] {
+        let Some(&created) = reps.get(&key) else {
             return fail(format!(
-                "derived entry {key:?}: replay_from {} before its creation at {}",
-                e.replay_from, reps[&key]
+                "derived entry {key:?}, which the catalog does not have"
+            ));
+        };
+        if e.replay_from < created {
+            return fail(format!(
+                "derived entry {key:?}: replay_from {} before its creation at {created}",
+                e.replay_from
             ));
         }
     }
@@ -887,9 +895,13 @@ pub fn replay(
     let mut stopped: Option<(Truncation, Timestamp)> = None;
     let mut chunk_segment_pins: Vec<(Timestamp, Timestamp)> = Vec::new();
     while let Some(entry) = reader.next_entry()? {
-        let segment_first_ts = reader
-            .current_segment_first_ts()
-            .expect("an entry comes from an opened segment");
+        let Some(segment_first_ts) = reader.current_segment_first_ts() else {
+            return Err(Error::WalCorrupted {
+                file: entry.file,
+                offset: entry.offset,
+                reason: "WAL entry returned without an active segment".to_owned(),
+            });
+        };
         let ts = entry.record.commit_ts();
         let replay_res = if entry.chunks.is_empty() {
             replay_record(
@@ -949,10 +961,14 @@ pub fn replay(
             }
         }
     }
-    let (torn_tail, lost_after_tear) = if stopped.is_some() {
-        (false, 0)
+    let (torn_tail, discarded_tail_bytes, lost_after_tear) = if stopped.is_some() {
+        (false, 0, 0)
     } else {
-        (reader.torn_tail(), reader.lost_after_tear())
+        (
+            reader.torn_tail(),
+            reader.discarded_tail_bytes(),
+            reader.lost_after_tear(),
+        )
     };
     let last_file = reader.last_segment_name().map(str::to_owned);
     let end = last.unwrap_or(from);
@@ -995,6 +1011,7 @@ pub fn replay(
     };
     plan.report.replayed = replayed;
     plan.report.torn_tail = torn_tail;
+    plan.report.discarded_tail_bytes = discarded_tail_bytes;
     plan.report.lost_after_tear = lost_after_tear;
     if plan.report.truncated.is_none() {
         plan.report.truncated.clone_from(&truncated);
@@ -1200,9 +1217,11 @@ fn replay_record(
                         }
                     }
                     CatalogChange::AlterTable { table, .. } => {
-                        let (def, _) = history
-                            .table_at(*table, ts)
-                            .expect("the history took the record");
+                        let Some((def, _)) = history.table_at(*table, ts) else {
+                            return Err(RecordFailure::Rule(format!(
+                                "altered table {table} missing from catalog history at {ts}"
+                            )));
+                        };
                         let def = def.clone();
                         target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
                     }

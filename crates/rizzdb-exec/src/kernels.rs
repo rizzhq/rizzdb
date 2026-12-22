@@ -2719,14 +2719,14 @@ impl Kernel {
     /// row whose key lies outside the slots (or the length).
     fn grouped_any(&mut self, keys: &[i64], inputs: &[&[i64]], from: usize) -> usize {
         for (j, &key) in keys[from..].iter().enumerate() {
-            let i = from + j;
+            let i = from.wrapping_add(j);
             let s = (key as u64).wrapping_sub(self.base as u64);
             if s >= self.slots as u64 {
                 return i;
             }
             let s = s as usize;
-            let at = s * LANES + i % LANES;
-            self.counts[at] += 1;
+            let at = s.wrapping_mul(LANES) | (i & (LANES - 1));
+            self.counts[at] = self.counts[at].wrapping_add(1);
             for (a, v) in inputs.iter().enumerate() {
                 add(&mut self.sums[a][at], v[i], &mut self.spill[a][s]);
             }
@@ -2852,10 +2852,10 @@ fn grouped_one(
     for (j, (&key, &x)) in keys.iter().zip(v).enumerate() {
         let s = (key as u64).wrapping_sub(base as u64);
         if s >= slots as u64 {
-            return from + j;
+            return from.wrapping_add(j);
         }
-        let at = (s as usize) * LANES + ((from + j) & (LANES - 1));
-        counts[at] += 1;
+        let at = (s as usize).wrapping_mul(LANES) | (from.wrapping_add(j) & (LANES - 1));
+        counts[at] = counts[at].wrapping_add(1);
         let lane = &mut sums[at];
         match lane.checked_add(x) {
             Some(y) => *lane = y,
@@ -2865,7 +2865,7 @@ fn grouped_one(
             }
         }
     }
-    from + keys.len()
+    from.wrapping_add(keys.len())
 }
 
 /// Whether no slot is NULL: a branch-free fold per 64 slots (it vectorizes; an early-exit

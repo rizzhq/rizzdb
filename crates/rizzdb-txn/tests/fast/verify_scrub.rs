@@ -466,3 +466,544 @@ fn background_scrub_worker_runs_automatically_when_enabled() {
     engine.close().unwrap();
     panic!("background scrub task did not run within 3s: {s:?}");
 }
+
+#[test]
+fn verify_fts_json_columns_and_hyphenated_tokens_no_false_positive() {
+    let vfs = SimVfs::new(0x50B0_4001);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+    let table_def = TableDefInput {
+        name: "vf".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "name".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "specs".to_owned(),
+                data_type: DataType::Json,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    };
+    let (tid, _) = engine.create_table(table_def).unwrap();
+    // FTS over both TEXT and JSON columns (README / STO_verify_false_positive shape)
+    // plus a JSON-only FTS index.
+    let _ = engine
+        .create_fulltext_index("vf_ft", tid, vec![ColumnId::new(1), ColumnId::new(2)])
+        .unwrap();
+    let _ = engine
+        .create_fulltext_index("vf_json_only_ft", tid, vec![ColumnId::new(2)])
+        .unwrap();
+
+    {
+        let mut tx = engine.begin();
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::text("oled Wi-Fi 7 laptop"),
+                Value::Json(Json::parse(r#"{"panel":"oled","port":"USB-C"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(2),
+                Value::text("plain 2-in-1 laptop"),
+                Value::Json(Json::parse(r#"{"panel":"ips","radio":"Wi-Fi"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.insert(
+            tid,
+            Row::new(vec![
+                Value::Int64(3),
+                Value::text("tablet"),
+                Value::Json(Json::parse(r#"{"note":"oled","cable":"USB-C"}"#).unwrap()),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let online = engine.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        online.is_ok(),
+        "online verify reported false positives on FTS JSON/hyphenated columns: {:?}",
+        online.findings
+    );
+    assert!(online.indexes_checked >= 2);
+
+    engine.close().unwrap();
+
+    let offline = Engine::verify_offline(Arc::new(vfs), cfg, VerifyOptions::default()).unwrap();
+    assert!(
+        offline.is_ok(),
+        "offline verify reported false positives on FTS JSON/hyphenated columns: {:?}",
+        offline.findings
+    );
+    assert!(offline.indexes_checked >= 2);
+}
+
+#[test]
+fn verify_json_bitmap_mixed_numeric_and_text_types_no_false_positive() {
+    let vfs = SimVfs::new(0x50B0_4002);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+    let table_def = TableDefInput {
+        name: "vj".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "j".to_owned(),
+                data_type: DataType::Json,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    };
+    let (tid, _) = engine.create_table(table_def).unwrap();
+    let _ = engine
+        .create_json_bitmap_index("vj_jb", tid, ColumnId::new(1))
+        .unwrap();
+
+    {
+        let mut tx = engine.begin();
+        for (id, payload) in [
+            (1, r#"{"n":2,"f":1,"e":100}"#),
+            (2, r#"{"n":"2","f":1.0,"e":1e2}"#),
+            (3, r#"{"n":3,"f":"1.0","e":"100"}"#),
+        ] {
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Json(Json::parse(payload).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let online = engine.verify(VerifyOptions::default()).unwrap();
+    assert!(
+        online.is_ok(),
+        "online verify reported false positives on mixed JSON numeric/text types: {:?}",
+        online.findings
+    );
+
+    engine.close().unwrap();
+
+    let offline = Engine::verify_offline(Arc::new(vfs), cfg, VerifyOptions::default()).unwrap();
+    assert!(
+        offline.is_ok(),
+        "offline verify reported false positives on mixed JSON numeric/text types: {:?}",
+        offline.findings
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // exercises real OS chmod a-w permissions via StdVfs
+fn verify_offline_is_strictly_read_only_on_chmod_a_w_dir() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb-verify-ro-{}-{}",
+        std::process::id(),
+        0x50B0_4003u32
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        inline_value_threshold: 48,
+        ..EngineConfig::default()
+    };
+    {
+        let vfs: Arc<dyn Vfs> = Arc::new(rizzdb_log::StdVfs::new(&dir).unwrap());
+        let engine = Engine::create(vfs, cfg.clone()).unwrap();
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        let _ = engine
+            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+            .unwrap();
+        let _ = engine
+            .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+            .unwrap();
+        let _ = engine
+            .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+            .unwrap();
+        let _ = engine
+            .create_fulltext_index("docs_ft", tid, vec![ColumnId::new(2), ColumnId::new(3)])
+            .unwrap();
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::text("alpha"),
+                    Value::text(&format!("Wi-Fi 7 {}", "payload ".repeat(20))),
+                    Value::Json(Json::parse(r#"{"n":2,"panel":"oled"}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        engine.checkpoint_flushing().unwrap();
+        // Add an uncheckpointed commit (including an out-of-row `.blb`!) to confirm overlay replay
+        // handles uncheckpointed WAL + blobs without mutating disk.
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(2),
+                    Value::text("beta"),
+                    Value::text(&format!("USB-C {}", "uncheckpointed ".repeat(16))),
+                    Value::Json(Json::parse(r#"{"n":"2","note":"oled"}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        engine.close().unwrap();
+    }
+
+    let snapshot_dir =
+        |root: &std::path::Path| -> BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+            let mut out = BTreeMap::new();
+            for entry in std::fs::read_dir(root).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = std::fs::read(&path).unwrap();
+                    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    out.insert(name, (bytes, mtime));
+                }
+            }
+            out
+        };
+
+    let before = snapshot_dir(&dir);
+
+    // Strip all write permissions recursively (`chmod -R a-w`).
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let ro_vfs: Arc<dyn Vfs> = Arc::new(rizzdb_log::StdVfs::open_read_only(&dir).unwrap());
+    let report = Engine::verify_offline(ro_vfs, cfg, VerifyOptions::default()).unwrap();
+    assert!(
+        report.is_ok(),
+        "read-only offline verify failed on healthy chmod a-w dir: {:?}",
+        report.findings
+    );
+    let rec = report.recovery.as_ref().expect("recovery preview present");
+    assert!(
+        rec.replayed >= 1,
+        "expected uncheckpointed WAL replay preview"
+    );
+    assert!(!rec.torn_tail);
+    assert_eq!(rec.discarded_tail_bytes, 0);
+
+    let after = snapshot_dir(&dir);
+    assert_eq!(
+        before, after,
+        "offline verify must leave directory files, bytes, and mtimes byte-identical"
+    );
+
+    // Restore permissions and clean up.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn verify_offline_catches_damaged_wal_tails_and_corrupt_seg_without_mutating_disk() {
+    let make_db = |seed: u64| -> (SimVfs, EngineConfig) {
+        let (vfs, engine) = build_populated_db(RowStorage::Lsm, seed, ScrubConfig::default(), None);
+        // Write one uncheckpointed commit after checkpoint so the final WAL segment holds frames.
+        let tid = engine.begin_read_only().table("docs").unwrap();
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(999),
+                    Value::text("alpha"),
+                    Value::text("uncheckpointed tail frame for offline verify"),
+                    Value::Json(Json::parse(r#"{"tier":"alpha","rank":9}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Drop engine WITHOUT `close()` so the WAL segment holding commit 999 stays active/final
+        // (simulating crash before clean seal).
+        drop(engine);
+        let cfg = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        (vfs, cfg)
+    };
+
+    let snapshot_vfs = |vfs: &SimVfs| -> Vec<(String, Vec<u8>)> {
+        vfs.list()
+            .unwrap()
+            .into_iter()
+            .map(|n| {
+                let bytes = vfs.open_read(&n).unwrap().read_all().unwrap();
+                (n, bytes)
+            })
+            .collect()
+    };
+
+    // 1. wal_flip_last: flip a bit in the last WAL segment -> WalCorrupted + torn_tail preview.
+    {
+        let (vfs, cfg) = make_db(0x50B0_4010);
+        let wal = rizzdb_log::wal::list_segments(&vfs)
+            .unwrap()
+            .pop()
+            .expect("wal segment")
+            .1;
+        let len = vfs.durable_content(&wal).unwrap().len();
+        assert!(vfs.corrupt_synced_bit(&wal, len - 5, 0));
+        let before = snapshot_vfs(&vfs);
+        let report =
+            Engine::verify_offline(Arc::new(vfs.clone()), cfg, VerifyOptions::default()).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == VerifyFindingKind::WalCorrupted),
+            "wal_flip_last must be caught by verify_offline: {:?}",
+            report.findings
+        );
+        let rec = report.recovery.as_ref().expect("recovery preview");
+        assert!(rec.torn_tail);
+        assert!(rec.discarded_tail_bytes > 0);
+        assert_eq!(snapshot_vfs(&vfs), before, "verify_offline mutated VFS");
+    }
+
+    // 2. wal_truncate_mid: truncate last WAL segment mid-frame -> WalCorrupted + torn_tail preview.
+    {
+        let (vfs, cfg) = make_db(0x50B0_4011);
+        let wal = rizzdb_log::wal::list_segments(&vfs)
+            .unwrap()
+            .pop()
+            .expect("wal segment")
+            .1;
+        let orig = vfs.durable_content(&wal).unwrap();
+        let trunc = &orig[..orig.len() - 12];
+        vfs.remove(&wal).unwrap();
+        let mut f = vfs.create(&wal).unwrap();
+        f.append(trunc).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+
+        let before = snapshot_vfs(&vfs);
+        let report =
+            Engine::verify_offline(Arc::new(vfs.clone()), cfg, VerifyOptions::default()).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == VerifyFindingKind::WalCorrupted),
+            "wal_truncate_mid must be caught by verify_offline: {:?}",
+            report.findings
+        );
+        let rec = report.recovery.as_ref().expect("recovery preview");
+        assert!(rec.torn_tail);
+        assert!(rec.discarded_tail_bytes > 0);
+        assert_eq!(snapshot_vfs(&vfs), before, "verify_offline mutated VFS");
+    }
+
+    // 3. wal_zero_from_mid: zero tail of last WAL segment mid-frame -> WalCorrupted.
+    {
+        let (vfs, cfg) = make_db(0x50B0_4012);
+        let wal = rizzdb_log::wal::list_segments(&vfs)
+            .unwrap()
+            .pop()
+            .expect("wal segment")
+            .1;
+        let mut data = vfs.durable_content(&wal).unwrap();
+        let start = data.len() - 12;
+        for b in &mut data[start..] {
+            *b = 0;
+        }
+        vfs.remove(&wal).unwrap();
+        let mut f = vfs.create(&wal).unwrap();
+        f.append(&data).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+
+        let before = snapshot_vfs(&vfs);
+        let report =
+            Engine::verify_offline(Arc::new(vfs.clone()), cfg, VerifyOptions::default()).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == VerifyFindingKind::WalCorrupted),
+            "wal_zero_from_mid must be caught by verify_offline: {:?}",
+            report.findings
+        );
+        assert_eq!(snapshot_vfs(&vfs), before, "verify_offline mutated VFS");
+    }
+
+    // 4. Corrupt `.seg` file: caught as FileCorrupted (NOT masked by overlay rebuild!).
+    {
+        let (vfs, cfg) = make_db(0x50B0_4013);
+        let seg = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ends_with(".seg"))
+            .expect("seg file present");
+        let len = vfs.durable_content(&seg).unwrap().len();
+        assert!(vfs.corrupt_synced_bit(&seg, len / 2, 0));
+
+        let before = snapshot_vfs(&vfs);
+        let report =
+            Engine::verify_offline(Arc::new(vfs.clone()), cfg, VerifyOptions::default()).unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == VerifyFindingKind::FileCorrupted && f.target == seg),
+            "corrupt .seg {seg} must be caught by verify_offline: {:?}",
+            report.findings
+        );
+        let rec = report.recovery.as_ref().expect("recovery preview");
+        assert!(
+            !rec.derived_rebuilt.is_empty(),
+            "recovery preview should report derived rebuild on corrupt .seg"
+        );
+        assert_eq!(snapshot_vfs(&vfs), before, "verify_offline mutated VFS");
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // exercises real preallocated WAL files via StdVfs
+fn verify_offline_preallocated_wal_discarded_tail_excludes_zero_padding() {
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb-verify-prealloc-{}-{}",
+        std::process::id(),
+        0x50B0_4020u32
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        durable: rizzdb_log::DurableConfig {
+            segment_size: 1024 * 1024,
+            preallocate: true,
+            ..rizzdb_log::DurableConfig::default()
+        },
+        wal_preallocation: rizzdb_txn::WalPreallocation::On,
+        ..EngineConfig::default()
+    };
+    {
+        let vfs: Arc<dyn Vfs> = Arc::new(rizzdb_log::StdVfs::new(&dir).unwrap());
+        let engine = Engine::create(vfs, cfg.clone()).unwrap();
+        let (tid, _) = engine.create_table(docs_table()).unwrap();
+        {
+            let mut tx = engine.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(1),
+                    Value::text("alpha"),
+                    Value::text("preallocated wal frame"),
+                    Value::Json(Json::parse(r#"{"k":1}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Drop without `close()` so the 1 MiB preallocated segment remains active with trailing
+        // preallocated zeros after the last committed frame.
+        drop(engine);
+    }
+
+    let ro_vfs_check = rizzdb_log::StdVfs::open_read_only(&dir).unwrap();
+    let wal_name = rizzdb_log::wal::list_segments(&ro_vfs_check)
+        .unwrap()
+        .pop()
+        .expect("wal segment")
+        .1;
+    let wal_path = dir.join(&wal_name);
+    let mut bytes = std::fs::read(&wal_path).unwrap();
+    assert_eq!(bytes.len(), 1024 * 1024, "expected 1 MiB preallocated WAL");
+    // Find the end of the non-zero WAL data and corrupt a byte in the final committed frame.
+    let last_nonzero = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .expect("non-empty WAL frames");
+    assert!(last_nonzero < 16 * 1024, "frames should be small");
+    bytes[last_nonzero - 4] ^= 0x01;
+    std::fs::write(&wal_path, &bytes).unwrap();
+
+    let ro_vfs: Arc<dyn Vfs> = Arc::new(rizzdb_log::StdVfs::open_read_only(&dir).unwrap());
+    let report = Engine::verify_offline(ro_vfs, cfg, VerifyOptions::default()).unwrap();
+    let wal_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == VerifyFindingKind::WalCorrupted)
+        .collect();
+    assert_eq!(
+        wal_findings.len(),
+        1,
+        "expected a single deduplicated WalCorrupted finding, got: {:?}",
+        report.findings
+    );
+    let rec = report.recovery.as_ref().expect("recovery preview");
+    assert!(rec.torn_tail, "expected torn_tail=true on corrupt frame");
+    assert!(
+        rec.discarded_tail_bytes > 0 && rec.discarded_tail_bytes < 4096,
+        "discarded_tail_bytes must exclude preallocated trailing zeros (got {})",
+        rec.discarded_tail_bytes
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
