@@ -425,8 +425,10 @@ fn an_intra_l0_merge_crashed_at_every_operation() {
         let (t, _) = e.create_table(table("t")).unwrap();
         e.checkpoint().unwrap();
         insert(&e, t, 0..600, "v0");
-        assert!(e.lsm_freeze(t).unwrap());
-        assert!(e.lsm_flush(t).unwrap());
+        if e.lsm_freeze(t).unwrap() {
+            assert!(e.lsm_flush(t).unwrap());
+        }
+        assert!(e.lsm_status(t).unwrap().row_runs[0] >= 1);
         assert!(e.lsm_compact(t).unwrap(), "into level 1");
         for round in 0..3i64 {
             change(

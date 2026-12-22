@@ -2456,7 +2456,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             return Err(e);
                         }
                     };
-                    let dt = bound_expr.describe_data_type().unwrap_or(DataType::Int64);
+                    // PostgreSQL resolves all-unknown / all-NULL projection expressions
+                    // (e.g. `COALESCE(NULL, NULL)`, `GREATEST(NULL, NULL)`, `SELECT NULL`)
+                    // to `TEXT` (OID 25), not `INT8` (OID 20).
+                    let dt = bound_expr.describe_data_type().unwrap_or(DataType::Text);
                     let name = alias
                         .clone()
                         .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));

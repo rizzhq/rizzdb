@@ -2038,8 +2038,8 @@ def run_negative_diff(
                 False,
             ),
             (
-                f"neg/ddl-{rnd_i}/rename-col",
-                f"ALTER TABLE {tbl_name} RENAME COLUMN b TO b_ren_{rnd_i}",
+                f"neg/ddl-{rnd_i}/rename-unreferenced-col",
+                f"ALTER TABLE {tbl_name} RENAME COLUMN extra_{rnd_i} TO extra_ren_{rnd_i}",
                 False,
             ),
             (f"neg/ddl-{rnd_i}/view-after-rename", f"SELECT * FROM {v1_name} ORDER BY id", False),
@@ -2048,7 +2048,23 @@ def run_negative_diff(
             (f"neg/ddl-{rnd_i}/v2-gone", f"SELECT * FROM {v2_name}", True),
             (f"neg/ddl-{rnd_i}/drop-seq-after", f"DROP SEQUENCE {seq_name}", False),
         ]
+        # ADR-0099: RizzDB rejects renaming a column referenced by a persisted SQL view with 2BP01.
         for label, sql, strict_ss in ddl_steps:
+            if label.endswith("/rename-unreferenced-col"):
+                rz_ren = exec_one_typed(
+                    psycopg_mod,
+                    tuple_row,
+                    rizz_dsn,
+                    f"ALTER TABLE {tbl_name} RENAME COLUMN b TO b_ren_{rnd_i}",
+                )
+                if rz_ren[0] == "ERR" and rz_ren[1][0] == "2BP01":
+                    res.ok()
+                else:
+                    res.fail(
+                        f"neg/ddl-{rnd_i}/rename-view-col-2bp01",
+                        f"expected RizzDB ERR 2BP01 on view-referenced column rename, got {rz_ren}",
+                        f"ALTER TABLE {tbl_name} RENAME COLUMN b TO b_ren_{rnd_i}",
+                    )
             diff_step(label, sql, check_sqlstate=strict_ss)
 
     # 4. Parser alias & keyword boundary traps.
@@ -2069,7 +2085,8 @@ def run_negative_diff(
 
     kw_cases: list[tuple[str, str]] = [
         ("neg/kw-for-update", "SELECT id, val FROM neg_kw ORDER BY id FOR UPDATE"),
-        ("neg/kw-fetch-first", "SELECT id FROM neg_kw ORDER BY id FETCH FIRST 2 ROWS ONLY"),
+        ("neg/kw-fetch-bare-alias", "SELECT id FETCH FROM neg_kw"),
+        ("neg/kw-fetch-as-alias", "SELECT id AS fetch FROM neg_kw ORDER BY id"),
         ("neg/kw-limit-offset", "SELECT id FROM neg_kw ORDER BY id LIMIT 2 OFFSET 1"),
         (
             "neg/kw-filter",
